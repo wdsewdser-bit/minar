@@ -19,6 +19,7 @@ export interface HarnessFeatures {
   enable_rewind_squash: boolean;
   enable_thinking_tail_strip: boolean;
   enable_silent_preflight: boolean;
+  enable_tier2_preflight: boolean;
   enable_skeletal_handoff: boolean;
   enable_claude_in_turn_handoff: boolean;
   enable_inline_notes: boolean;
@@ -35,6 +36,9 @@ export interface HarnessFeatures {
   compact_edit_ack: boolean;
   object_object_hint: boolean;
   edit_by_string: boolean;
+  image_ttl_turns: number;
+  handoff_soft_remind_percent: number | null;
+  handoff_force_percent: number | null;
   tool_surface_mode: ToolSurfaceMode;
 }
 
@@ -51,7 +55,26 @@ export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"
 export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
 export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
 export interface UsageResult {
-  cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;context_usage_view_revision?:string;cache_ttl_remaining_ms:number|null;cache_backend?:string}
+  cache_keepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus | null;
+  turn_quota?: TurnQuotaUpdate;
+  quota_buckets: QuotaBucketStatus[];
+  current_provider?: CurrentProvider;
+  context_usage?: ContextUsage;
+  context_usage_view_revision?: string;
+  cache_ttl_remaining_ms: number | null;
+  cache_backend?: string;
+  /** Wave-2 server-side live cache status & activity telemetry. */
+  cache_status?: import("./cacheKeepaliveCore.ts").CacheHealthStatus | string;
+  cache_last_activity_ms?: number | null;
+  cache_ttl_ms?: number | null;
+  cache_remaining_ms?: number | null;
+  cache_expires_at_ms?: number | null;
+  last_activity_ms?: number | null;
+  remaining_ms?: number | null;
+  ttl_ms?: number | null;
+  cache_ttl_secs?: number | null;
+  turn_running?: boolean;
+}
 export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
 export interface AutoMakefunSettings {
   enabled: boolean;

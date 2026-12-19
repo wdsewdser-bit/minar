@@ -1,0 +1,295 @@
+import { PRESET_FEATURES } from "../settingsCore.ts";
+import type {
+  AppState,
+  ContextUsage,
+  DurableEvent,
+  QuotaBucketStatus,
+  SessionView,
+  Tier,
+  UsageResult,
+} from "../types.ts";
+import { compareDecimal, createWeakAppendCache, runWeakAppendCache } from "./cache.ts";
+
+// Only transient banners are bounded; never evict durable notification turns or approvals.
+export const NOTICE_LIMIT = 5;
+
+export function pushNotice(notices: string[], message: string) {
+  return notices.includes(message) ? notices : [...notices.slice(1 - NOTICE_LIMIT), message];
+}
+
+export function blockerSummary(reason: unknown): string | undefined {
+  const prefix = "needs_human: ";
+  return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
+}
+
+export function safetyBlockReason(reason: unknown): string | undefined {
+  const prefix = "safety_block: ";
+  return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
+}
+
+/** 自动重试提示 / Automatic safety-retry warnings shown in the turn, not in the alert bar. */
+export const SAFETY_RETRY_CODES: ReadonlySet<string> = new Set(["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+
+export function isMethodUnsupported(
+  advertisedMethods: string[],
+  unsupportedMethods: Record<string, boolean>,
+  method: string,
+): boolean {
+  if (unsupportedMethods[method]) return true;
+  if (advertisedMethods.length > 0 && !advertisedMethods.includes(method)) return true;
+  return false;
+}
+
+const backgroundJobsCache = createWeakAppendCache<{
+  jobs: Map<string, Record<string, unknown>>;
+  out: Record<string, unknown>[];
+}>();
+
+/** The background panel merges partial job transitions in durable order. */
+export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
+  return runWeakAppendCache(
+    backgroundJobsCache,
+    events,
+    4,
+    () => ({ jobs: new Map(), out: [] }),
+    (st, { type, data }) => {
+      if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
+        st.jobs.set(data.job_id, { ...st.jobs.get(data.job_id), ...data });
+        st.out = [...st.jobs.values()].reverse();
+      }
+    },
+  ).out;
+}
+
+export function currentQuotaBuckets(usage: UsageResult) {
+  const ids = new Set(usage.current_provider?.quota_bucket_ids ?? []);
+  return usage.quota_buckets.filter((b) => ids.has(b.quota_bucket_id));
+}
+
+function isReportedContextUsage(usage?: ContextUsage | null): boolean {
+  return usage?.source === "reported_canonical" && (usage.context_tokens ?? 0) > 0;
+}
+
+// A provisional reading can increase the meter, but only a settled reading may lower it.
+export function canApplyContextUsage(current: ContextUsage | null | undefined, incoming: ContextUsage): boolean {
+  if (incoming.source === "reported_canonical" && !isReportedContextUsage(incoming)) return false;
+  if (
+    incoming.settled || !current || !isReportedContextUsage(current) ||
+    current.provider_id !== incoming.provider_id || current.model_id !== incoming.model_id
+  ) return true;
+  return isReportedContextUsage(incoming) && incoming.context_tokens! >= current.context_tokens!;
+}
+
+/** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
+export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
+  "AGY_HANDOFF_REBUILD",
+  "AGY_STARTING",
+  "SAFETY_BLOCK_RETRY",
+  "SAFETY_BLOCK_RETRY_EXHAUSTED",
+]);
+
+const backendNoticesCache = createWeakAppendCache<{
+  fixed: string[];
+  pendingAutoHandoff: DurableEvent | undefined;
+  out: string[];
+}>();
+
+function eventFixedNotice(event: DurableEvent): string | null {
+  const data = event.data ?? {};
+  if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return String(data.message ?? `Context handoff: ${data.level}`);
+  if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
+  if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return String(data.message ?? "Claude 回合内换窗未启用");
+  if (event.type === "provider.warning") {
+    if (INFO_PROVIDER_CODES.has(String(data.code ?? ""))) return null;
+    return String(data.message ?? data.code ?? "Provider warning");
+  }
+  if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
+    return data.status === "failed" && (blockerSummary(data.reason) || safetyBlockReason(data.reason)) ? null : String(data.reason ?? "Backend request failed");
+  }
+  return null;
+}
+
+/** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条。 */
+export function backendNotices(events: DurableEvent[]): string[] {
+  return runWeakAppendCache(
+    backendNoticesCache,
+    events,
+    4,
+    () => ({ fixed: [], pendingAutoHandoff: undefined, out: [] }),
+    (st, event) => {
+      let dirty = false;
+      const notice = eventFixedNotice(event);
+      if (notice !== null) {
+        const fixed = pushNotice(st.fixed, notice);
+        dirty = fixed !== st.fixed;
+        st.fixed = fixed;
+      }
+      if (event.type === "context.bridge_auto_handoff_planned") {
+        st.pendingAutoHandoff = event;
+        dirty = true;
+      } else if (
+        st.pendingAutoHandoff &&
+        (event.type === "run.started" || event.type === "input.enqueued" ||
+          (event.type === "context.bridge_auto_handoff_cancelled" && event.run_id === st.pendingAutoHandoff.run_id))
+      ) {
+        st.pendingAutoHandoff = undefined;
+        dirty = true;
+      }
+      if (dirty) {
+        st.out = st.pendingAutoHandoff
+          ? [...st.fixed, String(st.pendingAutoHandoff.data?.message ?? "将自动换窗；5 秒内发送消息可取消。")]
+          : [...st.fixed];
+      }
+    },
+  ).out;
+}
+
+/** 活动回合的阶段说明，并入“正在思考”状态行；回合结束即消失。 */
+export function runPhaseLabel(events: DurableEvent[], activeRunId: string | null): string | null {
+  if (!activeRunId) return null;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.run_id !== activeRunId) continue;
+    if ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user") return null;
+    if (event.type === "provider.warning" && event.data?.code === "AGY_STARTING") return "AGY 启动中 / AGY starting";
+  }
+  return null;
+}
+
+export function createEmptySession(sessionId: string, title?: string): SessionView {
+  return {
+    session_id: sessionId,
+    title: title ?? "",
+    baseline_tier: "med",
+    active_tier: "med",
+    events: [],
+    seenGseqs: {},
+    seenEventIds: {},
+    liveBlocks: {},
+    messages: [],
+    activeRunId: null,
+    lastSeq: "0",
+    pendingPermissions: [],
+    ledgerNotes: [],
+    pinnedItems: [],
+    checkpoints: [],
+  };
+}
+
+export function sessionSortAtMs(s: Pick<SessionView, "lastUserAtMs" | "lastActivityAtMs"> | undefined): number | undefined {
+  return s?.lastUserAtMs ?? s?.lastActivityAtMs;
+}
+
+export function sortSessions(sessions: SessionView[]): SessionView[] {
+  return [...sessions].sort((a, b) => {
+    const timeDiff = (sessionSortAtMs(b) ?? 0) - (sessionSortAtMs(a) ?? 0);
+    if (timeDiff !== 0) return timeDiff;
+    const gseqDiff = compareDecimal(b.lastEventGseq ?? "0", a.lastEventGseq ?? "0");
+    if (gseqDiff !== 0) return gseqDiff;
+    return b.session_id.localeCompare(a.session_id);
+  });
+}
+
+export function partitionSessions(sessions: Record<string, SessionView>): {
+  active: SessionView[];
+  archived: SessionView[];
+} {
+  const all = Object.values(sessions);
+  return {
+    active: sortSessions(all.filter((s) => !s.archived)),
+    archived: sortSessions(all.filter((s) => Boolean(s.archived))),
+  };
+}
+
+export function workspaceOptionLabel(ws: { workspace_id: string; path_display: string; exists?: boolean }): string {
+  if (ws.workspace_id === "default") return "default（默认工作区）";
+  return ws.exists === false ? `${ws.path_display}（目录不存在）` : ws.path_display;
+}
+
+export function shortWorkspaceLabel(pathOrId: string): string {
+  const trimmed = pathOrId.trim().replace(/[\\/]+$/, "");
+  if (!trimmed || trimmed === "default") return "default";
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? trimmed;
+}
+
+export function buildCreateSessionParams(opts: {
+  mode: "existing" | "custom";
+  selectedWorkspaceId: string;
+  customWorkspacePath: string;
+  title: string;
+  defaultTitle: string;
+  baselineTier: Tier;
+  ultra?: boolean;
+}): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
+  const title = opts.title.trim() || opts.defaultTitle;
+  const route = opts.ultra ? { ultra: true } : { baseline_tier: opts.baselineTier };
+  if (opts.mode === "custom") {
+    const custom = opts.customWorkspacePath.trim();
+    if (!custom) {
+      return { ok: false, error: "请输入工作目录路径" };
+    }
+    return {
+      ok: true,
+      params: {
+        workspace_id: custom,
+        workspace_path: custom,
+        title,
+        ...route,
+        policy_id: "default",
+      },
+    };
+  }
+  const wsId = opts.selectedWorkspaceId.trim() || "default";
+  return {
+    ok: true,
+    params: {
+      workspace_id: wsId,
+      title,
+      ...route,
+      policy_id: "default",
+    },
+  };
+}
+
+export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
+  return {
+    "agy:gemini": {
+      quota_bucket_id: "agy:gemini",
+      provider_id: "agy",
+      label: "agy:gemini",
+      windows: [],
+    },
+    "claude:weekly": {
+      quota_bucket_id: "claude:weekly",
+      provider_id: "claude",
+      label: "Claude",
+      windows: [],
+    },
+  };
+}
+
+export function createInitialState(): AppState {
+  return {
+    connection: {
+      status: "disconnected",
+      serverInstanceId: null,
+      logEpoch: null,
+      device: null,
+      advertisedMethods: [],
+      unsupportedMethods: {},
+      lastError: null,
+    },
+    sessions: {},
+    workspaces: [{ workspace_id: "default", path_display: "default" }],
+    activeSessionId: null,
+    quotaBuckets: createDefaultQuotaBuckets(),
+    cacheTtlRemainingMs: null,
+    cacheTtlObservedAtMs: null,
+    tiers: [],
+    availableModels: [],
+    features: { ...PRESET_FEATURES.ultra_saver },
+    activePreset: "ultra_saver",
+    notices: [],
+  };
+}

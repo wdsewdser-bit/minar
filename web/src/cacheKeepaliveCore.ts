@@ -49,7 +49,28 @@ export function mergeKeepalive(latest: CacheKeepaliveConfig, before: CacheKeepal
   return next;
 }
 
-export interface CacheKeepaliveStatus { cache_metrics_note?:string; state?: string; reason?: string | null; ttl_secs?: number; ttl_source?: string; interval_secs?: number; interval_source?: string; count?: number; max_idle_keepalives?: number; next_at_ms?: number | null; background_active?: boolean }
+export type CacheHealthStatus = "active_turn" | "warm" | "expired" | "unknown";
+
+export interface CacheKeepaliveStatus {
+  cache_metrics_note?: string;
+  state?: string;
+  reason?: string | null;
+  ttl_secs?: number;
+  ttl_source?: string;
+  interval_secs?: number;
+  interval_source?: string;
+  count?: number;
+  max_idle_keepalives?: number;
+  next_at_ms?: number | null;
+  background_active?: boolean;
+  /** Wave-2 live cache telemetry fields from server / runtime. */
+  last_activity_ms?: number | null;
+  ttl_ms?: number | null;
+  expires_at_ms?: number | null;
+  remaining_ms?: number | null;
+  turn_running?: boolean;
+  cache_status?: CacheHealthStatus | string;
+}
 
 /** 与后端一致的自动保活阈值计算 / Auto keepalive threshold matching backend threshold_secs. */
 export function thresholdSecs(ttl: number): number {

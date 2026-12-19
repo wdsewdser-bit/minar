@@ -1,7 +1,6 @@
 import type { AssembledBaseline } from "./rpcCore.ts";
-import { PRESET_FEATURES, detectPreset, normalizeFeatures } from "./settingsCore.ts";
+import { detectPreset, normalizeFeatures } from "./settingsCore.ts";
 import type {
-
   AppState,
   DeviceScope,
   ContextUsage,
@@ -20,535 +19,84 @@ import type {
   TierBindingInfo,
   TimelineMessage,
 } from "./types.ts";
+import { compareDecimal } from "./state/cache.ts";
+import {
+  blockerSummary,
+  canApplyContextUsage,
+  createEmptySession,
+  pushNotice,
+  safetyBlockReason,
+  sortSessions,
+} from "./state/selectors.ts";
 
-// Only transient banners are bounded; never evict durable notification turns or approvals.
-export const NOTICE_LIMIT = 5;
-function pushNotice(notices: string[], message: string) {
-  return notices.includes(message) ? notices : [...notices.slice(1 - NOTICE_LIMIT), message];
-}
+export {
+  compareDecimal,
+  createTurnAuxScanner,
+  orderedTurnParts,
+  runAppendCache,
+  createWeakAppendCache,
+  runWeakAppendCache,
+  type AppendCacheEntry,
+  type WeakAppendCache,
+} from "./state/cache.ts";
+export {
+  NOTICE_LIMIT,
+  blockerSummary,
+  safetyBlockReason,
+  SAFETY_RETRY_CODES,
+  INFO_PROVIDER_CODES,
+  isMethodUnsupported,
+  backgroundJobsFromEvents,
+  currentQuotaBuckets,
+  canApplyContextUsage,
+  backendNotices,
+  runPhaseLabel,
+  createEmptySession,
+  sessionSortAtMs,
+  sortSessions,
+  partitionSessions,
+  workspaceOptionLabel,
+  shortWorkspaceLabel,
+  buildCreateSessionParams,
+  createDefaultQuotaBuckets,
+  createInitialState,
+} from "./state/selectors.ts";
 
 function jobNotification(data: Record<string, unknown>): JobNotification | undefined {
   return data.role === "system_notification" && typeof data.notification === "object" && data.notification !== null
     ? data.notification as JobNotification : undefined;
 }
 
-export function blockerSummary(reason: unknown): string | undefined {
-  const prefix = "needs_human: ";
-  return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
-}
-
-export function safetyBlockReason(reason: unknown): string | undefined {
-  const prefix = "safety_block: ";
-  return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
-}
-
-/** 自动重试提示 / Automatic safety-retry warnings shown in the turn, not in the alert bar. */
-export const SAFETY_RETRY_CODES: ReadonlySet<string> = new Set(["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
-
 function markRunResult(messages: TimelineMessage[], runId: string | undefined, status: string, reason?: string): TimelineMessage[] {
   if (runId === undefined) return messages;
-  const hasReply = messages.some(m => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
+  const hasReply = messages.some((m) => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
   if (status === "failed" && (blockerSummary(reason) || safetyBlockReason(reason))) {
-    return messages.map(m => m.run_id === runId ? { ...m, status: undefined, failureReason: undefined } : m);
+    return messages.map((m) => (m.run_id === runId ? { ...m, status: undefined, failureReason: undefined } : m));
   }
   const failed = status === "failed" || status === "uncertain";
   let lastMessage: TimelineMessage | undefined;
   let lastUser: TimelineMessage | undefined;
   if (failed) {
     for (const m of messages) {
-      // System notifications do not render MessageItem alerts. Use durable order for late finalizations.
       if (m.run_id !== runId || m.role === "system_notification" || !m.finalized) continue;
       if (!lastMessage || compareDecimal(m.seq ?? "0", lastMessage.seq ?? "0") >= 0) lastMessage = m;
       if (m.role === "user" && (!lastUser || compareDecimal(m.seq ?? "0", lastUser.seq ?? "0") >= 0)) lastUser = m;
     }
   }
   const failureMessage = hasReply ? lastMessage : lastUser ?? lastMessage;
-  return messages.map(m => {
+  return messages.map((m) => {
     if (m.run_id !== runId) return m;
     if (failed && m !== failureMessage) {
       if (m.status === undefined && m.failureReason === undefined) return m;
       return { ...m, status: undefined, failureReason: undefined };
     }
-    const messageStatus = failed ? (status === "failed" && hasReply ? "partial" : status)
-      : m.role === "user" && hasReply ? undefined : status;
+    const messageStatus = failed
+      ? (status === "failed" && hasReply ? "partial" : status)
+      : m.role === "user" && hasReply
+        ? undefined
+        : status;
     return { ...m, status: messageStatus, failureReason: reason };
   });
-}
-
-// Event arrays and their entries are published immutably. Matching endpoints
-// alone is insufficient when deferred content replaces an interior event.
-function hasEventPrefix(events: readonly DurableEvent[], prefix: readonly DurableEvent[], len: number): boolean {
-  if (events.length < len) return false;
-  if (events === prefix) return true;
-  for (let i = 0; i < len; i++) if (events[i] !== prefix[i]) return false;
-  return true;
-}
-
-export function createTurnAuxScanner(isPre: (type: string) => boolean) {
-  // Incremental turn-level index: message.part updates keep pre, callData, and earlier flow segments reference-identical.
-  let turnScanEvents: readonly DurableEvent[] = [];
-  let turnScanLen = 0;
-  let turnPre: DurableEvent[] = [];
-  let turnHasParts = false;
-  let turnCallData = new Map<string, DurableEvent[]>();
-  let turnFirstRestAt: number | undefined;
-  return (list: readonly DurableEvent[]) => {
-    const isAppend = turnScanLen > 0 && hasEventPrefix(list, turnScanEvents, turnScanLen);
-    const start = isAppend ? turnScanLen : 0;
-    if (!isAppend) {
-      turnPre = [];
-      turnHasParts = false;
-      turnCallData = new Map();
-      turnFirstRestAt = undefined;
-    }
-    let preChanged = !isAppend;
-    for (let i = start; i < list.length; i++) {
-      const e = list[i];
-      if (isPre(e.type)) {
-        if (!preChanged) { turnPre = [...turnPre]; preChanged = true; }
-        turnPre.push(e);
-      } else if (turnFirstRestAt === undefined && e.at_ms) {
-        turnFirstRestAt = e.at_ms;
-      }
-      if (!turnHasParts && e.type === "message.part") turnHasParts = true;
-      const cid = e.data?.call_id;
-      if (typeof cid === "string" && (e.type === "tool.state" || e.type.startsWith("subagent."))) {
-        const prev = turnCallData.get(cid);
-        turnCallData.set(cid, prev ? [...prev, e] : [e]);
-      }
-    }
-    turnScanEvents = list;
-    turnScanLen = list.length;
-    return { pre: turnPre, parts: turnHasParts, callData: turnCallData, firstAt: turnFirstRestAt };
-  };
-}
-
-export function isMethodUnsupported(
-  advertisedMethods: string[],
-  unsupportedMethods: Record<string, boolean>,
-  method: string,
-): boolean {
-  if (unsupportedMethods[method]) return true;
-  if (advertisedMethods.length > 0 && !advertisedMethods.includes(method)) return true;
-  return false;
-}
-
-export function orderedTurnParts(events:DurableEvent[]):Array<{seq:string;kind:"text"|"reasoning"|"tool";message_id?:string;call_id?:string;text?:string;data:Record<string,unknown>}> {
-  const tools=new Map<string,DurableEvent>();const result:Array<{seq:string;kind:"text"|"reasoning"|"tool";message_id?:string;call_id?:string;text?:string;data:Record<string,unknown>}>=[];
-  for (const e of [...events].sort((a,b)=>compareDecimal(a.seq,b.seq))) {
-    if(e.type==="message.part")result.push({seq:e.seq,kind:e.data.kind as "text"|"reasoning",message_id:String(e.data.message_id),text:String(e.data.text??""),data:e.data});
-    if(e.type==="tool.state") {const id=String(e.data.call_id);const first=tools.get(id);tools.set(id,e);if(!first)result.push({seq:e.seq,kind:"tool",call_id:id,data:e.data});else {const part=result.find(p=>p.call_id===id);if(part)part.data=e.data;}}
-  }
-  return result;
-}
-export interface AppendCacheEntry<S> {
-  events: readonly DurableEvent[];
-  len: number;
-  first: DurableEvent | undefined;
-  last: DurableEvent | undefined;
-  state: S;
-}
-
-export function runAppendCache<S>(
-  cache: AppendCacheEntry<S>[],
-  events: readonly DurableEvent[],
-  maxEntries: number,
-  init: () => S,
-  step: (state: S, event: DurableEvent, index: number) => void,
-): S {
-  const n = events.length;
-  if (n === 0) return init();
-  const first = events[0];
-  const last = events[n - 1];
-  for (let i = 0; i < cache.length; i++) {
-    const entry = cache[i];
-    if (entry.events === events && entry.len === n) {
-      if (i > 0) {
-        cache.splice(i, 1);
-        cache.unshift(entry);
-      }
-      return entry.state;
-    }
-  }
-  let bestIdx = -1;
-  let bestLen = 0;
-  for (let i = 0; i < cache.length; i++) {
-    const entry = cache[i];
-    if (entry.len > bestLen && entry.len < n && entry.first === first && events[entry.len - 1] === entry.last
-      && hasEventPrefix(events, entry.events, entry.len)) {
-      bestIdx = i;
-      bestLen = entry.len;
-    }
-  }
-  if (bestIdx >= 0) {
-    const entry = cache[bestIdx];
-    for (let i = entry.len; i < n; i++) step(entry.state, events[i], i);
-    entry.events = events;
-    entry.len = n;
-    entry.last = last;
-    if (bestIdx > 0) {
-      cache.splice(bestIdx, 1);
-      cache.unshift(entry);
-    }
-    return entry.state;
-  }
-  const state = init();
-  for (let i = 0; i < n; i++) step(state, events[i], i);
-  cache.unshift({ events, len: n, first, last, state });
-  if (cache.length > maxEntries) cache.length = maxEntries;
-  return state;
-}
-
-export interface WeakAppendCache<S> {
-  byArray: WeakMap<readonly DurableEvent[], AppendCacheEntry<S>>;
-  recent: Array<WeakRef<readonly DurableEvent[]>>;
-}
-
-export function createWeakAppendCache<S>(): WeakAppendCache<S> {
-  return { byArray: new WeakMap(), recent: [] };
-}
-
-/**
- * WeakMap-backed incremental append cache: deleted/replaced session event arrays
- * are automatically reclaimed by GC instead of pinning large arrays globally.
- */
-export function runWeakAppendCache<S>(
-  cache: WeakAppendCache<S>,
-  events: readonly DurableEvent[],
-  maxRecent: number,
-  init: () => S,
-  step: (state: S, event: DurableEvent, index: number) => void,
-): S {
-  const n = events.length;
-  if (n === 0) return init();
-  const first = events[0];
-  const last = events[n - 1];
-  const direct = cache.byArray.get(events);
-  if (direct) {
-    if (direct.len === n && direct.first === first && direct.last === last) {
-      return direct.state;
-    }
-    if (direct.len < n && direct.first === first && events[direct.len - 1] === direct.last) {
-      for (let i = direct.len; i < n; i++) step(direct.state, events[i], i);
-      direct.len = n;
-      direct.last = last;
-      return direct.state;
-    }
-  }
-  // Check weak references to recent arrays for immutable `[...prev, next]` prefix reuse.
-  let bestEntry: AppendCacheEntry<S> | undefined;
-  let bestLen = 0;
-  for (let i = cache.recent.length - 1; i >= 0; i--) {
-    const arr = cache.recent[i].deref();
-    if (!arr) {
-      cache.recent.splice(i, 1);
-      continue;
-    }
-    const entry = cache.byArray.get(arr);
-    if (!entry) continue;
-    if (entry.len > bestLen && entry.len < n && entry.first === first && events[entry.len - 1] === entry.last
-      && hasEventPrefix(events, arr, entry.len)) {
-      bestEntry = entry;
-      bestLen = entry.len;
-    }
-  }
-  if (bestEntry) {
-    for (let i = bestEntry.len; i < n; i++) step(bestEntry.state, events[i], i);
-    const updated: AppendCacheEntry<S> = { events, len: n, first, last, state: bestEntry.state };
-    cache.byArray.set(events, updated);
-    cache.recent.unshift(new WeakRef(events));
-    if (cache.recent.length > maxRecent) cache.recent.length = maxRecent;
-    return bestEntry.state;
-  }
-  const state = init();
-  for (let i = 0; i < n; i++) step(state, events[i], i);
-  const entry: AppendCacheEntry<S> = { events, len: n, first, last, state };
-  cache.byArray.set(events, entry);
-  cache.recent.unshift(new WeakRef(events));
-  if (cache.recent.length > maxRecent) cache.recent.length = maxRecent;
-  return state;
-}
-
-const backgroundJobsCache = createWeakAppendCache<{
-  jobs: Map<string, Record<string, unknown>>;
-  out: Record<string, unknown>[];
-}>();
-
-/** The background panel merges partial job transitions in durable order. */
-export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
-  return runWeakAppendCache(
-    backgroundJobsCache,
-    events,
-    4,
-    () => ({ jobs: new Map(), out: [] }),
-    (st, { type, data }) => {
-      if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
-        st.jobs.set(data.job_id, { ...st.jobs.get(data.job_id), ...data });
-        st.out = [...st.jobs.values()].reverse();
-      }
-    },
-  ).out;
-}
-
-export function currentQuotaBuckets(usage:import("./types.ts").UsageResult) {const ids=new Set(usage.current_provider?.quota_bucket_ids??[]);return usage.quota_buckets.filter(b=>ids.has(b.quota_bucket_id));}
-function isReportedContextUsage(usage?: ContextUsage | null): boolean {
-  return usage?.source === "reported_canonical" && (usage.context_tokens ?? 0) > 0;
-}
-
-// A provisional reading can increase the meter, but only a settled reading may lower it.
-export function canApplyContextUsage(current: ContextUsage | null | undefined, incoming: ContextUsage): boolean {
-  if (incoming.source === "reported_canonical" && !isReportedContextUsage(incoming)) return false;
-  if (incoming.settled || !current || !isReportedContextUsage(current) ||
-      current.provider_id !== incoming.provider_id || current.model_id !== incoming.model_id) return true;
-  return isReportedContextUsage(incoming) && incoming.context_tokens! >= current.context_tokens!;
-}
-
-function isCanonicalUnsignedDecimal(s: string): boolean {
-  const len = s.length;
-  if (len === 0) return false;
-  if (len === 1) return s.charCodeAt(0) >= 48 && s.charCodeAt(0) <= 57;
-  if (s.charCodeAt(0) < 49 || s.charCodeAt(0) > 57) return false;
-  for (let i = 1; i < len; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 48 || c > 57) return false;
-  }
-  return true;
-}
-
-export function compareDecimal(a: string, b: string): number {
-  const sa = a || "0";
-  const sb = b || "0";
-  if (sa === sb) return 0;
-  if (isCanonicalUnsignedDecimal(sa) && isCanonicalUnsignedDecimal(sb)) {
-    if (sa.length !== sb.length) return sa.length < sb.length ? -1 : 1;
-    return sa < sb ? -1 : 1;
-  }
-  const ba = BigInt(sa);
-  const bb = BigInt(sb);
-  if (ba < bb) return -1;
-  if (ba > bb) return 1;
-  return 0;
-}
-
-/** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
-export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING", "SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
-
-const backendNoticesCache = createWeakAppendCache<{
-  fixed: string[];
-  pendingAutoHandoff: DurableEvent | undefined;
-  out: string[];
-}>();
-
-function eventFixedNotice(event: DurableEvent): string | null {
-  const data = event.data ?? {};
-  // 桥接换窗提示是给模型看的；界面只显示换窗卡片 / Bridge advice targets the model; the UI shows only the switch card.
-  if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return String(data.message ?? `Context handoff: ${data.level}`);
-  if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
-  if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return String(data.message ?? "Claude 回合内换窗未启用");
-  if (event.type === "provider.warning") {
-    if (INFO_PROVIDER_CODES.has(String(data.code ?? ""))) return null;
-    return String(data.message ?? data.code ?? "Provider warning");
-  }
-  if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
-    return data.status === "failed" && (blockerSummary(data.reason) || safetyBlockReason(data.reason)) ? null : String(data.reason ?? "Backend request failed");
-  }
-  return null;
-}
-
-/** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条 / Real warnings and failures stay visible live and on replay; normal-flow info is excluded. */
-export function backendNotices(events: DurableEvent[]): string[] {
-  return runWeakAppendCache(
-    backendNoticesCache,
-    events,
-    4,
-    () => ({ fixed: [], pendingAutoHandoff: undefined, out: [] }),
-    (st, event) => {
-      let dirty = false;
-      const notice = eventFixedNotice(event);
-      if (notice !== null) {
-        const fixed = pushNotice(st.fixed, notice);
-        dirty = fixed !== st.fixed;
-        st.fixed = fixed;
-      }
-      if (event.type === "context.bridge_auto_handoff_planned") {
-        st.pendingAutoHandoff = event;
-        dirty = true;
-      } else if (
-        st.pendingAutoHandoff &&
-        (event.type === "run.started" || event.type === "input.enqueued" ||
-          (event.type === "context.bridge_auto_handoff_cancelled" && event.run_id === st.pendingAutoHandoff.run_id))
-      ) {
-        st.pendingAutoHandoff = undefined;
-        dirty = true;
-      }
-      if (dirty) {
-        st.out = st.pendingAutoHandoff
-          ? [...st.fixed, String(st.pendingAutoHandoff.data?.message ?? "将自动换窗；5 秒内发送消息可取消。")]
-          : [...st.fixed];
-      }
-    },
-  ).out;
-}
-
-/** 活动回合的阶段说明，并入“正在思考”状态行；回合结束即消失 / Phase label for the active run, shown in the thinking status line and gone when the run ends. */
-export function runPhaseLabel(events: DurableEvent[], activeRunId: string | null): string | null {
-  if (!activeRunId) return null;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
-    if (event.run_id !== activeRunId) continue;
-    if ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user") return null;
-    if (event.type === "provider.warning" && event.data?.code === "AGY_STARTING") return "AGY 启动中 / AGY starting";
-  }
-  return null;
-}
-
-export function createEmptySession(sessionId: string, title?: string): SessionView {
-  return {
-    session_id: sessionId,
-    title: title ?? "",
-    baseline_tier: "med",
-    active_tier: "med",
-    events: [],
-    seenGseqs: {},
-    seenEventIds: {},
-    liveBlocks: {},
-    messages: [],
-    activeRunId: null,
-    lastSeq: "0",
-    pendingPermissions: [],
-    ledgerNotes: [],
-    pinnedItems: [],
-    checkpoints: [],
-  };
-}
-
-
-/**
- * 侧栏排序时间：用户最后发消息的时间；没发过消息时退回最近活跃时间。
- * 助手的流式输出不改变顺序，多个会话同时运行时不会来回跳。
- * Sidebar sort time: the user's last message, falling back to last activity, so assistant
- * streaming in several running sessions does not reshuffle the list.
- */
-export function sessionSortAtMs(s: Pick<SessionView, "lastUserAtMs" | "lastActivityAtMs"> | undefined): number | undefined {
-  return s?.lastUserAtMs ?? s?.lastActivityAtMs;
-}
-
-/** 按用户最后发消息时间倒序排列会话，同毫秒按事件 gseq 倒序 / Sort sessions by last user message descending. */
-export function sortSessions(sessions: SessionView[]): SessionView[] {
-  return [...sessions].sort((a, b) => {
-    const timeDiff = (sessionSortAtMs(b) ?? 0) - (sessionSortAtMs(a) ?? 0);
-    if (timeDiff !== 0) return timeDiff;
-    const gseqDiff = compareDecimal(b.lastEventGseq ?? "0", a.lastEventGseq ?? "0");
-    if (gseqDiff !== 0) return gseqDiff;
-    return b.session_id.localeCompare(a.session_id);
-  });
-}
-
-/** 将会话划分为主列表与已归档列表，各自按上次活跃时间倒序 / Partition active vs archived sessions. */
-export function partitionSessions(sessions: Record<string, SessionView>): {
-  active: SessionView[];
-  archived: SessionView[];
-} {
-  const all = Object.values(sessions);
-  return {
-    active: sortSessions(all.filter((s) => !s.archived)),
-    archived: sortSessions(all.filter((s) => Boolean(s.archived))),
-  };
-}
-
-/** 新建会话下拉框里的目录标签；缺失目录直接标注，不静默隐藏。 */
-export function workspaceOptionLabel(ws: { workspace_id: string; path_display: string; exists?: boolean }): string {
-  if (ws.workspace_id === "default") return "default（默认工作区）";
-  return ws.exists === false ? `${ws.path_display}（目录不存在）` : ws.path_display;
-}
-
-export function shortWorkspaceLabel(pathOrId: string): string {
-  const trimmed = pathOrId.trim().replace(/[\\/]+$/, "");
-  if (!trimmed || trimmed === "default") return "default";
-  const parts = trimmed.split(/[\\/]/).filter(Boolean);
-  return parts.at(-1) ?? trimmed;
-}
-
-export function buildCreateSessionParams(opts: {
-  mode: "existing" | "custom";
-  selectedWorkspaceId: string;
-  customWorkspacePath: string;
-  title: string;
-  defaultTitle: string;
-  baselineTier: Tier;
-  ultra?: boolean;
-}): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
-  const title = opts.title.trim() || opts.defaultTitle;
-  const route = opts.ultra ? { ultra: true } : { baseline_tier: opts.baselineTier };
-  if (opts.mode === "custom") {
-    const custom = opts.customWorkspacePath.trim();
-    if (!custom) {
-      return { ok: false, error: "请输入工作目录路径" };
-    }
-    return {
-      ok: true,
-      params: {
-        workspace_id: custom,
-        workspace_path: custom,
-        title,
-        ...route,
-        policy_id: "default",
-      },
-    };
-  }
-  const wsId = opts.selectedWorkspaceId.trim() || "default";
-  return {
-    ok: true,
-    params: {
-      workspace_id: wsId,
-      title,
-      ...route,
-      policy_id: "default",
-    },
-  };
-}
-
-
-export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
-  return {
-    "agy:gemini": {
-      quota_bucket_id: "agy:gemini",
-      provider_id: "agy",
-      label: "agy:gemini",
-      windows: [],
-    },
-    "claude:weekly": {
-      quota_bucket_id: "claude:weekly",
-      provider_id: "claude",
-      label: "Claude",
-      windows: [],
-    },
-  };
-}
-
-export function createInitialState(): AppState {
-  return {
-    connection: {
-      status: "disconnected",
-      serverInstanceId: null,
-      logEpoch: null,
-      device: null,
-      advertisedMethods: [],
-      unsupportedMethods: {},
-      lastError: null,
-    },
-    sessions: {},
-    workspaces: [{ workspace_id: "default", path_display: "default" }],
-    activeSessionId: null,
-    quotaBuckets: createDefaultQuotaBuckets(),
-    cacheTtlRemainingMs: null,
-    cacheTtlObservedAtMs: null,
-    tiers: [],
-    availableModels: [],
-    features: { ...PRESET_FEATURES.ultra_saver },
-    activePreset: "ultra_saver",
-    notices: [],
-  };
 }
 
 export type StateAction =
