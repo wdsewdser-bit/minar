@@ -3,7 +3,7 @@ import {toolEventsForMessage} from "../src/toolTimeline.ts";
 import type {DurableEvent} from "../src/types.ts";
 /** 去掉标签后的可见文本，断言不依赖具体 DOM 结构 / Visible text without tags. */
 const text=(html:string)=>html.replace(/<!--.*?-->/g,"").replace(/<[^>]+>/g," ").replace(/\s+/g," ");
-const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true},appType:"custom"});after(()=>vite.close());const {ToolActivity,toolActivity}=await vite.ssrLoadModule("/src/ToolActivity.tsx");
+const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true,ws:false,watch:null},optimizeDeps:{noDiscovery:true},appType:"custom"});after(()=>vite.close());const {ToolActivity,toolActivity}=await vite.ssrLoadModule("/src/ToolActivity.tsx");
 test("native bridge tool lifecycle produces one safe card with output, also on replay",()=>{const events=[{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"running",rationale:"中文命令"}},{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"completed",output:"中文输出<script>bad</script>"}}];assert.equal(toolActivity(events).length,1);const html=renderToString(()=>ToolActivity({events}));assert.match(html,/bash/);assert.match(html,/中文输出/);assert.match(html,/完成/);assert(!html.includes("<script>"));assert.match(html,/中文命令/);});
 test("subagent card renders tier, model, automatic tag and separated trigger vs failure reason",()=>{
   const events=[

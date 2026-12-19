@@ -5,12 +5,13 @@ import solidPlugin from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
 
 const vite = await createServer({
+  configFile: false,
   root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
   appType: "custom",
   plugins: [solidPlugin({ ssr: true })],
   ssr: { noExternal: true },
   optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false },
+  server: { middlewareMode: true, ws: false, watch: null },
 });
 
 test.after(async () => { await vite.close(); });
@@ -156,44 +157,46 @@ test("sendComposerDraft sends distinct command.id per call even if in-flight wit
     }
   }
   const client = new HarnessRpcClient({ url: "ws://127.0.0.1:0/rpc", WebSocketImpl: FakeWs as any, requestTimeoutMs: 30 });
-  await client.connect();
+  try {
+    await client.connect();
 
-  let cleared = 0;
-  const p1 = sendComposerDraft(client, { session_id: "s1", expected_seq: "1", text: "hello", delivery: "queue" }, () => { cleared++; });
-  const p2 = sendComposerDraft(client, { session_id: "s1", expected_seq: "1", text: "hello", delivery: "queue" }, () => { cleared++; });
+    let cleared = 0;
+    const p1 = sendComposerDraft(client, { session_id: "s1", expected_seq: "1", text: "hello", delivery: "queue" }, () => { cleared++; });
+    const p2 = sendComposerDraft(client, { session_id: "s1", expected_seq: "1", text: "hello", delivery: "queue" }, () => { cleared++; });
 
-  const turnReqs = sentFrames.map((s) => JSON.parse(s)).filter((m) => m.method === "turn.send");
-  assert.equal(turnReqs.length, 2);
-  assert.notEqual(turnReqs[0].params.command.id, turnReqs[1].params.command.id);
+    const turnReqs = sentFrames.map((s) => JSON.parse(s)).filter((m) => m.method === "turn.send");
+    assert.equal(turnReqs.length, 2);
+    assert.notEqual(turnReqs[0].params.command.id, turnReqs[1].params.command.id);
 
-  for (const req of turnReqs) {
-    onMsg?.({ data: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { input_id: req.id, seq: "2", status: "queued" } }) });
+    for (const req of turnReqs) {
+      onMsg?.({ data: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { input_id: req.id, seq: "2", status: "queued" } }) });
+    }
+    await Promise.all([p1, p2]);
+    assert.equal(cleared, 2);
+
+    await assert.rejects(
+      Promise.race([
+        sendComposerDraft(client, { session_id: "s1", expected_seq: "2", text: "lost receipt", delivery: "queue" }, () => { cleared++; }, "retry-test", { maxMs: 80 }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("test guard: RPC had no deadline")), 250)),
+      ]),
+      { name: "RpcUnconfirmedError" },
+    );
+    const lost = JSON.parse(sentFrames.at(-1)!);
+    onMsg?.({ data: JSON.stringify({ id: lost.id, result: { seq: "3" } }) });
+    assert.equal(cleared, 2, "late reply must not clear the draft");
+    const retry = sendComposerDraft(client, { session_id: "s1", expected_seq: "2", text: "lost receipt", delivery: "queue" }, () => { cleared++; }, "retry-test", { maxMs: 80 });
+    const retried = JSON.parse(sentFrames.at(-1)!);
+    assert.notEqual(retried.id, lost.id);
+    assert.equal(retried.params.command.id, lost.params.command.id);
+    assert.equal(retried.params.expected_seq, lost.params.expected_seq);
+    onMsg?.({ data: JSON.stringify({ id: retried.id, result: { seq: "3" } }) });
+    await retry;
+    assert.equal(cleared, 3);
+  } finally {
+    client.disconnect();
   }
-  await Promise.all([p1, p2]);
-  assert.equal(cleared, 2);
-
   await assert.rejects(
-    Promise.race([
-      sendComposerDraft(client, { session_id: "s1", expected_seq: "2", text: "lost receipt", delivery: "queue" }, () => { cleared++; }, "retry-test"),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("test guard: RPC had no deadline")), 250)),
-    ]),
-    { name: "RpcUnconfirmedError" },
-  );
-  const lost = JSON.parse(sentFrames.at(-1)!);
-  onMsg?.({ data: JSON.stringify({ id: lost.id, result: { seq: "3" } }) });
-  assert.equal(cleared, 2, "late reply must not clear the draft");
-  const retry = sendComposerDraft(client, { session_id: "s1", expected_seq: "2", text: "lost receipt", delivery: "queue" }, () => { cleared++; }, "retry-test");
-  const retried = JSON.parse(sentFrames.at(-1)!);
-  assert.notEqual(retried.id, lost.id);
-  assert.equal(retried.params.command.id, lost.params.command.id);
-  assert.equal(retried.params.expected_seq, lost.params.expected_seq);
-  onMsg?.({ data: JSON.stringify({ id: retried.id, result: { seq: "3" } }) });
-  await retry;
-  assert.equal(cleared, 3);
-
-  client.disconnect();
-  await assert.rejects(
-    sendComposerDraft(client, { session_id: "s1", expected_seq: "2", text: "after disconnect", delivery: "queue" }, () => {}),
+    sendComposerDraft(client, { session_id: "s1", expected_seq: "2", text: "after disconnect", delivery: "queue" }, () => {}, undefined, { maxMs: 80 }),
     /WebSocket is not open/,
   );
 });

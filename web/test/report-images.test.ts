@@ -7,7 +7,7 @@ import { turnFlow } from "../src/turnCore.ts";
 import { buildChildSessionView, latestChildReport, mergeSubagentItems } from "../src/subagentCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
-const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true }, appType: "custom" });
+const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true }, appType: "custom" });
 after(() => vite.close());
 const { ReportLine, ToolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
 

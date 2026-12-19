@@ -7,7 +7,7 @@ pub mod settings;
 pub mod tui;
 use chat::chat;
 use harness_server::replay::Cursor;
-use harness_types::events::{LiveBlock, LiveBlockDelta};
+use harness_types::events::{LiveBlock, LiveBlockDelta, LiveFieldChange};
 use rpc::Rpc;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -539,6 +539,14 @@ impl Output {
 #[derive(Default)]
 struct LiveBlocks(HashMap<String, LiveBlock>);
 
+struct AppliedDelta<'a> {
+    block: &'a LiveBlock,
+    prev_text_len: usize,
+    prev_reasoning_len: usize,
+    text_replaced: bool,
+    reasoning_replaced: bool,
+}
+
 impl LiveBlocks {
     fn snapshot(&mut self, params: &Value) -> Option<&LiveBlock> {
         let block = LiveBlock::deserialize(params).ok()?;
@@ -547,9 +555,23 @@ impl LiveBlocks {
     }
 
     fn delta(&mut self, params: &Value) -> Option<&LiveBlock> {
+        self.delta_applied(params).map(|a| a.block)
+    }
+
+    fn delta_applied(&mut self, params: &Value) -> Option<AppliedDelta<'_>> {
         let delta = LiveBlockDelta::deserialize(params).ok()?;
         let block = self.0.get_mut(&delta.message_id)?;
-        block.apply_delta(delta).then_some(block)
+        let prev_text_len = block.text.len();
+        let prev_reasoning_len = block.reasoning.len();
+        let text_replaced = matches!(delta.text, Some(LiveFieldChange::Replace(_)));
+        let reasoning_replaced = matches!(delta.reasoning, Some(LiveFieldChange::Replace(_)));
+        block.apply_delta(delta).then_some(AppliedDelta {
+            block,
+            prev_text_len,
+            prev_reasoning_len,
+            text_replaced,
+            reasoning_replaced,
+        })
     }
 
     fn retire(&mut self, id: &str) {
@@ -557,16 +579,41 @@ impl LiveBlocks {
     }
 }
 
-async fn full_message(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> {
+async fn full_message(rpc: &Rpc, sid: &str, data: &Value) -> Result<String> {
     read_full_message(rpc, sid, data, None).await
 }
 
-async fn full_reasoning(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> {
+#[cfg(test)]
+async fn full_reasoning(rpc: &Rpc, sid: &str, data: &Value) -> Result<String> {
     read_message_field(rpc, sid, data, None, Some("reasoning")).await
 }
 
+async fn read_message_field_with_client(
+    client: &rpc::RpcClient,
+    sid: &str,
+    message_id: &str,
+    field: Option<&str>,
+) -> Result<String> {
+    let mut text = String::new();
+    let mut offset = 0;
+    loop {
+        let mut params =
+            json!({"session_id":sid,"message_id":message_id,"offset":offset,"limit":32768});
+        if let Some(field) = field {
+            params["field"] = json!(field);
+        }
+        let page = client.call("message.content", params).await?;
+        text.push_str(&string(&page, "text"));
+        match page["next_offset"].as_u64() {
+            Some(next) if next > offset => offset = next,
+            None => return Ok(text),
+            _ => return Err(Error::client("Invalid message pagination")),
+        }
+    }
+}
+
 async fn read_full_message(
-    rpc: &mut Rpc,
+    rpc: &Rpc,
     sid: &str,
     data: &Value,
     endpoint: Option<&RunEndpoint<'_>>,
@@ -578,7 +625,7 @@ async fn read_full_message(
 }
 
 async fn read_message_field(
-    rpc: &mut Rpc,
+    rpc: &Rpc,
     sid: &str,
     data: &Value,
     endpoint: Option<&RunEndpoint<'_>>,
@@ -630,19 +677,19 @@ async fn retry_transport<T>(mut attempt: impl AsyncFnMut() -> Result<T>) -> Resu
 }
 
 impl RunEndpoint<'_> {
-    async fn call(&self, rpc: &mut Rpc, method: &str, params: Value) -> Result<Value> {
+    async fn call(&self, rpc: &Rpc, method: &str, params: Value) -> Result<Value> {
         match rpc.call(method, params.clone()).await {
             Err(e) if e.kind == ErrorKind::Transport => {}
             result => return result,
         }
         // Use an unsubscribed socket for the reply, so replay traffic cannot
         // fill the notification queue while we are waiting on this command.
-        self.reconnect(async |mut replacement| {
+        self.reconnect(async |replacement| {
             replacement.call(method, params.clone()).await
         }).await
     }
 
-    async fn mutate(&self, rpc: &mut Rpc, method: &str, mut params: Value) -> Result<Value> {
+    async fn mutate(&self, rpc: &Rpc, method: &str, mut params: Value) -> Result<Value> {
         // Retries carry the same envelope; in particular turn.send must not enqueue twice.
         Rpc::add_command(&mut params)?;
         self.call(rpc, method, params).await
@@ -666,7 +713,7 @@ impl RunEndpoint<'_> {
 
     async fn resubscribe(&self, rpc: &mut Rpc, sid: &str, cursor: &mut Cursor) -> Result<()> {
         eprintln!("Run subscription disconnected; reconnecting (Ctrl+C exits while waiting).");
-        *rpc = self.reconnect(async |mut replacement| {
+        *rpc = self.reconnect(async |replacement| {
             match replacement.start_subscription(sid, Some(cursor)).await {
                 Ok(_) => {}
                 Err(e) if matches!(e.kind, ErrorKind::Rpc(-32011 | -32012 | -32013)) => {
@@ -983,6 +1030,57 @@ fn parse_features_map(features: &[String], features_json: Option<&str>) -> Resul
     }
     Ok(Some(Value::Object(map)))
 }
+/// Build a manual `auto_tier_selection` patch without silently downgrading tier/effort to `low`.
+fn build_no_auto_tier_selection(
+    tier: Option<&str>,
+    effort: Option<&str>,
+    current: Option<&Value>,
+) -> Value {
+    let summary = current.map(|c| &c["summary"]);
+    let resolved_tier = tier
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            summary
+                .and_then(|s| s["baseline_tier"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            summary
+                .and_then(|s| s["auto_tier_selection"]["baseline_tier"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            current
+                .and_then(|c| c["auto_tier_selection"]["baseline_tier"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("med");
+    let resolved_effort = effort
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            summary
+                .and_then(|s| s["thinking"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            summary
+                .and_then(|s| s["auto_tier_selection"]["baseline_effort"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            current
+                .and_then(|c| c["auto_tier_selection"]["baseline_effort"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("medium");
+    json!({
+        "tier_auto": false,
+        "effort_auto": false,
+        "baseline_tier": resolved_tier,
+        "baseline_effort": resolved_effort,
+    })
+}
+
 async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
     let sub = options.prompt.as_deref().unwrap_or("");
     let features_val = parse_features_map(&options.features, options.features_json.as_deref())?;
@@ -1016,22 +1114,33 @@ async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
                 if let Some(e) = &options.effort {
                     patch.insert("thinking".into(), json!(e));
                 }
+                let mut expected_seq = created["seq"].as_str().unwrap_or("1").to_owned();
                 if options.no_auto_tier {
+                    // When --tier or --effort is omitted, fetch the session's actual server-assigned
+                    // baseline tier and thinking effort instead of silently downgrading to `low`.
+                    let current = if options.tier.is_none() || options.effort.is_none() {
+                        let fetched = rpc.call("session.get", json!({"session_id": sid})).await?;
+                        if let Some(rev) = fetched["view_revision"].as_str() {
+                            expected_seq = rev.to_owned();
+                        }
+                        Some(fetched)
+                    } else {
+                        None
+                    };
                     patch.insert(
                         "auto_tier_selection".into(),
-                        json!({
-                            "tier_auto": false,
-                            "effort_auto": false,
-                            "baseline_tier": options.tier.as_deref().unwrap_or("low"),
-                            "baseline_effort": options.effort.as_deref().unwrap_or("low"),
-                        }),
+                        build_no_auto_tier_selection(
+                            options.tier.as_deref(),
+                            options.effort.as_deref(),
+                            current.as_ref(),
+                        ),
                     );
                 }
                 rpc.mutate(
                     "session.update",
                     json!({
                         "session_id": sid,
-                        "expected_seq": created["seq"].as_str().unwrap_or("1"),
+                        "expected_seq": expected_seq,
                         "patch": Value::Object(patch),
                     }),
                 )
@@ -1075,24 +1184,13 @@ async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
                 patch.insert("features_patch".into(), fv);
             }
             if options.no_auto_tier {
-                let cur_tier = options
-                    .tier
-                    .as_deref()
-                    .or_else(|| current["summary"]["baseline_tier"].as_str())
-                    .unwrap_or("low");
-                let cur_effort = options
-                    .effort
-                    .as_deref()
-                    .or_else(|| current["summary"]["thinking"].as_str())
-                    .unwrap_or("low");
                 patch.insert(
                     "auto_tier_selection".into(),
-                    json!({
-                        "tier_auto": false,
-                        "effort_auto": false,
-                        "baseline_tier": cur_tier,
-                        "baseline_effort": cur_effort,
-                    }),
+                    build_no_auto_tier_selection(
+                        options.tier.as_deref(),
+                        options.effort.as_deref(),
+                        Some(&current),
+                    ),
                 );
             }
             if patch.is_empty() {
@@ -1255,5 +1353,121 @@ mod tests {
         ] {
             assert!(parse("session", &args).is_err());
         }
+    }
+
+    #[test]
+    fn no_auto_tier_preserves_server_default_and_never_downgrades_to_low() {
+        let from_server = build_no_auto_tier_selection(
+            None,
+            None,
+            Some(&json!({
+                "summary": {
+                    "baseline_tier": "high",
+                    "thinking": "xhigh"
+                }
+            })),
+        );
+        assert_eq!(
+            from_server,
+            json!({
+                "tier_auto": false,
+                "effort_auto": false,
+                "baseline_tier": "high",
+                "baseline_effort": "xhigh",
+            })
+        );
+
+        let fallback = build_no_auto_tier_selection(None, None, None);
+        assert_eq!(fallback["baseline_tier"], "med");
+        assert_eq!(fallback["baseline_effort"], "medium");
+        assert_ne!(fallback["baseline_tier"], "low");
+
+        let explicit = build_no_auto_tier_selection(
+            Some("high"),
+            None,
+            Some(&json!({"summary": {"baseline_tier": "med", "thinking": "high"}})),
+        );
+        assert_eq!(explicit["baseline_tier"], "high");
+        assert_eq!(explicit["baseline_effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn session_create_no_auto_tier_preserves_server_assigned_tier_and_effort() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::{
+            handshake::server::{Request, Response},
+            Message,
+        };
+
+        let updates: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let updates_srv = updates.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &Request, mut resp: Response| {
+                    resp.headers_mut()
+                        .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            while let Some(Ok(Message::Text(raw))) = rx.next().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":1,"log_epoch":"ep1"}}),
+                    "session.create" => json!({"jsonrpc":"2.0","id":id,"result":{"session_id":"ses_new","seq":"1"}}),
+                    "session.get" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "view_revision": "1",
+                            "summary": {
+                                "session_id": "ses_new",
+                                "baseline_tier": "high",
+                                "thinking": "high"
+                            }
+                        }
+                    }),
+                    "session.update" => {
+                        updates_srv.lock().unwrap().push(req["params"].clone());
+                        json!({"jsonrpc":"2.0","id":id,"result":{"seq":"2"}})
+                    }
+                    _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                };
+                sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+            }
+        });
+
+        let mut rpc = Rpc::connect(&format!("http://{addr}"), "tok").await.unwrap();
+        let opts = parse("session", &["create", "--no-auto-tier"]).unwrap();
+        let code = execute_session(opts, &mut rpc).await.unwrap();
+        assert_eq!(code, 0);
+
+        let recorded = updates.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        let patch = &recorded[0]["patch"];
+        assert!(
+            patch.get("baseline_tier").is_none(),
+            "must not overwrite baseline_tier when --tier was omitted: {patch}"
+        );
+        assert_eq!(
+            patch["auto_tier_selection"],
+            json!({
+                "tier_auto": false,
+                "effort_auto": false,
+                "baseline_tier": "high",
+                "baseline_effort": "high"
+            })
+        );
+        drop(rpc);
+        server.abort();
     }
 }

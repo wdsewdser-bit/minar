@@ -12,7 +12,7 @@ import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
 import { callInBackground, callRunEnded, getSessionTimelineProjection, layoutTurnEvents, orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
-const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true }, appType: "custom" });
+const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true }, appType: "custom" });
 after(() => vite.close());
 const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
 const { SubagentButtons } = await vite.ssrLoadModule("/src/SubagentButton.tsx");

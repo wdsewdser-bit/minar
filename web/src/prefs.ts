@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 
 /** 界面偏好：主题与语言，存在本机浏览器 / UI preferences persisted in localStorage. */
-export type ThemePref = "dark" | "light" | "system";
+export type ThemePref = "dark" | "light" | "charcoal" | "system";
 export type LangPref = "zh" | "en";
 
 const THEME_KEY = "harness.theme";
@@ -11,6 +11,8 @@ const TIME_KEY = "harness.messageTime";
 const ACCENT_KEY = "harness.accent";
 const SIDEBAR_KEY = "harness.sidebarCollapsed";
 const GROUP_KEY = "harness.sessionGroup";
+const INSPECTOR_OPEN_KEY = "harness.inspectorOpen";
+const INSPECTOR_TAB_KEY = "harness.inspectorTab";
 
 /** 强调色预设；青为默认 / Accent presets; teal is the default. */
 export type AccentPref = "teal" | "indigo" | "terra" | "graphite";
@@ -38,14 +40,27 @@ function readBoolPref(key: string, fallback: boolean): boolean {
   }
 }
 
-const [themePref, setThemeSignal] = createSignal<ThemePref>(readPref(THEME_KEY, ["dark", "light", "system"] as const, "dark"));
+const [themePref, setThemeSignal] = createSignal<ThemePref>(readPref(THEME_KEY, ["dark", "light", "charcoal", "system"] as const, "dark"));
 const [langPref, setLangSignal] = createSignal<LangPref>(readPref(LANG_KEY, ["zh", "en"] as const, "zh"));
 const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
 const [showTimePref, setShowTimeSignal] = createSignal<boolean>(readBoolPref(TIME_KEY, true));
 const [accentPref, setAccentSignal] = createSignal<AccentPref>(readPref(ACCENT_KEY, ["teal", "indigo", "terra", "graphite"] as const, "teal"));
 const [sidebarCollapsed, setSidebarSignal] = createSignal<boolean>(readBoolPref(SIDEBAR_KEY, false));
 const [sessionGroupPref, setGroupSignal] = createSignal<SessionGroupPref>(readPref(GROUP_KEY, ["time", "project"] as const, "time"));
-export { themePref, langPref, notifyPref, showTimePref, accentPref, sidebarCollapsed, sessionGroupPref };
+const [inspectorOpenPref, setInspectorOpenSignal] = createSignal<boolean>(readBoolPref(INSPECTOR_OPEN_KEY, true));
+export type InspectorTabId = "diff" | "context" | "jobs" | "ledger" | "auto";
+const [inspectorTabPref, setInspectorTabSignal] = createSignal<InspectorTabId>(readPref(INSPECTOR_TAB_KEY, ["diff", "context", "jobs", "ledger", "auto"] as const, "diff"));
+export { themePref, langPref, notifyPref, showTimePref, accentPref, sidebarCollapsed, sessionGroupPref, inspectorOpenPref, inspectorTabPref };
+
+export function setInspectorOpenPref(open: boolean): void {
+  setInspectorOpenSignal(open);
+  try { globalThis.localStorage?.setItem(INSPECTOR_OPEN_KEY, open ? "true" : "false"); } catch { /* ignore */ }
+}
+
+export function setInspectorTabPref(tab: InspectorTabId): void {
+  setInspectorTabSignal(tab);
+  try { globalThis.localStorage?.setItem(INSPECTOR_TAB_KEY, tab); } catch { /* ignore */ }
+}
 
 export function setAccentPref(accent: AccentPref): void {
   setAccentSignal(accent);
@@ -70,7 +85,7 @@ export function setShowTimePref(enabled: boolean): void {
 }
 
 /** 跟随系统时按 prefers-color-scheme 取值 / Resolve "system" to the OS colour scheme. */
-export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "light" {
+export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "light" | "charcoal" {
   if (pref === "system") return prefersLight ? "light" : "dark";
   return pref;
 }

@@ -6,12 +6,15 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Mutex as AsyncMutex},
     task::JoinHandle,
 };
 use tokio_tungstenite::{
@@ -21,14 +24,85 @@ use tokio_tungstenite::{
 };
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+
+struct PendingGuard {
+    pending: Pending,
+    id: u64,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// Cloneable request handle sharing the underlying WebSocket sink and response map.
+/// Allows concurrent RPC calls (e.g. parallel settings reads, non-blocking TUI hydration).
+#[derive(Clone)]
+pub struct RpcClient {
+    sink: Arc<AsyncMutex<futures_util::stream::SplitSink<Socket, Message>>>,
+    pending: Pending,
+    next_id: Arc<AtomicU64>,
+}
+
+impl RpcClient {
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let _guard = PendingGuard {
+            pending: self.pending.clone(),
+            id,
+        };
+        let frame = Message::Text(
+            json!({"jsonrpc":"2.0","id":id.to_string(),"method":method,"params":params})
+                .to_string()
+                .into(),
+        );
+        {
+            let mut sink = self.sink.lock().await;
+            sink.send(frame)
+                .await
+                .map_err(|_| Error::transport("RPC connection closed"))?;
+        }
+        tokio::time::timeout(Duration::from_secs(30), rx)
+            .await
+            .map_err(|_| Error::transport("RPC timed out; command outcome may be unknown"))?
+            .map_err(|_| Error::transport("RPC connection closed"))?
+    }
+}
+
+pub(super) fn parse_rpc_error(error: &Value) -> Error {
+    let code = error["code"].as_i64().unwrap_or(0);
+    let message = error["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let code_name = error["data"]["code_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail = match (code_name, message) {
+        (Some(name), Some(msg)) if name != msg => format!("RPC error {name}: {msg} (code {code})"),
+        (Some(name), _) => format!("RPC error {name} (code {code})"),
+        (None, Some(msg)) => format!("RPC error {msg} (code {code})"),
+        (None, None) => {
+            format!("RPC rejected (code {code}); check permissions, session and configuration")
+        }
+    };
+    Error {
+        kind: ErrorKind::Rpc(code),
+        ..Error::client(detail)
+    }
+}
+
 pub struct Rpc {
     url: String,
     token: String,
-    sink: futures_util::stream::SplitSink<Socket, Message>,
-    pending: Pending,
+    client: RpcClient,
     pub events: mpsc::Receiver<Value>,
     reader: JoinHandle<()>,
-    next_id: u64,
     pub log_epoch: String,
 }
 impl Drop for Rpc {
@@ -93,9 +167,10 @@ impl Rpc {
                         if let Some(id) = value["id"].as_str().and_then(|id| id.parse::<u64>().ok())
                         {
                             if let Some(reply) = reader_pending.lock().unwrap().remove(&id) {
-                                let result = if value.get("error").is_some() {
-                                    let code = value["error"]["code"].as_i64().unwrap_or(0);
-                                    Err(Error { kind: ErrorKind::Rpc(code), ..Error::client(format!("RPC rejected (code {code}); check permissions, session and configuration")) })
+                                let result = if let Some(error) =
+                                    value.get("error").filter(|e| !e.is_null())
+                                {
+                                    Err(parse_rpc_error(error))
                                 } else {
                                     Ok(value["result"].clone())
                                 };
@@ -112,46 +187,30 @@ impl Rpc {
             // Channel closure is an explicit failure, never a successful truncated run.
             reader_pending.lock().unwrap().clear();
         });
+        let client = RpcClient {
+            sink: Arc::new(AsyncMutex::new(sink)),
+            pending,
+            next_id: Arc::new(AtomicU64::new(0)),
+        };
         let mut rpc = Self {
             url: url.to_owned(),
             token: token.to_owned(),
-            sink,
-            pending,
+            client,
             events,
             reader,
-            next_id: 0,
             log_epoch: String::new(),
         };
         let initialized = rpc.call("initialize", json!({"client":{"name":"CLI","version":env!("CARGO_PKG_VERSION")},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":["ephemeral_blocks_v1",LIVE_BLOCK_DELTA_V1],"client_instance_id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?})).await?;
         rpc.log_epoch = super::string(&initialized, "log_epoch");
         Ok(rpc)
     }
-    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        let result = async {
-            self.sink
-                .send(Message::Text(
-                    json!({"jsonrpc":"2.0","id":id.to_string(),"method":method,"params":params})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .map_err(|_| Error::transport("RPC connection closed"))?;
-            tokio::time::timeout(Duration::from_secs(30), rx)
-                .await
-                .map_err(|_| {
-                    Error::transport("RPC timed out; command outcome may be unknown")
-                })?
-                .map_err(|_| Error::transport("RPC connection closed"))?
-        }
-        .await;
-        self.pending.lock().unwrap().remove(&id);
-        result
+    pub fn client(&self) -> RpcClient {
+        self.client.clone()
     }
-    pub async fn mutate(&mut self, method: &str, mut params: Value) -> Result<Value> {
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.client.call(method, params).await
+    }
+    pub async fn mutate(&self, method: &str, mut params: Value) -> Result<Value> {
         Self::add_command(&mut params)?;
         self.call(method, params).await
     }
@@ -159,7 +218,7 @@ impl Rpc {
         params["command"] = json!({"id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?,"created_at_ms":harness_server::auth::now_ms()});
         Ok(())
     }
-    pub async fn start_subscription(&mut self, session: &str, cursor: Option<&Cursor>) -> Result<Value> {
+    pub async fn start_subscription(&self, session: &str, cursor: Option<&Cursor>) -> Result<Value> {
         self.call(
             "event.subscribe",
             json!({"session_ids":[session],"include_global":false,"mode":if cursor.is_some() { "resume" } else { "baseline" },"cursor":cursor}),
@@ -185,5 +244,97 @@ impl Rpc {
                 return Ok((cursor, live_blocks));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    #[test]
+    fn parse_rpc_error_surfaces_code_name_and_message() {
+        let same = parse_rpc_error(&json!({
+            "code": -32006,
+            "message": "SESSION_BUSY",
+            "data": {"code_name": "SESSION_BUSY"}
+        }));
+        assert_eq!(same.kind, ErrorKind::Rpc(-32006));
+        assert_eq!(same.message, "RPC error SESSION_BUSY (code -32006)");
+
+        let distinct = parse_rpc_error(&json!({
+            "code": -32005,
+            "message": "Expected seq 4 but stream is at 5",
+            "data": {"code_name": "REVISION_CONFLICT"}
+        }));
+        assert_eq!(distinct.kind, ErrorKind::Rpc(-32005));
+        assert!(distinct.message.contains("REVISION_CONFLICT"), "{}", distinct.message);
+        assert!(
+            distinct.message.contains("Expected seq 4 but stream is at 5"),
+            "{}",
+            distinct.message
+        );
+        assert!(distinct.message.contains("-32005"), "{}", distinct.message);
+
+        let message_only = parse_rpc_error(&json!({
+            "code": -32000,
+            "message": "permission denied for workspace"
+        }));
+        assert_eq!(message_only.kind, ErrorKind::Rpc(-32000));
+        assert!(
+            message_only.message.contains("permission denied for workspace"),
+            "{}",
+            message_only.message
+        );
+
+        let fallback = parse_rpc_error(&json!({"code": -32099}));
+        assert_eq!(fallback.kind, ErrorKind::Rpc(-32099));
+        assert!(fallback.message.contains("-32099"), "{}", fallback.message);
+    }
+
+    #[tokio::test]
+    async fn live_rpc_surfaces_server_error_message_and_code_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &Request, mut resp: Response| {
+                    resp.headers_mut()
+                        .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            while let Some(Ok(Message::Text(raw))) = rx.next().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].clone();
+                let reply = match req["method"].as_str().unwrap_or("") {
+                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":1,"log_epoch":"ep1"}}),
+                    "session.update" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32005,
+                            "message": "Stale revision",
+                            "data": {"code_name": "REVISION_CONFLICT"}
+                        }
+                    }),
+                    _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                };
+                sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+            }
+        });
+
+        let rpc = Rpc::connect(&format!("http://{addr}"), "tok").await.unwrap();
+        let err = rpc.call("session.update", json!({})).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Rpc(-32005));
+        assert!(err.message.contains("REVISION_CONFLICT"), "{}", err.message);
+        assert!(err.message.contains("Stale revision"), "{}", err.message);
+        drop(rpc);
+        server.abort();
     }
 }

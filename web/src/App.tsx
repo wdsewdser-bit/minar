@@ -4,6 +4,12 @@ import { createContentReaders } from "./appContent.ts";
 import { createRevert } from "./appRevert.tsx";
 import { createLedgerReader } from "./appLedger.ts";
 import { createApprovalBadge } from "./appApproval.ts";
+import { createInspectorData } from "./appInspectorData.ts";
+import { CreateSessionDialog, DeleteSessionDialog, RenameSessionDialog } from "./AppDialogs.tsx";
+import { CommandPalette } from "./CommandPalette.tsx";
+import { WorkbenchInspector } from "./WorkbenchInspector.tsx";
+import { forkSessionRpc, supportsRpcMethod } from "./workbenchRpc.ts";
+import type { CommandPaletteItem, WorkbenchTab } from "./workbenchTypes.ts";
 import { createLogMemo } from "./state.tsx";
 import { visibleClock, visibleTimer } from "./visibility.ts";
 import { backgroundJobsFromEvents } from "./stateCore.ts";
@@ -37,9 +43,9 @@ import { MessageList } from "./Messages.tsx";
 import { HistorySearchDialog } from "./HistorySearch.tsx";
 import type { HistorySearchHit } from "./historySearchCore.ts";
 import { ChildSessionOpener, SubagentLive, ToolContentReader, type SubagentLiveInfo } from "./ToolActivity.tsx";
-import { SubagentDetail, SubagentList, SubagentListStatus, TeamCards, type ListMemory } from "./SubagentPanel.tsx";
-import { SidePanel, createDocked } from "./SidePanel.tsx";
-import { backLabel, createPanelNav, panelTab, panelTop, type PanelStack } from "./panelNav.ts";
+import { SubagentDetail, SubagentList, TeamCards, type ListMemory } from "./SubagentPanel.tsx";
+import { createDocked } from "./SidePanel.tsx";
+import { createPanelNav, panelTab, panelTop, type PanelStack } from "./panelNav.ts";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextMeter, PermissionTag, QuotaExpiry, SessionControls, policyLabel } from "./Composer.tsx";
@@ -48,10 +54,10 @@ import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { FirstSession } from "./firstSessionCore.ts";
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
-import { applyTheme, notifyPref, setSidebarCollapsed, sidebarCollapsed, zhOnly, zhReason } from "./prefs.ts";
+import { applyTheme, inspectorOpenPref, inspectorTabPref, notifyPref, setInspectorOpenPref, setInspectorTabPref, setSidebarCollapsed, setThemePref, sidebarCollapsed, zhOnly, zhReason } from "./prefs.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
 import { type SessionFilter } from "./uiCore.ts";
-import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
+import { Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
 import type { AutoMakefunSettings, ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TimelineMessage, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
 import {
@@ -69,6 +75,7 @@ import {
   SESSION_DIRECTORY_LIMIT,
   RpcError,
   RpcUnconfirmedError,
+  isTransientDisconnectError,
   type ComposerSendParams,
   bootstrapSessionSubscription,
   refreshProviderCatalog,
@@ -142,6 +149,9 @@ export function App() {
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
   const [settingsDirty, setSettingsDirty] = createSignal(false);
+  const [cmdOpen, setCmdOpen] = createSignal(false);
+  const [composerFocused, setComposerFocused] = createSignal(false);
+  const [forking, setForking] = createSignal(false);
   /** 进入设置的某个分区 / Open a settings section. */
   const openSettings = (section: SettingsSection = settingsSection()) => { setSettingsSection(section); setView("settings"); setSheet(null); };
   /** 离开设置前确认未保存改动 / Confirm before leaving settings with unsaved drafts. */
@@ -221,9 +231,14 @@ export function App() {
   // 右侧面板（账本 / 子代理列表 / 子代理详情）：导航栈与浏览器历史同步 / Side panel stack mirrored into browser history.
   const [panelStack, setPanelStack] = createSignal<PanelStack>([]);
   const panelView = createMemo(() => panelTop(panelStack()));
-  const ledgerOpen = () => panelView()?.kind === "ledger";
-  const subagentListOpen = () => panelView()?.kind === "agents";
-  const teamBoardOpen = () => view() === "chat" && panelTab(panelView()) === "team";
+  const openInspectorTab = (tab: WorkbenchTab) => {
+    setInspectorTabPref(tab);
+    setInspectorOpenPref(true);
+    if (tab !== "jobs" && panelView()?.kind === "agent") panelNav.close();
+  };
+  const ledgerOpen = () => panelView()?.kind === "ledger" || (inspectorOpenPref() && inspectorTabPref() === "ledger");
+  const subagentListOpen = () => panelView()?.kind === "agents" || (inspectorOpenPref() && inspectorTabPref() === "jobs" && panelView()?.kind !== "agent");
+  const teamBoardOpen = () => view() === "chat" && (panelTab(panelView()) === "team" || (inspectorOpenPref() && inspectorTabPref() === "jobs"));
   const boardPanelOpen = () => subagentListOpen() || teamBoardOpen();
   const docked = createDocked();
   const listMemory: ListMemory = { sessionId: "", scrollTop: 0 };
@@ -278,11 +293,9 @@ export function App() {
       e.preventDefault();
       if (key === "o") { if (view() === "chat" && ready()) openCreateModal(); return; }
       if (key === "b") { setSidebarCollapsed(!sidebarCollapsed()); return; }
+      if (key === "k") { setCmdOpen((v) => !v); return; }
       if (view() !== "chat") return;
-      if (key === "j") { if (panelView()) panelNav.close(); else panelNav.open(subagentCount() > 0 ? { kind: "agents" } : { kind: "ledger" }); return; }
-      const focusSearch = () => document.querySelector<HTMLInputElement>("[data-session-search]")?.focus();
-      if (matchMedia("(max-width: 767px)").matches) setSheet("sessions"); else if (sidebarCollapsed()) setSidebarCollapsed(false);
-      queueMicrotask(focusSearch);
+      if (key === "j") { setInspectorOpenPref(!inspectorOpenPref()); return; }
     };
     window.addEventListener("keydown", onShortcut);
     onCleanup(() => window.removeEventListener("keydown", onShortcut));
@@ -328,6 +341,7 @@ export function App() {
 
   const [submittingPermissions, setSubmittingPermissions] = createSignal<Record<string, boolean>>({});
   const [nowMs, setNowMs] = createSignal(Date.now());
+  const [sidebarNowMs, setSidebarNowMs] = createSignal(Date.now());
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
   const [creating,setCreating]=createSignal(false);
   const [createModalOpen, setCreateModalOpen] = createSignal(false);
@@ -425,6 +439,17 @@ export function App() {
     onCleanup(() => { disposed = true; stop(); });
   });
   const [recoveryPaused, setRecoveryPaused] = createSignal(false);
+  const purgeSessionCaches = (sid: string) => {
+    setSubagentsBySession((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setTeamBoards((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setSubagentCountsBySession((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setSubagentListErrors((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setTurnQuotaBySession((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setSessionChoices((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setSendingSince((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setUnconfirmedSends((prev) => { if (!prev.has(sid)) return prev; const next = new Map(prev); next.delete(sid); return next; });
+  };
+
   const client = new HarnessRpcClient({
     url: typeof window !== "undefined" ? wsUrl() : "ws://127.0.0.1:8787/rpc",
     onStatusChange: (status, detail) => {
@@ -432,6 +457,7 @@ export function App() {
       dispatch({ type: "connection.status", status, error: detail ?? null });
       if (status === "connected") void buildVersion.check();
       else {
+        bootstrapped = false;
         buildVersion.cancel();
         setBuildReloadTarget(undefined);
         setTimelineEnabled(false);
@@ -463,7 +489,10 @@ export function App() {
       switch (note.type) {
         case "baseline.commit":
           for (const evt of note.baseline.timeline) {
-            if (evt.type === "session.deleted" && typeof evt.data.session_id === "string") composerDrafts.forget(evt.data.session_id);
+            if (evt.type === "session.deleted" && typeof evt.data.session_id === "string") {
+              composerDrafts.forget(evt.data.session_id);
+              purgeSessionCaches(evt.data.session_id);
+            }
           }
           reconcileUnconfirmedSends(note.baseline.timeline);
           dispatch({ ...note, keepHome: keepHome() });
@@ -495,7 +524,10 @@ export function App() {
               };
             } catch { /* 忽略通知创建异常 / Ignore notification constructor error. */ }
           }
-          if (note.event.type === "session.deleted" && typeof note.event.data.session_id === "string") composerDrafts.forget(note.event.data.session_id);
+          if (note.event.type === "session.deleted" && typeof note.event.data.session_id === "string") {
+            composerDrafts.forget(note.event.data.session_id);
+            purgeSessionCaches(note.event.data.session_id);
+          }
           reconcileUnconfirmedSends([note.event]);
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
@@ -721,6 +753,7 @@ export function App() {
     let usageBusy = false;
     let lastUsagePoll=0;
     onCleanup(visibleClock(() => setNowMs(Date.now()), 1000));
+    onCleanup(visibleClock(() => setSidebarNowMs(Date.now()), 30_000));
     const timer = visibleTimer(() => {
       if (client.isConnected && (usageRefreshPending() || Date.now()-lastUsagePoll>15000) && !usageBusy) {
         usageBusy = true;lastUsagePoll=Date.now();
@@ -860,6 +893,7 @@ export function App() {
     try {
       const label = isLanEntry(window.location.hostname) ? "phone" : "web-client";
       await pairConsume(codeOrKey, label, "", local);
+      bootstrapped = false;
       client.disconnect();
       if (local) openSettings("devices");
       setPairCode("");
@@ -906,6 +940,7 @@ export function App() {
     const s = authSession();
     if (!s) return;
     await logoutSession(s.csrf_token);
+    bootstrapped = false;
     client.disconnect();
     setAuthSession(null);
   };
@@ -1095,7 +1130,7 @@ export function App() {
       } catch (err) {
         if (sendOwner !== draftOwner) return;
         setSendingSince(v => { const n = { ...v }; delete n[sid]; return n; });
-        if (err instanceof RpcUnconfirmedError || (retry && !(err instanceof RpcError))) {
+        if (err instanceof RpcUnconfirmedError || isTransientDisconnectError(err) || (retry && !(err instanceof RpcError))) {
           remember(true);
           // The durable enqueue can arrive before the response packet is lost.
           // Resolve that race now instead of offering an unnecessary retry.
@@ -1288,10 +1323,24 @@ export function App() {
   }
 
   createEffect(on(() => boardPanelOpen() && ready() && state().activeSessionId, (sid) => { if (sid) void loadSubagentList(); }));
-  const openSubagentList = () => panelNav.open({ kind: "agents" });
-  const toggleSubagentList = () => (subagentListOpen() ? panelNav.close() : openSubagentList());
-  const toggleLedger = () => (ledgerOpen() ? panelNav.close() : panelNav.open({ kind: "ledger" }));
-  const openSubagent = (childId: string) => panelNav.open({ kind: "agent", childId, parentId: state().activeSessionId ?? undefined });
+  const openSubagentList = () => {
+    setInspectorTabPref("jobs");
+    setInspectorOpenPref(true);
+    if (panelView()?.kind === "agent") panelNav.close();
+  };
+  const toggleSubagentList = () => {
+    if (inspectorOpenPref() && inspectorTabPref() === "jobs" && panelView()?.kind !== "agent") setInspectorOpenPref(false);
+    else openSubagentList();
+  };
+  const toggleLedger = () => {
+    if (inspectorOpenPref() && inspectorTabPref() === "ledger") setInspectorOpenPref(false);
+    else openInspectorTab("ledger");
+  };
+  const openSubagent = (childId: string) => {
+    setInspectorTabPref("jobs");
+    setInspectorOpenPref(true);
+    panelNav.open({ kind: "agent", childId, parentId: state().activeSessionId ?? undefined });
+  };
 
 
 
@@ -1488,8 +1537,12 @@ export function App() {
       );
       if (res.ok) {
         composerDrafts.forget(target.session_id);
-        client.removeSessions([target.session_id]);
+        purgeSessionCaches(target.session_id);
         dispatch({ type: "session.deleted", sessionId: target.session_id });
+        // Ensure the server receives event.subscribe([]) when deleting the last session.
+        if (!state().activeSessionId && client.isConnected) {
+          void safeRpc(() => client.setTimelineSession(null));
+        }
         setDeleteTarget(null);
         setActionFeedback("会话已永久删除");
       } else {
@@ -1739,7 +1792,55 @@ export function App() {
     return `${tier} · ${t.model_id ? shortModel(t.model_id) : "未选模型"} · 思考：${selection().effort_auto && autoConfig()?.auto_tier ? "自动" : thinkingLabel(t.default_thinking)}`;
   };
 
-  const titleDetails = (): Array<[string, any]> => {
+  const canForkSession = createMemo(() =>
+    ready() && !!activeSession() && supportsRpcMethod(state().connection.advertisedMethods, state().connection.unsupportedMethods, "session.fork"),
+  );
+
+  const handleForkSession = async (fromSeq?: string, label?: string) => {
+    const s = activeSession();
+    if (!s || forking()) return;
+    if (!canForkSession()) {
+      setActionFeedback("当前后端暂未开启 session.fork，请在升级后端后使用分支功能");
+      return;
+    }
+    setForking(true);
+    try {
+      const baseTitle = (s.title || "会话").replace(/^⑂\s*分支：/, "");
+      const title = `⑂ 分支：${baseTitle}${label ? ` (${label})` : ""}`;
+      const res = await safeRpc(() => forkSessionRpc(client, {
+        session_id: s.session_id,
+        ...(fromSeq ? { from_seq: fromSeq } : {}),
+        title,
+      }));
+      if (res.ok && res.value?.session_id) {
+        const newId = res.value.session_id;
+        setSessionFilter("active");
+        dispatch({ type: "session.select", sessionId: newId, title: res.value.title ?? title });
+        setView("chat");
+        void refreshSessionDirectory();
+        setActionFeedback(`已创建独立分支「${res.value.title ?? title}」（共享 KV-Cache 前缀）`);
+      }
+    } finally {
+      setForking(false);
+    }
+  };
+
+  const openLatestRevertPreview = () => {
+    const s = activeSession();
+    if (!s) return;
+    const users = s.messages.filter((m) => m.role === "user");
+    const lastUser = users.at(-1);
+    if (!lastUser) {
+      setActionFeedback("当前会话暂无可回退的用户回合");
+      return;
+    }
+    resetRevertReview();
+    setRevertMode("both");
+    setRevertProblem("");
+    setRevertTarget({ sessionId: s.session_id, messageId: lastUser.message_id, turn: users.length, text: lastUser.text });
+  };
+
+  const titleDetails = createMemo((): Array<[string, any]> => {
     const s = activeSession();
     if (!s) return [];
     const t = currentTarget();
@@ -1753,7 +1854,7 @@ export function App() {
       ["权限", policyLabel(s.policyId)],
       ["状态", running() ? "运行中" : "空闲"],
     ];
-  };
+  });
 
   const controlsProps = () => ({
     hasSession: !!activeSession(),
@@ -1847,7 +1948,7 @@ export function App() {
     return last === null ? remainingCacheMs() : runCacheRemainingMs(last, cacheKeepalive()?.ttl_secs ?? 300, nowMs());
   };
 
-  const quotaProps = () => ({
+  const quotaProps = createMemo(() => ({
     // While a selection changes, do not label the new target with the old
     // provider's last usage sample. During a run show actual attribution.
     current: running() || currentProvider()?.provider_id === currentTarget().provider_id ? currentProvider() : null,
@@ -1855,18 +1956,68 @@ export function App() {
     chatGptFast: latestChatGptFast(activeSession()?.events ?? []),
     buckets: state().quotaBuckets,
     cacheMs: panelCacheMs(),
-    cacheKeepalive:cacheKeepalive(),
+    cacheKeepalive: cacheKeepalive(),
     cacheEvents: activeSession()?.events,
     turnRunning: running(),
     connection: state().connection.status,
     deviceId: state().connection.device?.id,
+  }));
+
+  const inspectorData = createInspectorData({
+    client,
+    safeRpc,
+    ready,
+    inspectorOpen: inspectorOpenPref,
+    inspectorTab: inspectorTabPref,
+    activeSession,
+    activeEvents,
+    advertisedMethods: () => state().connection.advertisedMethods,
+    unsupportedMethods: () => state().connection.unsupportedMethods,
+    autoMakefun,
+    setActionFeedback,
+    refreshSessionDirectory: () => refreshSessionDirectory(false),
+  });
+
+  const commandItems = createMemo<CommandPaletteItem[]>(() => {
+    const items: CommandPaletteItem[] = [
+      { id: "new-session", category: "操作", label: "新建会话", hint: "Ctrl+Shift+O", keywords: "new create session", onSelect: () => { if (view() === "settings" && !leaveSettings()) return; openCreateModal(); } },
+      { id: "fork-session", category: "操作", label: "从当前节点 Fork 新分支", hint: "保留 KV-Cache", keywords: "fork branch session", onSelect: () => void handleForkSession(undefined, "当前节点") },
+      { id: "toggle-sidebar", category: "操作", label: sidebarCollapsed() ? "展开左侧会话栏" : "收起左侧会话栏", hint: "Ctrl+B", keywords: "sidebar left", onSelect: () => setSidebarCollapsed(!sidebarCollapsed()) },
+      { id: "toggle-inspector", category: "操作", label: inspectorOpenPref() ? "收起右侧检查器" : "展开右侧工作台检查器", hint: "Ctrl+J", keywords: "inspector panel right", onSelect: () => setInspectorOpenPref(!inspectorOpenPref()) },
+      { id: "open-settings", category: "操作", label: view() === "settings" ? "返回对话工作台" : "打开设置中心", hint: "模型/供应商/MCP", keywords: "settings config", onSelect: () => (view() === "settings" ? void leaveSettings() : openSettings()) },
+      { id: "tab-diff", category: "检查器", label: "文件变更 & 三向回退预览", hint: "Inspector · Diff", keywords: "diff revert blake3", onSelect: () => { setView("chat"); openInspectorTab("diff"); } },
+      { id: "tab-context", category: "检查器", label: "上下文构成 & KV-Cache 透视", hint: "Inspector · Context", keywords: "context cache window", onSelect: () => { setView("chat"); openInspectorTab("context"); } },
+      { id: "tab-jobs", category: "检查器", label: "后台作业 & 子代理树", hint: "Inspector · Jobs", keywords: "jobs daemon subagent team", onSelect: () => { setView("chat"); openInspectorTab("jobs"); } },
+      { id: "tab-ledger", category: "检查器", label: "记忆账本 & Pin 约束", hint: "Inspector · Ledger", keywords: "ledger pin note tower", onSelect: () => { setView("chat"); openInspectorTab("ledger"); } },
+      { id: "tab-auto", category: "检查器", label: "通用自动化工作流引擎", hint: "Inspector · Auto", keywords: "automation cron makefun", onSelect: () => { setView("chat"); openInspectorTab("auto"); } },
+      { id: "theme-obsidian", category: "主题", label: "切换主题：曜石暗 (Obsidian Dark)", hint: "默认", keywords: "theme obsidian dark", onSelect: () => setThemePref("dark") },
+      { id: "theme-charcoal", category: "主题", label: "切换主题：暖炭暗 (Charcoal Dark)", hint: "暖炭", keywords: "theme charcoal warm", onSelect: () => setThemePref("charcoal") },
+      { id: "theme-ivory", category: "主题", label: "切换主题：纸白亮 (Ivory Light)", hint: "浅色", keywords: "theme ivory light", onSelect: () => setThemePref("light") },
+    ];
+    if (historySearchAvailable()) {
+      items.splice(2, 0, { id: "history-search", category: "操作", label: "全局历史消息搜索", hint: "Ctrl+Shift+F", keywords: "history search", onSelect: openHistorySearch });
+    }
+    for (const s of activeSessions().slice(0, 30)) {
+      items.push({
+        id: `session:${s.session_id}`,
+        category: "会话",
+        label: s.title || "未命名会话",
+        hint: s.workspacePath ?? s.workspaceId ?? "default",
+        keywords: `${s.session_id} ${s.workspacePath ?? ""}`,
+        onSelect: () => {
+          if (view() === "settings" && !leaveSettings()) return;
+          selectSession(s);
+        },
+      });
+    }
+    return items;
   });
 
   const sessionPanel = () => (
     <SessionPanel
       parts={partitionedSessions()}
       activeSessionId={state().activeSessionId}
-      nowMs={nowMs()}
+      nowMs={sidebarNowMs()}
       creating={creating()}
       offline={!ready()}
       createUnsupported={isUnsupported("session.create")}
@@ -2003,17 +2154,19 @@ export function App() {
         </div>
       }
     >
-      <div class={`app view-${view()}${panelView() && view() === "chat" ? " panel-open" : ""}${view() === "chat" && sidebarCollapsed() ? " side-collapsed" : ""}`}>
+      <div class={`app view-${view()}${inspectorOpenPref() && view() === "chat" ? " panel-open" : ""}${view() === "chat" && sidebarCollapsed() ? " side-collapsed" : ""}${composerFocused() ? " is-typing" : ""}`}>
         {/* 断线时已加载的会话照样能翻：只有未登录才整栏禁用，需要连接的操作各自判断 / Offline keeps loaded history browsable; only actions that need the connection are gated. */}
         <SidebarFrame authSession={authSession} ready={ready}>
           <aside class="sidebar" aria-label="会话侧栏">
             <div class="brand">
               <span class="logo" aria-hidden="true">M</span>
-              <span>Minar</span>
+              <span class="brand-name">Minar</span>
+              <span class="brand-ver mono">Studio v2</span>
               <span class={`status-dot status-${state().connection.status}`} role="img" aria-label={`连接：${connectionLabel(state().connection.status)}`} title={`连接：${connectionLabel(state().connection.status)}`} />
               <span class="spacer" />
               <Show when={view() === "chat"}>
-                <button type="button" class="icon-btn" aria-label="收起侧栏" title="收起侧栏（Ctrl+B）" onClick={() => setSidebarCollapsed(true)}><Icon name="sidebar" /></button>
+                <button type="button" class="icon-btn" aria-label="全局命令面板" title="全局命令面板（Ctrl+K）" onClick={() => setCmdOpen(true)}><Icon name="search" size={15} /></button>
+                <button type="button" class="icon-btn" aria-label="收起侧栏" title="收起侧栏（Ctrl+B）" onClick={() => setSidebarCollapsed(true)}><Icon name="sidebar" size={15} /></button>
               </Show>
             </div>
             <Show
@@ -2043,9 +2196,16 @@ export function App() {
               <button type="button" class="icon-btn desktop-only side-expand" aria-label="展开侧栏" title="展开侧栏（Ctrl+B）" onClick={() => setSidebarCollapsed(false)}><Icon name="sidebar" /></button>
             </Show>
             <span class={`status-dot status-${state().connection.status} mobile-only`} role="img" aria-label={`连接：${connectionLabel(state().connection.status)}`} />
-            <TitleButton title={topTitle()} details={view() === "chat" ? titleDetails() : undefined} />
             <Show when={view() === "chat" && activeSession()}>
-              <span class="top-ws mono desktop-only" title={activeSession()?.workspacePath ?? activeSession()?.workspaceId}>{activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? ""}</span>
+              <span class="top-ws crumb-dir mono desktop-only" title={activeSession()?.workspacePath ?? activeSession()?.workspaceId}>{activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? "default"}</span>
+              <span class="crumb-sep desktop-only" aria-hidden="true">/</span>
+            </Show>
+            <TitleButton title={topTitle()} details={view() === "chat" ? titleDetails() : undefined} />
+            <Show when={view() === "chat" && running()}>
+              <span class="live-chip desktop-only">
+                <span class="s-dot run-dot dot-live" aria-hidden="true" />
+                <span>运行中</span>
+              </span>
             </Show>
             <span class="spacer" />
             <Show when={ready() && approvalInboxSupported()}>
@@ -2068,15 +2228,42 @@ export function App() {
               <Show when={running()}><span class="desktop-only">{stopButton("compact")}</span></Show>
             </Show>
             <Show when={view() === "chat"}>
+              <button type="button" class="top-pill desktop-only" title="全局命令面板（Ctrl+K）" onClick={() => setCmdOpen(true)}>
+                <span class="mono" style={{ "font-size": "11px" }}>⌘K</span>
+                <span>命令</span>
+              </button>
+              <Show when={activeSession()}>
+                <button
+                  type="button"
+                  class="top-pill desktop-only"
+                  disabled={!ready() || forking()}
+                  title="从当前节点创建分支，共享 KV-Cache 前缀"
+                  onClick={() => void handleForkSession(undefined, "当前节点")}
+                >
+                  <Icon name="fork" size={13} />
+                  <span>{forking() ? "分支中…" : "Fork"}</span>
+                </button>
+              </Show>
               <Show when={historySearchAvailable()}>
                 <button type="button" class="icon-btn touch" aria-label="搜索会话历史" title="搜索会话历史（Ctrl+Shift+F）" aria-keyshortcuts="Control+Shift+F Meta+Shift+F"
                   disabled={!ready()} onClick={openHistorySearch}><Icon name="search" size={17} /></button>
               </Show>
               <Show when={subagentCount() > 0}>
-                <SubagentButtons running={runningSubagents()} total={subagentCount()} active={subagentListOpen() || panelView()?.kind === "agent"} onOpen={toggleSubagentList} />
+                <SubagentButtons running={runningSubagents()} total={subagentCount()} active={inspectorOpenPref() && inspectorTabPref() === "jobs"} onOpen={toggleSubagentList} />
               </Show>
-              <button type="button" class={`ledger-btn desktop-only${ledgerOpen() ? " on" : ""}`} aria-pressed={ledgerOpen()} aria-label="账本" title="账本：任务、已钉住、记忆塔" onClick={toggleLedger}>
-                <Icon name="ledger" /><span>账本</span><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show>
+              <button
+                type="button"
+                class={`top-pill desktop-only insp-toggle${inspectorOpenPref() ? " active" : ""}`}
+                aria-pressed={inspectorOpenPref()}
+                aria-label="切换右侧工作台检查器"
+                title="工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（Ctrl+J）"
+                onClick={() => setInspectorOpenPref(!inspectorOpenPref())}
+              >
+                <Show when={inspectorData.totalDiffStats().count > 0}>
+                  <span class="mono diff-add-num">+{inspectorData.totalDiffStats().add}</span>
+                  <span class="mono diff-del-num">-{inspectorData.totalDiffStats().del}</span>
+                </Show>
+                <Icon name="panel" size={14} />
               </button>
               <button type="button" class="icon-btn touch mobile-only" aria-label="会话选项" onClick={() => setSheet("controls")}>
                 <Icon name="more" size={20} />
@@ -2193,7 +2380,7 @@ export function App() {
             }
           >
             <div class="chat-area">
-              <div class="chat-col">
+              <div class={`chat-col${!activeSession() ? " is-home" : ""}`}>
                 <div class="messages-scroll" ref={el => { lastTimelineScrollTop = el.scrollTop; setTimelineContainer(el); }} onScroll={e => {
                   const top = e.currentTarget.scrollTop;
                   const movingUp = top < lastTimelineScrollTop;
@@ -2239,6 +2426,7 @@ export function App() {
                       unsupported={isUnsupported}
                       onConfigure={() => openSettings("providers")}
                       onPin={(id, pinned) => void handleTogglePin("message", id, pinned)}
+                      onFork={(msg) => void handleForkSession(msg.seq, msg.seq ? `#${msg.seq}` : undefined)}
                       onRevert={(msg, turn) => { resetRevertReview(); setRevertMode("context_only"); setRevertProblem(""); setRevertTarget({ sessionId: msg.session_id, messageId: msg.message_id, turn, text: msg.text }); }}
                       onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
                       onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
@@ -2275,7 +2463,8 @@ export function App() {
                     onText={setComposerText}
                     onCompositionChange={setComposerComposing}
                     onSubmit={handleSendTurn}
-                    onFocus={() => warmDecision()}
+                    onFocus={() => { setComposerFocused(true); warmDecision(); }}
+                    onBlur={() => setComposerFocused(false)}
                     sending={sending()}
                     retrySend={!!currentUnconfirmedSend()}
                     disconnected={!ready()}
@@ -2299,7 +2488,7 @@ export function App() {
                   {/* 状态行：上下文用量在最左，离停止键远；右侧是到期额度和手机上的额度入口 / Status line; context sits far from Stop. */}
                   <div class="composer-status">
                     <Show when={activeSession()}>
-                      <ContextMeter window={currentWindow()} run={running() ? undefined : lastRunUsage()} usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
+                      <ContextMeter window={currentWindow()} run={running() ? undefined : lastRunUsage()} usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} onClick={() => openInspectorTab("context")} />
                     </Show>
                     <span class={`status-live${statusTone()}`} aria-hidden="true">{statusLine()}</span>
                     <span class="sr-only" role="status">{announcedStatus()}</span>
@@ -2330,94 +2519,126 @@ export function App() {
                   </div>
                 </div>
               </div>
-              <Show when={panelView()}>
-                <SidePanel
-                  label={selectedPanelTab() ? "右侧面板" : "子代理会话详情"}
-                  title={<strong class="truncate">{panelAgent()?.name || "子代理"}</strong>}
-                  tab={selectedPanelTab()}
-                  agentCount={subagentCount()}
-                  teamCount={teamCount()}
-                  ledgerCount={ledgerCount()}
-                  onTab={tab => panelNav.selectTab(tab)}
-                  backLabel={backLabel(panelStack())}
-                  onBack={() => panelNav.back()}
-                  onClose={() => panelNav.close()}
-                  docked={docked()}
-                  viewKey={panelViewKey()}
-                  approvals={docked() ? 0 : pendingPermissions().length}
-                  onApprovals={() => { approvalsWanted = true; panelNav.close(); }}
-                  actions={<Show when={subagentListOpen()}>
-                    <button type="button" class="icon-btn touch" aria-label="刷新子代理列表" title="刷新" disabled={subagentListLoading() || !ready()} onClick={() => void loadSubagentList()}><Icon name="refresh" size={16} /></button>
-                  </Show>}
-                >
-                  <Show when={ledgerOpen()}>
-                    <div class="panel-scroll ledger-scroll">{ledgerPanel()}</div>
+              <WorkbenchInspector
+                open={inspectorOpenPref()}
+                docked={docked()}
+                tab={inspectorTabPref()}
+                onTab={(tab) => openInspectorTab(tab)}
+                onClose={() => { setInspectorOpenPref(false); if (panelView()) panelNav.close(); }}
+                ready={ready()}
+                session={activeSession()}
+                diffFiles={inspectorData.diffFiles()}
+                onOpenRevertPreview={activeSession()?.messages.some((m) => m.role === "user") ? openLatestRevertPreview : undefined}
+                contextUsage={contextUsage() ?? null}
+                currentWindow={currentWindow()}
+                lastRunUsage={lastRunUsage()}
+                cacheMs={panelCacheMs()}
+                cacheKeepalive={cacheKeepalive()}
+                turnRunning={running()}
+                activeModelLabel={currentTarget().model_id ? `${shortModel(currentTarget().model_id)} · ${thinkingLabel(currentTarget().default_thinking)}` : undefined}
+                jobs={inspectorData.jobs()}
+                daemons={inspectorData.daemons()}
+                daemonLogs={inspectorData.daemonLogs()}
+                onCloseDaemonLogs={() => inspectorData.setDaemonLogs(null)}
+                jobsLoading={inspectorData.jobsLoading()}
+                onRefreshJobs={() => { void inspectorData.refreshJobsAndDaemons(); void loadSubagentList(); }}
+                canCancelJob={inspectorData.capabilities.jobCancel()}
+                onCancelJob={(id) => void inspectorData.cancelJob(id)}
+                canControlDaemon={inspectorData.capabilities.daemonControl()}
+                onControlDaemon={(dm, act) => void inspectorData.controlDaemon(dm, act)}
+                subagentCount={subagentCount()}
+                runningSubagents={runningSubagents()}
+                showingAgentDetail={panelView()?.kind === "agent" && !!childView()?.id}
+                agentDetailTitle={panelAgent()?.name || "子代理"}
+                onBackFromAgentDetail={() => panelNav.back()}
+                subagentView={
+                  <Show
+                    when={panelView()?.kind === "agent" && childView()?.id}
+                    fallback={
+                      <Show when={state().activeSessionId} keyed>{(sid) => (
+                        <>
+                          <Show when={teamCount() > 0}>
+                            <TeamCards board={panelBoard()} sessionId={sid as string} />
+                          </Show>
+                          <SubagentList
+                            sessionId={sid as string}
+                            items={activeSubagents()}
+                            board={panelBoard()}
+                            events={activeEvents()}
+                            loading={subagentListLoading()}
+                            error={subagentListErrors()[sid as string]}
+                            serverTotal={serverSubagentTotal()}
+                            onRetry={ready() ? loadSubagentList : undefined}
+                            now={subagentListNow()}
+                            doneOpen={subagentDoneOpen()}
+                            onDoneToggle={setSubagentDoneOpen}
+                            onOpen={(item) => openSubagent(item.child_id)}
+                            memory={listMemory}
+                          />
+                        </>
+                      )}</Show>
+                    }
+                  >
+                    <Show when={childView()?.id} keyed>{(id) => (
+                      <SubagentDetail
+                        view={childView()!}
+                        item={activeSubagents().find((child) => child.child_id === id)}
+                        tab={childTab()}
+                        now={subagentListNow()}
+                        onTab={switchChildTab}
+                        onScroll={childScrolled}
+                        showLatest={childHasNew()}
+                        onLatest={scrollChildBottom}
+                        onShowAll={() => panelNav.back()}
+                        readTool={loadChildToolContent}
+                        readMessage={loadChildMessageContent}
+                        footer={(isRunningChild) => <>
+                          <Show when={isRunningChild && childView()?.parentId && !isUnsupported("session.subagent_stop")}>
+                            <button type="button" class="btn-danger-ghost btn-sm" disabled={!ready() || stoppingChild() === id} onClick={() => void stopChildSession(childView()!.parentId!, id as string)}>停止子代理</button>
+                          </Show>
+                          <button type="button" class="btn-secondary btn-sm" disabled={childView()?.loading} onClick={() => void openChildSession(id as string, childView()?.parentId)}>刷新</button>
+                        </>}
+                      />
+                    )}</Show>
                   </Show>
-                  <Show when={selectedPanelTab() === "team" && state().activeSessionId} keyed>{(sid) =>
-                    <div class="panel-scroll">
-                      <SubagentListStatus loading={subagentListLoading()} error={subagentListErrors()[sid]} hasItems={false} onRetry={ready() ? loadSubagentList : undefined} />
-                      <TeamCards board={panelBoard()} sessionId={sid} />
-                    </div>
-                  }</Show>
-                  <Show when={selectedPanelTab() === "agents" && state().activeSessionId} keyed>{(sid) =>
-                    <SubagentList
-                      sessionId={sid as string}
-                      items={activeSubagents()}
-                      board={panelBoard()}
-                      events={activeEvents()}
-                      loading={subagentListLoading()}
-                      error={subagentListErrors()[sid as string]}
-                      serverTotal={serverSubagentTotal()}
-                      onRetry={ready() ? loadSubagentList : undefined}
-                      now={subagentListNow()}
-                      doneOpen={subagentDoneOpen()}
-                      onDoneToggle={setSubagentDoneOpen}
-                      onOpen={(item) => openSubagent(item.child_id)}
-                      memory={listMemory}
-                    />
-                  }</Show>
-                  <Show when={panelView()?.kind === "agent" && childView()?.id} keyed>{(id) =>
-                    <SubagentDetail
-                      view={childView()!}
-                      item={activeSubagents().find((child) => child.child_id === id)}
-                      tab={childTab()}
-                      now={subagentListNow()}
-                      onTab={switchChildTab}
-                      onScroll={childScrolled}
-                      showLatest={childHasNew()}
-                      onLatest={scrollChildBottom}
-                      onShowAll={panelStack().some((v) => panelTab(v) === "agents") ? undefined : () => { listMemory.sessionId = state().activeSessionId ?? ""; listMemory.scrollTop = 0; listMemory.childId = id as string; listMemory.reveal = true; panelNav.showAllAgents(); }}
-                      readTool={loadChildToolContent}
-                      readMessage={loadChildMessageContent}
-                      footer={(running) => <>
-                        <Show when={running && childView()?.parentId && !isUnsupported("session.subagent_stop")}>
-                          <button type="button" class="btn-danger-ghost btn-sm" disabled={!ready() || stoppingChild() === id} onClick={() => void stopChildSession(childView()!.parentId!, id as string)}>停止子代理</button>
-                        </Show>
-                        <button type="button" class="btn-secondary btn-sm" disabled={childView()?.loading} onClick={() => void openChildSession(id as string, childView()?.parentId)}>刷新</button>
-                      </>}
-                    />
-                  }</Show>
-                </SidePanel>
-              </Show>
+                }
+                ledgerCount={ledgerCount()}
+                canUpdateLedger={inspectorData.capabilities.ledgerUpdate()}
+                onAddLedgerNote={(kind, content, pin) => inspectorData.addLedgerNote(kind, content, pin)}
+                onUpdateLedgerNoteStatus={(id, st) => void inspectorData.updateLedgerNoteStatus(id, st)}
+                onDeleteLedgerNote={(id) => void inspectorData.deleteLedgerNote(id)}
+                ledgerView={ledgerPanel()}
+                automations={inspectorData.automations()}
+                autoLoading={inspectorData.autoLoading()}
+                canSaveAutomation={inspectorData.capabilities.automationSave()}
+                canDeleteAutomation={inspectorData.capabilities.automationDelete()}
+                canRunAutomation={inspectorData.capabilities.automationRun()}
+                onRefreshAutomations={() => void inspectorData.refreshAutomations()}
+                onSaveAutomation={(input) => inspectorData.saveAutomation(input)}
+                onDeleteAutomation={(id) => void inspectorData.deleteAutomation(id)}
+                onRunAutomation={(id) => void inspectorData.runAutomation(id)}
+                onOpenAutomationSettings={() => openSettings("advanced")}
+                busyAction={inspectorData.busyAction()}
+              />
             </div>
           </Show>
 
-          {/* 手机底部导航：对话、会话、子代理或账本、设置；输入时让位给键盘 / Phone bottom navigation; hidden while typing. */}
+          {/* 手机底部导航：对话、会话、检查器、设置；输入时让位给键盘 / Phone bottom navigation; hidden while typing. */}
           <nav class="bottom-nav" aria-label="主导航">
-            <button type="button" class="bottom-nav-item" aria-current={view() === "chat" && !sheet() && !panelView() ? "page" : undefined}
-              onClick={() => { if (view() === "settings") { if (!leaveSettings()) return; } setSheet(null); if (panelView()) panelNav.close(); }}>
+            <button type="button" class="bottom-nav-item" aria-current={view() === "chat" && !sheet() && !inspectorOpenPref() ? "page" : undefined}
+              onClick={() => { if (view() === "settings") { if (!leaveSettings()) return; } setSheet(null); setInspectorOpenPref(false); if (panelView()) panelNav.close(); }}>
               <Icon name="chat" size={19} /><span>对话</span>
             </button>
             <button type="button" class="bottom-nav-item" aria-current={sheet() === "sessions" ? "page" : undefined} onClick={() => setSheet(sheet() === "sessions" ? null : "sessions")}>
               <Icon name="menu" size={19} /><span>会话</span>
             </button>
             <Show when={subagentCount() > 0} fallback={
-              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={ledgerOpen() ? "page" : undefined} onClick={() => { setSheet(null); if (ledgerOpen()) panelNav.close(); else panelNav.open({ kind: "ledger" }); }}>
-                <Icon name="ledger" size={19} /><span>账本</span><Show when={ledgerCount() > 0}><span class="bottom-nav-count">{ledgerCount()}</span></Show>
+              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={inspectorOpenPref() ? "page" : undefined} onClick={() => { setSheet(null); toggleLedger(); }}>
+                <Icon name="ledger" size={19} /><span>检查器</span><Show when={ledgerCount() > 0}><span class="bottom-nav-count">{ledgerCount()}</span></Show>
               </button>
             }>
-              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={subagentListOpen() || panelView()?.kind === "agent" ? "page" : undefined} onClick={() => { setSheet(null); toggleSubagentList(); }}>
-                <Icon name="agents" size={19} /><span>子代理</span><Show when={runningSubagents() > 0}><span class="bottom-nav-count is-live">{runningSubagents()}</span></Show>
+              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={inspectorOpenPref() && inspectorTabPref() === "jobs" ? "page" : undefined} onClick={() => { setSheet(null); toggleSubagentList(); }}>
+                <Icon name="agents" size={19} /><span>作业</span><Show when={runningSubagents() > 0}><span class="bottom-nav-count is-live">{runningSubagents()}</span></Show>
               </button>
             </Show>
             <button type="button" class="bottom-nav-item" aria-current={view() === "settings" ? "page" : undefined} onClick={() => (view() === "settings" ? void leaveSettings() : openSettings())}>
@@ -2443,7 +2664,7 @@ export function App() {
                   <span class="sheet-k">子代理</span><span class="sheet-v muted">{runningSubagents()} 个运行中 · 共 {subagentCount()} 个 <Icon name="chevron" size={15} /></span>
                 </button>
               </Show>
-              <button type="button" class="sheet-row link" onClick={() => { setSheet(null); panelNav.open({ kind: "ledger" }); }}>
+              <button type="button" class="sheet-row link" onClick={() => { setSheet(null); openInspectorTab("ledger"); }}>
                 <span class="sheet-k">账本</span><span class="sheet-v muted">{ledgerCount()} 项 <Icon name="chevron" size={15} /></span>
               </button>
               <button type="button" class="sheet-row link" onClick={() => setSheet("quota")}>
@@ -2488,81 +2709,43 @@ export function App() {
             onJump={hit => jumpToHistoryHit(sid, hit)} />
         }</Show>
 
-        <Show when={createModalOpen()}>
-          <Dialog
-            title="新建会话"
-            as="form"
-            busy={creating()}
-            onClose={() => setCreateModalOpen(false)}
-            onSubmit={(e) => void handleConfirmCreateSession(e)}
-            footer={<>
-              <button type="button" class="btn-secondary" disabled={creating()} onClick={() => setCreateModalOpen(false)}>取消</button>
-              <button type="submit" class="btn-primary" disabled={creating()}>{creating() ? "创建中…" : "确认创建"}</button>
-            </>}
-          >
-            <label class="field">
-              <span>会话标题（可选）</span>
-              <input type="text" placeholder="留空将使用默认标题" value={createTitle()} onInput={(e) => setCreateTitle(e.currentTarget.value)} />
-            </label>
-            <div class="field">
-              <span>工作目录</span>
-              <div class="segmented" role="radiogroup" aria-label="工作目录选择方式">
-                <button type="button" role="radio" aria-checked={createWsMode() === "existing"} class={createWsMode() === "existing" ? "on" : ""} onClick={() => { setCreateWsMode("existing"); setCreateError(""); }}>已有工作区</button>
-                <button type="button" role="radio" aria-checked={createWsMode() === "custom"} class={createWsMode() === "custom" ? "on" : ""} onClick={() => { setCreateWsMode("custom"); setCreateError(""); }}>手动输入路径</button>
-              </div>
-              <Show
-                when={createWsMode() === "existing"}
-                fallback={
-                  <>
-                    <input type="text" aria-label="手动输入工作目录路径" placeholder="例如 D:\Projects\my-repo" value={createWsCustom()} onInput={(e) => setCreateWsCustom(e.currentTarget.value)} />
-                    <span class="row-d">提交后由服务端校验该目录是否存在</span>
-                  </>
-                }
-              >
-                <Select ariaLabel="选择已有工作区" class="full" width={400} value={createWsSelected()} onChange={setCreateWsSelected}
-                  options={state().workspaces.map((ws) => ({ value: ws.workspace_id, label: workspaceOptionLabel(ws) }))} />
-              </Show>
-            </div>
-            <label class="inline-field">
-              <input type="checkbox" checked={createUltra()} onChange={e => setCreateUltra(e.currentTarget.checked)} />
-              以 Ultra 模式创建（使用主会话默认档位）
-            </label>
-            <Show when={createError()}><p class="inline-alert" role="alert">{zhOnly(createError())}</p></Show>
-          </Dialog>
-        </Show>
+        <CommandPalette open={cmdOpen()} items={commandItems()} onClose={() => setCmdOpen(false)} />
 
-        <Show when={deleteTarget()}>
-          {(target) => (
-            <Dialog
-              title="确认删除会话"
-              busy={deletingSession()}
-              onClose={() => setDeleteTarget(null)}
-              footer={<>
-                <button type="button" class="btn-secondary" disabled={deletingSession()} onClick={() => setDeleteTarget(null)}>取消</button>
-                <button type="button" class="btn-danger" disabled={deletingSession()} onClick={() => void confirmDeleteSession()}>{deletingSession() ? "删除中…" : "永久删除"}</button>
-              </>}
-            >
-              <p>确定要永久删除会话「<strong>{target().title || "未命名会话"}</strong>」吗？</p>
-              <p class="row-d">删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。只想收起它可以改用“归档”。</p>
-            </Dialog>
-          )}
-        </Show>
+        <CreateSessionDialog
+          open={createModalOpen()}
+          creating={creating()}
+          title={createTitle()}
+          onTitle={setCreateTitle}
+          wsMode={createWsMode()}
+          onWsMode={setCreateWsMode}
+          wsSelected={createWsSelected()}
+          onWsSelected={setCreateWsSelected}
+          wsCustom={createWsCustom()}
+          onWsCustom={setCreateWsCustom}
+          workspaces={state().workspaces}
+          ultra={createUltra()}
+          onUltra={setCreateUltra}
+          error={createError()}
+          onClearError={() => setCreateError("")}
+          onClose={() => setCreateModalOpen(false)}
+          onSubmit={(e) => void handleConfirmCreateSession(e)}
+        />
 
-        <Show when={renameTarget()}>
-          <Dialog
-            title="重命名会话"
-            as="form"
-            busy={renaming()}
-            onClose={() => setRenameTarget(null)}
-            onSubmit={(e) => void confirmRename(e)}
-            footer={<>
-              <button type="button" class="btn-secondary" disabled={renaming()} onClick={() => setRenameTarget(null)}>取消</button>
-              <button type="submit" class="btn-primary" disabled={renaming() || !renameText().trim()}>{renaming() ? "保存中…" : "保存"}</button>
-            </>}
-          >
-            <label class="field"><span>会话标题</span><input type="text" value={renameText()} onInput={(e) => setRenameText(e.currentTarget.value)} /></label>
-          </Dialog>
-        </Show>
+        <DeleteSessionDialog
+          target={deleteTarget()}
+          deleting={deletingSession()}
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={() => void confirmDeleteSession()}
+        />
+
+        <RenameSessionDialog
+          open={!!renameTarget()}
+          text={renameText()}
+          renaming={renaming()}
+          onText={setRenameText}
+          onClose={() => setRenameTarget(null)}
+          onSubmit={(e) => void confirmRename(e)}
+        />
 
         <RevertDialog />
       </div>

@@ -4,7 +4,7 @@ import {createServer} from "vite";
 import solid from "vite-plugin-solid";
 import {renderToString} from "solid-js/web";
 import {createInitialState,reduceState} from "../src/stateCore.ts";
-const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true},appType:"custom"});
+const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true,ws:false,watch:null},optimizeDeps:{noDiscovery:true},appType:"custom"});
 after(()=>vite.close());
 const {Thinking}=await vite.ssrLoadModule("/src/Thinking.tsx");
 test("real Thinking component renders public summaries safely; live and finalized both collapse to one line",()=>{

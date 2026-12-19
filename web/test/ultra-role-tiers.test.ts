@@ -9,7 +9,7 @@ import type { Tier, TierBindingInfo, UltraDefaultTiers } from "../src/types.ts";
 
 const vite = await createServer({
   configFile: false, plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true }, appType: "custom",
+  server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true }, appType: "custom",
 });
 after(() => vite.close());
 const { Settings } = await vite.ssrLoadModule("/src/Settings.tsx");

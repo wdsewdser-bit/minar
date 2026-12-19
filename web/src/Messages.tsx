@@ -3,7 +3,7 @@ import { TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { turnClock } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
+import { For, Index, Match, Show, Switch, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
@@ -17,22 +17,68 @@ import { formatDurationMs } from "./subagentCore.ts";
 import { CONTINUE_TEXT, truncationLabel, turnTruncation } from "./truncationCore.ts";
 import { SLOT_MARGIN_PX, SlotWindow, slotInitiallyMounted, slotPinned } from "./renderWindow.ts";
 
-/** 同一个滚动容器的所有槽位共用一个观察器 / One IntersectionObserver per scroll container. */
-const slotObservers = new WeakMap<Element, { io: IntersectionObserver; handlers: Map<Element, (near: boolean) => void> }>();
-function observeSlot(root: HTMLElement, el: HTMLElement, handler: (near: boolean) => void): () => void {
+/** 同一个滚动容器的所有槽位共用一个观察器，先集中读布局再集中写 DOM，避免布局抖动 /
+ * One IntersectionObserver per scroll container; batch reads before writes to avoid layout thrashing. */
+interface SlotObserverRecord {
+  el: HTMLElement;
+  isMounted: () => boolean;
+  isPinned: () => boolean;
+  setNear: (near: boolean) => void;
+  setMounted: (mounted: boolean) => void;
+  win: () => SlotWindow;
+  id: () => string;
+}
+const slotObservers = new WeakMap<HTMLElement, { io: IntersectionObserver; records: Map<Element, SlotObserverRecord> }>();
+function observeSlot(root: HTMLElement, record: SlotObserverRecord): () => void {
   let shared = slotObservers.get(root);
   if (!shared) {
-    const handlers = new Map<Element, (near: boolean) => void>();
+    const records = new Map<Element, SlotObserverRecord>();
     const io = new IntersectionObserver((entries) => {
-      for (const entry of entries) handlers.get(entry.target)?.(entry.isIntersecting);
+      // Phase 1: READS ONLY (use entry.boundingClientRect to avoid forced synchronous reflows).
+      const toMount: Array<{ rec: SlotObserverRecord; slotTop: number }> = [];
+      const toUnmount: Array<{ rec: SlotObserverRecord; height: number }> = [];
+      for (const entry of entries) {
+        const rec = records.get(entry.target);
+        if (!rec) continue;
+        rec.setNear(entry.isIntersecting);
+        if (entry.isIntersecting) {
+          if (!rec.isMounted()) toMount.push({ rec, slotTop: entry.boundingClientRect.top });
+        } else if (rec.isMounted() && !rec.isPinned() && !rec.el.querySelector(".history-jump-focus")) {
+          toUnmount.push({ rec, height: entry.boundingClientRect.height });
+        }
+      }
+      if (toMount.length === 0 && toUnmount.length === 0) return;
+      const viewTop = toMount.length > 0 ? root.getBoundingClientRect().top : 0;
+      const atBottom = toMount.length > 0 && root.scrollHeight - root.clientHeight - root.scrollTop <= 2;
+
+      // Phase 2: WRITES ONLY inside one Solid batch.
+      batch(() => {
+        for (const item of toUnmount) {
+          item.rec.win().unmount(item.rec.id(), item.height);
+          item.rec.setMounted(false);
+        }
+        for (const item of toMount) {
+          item.rec.setMounted(true);
+        }
+      });
+
+      // Phase 3: SINGLE post-mount measure pass & single scrollTop write.
+      if (toMount.length > 0) {
+        let totalAdjust = 0;
+        for (const item of toMount) {
+          totalAdjust += item.rec.win().mount(item.rec.id(), item.rec.el.getBoundingClientRect().height, item.slotTop, viewTop);
+        }
+        if (atBottom) root.scrollTop = root.scrollHeight;
+        else if (totalAdjust) root.scrollTop += totalAdjust;
+      }
     }, { root, rootMargin: `${SLOT_MARGIN_PX}px 0px` });
-    shared = { io, handlers };
+    shared = { io, records };
     slotObservers.set(root, shared);
   }
   const current = shared;
-  current.handlers.set(el, handler);
-  current.io.observe(el);
-  return () => { current.io.unobserve(el); current.handlers.delete(el); };
+  current.records.set(record.el, record);
+  current.io.observe(record.el);
+  return () => { current.io.unobserve(record.el); current.records.delete(record.el); };
 }
 
 const SLOT_REVEAL_EVENT = "minar-slot-reveal";
@@ -88,9 +134,14 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
     el.addEventListener(SLOT_REVEAL_EVENT, show);
     onCleanup(() => el.removeEventListener(SLOT_REVEAL_EVENT, show));
     if (!root) { setMounted(true); return; }
-    onCleanup(observeSlot(root, el, isNear => {
-      near = isNear;
-      if (near) show(); else hide();
+    onCleanup(observeSlot(root, {
+      el,
+      isMounted: mounted,
+      isPinned: () => props.pinned,
+      setNear: (isNear) => { near = isNear; },
+      setMounted,
+      win: () => props.win,
+      id: () => props.id,
     }));
     createEffect(on(() => props.pinned, pinned => {
       if (pinned) show(); else if (!near) hide();
@@ -140,6 +191,7 @@ export interface MessageListProps {
   unsupported: (method: string) => boolean;
   onConfigure: () => void;
   onPin: (messageId: string, pinned: boolean) => void;
+  onFork?: (msg: TimelineMessage) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
   onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
@@ -448,6 +500,7 @@ export function MessageList(props: MessageListProps) {
                       ? turnQuotas().get(msg().run_id!) : undefined}
                     unsupported={props.unsupported}
                     onPin={props.onPin}
+                    onFork={props.onFork}
                     onRevert={props.onRevert}
                     onLoadFull={props.onLoadFull}
                     onLoadReasoning={props.onLoadReasoning}
@@ -500,7 +553,7 @@ export function MessageList(props: MessageListProps) {
             <article data-message-id={id} class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} title={`流式块 rev ${block().rev}`}>
               <span class="sr-only">{roleLabel(block().role)}：</span>
               <Thinking reasoning={block().reasoning} live foldId={thinkingFoldId(id)} scrollPositions={thinkingScroll} />
-              <div class="msg-body"><Markdown text={block().text} /></div>
+              <div class="msg-body"><Markdown text={block().text} streaming /></div>
             </article>
           )}</Show>}
         </For>
@@ -546,16 +599,18 @@ function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[]; onSh
   // 只按“有没有回调”决定显示；点击时再取回调，父组件每次传新函数也不重建按钮。
   // Gate on presence only and read the handler at click time, so a fresh callback identity doesn't rebuild the button.
   const hasReceipt = createMemo(() => !!props.onShowReceipt);
-  const link = () => <Show when={hasReceipt()}><button type="button" class="btn-link" onClick={() => props.onShowReceipt?.()}>用量明细</button></Show>;
+  const link = () => <Show when={hasReceipt()}><button type="button" class="btn-link usage-detail-link" onClick={() => props.onShowReceipt?.()}>用量明细</button></Show>;
   return (
-    <Show when={view()} fallback={<div class="turn-usage"><QuotaText lines={props.quota ?? []} />{link()}</div>}>
+    <Show when={view()} fallback={<Show when={(props.quota?.length ?? 0) > 0 || hasReceipt()}><div class="turn-usage"><span class="usage-metrics"><QuotaText lines={props.quota ?? []} /></span>{link()}</div></Show>}>
       {(v) => <div class={`turn-usage${v().cacheInvalidated ? " is-cache-miss" : ""}`}>
-        <span>{v().inputText}</span>
-        <span aria-hidden="true"> · </span>
-        <span class={v().cacheInvalidated ? "ac-text" : undefined}>{v().cacheText}</span>
-        <span aria-hidden="true"> · </span>
-        <span>{v().outputText}</span>
-        <Show when={props.quota}>{(lines) => <><span aria-hidden="true"> · </span><QuotaText lines={lines()} /></>}</Show>
+        <span class="usage-metrics">
+          <span>{v().inputText}</span>
+          <span class="usage-sep" aria-hidden="true"> · </span>
+          <span class={v().cacheInvalidated ? "ac-text" : "usage-hi"}>{v().cacheText}</span>
+          <span class="usage-sep" aria-hidden="true"> · </span>
+          <span>{v().outputText}</span>
+          <Show when={props.quota}>{(lines) => <><span class="usage-sep" aria-hidden="true"> · </span><QuotaText lines={lines()} /></>}</Show>
+        </span>
         {link()}
       </div>}
     </Show>
@@ -574,10 +629,28 @@ const settledTool = (tool: Record<string, unknown>, idle: boolean, inBackground 
 };
 
 function WindowSwitchCard(props: { detail: string }) {
+  const [open, setOpen] = createSignal(false);
   return (
-    <div class="window-switch" role="note">
-      <span>已换到新的上下文窗口</span>
-      <Show when={props.detail}><span class="muted">{props.detail}</span></Show>
+    <div class="window-switch handoff-sep" role="note">
+      <div class="handoff-line">
+        <button type="button" class="handoff-pill" aria-expanded={open()} onClick={() => setOpen((v) => !v)}>
+          <b>上下文换窗</b>
+          <Show when={props.detail}><span class="muted">{props.detail}</span></Show>
+          <span class="handoff-caret">{open() ? "收起 ▴" : "详情 ▾"}</span>
+        </button>
+      </div>
+      <Show when={open()}>
+        <div class="handoff-detail open">
+          <div>
+            <div class="hd-k">换窗说明</div>
+            <div class="hd-v">{props.detail || "已自动折叠早期上下文并继承当前任务与结构化记忆"}</div>
+          </div>
+          <div>
+            <div class="hd-k">历史消息</div>
+            <div class="hd-v">页面完整保留可浏览，右侧上下文面板可查看当前窗口构成</div>
+          </div>
+        </div>
+      </Show>
     </div>
   );
 }
@@ -811,7 +884,7 @@ function TurnBody(props: { truncation?: import("./truncationCore.ts").Truncation
             {(id) => {
               const seg = createMemo(() => flow().get(id));
               return <Show when={seg()}>{(s) => (
-                <Switch fallback={<div class="msg-body" data-flow-part={s().key}><Markdown text={(s() as { text: string }).text} /></div>}>
+                <Switch fallback={<div class="msg-body" data-flow-part={s().key}><Markdown text={(s() as { text: string }).text} streaming={props.running && id === flowKeys().at(-1)} /></div>}>
                   <Match when={s().kind === "tool"}>
                     <Show when={toolActivity(callData().get((s() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle || !!props.runEnded?.((s() as { callId: string }).callId), !!props.inBackground?.((s() as { callId: string }).callId))} now={now()} /></div>}</Show>
                   </Match>
@@ -862,7 +935,7 @@ function TurnBody(props: { truncation?: import("./truncationCore.ts").Truncation
       <Show when={safetyBlock()}>{(reason) => <div class="inline-note" role="status">模型确认拦截：{reason()}</div>}</Show>
       <Show when={blocker()}>{(summary) => <div class="inline-note" role="status">需要人工介入：{summary()}</div>}</Show>
       <Show when={!props.running && props.truncation}>{(info) => <TruncatedNotice reason={info().reason} onContinue={props.onContinue} busy={props.continueBusy} />}</Show>
-      <Show when={props.fallbackUsage || props.fallbackQuota || props.onShowReceipt}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} onShowReceipt={props.onShowReceipt} /></Show>
+      <Show when={!props.running && (props.fallbackUsage || (props.fallbackQuota && props.fallbackQuota.length > 0))}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} onShowReceipt={props.onShowReceipt} /></Show>
     </>
   );
 }
@@ -884,6 +957,7 @@ function MessageItem(props: {
   onShowReceipt?: () => void;
   unsupported: (method: string) => boolean;
   onPin: (messageId: string, pinned: boolean) => void;
+  onFork?: (msg: TimelineMessage) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
   onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
@@ -918,6 +992,9 @@ function MessageItem(props: {
     ];
     if (!props.unsupported("pin.toggle")) {
       items.push({ label: props.pinned ? "取消钉住" : "钉住", icon: "pin", onSelect: () => props.onPin(m().message_id, !props.pinned) });
+    }
+    if (props.onFork && !props.unsupported("session.fork")) {
+      items.push({ label: "从此节点 Fork 分支", icon: "fork", onSelect: () => props.onFork?.(m()) });
     }
     if (isUser() && props.turn) {
       items.push({ label: "回退到此轮之前…", icon: "undo", disabled: !!revertReason(), hint: revertReason() || undefined, onSelect: () => props.onRevert(m(), props.turn!) });

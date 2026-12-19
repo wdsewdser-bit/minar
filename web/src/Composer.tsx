@@ -230,7 +230,7 @@ const kTokens = (n: number) => (n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + "M
  * 后端还没给这个字段时不画；费用同理 / Context meter: usage of the current window, the window number,
  * the switch point (when the server reports it) and this run's usage. Cost is shown once the server reports it.
  */
-export function ContextMeter(props: { usage?: ContextUsage | null; window?: SessionWindow; run?: TurnUsageSummary; handoffPercent?: number | null; costUsd?: number | null }) {
+export function ContextMeter(props: { usage?: ContextUsage | null; window?: SessionWindow; run?: TurnUsageSummary; handoffPercent?: number | null; costUsd?: number | null; onClick?: () => void }) {
   const info = () => contextRingInfo(props.usage);
   const runText = () => {
     const r = props.run;
@@ -247,8 +247,8 @@ export function ContextMeter(props: { usage?: ContextUsage | null; window?: Sess
   return (
     <Show when={info()}>
       {(i) => (
-        <span class={`ctx-ring ctx-meter tone-${i().tone}`} tabindex="0" role="img" aria-label={label()} data-tip={label()}
-          onClick={e => e.currentTarget.focus()} onKeyDown={e => { if (e.key === "Escape") e.currentTarget.blur(); }}>
+        <span class={`ctx-ring ctx-meter tone-${i().tone}${props.onClick ? " clickable" : ""}`} tabindex="0" role={props.onClick ? "button" : "img"} aria-label={label()} data-tip={label()}
+          onClick={e => { if (props.onClick) props.onClick(); else e.currentTarget.focus(); }} onKeyDown={e => { if (e.key === "Escape") e.currentTarget.blur(); if (props.onClick && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); props.onClick(); } }}>
           <Show when={props.window}>{win => <span class="ctx-win" classList={{ "is-later": win().number > 1 }}>窗 {win().number}{win().fromStart ? "" : "+"}</span>}</Show>
           <span class="ctx-bar" aria-hidden="true" classList={{ unknown: i().percent === null }}>
             <span class="ctx-bar-fill" style={{ width: `${i().percent ?? 0}%` }} />
@@ -280,6 +280,7 @@ export function Composer(props: {
   onCompositionChange?: (composing: boolean) => void;
   onSubmit: (e: Event) => void;
   onFocus: () => void;
+  onBlur?: () => void;
   sending?: boolean;
   retrySend?: boolean;
   disconnected?: boolean;
@@ -348,10 +349,11 @@ export function Composer(props: {
         onCompositionStart={() => props.onCompositionChange?.(true)}
         onCompositionEnd={() => props.onCompositionChange?.(false)}
         onFocus={props.onFocus}
+        onBlur={props.onBlur}
         onKeyDown={onKey}
         onPaste={e=>{const files=Array.from(e.clipboardData?.files??[]);const plan=pasteHandling(files.length,e.clipboardData?.getData("text/plain")??"");if(plan.attach){if(!plan.keepDefault)e.preventDefault();props.onFiles?.(files);}}}
       />
-      <div class="composer-bar">
+      <div class={`composer-bar${props.running || props.stopping ? " has-stop" : ""}`}>
         <div class="bar-left">
           {props.attachButton}{props.left}
           <Show when={props.running}><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></Show>

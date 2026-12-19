@@ -1,6 +1,6 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
 import type { ContextUsage, DurableEvent, LiveBlock, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
-import { blockerSummary, safetyBlockReason, SAFETY_RETRY_CODES, canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
+import { blockerSummary, safetyBlockReason, SAFETY_RETRY_CODES, canApplyContextUsage, compareDecimal, createWeakAppendCache, runWeakAppendCache } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
@@ -360,7 +360,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
 }
 
-const sessionProjectionCache: AppendCacheEntry<ProjectionAcc>[] = [];
+const sessionProjectionCache = createWeakAppendCache<ProjectionAcc>();
 
 function projectionView(st: ProjectionAcc): SessionTimelineProjection {
   return {
@@ -388,7 +388,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
 
 export function getSessionTimelineProjection(events: readonly DurableEvent[]): SessionTimelineProjection {
   if (events.length === 0) return createProjectionAcc();
-  let st = runAppendCache(
+  let st = runWeakAppendCache(
     sessionProjectionCache,
     events,
     4,
@@ -415,13 +415,13 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
       rebuilt.lastSeq = e.seq ?? "0";
       stepProjection(rebuilt, e);
     }
-    sessionProjectionCache[0] = {
+    sessionProjectionCache.byArray.set(events, {
       events,
       len: events.length,
       first: events[0],
       last: events[events.length - 1],
       state: rebuilt,
-    };
+    });
     st = rebuilt;
   }
   return projectionView(st);
@@ -497,7 +497,9 @@ export function windowSwitchDetail(activation: DurableEvent, events: DurableEven
 
 /** 正文里的 <note> 是账本记录，不展示；代码里的原样保留 / Inline notes are ledger records; keep ones quoted in code. */
 export const stripNotes = (text: string) =>
-  text.replace(/(\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60)|<note\b[^<>]*\/>|<note\b[^<>]*>[\s\S]*?<\/note>|<note\s+kind=(?![\s\S]*<\/note>)[\s\S]*$/g, (_m, code?: string) => code ?? "").trimEnd();
+  !text.includes("<note")
+    ? text.trimEnd()
+    : text.replace(/(\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60)|<note\b[^<>]*\/>|<note\b[^<>]*>[\s\S]*?<\/note>|<note\s+kind=(?![\s\S]*<\/note>)[\s\S]*$/g, (_m, code?: string) => code ?? "").trimEnd();
 
 /**
  * 按 seq 把思考、正文分块和工具调用排成一条时间线：相邻同类分块合并；
@@ -571,6 +573,8 @@ interface TurnFlowAcc {
   dirtyCleaned: boolean;
   // Stabilized grouped cache by mode key
   groupedCache: Map<string, FlowSegment[]>;
+  // Incremental stripNotes cache for streaming tail text
+  pendingStrip?: { raw: string; stripped: string };
 }
 
 function createTurnFlowAcc(): TurnFlowAcc {
@@ -709,11 +713,57 @@ function sameSegment(a: FlowSegment, b: FlowSegment): boolean {
   return false;
 }
 
-const turnFlowCache: AppendCacheEntry<TurnFlowAcc>[] = [];
+const turnFlowCache = createWeakAppendCache<TurnFlowAcc>();
+
+function groupSegments(visible: readonly FlowSegment[], liveTail: boolean, isPinned?: (seg: GroupChildSegment) => boolean): FlowSegment[] {
+  const grouped: FlowSegment[] = [];
+  let run: GroupChildSegment[] = [];
+  const flushRun = () => {
+    if (run.length === 0) return;
+    const tools = run.filter((s): s is Extract<GroupChildSegment, { kind: "tool" }> => s.kind === "tool");
+    if (tools.length >= 2) {
+      grouped.push({ kind: "group", key: tools[0].callId, callId: tools[0].callId, items: run });
+    } else {
+      grouped.push(...run);
+    }
+    run = [];
+  };
+  for (const seg of visible) {
+    if ((seg.kind === "tool" || seg.kind === "reasoning") && !isPinned?.(seg)) {
+      run.push(seg);
+    } else {
+      flushRun();
+      grouped.push(seg);
+    }
+  }
+  const tail = liveTail && run.at(-1)?.kind === "reasoning" ? run.pop() : undefined;
+  flushRun();
+  if (tail) grouped.push(tail);
+  return grouped;
+}
+
+function stripNotesCached(st: TurnFlowAcc, raw: string): string {
+  if (!raw.includes("<note")) return raw.trimEnd();
+  const prev = st.pendingStrip;
+  if (prev && prev.raw === raw) return prev.stripped;
+  if (prev && raw.startsWith(prev.raw)) {
+    const delta = raw.slice(prev.raw.length);
+    const tailWindow = prev.raw.slice(-16);
+    if (!delta.includes("<note") && !delta.includes("</note") && !delta.includes("`")
+      && !tailWindow.includes("<") && !prev.raw.includes("<note kind=")) {
+      const stripped = (prev.stripped + delta).trimEnd();
+      st.pendingStrip = { raw, stripped };
+      return stripped;
+    }
+  }
+  const stripped = stripNotes(raw);
+  st.pendingStrip = { raw, stripped };
+  return stripped;
+}
 
 export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): FlowSegment[] {
   if (events.length === 0) return [];
-  let st = runAppendCache(
+  let st = runWeakAppendCache(
     turnFlowCache,
     events,
     16,
@@ -736,13 +786,13 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
       st.lastSeq = e.seq ?? "0";
       stepTurnFlowAcc(st, e);
     }
-    turnFlowCache[0] = {
+    turnFlowCache.byArray.set(events, {
       events,
       len: events.length,
       first: events[0],
       last: events[events.length - 1],
       state: st,
-    };
+    });
   }
   if (st.dirtyCleaned) {
     const cleaned: FlowSegment[] = [];
@@ -754,54 +804,55 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     st.groupedCache.clear();
   }
   const pending = options?.pending;
-  const cacheKey = options?.isPinnedOutside || pending ? "" : (options?.liveTail ? "live" : "settled");
-  if (cacheKey) {
-    const cached = st.groupedCache.get(cacheKey);
+  const liveTail = !!options?.liveTail;
+  const isPinned = options?.isPinnedOutside;
+  const baseKey = liveTail ? "live" : "settled";
+  if (!isPinned && !pending) {
+    const cached = st.groupedCache.get(baseKey);
     if (cached) return cached;
   }
-  // 连续的思考+工具调用（至少含2个工具）折叠为一组；report、正文和换窗作为分隔点。
-  const grouped: FlowSegment[] = [];
-  let run: GroupChildSegment[] = [];
-  const flushRun = () => {
-    if (run.length === 0) return;
-    const tools = run.filter((s): s is Extract<GroupChildSegment, { kind: "tool" }> => s.kind === "tool");
-    if (tools.length >= 2) {
-      grouped.push({ kind: "group", key: tools[0].callId, callId: tools[0].callId, items: run });
-    } else {
-      grouped.push(...run);
-    }
-    run = [];
-  };
-  const isPinned = options?.isPinnedOutside;
-  let visible = st.cleanedOut;
-  if (pending) {
-    visible = [...visible];
+
+  let grouped: FlowSegment[];
+  // Keep completed segments cached during streaming when pending only appends/updates a text tail.
+  const canFastAppendText = !!pending && !isPinned && !pending.reasoning && !!pending.text && (() => {
     const last = st.rawOut.at(-1);
-    for (const kind of ["reasoning", "text"] as const) {
-      if (!pending[kind]) continue;
-      const merge = last?.kind === kind && last.messageId === pending.messageId && !(kind === "text" && pending.reasoning);
-      // A new step after a tool has a live-only separator. Keep real
-      // newlines within a growing Markdown segment intact.
-      const suffix = kind === "text" && last?.kind === "tool" ? pending.text.replace(/^\n/, "") : pending[kind];
-      const raw = merge ? last.text + suffix : suffix;
-      const text = kind === "text" ? stripNotes(raw) : raw;
-      if (merge && st.cleanedByRaw.at(-1)) visible.pop();
-      if (text) visible.push({ kind, key: merge ? last.key : "live:" + kind, messageId: pending.messageId, text });
+    return !last || last.kind === "text" || last.kind === "report" || last.kind === "window";
+  })();
+  if (canFastAppendText && pending) {
+    let base = st.groupedCache.get(baseKey);
+    if (!base) {
+      base = groupSegments(st.cleanedOut, liveTail);
+      st.groupedCache.set(baseKey, base);
     }
-  }
-  for (const seg of visible) {
-    if ((seg.kind === "tool" || seg.kind === "reasoning") && !isPinned?.(seg)) {
-      run.push(seg);
-    } else {
-      flushRun();
-      grouped.push(seg);
+    const last = st.rawOut.at(-1);
+    const merge = last?.kind === "text" && last.messageId === pending.messageId;
+    const raw = merge ? last.text + pending.text : pending.text;
+    const text = stripNotesCached(st, raw);
+    const dropLast = merge && !!st.cleanedByRaw.at(-1);
+    grouped = dropLast ? base.slice(0, -1) : base.slice();
+    if (text) grouped.push({ kind: "text", key: merge ? last.key : "live:text", messageId: pending.messageId, text });
+  } else {
+    let visible = st.cleanedOut;
+    if (pending) {
+      visible = [...visible];
+      const last = st.rawOut.at(-1);
+      for (const kind of ["reasoning", "text"] as const) {
+        if (!pending[kind]) continue;
+        const merge = last?.kind === kind && last.messageId === pending.messageId && !(kind === "text" && pending.reasoning);
+        // A new step after a tool has a live-only separator. Keep real
+        // newlines within a growing Markdown segment intact.
+        const suffix = kind === "text" && last?.kind === "tool" ? pending.text.replace(/^\n/, "") : pending[kind];
+        const raw = merge ? last.text + suffix : suffix;
+        const text = kind === "text" ? stripNotesCached(st, raw) : raw;
+        if (merge && st.cleanedByRaw.at(-1)) visible.pop();
+        if (text) visible.push({ kind, key: merge ? last.key : "live:" + kind, messageId: pending.messageId, text });
+      }
     }
+    grouped = groupSegments(visible, liveTail, isPinned);
   }
-  const tail = options?.liveTail && run.at(-1)?.kind === "reasoning" ? run.pop() : undefined;
-  flushRun();
-  if (tail) grouped.push(tail);
+
   // Stabilize segment identities against previous grouped result so unchanged segments keep === identity.
-  const prevKey = options?.liveTail ? "prev:live" : "prev:settled";
+  const prevKey = liveTail ? "prev:live" : "prev:settled";
   const prev = st.groupedCache.get(prevKey);
   if (prev) {
     for (let i = 0; i < grouped.length; i++) {
@@ -811,7 +862,7 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     }
   }
   st.groupedCache.set(prevKey, grouped);
-  if (cacheKey) st.groupedCache.set(cacheKey, grouped);
+  if (!isPinned && !pending) st.groupedCache.set(baseKey, grouped);
   return grouped;
 }
 /**
@@ -824,24 +875,70 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
   events: readonly DurableEvent[],
   inputRuns: Map<string, string>,
 ): M[] {
+  if (messages.length < 2 || inputRuns.size === 0) return messages;
   const starts = getSessionTimelineProjection(events).runStarts;
-  let out: M[] | undefined;
-  for (const m of messages) {
+  if (starts.size === 0) return messages;
+  const inputs: Array<{ idx: number; seq: string; runId: string }> = [];
+  let monotonic = true;
+  let moveCount = 0;
+  const beforeIdx = new Map<number, M[]>();
+  const movedIndices = new Set<number>();
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    const isInputRole = m.role === "user" || m.role === "system_notification";
+    const mappedRun = isInputRole ? inputRuns.get(m.message_id) : undefined;
+    if (mappedRun !== undefined) {
+      if (m.seq) {
+        if (inputs.length > 0 && compareDecimal(m.seq, inputs[inputs.length - 1].seq) < 0) monotonic = false;
+        inputs.push({ idx: i, seq: m.seq, runId: mappedRun });
+      }
+      continue;
+    }
     // 迟到的 user 消息只在它不是窗口内已映射的回合输入时挪动 / Late user rows move only when not a mapped input here.
-    const late = m.role === "assistant" || m.role === "tool" || ((m.role === "user" || m.role === "system_notification") && !inputRuns.has(m.message_id));
-    if (!late || !m.run_id) continue;
+    const late = m.role === "assistant" || m.role === "tool" || isInputRole;
+    if (!late || !m.run_id || inputs.length === 0) continue;
     const start = starts.get(m.run_id);
     if (!start) continue;
-    const list: M[] = out ?? messages;
-    const at = list.indexOf(m);
-    const target = list.findIndex((u, i) => i < at && (u.role === "user" || u.role === "system_notification") && !!u.seq
-      && compareDecimal(u.seq, start) > 0 && inputRuns.has(u.message_id) && inputRuns.get(u.message_id) !== m.run_id);
-    if (target < 0) continue;
-    out = [...list];
-    out.splice(at, 1);
-    out.splice(target, 0, m);
+    let targetIdx = -1;
+    if (monotonic) {
+      let lo = 0;
+      let hi = inputs.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (compareDecimal(inputs[mid].seq, start) <= 0) lo = mid + 1;
+        else hi = mid;
+      }
+      while (lo < inputs.length && inputs[lo].runId === m.run_id) lo++;
+      if (lo < inputs.length) targetIdx = inputs[lo].idx;
+    } else {
+      for (let k = 0; k < inputs.length; k++) {
+        if (compareDecimal(inputs[k].seq, start) > 0 && inputs[k].runId !== m.run_id) {
+          targetIdx = inputs[k].idx;
+          break;
+        }
+      }
+    }
+    if (targetIdx >= 0) {
+      movedIndices.add(i);
+      let bucket = beforeIdx.get(targetIdx);
+      if (!bucket) {
+        bucket = [];
+        beforeIdx.set(targetIdx, bucket);
+      }
+      bucket.push(m);
+      moveCount++;
+    }
   }
-  return out ?? messages;
+  if (moveCount === 0) return messages;
+  const out: M[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const inserted = beforeIdx.get(i);
+    if (inserted) {
+      for (let k = 0; k < inserted.length; k++) out.push(inserted[k]);
+    }
+    if (!movedIndices.has(i)) out.push(messages[i]);
+  }
+  return out;
 }
 
 export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");

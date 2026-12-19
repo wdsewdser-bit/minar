@@ -11,12 +11,13 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
   ({ event_id: String(seq), gseq: String(seq), seq: String(seq), stream_id: "s1", run_id, event_version: 1, at_ms: seq, type, data }) as unknown as DurableEvent;
 
 const vite = await createServer({
+  configFile: false,
   root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
   appType: "custom",
   plugins: [solidPlugin({ ssr: true })],
   ssr: { noExternal: true },
   optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false },
+  server: { middlewareMode: true, ws: false, watch: null },
 });
 
 test.after(async () => { await vite.close(); });

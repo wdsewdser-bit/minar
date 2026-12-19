@@ -3,6 +3,88 @@ use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
+
+fn build_chat_lines(state: &State, budget: usize) -> Vec<Line<'static>> {
+    let mut chunks = Vec::new();
+    let mut count = 0;
+    if let Some(session) = state.current() {
+        for row in session.rows.iter().rev() {
+            if count >= budget {
+                break;
+            }
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            if row.kind == "tool" {
+                lines.push(Line::styled(
+                    format!("  [tool] {}", safe(&row.text)),
+                    Style::default().fg(Color::Yellow),
+                ));
+                count += 1;
+                chunks.push(lines);
+                continue;
+            }
+            let (label, label_style, body_style) = match row.kind.as_str() {
+                "user" => ("You", Style::default().fg(Color::Cyan), None),
+                "system_notification" => (
+                    "[System]",
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                    Some(Style::default().fg(Color::Gray)),
+                ),
+                _ => ("Assistant", Style::default().fg(Color::Green), None),
+            };
+            lines.push(Line::styled(label, label_style));
+            if !row.reasoning.is_empty() {
+                lines.push(Line::styled(
+                    if state.show_thinking {
+                        "  [thinking]"
+                    } else {
+                        "  [thinking collapsed: F2]"
+                    },
+                    Style::default().fg(Color::DarkGray),
+                ));
+                if state.show_thinking {
+                    for text in safe(&row.reasoning).lines() {
+                        lines.push(Line::styled(
+                            format!("  {text}"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                }
+            }
+            for text in safe(&row.text).split('\n') {
+                if let Some(style) = body_style {
+                    lines.push(Line::styled(text.to_owned(), style));
+                } else {
+                    lines.push(Line::raw(text.to_owned()));
+                }
+            }
+            lines.push(Line::raw(""));
+            count += lines.len();
+            chunks.push(lines);
+        }
+    }
+    chunks.into_iter().rev().flatten().collect()
+}
+
+/// Clamp a desired `PageUp` scroll offset against the actual visual height of the current session.
+pub(super) fn clamp_scroll(state: &State, desired: u16) -> u16 {
+    if desired == 0 {
+        return 0;
+    }
+    let (vw, vh) = state.viewport();
+    let chat_width = if vw > 0 { vw } else { 78 };
+    let chat_height = if vh > 0 { vh } else { 16 };
+    let budget = chat_height as usize + desired as usize;
+    let lines = build_chat_lines(state, budget);
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let visual_rows = paragraph.line_count(chat_width);
+    let max_scroll = visual_rows
+        .saturating_sub(chat_height as usize)
+        .min(u16::MAX as usize) as u16;
+    desired.min(max_scroll)
+}
+
 pub fn draw(frame: &mut Frame, state: &State) {
     let area = frame.area();
     if area.width < 36 || area.height < 10 {
@@ -64,77 +146,30 @@ pub fn draw(frame: &mut Frame, state: &State) {
         columns[0],
         &mut selection,
     );
+
+    let chat_width = columns[1].width.saturating_sub(2);
+    let chat_height = columns[1].height.saturating_sub(2);
+    state.set_viewport(chat_width, chat_height);
     // Each logical line occupies at least one visual row. Walk backwards only
     // far enough to fill the viewport plus its scroll offset before wrapping.
-    let budget = columns[1].height.saturating_sub(2) as usize + state.scroll as usize;
-    let mut chunks = Vec::new();
-    let mut count = 0;
-    if let Some(session) = state.current() {
-        for row in session.rows.iter().rev() {
-            if count >= budget { break; }
-            let mut lines: Vec<Line> = Vec::new();
-            if row.kind == "tool" {
-                lines.push(Line::styled(
-                    format!("  [tool] {}", safe(&row.text)),
-                    Style::default().fg(Color::Yellow),
-                ));
-                count += 1;
-                chunks.push(lines);
-                continue;
-            }
-            lines.push(Line::styled(
-                if row.kind == "user" {
-                    "You"
-                } else {
-                    "Assistant"
-                },
-                Style::default().fg(if row.kind == "user" {
-                    Color::Cyan
-                } else {
-                    Color::Green
-                }),
-            ));
-            if !row.reasoning.is_empty() {
-                lines.push(Line::styled(
-                    if state.show_thinking {
-                        "  [thinking]"
-                    } else {
-                        "  [thinking collapsed: F2]"
-                    },
-                    Style::default().fg(Color::DarkGray),
-                ));
-                if state.show_thinking {
-                    for text in safe(&row.reasoning).lines() {
-                        lines.push(Line::styled(
-                            format!("  {text}"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                }
-            }
-            for text in safe(&row.text).split('\n') {
-                lines.push(Line::raw(text.to_owned()));
-            }
-            lines.push(Line::raw(""));
-            count += lines.len();
-            chunks.push(lines);
-        }
-    }
-    let lines: Vec<Line> = chunks.into_iter().rev().flatten().collect();
+    let budget = chat_height as usize + state.scroll as usize;
+    let lines = build_chat_lines(state, budget);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
             .title(" Harness [F2 thinking | PgUp/PgDn] "),
     );
     // Ratatui's Unicode-aware wrapping computes visual rows (including CJK width and wrapped lines).
-    let visual_rows = paragraph.line_count(columns[1].width.saturating_sub(2));
+    let visual_rows = paragraph.line_count(chat_width);
     let max_scroll = visual_rows
-        .saturating_sub(columns[1].height.saturating_sub(2) as usize)
+        .saturating_sub(chat_height as usize)
         .min(u16::MAX as usize) as u16;
+    let effective_scroll = state.scroll.min(max_scroll);
     frame.render_widget(
-        paragraph.scroll((max_scroll.saturating_sub(state.scroll), 0)),
+        paragraph.scroll((max_scroll.saturating_sub(effective_scroll), 0)),
         columns[1],
     );
+
     let input = safe(&state.input);
     let prefix = safe(&state.input[..state.input_cursor]);
     let row = prefix.bytes().filter(|&b| b == b'\n').count();
@@ -147,10 +182,7 @@ pub fn draw(frame: &mut Frame, state: &State) {
     let scroll_top = row.saturating_sub(height - 1);
     frame.render_widget(
         Paragraph::new(input)
-            .scroll((
-                scroll_top.min(u16::MAX as usize) as u16,
-                horizontal,
-            ))
+            .scroll((scroll_top.min(u16::MAX as usize) as u16, horizontal))
             .block(Block::default().borders(Borders::ALL).title(
                 " Enter send | F1 help | F3/4/5 model/effort/tier | F6 settings | Ctrl+N new | Ctrl+C ",
             )),
@@ -309,11 +341,13 @@ pub fn draw(frame: &mut Frame, state: &State) {
         );
     }
 }
+
 fn safe(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
 }
+
 fn popup(area: Rect, width: u16, height: u16) -> Rect {
     let w = area.width.saturating_mul(width) / 100;
     let h = area.height.saturating_mul(height) / 100;

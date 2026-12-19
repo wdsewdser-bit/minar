@@ -11,7 +11,8 @@ import type { DurableEvent, SubagentItem } from "../src/types.ts";
 const vite = await createServer({
   configFile: false,
   plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true },
+  server: { middlewareMode: true, ws: false, watch: null },
+  optimizeDeps: { noDiscovery: true },
   appType: "custom",
 });
 after(() => vite.close());

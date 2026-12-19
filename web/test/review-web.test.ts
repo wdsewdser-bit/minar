@@ -39,8 +39,8 @@ test("Vite proxies interrupt and attachment uploads without changing the method,
   const addr = upstream.address();
   assert.ok(addr && typeof addr === "object");
   try {
-    const vite = await createServer({ configFile: false, logLevel: "silent", server: {
-      host: "127.0.0.1", port: 0, ws: false, proxy: { "/api": { ...api, target: "http://127.0.0.1:" + addr.port } },
+    const vite = await createServer({ configFile: false, logLevel: "silent", optimizeDeps: { noDiscovery: true }, server: {
+      host: "127.0.0.1", port: 0, ws: false, watch: null, proxy: { "/api": { ...api, target: "http://127.0.0.1:" + addr.port } },
     } });
     try {
       await vite.listen();

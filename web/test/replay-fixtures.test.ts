@@ -22,7 +22,8 @@ const rawReadMutation: Plugin = {
 const vite = await createServer({
   configFile: false,
   plugins: [...(process.env.HARNESS_REPLAY_RAW_READ === "1" ? [rawReadMutation] : []), solid({ ssr: true })],
-  server: { middlewareMode: true, hmr: false, watch: null },
+  server: { middlewareMode: true, ws: false, watch: null },
+  optimizeDeps: { noDiscovery: true },
   appType: "custom",
 });
 after(() => vite.close());
