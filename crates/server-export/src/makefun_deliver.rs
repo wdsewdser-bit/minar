@@ -17,7 +17,7 @@ const MAX_FIX_CHARS: usize = 1500;
 /// 由后端确定的会话清单：调用会话所在的整个会话家族里，能定位到 Claude 会话文件的那些。
 /// Backend-determined sessions: the caller's whole family, those with a locatable Claude session file.
 #[derive(Default, Debug)]
-pub(super) struct SessionPlan {
+pub struct SessionPlan {
     /// Minar 导出的 ATIF 轨迹（文件名, JSON 文本）：Claude 通道的回合由 jsonl 解析而来，其余通道的回合取自事件库；运行时写进临时目录，用完删除。
     pub atif: Vec<(String, String)>,
     pub skipped: Vec<String>,
@@ -32,7 +32,7 @@ const CLAUDE_BACKEND_KINDS: [&str; 2] = ["claude-bridge", "claude"];
 
 /// 家族 = 根会话下 parent_session_id 递归得到的全部会话（含根）。只查库，不碰文件内容。
 /// Family = root plus every descendant via parent_session_id. Store lookups only.
-pub(super) fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<String>> {
+pub fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<String>> {
     let mut root = session_id.to_owned();
     for _ in 0..64 {
         let parent: Option<String> = db
@@ -51,7 +51,7 @@ pub(super) fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlit
 }
 
 /// Minar 存的 Claude SDK session uuid（provider_resume 元数据里的 native_ref）。
-pub(super) fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option<String> {
+pub fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option<String> {
     for kind in CLAUDE_BACKEND_KINDS {
         let raw: Option<String> = db
             .query_row("SELECT value_json FROM meta WHERE key=?1", [format!("provider_resume:{kind}:{session_id}")], |r| r.get(0))
@@ -65,19 +65,19 @@ pub(super) fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option
 }
 
 /// ~/.claude/projects/*/<uuid>.jsonl：只看文件是否存在。
-pub(super) fn locate_session_file(projects: &Path, uuid: &str) -> Option<PathBuf> {
+pub fn locate_session_file(projects: &Path, uuid: &str) -> Option<PathBuf> {
     let name = format!("{uuid}.jsonl");
     std::fs::read_dir(projects).ok()?.flatten().map(|e| e.path().join(&name)).find(|p| p.is_file())
 }
 
 /// 规范化路径用于比较：统一分隔符、去掉尾部斜杠、忽略大小写。
-pub(super) fn norm_path(p: &str) -> String {
+pub fn norm_path(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
 }
 
 /// 真实写过 repo 目录下文件的会话：type='file.change' 且 phase='applied' 的事件，按会话统计不同文件数。
 /// Sessions that really wrote files under the repo: applied file.change events, distinct files per session.
-pub(super) fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<Vec<(String, usize)>> {
+pub fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<Vec<(String, usize)>> {
     let prefix = format!("{}/", norm_path(&repo.to_string_lossy()));
     let has_file_change: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_change')",
@@ -145,7 +145,7 @@ pub(super) fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::
 }
 
 /// 调用者的家族，加上所有真实写过 repo 的会话所在的家族（按根会话去重）。
-pub(super) fn families_to_include(db: &rusqlite::Connection, session_id: &str, repo: Option<&Path>) -> (Vec<String>, Vec<String>) {
+pub fn families_to_include(db: &rusqlite::Connection, session_id: &str, repo: Option<&Path>) -> (Vec<String>, Vec<String>) {
     let mut ids = family_ids(db, session_id).unwrap_or_else(|_| vec![session_id.to_owned()]);
     let caller_ids = ids.clone();
     let mut notes = vec![format!("家族 {session_id}：调用者所在的会话家族（{} 个会话）", ids.len())];
@@ -177,7 +177,7 @@ fn effort_declarable(level: &str) -> bool {
     !level.is_empty() && !["auto", "custom", "default", "unknown", "null", "n/a"].contains(&level)
 }
 
-pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &str, claude_dir: Option<&Path>, repo: Option<&Path>) -> SessionPlan {
+pub fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &str, claude_dir: Option<&Path>, repo: Option<&Path>) -> SessionPlan {
     let mut plan = SessionPlan::default();
     plan.effort = db
         .query_row("SELECT current_thinking FROM session WHERE id=?1", [session_id], |r| r.get::<_, Option<String>>(0))
@@ -192,7 +192,7 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
         // Claude 通道的回合走 Claude 的 jsonl（只定位路径）；其余通道的回合由 Minar 导出 ATIF。两者时间段不重叠。
         let mut included = false;
         let prefix = repo.map(|r| format!("{}/", norm_path(&r.to_string_lossy())));
-        let keep_repo = |changes: &mut Vec<super::makefun_atif::ChangeRow>| {
+        let keep_repo = |changes: &mut Vec<crate::makefun_atif::ChangeRow>| {
             if let Some(prefix) = &prefix {
                 changes.retain(|c| norm_path(&c.path).starts_with(prefix.as_str()));
             }
@@ -204,10 +204,10 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
                     let (parent, cwd): (Option<String>, String) = db
                         .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
                         .unwrap_or((None, String::new()));
-                    let windows = super::makefun_atif::claude_windows(db, &id).unwrap_or_default();
-                    let mut changes = super::makefun_atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
+                    let windows = crate::makefun_atif::claude_windows(db, &id).unwrap_or_default();
+                    let mut changes = crate::makefun_atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
                     keep_repo(&mut changes);
-                    match super::makefun_claude::build_claude_atif(&file, &id, parent.as_deref(), &cwd, &changes) {
+                    match crate::makefun_claude::build_claude_atif(&file, &id, parent.as_deref(), &cwd, &changes) {
                         Some((doc, stats)) => {
                             plan.atif.push((format!("minar-{id}.claude.atif.json"), doc.to_string()));
                             plan.family_notes.push(format!("{id}: Claude 会话导出为 ATIF（assistant {} 条，用户输入 {} 条，派生写入 {}，丢弃归属不唯一的改动 {}）", stats.assistant, stats.user, stats.derived, stats.dropped_changes));
@@ -219,13 +219,13 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
                 None => plan.skipped.push(format!("{id}: Claude 会话文件未找到")),
             }
         }
-        let atif = super::makefun_atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
+        let atif = crate::makefun_atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
             // 只保留作品仓库里的文件改动，仓库外的临时文件不进记录。
             if let Some(repo) = repo {
                 let prefix = format!("{}/", repo.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase());
                 i.changes.retain(|c| c.path.replace('\\', "/").to_ascii_lowercase().starts_with(&prefix));
             }
-            super::makefun_atif::build_atif(&i)
+            crate::makefun_atif::build_atif(&i)
         });
         if let Some(doc) = atif {
             plan.atif.push((format!("minar-{id}.atif.json"), doc.to_string()));
@@ -242,12 +242,12 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
 /// 工作区里有 CLAUDE.md / AGENTS.md 就逐个 --context 带上；没有任何指令文件才声明 --instructions none；有 .claude 目录则不替模型下结论。
 const SYSTEM_PROMPT_GAP: &str = "the Minar harness does not record the assembled system prompt in its session log";
 
-pub(super) fn carries_system_prompt(doc: &[u8]) -> bool {
+pub fn carries_system_prompt(doc: &[u8]) -> bool {
     serde_json::from_slice::<Value>(doc).ok().and_then(|v| v["steps"].as_array().map(|steps|
         steps.iter().any(|s| s["source"] == "system"))).unwrap_or(false)
 }
 
-pub(super) fn instruction_args(workspace: &Path) -> Vec<String> {
+pub fn instruction_args(workspace: &Path) -> Vec<String> {
     let mut args = Vec::new();
     for name in ["CLAUDE.md", "AGENTS.md"] {
         let p = workspace.join(name);
@@ -262,7 +262,7 @@ pub(super) fn instruction_args(workspace: &Path) -> Vec<String> {
 }
 
 /// 会话记录类失败写入 meta makefun:last_failure（与 auto_makefun 的 makefun_failure 同一个键，设置页可见）。
-pub(super) fn record_failure(store: &harness_store::Store, reason: &str) {
+pub fn record_failure(store: &harness_store::Store, reason: &str) {
     eprintln!("make.fun: {reason}");
     let raw = json!(reason).to_string();
     if let Err(err) = store.write_with(move |tx, _| {
@@ -273,7 +273,7 @@ pub(super) fn record_failure(store: &harness_store::Store, reason: &str) {
     }
 }
 
-pub(super) struct DeliverConfig {
+pub struct DeliverConfig {
     /// None = 交给 kit 自动发现（仅测试用）；生产总是 Some。
     pub sessions: Option<SessionPlan>,
     pub keypair: PathBuf,
@@ -310,12 +310,12 @@ fn find_auto_dir(repo: &Path) -> PathBuf {
             return cand;
         }
     }
-    crate::harness_home()
+    harness_server_core::harness_home()
         .map(|home| home.join("makefun").join(".auto"))
         .unwrap_or_else(|_| repo.parent().unwrap_or(repo).join(".auto"))
 }
 
-pub(super) fn repo_arg(args: &Value) -> Result<PathBuf, ToolsError> {
+pub fn repo_arg(args: &Value) -> Result<PathBuf, ToolsError> {
     let repo = args["repo"].as_str().filter(|s| !s.trim().is_empty());
     repo.map(PathBuf::from)
         .ok_or_else(|| ToolsError::InvalidArgument("makefun_deliver: 'repo' is required".into()))
@@ -403,7 +403,7 @@ fn unique_temp_dir() -> std::io::Result<TempDir> {
 
 /// 一行一个值（kit 的 --redact-secret-file 格式）：去重，丢掉过短值，值内换行拆成多行。
 /// One value per line (the kit's --redact-secret-file format).
-pub(super) fn assemble_secret_lines(keypair_text: Option<&str>, extra: &[String]) -> Vec<String> {
+pub fn assemble_secret_lines(keypair_text: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut push = |s: &str| {
         for l in s.lines() {
@@ -628,19 +628,19 @@ fn parse_json(text: &str) -> Option<Value> {
 
 /// 会话记录类检查项：模型不能看到修复说明。
 /// Transcript-class checks: their fix text never reaches the model.
-pub(super) fn is_session_check(id: &str) -> bool {
+pub fn is_session_check(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
     id.starts_with("thinking_")
         || id.starts_with("transcripts_")
         || ["session", "transcript", "recording"].iter().any(|w| id.contains(w))
 }
 
-pub(super) struct Classified {
+pub struct Classified {
     pub work: Vec<Value>,
     pub session_failed: bool,
 }
 
-pub(super) fn classify_checks(report: &Value) -> Classified {
+pub fn classify_checks(report: &Value) -> Classified {
     let mut work = Vec::new();
     let mut session_failed = false;
     for c in report["checks"].as_array().into_iter().flatten() {
@@ -721,7 +721,7 @@ fn fail(log: &mut Log, commit: Option<&str>, mode: &str, error: &str) -> Value {
     v
 }
 
-pub(super) fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
+pub fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
     let mut v = deliver_inner(args, cfg, cancelled)?;
     if let (Some(plan), Some(o)) = (&cfg.sessions, v.as_object_mut()) {
         o.insert("sessions_included".into(), json!(plan.atif.len()));
@@ -1361,7 +1361,7 @@ if (a[0] === 'init') {
     fn real_kit_check() {
         let Ok(repo) = std::env::var("MAKEFUN_REAL_REPO") else { return };
         let slug = std::env::var("MAKEFUN_REAL_SLUG").unwrap();
-        let mut cfg = DeliverConfig::production(Path::new(&repo), super::super::super::provider_catalog::known_secrets());
+        let mut cfg = DeliverConfig::production(Path::new(&repo), Vec::new());
         if let Ok(db) = std::env::var("MAKEFUN_REAL_DB") {
             // 以真实 Minar 会话身份：MAKEFUN_REAL_DB=<harness sqlite>，MAKEFUN_REAL_SESSION=<session id>
             let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();

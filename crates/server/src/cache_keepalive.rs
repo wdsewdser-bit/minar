@@ -563,15 +563,30 @@ impl ProviderRegistry {
         let elapsed = |t| harness_runtime::clock_util::elapsed(clock, t);
         let reason = keeper.reason_with(p, false, self.keeper_quota(request), elapsed);
         let interval = p.effective_interval_secs();
+        let now_ms = clock.now_ms();
+        let ttl_ms = (p.ttl_secs as i64).saturating_mul(1000);
         let age = keeper.started.map(|t| elapsed(t).as_millis() as i64);
+        let last_activity_ms = age.map(|ms| now_ms.saturating_sub(ms));
+        let expires_at_ms = last_activity_ms.map(|at| at.saturating_add(ttl_ms));
+        let remaining_ms = expires_at_ms.map(|exp| exp.saturating_sub(now_ms).max(0));
+        let cache_status = match remaining_ms {
+            Some(ms) if ms > 0 => "warm",
+            Some(_) => "expired",
+            None => "unknown",
+        };
         self.keeper_status(&request.session_id, json!({
             "state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,
-            "expires_at_ms":age.map(|ms|clock.now_ms()+p.ttl_secs as i64*1000-ms),
+            "turn_running":false,
+            "cache_status":cache_status,
+            "last_activity_ms":last_activity_ms,
+            "ttl_ms":ttl_ms,
+            "remaining_ms":remaining_ms,
+            "expires_at_ms":expires_at_ms,
             "ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,
             "cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"failures":keeper.failures,"max_idle_keepalives":p.max_idle,
             "max_idle_source":p.max_idle_source,"quota_wake_in_secs":keeper.quota_wake_in_secs,
             "next_at_ms":if reason.is_none(){keeper.next_probe_in_ms(p, elapsed)
-                .map(|ms|clock.now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))}else{None}
+                .map(|ms|now_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))}else{None}
         }));
         reason.is_none()
     }
@@ -607,24 +622,50 @@ impl ProviderRegistry {
                     harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
                     continue;
                 };
-                let p = registry.child_keeper_policy(&request);
-                if p.ttl_secs != baseline_policy.ttl_secs || p.enabled != baseline_policy.enabled {
-                    keeper.stop("ttl_configuration_changed");
-                    if let Some(saved) = keeper.snapshot(registry.clock.as_ref()) { registry.save_keeper(&request, saved, false); }
+                // Offload synchronous SQLite reads/writes from the 1s keeper loop off Tokio async workers.
+                let tick_reg = Arc::clone(&registry);
+                let tick_req = request.clone();
+                let tick_base_ttl = baseline_policy.ttl_secs;
+                let tick_base_enabled = baseline_policy.enabled;
+                let Ok((returned_keeper, keep_running, due_probe)) = tokio::task::spawn_blocking(move || {
+                    let mut keeper = keeper;
+                    let p = tick_reg.child_keeper_policy(&tick_req);
+                    if p.ttl_secs != tick_base_ttl || p.enabled != tick_base_enabled {
+                        keeper.stop("ttl_configuration_changed");
+                        if let Some(saved) = keeper.snapshot(tick_reg.clock.as_ref()) {
+                            tick_reg.save_keeper(&tick_req, saved, false);
+                        }
+                    }
+                    if quota_only && tick_reg.keeper_quota_wake(&tick_req).is_none() {
+                        keeper.stop("quota_pause_ended");
+                    }
+                    if !tick_reg.publish_child_keeper(&tick_req, &mut keeper, &p) {
+                        return (keeper, false, false);
+                    }
+                    let elapsed = |t| harness_runtime::clock_util::elapsed(tick_reg.clock.as_ref(), t);
+                    let due = keeper.due_with(&p, false, tick_reg.keeper_quota(&tick_req), elapsed);
+                    (keeper, true, due)
+                }).await else {
+                    break;
+                };
+                keeper = returned_keeper;
+                if !keep_running {
+                    break;
                 }
-                if quota_only && registry.keeper_quota_wake(&request).is_none() {
-                    keeper.stop("quota_pause_ended");
-                }
-                if !registry.publish_child_keeper(&request, &mut keeper, &p) { break; }
                 let clock = Arc::clone(&registry.clock);
-                let elapsed = |t| harness_runtime::clock_util::elapsed(clock.as_ref(), t);
-                if keeper.due_with(&p, false, registry.keeper_quota(&request), elapsed) {
+                if due_probe {
                     let started = harness_runtime::clock_util::now(clock.as_ref());
                     let claude = registry.get_provider(request.provider_id.as_str()).is_some_and(|e| e.kind.starts_with("claude"));
                     let result = registry.keeper_probe(request.clone(), CancellationToken::new()).await;
                     let finished = harness_runtime::clock_util::now(clock.as_ref());
                     keeper.apply_probe(started, finished, &result, claude);
-                    if let Some(saved) = keeper.snapshot(clock.as_ref()) { registry.save_keeper(&request, saved, false); }
+                    if let Some(saved) = keeper.snapshot(clock.as_ref()) {
+                        let save_reg = Arc::clone(&registry);
+                        let save_req = request.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            save_reg.save_keeper(&save_req, saved, false);
+                        }).await;
+                    }
                 }
                 drop(permit);
                 drop(registry);
@@ -702,13 +743,69 @@ impl ProviderRegistry {
         drop(guard);
         Ok(self.cache_keepalive_get())
     }
+    /// Effective prompt-cache TTL in seconds for `(provider_id, model_id)` matching `keeper_policy`.
+    pub(crate) fn effective_cache_ttl_secs(&self, provider_id: &str, model_id: &str) -> u64 {
+        let entry = self.get_provider(provider_id);
+        let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
+        let table = self.capability_table();
+        let table_ttl = table
+            .resolve(provider_id, kind, model_id)
+            .map(|e| e.default_cache_ttl_secs())
+            .filter(|&t| t > 0);
+        let explicit = entry
+            .as_ref()
+            .and_then(|e| e.provider.as_ref())
+            .filter(|p| p.capabilities().supports_explicit_cache_breakpoints)
+            .map(|p| p.capabilities().cache_ttl_secs)
+            .filter(|t| *t == 3600)
+            .or_else(|| table_ttl.filter(|t| *t == 3600));
+        let mut p = self
+            .cache_keepalive
+            .settings
+            .lock()
+            .expect("cache settings")
+            .resolve(provider_id, model_id, kind, table_ttl.or(explicit));
+        if matches!(kind, "claude" | "claude-bridge")
+            && harness_providers::claude_bridge::claude_api_key_mode()
+        {
+            p.ttl_secs = 300;
+        }
+        let explicit_protocol = entry
+            .as_ref()
+            .and_then(|e| e.provider.as_ref())
+            .is_some_and(|v| v.capabilities().supports_explicit_cache_breakpoints);
+        if p.ttl_secs == 0
+            || ((kind.starts_with("claude") || explicit_protocol)
+                && !matches!(p.ttl_secs, 300 | 3600))
+        {
+            table_ttl
+                .filter(|t| {
+                    !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600)
+                })
+                .or(explicit)
+                .unwrap_or(
+                    if matches!(
+                        kind,
+                        "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge"
+                    ) {
+                        3600
+                    } else {
+                        300
+                    },
+                )
+        } else {
+            p.ttl_secs
+        }
+    }
+
     pub(crate) fn keeper_policy(&self, req: &PreparedRequest) -> Policy {
         let entry = self.get_provider(req.provider_id.as_str());
         let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
         let table = self.capability_table();
         let table_ttl = table
             .resolve(req.provider_id.as_str(), kind, &req.model_id)
-            .map(|e| e.default_cache_ttl_secs());
+            .map(|e| e.default_cache_ttl_secs())
+            .filter(|&t| t > 0);
         let explicit = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
@@ -852,9 +949,7 @@ impl ProviderRegistry {
             .get(req.session_id.as_str())
             .cloned();
         let claude = self.claude_bridge();
-        let durable = if kind.starts_with("claude") {
-            self.store().and_then(|s| load_durable(&s, req.session_id.as_str()))
-        } else { None };
+        let store_for_durable = kind.starts_with("claude").then(|| self.store()).flatten();
         let clock = self.clock.clone();
         let wall_now = clock.now_ms();
         // The retained SDK baseline must match the current bridge channel.
@@ -866,6 +961,16 @@ impl ProviderRegistry {
 
         let dispatcher = self.dispatcher.clone();
         Box::pin(async move {
+            let durable = match store_for_durable {
+                Some(store) => {
+                    let sid = req.session_id.as_str().to_owned();
+                    tokio::task::spawn_blocking(move || load_durable(&store, &sid))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
             let started = crate::auth::now_ms();
             let key = format!("{}:keepalive:{started}", req.step_id.as_str());
             let mut usage = None;
@@ -902,7 +1007,7 @@ impl ProviderRegistry {
                             || p.ttl_secs != record.ttl_secs || age < 0 || age as u64 >= p.ttl_secs.saturating_mul(1000) {
                             return Err(mismatch());
                         }
-                        let cwd = std::fs::canonicalize(&session.cwd).unwrap_or(session.cwd);
+                        let cwd = tokio::fs::canonicalize(&session.cwd).await.unwrap_or(session.cwd);
                         let remaining = Duration::from_millis(p.ttl_secs.saturating_mul(1000).saturating_sub(age as u64));
                         claude.restored_cache_keepalive(req.session_id.as_str(), cwd, record.native, remaining, cancel.clone()).await?
                     } else if req.step_id.as_str().ends_with(":restored-claude") {
@@ -970,15 +1075,20 @@ impl ProviderRegistry {
             let hit = Some(usage.as_ref().is_some_and(|u| u.cache_read_tokens > 0));
             let cache_outcome = CacheProbeOutcome::observe(result.is_ok(), usage.as_ref());
             let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"cache_outcome":cache_outcome,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
-            crate::runtime_bridge::append_observed_event(
-                &dispatcher,
-                parent.as_deref().unwrap_or(req.session_id.as_str()),
-                "cache.keepalive",
-                None,
-                payload,
-                None,
-                crate::auth::now_ms(),
-            );
+            let target_stream = parent.unwrap_or_else(|| req.session_id.as_str().to_owned());
+            let observed_at = crate::auth::now_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::runtime_bridge::append_observed_event(
+                    &dispatcher,
+                    &target_stream,
+                    "cache.keepalive",
+                    None,
+                    payload,
+                    None,
+                    observed_at,
+                );
+            })
+            .await;
             result.map(|_| Probe {
                 usage,
                 cost_usd: cost,

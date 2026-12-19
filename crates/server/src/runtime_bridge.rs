@@ -112,9 +112,7 @@ use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
 use tool_dispatch::tool_permission_preview;
 mod run_code_host;
-mod makefun_atif;
-mod makefun_claude;
-mod makefun_deliver;
+use harness_server_export::{makefun_atif, makefun_deliver};
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
 mod session_actor;
@@ -381,6 +379,7 @@ pub struct SessionToolRunner {
     jobs: harness_tools::JobRegistry,
     execution_slot: tool_dispatch::ToolLane,
     background_shell: Arc<tokio::sync::Mutex<()>>,
+    keeper_bash_enabled: Arc<AtomicBool>,
     script_lane: tool_dispatch::ToolLane,
     keeper_run_code: keeper_run_code::RunCodeSlot,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,

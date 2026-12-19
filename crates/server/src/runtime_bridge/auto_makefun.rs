@@ -223,6 +223,25 @@ impl RuntimeService {
             let Some(config) = config else { return Ok(false); };
             let cfg: Settings = serde_json::from_str(&config)?;
             if !cfg.enabled { return Ok(false); }
+            // If `auto-makefun` was customized to a non-Hourly schedule via `automation.save`,
+            // `tick_generic_automations` owns its scheduling instead of the hourly slot.
+            let custom_schedule: Option<String> = tx
+                .query_row(
+                    "SELECT (SELECT value_json FROM meta WHERE key='workflow_automations:v1')",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if let Some(raw_list) = custom_schedule {
+                if let Ok(list) = serde_json::from_str::<Vec<super::automation::WorkflowAutomation>>(&raw_list) {
+                    if let Some(entry) = list.iter().find(|a| a.id == super::automation::AUTO_MAKEFUN_ID) {
+                        if !matches!(entry.schedule, super::automation::ScheduleSpec::Hourly) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
             let claimed = tx.execute("UPDATE meta SET value_json=CAST(?1 AS TEXT) WHERE key='makefun:slot'
                 AND (value_json='-1' OR (?2 AND CAST(value_json AS INTEGER) < ?1))", (slot,hourly))?;
             if claimed == 0 { return Ok(false); }

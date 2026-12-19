@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::watch;
 
 /// 只为网页导航协商 HTML，API 永远返回 JSON / HTML only for page navigation; APIs remain JSON.
-pub(crate) fn rejection_response(method: &axum::http::Method, path: &str, headers: &HeaderMap, error: Error) -> axum::response::Response {
+pub fn rejection_response(method: &axum::http::Method, path: &str, headers: &HeaderMap, error: Error) -> axum::response::Response {
     use axum::response::IntoResponse;
     let navigation = method == axum::http::Method::GET
         && !matches!(path, "/rpc" | "/healthz") && !path.starts_with("/auth/")
@@ -65,7 +65,7 @@ pub fn digest(domain: &[u8], secret: &str) -> String {
     h.update(secret.as_bytes());
     h.finalize().to_hex().to_string()
 }
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -75,7 +75,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     std::hint::black_box(diff) == 0
 }
-pub(crate) fn constant_time_eq_opt(actual: Option<&str>, expected: &str) -> bool {
+pub fn constant_time_eq_opt(actual: Option<&str>, expected: &str) -> bool {
     actual.is_some_and(|s| constant_time_eq(s.as_bytes(), expected.as_bytes()))
 }
 fn valid_secret(s: &str) -> bool {
@@ -164,7 +164,7 @@ impl Allowlist {
         }
     }
 
-    pub(crate) fn local_origin_allowed(&self, origin: &str, host: &str) -> bool {
+    pub fn local_origin_allowed(&self, origin: &str, host: &str) -> bool {
         self.hosts.iter().filter_map(|h| h.parse::<axum::http::uri::Authority>().ok())
             .filter(|a| matches!(a.host(), "127.0.0.1" | "localhost" | "[::1]"))
             .filter_map(|a| a.port_u16()).next().is_some_and(|port| {
@@ -197,7 +197,7 @@ impl Allowlist {
         Ok(Self { hosts, origins })
     }
     /// 只读会话 GET 的浏览器同源证明 / Browser same-origin evidence only for the read-only session GET.
-    pub(crate) fn check_session_get(&self, h: &HeaderMap) -> Result<()> {
+    pub fn check_session_get(&self, h: &HeaderMap) -> Result<()> {
         if self.check(h)?.is_some() {
             return Ok(());
         }
@@ -296,7 +296,7 @@ pub struct PairGrant {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 }
-pub(crate) struct RecordedCommand {
+pub struct RecordedCommand {
     pub device_id: String,
     pub id: String,
     pub method: String,
@@ -352,7 +352,7 @@ pub struct Auth {
 impl Auth {
     /// A paired device can request a label and scopes but cannot mint the
     /// domain-separated ID tied to a loopback local-browser cookie.
-    pub(crate) fn matches_local_browser(headers: &HeaderMap, device: &Device) -> Result<bool> {
+    pub fn matches_local_browser(headers: &HeaderMap, device: &Device) -> Result<bool> {
         Ok(browser_cookie(headers)?.filter(|cookie| valid_secret(cookie))
             .is_some_and(|cookie| device.id == digest(b"harness.local-browser.v1\0", &cookie)))
     }
@@ -544,7 +544,7 @@ impl Auth {
         self.by_token_for_ingress(&token, ingress, at)
     }
     /// 仅给经过同源检查的只读 GET 使用，不给无 Origin 的 RPC 使用 / Only for same-origin-validated read-only GET, never Origin-less RPC.
-    pub(crate) fn cookie_session(
+    pub fn cookie_session(
         &self,
         headers: &HeaderMap,
         ingress: Ingress,
@@ -612,7 +612,7 @@ impl Auth {
     pub fn revoke(&self, actor: &Device, id: &str, at: i64) -> Result<()> {
         self.revoke_recorded(actor, id, at, None)
     }
-    pub(crate) fn revoke_recorded(
+    pub fn revoke_recorded(
         &self,
         actor: &Device,
         id: &str,
@@ -684,7 +684,7 @@ impl Auth {
         let code = format_pair_code(&random_pair_code()?);
         self.create_pair_code_recorded(actor, scopes, ttl, at, code, None)
     }
-    pub(crate) fn create_pair_recorded(
+    pub fn create_pair_recorded(
         &self,
         actor: &Device,
         scopes: Vec<DeviceScope>,
@@ -695,7 +695,7 @@ impl Auth {
         let code = random_secret()?;
         self.create_pair_code_recorded(actor, scopes, ttl, at, code, command)
     }
-    pub(crate) fn create_pair_short_recorded(
+    pub fn create_pair_short_recorded(
         &self,
         actor: &Device,
         scopes: Vec<DeviceScope>,

@@ -1,7 +1,7 @@
 //! 固定切点、按订阅分页及有界补发 / Fixed cuts, subscription-filtered pages and bounded replay.
-use crate::{
+use harness_server_core::{
     auth::{random_secret, Device},
-    Error, Result,
+    message_projection, prefetch_contract, text_decode, Error, Result,
 };
 use harness_store::{part_compaction::{self, coalesce_part, slice_event, EventBounds}, Store};
 pub use harness_types::events::LiveBlock;
@@ -30,9 +30,9 @@ const PART_SCAN_FACTOR: usize = 64;
 const LIVE_HANDLES: usize = 4096;
 const RECENT_TURNS: usize = 8;
 const TOOL_INLINE_BYTES: usize = 8 * 1024;
-pub(crate) const TIMELINE_WINDOW_V1: &str = "timeline_window_v1";
-pub(crate) const BASELINE_COMPACT_V1: &str = "baseline_compact_v1";
-pub(crate) const BASELINE_RESUME_V1: &str = "baseline_resume_v1";
+pub const TIMELINE_WINDOW_V1: &str = "timeline_window_v1";
+pub const BASELINE_COMPACT_V1: &str = "baseline_compact_v1";
+pub const BASELINE_RESUME_V1: &str = "baseline_resume_v1";
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cursor {
     pub subscription_key: String,
@@ -50,7 +50,7 @@ pub struct Subscribe {
 /// A signed position in a fixed baseline cut; no per-client server cache.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BaselineCheckpoint {
+pub struct BaselineCheckpoint {
     cut: u64,
     after: u64,
     next_part: u64,
@@ -58,7 +58,7 @@ pub(crate) struct BaselineCheckpoint {
     proof: String,
 }
 
-pub(crate) struct BaselineResume {
+pub struct BaselineResume {
     pub checkpoint: Option<BaselineCheckpoint>,
 }
 
@@ -217,7 +217,7 @@ pub struct Subscription {
 /// Validating note evidence needs every logical seq of the session. Reading them walks the
 /// whole stream, over a hundred milliseconds on a large session, and every replayed assistant
 /// message with notes needs them, so one replay reads them once.
-pub(crate) struct NoteSeqs {
+pub struct NoteSeqs {
     sid: String,
     through: u64,
     all: BTreeSet<u64>,
@@ -231,7 +231,7 @@ pub struct Replay {
 /// 全文由 message.content 分块读取；仍超限时丢弃可选字段。
 /// A single oversized message must still be delivered or the cursor never advances. Defer
 /// reasoning first, then text (both readable through message.content), then drop optional fields.
-pub(crate) fn bound_message(event: &mut Value) -> Result<()> {
+pub fn bound_message(event: &mut Value) -> Result<()> {
     const LIMIT: usize = PAGE_BYTES - 2048;
     const PREVIEW_CHARS: usize = 1024;
     if event["type"] != "message.finalized" || !event["data"]["content_ref"].is_object() {
@@ -257,6 +257,27 @@ fn notify(method: &str, params: Value) -> Value {
 fn budget() -> Error {
     Error::rpc(-32008, "BUDGET_EXHAUSTED")
 }
+/// Historical/reconnected clients get the persisted turn quota reading with the terminal event.
+pub fn project_run_quota_end(store: &Store, event: &mut Value) {
+    let (Some(sid), Some(run)) = (event["stream_id"].as_str(), event["run_id"].as_str()) else {
+        return;
+    };
+    let raw: Option<String> = store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT data_json FROM run_quota_end WHERE session_id=?1 AND run_id=?2",
+                (sid, run),
+                |r| r.get(0),
+            )
+            .ok())
+        })
+        .ok()
+        .flatten();
+    if let Some(data) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        event["data"]["quota_reading"] = data;
+    }
+}
+
 pub fn decimal(s: &str) -> Result<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
     {
@@ -296,7 +317,7 @@ impl Dispatcher {
     }
 
     /// Hot generations reuse the existing epoch without a write transaction.
-    pub(crate) fn new_hot(store: Store) -> Result<Self> {
+    pub fn new_hot(store: Store) -> Result<Self> {
         let log_epoch = store.read_with(|c| {
             let raw: String = c.query_row("SELECT value_json FROM meta WHERE key='log_epoch'", [], |r|r.get(0))?;
             Ok(serde_json::from_str(&raw)?)
@@ -321,14 +342,14 @@ impl Dispatcher {
     pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
-    pub(crate) fn notify_change(&self) {
+    pub fn notify_change(&self) {
         self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
-    pub(crate) fn replay_version(&self) -> (u64, u64) {
+    pub fn replay_version(&self) -> (u64, u64) {
         (self.store.write_generation(), *self.changes.borrow())
     }
 
-    pub(crate) fn enqueue_stream_part(
+    pub fn enqueue_stream_part(
         &self,
         op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), harness_store::StoreError> + Send + 'static,
         done: impl FnOnce(std::result::Result<(), harness_store::StoreError>) + Send + 'static,
@@ -342,13 +363,13 @@ impl Dispatcher {
         Ok(())
     }
 
-    pub(crate) fn flush_stream_parts(&self) -> Result<()> {
+    pub fn flush_stream_parts(&self) -> Result<()> {
         Ok(self.store.flush_stream_parts()?)
     }
 
     // Only the bridge calls this with append-only, consecutive turn state.
     // A reader still holding a frozen page gets its own immutable revision.
-    pub(crate) fn append_live(
+    pub fn append_live(
         &self, session: &str, id: &str, rev: u64, text: &str, reasoning: &str,
     ) -> Result<()> {
         let mut state = self.state.lock().expect("dispatcher");
@@ -571,7 +592,7 @@ impl Dispatcher {
         self.begin_with_timeline(device, request, live_deltas, false, false, None)
     }
 
-    pub(crate) fn begin_with_timeline(
+    pub fn begin_with_timeline(
         &self, device: &Device, request: Subscribe, live_deltas: bool, timeline_v1: bool,
         compact_baseline: bool, baseline_resume: Option<BaselineResume>,
     ) -> Result<Replay> {
@@ -769,17 +790,17 @@ impl Dispatcher {
         }
         Ok(cache.as_ref().expect("note seqs cached").all.range(..=through).copied().collect())
     }
-    pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
+    pub fn project_event(&self,event:&mut Value)->Result<()> {
         self.project_event_with(event,&mut None, None)
     }
     fn project_event_with(
         &self,
         event: &mut Value,
         note_seqs: &mut Option<NoteSeqs>,
-        mut batch_cache: Option<&mut crate::message_projection::ProjectionBatchCache>,
+        mut batch_cache: Option<&mut message_projection::ProjectionBatchCache>,
     ) -> Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
-            crate::prefetch_contract::project(&kind,&mut event["data"]);
+            prefetch_contract::project(&kind,&mut event["data"]);
             if kind=="session.created" && event["data"]["backend"]=="claude-bridge" {
                 if let Some(id)=event["data"]["model"].as_str() {event["data"]["model"]=json!(harness_providers::claude_bridge::normalize_claude_model(id));}
             }
@@ -801,10 +822,10 @@ impl Dispatcher {
                 if let Some(id)=canonical { event["data"]["message_id"]=json!(id); }
             }
             if kind == "input.enqueued" {
-                crate::message_projection::project_input(&self.store,&mut event["data"])?;
+                message_projection::project_input(&self.store,&mut event["data"])?;
             }
             if kind == "run.finished" {
-                crate::runtime_bridge::turn_quota::project_end(&self.store, event);
+                project_run_quota_end(&self.store, event);
             }
             if kind == "message.finalized" {
                 if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
@@ -840,7 +861,7 @@ impl Dispatcher {
                                 event["data"]["note_attribute_diagnostics"]=json!(attrs);
                             } else { event["data"]["text"] = json!(text); }
                         } else {
-                            event["data"]["text"] = json!(crate::attachments::decode_text(&bytes));
+                            event["data"]["text"] = json!(text_decode::decode_text(&bytes));
                         }
                     }
                 }
@@ -848,8 +869,8 @@ impl Dispatcher {
             if kind=="message.finalized" {
                 let sid=event["stream_id"].as_str().unwrap_or("").to_owned();
                 match batch_cache {
-                    Some(cache) => crate::message_projection::project_message_cached(&self.store,&sid,&mut event["data"],cache)?,
-                    None => crate::message_projection::project_message(&self.store,&sid,&mut event["data"])?,
+                    Some(cache) => message_projection::project_message_cached(&self.store,&sid,&mut event["data"],cache)?,
+                    None => message_projection::project_message(&self.store,&sid,&mut event["data"])?,
                 }
             }
             if kind == "context.activated" {
@@ -864,7 +885,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    pub(crate) fn tool_content(&self, params: Value) -> Result<Value> {
+    pub fn tool_content(&self, params: Value) -> Result<Value> {
         let session = params["session_id"].as_str().filter(|sid| !sid.is_empty() && *sid != "global").ok_or_else(Error::invalid)?;
         let seq = decimal(params["seq"].as_str().ok_or_else(Error::invalid)?)?;
         let offset = params.get("offset").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(0);
@@ -888,13 +909,12 @@ impl Dispatcher {
         Ok(json!({"text": &text[offset..end], "next_offset": (end < text.len()).then_some(end)}))
     }
 
-    #[cfg(test)]
-    pub(crate) fn history_page(&self, session: &str, after: u64, before: Option<u64>, limit: usize) -> Result<Value> {
+    pub fn history_page(&self, session: &str, after: u64, before: Option<u64>, limit: usize) -> Result<Value> {
         self.history_page_with_window(session, after, before, limit, false, false, false)
     }
 
     /// A read-only timeline page with the same byte budget and projections as baseline replay.
-    pub(crate) fn history_page_with_window(
+    pub fn history_page_with_window(
         &self,
         session: &str,
         after: u64,
@@ -1081,7 +1101,7 @@ impl Dispatcher {
         sub.metrics.decoded_bytes += decoded;
         let candidates = events.ok_or_else(budget)?;
         let candidate_count = candidates.len();
-        let mut batch_cache = crate::message_projection::ProjectionBatchCache::default();
+        let mut batch_cache = message_projection::ProjectionBatchCache::default();
         batch_cache.preload_aliases(&self.store, &candidates)?;
         let mut events = Vec::new();
         let mut projected_bytes = 2;

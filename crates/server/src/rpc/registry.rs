@@ -86,6 +86,15 @@ pub(super) struct ExtRoute {
 }
 
 impl ExtRoute {
+    pub(super) const fn always(method: &'static str, scope: DeviceScope, handler: Handler) -> Self {
+        Self {
+            method,
+            scope,
+            availability: Availability::Always,
+            handler,
+        }
+    }
+
     pub(super) const fn runtime(method: &'static str, scope: DeviceScope, handler: Handler) -> Self {
         Self {
             method,
@@ -113,7 +122,7 @@ const FRAGMENTS: &[&[Route]] = &[
     super::unwired::ROUTES,
 ];
 
-const EXT_FRAGMENTS: &[&[ExtRoute]] = &[super::automation::EXT_ROUTES];
+const EXT_FRAGMENTS: &[&[ExtRoute]] = &[super::automation::EXT_ROUTES, super::system::EXT_ROUTES];
 
 // Every protocol method must appear exactly once, even if this server cannot handle it.
 const _: () = {

@@ -5,34 +5,7 @@ use harness_types::backend::StableDeveloperPrefix;
 
 /// Take only the system/developer text actually present on the prepared API wire.
 pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut add = |text: &str| {
-        if !text.is_empty() { parts.push(text.to_owned()); }
-    };
-    if let Some(messages) = payload["messages"].as_array() {
-        for m in messages.iter().filter(|m| m["role"] == "system" || m["role"] == "developer") {
-            if let Some(text) = m["content"].as_str() { add(text); }
-            else if let Some(blocks) = m["content"].as_array() {
-                for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
-            }
-        }
-    }
-    if let Some(blocks) = payload["system"].as_array() {
-        for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
-    } else if let Some(text) = payload["system"].as_str() { add(text); }
-    if let Some(blocks) = payload.pointer("/systemInstruction/parts").and_then(Value::as_array) {
-        for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
-    }
-    if let Some(input) = payload["input"].as_array() {
-        for m in input.iter().filter(|m| m["role"] == "system" || m["role"] == "developer") {
-            if let Some(text) = m["content"].as_str() { add(text); }
-            else if let Some(blocks) = m["content"].as_array() {
-                for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
-            }
-        }
-    }
-    if let Some(text) = payload["instructions"].as_str() { add(text); }
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+    super::makefun_atif::wire_system_prompt(payload)
 }
 
 pub(super) fn record_wire_system_prompt(store: &Store, dispatcher: &Dispatcher, session: &str, run: &str, step: &str, prompt: &str) -> Result<()> {

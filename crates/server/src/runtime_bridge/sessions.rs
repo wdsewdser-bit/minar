@@ -299,11 +299,7 @@ impl RuntimeService {
                 let ov = automation::ChildRouteOverride {
                     target: target.clone(),
                     slots: cfg.subagent_slots.map(usize::from),
-                    label: Some(if origin == "auto_makefun" {
-                        "自动 make.fun".to_owned()
-                    } else {
-                        cfg.name.clone()
-                    }),
+                    label: Some(cfg.name.clone()),
                 };
                 settings["child_override"] = json!(ov);
                 if origin == "auto_makefun" {
@@ -433,7 +429,7 @@ impl RuntimeService {
                 i64::try_from(n).map_err(|_| Error::invalid())
             })
             .transpose()?;
-        let (items, workspaces, directory_gseq) = self.store.read_with(move |c| {
+        let (items, ws_rows, has_default, directory_gseq) = self.store.read_with(move |c| {
             // Capture the cut first. Concurrent commits can be listed early, but
             // must never be skipped by the next incremental directory request.
             let directory_gseq: i64 = c.query_row(
@@ -485,9 +481,11 @@ impl RuntimeService {
             // 按最近活跃时间倒序；default 即使没有会话也保留。
             // Recent directories: dedupe workspaces of all non-deleted sessions (archived included),
             // newest activity first; default is retained even with no sessions.
+            // Keep filesystem `Path::is_dir()` checks OUTSIDE this SQLite ReadPool closure so
+            // slow or network-mounted directories never hold one of the shared read connections.
             let mut wq = c.prepare(WORKSPACE_LIST_SQL)?;
             let mut wrows = wq.query([])?;
-            let mut ws_list = Vec::new();
+            let mut ws_rows: Vec<(String, String, i64, i64, i64)> = Vec::new();
             let mut has_default = false;
             while let Some(r) = wrows.next()? {
                 let id: String = r.get(0)?;
@@ -495,28 +493,7 @@ impl RuntimeService {
                 if id == "default" {
                     has_default = true;
                 }
-                let display = Self::display_workspace_path(Path::new(&path_raw));
-                ws_list.push(json!({
-                    "workspace_id": id,
-                    "path_display": display,
-                    "created_at_ms": r.get::<_, i64>(2)?,
-                    "last_active_at_ms": r.get::<_, i64>(3)?,
-                    "session_count": r.get::<_, i64>(4)?,
-                    "exists": Path::new(&path_raw).is_dir(),
-                }));
-            }
-            if !has_default {
-                ws_list.insert(
-                    0,
-                    json!({
-                        "workspace_id": "default",
-                        "path_display": default_ws_display,
-                        "created_at_ms": 0,
-                        "last_active_at_ms": 0,
-                        "session_count": 0,
-                        "exists": Path::new(&default_ws_display).is_dir(),
-                    }),
-                );
+                ws_rows.push((id, path_raw, r.get(2)?, r.get(3)?, r.get(4)?));
             }
 
             // A limited delta must not acknowledge changes that did not fit.
@@ -525,9 +502,34 @@ impl RuntimeService {
             } else {
                 directory_gseq
             };
-            Ok((out, ws_list, directory_gseq))
+            Ok((out, ws_rows, has_default, directory_gseq))
         })?;
         let mut items = items;
+        let mut workspaces = Vec::with_capacity(ws_rows.len() + usize::from(!has_default));
+        for (id, path_raw, created_at_ms, last_active_at_ms, session_count) in ws_rows {
+            let display = Self::display_workspace_path(Path::new(&path_raw));
+            workspaces.push(json!({
+                "workspace_id": id,
+                "path_display": display,
+                "created_at_ms": created_at_ms,
+                "last_active_at_ms": last_active_at_ms,
+                "session_count": session_count,
+                "exists": Path::new(&path_raw).is_dir(),
+            }));
+        }
+        if !has_default {
+            workspaces.insert(
+                0,
+                json!({
+                    "workspace_id": "default",
+                    "path_display": default_ws_display,
+                    "created_at_ms": 0,
+                    "last_active_at_ms": 0,
+                    "session_count": 0,
+                    "exists": Path::new(&default_ws_display).is_dir(),
+                }),
+            );
+        }
         for item in &mut items {
             if let Some(id) = item["backend"].as_str().map(str::to_owned) {
                 item["selection_status"] = json!(self.registry.selection_status(&id));

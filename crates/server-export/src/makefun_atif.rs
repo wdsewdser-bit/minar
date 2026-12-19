@@ -9,14 +9,14 @@ use serde_json::{json, Map, Value};
 const SCHEMA: &str = "ATIF-v1.8";
 const MAX_OBSERVATION_CHARS: usize = 8000;
 
-pub(super) struct MsgRow {
+pub struct MsgRow {
     pub role: String,
     pub at_ms: i64,
     pub body: Value,
 }
 
 /// 一个会话导出所需的全部数据（已从库里取出）。
-pub(super) struct ExportInput {
+pub struct ExportInput {
     pub session_id: String,
     pub parent_session_id: Option<String>,
     pub cwd: String,
@@ -31,7 +31,7 @@ pub(super) struct ExportInput {
     pub changes: Vec<ChangeRow>,
 }
 
-pub(super) struct UsageRow {
+pub struct UsageRow {
     pub at_ms: i64,
     pub provider: String,
     pub prompt: i64,
@@ -39,14 +39,14 @@ pub(super) struct UsageRow {
     pub cached: i64,
 }
 
-pub(super) struct SystemPromptRow {
+pub struct SystemPromptRow {
     pub at_ms: i64,
     pub message: String,
     /// Insert before this message in durable event order (not millisecond order).
     pub before_row: usize,
 }
 
-pub(super) struct ChangeRow {
+pub struct ChangeRow {
     pub at_ms: i64,
     pub change_id: String,
     pub path: String,
@@ -73,7 +73,72 @@ fn eligible_provider(row: &MsgRow) -> Option<String> {
     (!is_claude(p)).then(|| p.to_owned())
 }
 
-pub(super) fn iso(ms: i64) -> String {
+/// Extract only the system/developer text actually present on a prepared API wire payload.
+pub fn wire_system_prompt(payload: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut add = |text: &str| {
+        if !text.is_empty() {
+            parts.push(text.to_owned());
+        }
+    };
+    if let Some(messages) = payload["messages"].as_array() {
+        for m in messages
+            .iter()
+            .filter(|m| m["role"] == "system" || m["role"] == "developer")
+        {
+            if let Some(text) = m["content"].as_str() {
+                add(text);
+            } else if let Some(blocks) = m["content"].as_array() {
+                for b in blocks {
+                    if let Some(text) = b["text"].as_str() {
+                        add(text);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(blocks) = payload["system"].as_array() {
+        for b in blocks {
+            if let Some(text) = b["text"].as_str() {
+                add(text);
+            }
+        }
+    } else if let Some(text) = payload["system"].as_str() {
+        add(text);
+    }
+    if let Some(blocks) = payload
+        .pointer("/systemInstruction/parts")
+        .and_then(Value::as_array)
+    {
+        for b in blocks {
+            if let Some(text) = b["text"].as_str() {
+                add(text);
+            }
+        }
+    }
+    if let Some(input) = payload["input"].as_array() {
+        for m in input
+            .iter()
+            .filter(|m| m["role"] == "system" || m["role"] == "developer")
+        {
+            if let Some(text) = m["content"].as_str() {
+                add(text);
+            } else if let Some(blocks) = m["content"].as_array() {
+                for b in blocks {
+                    if let Some(text) = b["text"].as_str() {
+                        add(text);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(text) = payload["instructions"].as_str() {
+        add(text);
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+pub fn iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     let z = days + 719_468;
@@ -123,7 +188,7 @@ fn tool_result_text(b: &Value) -> String {
 
 /// 纯函数：把一个会话里非 Claude 通道的回合做成一条 ATIF 轨迹；没有可导出的回合返回 None。
 /// Claude 通道的回合不导出（它们在 Claude 的 jsonl 里），保证同一段时间不重复。
-pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
+pub fn build_atif(input: &ExportInput) -> Option<Value> {
     let mut steps: Vec<Value> = Vec::new();
     let mut pending: HashMap<String, usize> = HashMap::new();
     let mut last_ts = 0i64;
@@ -339,7 +404,7 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
         "session_id": input.session_id,
         "agent": {
             "name": "minar",
-            "version": crate::backend_build_commit(),
+            "version": harness_server_core::backend_build_commit(),
             "model_name": models.last().cloned().unwrap_or_default(),
             "extra": { "cwd": input.cwd, "model_provider": providers.last().cloned().unwrap_or_default(), "model_providers": providers.join(","), "models": models.join(",") },
         },
@@ -349,7 +414,7 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
 }
 
 /// 已生效（phase='applied'）的文件改动及写入后的全文；只取落在给定运行窗口内的。
-pub(super) fn load_changes(db: &Connection, root_dir: &std::path::Path, session_id: &str, windows: &[(i64, i64)]) -> rusqlite::Result<Vec<ChangeRow>> {
+pub fn load_changes(db: &Connection, root_dir: &std::path::Path, session_id: &str, windows: &[(i64, i64)]) -> rusqlite::Result<Vec<ChangeRow>> {
     let mut changes = Vec::new();
     let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='file.change' AND json_extract(payload_json,'$.phase')='applied' ORDER BY seq")?;
     let evs = q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
@@ -493,7 +558,7 @@ fn synthesize_inflight(
 }
 
 /// 某会话在 Claude 通道（backend 以 claude 开头）的运行窗口。
-pub(super) fn claude_windows(db: &Connection, session_id: &str) -> rusqlite::Result<Vec<(i64, i64)>> {
+pub fn claude_windows(db: &Connection, session_id: &str) -> rusqlite::Result<Vec<(i64, i64)>> {
     let mut q = db.prepare("SELECT started_at_ms, COALESCE(ended_at_ms, 9000000000000000) FROM run WHERE session_id=?1 AND backend_id LIKE 'claude%' ORDER BY started_at_ms")?;
     let rows = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     Ok(rows)
@@ -501,7 +566,7 @@ pub(super) fn claude_windows(db: &Connection, session_id: &str) -> rusqlite::Res
 
 /// 从库里取出一个会话的导出数据：只取非 Claude 通道运行窗口里的消息。
 /// Pull one session's export data: only messages inside non-Claude run windows.
-pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_id: &str) -> rusqlite::Result<Option<ExportInput>> {
+pub fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_id: &str) -> rusqlite::Result<Option<ExportInput>> {
     let windows: Vec<(i64, i64)> = {
         let mut q = db.prepare("SELECT started_at_ms, COALESCE(ended_at_ms, 9000000000000000) FROM run WHERE session_id=?1 AND backend_id NOT LIKE 'claude%' ORDER BY started_at_ms")?;
         let rows = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
@@ -709,12 +774,12 @@ mod tests {
 
     // Exercise the same wire prompt capture and per-request meter against a migrated,
     // temporary SQLite store, not hand-built ATIF inputs.
-    fn export_fixture() -> (tempfile::TempDir, harness_store::Store, super::super::Dispatcher) {
+    fn export_fixture() -> (tempfile::TempDir, harness_store::Store, crate::replay::Dispatcher) {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = harness_store::StoreConfig::new(tmp.path().join("data"));
         cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
         let store = harness_store::Store::open(cfg).unwrap();
-        let dispatcher = super::super::Dispatcher::new(store.clone()).unwrap();
+        let dispatcher = crate::replay::Dispatcher::new(store.clone()).unwrap();
         store.write_with(|tx, _| {
             tx.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('w','D:/work','d:/work',1)", [])?;
             for (id, parent) in [("parent", None), ("parent-subagent-abc", Some("parent"))] {
@@ -757,18 +822,75 @@ mod tests {
         export_reply(store, sid, run, key, at_ms, text);
     }
 
+    fn append_test_event(
+        store: &harness_store::Store,
+        sid: &str,
+        kind: &str,
+        run: &str,
+        payload: Value,
+        at_ms: i64,
+    ) {
+        let sid = sid.to_owned();
+        let kind = kind.to_owned();
+        let run = run.to_owned();
+        let body = payload.to_string();
+        store
+            .write_with(move |tx, _| {
+                let seq: i64 = tx.query_row(
+                    "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
+                    [&sid],
+                    |r| r.get(0),
+                )?;
+                let evt = format!("evt-{sid}-{kind}-{seq}");
+                tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES (?1,?2,?3,?4,1,?5,?6,?7)",
+                    rusqlite::params![evt, sid, seq, kind, at_ms, run, body],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn record_test_system_prompt(store: &harness_store::Store, sid: &str, run: &str, step: &str, prompt: &str) {
+        let hash = harness_types::BlobRef::from_bytes(prompt.as_bytes(), "text/plain").blake3;
+        let previous: Option<String> = store
+            .read_with(|db| {
+                use rusqlite::OptionalExtension;
+                Ok(db
+                    .query_row(
+                        "SELECT json_extract(payload_json,'$.prompt_hash') FROM event WHERE stream_id=?1 AND type='system.prompt' ORDER BY seq DESC LIMIT 1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap();
+        if previous.as_deref() == Some(hash.as_str()) {
+            return;
+        }
+        let blob = store.put_blob(prompt.as_bytes(), "text/plain").unwrap();
+        append_test_event(
+            store,
+            sid,
+            "system.prompt",
+            run,
+            json!({"prompt_hash": blob.blake3, "output_ref": blob, "step_id": step}),
+            harness_server_core::auth::now_ms(),
+        );
+    }
+
     #[test]
     fn makefun_system_prompt_persists_wire_text_and_exports_changes() {
-        let (_tmp, store, dispatcher) = export_fixture();
+        let (_tmp, store, _dispatcher) = export_fixture();
         let sid = "parent"; let run = "parent-run";
-        let prompt = super::super::provider_backend::wire_system_prompt(&json!({"system":[{"type":"text","text":"follow real rules"}]})).unwrap();
-        super::super::persistence::append_internal_event(&dispatcher, sid, "run.started", Some(run),
-            json!({"backend":"test","model":"one","tier":"low"}), None, 1_600_000_000_000).unwrap();
-        super::super::provider_backend::record_wire_system_prompt(&store, &dispatcher, sid, run, "step-1", &prompt).unwrap();
+        let prompt = wire_system_prompt(&json!({"system":[{"type":"text","text":"follow real rules"}]})).unwrap();
+        append_test_event(&store, sid, "run.started", run,
+            json!({"backend":"test","model":"one","tier":"low"}), 1_600_000_000_000);
+        record_test_system_prompt(&store, sid, run, "step-1", &prompt);
         metered_reply(&store, sid, run, "step-1", 7, "first");
-        super::super::provider_backend::record_wire_system_prompt(&store, &dispatcher, sid, run, "step-2", &prompt).unwrap();
-        let second = super::super::provider_backend::wire_system_prompt(&json!({"instructions":"new instructions"})).unwrap();
-        super::super::provider_backend::record_wire_system_prompt(&store, &dispatcher, sid, run, "step-3", &second).unwrap();
+        record_test_system_prompt(&store, sid, run, "step-2", &prompt);
+        let second = wire_system_prompt(&json!({"instructions":"new instructions"})).unwrap();
+        record_test_system_prompt(&store, sid, run, "step-3", &second);
         metered_reply(&store, sid, run, "step-2", 8, "second");
         let doc = store.read_with(|db| {
             let i = fetch_input(db, store.root_dir(), sid)?.unwrap();
@@ -784,9 +906,9 @@ mod tests {
         assert_eq!(system[1]["message"], "new instructions");
         assert_eq!(steps.iter().map(|s| s["source"].as_str().unwrap()).collect::<Vec<_>>(),
             ["system", "agent", "system", "agent"]);
-        assert!(super::super::makefun_deliver::carries_system_prompt(doc.to_string().as_bytes()));
+        assert!(crate::makefun_deliver::carries_system_prompt(doc.to_string().as_bytes()));
         let old = input();
-        assert!(!super::super::makefun_deliver::carries_system_prompt(build_atif(&old).unwrap().to_string().as_bytes()));
+        assert!(!crate::makefun_deliver::carries_system_prompt(build_atif(&old).unwrap().to_string().as_bytes()));
     }
 
     #[test]
@@ -847,7 +969,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE event(seq INTEGER PRIMARY KEY, stream_id TEXT, run_id TEXT, type TEXT, at_ms INTEGER, payload_json TEXT); CREATE TABLE run(id TEXT, session_id TEXT, backend_id TEXT, started_at_ms INTEGER, ended_at_ms INTEGER);").unwrap();
         db.execute("INSERT INTO run VALUES('r1','s','chatgpt',900000,NULL)", []).unwrap();
-        let mut ins = |at: i64, ty: &str, p: Value| {
+        let ins = |at: i64, ty: &str, p: Value| {
             db.execute("INSERT INTO event(stream_id,run_id,type,at_ms,payload_json) VALUES('s','r1',?1,?2,?3)", rusqlite::params![ty, at, p.to_string()]).unwrap();
         };
         ins(1_000_000, "message.part", json!({"kind":"reasoning","text":"plan the patch"}));

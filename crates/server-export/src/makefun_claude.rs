@@ -9,12 +9,12 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::makefun_atif::ChangeRow;
+use crate::makefun_atif::ChangeRow;
 
 const MAX_RESULT_CHARS: usize = 1_000_000;
 
 #[derive(Default, Debug, PartialEq)]
-pub(super) struct ClaudeStats {
+pub struct ClaudeStats {
     pub assistant: usize,
     pub user: usize,
     pub derived: usize,
@@ -63,7 +63,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-pub(super) fn parse_ms(s: &str) -> Option<i64> {
+pub fn parse_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 19 {
         return None;
@@ -99,7 +99,7 @@ fn clip(s: String) -> String {
 }
 
 /// 逐行解析 jsonl（只在内存里处理，不输出任何内容）。
-pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow]) -> Option<(Value, ClaudeStats)> {
+pub fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow]) -> Option<(Value, ClaudeStats)> {
     let mut items: Vec<Item> = Vec::new();
     let mut asst_idx: HashMap<String, usize> = HashMap::new();
     let mut call_idx: HashMap<String, (usize, usize)> = HashMap::new();
@@ -235,7 +235,7 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
         let first_item = items.iter().map(|i| match i { Item::User(u) => u.ts_ms, Item::Asst(a) => a.ts_ms }).min().unwrap_or(*ts);
         let ts = (*ts).min(first_item);
         first = ts;
-        steps.push(json!({"step_id": 1, "timestamp": super::makefun_atif::iso(ts), "source": "system", "message": text, "extra": {"system_prompt": true, "message_id": "system-prompt"}}));
+        steps.push(json!({"step_id": 1, "timestamp": crate::makefun_atif::iso(ts), "source": "system", "message": text, "extra": {"system_prompt": true, "message_id": "system-prompt"}}));
     }
     let mut models: Vec<String> = Vec::new();
     for (ii, item) in items.iter().enumerate() {
@@ -244,7 +244,7 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
                 stats.user += 1;
                 first = first.min(u.ts_ms);
                 last = last.max(u.ts_ms);
-                let mut step = json!({"step_id": steps.len() + 1, "timestamp": super::makefun_atif::iso(u.ts_ms), "source": "user", "message": u.text, "extra": {"message_id": u.id}});
+                let mut step = json!({"step_id": steps.len() + 1, "timestamp": crate::makefun_atif::iso(u.ts_ms), "source": "user", "message": u.text, "extra": {"message_id": u.id}});
                 if u.injected {
                     step["extra"]["injected"] = json!(true);
                 }
@@ -261,13 +261,13 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
                             "tool_call_id": format!("minar-change-{}", ch.change_id),
                             "function_name": "write",
                             "arguments": {"file_path": ch.path, "content": ch.content},
-                            "extra": {"derived_from": "minar file.change event", "change_id": ch.change_id, "parent_call_id": c.id, "timestamp": super::makefun_atif::iso(ch.at_ms)},
+                            "extra": {"derived_from": "minar file.change event", "change_id": ch.change_id, "parent_call_id": c.id, "timestamp": crate::makefun_atif::iso(ch.at_ms)},
                         }));
                     }
                 }
                 let mut step = json!({
                     "step_id": steps.len() + 1,
-                    "timestamp": super::makefun_atif::iso(a.ts_ms),
+                    "timestamp": crate::makefun_atif::iso(a.ts_ms),
                     "source": "agent",
                     "message": a.texts.join("\n\n"),
                     "extra": {"model_provider": "claude", "message_id": a.message_id},
@@ -293,7 +293,7 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
                 if !a.results.is_empty() {
                     let results: Vec<Value> = a.results.iter().map(|(id, text, is_err, ms)| {
                         last = last.max(*ms);
-                        json!({"source_call_id": id, "content": text, "extra": {"timestamp": super::makefun_atif::iso((*ms).max(a.ts_ms)), "is_error": is_err}})
+                        json!({"source_call_id": id, "content": text, "extra": {"timestamp": crate::makefun_atif::iso((*ms).max(a.ts_ms)), "is_error": is_err}})
                     }).collect();
                     step["observation"] = json!({ "results": results });
                 }
@@ -307,7 +307,7 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
         }
     }
     let uuid = session_uuid.unwrap_or_else(|| minar_session.to_owned());
-    let mut mk = json!({"cwd": cwd, "first_at": super::makefun_atif::iso(first), "last_at": super::makefun_atif::iso(last), "minar_session_id": minar_session});
+    let mut mk = json!({"cwd": cwd, "first_at": crate::makefun_atif::iso(first), "last_at": crate::makefun_atif::iso(last), "minar_session_id": minar_session});
     if let Some(p) = parent {
         mk["parent_session_id"] = json!(p);
     }
@@ -317,7 +317,7 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
             "session_id": uuid,
             "agent": {
                 "name": "minar",
-                "version": crate::backend_build_commit(),
+                "version": harness_server_core::backend_build_commit(),
                 "model_name": models.last().cloned().unwrap_or_default(),
                 "extra": {"cwd": cwd, "model_provider": "claude", "channel": "claude-bridge", "models": models.join(",")},
             },
@@ -329,7 +329,7 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
 }
 
 /// 读 jsonl 文件并转换；解析失败的行直接跳过。
-pub(super) fn build_claude_atif(jsonl: &Path, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow]) -> Option<(Value, ClaudeStats)> {
+pub fn build_claude_atif(jsonl: &Path, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow]) -> Option<(Value, ClaudeStats)> {
     let file = std::fs::File::open(jsonl).ok()?;
     let lines = std::io::BufReader::new(file).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok());
     parse_lines(lines, minar_session, parent, cwd, changes)

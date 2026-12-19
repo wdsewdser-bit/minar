@@ -8,7 +8,7 @@ const INLINE_PARTS_BYTES: usize = 16 * 1024;
 
 /// Per-replay-batch cache eliminating O(N²) per-message `event` scans and per-event `message_alias` lookups.
 #[derive(Default)]
-pub(crate) struct ProjectionBatchCache {
+pub struct ProjectionBatchCache {
     inputs_by_stream: HashMap<String, HashMap<String, String>>,
     parts_by_stream: HashMap<String, HashMap<String, Option<Vec<Value>>>>,
     aliases: HashMap<String, Option<String>>,
@@ -16,7 +16,7 @@ pub(crate) struct ProjectionBatchCache {
 
 impl ProjectionBatchCache {
     /// Preload `message_alias` mappings for all `message_id`s present in a replay batch in one read.
-    pub(crate) fn preload_aliases(&mut self, store: &Store, events: &[Value]) -> Result<()> {
+    pub fn preload_aliases(&mut self, store: &Store, events: &[Value]) -> Result<()> {
         let mut missing: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for ev in events {
@@ -46,7 +46,7 @@ impl ProjectionBatchCache {
         Ok(())
     }
 
-    pub(crate) fn resolve_alias(&mut self, store: &Store, id: &str) -> Result<Option<String>> {
+    pub fn resolve_alias(&mut self, store: &Store, id: &str) -> Result<Option<String>> {
         if let Some(hit) = self.aliases.get(id) {
             return Ok(hit.clone());
         }
@@ -135,7 +135,7 @@ impl ProjectionBatchCache {
     }
 }
 
-pub(crate) fn thinking_status(tokens:Option<u64>,reasoning:&str)->&'static str {
+pub fn thinking_status(tokens:Option<u64>,reasoning:&str)->&'static str {
     if !reasoning.trim().is_empty(){"returned"}else{match tokens {Some(0)=>"not_thought",Some(_)=>"text_unavailable",None=>"unknown"}}
 }
 fn legacy_display(text:&str,attachments:&Value)->String {
@@ -146,11 +146,11 @@ fn legacy_display(text:&str,attachments:&Value)->String {
 }
 fn display_text(store:&Store,data:&Value)->Result<String> {
     let raw=if let Some(text)=data["display_text"].as_str(){text.to_owned()}else if let Some(hash)=data["display_content_ref"]["blake3"].as_str().or_else(||data["content_ref"]["blake3"].as_str()){
-        store.get_blob(hash)?.map(|b|crate::attachments::decode_text(&b)).unwrap_or_default()
+        store.get_blob(hash)?.map(|b|crate::text_decode::decode_text(&b)).unwrap_or_default()
     }else{data["text"].as_str().unwrap_or("").into()};
     if data["display_content_ref"].is_object() || data["display_text"].is_string() {Ok(raw)} else {Ok(legacy_display(&raw,&data["attachments"]))}
 }
-pub(crate) fn project_input(store:&Store,data:&mut Value)->Result<()> {
+pub fn project_input(store:&Store,data:&mut Value)->Result<()> {
     let text=display_text(store,data)?;
     data["text"]=json!(text.chars().take(4000).collect::<String>());data.as_object_mut().map(|o|o.remove("display_text"));data["content_deferred"]=json!(text.chars().count()>4000);
     // Full original is fetched via message.content; no model-expanded prompt is exposed.
@@ -185,7 +185,7 @@ fn apply_assistant_parts(data: &mut Value, parts: Option<Vec<Value>>) {
         data["parts_deferred"] = json!(true);
     }
 }
-pub(crate) fn project_message_cached(
+pub fn project_message_cached(
     store: &Store,
     sid: &str,
     data: &mut Value,
@@ -208,7 +208,7 @@ pub(crate) fn project_message_cached(
     }
     Ok(())
 }
-pub(crate) fn project_message(store:&Store,sid:&str,data:&mut Value)->Result<()> {
+pub fn project_message(store:&Store,sid:&str,data:&mut Value)->Result<()> {
     let id=data["message_id"].as_str().ok_or_else(Error::invalid)?.to_owned();
     if data["role"]=="user" || data["role"]=="system_notification" {
         let input=store.read_with(|c|Ok(c.query_row("SELECT payload_json FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1",(sid,&id),|r|r.get::<_,String>(0)).ok()))?;

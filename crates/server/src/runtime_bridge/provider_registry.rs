@@ -428,7 +428,7 @@ impl ProviderRegistry {
                         if c.supports_vision.is_none() {
                             c.supports_vision = Some(p_caps.supports_vision);
                         }
-                        if c.default_cache_ttl_secs.is_none() {
+                        if c.default_cache_ttl_secs.is_none() && p_caps.cache_ttl_secs > 0 {
                             c.default_cache_ttl_secs = Some(p_caps.cache_ttl_secs);
                         }
                     }
