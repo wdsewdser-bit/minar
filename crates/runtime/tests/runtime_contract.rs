@@ -2307,6 +2307,11 @@ impl BarrierToolRunner {
 }
 
 impl harness_runtime::ToolRunner for BarrierToolRunner {
+    fn is_read_only_tool(&self, _name: &str, _input: &serde_json::Value) -> bool {
+        // BarrierToolRunner holds a single Notify pair and one result slot, stepping calls sequentially.
+        false
+    }
+
     fn execute(
         &self,
         _call_id: CallId,

@@ -149,21 +149,3 @@ pub fn evaluate_idle_squash_policy(ctx: &IdleSquashContext) -> SquashDecision {
         keep_hot_cache: false,
     }
 }
-
-/// 判断当前回合后是否允许在窗口内原地剥离历史 `thinking`（SPEC 0.9 & 3.2）。
-/// Whether in-window thinking stripping is permitted after a turn.
-pub fn should_strip_thinking_in_window(
-    features: &HarnessFeatures,
-    capabilities: &RequestCapabilities,
-) -> bool {
-    features.enable_rationale && capabilities.can_strip_thinking_in_window
-}
-
-/// 判断在 `Idle` 边界是否允许通过尾部改写剥离转写思考块（SPEC 0.9 & 3.2）。
-/// Whether Idle-boundary transcript tail-stripping is permitted.
-pub fn should_tail_strip_thinking(
-    features: &HarnessFeatures,
-    capabilities: &RequestCapabilities,
-) -> bool {
-    features.enable_thinking_tail_strip && capabilities.can_tail_strip_thinking
-}

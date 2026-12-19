@@ -47,8 +47,7 @@ pub use cache_guard::{
 };
 pub use fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 pub use policy::{
-    evaluate_idle_squash_policy, should_strip_thinking_in_window, should_tail_strip_thinking,
-    IdleSquashContext, SquashDecision, SquashSkipReason,
+    evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason,
 };
 pub use harness_context::{compute_handoff_input_usage, HandoffInputUsage};
 pub use rewind::{
@@ -63,11 +62,9 @@ pub use rewind::{
     StoreTurnCommitRequest, TurnCommitOutcome, TxAuditStatus,
 };
 pub use behavior_gate::{
-    apply_hint_to_output, normalize_backend_event, verify_history_stability, ActionSignature,
-    BehaviorGate, BehaviorSoftReject, GateBackendKind, GatePhase, MessageBlockKind,
-    NormalizedHistoryBlock, NormalizedToolEvent, PendingRetryGrant, PreExecDecision,
-    PrecheckContext, RuleId, RulePolicy, RuleState, SoftGateHint, ToolEventKind,
-    BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, DEFAULT_RETRY_GRANT_TTL_MS,
+    apply_hint_to_output, ActionSignature, BehaviorGate, BehaviorSoftReject, GatePhase,
+    PendingRetryGrant, PreExecDecision, PrecheckContext, RuleId, RulePolicy, RuleState,
+    SoftGateHint, BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, DEFAULT_RETRY_GRANT_TTL_MS,
     DEFAULT_ROLLING_WINDOW_MS, MAX_TEXT_HINT_CHARS, MICRO_HINT_MAX_PER_SESSION,
 };
 pub use slump_guard::{

@@ -207,6 +207,7 @@
             "type": "string"
           },
           "model": {
+            "description": "For context=fresh, prefer provider/model. A bare model uses the tier provider if supported, otherwise it must match exactly one available provider.",
             "type": "string"
           },
           "name": {

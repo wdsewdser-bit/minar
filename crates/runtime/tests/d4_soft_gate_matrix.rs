@@ -4,10 +4,9 @@
 use std::sync::Arc;
 
 use harness_runtime::behavior_gate::{
-    apply_hint_to_output, normalize_backend_event, verify_history_stability, ActionSignature,
-    BehaviorGate, GateBackendKind, GatePhase, MessageBlockKind, NormalizedHistoryBlock,
-    PreExecDecision, PrecheckContext, RuleId, ToolEventKind, BEHAVIOR_SOFT_REJECT_CODE,
-    DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
+    apply_hint_to_output, ActionSignature, BehaviorGate, GatePhase, PreExecDecision,
+    PrecheckContext, RuleId, BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS,
+    MICRO_HINT_MAX_PER_SESSION,
 };
 use std::sync::Mutex;
 use harness_runtime::actor::{BoxFuture, ModelStream, RuntimeBackend};
@@ -21,7 +20,7 @@ use harness_types::{
     Tier, TierBindingInfo, TierBindingTarget,
 };
 use tokio_util::sync::CancellationToken;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 fn soft_gate_on() -> HarnessFeatures {
     let mut f = HarnessFeatures::ultra_saver();
@@ -799,84 +798,6 @@ fn matrix_12_json_validity_history_replay_and_cross_backend_normalization() {
     // 即使误传 is_replay=false 对已含 _harness_hint 的结果也不重复注入
     let no_double = apply_hint_to_output(&features, &first_emit, Some(&hint), false);
     assert_eq!(no_double, first_emit);
-
-    // 跨后端（Claude、AGY、GPT）事件规范化
-    let claude_call = normalize_backend_event(
-        GateBackendKind::Claude,
-        &json!({"type": "tool_use", "id": "tu_1", "name": "read", "input": {"path": "a.rs"}}),
-    )
-    .expect("claude tool_use");
-    let agy_call = normalize_backend_event(
-        GateBackendKind::Agy,
-        &json!({"functionCall": {"id": "agy_1", "name": "read", "args": {"path": "a.rs"}}}),
-    )
-    .expect("agy functionCall");
-    let gpt_call = normalize_backend_event(
-        GateBackendKind::Gpt,
-        &json!({"type": "function_call", "call_id": "gpt_1", "name": "read", "arguments": r#"{"path":"a.rs"}"#}),
-    )
-    .expect("gpt function_call");
-
-    assert_eq!(claude_call.tool_name, "read");
-    assert_eq!(agy_call.tool_name, "read");
-    assert_eq!(gpt_call.tool_name, "read");
-    assert!(matches!(claude_call.event, ToolEventKind::Call { .. }));
-    assert!(matches!(agy_call.event, ToolEventKind::Call { .. }));
-    assert!(matches!(gpt_call.event, ToolEventKind::Call { .. }));
-
-    let claude_res = normalize_backend_event(
-        GateBackendKind::Claude,
-        &json!({"type": "tool_result", "tool_use_id": "tu_1", "content": first_emit, "is_error": false}),
-    )
-    .expect("claude tool_result");
-    let agy_res = normalize_backend_event(
-        GateBackendKind::Agy,
-        &json!({"functionResponse": {"id": "agy_1", "name": "read", "response": parsed.clone()}}),
-    )
-    .expect("agy functionResponse");
-    let gpt_res = normalize_backend_event(
-        GateBackendKind::Gpt,
-        &json!({"type": "function_call_output", "call_id": "gpt_1", "output": first_emit, "is_error": false}),
-    )
-    .expect("gpt function_call_output");
-    assert!(matches!(claude_res.event, ToolEventKind::Result { is_error: false, .. }));
-    assert!(matches!(agy_res.event, ToolEventKind::Result { is_error: false, .. }));
-    assert!(matches!(gpt_res.event, ToolEventKind::Result { is_error: false, .. }));
-
-    // 块序与已定稿历史稳定性校验（Thinking -> Text -> ToolUse -> ToolResult）
-    let history_before = vec![
-        NormalizedHistoryBlock {
-            block_kind: MessageBlockKind::Thinking,
-            call_id: None,
-            finalized: true,
-            payload: json!({"thinking": "step 1"}),
-        },
-        NormalizedHistoryBlock {
-            block_kind: MessageBlockKind::ToolUse,
-            call_id: Some("tu_1".into()),
-            finalized: true,
-            payload: json!({"name": "read"}),
-        },
-        NormalizedHistoryBlock {
-            block_kind: MessageBlockKind::ToolResult,
-            call_id: Some("tu_1".into()),
-            finalized: true,
-            payload: parsed.clone(),
-        },
-    ];
-    let mut history_after = history_before.clone();
-    history_after.push(NormalizedHistoryBlock {
-        block_kind: MessageBlockKind::Text,
-        call_id: None,
-        finalized: true,
-        payload: json!({"text": "done"}),
-    });
-    assert!(verify_history_stability(&history_before, &history_after));
-
-    // 若篡改已定稿历史块，校验必须失败
-    let mut tampered = history_after.clone();
-    tampered[2].payload = json!({"mutated": true});
-    assert!(!verify_history_stability(&history_before, &tampered));
 }
 
 /// 13. 默认开启开关：default/ultra_saver 为 true，balanced/vanilla 为 false；显式关闭时输出逐字节不变，缓存前缀稳定。

@@ -182,15 +182,14 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     // 4. 先计算不割裂尾部 ToolUse/ToolResult 配对的后置边界，再计算前置边界，确保 SystemSquash 绝不插在配对中间
     // 4. Compute pairing-safe suffix cut first, then prefix cut, so SystemSquash never splits ToolUse/ToolResult.
     let suffix_cut_limit = compute_pairing_safe_suffix_cut(&normalized_msgs, input.through_seq);
-    let effective_through_seq = suffix_cut_limit.unwrap_or(0);
-    let cut_limit = match suffix_cut_limit {
-        Some(t) => compute_pairing_safe_prefix_cut(
-            &normalized_msgs,
-            input.tx_start_through_seq.min(t),
-            t,
-        ),
-        None => None,
+    let Some(effective_through_seq) = suffix_cut_limit.filter(|&seq| seq > 0) else {
+        return SquashOutcome::NoActiveTransaction;
     };
+    let cut_limit = compute_pairing_safe_prefix_cut(
+        &normalized_msgs,
+        input.tx_start_through_seq.min(effective_through_seq),
+        effective_through_seq,
+    );
 
     let is_in_prefix = |m: &Message| -> bool {
         match cut_limit {
@@ -342,7 +341,9 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
             continue;
         }
         let mut msg = m;
-        if !is_in_suffix(&msg)
+        // Never mutate frozen `is_in_prefix` messages (preserves prompt cache prefix stability);
+        // only strip historical thinking from kept messages inside the squashed interval.
+        if is_in_interval(&msg)
             && input.features.enable_rationale
             && input.capabilities.can_strip_thinking_in_window
             && msg.complete
@@ -681,11 +682,48 @@ fn clip_chars(s: &str, max: usize) -> String {
 const EXCERPT_AFTER_MARK: &str = "\n+++ snapshot after\n";
 const EXCERPT_BEFORE_MARK: &str = "--- snapshot before\n";
 
-/// 拆出摘录中的 before/after 两段；格式不符时返回 None。
-fn split_excerpt(e: &str) -> Option<(&str, &str)> {
-    let rest = e.strip_prefix(EXCERPT_BEFORE_MARK)?;
-    let idx = rest.find(EXCERPT_AFTER_MARK)?;
-    Some((&rest[..idx], &rest[idx + EXCERPT_AFTER_MARK.len()..]))
+/// 拆出摘录中的 before/after 两段（同时兼容快照格式与标准 unified diff）；格式不符时返回 None。
+fn split_excerpt(e: &str) -> Option<(String, String)> {
+    let norm = normalize_newlines(e);
+    if let Some(rest) = norm.strip_prefix(EXCERPT_BEFORE_MARK) {
+        if let Some(idx) = rest.find(EXCERPT_AFTER_MARK) {
+            return Some((
+                rest[..idx].to_string(),
+                rest[idx + EXCERPT_AFTER_MARK.len()..].to_string(),
+            ));
+        }
+    }
+    let mut lines = norm.lines();
+    let first = lines.next()?;
+    let second = lines.next()?;
+    if !first.starts_with("--- ") || !second.starts_with("+++ ") {
+        return None;
+    }
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut saw_hunk = false;
+    for line in lines {
+        if line.starts_with("@@") {
+            saw_hunk = true;
+            continue;
+        }
+        if line.starts_with("\\ No newline") {
+            continue;
+        }
+        if let Some(removed) = line.strip_prefix('-') {
+            if !line.starts_with("--- ") {
+                before.push(removed);
+            }
+        } else if let Some(added) = line.strip_prefix('+') {
+            if !line.starts_with("+++ ") {
+                after.push(added);
+            }
+        }
+    }
+    if !saw_hunk && before.is_empty() && after.is_empty() {
+        return None;
+    }
+    Some((before.join("\n"), after.join("\n")))
 }
 
 fn one_line(s: &str) -> String {
@@ -730,8 +768,8 @@ fn merge_path_changes(group: Vec<SquashedFileDiff>) -> (SquashedFileDiff, usize)
     };
     let excerpt = match (split_excerpt(&first.unified_diff_excerpt), split_excerpt(&last.unified_diff_excerpt)) {
         (Some((before, _)), Some((_, after))) => {
-            let before = one_line(before);
-            let after = one_line(after);
+            let before = one_line(&before);
+            let after = one_line(&after);
             if before.is_empty() && after.is_empty() {
                 String::new()
             } else {

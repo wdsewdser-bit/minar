@@ -211,7 +211,7 @@ impl SmartSlicePrefetcher {
                 )
             }
         };
-        let total_budget = self.model.total_budget().max(HARD_TIMEOUT);
+        let total_budget = self.model.total_budget().min(HARD_TIMEOUT);
         let decision_budget = self.model.decision_budget(&target).min(total_budget);
         let model_id = Some(target.model_id.clone());
         let id = input.input_id.clone();

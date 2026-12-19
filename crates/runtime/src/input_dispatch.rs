@@ -2,12 +2,12 @@
 use std::sync::{Arc, Mutex};
 
 use harness_store::{Store, StoreError};
-use harness_types::{InputId, Message, MessageId, PersistentEvent, ProviderError, RunId, SessionId, StepId};
+use harness_types::{InputId, Message, MessageId, NoteTag, PersistentEvent, ProviderError, RunId, SessionId, StepId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchPhase { Claim, Commit, Uncertain }
 
-pub(crate) type Committed = (Vec<Message>, Vec<PersistentEvent>, u64);
+pub(crate) type Committed = (Vec<Message>, Vec<PersistentEvent>, u64, Vec<NoteTag>);
 
 pub(crate) enum DispatchState { Prepared, Dispatching, Delivered(Committed) }
 
@@ -21,6 +21,7 @@ pub struct StepDispatch {
     pub(crate) step: StepId,
     pub(crate) records: Vec<(InputId, MessageId)>,
     pub(crate) segment: Vec<Message>,
+    pub(crate) extracted_notes: Vec<NoteTag>,
 }
 
 impl StepDispatch {
@@ -28,7 +29,8 @@ impl StepDispatch {
         if let Some(store) = &self.store {
             return crate::rewind::persist_input_dispatch(store, self.session.clone(), self.run.clone(),
                 if phase == DispatchPhase::Uncertain { Vec::new() } else { self.segment.clone() },
-                self.records.clone(), self.step.clone(), phase);
+                self.records.clone(), self.step.clone(), phase,
+                if phase == DispatchPhase::Commit { self.extracted_notes.clone() } else { Vec::new() });
         }
         let events = self.records.iter().map(|(input_id, message_id)| match phase {
             DispatchPhase::Claim => unreachable!("an in-memory attempt has no claim event"),
@@ -40,7 +42,8 @@ impl StepDispatch {
                 input_id: input_id.clone(), run_id: self.run.clone(), step_id: self.step.clone(),
             },
         }).collect();
-        Ok((self.segment.clone(), events, 0))
+        let notes = if phase == DispatchPhase::Commit { self.extracted_notes.clone() } else { Vec::new() };
+        Ok((self.segment.clone(), events, 0, notes))
     }
 
     pub fn begin(&self) -> Result<(), ProviderError> {

@@ -18,7 +18,7 @@ fn msg(id: &str, seq: u64, role: Role, blocks: Vec<Block>) -> Message {
     }
 }
 #[test]
-fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
+fn tool_screenshots_stay_live_within_ttl_and_fold_in_active_window_after_ttl() {
     let image = ToolImage {
         blob: BlobRef::from_bytes(b"pixels", "image/png"),
         path: "saved.png".into(),
@@ -76,7 +76,32 @@ fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
         extra_tools: vec![],
     };
     let first = assemble_sandwich(&input);
-    for n in 4..=9 {
+    let select = |m: &[Message]| {
+        m.iter()
+            .find(|m| m.id == MessageId::new("t"))
+            .unwrap()
+            .blocks
+            .clone()
+    };
+    assert_eq!(select(&first.messages), vec![result.clone()]);
+
+    // Within TTL (age = 2 < 3): screenshot stays intact.
+    for n in 4..=5 {
+        input.window_messages.push(msg(
+            &format!("u{n}"),
+            n,
+            Role::User,
+            vec![Block::Text {
+                text: "next".into(),
+            }],
+        ));
+    }
+    let within_ttl = assemble_sandwich(&input);
+    assert_eq!(select(&within_ttl.messages), vec![result]);
+    assert_eq!(first.prefix_blob, within_ttl.prefix_blob);
+
+    // Past TTL (age >= 3): active window folds expired tool screenshot into compact placeholder and saves tokens.
+    for n in 6..=9 {
         input.window_messages.push(msg(
             &format!("u{n}"),
             n,
@@ -87,18 +112,18 @@ fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
         ));
     }
     let later = assemble_sandwich(&input);
-    let select = |m: &[Message]| {
-        m.iter()
-            .find(|m| m.id == MessageId::new("t"))
-            .unwrap()
-            .blocks
-            .clone()
-    };
-    assert_eq!(select(&first.messages), select(&later.messages));
-    assert_eq!(select(&later.messages), vec![result]);
     assert_eq!(first.prefix_blob, later.prefix_blob);
+    let later_blocks = select(&later.messages);
+    assert!(
+        matches!(&later_blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档")),
+        "expired tool screenshot should fold in active window: {later_blocks:?}"
+    );
+    assert!(
+        estimate_block_tokens(&later_blocks[0]) < 200,
+        "folded tool result must dramatically reduce token count"
+    );
     let folded = fold_expired_images(&input.window_messages, 3);
     assert!(
-        matches!(&folded[2].blocks[0],Block::ToolResult{images,content,..}if images.is_empty()&&content.contains("截图已归档"))
+        matches!(&folded[2].blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档"))
     );
 }

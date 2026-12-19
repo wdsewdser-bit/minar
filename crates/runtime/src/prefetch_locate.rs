@@ -307,12 +307,9 @@ fn uncovered(start: usize, end: usize, covered: &[(usize, usize)]) -> Vec<(usize
 }
 
 fn matching_terms(line: &str, terms: &[LocateTerm], normalized: &[String]) -> Vec<usize> {
-    let lowered = line.is_ascii().then(|| line.to_ascii_lowercase());
+    let lowered = line.to_ascii_lowercase();
     (0..terms.len())
-        .filter(|i| {
-            line.contains(&terms[*i].text)
-                || lowered.as_deref().is_some_and(|l| l.contains(normalized[*i].as_str()))
-        })
+        .filter(|i| line.contains(&terms[*i].text) || lowered.contains(normalized[*i].as_str()))
         .collect()
 }
 

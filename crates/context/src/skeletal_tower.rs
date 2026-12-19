@@ -365,7 +365,15 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
     let mut msg_turn_ordinals = Vec::with_capacity(messages.len());
     let mut user_turns: u64 = 0;
     for msg in messages {
-        if msg.role == Role::User {
+        // HarnessNote-only / PrefetchedContext-only synthetic user messages do not represent a new user turn.
+        let counts_as_user_turn = msg.role == Role::User
+            && msg.blocks.iter().any(|b| {
+                !matches!(
+                    b,
+                    Block::HarnessNote { .. } | Block::PrefetchedContext { .. }
+                )
+            });
+        if counts_as_user_turn {
             user_turns += 1;
         }
         msg_turn_ordinals.push(user_turns.saturating_sub(1));

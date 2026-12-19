@@ -146,6 +146,18 @@ pub struct ActorHandoff {
     tx_thinking: u64,
     exploration_basis: Option<CheckpointEntry>,
     behavior_gate: Option<crate::behavior_gate::HotGateState>,
+    #[serde(default)]
+    safety_retry_count: u32,
+    #[serde(default)]
+    safety_switch_pending: bool,
+    #[serde(default)]
+    safety_window_switched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_request: Option<(PreparedRequest, i64)>,
+    #[serde(default)]
+    explicit_model: bool,
+    #[serde(default)]
+    explicit_thinking: bool,
 }
 
 impl ActorHandoff {
@@ -381,6 +393,16 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 .behavior_gate
                 .as_ref()
                 .map(|gate| gate.lock().expect("behavior gate").hot_state()),
+            safety_retry_count: self.safety_retry_count,
+            safety_switch_pending: self.safety_switch_pending,
+            safety_window_switched: self.safety_window_switched,
+            cache_request: self.cache_request.as_ref().map(|(req, started)| {
+                let elapsed_ms = crate::clock_util::elapsed(self.clock.as_ref(), *started)
+                    .as_millis() as i64;
+                (req.clone(), self.clock.now_ms().saturating_sub(elapsed_ms))
+            }),
+            explicit_model: self.tier_router.has_explicit_model(),
+            explicit_thinking: self.tier_router.has_explicit_thinking(),
         }))
     }
 
@@ -419,8 +441,25 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 "actor handoff identifiers disagree".into(),
             ));
         }
-        self.tier_router
-            .restore_hot_route(state.baseline, state.active, state.override_duration);
+        self.tier_router.restore_hot_route(
+            state.baseline,
+            state.active,
+            state.override_duration,
+            state.explicit_model,
+            state.explicit_thinking,
+        );
+        self.safety_retry_count = state.safety_retry_count;
+        self.safety_switch_pending = state.safety_switch_pending;
+        self.safety_window_switched = state.safety_window_switched;
+        if let Some((req, started_ms)) = state.cache_request {
+            let now = crate::clock_util::now(self.clock.as_ref());
+            let age_ms = self.clock.now_ms().saturating_sub(started_ms).max(0) as u64;
+            let started = now
+                .checked_sub(Duration::from_millis(age_ms))
+                .unwrap_or(now);
+            self.cache_policy = self.backend.cache_keepalive_policy(&req);
+            self.cache_request = Some((req, started));
+        }
         self.next_step_routing_mode = state.next_mode;
         self.pending_once_override = state.pending_once;
         self.tier_history = state.tier_history;
@@ -554,7 +593,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                     && matches!(turn.phase, InFlightPhase::BeforeNextStep(_)));
                 if eligible {
                     let mut turn = self.active_turn.take().expect("checked");
-                    turn.end_reason = Some("hot_deploy_continued");
+                    turn.end_reason = Some("hot_deploy_continued".to_string());
                     self.finish_turn(turn, RunStatus::Succeeded, None);
                     let _ = reply.send(Ok(()));
                 } else {
