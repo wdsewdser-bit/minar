@@ -685,6 +685,10 @@ pub enum PersistentEvent {
         call_id: CallId,
         workspace_id: WorkspaceId,
         tier1_syntax_passed: bool,
+        /// Distinguishes a real syntax failure from a skipped tier 1 (both have `tier1_syntax_passed: false`).
+        /// Absent on events written before this field existed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tier1_syntax_failed: bool,
         tier2_compile_status: PreflightCompileStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagnostics_summary: Option<String>,

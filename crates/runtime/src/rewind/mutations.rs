@@ -414,11 +414,16 @@ pub fn query_tx_writes_and_preflight(
                     })) {
                         if let PersistentEvent::PreflightChecked {
                             tier1_syntax_passed,
+                            tier1_syntax_failed,
                             tier2_compile_status,
                             ..
                         } = ev
                         {
-                            preflight_status = if !tier1_syntax_passed
+                            // tier1_syntax_passed=false also covers a skipped tier 1 (e.g. plain text files);
+                            // only an explicit tier-1 failure, a failed compile, or the legacy
+                            // "syntax not passed but compile passed" shape blocks the rewind.
+                            preflight_status = if tier1_syntax_failed
+                                || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
                                 || tier2_compile_status == PreflightCompileStatus::Failed
                             {
                                 PreflightGateStatus::Failed {

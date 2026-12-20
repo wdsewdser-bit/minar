@@ -336,10 +336,11 @@ pub fn reconstruct_session_context_up_to(
             }
             PersistentEvent::PreflightChecked {
                 tier1_syntax_passed,
+                tier1_syntax_failed,
                 tier2_compile_status,
                 ..
             } => {
-                pending_preflight_status = Some(if !tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed {
+                pending_preflight_status = Some(if tier1_syntax_failed || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed) {
                     PreflightCompileStatus::Failed
                 } else {
                     tier2_compile_status

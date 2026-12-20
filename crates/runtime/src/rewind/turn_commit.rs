@@ -415,6 +415,8 @@ pub(crate) fn persist_turn_commit_with_notifications(
                     workspace_id: WorkspaceId(workspace_id),
                     // The turn aggregate only carries overall status; skipped is not evidence of a syntax check.
                     tier1_syntax_passed: pf_status == PreflightCompileStatus::Passed,
+                    // A failed aggregate is already carried by tier2_compile_status.
+                    tier1_syntax_failed: false,
                     tier2_compile_status: pf_status,
                     diagnostics_summary: None,
                     duration_ms: 0,
