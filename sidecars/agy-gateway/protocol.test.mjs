@@ -13,6 +13,7 @@ import {
   bindAbort,
   bindIdleTimeout,
   isCachedBinaryFresh,
+  resolveDefaultAgyBin,
 } from './protocol.mjs'
 
 test('replace agy defaults and recursively strip only $schema from tools',()=>{
@@ -185,6 +186,32 @@ test('isCachedBinaryFresh checks existence, non-zero size, and mtime against sou
     fs.utimesSync(mainGo,t0,t0)
     fs.utimesSync(goMod,t2,t2)
     assert.equal(isCachedBinaryFresh(bin,[mainGo,goMod]),false)
+  }finally{
+    fs.rmSync(dir,{recursive:true,force:true})
+  }
+})
+
+test('resolveDefaultAgyBin scans Windows MSIX LocalCache and picks newest mtime',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-gw-bin-'))
+  try{
+    const msix=path.join(dir,'Packages','Claude_testpkg','LocalCache','Local','agy','bin','agy.exe')
+    fs.mkdirSync(path.dirname(msix),{recursive:true})
+    fs.writeFileSync(msix,'msix')
+    assert.equal(resolveDefaultAgyBin({LOCALAPPDATA:dir},'win32'),msix)
+
+    const direct=path.join(dir,'agy','bin','agy.exe')
+    fs.mkdirSync(path.dirname(direct),{recursive:true})
+    fs.writeFileSync(direct,'direct')
+    const older=new Date('2026-01-01T00:00:10Z')
+    const newer=new Date('2026-01-01T00:00:20Z')
+    fs.utimesSync(direct,older,older)
+    fs.utimesSync(msix,newer,newer)
+    assert.equal(resolveDefaultAgyBin({LOCALAPPDATA:dir},'win32'),msix)
+
+    fs.utimesSync(direct,newer,newer)
+    fs.utimesSync(msix,older,older)
+    assert.equal(resolveDefaultAgyBin({LOCALAPPDATA:dir},'win32'),direct)
+    assert.equal(resolveDefaultAgyBin({AGY_GW_BIN:'C:\\custom\\agy.exe',LOCALAPPDATA:dir},'win32'),'C:\\custom\\agy.exe')
   }finally{
     fs.rmSync(dir,{recursive:true,force:true})
   }

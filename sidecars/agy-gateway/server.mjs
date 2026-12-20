@@ -17,6 +17,7 @@ import {
   bindIdleTimeout,
   parseIdleTimeoutMs,
   isCachedBinaryFresh,
+  resolveDefaultAgyBin,
 } from './protocol.mjs'
 
 const env=process.env, root=import.meta.dirname
@@ -29,7 +30,7 @@ const HOST='127.0.0.1'
 const ports=[env.AGY_GW_PORT??8790,env.AGY_GW_PROXY_PORT??18877,env.AGY_GW_FORWARD_PORT??18878].map(Number)
 if(ports.some(n=>!Number.isInteger(n)||n<1024||n>65535||[8766,18766,18767,8787,8788].includes(n))||new Set(ports).size!==3) throw Error('Invalid or reserved port configuration')
 const [port,proxyPort,forwardPort]=ports
-let agy=env.AGY_GW_BIN??(env.LOCALAPPDATA?path.join(env.LOCALAPPDATA,'agy','bin','agy.exe'):'agy')
+let agy=resolveDefaultAgyBin(env)
 let forwarded=env.AGY_GW_FORWARD_EXE??path.join(state,process.platform==='win32'?'upstream.exe':'upstream')
 const key=fs.readFileSync(env.AGY_GW_TLS_KEY??path.join(state,'tls','leaf.key'))
 const cert=fs.readFileSync(env.AGY_GW_TLS_CERT??path.join(state,'tls','leaf.crt'))

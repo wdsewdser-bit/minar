@@ -312,7 +312,7 @@ fn parse_agy_models_command_result(
 pub async fn discover_agy_models() -> std::result::Result<Vec<String>, String> {
     let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
     command.arg("models");
-    match probe_cli(command, Duration::from_secs(12)).await {
+    match probe_cli(command, Duration::from_secs(20)).await {
         Err(reason) if reason.contains("超时") => Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into()),
         Err(reason) => Err(format!("AGY 不可用，无法执行 agy models：{reason} / AGY unavailable")),
         Ok(out) if !out.status.success() => {

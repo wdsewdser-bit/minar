@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import path from 'node:path'
 
 export class GatewayError extends Error {
   constructor(code, status, message) { super(message); Object.assign(this, {code,status}) }
@@ -109,4 +110,32 @@ export function isCachedBinaryFresh(binaryPath, sourcePaths, statSync = fs.statS
     if (srcStat && binStat.mtimeMs <= srcStat.mtimeMs) return false
   }
   return true
+}
+
+export function resolveDefaultAgyBin(env = process.env, platform = process.platform) {
+  const explicit = env?.AGY_GW_BIN?.trim()
+  if (explicit) return explicit
+  if (platform === 'win32' && env?.LOCALAPPDATA) {
+    const la = env.LOCALAPPDATA
+    const direct = path.join(la, 'agy', 'bin', 'agy.exe')
+    const candidates = [direct]
+    try {
+      for (const entry of fs.readdirSync(path.join(la, 'Packages'))) {
+        candidates.push(path.join(la, 'Packages', entry, 'LocalCache', 'Local', 'agy', 'bin', 'agy.exe'))
+      }
+    } catch {}
+    let best = null
+    let bestMtime = -Infinity
+    for (const candidate of candidates) {
+      try {
+        const st = fs.statSync(candidate)
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs
+          best = candidate
+        }
+      } catch {}
+    }
+    return best ?? direct
+  }
+  return 'agy'
 }

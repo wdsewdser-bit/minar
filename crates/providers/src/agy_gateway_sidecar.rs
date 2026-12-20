@@ -272,6 +272,9 @@ fn launch(port: u16) -> Result<ManagedChild, String> {
             command.env("AGY_GW_STATE", Path::new(&home).join(".harness").join("agy-gateway"));
         }
     }
+    if std::env::var_os("AGY_GW_BIN").is_none() {
+        command.env("AGY_GW_BIN", crate::agy_bridge::resolve_agy_bin(None));
+    }
     ManagedChild::spawn(&mut command).map_err(|e| {
         format!(
             "could not start Node.js (node on PATH) for {}: {e}",

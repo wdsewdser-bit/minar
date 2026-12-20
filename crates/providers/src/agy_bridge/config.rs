@@ -259,6 +259,46 @@ pub fn default_mcp_server_script() -> Option<PathBuf> {
     None
 }
 
+/// 在 Windows `%LOCALAPPDATA%` 及其 MSIX 沙盒 `LocalCache` 中定位最新修改的 `agy.exe`。
+/// Locate the newest `agy.exe` under `%LOCALAPPDATA%\agy\bin` or MSIX `Packages\*\LocalCache\Local\agy\bin`.
+pub fn resolve_agy_bin_in_local_app_data(local_app_data: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![local_app_data.join("agy").join("bin").join("agy.exe")];
+    if let Ok(entries) = std::fs::read_dir(local_app_data.join("Packages")) {
+        for entry in entries.flatten() {
+            let path = entry
+                .path()
+                .join("LocalCache")
+                .join("Local")
+                .join("agy")
+                .join("bin")
+                .join("agy.exe");
+            candidates.push(path);
+        }
+    }
+    let mut best: Option<(PathBuf, Option<std::time::SystemTime>)> = None;
+    for candidate in candidates {
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().ok();
+        let replace = match &best {
+            None => true,
+            Some((_, prev_mtime)) => match (mtime, *prev_mtime) {
+                (Some(cur), Some(prev)) => cur > prev,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if replace {
+            best = Some((candidate, mtime));
+        }
+    }
+    best.map(|(path, _)| path)
+}
+
 /// 解析官方 `agy` 可执行文件位置 / Resolve `agy` binary path.
 pub fn resolve_agy_bin(configured: Option<&Path>) -> PathBuf {
     if let Some(p) = configured {
@@ -272,9 +312,8 @@ pub fn resolve_agy_bin(configured: Option<&Path>) -> PathBuf {
     }
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let candidate = PathBuf::from(local).join("agy").join("bin").join("agy.exe");
-        if candidate.is_file() {
-            return candidate;
+        if let Some(found) = resolve_agy_bin_in_local_app_data(Path::new(&local)) {
+            return found;
         }
     }
     PathBuf::from("agy")
@@ -709,4 +748,46 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
         argon,
         raw_groups: Value::Array(groups.clone()),
     })
+}
+
+#[cfg(test)]
+mod resolve_agy_bin_tests {
+    use super::resolve_agy_bin_in_local_app_data;
+    use std::fs;
+    use std::time::Duration;
+
+    #[test]
+    fn finds_agy_in_msix_local_cache_and_prefers_newest_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-agy-bin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let msix = dir
+            .join("Packages")
+            .join("Claude_pzs8sxrjxfjjc")
+            .join("LocalCache")
+            .join("Local")
+            .join("agy")
+            .join("bin")
+            .join("agy.exe");
+        fs::create_dir_all(msix.parent().unwrap()).unwrap();
+        fs::write(&msix, b"msix-agy").unwrap();
+
+        // When %LOCALAPPDATA%\agy\bin\agy.exe is absent, MSIX LocalCache copy must be found.
+        assert_eq!(resolve_agy_bin_in_local_app_data(&dir), Some(msix.clone()));
+
+        // When an older direct copy also exists, the newer MSIX copy must win.
+        let direct = dir.join("agy").join("bin").join("agy.exe");
+        fs::create_dir_all(direct.parent().unwrap()).unwrap();
+        fs::write(&direct, b"old-direct-agy").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(&msix, b"newer-msix-agy").unwrap();
+        assert_eq!(resolve_agy_bin_in_local_app_data(&dir), Some(msix));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
