@@ -136,6 +136,7 @@ export interface AutomationInput {
 export interface AutomationRecord extends AutomationInput {
   id: string;
   effective_root?: string | null;
+  prompt_file?: string | null;
   status?: AutomationStatus;
 }
 

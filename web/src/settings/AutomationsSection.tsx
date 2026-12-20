@@ -67,6 +67,7 @@ interface EditorDraft {
   subagentSlots: number;
   workspaceRoot: string;
   promptTemplate: string;
+  promptFile?: string | null;
   completionMarkersText: string;
   mainModel: string | null;
   mainEffort: ThinkingLevel | null;
@@ -109,6 +110,7 @@ function draftFromRecord(a: AutomationRecord): EditorDraft {
     subagentSlots: a.subagent_slots ?? 2,
     workspaceRoot: a.workspace_root ?? "",
     promptTemplate: a.prompt_template ?? "",
+    promptFile: a.prompt_file ?? null,
     completionMarkersText: (a.completion_markers ?? []).join(", "),
     mainModel: a.main_model ?? null,
     mainEffort: a.main_effort ?? null,
@@ -332,8 +334,16 @@ export function AutomationsSection(props: AutomationsSectionProps) {
 
             <label class="field">
               <span>任务提示词模板</span>
+              <Show when={draft().promptFile}>
+                {(path) => (
+                  <span class="row-d mono" style="margin-bottom:4px">
+                    已同步本地文件：{path()}（保存后将直接更新该文件）
+                  </span>
+                )}
+              </Show>
               <textarea
-                rows={4}
+                rows={draft().promptFile || draft().promptTemplate.length > 300 ? 12 : 5}
+                style="resize:vertical;line-height:1.55"
                 placeholder="触发时自动创建会话并发送给助手的执行指令…"
                 value={draft().promptTemplate}
                 onInput={(e) => patchDraft({ promptTemplate: e.currentTarget.value })}

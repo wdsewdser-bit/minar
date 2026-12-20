@@ -234,7 +234,21 @@ impl WorkflowAutomation {
         }
     }
 
+    /// Resolve `.auto/prompt.md` inside `effective_root()` when present on disk.
+    pub(crate) fn workspace_prompt_file(&self) -> Option<(PathBuf, String)> {
+        let root = self.effective_root().ok()?;
+        let prompt_path =
+            harness_tools::files::resolve_workspace_path(&root, ".auto/prompt.md").ok()?;
+        let text = std::fs::read_to_string(&prompt_path.abs).ok()?;
+        Some((prompt_path.abs, text))
+    }
+
     pub(crate) fn to_public_json(&self, status: Value) -> Value {
+        let disk_prompt = self.workspace_prompt_file();
+        let display_prompt = disk_prompt
+            .as_ref()
+            .map(|(_, text)| text.as_str())
+            .unwrap_or(self.prompt_template.as_str());
         let mut obj = json!({
             "id": self.id,
             "name": self.name,
@@ -242,10 +256,13 @@ impl WorkflowAutomation {
             "enabled": self.enabled,
             "schedule": self.schedule,
             "concurrency_limit": self.concurrency_limit,
-            "prompt_template": self.prompt_template,
+            "prompt_template": display_prompt,
             "completion_markers": self.completion_markers,
             "status": status,
         });
+        if let Some((path, _)) = disk_prompt {
+            obj["prompt_file"] = json!(path.to_string_lossy());
+        }
         if let Some(ref root) = self.workspace_root {
             obj["workspace_root"] = json!(root);
         }
@@ -797,6 +814,19 @@ impl RuntimeService {
         {
             let mut router = self.load_tier_config("_automation", Tier::Med, None)?;
             self.resolve_automation_routes(&automation, &mut router)?;
+        }
+
+        // If `.auto/prompt.md` exists inside the automation workspace, keep it synced with UI edits
+        // while refusing to clobber a real workspace prompt with the short fallback string.
+        if let Some((prompt_path, current_disk_text)) = automation.workspace_prompt_file() {
+            let incoming = automation.prompt_template.as_str();
+            if !incoming.trim().is_empty()
+                && incoming.trim() != auto_makefun::DEFAULT_PROMPT.trim()
+                && incoming.trim() != current_disk_text.trim()
+            {
+                std::fs::write(&prompt_path, incoming)
+                    .map_err(|_| Error::rpc(-32603, "AUTOMATION_PROMPT_WRITE"))?;
+            }
         }
 
         let mut list = load_automations(&self.store)?;
@@ -1378,5 +1408,24 @@ mod tests {
         assert_eq!(del["deleted"], true);
         let after = f.service.automation_list().unwrap();
         assert!(!after["automations"].as_array().unwrap().iter().any(|a| a["id"] == "nightly-audit"));
+    }
+
+    #[test]
+    fn workspace_prompt_file_is_loaded_in_public_json_and_synced_on_save() {
+        let ws = tempfile::tempdir().unwrap();
+        let auto_dir = ws.path().join(".auto");
+        std::fs::create_dir_all(&auto_dir).unwrap();
+        let real_prompt = "# Full Prompt\nLine 1\nLine 2\nReal 9KB workflow prompt.";
+        std::fs::write(auto_dir.join("prompt.md"), real_prompt).unwrap();
+
+        let cfg = auto_makefun::Settings::parse(&json!({
+            "enabled": false,
+            "limit": 3,
+            "root": ws.path().to_string_lossy()
+        })).unwrap();
+        let a = WorkflowAutomation::from_makefun_settings(&cfg, None);
+        let public = a.to_public_json(json!({"running": 0}));
+        assert_eq!(public["prompt_template"], real_prompt);
+        assert!(public["prompt_file"].as_str().unwrap().ends_with("prompt.md"));
     }
 }
