@@ -418,7 +418,7 @@ pub fn query_tx_writes_and_preflight(
                             ..
                         } = ev
                         {
-                            preflight_status = if (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
+                            preflight_status = if !tier1_syntax_passed
                                 || tier2_compile_status == PreflightCompileStatus::Failed
                             {
                                 PreflightGateStatus::Failed {

@@ -319,10 +319,11 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     let mut rewound_messages: Vec<Message> = Vec::new();
     let mut inserted_squash = false;
 
+    // 使用 Role::User 原位保留折叠块在 tx_start 之后，避免被 Anthropic/Responses 上提至顶层 system/instructions 打穿前缀缓存。
     let synth_squash = Message {
         id: MessageId(format!("squash_{}_{}", input.from_seq, squash_seq)),
         seq: squash_seq,
-        role: Role::System,
+        role: Role::User,
         blocks: vec![system_squash_block.clone()],
         extracted_notes: squashed_notes,
         skeletal_summary: summary.clone(),
@@ -349,11 +350,7 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
             && input.capabilities.can_strip_thinking_in_window
             && msg.complete
         {
-            let before_len = msg.blocks.len();
-            msg.blocks.retain(|b| !matches!(b, Block::Reasoning { .. }));
-            if msg.blocks.len() != before_len {
-                msg.canonical_bytes_ref = None;
-            }
+            crate::note_parser::strip_thinking_from_message(&mut msg);
             if msg.blocks.is_empty() {
                 continue;
             }

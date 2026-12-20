@@ -115,7 +115,7 @@ where
                 if let Some(first) = self.checkpoints.iter().find(|cp| {
                     cp.epoch_no == boundary.epoch_no && cp.through_seq > boundary.through_seq
                         && cp.through_seq < tip.through_seq && cp.checkpoint_id.as_str().starts_with("ckpt-turn-")
-                        && cp.backend_checkpoint_ref.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        && self.checkpoint_anchor(cp).as_deref().is_some_and(|s| !s.trim().is_empty())
                 }) {
                     return Some(first);
                 }

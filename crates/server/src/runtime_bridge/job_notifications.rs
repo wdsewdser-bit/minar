@@ -292,8 +292,15 @@ impl Drain {
         }
         if !retry {
             self.retry_attempt.store(0, Ordering::Release);
-        } else if !self.retry_armed.swap(true, Ordering::AcqRel) {
-            // One pending retry per session; each skipped round backs off further.
+        } else {
+            self.arm_retry();
+        }
+        Ok(())
+    }
+
+    fn arm_retry(&self) {
+        if !self.retry_armed.swap(true, Ordering::AcqRel) {
+            // One pending retry per session; each skipped or failed round backs off further.
             let delay = retry_delay(self.retry_attempt.fetch_add(1, Ordering::AcqRel));
             let (jobs, armed) = (self.jobs.clone(), Arc::clone(&self.retry_armed));
             tokio::spawn(async move {
@@ -302,7 +309,6 @@ impl Drain {
                 jobs.wake_notifications();
             });
         }
-        Ok(())
     }
 }
 
@@ -354,6 +360,7 @@ impl NotificationWorker {
             while wake.recv().await.is_some() {
                 if let Err(error) = main.round(Scope::All).await {
                     eprintln!("job notification delivery for {} failed: {error}", main.sid);
+                    main.arm_retry();
                 }
                 // Tests count completed idle drains; a mid-turn round only queues notices.
                 #[cfg(test)]

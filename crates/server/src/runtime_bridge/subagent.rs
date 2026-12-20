@@ -820,13 +820,18 @@ impl SessionToolRunner {
             Some(v) if v == "all" => false,
             _ => return Err("INVALID_ARGUMENT: mode must be any or all".into()),
         };
+        const MAX_WAIT_TIMEOUT_MS: u64 = 3_600_000;
         let timeout = match input.get("timeout_ms") {
             None => 30_000,
-            Some(v) => v.as_u64().ok_or("INVALID_ARGUMENT: timeout_ms must be a non-negative integer")?,
+            Some(v) => v.as_u64().ok_or("INVALID_ARGUMENT: timeout_ms must be a non-negative integer")?.min(MAX_WAIT_TIMEOUT_MS),
         };
         let start = tokio::time::Instant::now();
         let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
-        let (mut selected, timeout) = keeper.and_then(|(k, _)| k.child_selection()).unwrap_or_else(|| (Vec::new(), timeout));
+        let (mut selected, timeout) = keeper
+            .and_then(|(k, _)| k.child_selection())
+            .map(|(sel, ms)| (sel, ms.min(MAX_WAIT_TIMEOUT_MS)))
+            .unwrap_or_else(|| (Vec::new(), timeout));
+        let mut drift_backoff_ms = 20u64;
         loop {
             if cancel.is_cancelled() { return Err("CANCELLED".into()); }
             let mut children = sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None)
@@ -853,14 +858,32 @@ impl SessionToolRunner {
             let remaining = Duration::from_millis(timeout).saturating_sub(start.elapsed());
             if waiting && !ready && !remaining.is_zero() {
                 // The completion is persisted before the live slot is removed. If the
-                // child finished during the snapshot, refresh rather than miss its signal.
+                // child finished during the snapshot (or DB has a stale running row not in
+                // memory), wait with bounded backoff instead of spinning 100% CPU on SQLite.
                 let done = registry.as_ref().map(|registry| {
                     let live = registry.subagent_runs.lock().expect("subagent runs");
                     children.iter().filter(|c| c["status"] == "running")
                         .filter_map(|c| live.get(c["child_id"].as_str()?).map(|run| run.done.clone()))
                         .collect::<Vec<_>>()
                 }).unwrap_or_default();
-                if done.len() != running { continue; }
+                if done.len() != running {
+                    let poll_delay = remaining.min(Duration::from_millis(drift_backoff_ms));
+                    drift_backoff_ms = (drift_backoff_ms.saturating_mul(2)).min(500);
+                    if done.is_empty() {
+                        tokio::select! {
+                            _ = cancel.cancelled() => (),
+                            _ = tokio::time::sleep(poll_delay) => (),
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = cancel.cancelled() => (),
+                            _ = tokio::time::sleep(poll_delay) => (),
+                            _ = futures_util::future::select_all(done.into_iter().map(CancellationToken::cancelled_owned).map(Box::pin)) => (),
+                        }
+                    }
+                    continue;
+                }
+                drift_backoff_ms = 20;
                 let wait = async {
                     tokio::select! {
                         _ = cancel.cancelled() => (),
@@ -1298,28 +1321,8 @@ output,
             }
         } else { tier };
 
-        append_observed_event(
-            &self.dispatcher,
-            &self.session_id,
-            "tool.state",
-            None,
-            json!({
-                "call_id": call_id,
-                "name": "subagent",
-                "state": "running",
-                "child_id": (!is_resume).then_some(child_id.as_str()),
-                "effect_class": if readonly { "read" } else { "exec" },
-                "rationale": rationale_opt,
-                "trigger_reason": trigger_reason,
-                "tier": resolved_tier,
-                "readonly": readonly,
-                "automatic": automatic,
-                "trigger": trigger,
-                "brief": bounded(&full_brief, 12000),
-            }),
-            None,
-            auth::now_ms(),
-        );
+        // Defer tool.state: running until after route/team validation succeeds so
+        // early validation errors cannot leave a permanently dangling running card.
 
         let target = if let Some(ov) = &self.child_override {
             let target = &ov.target;
@@ -1380,6 +1383,7 @@ output,
                     }
                 } else { None };
 
+                let brief_preview = bounded(&full_brief, 12000);
                 let (thinking, fork_system, fork_tools_schema, fork_supports_effort, fork_catalog, fork_brief) =
                     if let Some(snap) = fork_snap {
                         provider_id = snap.provider_id;
@@ -1437,6 +1441,28 @@ output,
                 } else { None };
                 resolved_provider = Some(provider_id.clone());
                 resolved_model = Some(model_id.clone());
+                append_observed_event(
+                    &self.dispatcher,
+                    &self.session_id,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id,
+                        "name": "subagent",
+                        "state": "running",
+                        "child_id": (!is_resume).then_some(child_id.as_str()),
+                        "effect_class": if readonly { "read" } else { "exec" },
+                        "rationale": rationale_opt,
+                        "trigger_reason": trigger_reason,
+                        "tier": resolved_tier,
+                        "readonly": readonly,
+                        "automatic": automatic,
+                        "trigger": trigger,
+                        "brief": brief_preview,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
                 let child_cancel = cancel.child_token();
                 let done = CancellationToken::new();
                 let already_active = {

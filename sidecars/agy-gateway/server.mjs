@@ -45,7 +45,7 @@ const id=()=>crypto.randomBytes(18).toString('hex')
 const stopKey=id(), control=path.join(state,'control.json')
 const plainEnv={...env}
 for(const k of Object.keys(plainEnv)) if(/^(https?_proxy|all_proxy|no_proxy)$/i.test(k))delete plainEnv[k]
-const agent=new http.Agent({keepAlive:true,maxSockets:32})
+const agent=new http.Agent({keepAlive:true})
 let stopping=false, shutdownTask
 function track(proc) { children.add(proc); proc.once('close',()=>children.delete(proc)); return proc }
 function kill(proc) {
@@ -172,11 +172,11 @@ const service=http.createServer(async(req,res)=>{
   try{
     const m=/^\/v1beta\/models\/([a-z0-9-]+):(generateContent|streamGenerateContent)$/.exec(url.pathname)
     if(!m||req.method!=='POST')throw new GatewayError('NOT_FOUND',404,'Use the Gemini generateContent endpoint')
-    if(jobs.size>=4||stopping)throw new GatewayError('BUSY',429,'Gateway is busy')
+    if(stopping)throw new GatewayError('GATEWAY_STOPPING',503,'Gateway is stopping')
     let body
     try{body=JSON.parse(await read(req))}catch(e){throw e instanceof GatewayError?e:new GatewayError('INVALID_JSON',400,'Expected JSON request')}
     replaceRequest({},body)
-    if(jobs.size>=4||stopping||res.destroyed){if(res.destroyed)return;throw new GatewayError('BUSY',429,'Gateway is busy')}
+    if(stopping||res.destroyed){if(res.destroyed)return;throw new GatewayError('GATEWAY_STOPPING',503,'Gateway is stopping')}
     const model=cliModel(m[1],body.generationConfig)
     const rawSlot=Array.isArray(req.headers['x-harness-agy-account'])?req.headers['x-harness-agy-account'][0]:req.headers['x-harness-agy-account']
     const accountDir=resolveAccountGeminiDir(accountsRoot,rawSlot)

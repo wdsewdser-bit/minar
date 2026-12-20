@@ -515,13 +515,7 @@ pub fn strip_historical_thinking(
                 return Some(msg.clone());
             }
             let mut cloned = msg.clone();
-            let before_len = cloned.blocks.len();
-            cloned
-                .blocks
-                .retain(|b| !matches!(b, Block::Reasoning { .. }));
-            if cloned.blocks.len() != before_len {
-                cloned.canonical_bytes_ref = None;
-            }
+            strip_thinking_from_message(&mut cloned);
             if cloned.blocks.is_empty() {
                 None
             } else {
@@ -529,4 +523,88 @@ pub fn strip_historical_thinking(
             }
         })
         .collect()
+}
+
+/// 剥离消息中的思考块与思考类 native_items（保留 token_usage / actual_model / request_backend 等元数据及工具调用）。
+pub fn strip_thinking_from_message(msg: &mut Message) -> bool {
+    let before_blocks = msg.blocks.len();
+    msg.blocks.retain(|b| !matches!(b, Block::Reasoning { .. }));
+    let before_native = msg.native_items.len();
+    msg.native_items.retain(|item| !is_thinking_native_item(item));
+    let changed = msg.blocks.len() != before_blocks || msg.native_items.len() != before_native;
+    if changed {
+        msg.canonical_bytes_ref = None;
+    }
+    changed
+}
+
+fn is_thinking_native_item(item: &harness_types::NativeItem) -> bool {
+    if matches!(
+        item.kind.as_str(),
+        "thinking" | "redacted_thinking" | "reasoning"
+    ) {
+        return true;
+    }
+    if item.backend == "gemini_native" && item.kind == "content_part" {
+        let is_thought = item
+            .payload
+            .get("thought")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let has_function_call = item.payload.get("functionCall").is_some();
+        return is_thought && !has_function_call;
+    }
+    false
+}
+
+#[cfg(test)]
+mod strip_thinking_tests {
+    use super::*;
+    use harness_types::{MessageId, NativeItem, Provenance};
+    use serde_json::json;
+
+    #[test]
+    fn strip_thinking_removes_thinking_native_items_and_preserves_metadata_and_tool_calls() {
+        let mut msg = Message {
+            id: MessageId("m-1".into()),
+            seq: 10,
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Reasoning { text: "secret chain".into(), signature: Some("sig".into()) },
+                Block::Text { text: "final answer".into() },
+            ],
+            extracted_notes: vec![],
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::CoreSynthetic,
+            is_pinned: false,
+            complete: true,
+            native_items: vec![
+                NativeItem { backend: "anthropic".into(), kind: "thinking".into(), payload: json!({"thinking":"x","signature":"s"}) },
+                NativeItem { backend: "anthropic".into(), kind: "redacted_thinking".into(), payload: json!({"data":"abc"}) },
+                NativeItem { backend: "responses".into(), kind: "reasoning".into(), payload: json!({"encrypted_content":"enc"}) },
+                NativeItem { backend: "gemini_native".into(), kind: "content_part".into(), payload: json!({"thought":true,"text":"hmm"}) },
+                NativeItem { backend: "gemini_native".into(), kind: "content_part".into(), payload: json!({"thoughtSignature":"sig","functionCall":{"name":"run_code","args":{}}}) },
+                NativeItem { backend: "anthropic".into(), kind: "token_usage".into(), payload: json!({"input_tokens":10}) },
+                NativeItem { backend: "harness".into(), kind: "request_backend".into(), payload: json!({"provider":"anthropic"}) },
+            ],
+        };
+        assert!(strip_thinking_from_message(&mut msg));
+        assert!(msg.canonical_bytes_ref.is_none());
+        assert_eq!(msg.blocks.len(), 1);
+        assert!(matches!(msg.blocks[0], Block::Text { .. }));
+        let remaining: Vec<(&str, &str)> = msg
+            .native_items
+            .iter()
+            .map(|i| (i.backend.as_str(), i.kind.as_str()))
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![
+                ("gemini_native", "content_part"),
+                ("anthropic", "token_usage"),
+                ("harness", "request_backend"),
+            ]
+        );
+    }
 }

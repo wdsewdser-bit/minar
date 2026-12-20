@@ -539,10 +539,16 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.insp-body:has(> .insp-agent-detail) {
+  overflow: hidden;
+  padding-bottom: 0;
 }
 
 .sec-head {
@@ -743,6 +749,21 @@
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+}
+.insp-subagents-host .panel-scroll {
+  overflow: visible;
+  overscroll-behavior: auto;
+  padding: 0;
+}
+.insp-agent-detail {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.insp-agent-detail .panel-scroll {
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
 }
 
 /* Inline Inspector Forms (Ledger & Automations) */

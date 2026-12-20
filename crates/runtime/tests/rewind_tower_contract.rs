@@ -95,7 +95,7 @@ async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
     assert_eq!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), first_cp.as_str()), Some(basis.clone()));
     assert!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, "other-session", first_cp.as_str()).is_none());
     let state = reconstruct_session_context_from_events(&store, &sid).unwrap();
-    assert!(state.window_messages.iter().any(|m| m.role == harness_types::Role::System && m.seq > sealed));
+    assert!(state.window_messages.iter().any(|m| m.seq > sealed && m.blocks.iter().any(|b| matches!(b, harness_types::Block::SystemSquash { .. }))));
     let second=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap();
     assert!(matches!(second.squash_outcome,Some(SquashOutcome::Executed{..})));
     let second_cp = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();

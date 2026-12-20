@@ -543,6 +543,7 @@ fn open_writer(path: &Path, create: bool) -> Result<Connection, StoreError> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
+         PRAGMA wal_autocheckpoint = 0;
          PRAGMA cache_size = -64000;
          PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = 268435456;
@@ -906,20 +907,23 @@ impl Store {
         let slot_writer = Arc::clone(&slot);
         let (ack_tx, ack_rx) = sync_channel(1);
 
-        {
-            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let sender = guard.as_ref().ok_or(StoreError::ChannelClosed)?;
-            sender
-                .send(StoreCommand::WriteTx {
-                    op: Box::new(move |tx, cfg, created| {
-                        let val = f(tx, cfg, created)?;
-                        *slot_writer.lock().expect("slot mutex poisoned") = Some(val);
-                        Ok(())
-                    }),
-                    ack: ack_tx,
-                })
-                .map_err(|_| StoreError::ChannelClosed)?;
-        }
+        let sender = self
+            .inner
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(StoreError::ChannelClosed)?;
+        sender
+            .send(StoreCommand::WriteTx {
+                op: Box::new(move |tx, cfg, created| {
+                    let val = f(tx, cfg, created)?;
+                    *slot_writer.lock().expect("slot mutex poisoned") = Some(val);
+                    Ok(())
+                }),
+                ack: ack_tx,
+            })
+            .map_err(|_| StoreError::ChannelClosed)?;
 
         let acked = ack_rx.recv().map_err(|_| StoreError::ChannelClosed);
         if let Some(line) = slow_write_line(asked.elapsed(), at) {
@@ -947,13 +951,28 @@ impl Store {
         done: impl FnOnce(Result<(), StoreError>) + Send + 'static,
     ) -> Result<(), StoreError> {
         if !self.inner.writes_enabled.load(Ordering::Acquire) { return Err(StoreError::ChannelClosed); }
-        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
-        let sender = guard.as_ref().ok_or(StoreError::ChannelClosed)?;
+        let sender = self
+            .inner
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(StoreError::ChannelClosed)?;
         let pending = Arc::clone(&self.inner.pending_parts);
         pending.fetch_add(1, Ordering::Release);
-        sender.send(StoreCommand::Stream(StreamWrite {
-            op: Box::new(op), done: Some(Box::new(done)), pending, queued: Instant::now(),
-        })).map_err(|_| StoreError::ChannelClosed)
+        if sender
+            .send(StoreCommand::Stream(StreamWrite {
+                op: Box::new(op),
+                done: Some(Box::new(done)),
+                pending: Arc::clone(&pending),
+                queued: Instant::now(),
+            }))
+            .is_err()
+        {
+            pending.fetch_sub(1, Ordering::AcqRel);
+            return Err(StoreError::ChannelClosed);
+        }
+        Ok(())
     }
 
     /// Fence queued parts without checkpointing the WAL. Ordinary writes
@@ -961,24 +980,32 @@ impl Store {
     pub fn flush_stream_parts(&self) -> Result<(), StoreError> {
         if self.inner.pending_parts.load(Ordering::Acquire) == 0 { return Ok(()); }
         let (ack, done) = sync_channel(1);
-        {
-            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().ok_or(StoreError::ChannelClosed)?
-                .send(StoreCommand::Barrier(ack)).map_err(|_| StoreError::ChannelClosed)?;
-        }
+        let sender = self
+            .inner
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(StoreError::ChannelClosed)?;
+        sender
+            .send(StoreCommand::Barrier(ack))
+            .map_err(|_| StoreError::ChannelClosed)?;
         done.recv().map_err(|_| StoreError::ChannelClosed)
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
         if !self.inner.writes_enabled.load(Ordering::Acquire) {return Err(StoreError::ChannelClosed);}
         let (ack_tx, ack_rx) = sync_channel(1);
-        {
-            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let sender = guard.as_ref().ok_or(StoreError::ChannelClosed)?;
-            sender
-                .send(StoreCommand::Flush { ack: ack_tx })
-                .map_err(|_| StoreError::ChannelClosed)?;
-        }
+        let sender = self
+            .inner
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(StoreError::ChannelClosed)?;
+        sender
+            .send(StoreCommand::Flush { ack: ack_tx })
+            .map_err(|_| StoreError::ChannelClosed)?;
         ack_rx.recv().map_err(|_| StoreError::ChannelClosed)?
     }
 

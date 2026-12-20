@@ -473,6 +473,7 @@ async fn serve(
     let mut baseline_resumable = false;
     let mut subscription: Option<Subscription> = None;
     let mut normal: Option<BoxFuture<'_, Value>> = None;
+    let mut queued_normal: Option<(String, String, Value, Instant)> = None;
     let mut reads = FuturesUnordered::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -483,7 +484,12 @@ async fn serve(
     // Drain a pending replay without waiting for the tick, but only while pages make progress.
     let mut drain = false;
     loop {
-        tokio::select! {
+        let (id, method, mut params, received_at) = if let Some(queued) =
+            normal.is_none().then(|| queued_normal.take()).flatten()
+        {
+            queued
+        } else {
+            tokio::select! {
             _ = conn.revoked.changed() => return Err(CloseReason::Unauthenticated),
             _ = tokio::time::sleep_until(deadline), if !initialized => return Err(CloseReason::InitTimeout),
             // 每次只推一页就回到 select!，撤销、中断和普通回复仍能插入。
@@ -538,20 +544,22 @@ async fn serve(
                         conn.send(message).await?;
                     }
                 }
+                continue;
             },
-            Some(reply) = interrupts.recv() => { conn.send_reply(reply).await?; }
-            Some(reply) = reads.next(), if !reads.is_empty() => { conn.send_reply(reply?).await?; }
+            Some(reply) = interrupts.recv() => { conn.send_reply(reply).await?; continue; }
+            Some(reply) = reads.next(), if !reads.is_empty() => { conn.send_reply(reply?).await?; continue; }
             reply = async { normal.as_mut().expect("pending RPC").await }, if normal.is_some() => {
                 normal = None;
                 conn.send_reply(reply).await?;
+                continue;
             }
-            message = requests.recv(), if normal.is_none() && reads.len() < PARALLEL_READ_CAP => {
+            message = requests.recv(), if queued_normal.is_none() && reads.len() < PARALLEL_READ_CAP => {
                 let (text, received_at) = match message {
                     Some((Message::Text(t), received_at)) => (t, received_at),
                     None => return Ok(()),
                     _ => return Err(CloseReason::Protocol),
                 };
-                let (id, method, mut params) = match parse(&text) {
+                let (id, method, params) = match parse(&text) {
                     Ok(r) => r,
                     Err(e) => {
                         conn.send_reply(response(Value::Null, Err(e))).await?;
@@ -562,7 +570,15 @@ async fn serve(
                     reads.push(dispatch_parallel_read(server.clone(), device.clone(), id, method, params, received_at));
                     continue;
                 }
-                if !initialized {
+                if normal.is_some() {
+                    queued_normal = Some((id, method, params, received_at));
+                    continue;
+                }
+                (id, method, params, received_at)
+            }
+            }
+        };
+        if !initialized {
                     check_initial_auth(server, device, deadline).await?;
                 } else if check_current(server, device).await.is_err() {
                     return Err(CloseReason::Unauthenticated);
@@ -631,10 +647,8 @@ async fn serve(
                     }));
                     continue;
                 };
-                log_slow_request(&method, &id, device, received_at, started_at);
-                if initialized { ready.store(true, Ordering::Release); }
-                conn.send_reply(response(json!(id), result)).await?;
-            }
-        }
+        log_slow_request(&method, &id, device, received_at, started_at);
+        if initialized { ready.store(true, Ordering::Release); }
+        conn.send_reply(response(json!(id), result)).await?;
     }
 }

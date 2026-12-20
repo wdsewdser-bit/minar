@@ -1597,7 +1597,13 @@ fn regression_skeletal_and_rewind_edge_cases_zero_single_all_pinned() {
     });
     match single_rewind {
         SquashOutcome::Executed { rewound_messages, .. } => {
-            assert_eq!(rewound_messages.iter().filter(|m| m.seq == 1 && m.role == Role::User).count(), 1);
+            assert_eq!(
+                rewound_messages
+                    .iter()
+                    .filter(|m| m.seq == 1 && m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. })))
+                    .count(),
+                1
+            );
         }
         other => panic!("unexpected single-msg rewind outcome: {:?}", other),
     }

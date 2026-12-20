@@ -1279,6 +1279,15 @@ async fn post_gemini_sse_with_agy_accounts(
                 accounts.record_success(&account.key);
                 return Ok((resp, spec));
             }
+            Err(ProviderError::RateLimited { message, retry_after_ms })
+                if message.contains("[BUSY]") =>
+            {
+                // Local gateway BUSY is not an upstream account quota error; never poison account cooldowns.
+                return Err(ProviderError::RateLimited {
+                    message,
+                    retry_after_ms,
+                });
+            }
             Err(ProviderError::RateLimited { message, retry_after_ms }) => {
                 let now = chrono::Utc::now().timestamp_millis();
                 let reset_at_ms = crate::quota_reset::quota_reset_from_message(&message, now)
@@ -2747,6 +2756,101 @@ mod tests {
         let accs = status_after["accounts"].as_array().unwrap();
         assert!(accs.iter().find(|a| a["key"] == key_a).unwrap()["cooldown_until"].as_i64().is_some());
         assert_eq!(accs.iter().find(|a| a["key"] == key_b).unwrap()["needs_login"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn agy_gateway_busy_does_not_cool_down_or_rotate_accounts() {
+        use std::sync::Mutex;
+
+        struct AlwaysBusyTransport {
+            seen_slots: Arc<Mutex<Vec<Option<String>>>>,
+        }
+        impl HttpTransport for AlwaysBusyTransport {
+            fn post_sse(
+                &self,
+                req: HttpRequestSpec,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+                let slot = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-harness-agy-account"))
+                    .map(|(_, v)| v.clone());
+                self.seen_slots.lock().unwrap().push(slot);
+                Box::pin(async {
+                    Err(HttpTransportError::Status(HttpStatusFailure {
+                        status: 429,
+                        body: r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Gateway is busy","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BUSY","domain":"harness.agy-gateway"}]}}"#.to_owned(),
+                        retry_after_ms: None,
+                    }))
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "harness-agy-busy-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(
+            root.clone(),
+            None,
+        ));
+        for (i, email) in ["a@team.test", "b@team.test"].iter().enumerate() {
+            let stg = root.join(format!("_staging-seed-{i}"));
+            let cli = stg.join("antigravity-cli");
+            std::fs::create_dir_all(&cli).unwrap();
+            std::fs::write(stg.join("antigravity-unified-session"), "").unwrap();
+            std::fs::write(
+                cli.join("antigravity-oauth-token-unified"),
+                serde_json::to_string(&json!({
+                    "token": { "access_token": format!("tok-{i}"), "refresh_token": format!("rt-{i}") },
+                    "id_token_email": email
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            accounts
+                .commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000)
+                .unwrap();
+        }
+        let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
+        accounts.switch_account(&key_a).unwrap();
+
+        let seen_slots = Arc::new(Mutex::new(Vec::new()));
+        let transport: Arc<dyn HttpTransport> = Arc::new(AlwaysBusyTransport {
+            seen_slots: Arc::clone(&seen_slots),
+        });
+        let spec = HttpRequestSpec {
+            url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
+            headers: Vec::new(),
+            body: json!({}),
+        };
+        let policy = RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        };
+
+        let Err(err) = post_gemini_sse_with_agy_accounts(
+            &transport,
+            spec,
+            &policy,
+            &accounts,
+            CancellationToken::new(),
+        )
+        .await else {
+            panic!("expected BUSY RateLimited error");
+        };
+        assert!(matches!(err, ProviderError::RateLimited { ref message, .. } if message.contains("[BUSY]")));
+        assert_eq!(seen_slots.lock().unwrap().len(), 1);
+
+        let status_after = accounts.status();
+        assert_eq!(status_after["active"], key_a);
+        for acc in status_after["accounts"].as_array().unwrap() {
+            assert!(acc["cooldown_until"].is_null(), "BUSY must not cool down account: {acc}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

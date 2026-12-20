@@ -2315,11 +2315,18 @@ where
             blocks.push(Block::Text { text: output.text });
         }
         for tc in &output.tool_calls {
+            let rationale = tc
+                .input
+                .get("rationale")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             blocks.push(Block::ToolUse {
                 call_id: tc.call_id.clone(),
                 name: tc.name.clone(),
                 input: tc.input.clone(),
-                rationale: None,
+                rationale,
             });
         }
         let active = turn.last_executed_target.as_ref().expect("executed target").clone();
