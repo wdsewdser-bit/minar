@@ -113,8 +113,11 @@ const mitm=http.createServer(async(req,res)=>{
         if(r.statusCode!==200){
           const raw=await read(body,16*1024*1024,()=>job.touch?.());let obj
           try{obj=JSON.parse(raw)}catch{}
-          log(job.ref,'error',{status:r.statusCode,code:'UPSTREAM_REJECTED',model:job.model})
-          if(obj?.error)send(job.res,r.statusCode,obj);else fail(job,502,'UPSTREAM_REJECTED','Gemini rejected the upstream request')
+          const snippet=String(raw??'').replace(/\s+/g,' ').trim().slice(0,400)
+          log(job.ref,'error',{status:r.statusCode,code:'UPSTREAM_REJECTED',model:job.model,body:snippet})
+          // Keep the upstream status and reason visible; a 429 stays a rate limit so the caller backs off.
+          if(obj?.error)send(job.res,r.statusCode,obj)
+          else fail(job,r.statusCode===429?429:502,'UPSTREAM_REJECTED','Gemini rejected the upstream request (upstream HTTP '+r.statusCode+(snippet?': '+snippet:'')+')')
           return
         }
         const merged={};let seen=false

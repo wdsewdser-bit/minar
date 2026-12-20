@@ -169,6 +169,9 @@ function New-SlimDevStage([string]$RepoPath, [string]$BuiltExe, [string]$StageDi
         if (!(Test-Path -LiteralPath $src -PathType Container)) { throw "Required working-tree directory missing: $src" }
         Link-DirOrCopy (Join-Path $StageDir $rel) $src
     }
+    # The AGY gateway sidecar is launched from <release>/sidecars; without it the brain falls back to the repo path.
+    $sidecarsSrc = Join-Path $RepoPath 'sidecars'
+    if (Test-Path -LiteralPath $sidecarsSrc -PathType Container) { Link-DirOrCopy (Join-Path $StageDir 'sidecars') $sidecarsSrc }
     $webDistSrc = Join-Path $RepoPath 'web/dist'
     if (!(Test-Path -LiteralPath (Join-Path $webDistSrc 'index.html') -PathType Leaf)) {
         throw "Missing built web UI at $webDistSrc/index.html (pass -BuildWeb or run npm --prefix web run build)"
@@ -274,7 +277,7 @@ function Remove-OldDevReleases([string]$DevRoot, [string[]]$ProtectedDirs, [int]
         $full = [IO.Path]::GetFullPath($old.FullName).TrimEnd('\','/')
         if ($protected.Contains($full)) { continue }
         try {
-            foreach ($linkRel in @('bridge','runners','scripts','web/dist')) {
+            foreach ($linkRel in @('bridge','runners','scripts','sidecars','web/dist')) {
                 $linkPath = Join-Path $full $linkRel
                 if (Test-Path -LiteralPath $linkPath) { Remove-JunctionSafe $linkPath }
             }

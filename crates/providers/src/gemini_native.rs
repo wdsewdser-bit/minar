@@ -89,7 +89,7 @@ impl fmt::Debug for GeminiNativeConfig {
 }
 
 impl GeminiNativeConfig {
-    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key，失败直接报错不静默长重试）。
+    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key）。上游偶发 5xx 在发出任何输出前最多重试 2 次，不做长重试。
     /// Deterministic configuration for the local AGY gateway sidecar.
     pub fn agy_gateway() -> Self {
         Self {
@@ -99,7 +99,8 @@ impl GeminiNativeConfig {
             include_thoughts: true,
             default_quota_bucket_id: QuotaBucketId::new("agy:gemini"),
             retry_policy: RetryPolicy {
-                max_retries: 0,
+                // A transient upstream 502 used to fail the whole turn on the first attempt.
+                max_retries: 2,
                 ..RetryPolicy::default()
             },
             http_timeouts: HttpTimeoutConfig {
