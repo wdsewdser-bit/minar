@@ -49,7 +49,7 @@ export function AttachmentPicker(props:{items:AttachmentDraft[];onFiles:(f:File[
   <Show when={a.status==="uploading"&&!a.waiting}><progress max="100" value={a.progress}/><span>上传中 {a.progress}%</span></Show>
  <Show when={a.status==="staged"}><Icon name="clock" size={12}/><span>发送时上传 · {fmtSize(a.file.size)}</span></Show>
  <Show when={a.status==="ready"}><Icon name="check" size={12}/><span>已上传 · {fmtSize(a.file.size)}</span></Show>
- <Show when={a.status==="failed"}><span role="alert" class="warn-text">上传失败：{a.error}</span><button type="button" class="btn-link" onClick={()=>props.onRetry(a)}>重试</button></Show>
+ <Show when={a.status==="failed"}><span role="alert" class="warn-text">{a.error?.startsWith("上传失败")?a.error:`上传失败：${a.error}`}</span><button type="button" class="btn-link" onClick={()=>props.onRetry(a)}>重试</button></Show>
  </span></span>
  <button type="button" class="icon-btn attachment-remove" aria-label={"移除 "+a.file.name} onClick={()=>props.onRemove(a.key)}><Icon name="close" size={13}/></button>
  </div>}</For></div></Show><Show when={props.notice&&props.items.some(a=>a.file.type.startsWith("image/"))}><div class="attachment-notice" role="status">{props.notice}</div></Show></>;

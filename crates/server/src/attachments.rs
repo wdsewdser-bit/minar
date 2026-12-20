@@ -80,9 +80,27 @@ pub async fn upload(
         let _admission = admission;
         // A paired device may have been revoked while the request body was arriving.
         write_server.auth.current(&device, auth::now_ms())?;
-        Ok(write_server
+        write_server
             .store
-            .put_attachment(&write_session, &id, &name, &mime, &body, auth::now_ms())?)
+            .put_attachment(&write_session, &id, &name, &mime, &body, auth::now_ms())
+            .map_err(|e| match &e {
+                harness_store::StoreError::InvalidArgument(msg)
+                    if msg.contains("quota exceeded") =>
+                {
+                    Error::rpc(-32602, "ATTACHMENT_QUOTA_EXCEEDED")
+                }
+                harness_store::StoreError::InvalidArgument(msg)
+                    if msg.contains("image exceeds") =>
+                {
+                    Error::rpc(-32602, "IMAGE_TOO_LARGE")
+                }
+                harness_store::StoreError::InvalidArgument(msg)
+                    if msg.contains("unsupported image") =>
+                {
+                    Error::rpc(-32602, "UNSUPPORTED_IMAGE_FORMAT")
+                }
+                _ => Error::from(e),
+            })
     })
     .await?;
     Ok(Json(

@@ -159,3 +159,31 @@ fn invalid_mime_sizes_and_paths_fail_closed() {
     assert!(validate_upload("x", "image/png", &vec![0; 5 * 1024 * 1024 + 1]).is_err());
     assert!(validate_upload("x", "text/plain", &vec![0; 20 * 1024 * 1024 + 1]).is_err());
 }
+
+#[test]
+fn tool_images_do_not_consume_user_upload_quota() {
+    let (_dir, store) = fixture();
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+    png.extend_from_slice(&1u32.to_be_bytes());
+    png.extend_from_slice(&1u32.to_be_bytes());
+    let blob = store.put_blob(&png, "image/png").unwrap();
+    // Simulate a long-running session with 210 agent tool screenshots (`att_tool_*`).
+    store
+        .write_with(move |tx, _| {
+            for i in 0..210 {
+                let id = format!("att_tool_{i:064x}");
+                tx.execute(
+                    "INSERT INTO attachment(id,session_id,blob_hash,name,media_type,bytes,created_at_ms,claimed) VALUES(?1,'a',?2,'screenshot','image/png',?3,100,1)",
+                    (&id, &blob.blake3, 2 * 1024 * 1024i64),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // User upload must still succeed because tool screenshots do not count toward user upload quota.
+    let uploaded = store
+        .put_attachment("a", "att_user_1", "image.png", "image/png", &png, 200)
+        .unwrap();
+    assert_eq!(uploaded.id, "att_user_1");
+}

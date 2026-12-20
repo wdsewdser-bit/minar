@@ -32,9 +32,12 @@ test('failed send preserves attachments and text for retry',async()=>{
  await assert.rejects(sendComposerDraft(client,{session_id:'s',expected_seq:'0',text:'test',delivery:'queue',attachments:['att_a']},()=>{cleared=true;}));assert.equal(cleared,false);
 });
 
-test('full disk is reported as such',async()=>{
+test('full disk and specific upload errors are reported clearly',async()=>{
  const {uploadError}=await import('../src/attachmentsCore.ts');
  assert.match(uploadError(500,'{"error":{"code":-1,"message":"STORAGE_FULL"}}'),/磁盘空间不足/);
+ assert.match(uploadError(400,'{"error":{"code":-32602,"message":"ATTACHMENT_QUOTA_EXCEEDED"}}'),/配额上限/);
+ assert.match(uploadError(400,'{"error":{"code":-32602,"message":"IMAGE_TOO_LARGE"}}'),/5 MiB/);
+ assert.match(uploadError(400,'{"error":{"code":-32602,"message":"UNSUPPORTED_IMAGE_FORMAT"}}'),/PNG\/JPEG\/GIF\/WebP/);
  assert.match(uploadError(500,'<html>'),/上传失败（500）/);
 });
 

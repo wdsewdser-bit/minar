@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_SESSION_USER_ATTACHMENTS: i64 = 200;
+pub const MAX_SESSION_USER_ATTACHMENT_BYTES: i64 = 200 * 1024 * 1024;
 pub const UNCLAIMED_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,13 +120,15 @@ impl Store {
         let store = self.clone();
         let attachment = self.write_with_config(move |tx, cfg, created| {
             let total: (i64, i64) = tx.query_row(
-                "SELECT count(*), coalesce(sum(bytes),0) FROM attachment WHERE session_id=?1",
+                "SELECT count(*), coalesce(sum(bytes),0) FROM attachment WHERE session_id=?1 AND substr(id, 1, 9) != 'att_tool_'",
                 [&sid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if total.0 >= 100 || total.1 + byte_len > 100 * 1024 * 1024 {
+            if total.0 >= MAX_SESSION_USER_ATTACHMENTS
+                || total.1 + byte_len > MAX_SESSION_USER_ATTACHMENT_BYTES
+            {
                 return Err(invalid(
-                    "session attachment quota exceeded (100 files / 100 MiB)",
+                    "session attachment quota exceeded (200 files / 200 MiB)",
                 ));
             }
             let blob = crate::blobs::commit_staged_blob_in_tx(

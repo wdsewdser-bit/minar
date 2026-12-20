@@ -20,6 +20,9 @@ export function attachmentUrl(a:UploadedAttachment):string {return "/api/session
 export function uploadError(status:number,body:string):string {
  let code="";try{code=String(JSON.parse(body)?.error?.message??"");}catch{/* 非 JSON 响应 / non-JSON body */}
  if(code==="STORAGE_FULL")return "服务端磁盘空间不足（数据盘需保留至少 1 GB），请清理后重试";
+ if(code==="ATTACHMENT_QUOTA_EXCEEDED")return "当前会话用户附件已达配额上限（200 个 / 200 MiB），请新开会话后再试";
+ if(code==="IMAGE_TOO_LARGE")return "图片超过 5 MiB 限制，请压缩后重试";
+ if(code==="UNSUPPORTED_IMAGE_FORMAT")return "图片格式不受支持或内容与类型不匹配（仅支持 PNG/JPEG/GIF/WebP）";
  return "上传失败（"+status+"），请检查登录、文件类型与配额后重试";
 }
 /** 单次上传；服务端排空时抛 HotDrainingError 供外层退避 / One attempt; a draining server rejects with HotDrainingError. */

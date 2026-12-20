@@ -214,3 +214,35 @@ async fn cookie_upload_requires_origin_and_csrf() {
     }
     let _ = json!({});
 }
+
+#[tokio::test]
+async fn user_image_upload_succeeds_even_after_hundreds_of_tool_screenshots() {
+    let (_d, store, server, key) = fixture();
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+    png.extend_from_slice(&1u32.to_be_bytes());
+    png.extend_from_slice(&1u32.to_be_bytes());
+    let blob = store.put_blob(&png, "image/png").unwrap();
+    store
+        .write_with(move |tx, _| {
+            for i in 0..205 {
+                let id = format!("att_tool_{i:064x}");
+                tx.execute(
+                    "INSERT INTO attachment(id,session_id,blob_hash,name,media_type,bytes,created_at_ms,claimed) VALUES(?1,'a',?2,'screenshot','image/png',?3,100,1)",
+                    (&id, &blob.blake3, 1024 * 1024i64),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/sessions/a/attachments/upload/image.png")
+        .header("host", "127.0.0.1:18791")
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "image/png")
+        .body(Body::from(png))
+        .unwrap();
+    let response = server.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
