@@ -34,7 +34,7 @@ codegen-units = 16
 
 [profile.hot]
 inherits = "dev"
-opt-level = 1
+opt-level = 0
 debug = 0
 strip = "debuginfo"
 incremental = true
