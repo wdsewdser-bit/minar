@@ -175,7 +175,10 @@ impl RuntimeService {
                 })
             })?;
             let json_str = s.ok_or_else(Error::not_found)?;
-            return Ok(serde_json::from_str(&json_str)?);
+            let mut features: HarnessFeatures = serde_json::from_str(&json_str)?;
+            // `enable_mistake_notes` is a single universal global switch across all sessions/channels.
+            features.enable_mistake_notes = self.load_features("machine", "default")?.enable_mistake_notes;
+            return Ok(features);
         }
         let s: Option<String> = self.store.read_with(|c| {
             let mut q = c.prepare(

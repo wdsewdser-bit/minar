@@ -8,6 +8,25 @@ pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
     super::makefun_atif::wire_system_prompt(payload)
 }
 
+/// Global single-switch lookup for universal automatic mistake notes (`scope = 'machine'`).
+fn machine_mistake_notes_enabled(store: &Store) -> bool {
+    store
+        .read_with(|db| {
+            use rusqlite::OptionalExtension;
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT json_extract(body_json, '$.features') FROM config_entry WHERE scope='machine' AND owner_id='default'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .and_then(|j| serde_json::from_str::<HarnessFeatures>(&j).ok())
+                .is_some_and(|f| f.enable_mistake_notes))
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn record_wire_system_prompt(store: &Store, dispatcher: &Dispatcher, session: &str, run: &str, step: &str, prompt: &str) -> Result<()> {
     let hash = harness_types::BlobRef::from_bytes(prompt.as_bytes(), "text/plain").blake3;
     let previous: Option<String> = store.read_with(|db| {
@@ -973,10 +992,14 @@ impl ProviderRegistry {
                         .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
                     serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
                 }).transpose()?;
+                let global_mistake_notes = resume_store
+                    .as_ref()
+                    .map(machine_mistake_notes_enabled)
+                    .unwrap_or(false);
                 let mut window_catalog = None;
                 let window_features = features.as_ref().filter(|f| !interactive && f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff && (agent_turn || auto_handoff.is_some()));
-                let window = if let Some(features) = window_features {
-                    agy_mcp.pin_claude_window(&session_id, &catalog, features).map(|(id, mistake_trial)| {
+                let window = if window_features.is_some() {
+                    agy_mcp.pin_claude_window(&session_id, &catalog, global_mistake_notes).map(|(id, mistake_trial)| {
                         window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
                             resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
@@ -1316,7 +1339,8 @@ impl ProviderRegistry {
                 }
                 if let Some(store) = &resume_store {
                     let turn = crate::agy_mcp::window::WindowTurn::automatic(String::new(), session_id.clone(),
-                        run_id_ev.clone(), store.clone(), dispatcher.clone(), context_window);
+                        run_id_ev.clone(), store.clone(), dispatcher.clone(), context_window)
+                        .with_mistake_trial(machine_mistake_notes_enabled(store));
                     agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn);
                 }
             }
@@ -1457,7 +1481,8 @@ impl ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let (catalog, window) = match &resume_store {
                     Some(store) => agy_mcp.pin_agy_window(&session_id, catalog, run_id_ev.clone(),
-                        store.clone(), dispatcher.clone(), context_window),
+                        store.clone(), dispatcher.clone(), context_window,
+                        machine_mistake_notes_enabled(store)),
                     None => (catalog, None),
                 };
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);

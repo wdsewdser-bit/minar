@@ -678,10 +678,13 @@ impl RuntimeService {
         let manifest = decode(bytes)?;
         // Cold startup primes this adapter synchronously before recovering inputs.
         // Do the same before binding hot actors: after GO they may dispatch before
-        // check_all publishes the catalogue. Priming is local and does not probe.
+        // check_all publishes the catalogue. Priming is local and does not probe,
+        // and eagerly loads saved local vault accounts off Tokio workers so woken
+        // background job turns never race an unloaded ChatGPT vault.
         if self.registry.get_provider("chatgpt").and_then(|entry| entry.provider).is_none() {
             self.registry.prime_chatgpt_route();
         }
+        let _ = self.registry.chatgpt.local_account_ready().await;
         self.permissions.restore_hot_always_rules(manifest.always_rules);
         self.permissions.restore_hot_scoped_rules(manifest.scoped_rules);
         if let Some(tools) = &manifest.keeper_tools {

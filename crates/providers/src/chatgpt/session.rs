@@ -306,32 +306,32 @@ impl ChatGptSession {
             .map_err(|_| AuthError::KeyringUnavailable)?
     }
 
-    // Called with operation held. A pre-index installation stays in its original slot.
-    async fn load(&self) -> Result<(), AuthError> {
-        if self.loaded.load(Ordering::Acquire) { return Ok(()); }
-        let storage = Arc::clone(&self.storage);
-        let loaded_from_vault = tokio::task::spawn_blocking(move || -> Result<_, AuthError> {
-            if let Some(index) = storage.load_index()? {
-                let mut entries = Vec::with_capacity(index.accounts.len());
-                for record in index.accounts {
-                    if let Some(mut tokens) = storage.slot(&record.slot)?.load()? {
-                        native::recover_identity(&mut tokens);
-                        entries.push((tokens, record));
-                    }
+    fn load_vault_blocking(
+        storage: &dyn AccountVault,
+    ) -> Result<Option<(bool, FastMode, Option<String>, Vec<(TokenSet, AccountRecord)>)>, AuthError> {
+        if let Some(index) = storage.load_index()? {
+            let mut entries = Vec::with_capacity(index.accounts.len());
+            for record in index.accounts {
+                if let Some(mut tokens) = storage.slot(&record.slot)?.load()? {
+                    native::recover_identity(&mut tokens);
+                    entries.push((tokens, record));
                 }
-                Ok(Some((index.auto_rotate, index.fast_mode, index.active, entries)))
-            } else if let Some(mut tokens) = storage.slot(CURRENT_SLOT)?.load()? {
-                native::recover_identity(&mut tokens);
-                let record = Self::record(&tokens, CURRENT_SLOT.into(), None);
-                let active = Some(record.key.clone());
-                Ok(Some((false, FastMode::default(), active, vec![(tokens, record)])))
-            } else {
-                Ok(None)
             }
-        })
-        .await
-        .map_err(|_| AuthError::KeyringUnavailable)??;
+            Ok(Some((index.auto_rotate, index.fast_mode, index.active, entries)))
+        } else if let Some(mut tokens) = storage.slot(CURRENT_SLOT)?.load()? {
+            native::recover_identity(&mut tokens);
+            let record = Self::record(&tokens, CURRENT_SLOT.into(), None);
+            let active = Some(record.key.clone());
+            Ok(Some((false, FastMode::default(), active, vec![(tokens, record)])))
+        } else {
+            Ok(None)
+        }
+    }
 
+    fn commit_loaded_vault(
+        &self,
+        loaded_from_vault: Option<(bool, FastMode, Option<String>, Vec<(TokenSet, AccountRecord)>)>,
+    ) -> Result<(), AuthError> {
         let mut accounts = Accounts::default();
         if let Some((auto_rotate, fast_mode, active, entries)) = loaded_from_vault {
             accounts.auto_rotate = auto_rotate;
@@ -345,12 +345,36 @@ impl ChatGptSession {
         }
         {
             let mut guard = self.accounts.lock().unwrap();
+            if self.loaded.load(Ordering::Acquire) {
+                return Ok(());
+            }
             // Preserve runtime-only switches configured before lazy vault load.
             accounts.credits_fallback = guard.credits_fallback;
             *guard = accounts;
+            self.loaded.store(true, Ordering::Release);
         }
-        self.loaded.store(true, Ordering::Release);
         Ok(())
+    }
+
+    // Called with operation held. A pre-index installation stays in its original slot.
+    async fn load(&self) -> Result<(), AuthError> {
+        if self.loaded.load(Ordering::Acquire) { return Ok(()); }
+        let storage = Arc::clone(&self.storage);
+        let loaded_from_vault = tokio::task::spawn_blocking(move || Self::load_vault_blocking(&*storage))
+            .await
+            .map_err(|_| AuthError::KeyringUnavailable)??;
+        self.commit_loaded_vault(loaded_from_vault)
+    }
+
+    /// Synchronous fallback used by `SessionProvider::prepare` if a turn fires immediately
+    /// after cold startup or hot-switch before async catalog checks have finished loading
+    /// the local account vault.
+    fn ensure_loaded_sync(&self) -> Result<(), AuthError> {
+        if self.loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let loaded_from_vault = Self::load_vault_blocking(&*self.storage)?;
+        self.commit_loaded_vault(loaded_from_vault)
     }
 
     fn active(&self) -> Result<Account, AuthError> {
@@ -1246,6 +1270,7 @@ impl RequestProvider for SessionProvider {
         ChatGptProvider::subscription_capabilities()
     }
     fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
+        self.session.ensure_loaded_sync().map_err(provider_error)?;
         let account = self.session.active().map_err(provider_error)?;
         // The handoff is a local checkpoint, not permission to forward an old
         // account's encrypted reasoning. Preserve public text and tool history.
@@ -1386,6 +1411,7 @@ impl RequestProvider for SessionProvider {
                             message: "ChatGPT keepalive request binding is no longer cached; re-prepare required".into(),
                         });
                     }
+                    session.load().await.map_err(provider_error)?;
                     let active = session.active().map_err(provider_error)?;
                     let provider = Arc::new(session.adapter_for(&active, resolver.clone()).map_err(provider_error)?);
                     (key, active, provider, None)

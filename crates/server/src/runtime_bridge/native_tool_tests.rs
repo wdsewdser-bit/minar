@@ -87,7 +87,69 @@ async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
             assert_eq!(tools.len(), 1, "{schema} {name}");
             assert_eq!(tools[0][schema]["type"], "object");
         }
+        assert!(definitions.as_array().unwrap().iter().all(|t| t["name"] != "mistake_note"),
+            "mistake_note must stay hidden when global switch is off");
     }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_universal_mistake_note_applies_globally_and_carries_across_handoff() {
+    let f = Fixture::new();
+    // Create session BEFORE enabling the global switch to verify existing sessions get it immediately.
+    let sid = f.create();
+    std::fs::write(f.service.resolve_workspace_path("isolated").unwrap().join("ok.txt"), "fixed").unwrap();
+    f.service.features_set(&f.admin, command("enable-global-mistake", json!({
+        "scope": "machine",
+        "patch": { "enable_mistake_notes": true }
+    }))).await.unwrap();
+
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let call = |id: &str, name: &str, input: Value| ModelEvent::ToolCall {
+        call_id: CallId::new(id), name: name.into(), input,
+    };
+    f.model.scripts.lock().unwrap().extend([
+        // 1. Trigger a failed read and a repaired read so we get real [#seq] evidence.
+        vec![call("fail-read", "read", json!({"path":"missing-file.txt"}))],
+        vec![call("ok-read", "read", json!({"path":"ok.txt"}))],
+        vec![ModelEvent::TextDelta { text: "verified".into() }],
+    ]);
+    let out1 = handle.submit_turn(TurnRequest::new("Check files")).await.unwrap();
+    assert_eq!(out1.status, RunStatus::Succeeded, "{:?}", out1.error);
+    let first_req = f.model.requests.lock().unwrap()[0].clone();
+    let responses = harness_providers::ResponsesProvider::new(Default::default()).build_payload(&first_req).unwrap();
+    assert!(responses["tools"].as_array().unwrap().iter().any(|t| t["name"] == "mistake_note"),
+        "mistake_note must be exposed on native/Responses/ChatGPT/Gemini codecs when global switch is on");
+
+    // Now verify same-run evidence isolation on native/ChatGPT/Gemini codecs.
+    f.model.requests.lock().unwrap().clear();
+    f.model.scripts.lock().unwrap().extend([
+        vec![call("f2", "read", json!({"path":"nope.txt"}))],
+        vec![call("r2", "read", json!({"path":"ok.txt"}))],
+        vec![ModelEvent::TextDelta { text: "got seqs".into() }],
+    ]);
+    let out2 = handle.submit_turn(TurnRequest::new("Trigger evidence seqs")).await.unwrap();
+    assert_eq!(out2.status, RunStatus::Succeeded, "{:?}", out2.error);
+    let marker = "GLOBAL_MISTAKE_PITFALL_CARRIED_OVER";
+    let (fail_seq, fix_seq) = {
+        let mut q = f.service.store.read_with(|db| {
+            let mut stmt = db.prepare("SELECT seq, json_extract(payload_json,'$.is_error') FROM event WHERE stream_id=?1 AND type='context.bridge_action' ORDER BY seq DESC LIMIT 2")?;
+            let rows = stmt.query_map([&sid], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap();
+        q.reverse();
+        assert_eq!(q[0].1, 1);
+        assert_eq!(q[1].1, 0);
+        (q[0].0, q[1].0)
+    };
+    // Verify fail_seq/fix_seq from the previous run are rejected in a new run (same-run isolation).
+    f.model.requests.lock().unwrap().clear();
+    f.model.scripts.lock().unwrap().extend([
+        vec![call("bad-cross-run", "mistake_note", json!({"failure_seq": fail_seq, "repair_seq": fix_seq, "note": marker}))],
+        vec![ModelEvent::TextDelta { text: "rejected old run".into() }],
+    ]);
+    let out3 = handle.submit_turn(TurnRequest::new("Try cross-run seq")).await.unwrap();
+    assert!(out3.tool_outputs[0].is_error, "cross-run evidence must be rejected");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

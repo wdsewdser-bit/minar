@@ -781,7 +781,7 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
 
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mistake_notes_global_setting_is_inherited_and_session_can_override() {
+async fn mistake_notes_global_setting_applies_to_all_sessions() {
     let f = Fixture::new();
     let create = |key: &str| f.service.session_create(&f.admin, ui2_command(key, json!({"workspace_id":"isolated"})))
         .unwrap()["session_id"].as_str().unwrap().to_owned();
@@ -792,28 +792,21 @@ async fn mistake_notes_global_setting_is_inherited_and_session_can_override() {
     assert_eq!(get(&a)["enable_mistake_notes"], Value::Null);
     assert_eq!(get(&b)["enable_mistake_notes"], Value::Null);
 
-    f.service.features_set(&f.admin, ui2_command("mistake-machine", json!({
+    f.service.features_set(&f.admin, ui2_command("mistake-machine-on", json!({
         "scope":"machine", "patch":{"enable_mistake_notes":true},
     }))).await.unwrap();
     assert_eq!(f.service.features_get(json!({"scope":"machine"})).unwrap()["features"]["enable_mistake_notes"], true);
     let c = create("mistake-c");
-    assert_eq!(get(&c)["enable_mistake_notes"], true, "new session inherits the machine value");
-    assert_eq!(get(&a)["enable_mistake_notes"], Value::Null, "existing sessions are unchanged");
-    f.service.features_set(&f.admin, ui2_command("mistake-c-off", json!({
-        "scope":"session", "id":c, "patch":{"enable_mistake_notes":false},
-    }))).await.unwrap();
-    assert_ne!(get(&c)["enable_mistake_notes"], true, "a session can opt out of the global value");
+    assert_eq!(get(&a)["enable_mistake_notes"], true, "existing session immediately reflects global switch");
+    assert_eq!(get(&b)["enable_mistake_notes"], true, "existing session immediately reflects global switch");
+    assert_eq!(get(&c)["enable_mistake_notes"], true, "new session reflects global switch");
 
-    let change = |key: &str, enabled: bool| ui2_command(key, json!({
-        "scope":"session", "id":a, "patch":{"enable_mistake_notes":enabled},
-    }));
-    f.service.features_set(&f.admin, change("mistake-on", true)).await.unwrap();
-    assert_eq!(get(&a)["enable_mistake_notes"], true);
-    assert_eq!(get(&a)["enable_subagents"], true, "no collateral reconfiguration");
-    assert_eq!(get(&b)["enable_mistake_notes"], Value::Null);
-    f.service.features_set(&f.admin, change("mistake-off", false)).await.unwrap();
+    f.service.features_set(&f.admin, ui2_command("mistake-machine-off", json!({
+        "scope":"machine", "patch":{"enable_mistake_notes":false},
+    }))).await.unwrap();
     assert_eq!(get(&a)["enable_mistake_notes"], Value::Null);
     assert_eq!(get(&b)["enable_mistake_notes"], Value::Null);
+    assert_eq!(get(&c)["enable_mistake_notes"], Value::Null);
     f.shutdown().await;
 }
 

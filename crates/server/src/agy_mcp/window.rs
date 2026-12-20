@@ -143,9 +143,13 @@ fn dedupe_tower(text: &str) -> String {
 }
 
 // Automatic windows are switched by the actor/provider, never by the SDK nonce protocol.
-pub(super) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str) {
+pub(super) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str, include_mistake: bool) {
     tools.retain(|t| !t["name"].as_str().is_some_and(tool));
-    for mut def in definitions() {
+    let mut defs = definitions();
+    if include_mistake {
+        defs.push(mistake_definition());
+    }
+    for mut def in defs {
         if def["name"] == "context" {
             def["description"] = json!("Inspect context usage. Window switches are automatic. Keep ledger_append up to date with progress and next_step before the window fills; use ledger_read and history after a switch.");
             def["inputSchema"]["properties"]["action"]["enum"] = json!(["status"]);
@@ -660,7 +664,7 @@ impl WindowTurn {
     pub(super) fn api_run(&self, run: &str) -> bool { self.run == run }
 
     pub(super) fn same_api_turn(&self, next: &Self) -> bool {
-        self.run == next.run && self.limit == next.limit
+        self.run == next.run && self.limit == next.limit && self.mistake_trial == next.mistake_trial
     }
 
     // Actor windows seal the same ledger notes in Layer 3. Standalone AGY children
@@ -1400,9 +1404,45 @@ impl WindowTurn {
                 Ok(json!({"entries":self.entries(task)?}))
             }
             "history" => self.history(&input),
-            MISTAKE_TOOL if reg.mistake_trial_allowed(self.mistake_trial()) => self.record_mistake(input),
+            MISTAKE_TOOL if reg.mistake_trial_allowed(self.mistake_trial()) => {
+                self.record_mistake_with_actor(reg, input).await
+            }
             _ => Err("Unsupported context tool".into()),
         }
+    }
+
+    async fn record_mistake_with_actor(
+        &self,
+        reg: &SessionMcpRegistration,
+        input: Value,
+    ) -> Result<Value, String> {
+        let note_body = input
+            .get("note")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned());
+        let repair_seq = input.get("repair_seq").and_then(Value::as_u64);
+        let result = self.record_mistake(input)?;
+        // For universal automatic windows (ChatGPT, native APIs, Gemini gateway, AGY),
+        // also mirror the verified mistake note into the session's ledger_note table &
+        // TowerEngine state so Skeletal Handoff carries it into the next epoch without
+        // mutating the active epoch's KV-cache prefix.
+        if self.is_automatic() && result.get("recorded") == Some(&json!(true)) {
+            if let (Some(body), Some(seq)) = (note_body, result.get("seq").and_then(Value::as_u64)) {
+                let entry = LedgerNoteEntry {
+                    id: format!("bridge-mistake-{}-{}", self.run, seq),
+                    kind: "reasoning".into(),
+                    task_key: None,
+                    status: Some("active".into()),
+                    content: format!("[mistake_note] {body}"),
+                    evidence_seq: repair_seq,
+                    is_pinned: false,
+                };
+                if let Some(actor) = reg.actor.as_ref().and_then(|w| w.upgrade()) {
+                    let _ = actor.record_note(entry).await;
+                }
+            }
+        }
+        Ok(result)
     }
 
     // Caller holds the window mutex, so parallel tool calls cannot race the cap or dedup.

@@ -87,7 +87,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
   const showAntiSlumpMode = () =>
     matchesQuery(q(), "防滑坡接手方式", "防滑坡模式", "anti_slump_mode", "subagent", "borrow");
   const showSessionOverrides = () =>
-    matchesQuery(q(), "当前会话", "自动记错", "允许子代理", "enable_mistake_notes", "enable_subagents");
+    matchesQuery(q(), "当前会话", "允许子代理", "enable_subagents");
   const showKeepalive = () =>
     props.hasCacheKeepalive && matchesQuery(q(), "提示缓存保活", "cache", "keepalive", "TTL", "空闲保活");
 
@@ -397,7 +397,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                 </div>
                 <Show
                   when={props.sessionExperiment}
-                  fallback={<p class="row-d">打开或选中一个活跃会话后，可在此单独覆盖该会话的子代理与记错开关。</p>}
+                  fallback={<p class="row-d">打开或选中一个活跃会话后，可在此单独覆盖该会话的子代理开关。</p>}
                 >
                   {(session) => (
                     <>
@@ -413,21 +413,6 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                           onChange={(v) => props.onChangeSessionExperiment({ enable_subagents: v })}
                         />
                       </div>
-                      <div class="row">
-                        <div class="row-l">
-                          <div>当前会话开启自动记错</div>
-                          <div class="row-d">仅影响当前会话，保存后在下次运行生效；需要开启长对话压缩与 Claude 回合内换窗。</div>
-                        </div>
-                        <Toggle
-                          label="自动记错"
-                          checked={props.currentSessionFlags?.enable_mistake_notes === true}
-                          disabled={props.featuresUnavailable || !session().editable || props.saving || !props.currentSessionFlags}
-                          onChange={(v) => props.onChangeSessionExperiment({ enable_mistake_notes: v })}
-                        />
-                      </div>
-                      <Show when={props.currentSessionFlags?.enable_skeletal_handoff === false || props.currentSessionFlags?.enable_claude_in_turn_handoff === false}>
-                        <p class="row-d">当前会话未启用所需的换窗设置，自动记错暂不会生效。</p>
-                      </Show>
                       <Show when={props.sessionFlagsLoading}><p class="row-d" role="status">正在读取会话设置…</p></Show>
                       <Show when={props.sessionFlagsError}>
                         <p class="inline-alert">

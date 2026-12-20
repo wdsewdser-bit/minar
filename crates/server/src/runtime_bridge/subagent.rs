@@ -2107,7 +2107,7 @@ output,
             };
             let provider_cancel = cancel.child_token();
             let (catalog, window) = registry.agy_mcp().pin_agy_window(&child_id, catalog, child_run_id.clone(),
-                self.store.clone(), self.dispatcher.clone(), registry.model_window(&provider_id, &model_id));
+                self.store.clone(), self.dispatcher.clone(), registry.model_window(&provider_id, &model_id), false);
             registry.agy_mcp().set_turn_cancel(&child_id, provider_cancel.clone());
             registry.agy_mcp().set_bridge_window(&child_id, window.clone());
             let mcp_env = AgyMcpSessionEnv {

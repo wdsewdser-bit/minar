@@ -12,7 +12,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use harness_runtime::actor::{BoxFuture, SessionActorHandle, ToolRunner, ToolExecResult};
 use harness_types::features::{bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed};
-use harness_types::{CallId, HarnessFeatures};
+use harness_types::CallId;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -554,8 +554,10 @@ impl AgyMcpServer {
         reg.window = None;
         let previous = reg.api_window.take();
         if !reg.automatic_window_access() || reg.actor.is_none() { return; }
+        let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
+        let turn = turn.with_mistake_trial(mistake_trial);
         if let Some(tools) = schema["tools"].as_array_mut() {
-            window::extend_automatic(tools, "parameters");
+            window::extend_automatic(tools, "parameters", mistake_trial);
             reg.api_window = Some(previous.filter(|w| w.same_api_turn(&turn)).unwrap_or_else(|| Arc::new(turn)));
         }
     }
@@ -583,25 +585,28 @@ impl AgyMcpServer {
     }
 
     pub(crate) fn pin_agy_window(&self, sid: &str, base: PinnedBridgeCatalog, run: String,
-        store: harness_store::Store, dispatcher: crate::Dispatcher, limit: Option<u64>)
+        store: harness_store::Store, dispatcher: crate::Dispatcher, limit: Option<u64>,
+        enable_mistake_notes: bool)
         -> (PinnedBridgeCatalog, Option<Arc<window::WindowTurn>>) {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let Some(reg) = sessions.get(sid).filter(|reg| reg.automatic_window_access() && (reg.actor.is_some() || reg.is_subagent))
             else { return (base, None) };
+        let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
         let mut tools = base.tools.to_vec();
-        window::extend_automatic(&mut tools, "inputSchema");
+        window::extend_automatic(&mut tools, "inputSchema", mistake_trial);
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
         let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
-        let turn = window::WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit);
+        let turn = window::WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit)
+            .with_mistake_trial(mistake_trial);
         (PinnedBridgeCatalog { id, tools }, Some(Arc::new(turn)))
     }
 
-    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog, features: &HarnessFeatures) -> Option<(String, bool)> {
+    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog, enable_mistake_notes: bool) -> Option<(String, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session).filter(|r| r.actor.is_some() && r.window_access())?;
         let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
         let has_mistake_trial = base.tools.iter().any(|t| t["name"] == window::MISTAKE_TOOL);
-        let mistake_trial = reg.mistake_trial_allowed(features.enable_mistake_notes);
+        let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
         if has_window && has_mistake_trial == mistake_trial {
             return Some((base.id.clone(), mistake_trial)); // Fork already has the exact SDK directory.
         }

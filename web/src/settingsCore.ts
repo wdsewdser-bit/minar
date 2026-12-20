@@ -337,9 +337,9 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   },
   {
     key: "enable_mistake_notes",
-    zh: "Claude 自动记错笔记",
+    zh: "自动记错笔记",
     en: "Auto Mistake Notes",
-    descZh: "Claude SDK 在验证并修正错误后自动记下避坑笔记，仅在同一次运行的换窗中保留；需同时开启长对话压缩与 Claude 回合内换窗。",
+    descZh: "全局生效（所有新旧会话、全通道通用）。助手在工具报错并自行验证修正后，自动记下简短避坑笔记，并在长对话换窗时带入新窗口；需开启「长对话自动换窗与历史压缩」。",
     group: "experimental",
     category: "experimental",
   },

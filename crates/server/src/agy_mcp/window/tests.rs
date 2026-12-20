@@ -662,7 +662,7 @@ async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
     server.set_is_subagent("s", true);
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
-    let (catalog, window) = server.pin_agy_window("s", base, "r".into(), fixture.store.clone(), fixture.dispatcher.clone(), Some(100));
+    let (catalog, window) = server.pin_agy_window("s", base, "r".into(), fixture.store.clone(), fixture.dispatcher.clone(), Some(100), false);
     let window = window.unwrap();
     assert!(catalog.tools.iter().any(|t| t["name"] == "ledger_append" && t["inputSchema"].is_object()));
     server.set_bridge_window("s", Some(window.clone()));
@@ -1647,5 +1647,51 @@ async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
     assert_eq!(handoff["switch"], true);
     assert_eq!(handoff["prompt"].as_str().unwrap().matches(note).count(), 1);
     assert_eq!(turn.control(&reg, json!({"op":"commit","native":"next","token":handoff["token"]})).await.unwrap()["committed"], true);
+    finish.await;
+}
+
+#[tokio::test]
+async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
+    let (dir, _fixture) = fixture();
+    let server = AgyMcpServer::new();
+    let _token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
+    // Simulate a main-session automatic AGY window with global mistake notes enabled.
+    let mut reg = review_registration();
+    let (_d2, mut auto_turn, auto_reg, finish) = active_window_fixture().await;
+    auto_turn = WindowTurn::automatic(
+        String::new(),
+        auto_turn.session.clone(),
+        auto_turn.run.clone(),
+        auto_turn.store.clone(),
+        auto_turn.dispatcher.clone(),
+        Some(auto_turn.limit),
+    ).with_mistake_trial(true);
+    let bad = ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("failed cmd") };
+    let good = ToolExecResult::ok_readonly("verified ok");
+    let parse = |value: Vec<String>| value[0].trim_start_matches("[#").trim_end_matches(']').parse::<u64>().unwrap();
+    let failure = parse(auto_turn.finish_tool("run_code", json!({"code":"bad"}), &bad, false).await);
+    let repair = parse(auto_turn.finish_tool("run_code", json!({"code":"good"}), &good, false).await);
+    let note = "Always check exit code before parsing JSON stdout.";
+    let res = auto_turn.execute_tool(&auto_reg, MISTAKE_TOOL, json!({
+        "failure_seq": failure, "repair_seq": repair, "note": note,
+    })).await.unwrap();
+    assert_eq!(res["recorded"], true);
+    // Verify the automatic window mirrored the mistake note into ledger_note (carried by Tower handoff).
+    let saved: Vec<(String, String)> = auto_turn.store.read_with(|db| {
+        let mut stmt = db.prepare("SELECT kind, content FROM ledger_note WHERE session_id=?1 AND id LIKE 'bridge-mistake-%'")?;
+        let rows = stmt.query_map([&auto_turn.session], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }).unwrap();
+    assert_eq!(saved, vec![("reasoning".to_owned(), format!("[mistake_note] {note}"))]);
+    // Verify extend_automatic includes mistake_note when enabled and excludes when disabled.
+    let mut tools_on = Vec::new();
+    extend_automatic(&mut tools_on, "parameters", true);
+    assert!(tools_on.iter().any(|t| t["name"] == MISTAKE_TOOL && t["parameters"]["type"] == "object"));
+    let mut tools_off = Vec::new();
+    extend_automatic(&mut tools_off, "parameters", false);
+    assert!(tools_off.iter().all(|t| t["name"] != MISTAKE_TOOL));
+    let _ = (base, &mut reg);
     finish.await;
 }

@@ -822,6 +822,30 @@ async fn multi_account_slots_dedup_switch_and_delete() {
     let reopened = ChatGptSession { storage: vault.clone(), ..Default::default() };
     reopened.load().await.unwrap();
     assert_eq!(reopened.active().unwrap().record.key, bob_key);
+    // A brand-new session (e.g. immediately after hot-switch before status()/check_chatgpt())
+    // must still lazy-load saved vault accounts inside SessionProvider::prepare().
+    let fresh_after_hot = Arc::new(ChatGptSession { storage: vault.clone(), ..Default::default() });
+    let fresh_provider = fresh_after_hot.provider(None);
+    let prep_req = PreparedRequest {
+        session_id: "s".into(),
+        run_id: "r".into(),
+        step_id: "p".into(),
+        provider_id: "chatgpt".into(),
+        model_id: "synthetic-model".into(),
+        tier: harness_types::Tier::Low,
+        thinking: harness_types::ThinkingLevel::Low,
+        quota_bucket_id: native::QUOTA_BUCKET.into(),
+        system_layers: vec![],
+        messages: vec![],
+        tools_schema: json!([]),
+        max_output_tokens: 16,
+    };
+    let prep_res = fresh_provider.prepare(prep_req);
+    #[cfg(feature = "chatgpt-experimental")]
+    prep_res.expect("prepare() must load saved accounts even if status() has not run yet");
+    #[cfg(not(feature = "chatgpt-experimental"))]
+    let _ = prep_res;
+    assert_eq!(fresh_after_hot.active().unwrap().record.key, bob_key);
     for account in &s.accounts.lock().unwrap().entries { account.usage_attempt.store(auth::unix_now(), Ordering::Release); }
     let status = s.status().await.unwrap();
     assert_eq!(status["accounts"][0]["quota"]["windows"][0]["used_percent"], 34.0);
