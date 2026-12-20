@@ -2876,11 +2876,19 @@ fn run_code_micro_hint_spec(
             "h.read(path, { start, end })",
         ));
     }
-    if summary.total_calls == 1 {
-        return Some((
-            "本次 run_code 仅执行了 1 次 h.* 调用；可在同一段脚本内组合搜索、读取与校验以减少往返轮次。",
-            "await h.grep(...); await h.read(...);",
-        ));
+    if summary.total_calls == 1 && summary.error_count == 0 {
+        let is_single_simple_probe = summary.by_tool.len() == 1
+            && summary
+                .by_tool
+                .keys()
+                .next()
+                .is_some_and(|k| matches!(k.as_str(), "read" | "grep" | "glob"));
+        if is_single_simple_probe {
+            return Some((
+                "本次 run_code 仅执行了 1 次 h.* 调用；可在同一段脚本内组合搜索、读取与校验以减少往返轮次。",
+                "await h.grep(...); await h.read(...);",
+            ));
+        }
     }
     None
 }

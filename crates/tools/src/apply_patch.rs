@@ -1,16 +1,24 @@
-//! Codex apply_patch 补丁解析与规划：先在内存中全部校验并算出新内容，再交给网关逐文件写入。
-//! Codex apply_patch parsing and planning: validate everything in memory first, the gateway then writes per file.
+//! Codex apply_patch 补丁解析与规划：支持统一 diff 头、乱序/渐进匹配、近似源码诊断与逐文件部分提交。
+//! Codex apply_patch parsing and planning: unified diff headers, out-of-order/fuzzy fallback,
+//! rich mismatch diagnostics, and optional per-file partial planning.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use serde_json::json;
+
 use crate::files::{compute_blake3, resolve_workspace_path};
 use crate::ToolsError;
+use harness_types::RejectionCode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hunk {
     pub header: Option<String>,
+    /// Unified diff header trailing context is advisory only (never hard-fails if missing).
+    pub soft_header: bool,
+    /// Optional 0-based line hint parsed from unified diff headers like @@ -145,7 +145,7 @@.
+    pub hint_line: Option<usize>,
     pub old: Vec<String>,
     pub new: Vec<String>,
     pub eof: bool,
@@ -23,6 +31,16 @@ pub(crate) enum PatchOp {
     Update { path: String, move_to: Option<String>, hunks: Vec<Hunk> },
 }
 
+impl PatchOp {
+    pub(crate) fn display_path(&self) -> &str {
+        match self {
+            PatchOp::Add { path, .. }
+            | PatchOp::Delete { path }
+            | PatchOp::Update { path, .. } => path,
+        }
+    }
+}
+
 /// 规划后的单文件动作 / One planned file action.
 #[derive(Debug)]
 pub(crate) enum Planned {
@@ -30,8 +48,70 @@ pub(crate) enum Planned {
     Delete { path: String, expected_rev: String },
 }
 
+/// 单个 PatchOp 的规划单元（Move 会展开为 Write + Delete 两个动作）。
+#[derive(Debug)]
+pub(crate) struct PlannedOp {
+    pub path: String,
+    pub actions: Vec<Planned>,
+}
+
+/// 单个 PatchOp 的校验失败信息。
+#[derive(Debug, Clone)]
+pub(crate) struct PatchOpError {
+    pub path: String,
+    pub message: String,
+    pub is_anchor_mismatch: bool,
+    pub detail: Option<serde_json::Value>,
+}
+
+/// 逐文件规划结果：保留通过的文件与全部失败诊断。
+#[derive(Debug)]
+pub(crate) struct PlanBatch {
+    pub valid: Vec<PlannedOp>,
+    pub errors: Vec<PatchOpError>,
+}
+
 fn bad(msg: impl Into<String>) -> ToolsError {
     ToolsError::InvalidArgument(format!("apply_patch: {}", msg.into()))
+}
+
+/// 解析 '@@ ...' 行头：
+/// - 标准 unified diff 范围头 '@@ -old[,len] +new[,len] @@ [optional ctx]'
+///   -> 返回 (trailing_ctx, soft_header=true, hint_line=Some(old.saturating_sub(1)))
+/// - Codex 风格 '@@ fn main'
+///   -> 返回 (Some("fn main"), soft_header=false, hint_line=None)
+fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, false, None);
+    }
+    if let Some(after_minus) = trimmed.strip_prefix('-') {
+        if let Some(close_idx) = after_minus.find("@@") {
+            let range_part = after_minus[..close_idx].trim();
+            let trailing = after_minus[close_idx + 2..].trim();
+            let mut parts = range_part.split_whitespace();
+            if let (Some(old_spec), Some(new_spec), None) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                let old_start = old_spec.split(',').next().and_then(|s| s.parse::<usize>().ok());
+                let old_len_ok = old_spec
+                    .split_once(',')
+                    .map_or(true, |(_, len)| len.parse::<usize>().is_ok());
+                let new_ok = new_spec.strip_prefix('+').is_some_and(|rest| {
+                    let mut sp = rest.split(',');
+                    sp.next().is_some_and(|s| s.parse::<usize>().is_ok())
+                        && sp.next().map_or(true, |s| s.parse::<usize>().is_ok())
+                        && sp.next().is_none()
+                });
+                if let (Some(old_line), true, true) = (old_start, old_len_ok, new_ok) {
+                    let hint = Some(old_line.saturating_sub(1));
+                    let ctx = (!trailing.is_empty()).then(|| trailing.to_owned());
+                    return (ctx, true, hint);
+                }
+            }
+        }
+    }
+    (Some(trimmed.to_owned()), false, None)
 }
 
 pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
@@ -88,15 +168,24 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
                     break;
                 } else if l == "@@" || l.starts_with("@@ ") {
                     hunks.extend(cur.take());
-                    let header = l[2..].trim();
+                    let (header, soft_header, hint_line) = parse_hunk_header(&l[2..]);
                     cur = Some(Hunk {
-                        header: (!header.is_empty()).then(|| header.to_owned()),
+                        header,
+                        soft_header,
+                        hint_line,
                         old: vec![],
                         new: vec![],
                         eof: false,
                     });
                 } else {
-                    let h = cur.get_or_insert_with(|| Hunk { header: None, old: vec![], new: vec![], eof: false });
+                    let h = cur.get_or_insert_with(|| Hunk {
+                        header: None,
+                        soft_header: false,
+                        hint_line: None,
+                        old: vec![],
+                        new: vec![],
+                        eof: false,
+                    });
                     match l.chars().next() {
                         None => {
                             h.old.push(String::new());
@@ -128,19 +217,151 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
     Ok(ops)
 }
 
+fn normalize_loose(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.trim().chars() {
+        let mapped = match ch {
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{3000}' => ' ',
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+            other => other,
+        };
+        if mapped.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn line_eq(a: &str, b: &str, level: u8) -> bool {
+    match level {
+        0 => a == b,
+        1 => a.trim_end() == b.trim_end(),
+        2 => a.trim() == b.trim(),
+        _ => normalize_loose(a) == normalize_loose(b),
+    }
+}
+
 fn find_all(lines: &[String], pat: &[String], from: usize, eof: bool, level: u8) -> Vec<usize> {
     if pat.len() > lines.len() {
         return vec![];
     }
     let last = lines.len() - pat.len();
-    let eq = |a: &str, b: &str| match level {
-        0 => a == b,
-        1 => a.trim_end() == b.trim_end(),
-        _ => a.trim() == b.trim(),
-    };
+    if from > last {
+        return vec![];
+    }
     (from..=last)
-        .filter(|&i| (!eof || i == last) && pat.iter().enumerate().all(|(k, p)| eq(&lines[i + k], p)))
+        .filter(|&i| (!eof || i == last) && pat.iter().enumerate().all(|(k, p)| line_eq(&lines[i + k], p, level)))
         .collect()
+}
+
+fn find_header_in_range(lines: &[String], header: &str, start: usize, end: usize) -> Option<usize> {
+    if start >= end || end > lines.len() {
+        return None;
+    }
+    (0..=3).find_map(|level| (start..end).find(|&i| line_eq(&lines[i], header, level)))
+}
+
+/// 当 hunk 找不到匹配时，构造最接近的带行号源码切片与第一失配行提示（有界，不超过 10 行 / ~700 字符）。
+fn build_mismatch_diagnostic(lines: &[String], pat: &[String], hint_line: Option<usize>) -> (String, serde_json::Value) {
+    if lines.is_empty() || pat.is_empty() {
+        return (String::new(), json!({}));
+    }
+    let trimmed_pat: Vec<&str> = pat.iter().map(|s| s.trim()).collect();
+    let mut best_start: Option<usize> = None;
+    let mut best_score: usize = 0;
+    let mut best_dist: usize = usize::MAX;
+    let mut scored_starts = BTreeSet::new();
+
+    for (pi, &pline) in trimmed_pat.iter().enumerate() {
+        if pline.is_empty() {
+            continue;
+        }
+        for (li, file_line) in lines.iter().enumerate() {
+            if file_line.trim() == pline {
+                scored_starts.insert(li.saturating_sub(pi));
+            }
+        }
+        if scored_starts.len() >= 128 {
+            break;
+        }
+    }
+    if let Some(hl) = hint_line {
+        scored_starts.insert(hl.min(lines.len().saturating_sub(1)));
+    }
+
+    let max_start = lines.len().saturating_sub(1);
+    for cand in scored_starts {
+        let start = cand.min(max_start);
+        let mut score = 0usize;
+        for (k, &pline) in trimmed_pat.iter().enumerate() {
+            if let Some(fl) = lines.get(start + k) {
+                let ft = fl.trim();
+                if ft == pline {
+                    score += if pline.is_empty() { 1 } else { 3 };
+                } else if !pline.is_empty() && normalize_loose(ft) == normalize_loose(pline) {
+                    score += 2;
+                }
+            }
+        }
+        let dist = hint_line.map_or(0, |hl| start.abs_diff(hl));
+        if score > best_score || (score == best_score && score > 0 && dist < best_dist) {
+            best_score = score;
+            best_dist = dist;
+            best_start = Some(start);
+        }
+    }
+
+    let Some(start) = best_start else {
+        return (String::new(), json!({}));
+    };
+
+    let mut first_diff: Option<(usize, &str, &str)> = None;
+    for (k, p) in pat.iter().enumerate() {
+        if let Some(fl) = lines.get(start + k) {
+            if fl.trim() != p.trim() {
+                first_diff = Some((start + k + 1, p.as_str(), fl.as_str()));
+                break;
+            }
+        }
+    }
+
+    let win_start = start.saturating_sub(1);
+    let win_end = (start + pat.len().min(8) + 1).min(lines.len());
+    let mut snippet = String::new();
+    for idx in win_start..win_end {
+        let line_str = format!("{}: {}\n", idx + 1, lines[idx]);
+        if snippet.len() + line_str.len() > 700 {
+            snippet.push_str("...\n");
+            break;
+        }
+        snippet.push_str(&line_str);
+    }
+
+    let mut note = format!("; closest match near line {}", start + 1);
+    if let Some((ln, expected, actual)) = first_diff {
+        note.push_str(&format!(
+            " (first mismatch at line {ln}: expected {:?}, actual {:?})",
+            expected.trim(),
+            actual.trim()
+        ));
+    }
+    if !snippet.is_empty() {
+        note.push_str(&format!("\nActual lines:\n{}", snippet.trim_end()));
+    }
+    let detail = json!({
+        "closest_line": start + 1,
+        "context_slice": snippet.trim_end(),
+    });
+    (note, detail)
 }
 
 pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<String, ToolsError> {
@@ -153,13 +374,25 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
     };
     let mut cursor = 0usize;
     for (n, h) in hunks.iter().enumerate() {
+        let mut header_locked = false;
         if let Some(header) = &h.header {
-            let hit = (cursor..lines.len()).find(|&i| lines[i] == *header)
-                .or_else(|| (cursor..lines.len()).find(|&i| lines[i].trim_end() == header.trim_end()))
-                .or_else(|| (cursor..lines.len()).find(|&i| lines[i].trim() == header.trim()));
+            let hit = find_header_in_range(&lines, header, cursor, lines.len())
+                .or_else(|| find_header_in_range(&lines, header, 0, cursor));
             match hit {
-                Some(i) => cursor = i + 1,
-                None => return Err(bad(format!("hunk {} of {path}: context line {header:?} not found", n + 1))),
+                Some(i) => {
+                    cursor = i + 1;
+                    header_locked = !h.soft_header;
+                }
+                None if h.soft_header => {
+                    // Unified diff trailing context is advisory; continue matching by hunk body.
+                }
+                None => {
+                    return Err(ToolsError::rejected(
+                        RejectionCode::AnchorMismatch,
+                        format!("apply_patch: hunk {} of {path}: context line {header:?} not found", n + 1),
+                        json!({ "path": path, "hunk": n + 1, "header": header }),
+                    ));
+                }
             }
         }
         if h.old.is_empty() {
@@ -168,90 +401,253 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
             cursor = at + h.new.len();
             continue;
         }
-        let mut found = (0..=2).map(|level| find_all(&lines, &h.old, cursor, h.eof, level))
-            .find(|hits| !hits.is_empty()).unwrap_or_default();
-        if h.header.is_some() { found.truncate(1); }
+
+        // 1) Try searching forward from cursor with progressive tolerance levels 0..=3.
+        let mut found = (0..=3)
+            .map(|level| find_all(&lines, &h.old, cursor, h.eof, level))
+            .find(|hits| !hits.is_empty())
+            .unwrap_or_default();
+        // 2) If not found at or after cursor, fall back to full-file search (handles out-of-order hunks).
+        let used_full_fallback = if found.is_empty() && cursor > 0 {
+            found = (0..=3)
+                .map(|level| find_all(&lines, &h.old, 0, h.eof, level))
+                .find(|hits| !hits.is_empty())
+                .unwrap_or_default();
+            true
+        } else {
+            false
+        };
+
+        // For explicit Codex header matches found after the header, retain first-match semantics.
+        if header_locked && !used_full_fallback {
+            found.truncate(1);
+        } else if found.len() > 1 {
+            // If unified diff header provided a line hint, disambiguate when one candidate is uniquely closest within 25 lines.
+            if let Some(hl) = h.hint_line {
+                let mut by_dist: Vec<(usize, usize)> =
+                    found.iter().map(|&pos| (pos.abs_diff(hl), pos)).collect();
+                by_dist.sort_unstable();
+                if by_dist[0].0 <= 25 && by_dist[0].0 < by_dist[1].0 {
+                    found = vec![by_dist[0].1];
+                }
+            }
+        }
+
         let pos = match found.len() {
             1 => found[0],
             0 => {
-                return Err(bad(format!(
-                    "hunk {} of {path}: context not found (first line {:?})",
-                    n + 1,
-                    h.old[0]
-                )))
+                let (diag, mut detail) = build_mismatch_diagnostic(&lines, &h.old, h.hint_line);
+                if let Some(obj) = detail.as_object_mut() {
+                    obj.insert("path".to_owned(), json!(path));
+                    obj.insert("hunk".to_owned(), json!(n + 1));
+                    obj.insert("first_line".to_owned(), json!(h.old[0]));
+                }
+                return Err(ToolsError::rejected(
+                    RejectionCode::AnchorMismatch,
+                    format!(
+                        "apply_patch: hunk {} of {path}: context not found (first line {:?}){diag}",
+                        n + 1,
+                        h.old[0]
+                    ),
+                    detail,
+                ));
             }
             k => {
-                return Err(bad(format!(
-                    "hunk {} of {path}: context is ambiguous ({k} matches); add more context",
-                    n + 1
-                )))
+                let match_lines: Vec<usize> = found.iter().take(10).map(|p| p + 1).collect();
+                let joined = match_lines
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ToolsError::rejected(
+                    RejectionCode::AnchorMismatch,
+                    format!(
+                        "apply_patch: hunk {} of {path}: context is ambiguous ({k} matches at lines {joined}); add more context",
+                        n + 1
+                    ),
+                    json!({
+                        "path": path,
+                        "hunk": n + 1,
+                        "match_lines": match_lines,
+                    }),
+                ));
             }
         };
         lines.splice(pos..pos + h.old.len(), h.new.iter().cloned());
         cursor = pos + h.new.len();
     }
     let mut out = lines.join("\n");
-    if !lines.is_empty() && ends_nl {
+    if ends_nl && !lines.is_empty() {
         out.push('\n');
     }
     Ok(out)
 }
 
-pub(crate) fn plan(root: &Path, ops: Vec<PatchOp>) -> Result<Vec<Planned>, ToolsError> {
-    let mut seen = BTreeSet::new();
+fn plan_single_op(
+    root: &Path,
+    op: PatchOp,
+    touched: &mut BTreeSet<String>,
+) -> Result<PlannedOp, ToolsError> {
     let mut claim = |p: &str| -> Result<crate::files::WorkspacePath, ToolsError> {
         let wp = resolve_workspace_path(root, p)?;
-        if !seen.insert(wp.key.clone()) {
-            return Err(bad(format!("path {p} appears more than once in the patch")));
+        if !touched.insert(wp.display.clone()) {
+            return Err(bad(format!("duplicate path in patch: {p}")));
         }
         Ok(wp)
     };
-    let mut out = Vec::new();
-    for op in ops {
-        match op {
-            PatchOp::Add { path, content } => {
-                let wp = claim(&path)?;
-                if wp.abs.exists() {
-                    return Err(bad(format!("Add File {path}: file already exists")));
-                }
-                out.push(Planned::Write(crate::files::prepare_write(
-                    root, &path, &content, Default::default(),
-                )?));
+
+    match op {
+        PatchOp::Add { path, content } => {
+            let wp = claim(&path)?;
+            if wp.abs.exists() {
+                return Err(bad(format!("Add File {path}: file already exists")));
             }
-            PatchOp::Delete { path } => {
-                let wp = claim(&path)?;
-                let raw = fs::read(&wp.abs).map_err(|_| bad(format!("Delete File {path}: file not found")))?;
-                out.push(Planned::Delete { path, expected_rev: compute_blake3(&raw).0 });
-            }
-            PatchOp::Update { path, move_to, hunks } => {
-                let wp = claim(&path)?;
-                let raw = fs::read(&wp.abs).map_err(|_| bad(format!("Update File {path}: file not found")))?;
-                let (full, _) = compute_blake3(&raw);
-                let (text, encoding) = crate::text_codec::decode(&raw)?;
-                let new_lf = apply_hunks(&path, &text, &hunks)?;
-                let new_text = crate::text_codec::match_eol(&text, &new_lf);
-                let bytes = encoding.encode(&new_text).map_err(|err| bad(format!("{path}: {err}")))?;
-                match move_to {
-                    None => out.push(Planned::Write(crate::files::prepare_write_bytes(
-                        root, &path, &new_text,
+            let prepared = crate::files::prepare_write(root, &path, &content, Default::default())?;
+            Ok(PlannedOp { path, actions: vec![Planned::Write(prepared)] })
+        }
+        PatchOp::Delete { path } => {
+            let wp = claim(&path)?;
+            let raw = fs::read(&wp.abs).map_err(|_| bad(format!("Delete File {path}: file not found")))?;
+            Ok(PlannedOp {
+                path: path.clone(),
+                actions: vec![Planned::Delete { path, expected_rev: compute_blake3(&raw).0 }],
+            })
+        }
+        PatchOp::Update { path, move_to, hunks } => {
+            let wp = claim(&path)?;
+            let raw = fs::read(&wp.abs).map_err(|_| bad(format!("Update File {path}: file not found")))?;
+            let (full, _) = compute_blake3(&raw);
+            let (text, encoding) = crate::text_codec::decode(&raw)?;
+            let new_lf = apply_hunks(&path, &text, &hunks)?;
+            let new_text = crate::text_codec::match_eol(&text, &new_lf);
+            let bytes = encoding.encode(&new_text).map_err(|err| bad(format!("{path}: {err}")))?;
+            match move_to {
+                None => {
+                    let prepared = crate::files::prepare_write_bytes(
+                        root,
+                        &path,
+                        &new_text,
                         crate::files::WriteOptions { expected_rev: Some(full), force: false },
                         Some(bytes),
-                    )?)),
-                    Some(dest) => {
-                        let dwp = claim(&dest)?;
-                        if dwp.abs.exists() {
-                            return Err(bad(format!("Move to {dest}: destination already exists")));
-                        }
-                        out.push(Planned::Write(crate::files::prepare_write_bytes(
-                            root, &dest, &new_text, Default::default(), Some(bytes),
-                        )?));
-                        out.push(Planned::Delete { path, expected_rev: full });
+                    )?;
+                    Ok(PlannedOp { path, actions: vec![Planned::Write(prepared)] })
+                }
+                Some(dest) => {
+                    let dwp = claim(&dest)?;
+                    if dwp.abs.exists() {
+                        return Err(bad(format!("Move to {dest}: destination already exists")));
                     }
+                    let prepared = crate::files::prepare_write_bytes(
+                        root,
+                        &dest,
+                        &new_text,
+                        Default::default(),
+                        Some(bytes),
+                    )?;
+                    Ok(PlannedOp {
+                        path: path.clone(),
+                        actions: vec![
+                            Planned::Write(prepared),
+                            Planned::Delete { path, expected_rev: full },
+                        ],
+                    })
                 }
             }
         }
     }
-    Ok(out)
+}
+
+/// 逐文件规划整个补丁，不提前中止，便于默认模式一次报出所有失败文件，或 partial=true 逐文件提交。
+pub(crate) fn plan_batch(root: &Path, ops: Vec<PatchOp>) -> PlanBatch {
+    let mut touched = BTreeSet::new();
+    let mut valid = Vec::with_capacity(ops.len());
+    let mut errors = Vec::new();
+    for op in ops {
+        let display_path = op.display_path().to_owned();
+        match plan_single_op(root, op, &mut touched) {
+            Ok(planned) => valid.push(planned),
+            Err(err) => {
+                let is_anchor = err.rejection_code() == Some(RejectionCode::AnchorMismatch);
+                let detail = err.rejection_detail().cloned();
+                errors.push(PatchOpError {
+                    path: display_path,
+                    message: err.to_string(),
+                    is_anchor_mismatch: is_anchor,
+                    detail,
+                });
+            }
+        }
+    }
+    PlanBatch { valid, errors }
+}
+
+/// 校验所有文件操作并产出原子规划：任何一个文件失败都会拒绝整个补丁且不写入，同时一次性汇总所有失败诊断。
+pub(crate) fn plan(root: &Path, ops: Vec<PatchOp>) -> Result<Vec<Planned>, ToolsError> {
+    let batch = plan_batch(root, ops);
+    if batch.errors.is_empty() {
+        return Ok(batch.valid.into_iter().flat_map(|op| op.actions).collect());
+    }
+    let valid_files: Vec<&str> = batch.valid.iter().map(|op| op.path.as_str()).collect();
+    if batch.errors.len() == 1 && valid_files.is_empty() {
+        let e = &batch.errors[0];
+        return if e.is_anchor_mismatch {
+            Err(ToolsError::rejected(
+                RejectionCode::AnchorMismatch,
+                e.message.clone(),
+                e.detail.clone().unwrap_or_else(|| json!({ "path": e.path })),
+            ))
+        } else {
+            Err(ToolsError::InvalidArgument(e.message.clone()))
+        };
+    }
+
+    let any_anchor = batch.errors.iter().any(|e| e.is_anchor_mismatch);
+    let mut msg = String::new();
+    if batch.errors.len() == 1 {
+        msg.push_str(&batch.errors[0].message);
+    } else {
+        msg.push_str(&format!(
+            "apply_patch: {} file(s) failed validation (nothing written):\n",
+            batch.errors.len()
+        ));
+        for (idx, e) in batch.errors.iter().enumerate() {
+            if idx > 0 {
+                msg.push('\n');
+            }
+            msg.push_str(&format!("[{}] {}", idx + 1, e.message));
+        }
+    }
+    if !valid_files.is_empty() {
+        msg.push_str(&format!(
+            "\n({} other file(s) validated cleanly: {}; pass {{ partial: true }} to commit valid files while reporting failures)",
+            valid_files.len(),
+            valid_files.join(", ")
+        ));
+    }
+
+    if any_anchor {
+        let failed_json: Vec<serde_json::Value> = batch
+            .errors
+            .iter()
+            .map(|e| {
+                json!({
+                    "path": e.path,
+                    "error": e.message,
+                    "detail": e.detail,
+                })
+            })
+            .collect();
+        Err(ToolsError::rejected(
+            RejectionCode::AnchorMismatch,
+            msg,
+            json!({
+                "valid_files": valid_files,
+                "failed": failed_json,
+            }),
+        ))
+    } else {
+        Err(ToolsError::InvalidArgument(msg))
+    }
 }
 
 #[cfg(test)]
@@ -267,11 +663,46 @@ mod tests {
             PatchOp::Update { move_to, hunks, .. } => {
                 assert_eq!(move_to.as_deref(), Some("d.txt"));
                 assert_eq!(hunks[0].header.as_deref(), Some("fn main"));
+                assert!(!hunks[0].soft_header);
+                assert_eq!(hunks[0].hint_line, None);
                 assert_eq!(hunks[0].old, ["ctx", "old"]);
                 assert_eq!(hunks[0].new, ["ctx", "new"]);
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn parses_unified_diff_headers_without_treating_range_as_context() {
+        let ops = parse("*** Begin Patch\n*** Update File: a.js\n@@ -145,7 +145,7 @@\n keep\n-old\n+new\n@@ -21,13 +21,15 @@ function draw()\n a\n-b\n+B\n*** End Patch\n").unwrap();
+        let PatchOp::Update { hunks, .. } = &ops[0] else { panic!() };
+        assert_eq!(hunks[0].header, None);
+        assert!(hunks[0].soft_header);
+        assert_eq!(hunks[0].hint_line, Some(144));
+        assert_eq!(hunks[1].header.as_deref(), Some("function draw()"));
+        assert!(hunks[1].soft_header);
+        assert_eq!(hunks[1].hint_line, Some(20));
+    }
+
+    #[test]
+    fn unified_diff_header_disambiguates_and_handles_out_of_order_hunks() {
+        let mut lines = vec!["// top".to_string(), "let x = 1;".to_string(), "return x;".to_string()];
+        for i in 0..46 {
+            lines.push(format!("// filler {i}"));
+        }
+        lines.push("let x = 1;".to_string());
+        lines.push("return x;".to_string());
+        let src = format!("{}\n", lines.join("\n"));
+
+        let ops = parse(
+            "*** Begin Patch\n*** Update File: f.js\n@@ -50,2 +50,2 @@\n-let x = 1;\n+let x = 50;\n return x;\n@@ -2,2 +2,2 @@\n-let x = 1;\n+let x = 2;\n return x;\n*** End Patch\n",
+        )
+        .unwrap();
+        let PatchOp::Update { hunks, .. } = &ops[0] else { panic!() };
+        let out = apply_hunks("f.js", &src, hunks).unwrap();
+        let out_lines: Vec<&str> = out.lines().collect();
+        assert_eq!(out_lines[1], "let x = 2;");
+        assert_eq!(out_lines[49], "let x = 50;");
     }
 
     #[test]
@@ -283,12 +714,31 @@ mod tests {
     fn trailing_whitespace_fallback_and_ambiguity() {
         let h = |old: &[&str], new: &[&str]| Hunk {
             header: None,
+            soft_header: false,
+            hint_line: None,
             old: old.iter().map(|s| s.to_string()).collect(),
             new: new.iter().map(|s| s.to_string()).collect(),
             eof: false,
         };
         assert_eq!(apply_hunks("f", "a  \nb\n", &[h(&["a"], &["z"])]).unwrap(), "z\nb\n");
-        assert!(apply_hunks("f", "a\nb\na\n", &[h(&["a"], &["z"])]).is_err());
-        assert!(apply_hunks("f", "a\n", &[h(&["q"], &["z"])]).is_err());
+        let amb = apply_hunks("f", "a\nb\na\n", &[h(&["a"], &["z"])]).unwrap_err();
+        assert!(amb.to_string().contains("lines 1, 3"), "{amb}");
+        let miss = apply_hunks("f", "alpha\nbeta\ngamma\n", &[h(&["alpha", "WRONG", "gamma"], &["z"])]).unwrap_err();
+        assert!(miss.to_string().contains("closest match near line 1"), "{miss}");
+        assert!(miss.to_string().contains("2: beta"), "{miss}");
+    }
+
+    #[test]
+    fn loose_unicode_and_whitespace_fallback_matches_unique_line() {
+        let h = Hunk {
+            header: None,
+            soft_header: false,
+            hint_line: None,
+            old: vec!["// don't drop — ok".into()],
+            new: vec!["// fixed".into()],
+            eof: false,
+        };
+        let out = apply_hunks("f", "// don\u{2019}t   drop - ok\nnext\n", &[h]).unwrap();
+        assert_eq!(out, "// fixed\nnext\n");
     }
 }

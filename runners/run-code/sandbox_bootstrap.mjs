@@ -407,8 +407,12 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.write", payload);
     },
-    apply_patch: function apply_patch(patch) {
-      return invokeHost("h.apply_patch", { patch });
+    apply_patch: function apply_patch(patch, opts = {}) {
+      const payload = { patch };
+      if (opts && typeof opts === "object" && opts.partial !== undefined) {
+        payload.partial = _Boolean(opts.partial);
+      }
+      return invokeHost("h.apply_patch", payload);
     },
     makefun_deliver: function makefun_deliver(opts) {
       return invokeHost("h.makefun_deliver", opts && typeof opts === "object" ? opts : {});

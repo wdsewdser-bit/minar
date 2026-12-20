@@ -733,15 +733,30 @@ impl SessionRunCodeHost {
                 let result = gw.call_tool_with_images(tool, args, cancel);
                 // Record the successful inner edit before allowing the next h.* call.
                 // run_code's JS value and end-of-batch report lose this ordering.
-                if let (Some(job), Ok((value, _))) = (&self.h_summary.receipt_job, &result) {
-                    if is_file_write_tool(tool) && value["after_blake3"].as_str().is_some()
-                        && value["after_blake3"] != value["before_blake3"] {
-                        job.record_write()?;
-                    }
-                    if tool == "h.apply_patch" && value.as_array().is_some_and(|files| {
-                        files.iter().any(|f| f["after_blake3"] != f["before_blake3"])
-                    }) {
-                        job.record_write()?;
+                if let Some(job) = &self.h_summary.receipt_job {
+                    match &result {
+                        Ok((value, _)) => {
+                            if is_file_write_tool(tool) && value["after_blake3"].as_str().is_some()
+                                && value["after_blake3"] != value["before_blake3"] {
+                                job.record_write()?;
+                            }
+                            if tool == "h.apply_patch" && value.as_array().is_some_and(|files| {
+                                files.iter().any(|f| f["after_blake3"] != f["before_blake3"])
+                            }) {
+                                job.record_write()?;
+                            }
+                        }
+                        Err(err) if tool == "h.apply_patch" => {
+                            let partial_applied = err
+                                .rejection_detail()
+                                .and_then(|d| d.get("applied"))
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| !arr.is_empty());
+                            if partial_applied {
+                                job.record_write()?;
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
                 (gw.features().clone(), gw.workspace_root().to_owned(), result)

@@ -1313,9 +1313,20 @@ impl ToolGateway {
         Ok(result)
     }
 
-    /// h.apply_patch：先解析并在内存里校验整个补丁，全部通过后才逐文件写入（每个文件照常记 file_change）。
+    /// h.apply_patch：默认先解析并在内存里校验整个补丁，全部通过后才逐文件写入（每个文件照常记 file_change）。
     /// h.apply_patch: parse and validate the whole patch in memory, then write file by file through write/delete.
     pub fn apply_patch(&mut self, patch: &str) -> Result<Vec<FileMutationResult>, ToolsError> {
+        self.apply_patch_with_options(patch, false)
+    }
+
+    /// h.apply_patch（可选逐文件部分提交）：
+    /// - partial == false：全量校验通过后才写入；若有失败则一次返回所有出错文件的诊断且不写入任何文件。
+    /// - partial == true：逐文件校验并立即提交通过的文件；若有部分文件失败，保留已提交文件并在错误详情中列出 applied 与 failed。
+    pub fn apply_patch_with_options(
+        &mut self,
+        patch: &str,
+        partial: bool,
+    ) -> Result<Vec<FileMutationResult>, ToolsError> {
         let ops = crate::apply_patch::parse(patch)?;
         let lock = Arc::clone(&self.write_lock);
         let _guard = lock.try_lock().map_err(|_| {
@@ -1325,7 +1336,93 @@ impl ToolGateway {
                 json!({}),
             )
         })?;
-        let planned = crate::apply_patch::plan(&self.workspace_root, ops)?;
+        if !partial {
+            let planned = crate::apply_patch::plan(&self.workspace_root, ops)?;
+            return self.commit_planned_actions(planned);
+        }
+
+        let batch = crate::apply_patch::plan_batch(&self.workspace_root, ops);
+        let mut applied_results: Vec<FileMutationResult> = Vec::with_capacity(batch.valid.len());
+        let mut failed_entries: Vec<serde_json::Value> = batch
+            .errors
+            .iter()
+            .map(|e| {
+                json!({
+                    "path": e.path,
+                    "error": e.message,
+                    "detail": e.detail,
+                })
+            })
+            .collect();
+        let mut failure_messages: Vec<String> =
+            batch.errors.iter().map(|e| e.message.clone()).collect();
+
+        for op in batch.valid {
+            let op_path = op.path;
+            match self.commit_planned_actions(op.actions) {
+                Ok(mut res) => applied_results.append(&mut res),
+                Err(err) => {
+                    let msg = err.to_string();
+                    failed_entries.push(json!({
+                        "path": op_path,
+                        "error": msg,
+                        "detail": err.rejection_detail(),
+                    }));
+                    failure_messages.push(msg);
+                }
+            }
+        }
+
+        if failed_entries.is_empty() {
+            return Ok(applied_results);
+        }
+
+        let applied_summary: Vec<serde_json::Value> = applied_results
+            .iter()
+            .map(|r| {
+                json!({
+                    "path": r.path,
+                    "operation": r.operation,
+                    "after_rev_short": r.after_rev_short,
+                })
+            })
+            .collect();
+        let applied_paths: Vec<&str> = applied_results.iter().map(|r| r.path.as_str()).collect();
+        let mut msg = String::new();
+        if !applied_paths.is_empty() {
+            msg.push_str(&format!(
+                "apply_patch(partial): committed {} file(s): {}; {} file(s) failed:\n",
+                applied_paths.len(),
+                applied_paths.join(", "),
+                failure_messages.len()
+            ));
+        } else {
+            msg.push_str(&format!(
+                "apply_patch(partial): 0 files committed; {} file(s) failed:\n",
+                failure_messages.len()
+            ));
+        }
+        for (idx, fm) in failure_messages.iter().enumerate() {
+            if idx > 0 {
+                msg.push('\n');
+            }
+            msg.push_str(&format!("[{}] {fm}", idx + 1));
+        }
+        Err(ToolsError::rejected(
+            RejectionCode::AnchorMismatch,
+            msg,
+            json!({
+                "partial": true,
+                "applied": applied_summary,
+                "failed": failed_entries,
+            }),
+        ))
+    }
+
+    fn commit_planned_actions(
+        &mut self,
+        planned: Vec<crate::apply_patch::Planned>,
+    ) -> Result<Vec<FileMutationResult>, ToolsError> {
         let first_entry = self.journal.entries().len();
         let mut results = Vec::with_capacity(planned.len());
         for action in planned {
@@ -1334,14 +1431,18 @@ impl ToolGateway {
                 crate::apply_patch::Planned::Delete { path, expected_rev } => {
                     self.delete_locked(&path, &expected_rev)
                 }
-            }.map_err(|err| {
+            }
+            .map_err(|err| {
                 // A store failure can occur after the mutation. Include that path
                 // if it is still applied, but never count a reverted write.
-                let written: Vec<_> = self.journal.entries()[first_entry..].iter()
+                let written: Vec<_> = self.journal.entries()[first_entry..]
+                    .iter()
                     .filter(|entry| entry.phase == crate::journal::ChangePhase::Applied)
                     .map(|entry| entry.path_display.as_str())
                     .collect();
-                if written.is_empty() { return err; }
+                if written.is_empty() {
+                    return err;
+                }
                 ToolsError::rejected(
                     err.rejection_code().unwrap_or(RejectionCode::OperationUncertain),
                     format!("{err}; already written: {}", written.join(", ")),
@@ -1802,9 +1903,11 @@ impl ToolGateway {
                 #[derive(Deserialize)]
                 struct Args {
                     patch: String,
+                    #[serde(default)]
+                    partial: bool,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                Ok(serde_json::to_value(self.apply_patch(&a.patch)?)?)
+                Ok(serde_json::to_value(self.apply_patch_with_options(&a.patch, a.partial)?)?)
             }
             "bash" | "h.bash" => {
                 let mut res = self.prepare_bash_call(args, cancel)?()?;

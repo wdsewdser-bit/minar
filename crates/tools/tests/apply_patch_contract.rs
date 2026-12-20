@@ -174,3 +174,72 @@ fn move_renames_and_edits_keeping_crlf() {
     assert_eq!(fs::read(f.ws.join("dir/to.txt")).unwrap(), b"a\r\nc\r\n");
     assert_eq!(out.as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn unified_diff_headers_and_out_of_order_hunks_succeed() {
+    let mut f = fx();
+    fs::write(
+        f.ws.join("scene.js"),
+        "function init() {\n  const a = 1;\n  return a;\n}\nfunction draw() {\n  const b = 2;\n  return b;\n}\n",
+    )
+    .unwrap();
+    let patch = "*** Begin Patch\n*** Update File: scene.js\n@@ -5,3 +5,3 @@ function draw()\n   const b = 2;\n-  return b;\n+  return b * 2;\n@@ -1,3 +1,3 @@\n   const a = 1;\n-  return a;\n+  return a + 1;\n*** End Patch";
+    run(&mut f, patch).unwrap();
+    let content = fs::read_to_string(f.ws.join("scene.js")).unwrap();
+    assert!(content.contains("return a + 1;"), "{content}");
+    assert!(content.contains("return b * 2;"), "{content}");
+}
+
+#[test]
+fn atomic_multi_file_failure_aggregates_all_errors_and_writes_nothing() {
+    let mut f = fx();
+    fs::write(f.ws.join("ok.js"), "const x = 1;\n").unwrap();
+    fs::write(f.ws.join("bad1.js"), "const p = 1;\nconst q = 2;\n").unwrap();
+    fs::write(f.ws.join("bad2.js"), "const m = 1;\nconst n = 2;\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: ok.js\n-const x = 1;\n+const x = 9;\n*** Update File: bad1.js\n const p = 1;\n-const WRONG1 = 2;\n+const q = 3;\n*** Update File: bad2.js\n const m = 1;\n-const WRONG2 = 2;\n+const n = 3;\n*** End Patch";
+    let err = run(&mut f, patch).unwrap_err();
+    // Atomic mode writes nothing
+    assert_eq!(fs::read_to_string(f.ws.join("ok.js")).unwrap(), "const x = 1;\n");
+    let msg = err.to_string();
+    assert!(msg.contains("2 file(s) failed"), "{msg}");
+    assert!(msg.contains("bad1.js") && msg.contains("bad2.js"), "{msg}");
+    assert!(msg.contains("ok.js"), "{msg}");
+    assert!(msg.contains("Actual lines:"), "{msg}");
+    let detail = err.rejection_detail().unwrap();
+    assert_eq!(detail["valid_files"], json!(["ok.js"]));
+    assert_eq!(detail["failed"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn partial_mode_commits_valid_files_and_reports_failed_files() {
+    let mut f = fx();
+    fs::write(f.ws.join("good.js"), "const a = 1;\n").unwrap();
+    fs::write(f.ws.join("bad.js"), "const x = 1;\nconst y = 2;\n").unwrap();
+    let patch = "*** Begin Patch\n*** Add File: created.js\n+export const z = 3;\n*** Update File: good.js\n-const a = 1;\n+const a = 42;\n*** Update File: bad.js\n const x = 1;\n-const missing = 2;\n+const y = 99;\n*** End Patch";
+    let err = f
+        .gw
+        .call_tool("h.apply_patch", json!({ "patch": patch, "partial": true }))
+        .unwrap_err();
+    // Valid files are committed to disk while failed file remains untouched
+    assert_eq!(fs::read_to_string(f.ws.join("created.js")).unwrap(), "export const z = 3;\n");
+    assert_eq!(fs::read_to_string(f.ws.join("good.js")).unwrap(), "const a = 42;\n");
+    assert_eq!(fs::read_to_string(f.ws.join("bad.js")).unwrap(), "const x = 1;\nconst y = 2;\n");
+    let detail = err.rejection_detail().unwrap();
+    assert_eq!(detail["partial"], json!(true));
+    assert_eq!(detail["applied"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["failed"][0]["path"], json!("bad.js"));
+    // When all files succeed in partial mode, returns normal array
+    let ok = f
+        .gw
+        .call_tool(
+            "h.apply_patch",
+            json!({
+                "patch": "*** Begin Patch\n*** Update File: bad.js\n const x = 1;\n-const y = 2;\n+const y = 99;\n*** End Patch",
+                "partial": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(ok.as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(f.ws.join("bad.js")).unwrap(), "const x = 1;\nconst y = 99;\n");
+}

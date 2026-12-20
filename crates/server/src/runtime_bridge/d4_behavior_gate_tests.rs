@@ -852,3 +852,75 @@ async fn d4_report_exempts_rationale_ignores_behavior_gate_and_persists_text() {
     );
     f.shutdown().await;
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d4_single_write_patch_and_error_calls_never_emit_micro_hint_only() {
+    let f = Fixture::new();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("app.js"), "const v = 1;\n").unwrap();
+    let sid = create_isolated_session(&f, "d4-no-micro-on-write", true, "auto_approve", false, false);
+    let runner = {
+        let sessions = f.service.sessions.lock().unwrap();
+        sessions.get(&sid).unwrap().session_tool_runner.clone()
+    };
+
+    // 1) Single successful h.apply_patch must NOT emit micro_hint_only
+    let ok_patch = runner
+        .execute(
+            CallId::new("patch-ok"),
+            "run_code".into(),
+            json!({
+                "code": r#"return await h.apply_patch("*** Begin Patch\n*** Update File: app.js\n-const v = 1;\n+const v = 2;\n*** End Patch");"#
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!ok_patch.is_error, "patch-ok failed: {}", ok_patch.output);
+    let v_ok: Value = serde_json::from_str(&ok_patch.output).unwrap();
+    assert!(
+        v_ok.get("_harness_hint").is_none(),
+        "single h.apply_patch must not emit micro_hint_only: {}",
+        ok_patch.output
+    );
+
+    // 2) Single failed h.apply_patch must NOT emit micro_hint_only
+    let bad_patch = runner
+        .execute(
+            CallId::new("patch-err"),
+            "run_code".into(),
+            json!({
+                "code": r#"return await h.apply_patch("*** Begin Patch\n*** Update File: app.js\n-const MISSING = 999;\n+const v = 3;\n*** End Patch");"#
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(bad_patch.is_error);
+    let v_err: Value = serde_json::from_str(&bad_patch.output).unwrap();
+    assert!(
+        v_err.get("_harness_hint").is_none(),
+        "failed h.apply_patch must not emit micro_hint_only: {}",
+        bad_patch.output
+    );
+
+    // 3) Single h.write must NOT emit micro_hint_only
+    let w_res = runner
+        .execute(
+            CallId::new("write-ok"),
+            "run_code".into(),
+            json!({
+                "code": r#"return await h.write("new_file.txt", "hello\n");"#
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!w_res.is_error);
+    let v_w: Value = serde_json::from_str(&w_res.output).unwrap();
+    assert!(
+        v_w.get("_harness_hint").is_none(),
+        "single h.write must not emit micro_hint_only: {}",
+        w_res.output
+    );
+
+    drop(runner);
+    f.shutdown().await;
+}
