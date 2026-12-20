@@ -18,10 +18,11 @@ export function replaceRequest(envelope, body) {
   return {...envelope,request:{...req,...payload}}
 }
 export function cliModel(model, config) {
-  const m = /^gemini-4-(hydrogen|carbon|neon|argon)(?:-(low|medium|high|xhigh))?$/.exec(model)
-  if (!m) throw new GatewayError('UNSUPPORTED_MODEL',400,'Use a Gemini 4 model from agy models')
+  // agy models lists gemini-4-<family>-<effort> and the newer unprefixed gemini-helium-<effort>.
+  const m = /^gemini-(4-(?:hydrogen|carbon|neon|argon)|helium)(?:-(low|medium|high|xhigh))?$/.exec(model)
+  if (!m) throw new GatewayError('UNSUPPORTED_MODEL',400,'Use a Gemini model from agy models')
   const level = m[2] ?? ({MINIMAL:'low',LOW:'low',MEDIUM:'medium',HIGH:'high'})[config?.thinkingConfig?.thinkingLevel] ?? 'medium'
-  return 'gemini-4-'+m[1]+'-'+level
+  return 'gemini-'+m[1]+'-'+level
 }
 export async function* upstreamEvents(res, onChunk) {
   let buffer='', data=[]

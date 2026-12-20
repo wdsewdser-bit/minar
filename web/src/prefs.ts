@@ -48,8 +48,8 @@ const [accentPref, setAccentSignal] = createSignal<AccentPref>(readPref(ACCENT_K
 const [sidebarCollapsed, setSidebarSignal] = createSignal<boolean>(readBoolPref(SIDEBAR_KEY, false));
 const [sessionGroupPref, setGroupSignal] = createSignal<SessionGroupPref>(readPref(GROUP_KEY, ["time", "project"] as const, "time"));
 const [inspectorOpenPref, setInspectorOpenSignal] = createSignal<boolean>(readBoolPref(INSPECTOR_OPEN_KEY, true));
-export type InspectorTabId = "diff" | "context" | "jobs" | "ledger" | "auto";
-const [inspectorTabPref, setInspectorTabSignal] = createSignal<InspectorTabId>(readPref(INSPECTOR_TAB_KEY, ["diff", "context", "jobs", "ledger", "auto"] as const, "diff"));
+export type InspectorTabId = "diff" | "context" | "jobs" | "agents" | "ledger" | "auto";
+const [inspectorTabPref, setInspectorTabSignal] = createSignal<InspectorTabId>(readPref(INSPECTOR_TAB_KEY, ["diff", "context", "jobs", "agents", "ledger", "auto"] as const, "diff"));
 export { themePref, langPref, notifyPref, showTimePref, accentPref, sidebarCollapsed, sessionGroupPref, inspectorOpenPref, inspectorTabPref };
 
 export function setInspectorOpenPref(open: boolean): void {

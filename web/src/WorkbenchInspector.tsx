@@ -117,7 +117,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
   );
 
   const runningJobCount = createMemo(() =>
-    props.jobs.filter((j) => j.state === "running" || j.state === "queued").length + props.runningSubagents,
+    props.jobs.filter((j) => j.state === "running" || j.state === "queued").length,
   );
 
   const ctxInfo = createMemo(() => contextRingInfo(props.contextUsage));
@@ -178,7 +178,8 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
   const tabs: ReadonlyArray<{ id: WorkbenchTab; label: string; count?: () => number }> = [
     { id: "diff", label: "变更", count: () => props.diffFiles.length },
     { id: "context", label: "上下文" },
-    { id: "jobs", label: "作业", count: () => runningJobCount() || props.subagentCount },
+    { id: "jobs", label: "作业", count: () => runningJobCount() },
+    { id: "agents", label: "子代理", count: () => props.runningSubagents || props.subagentCount },
     { id: "ledger", label: "账本", count: () => props.ledgerCount },
     { id: "auto", label: "自动化", count: () => props.automations.filter((a) => a.enabled).length },
   ];
@@ -460,15 +461,111 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               </Show>
             </Show>
 
-            {/* ==================== TAB 3: JOBS, DAEMONS & SUBAGENTS ==================== */}
+            {/* ==================== TAB 3: JOBS & DAEMONS ==================== */}
             <Show when={props.tab === "jobs"}>
+              <div class="sec-head">
+                <span>后台作业 & 守护进程</span>
+                <button
+                  type="button"
+                  class="usage-link"
+                  disabled={props.jobsLoading || !props.ready}
+                  onClick={props.onRefreshJobs}
+                >
+                  {props.jobsLoading ? "刷新中…" : "刷新"}
+                </button>
+              </div>
+
+              <Show
+                when={props.jobs.length > 0 || props.daemons.length > 0}
+                fallback={
+                  <div class="panel-card">
+                    <div class="muted" style={{ "font-size": "12px" }}>当前没有运行中或托管的后台作业与守护进程。</div>
+                  </div>
+                }
+              >
+                <For each={props.jobs}>
+                  {(job) => {
+                    const active = () => job.state === "running" || job.state === "queued";
+                    return (
+                      <div class="panel-card">
+                        <div class="kv-row">
+                          <span class="k" style={{ color: "var(--text)", "font-weight": 600 }}>
+                            <span class={`s-dot${active() ? " run-dot dot-live" : ""}`} />
+                            <span>{job.kind}</span>
+                          </span>
+                          <span class={`micro-badge${active() ? " accent" : job.state === "failed" ? " warn" : ""}`}>
+                            {job.state}
+                          </span>
+                        </div>
+                        <Show when={job.command || job.summary}>
+                          <div class="mono job-cmd">{job.command ?? job.summary}</div>
+                        </Show>
+                        <div class="kv-row">
+                          <span class="mono muted" style={{ "font-size": "11px" }}>{job.job_id.slice(0, 14)}</span>
+                          <Show when={active() && props.canCancelJob}>
+                            <button
+                              type="button"
+                              class="op-link danger"
+                              disabled={props.busyAction === `job:${job.job_id}`}
+                              onClick={() => props.onCancelJob(job.job_id)}
+                            >
+                              停止
+                            </button>
+                          </Show>
+                        </div>
+                      </div>
+                    );
+                  }}
+                </For>
+
+                <For each={props.daemons}>
+                  {(dm) => (
+                    <div class="panel-card">
+                      <div class="kv-row">
+                        <span class="k" style={{ color: "var(--text)", "font-weight": 600 }}>
+                          <span class={`s-dot${dm.state === "running" ? " run-dot dot-live" : ""}`} />
+                          <span>daemon · {dm.daemon_id}</span>
+                        </span>
+                        <span class="micro-badge ok">{dm.state}{dm.port ? ` :${dm.port}` : ""}</span>
+                      </div>
+                      <div class="mono job-cmd">{dm.cmd}</div>
+                      <Show when={props.canControlDaemon}>
+                        <div class="daemon-ops">
+                          <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "logs")}>日志</button>
+                          <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "restart")}>重启</button>
+                          <button type="button" class="op-link danger" onClick={() => props.onControlDaemon(dm, dm.state === "running" ? "stop" : "start")}>
+                            {dm.state === "running" ? "停止" : "启动"}
+                          </button>
+                        </div>
+                      </Show>
+                    </div>
+                  )}
+                </For>
+              </Show>
+
+              <Show when={props.daemonLogs}>
+                {(logs) => (
+                  <div class="panel-card">
+                    <div class="sec-head">
+                      <span class="mono">日志 · {logs().id}</span>
+                      <button type="button" class="op-link" onClick={props.onCloseDaemonLogs}>关闭</button>
+                    </div>
+                    <pre class="trace-pre mono">{logs().lines.join("\n") || "(无输出)"}</pre>
+                  </div>
+                )}
+              </Show>
+
+            </Show>
+
+            {/* ==================== TAB 3b: SUBAGENTS & TEAM ==================== */}
+            <Show when={props.tab === "agents"}>
               <Show
                 when={!props.showingAgentDetail}
                 fallback={
                   <div class="insp-agent-detail">
                     <div class="sec-head">
                       <button type="button" class="usage-link" onClick={props.onBackFromAgentDetail}>
-                        ← 返回作业与子代理
+                        ← 返回子代理列表
                       </button>
                       <span class="truncate" style={{ "font-weight": 600 }}>{props.agentDetailTitle || "子代理详情"}</span>
                     </div>
@@ -477,98 +574,6 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                 }
               >
                 <div class="sec-head">
-                  <span>后台作业 & 守护进程</span>
-                  <button
-                    type="button"
-                    class="usage-link"
-                    disabled={props.jobsLoading || !props.ready}
-                    onClick={props.onRefreshJobs}
-                  >
-                    {props.jobsLoading ? "刷新中…" : "刷新"}
-                  </button>
-                </div>
-
-                <Show
-                  when={props.jobs.length > 0 || props.daemons.length > 0}
-                  fallback={
-                    <div class="panel-card">
-                      <div class="muted" style={{ "font-size": "12px" }}>当前没有运行中或托管的后台作业与守护进程。</div>
-                    </div>
-                  }
-                >
-                  <For each={props.jobs}>
-                    {(job) => {
-                      const active = () => job.state === "running" || job.state === "queued";
-                      return (
-                        <div class="panel-card">
-                          <div class="kv-row">
-                            <span class="k" style={{ color: "var(--text)", "font-weight": 600 }}>
-                              <span class={`s-dot${active() ? " run-dot dot-live" : ""}`} />
-                              <span>{job.kind}</span>
-                            </span>
-                            <span class={`micro-badge${active() ? " accent" : job.state === "failed" ? " warn" : ""}`}>
-                              {job.state}
-                            </span>
-                          </div>
-                          <Show when={job.command || job.summary}>
-                            <div class="mono job-cmd">{job.command ?? job.summary}</div>
-                          </Show>
-                          <div class="kv-row">
-                            <span class="mono muted" style={{ "font-size": "11px" }}>{job.job_id.slice(0, 14)}</span>
-                            <Show when={active() && props.canCancelJob}>
-                              <button
-                                type="button"
-                                class="op-link danger"
-                                disabled={props.busyAction === `job:${job.job_id}`}
-                                onClick={() => props.onCancelJob(job.job_id)}
-                              >
-                                停止
-                              </button>
-                            </Show>
-                          </div>
-                        </div>
-                      );
-                    }}
-                  </For>
-
-                  <For each={props.daemons}>
-                    {(dm) => (
-                      <div class="panel-card">
-                        <div class="kv-row">
-                          <span class="k" style={{ color: "var(--text)", "font-weight": 600 }}>
-                            <span class={`s-dot${dm.state === "running" ? " run-dot dot-live" : ""}`} />
-                            <span>daemon · {dm.daemon_id}</span>
-                          </span>
-                          <span class="micro-badge ok">{dm.state}{dm.port ? ` :${dm.port}` : ""}</span>
-                        </div>
-                        <div class="mono job-cmd">{dm.cmd}</div>
-                        <Show when={props.canControlDaemon}>
-                          <div class="daemon-ops">
-                            <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "logs")}>日志</button>
-                            <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "restart")}>重启</button>
-                            <button type="button" class="op-link danger" onClick={() => props.onControlDaemon(dm, dm.state === "running" ? "stop" : "start")}>
-                              {dm.state === "running" ? "停止" : "启动"}
-                            </button>
-                          </div>
-                        </Show>
-                      </div>
-                    )}
-                  </For>
-                </Show>
-
-                <Show when={props.daemonLogs}>
-                  {(logs) => (
-                    <div class="panel-card">
-                      <div class="sec-head">
-                        <span class="mono">日志 · {logs().id}</span>
-                        <button type="button" class="op-link" onClick={props.onCloseDaemonLogs}>关闭</button>
-                      </div>
-                      <pre class="trace-pre mono">{logs().lines.join("\n") || "(无输出)"}</pre>
-                    </div>
-                  )}
-                </Show>
-
-                <div class="sec-head" style={{ "padding-top": "6px" }}>
                   <span>子代理与团队树</span>
                   <span class="mono">{props.subagentCount}</span>
                 </div>

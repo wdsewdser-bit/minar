@@ -168,11 +168,11 @@ export function App() {
   const openInspectorTab = (tab: WorkbenchTab) => {
     setInspectorTabPref(tab);
     setInspectorOpenPref(true);
-    if (tab !== "jobs" && panelView()?.kind === "agent") panelNav.close();
+    if (tab !== "agents" && panelView()?.kind === "agent") panelNav.close();
   };
   const ledgerOpen = () => panelView()?.kind === "ledger" || (inspectorOpenPref() && inspectorTabPref() === "ledger");
-  const subagentListOpen = () => panelView()?.kind === "agents" || (inspectorOpenPref() && inspectorTabPref() === "jobs" && panelView()?.kind !== "agent");
-  const teamBoardOpen = () => view() === "chat" && (panelTab(panelView()) === "team" || (inspectorOpenPref() && inspectorTabPref() === "jobs"));
+  const subagentListOpen = () => panelView()?.kind === "agents" || (inspectorOpenPref() && inspectorTabPref() === "agents" && panelView()?.kind !== "agent");
+  const teamBoardOpen = () => view() === "chat" && (panelTab(panelView()) === "team" || (inspectorOpenPref() && inspectorTabPref() === "agents"));
   const boardPanelOpen = () => subagentListOpen() || teamBoardOpen();
   const docked = createDocked();
   const listMemory: ListMemory = { sessionId: "", scrollTop: 0 };
@@ -574,12 +574,12 @@ export function App() {
   });
 
   const openSubagentList = () => {
-    setInspectorTabPref("jobs");
+    setInspectorTabPref("agents");
     setInspectorOpenPref(true);
     if (panelView()?.kind === "agent") panelNav.close();
   };
   const toggleSubagentList = () => {
-    if (inspectorOpenPref() && inspectorTabPref() === "jobs" && panelView()?.kind !== "agent") setInspectorOpenPref(false);
+    if (inspectorOpenPref() && inspectorTabPref() === "agents" && panelView()?.kind !== "agent") setInspectorOpenPref(false);
     else openSubagentList();
   };
   const toggleLedger = () => {
@@ -587,7 +587,7 @@ export function App() {
     else openInspectorTab("ledger");
   };
   const openSubagent = (childId: string) => {
-    setInspectorTabPref("jobs");
+    setInspectorTabPref("agents");
     setInspectorOpenPref(true);
     panelNav.open({ kind: "agent", childId, parentId: state().activeSessionId ?? undefined });
   };
@@ -1022,7 +1022,8 @@ export function App() {
       { id: "open-settings", category: "操作", label: view() === "settings" ? "返回对话工作台" : "打开设置中心", hint: "模型/供应商/自动化/MCP", keywords: "settings config", onSelect: () => (view() === "settings" ? void leaveSettings() : openSettings()) },
       { id: "tab-diff", category: "检查器", label: "文件变更 & 三向回退预览", hint: "Inspector · Diff", keywords: "diff revert blake3", onSelect: () => { setView("chat"); openInspectorTab("diff"); } },
       { id: "tab-context", category: "检查器", label: "上下文构成 & 缓存守卫", hint: "Inspector · Context", keywords: "context cache window health", onSelect: () => { setView("chat"); openInspectorTab("context"); } },
-      { id: "tab-jobs", category: "检查器", label: "后台作业 & 子代理树", hint: "Inspector · Jobs", keywords: "jobs daemon subagent team", onSelect: () => { setView("chat"); openInspectorTab("jobs"); } },
+      { id: "tab-jobs", category: "检查器", label: "后台作业 & 守护进程", hint: "Inspector · Jobs", keywords: "jobs daemon", onSelect: () => { setView("chat"); openInspectorTab("jobs"); } },
+    { id: "tab-agents", category: "检查器", label: "子代理与团队树", hint: "Inspector · Agents", keywords: "subagent team agents", onSelect: () => { setView("chat"); openInspectorTab("agents"); } },
       { id: "tab-ledger", category: "检查器", label: "记忆账本 & Pin 约束", hint: "Inspector · Ledger", keywords: "ledger pin note tower", onSelect: () => { setView("chat"); openInspectorTab("ledger"); } },
       { id: "tab-auto", category: "检查器", label: "定时自动化任务", hint: "Inspector · Auto", keywords: "automation schedule cron interval", onSelect: () => { setView("chat"); openInspectorTab("auto"); } },
       { id: "theme-obsidian", category: "主题", label: "切换主题：曜石暗 (Obsidian Dark)", hint: "默认", keywords: "theme obsidian dark", onSelect: () => setThemePref("dark") },
@@ -1280,7 +1281,7 @@ export function App() {
                   disabled={!ready()} onClick={openHistorySearch}><Icon name="search" size={17} /></button>
               </Show>
               <Show when={subagents.subagentCount() > 0}>
-                <SubagentButtons running={subagents.runningSubagents()} total={subagents.subagentCount()} active={inspectorOpenPref() && inspectorTabPref() === "jobs"} onOpen={toggleSubagentList} />
+                <SubagentButtons running={subagents.runningSubagents()} total={subagents.subagentCount()} active={inspectorOpenPref() && inspectorTabPref() === "agents"} onOpen={toggleSubagentList} />
               </Show>
               <button
                 type="button"
@@ -1667,8 +1668,8 @@ export function App() {
                 <Icon name="ledger" size={19} /><span>检查器</span><Show when={ledgerCount() > 0}><span class="bottom-nav-count">{ledgerCount()}</span></Show>
               </button>
             }>
-              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={inspectorOpenPref() && inspectorTabPref() === "jobs" ? "page" : undefined} onClick={() => { setSheet(null); toggleSubagentList(); }}>
-                <Icon name="agents" size={19} /><span>作业</span><Show when={subagents.runningSubagents() > 0}><span class="bottom-nav-count is-live">{subagents.runningSubagents()}</span></Show>
+              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={inspectorOpenPref() && inspectorTabPref() === "agents" ? "page" : undefined} onClick={() => { setSheet(null); toggleSubagentList(); }}>
+                <Icon name="agents" size={19} /><span>子代理</span><Show when={subagents.runningSubagents() > 0}><span class="bottom-nav-count is-live">{subagents.runningSubagents()}</span></Show>
               </button>
             </Show>
             <button type="button" class="bottom-nav-item" aria-current={view() === "settings" ? "page" : undefined} onClick={() => (view() === "settings" ? void leaveSettings() : openSettings())}>

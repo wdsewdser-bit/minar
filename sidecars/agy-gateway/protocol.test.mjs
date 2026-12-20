@@ -28,6 +28,9 @@ test('replace agy defaults and recursively strip only $schema from tools',()=>{
   assert.deepEqual(out.request.tools[0].functionDeclarations[0].parametersJsonSchema,format)
   assert.equal(input.tools[0].functionDeclarations[0].parametersJsonSchema.$schema,'draft')
   assert.equal(cliModel('gemini-4-hydrogen',input.generationConfig),'gemini-4-hydrogen-low')
+  assert.equal(cliModel('gemini-helium',{thinkingConfig:{thinkingLevel:'HIGH'}}),'gemini-helium-high')
+  assert.equal(cliModel('gemini-helium-xhigh'),'gemini-helium-xhigh')
+  assert.throws(()=>cliModel('gemini-pro-orchestrator'),/UNSUPPORTED_MODEL|Gemini model/)
 })
 
 test('preserve opaque signed parts and raw usage across SSE and JSON',async()=>{
