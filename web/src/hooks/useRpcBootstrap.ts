@@ -1,4 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { adjustTimelineScroll } from "../followScroll.ts";
+import { revealNearSlots } from "../Messages.tsx";
 import type { SafeRpc } from "../appRpc.ts";
 import type { DecisionSettings } from "../decisionCore.ts";
 import { providerAvailability, type ProviderStatus } from "../providerCore.ts";
@@ -159,6 +161,20 @@ export function useRpcBootstrap(opts: {
     return !!id && loadedTimeline() !== id && (timelineTarget() === id || archiveTarget() === id);
   };
 
+  const captureTimelineAnchor = (container: HTMLElement): { el: HTMLElement; offset: number } | null => {
+    const viewTop = container.getBoundingClientRect().top;
+    const slots = container.querySelectorAll<HTMLElement>(".msg-slot");
+    let fallback: { el: HTMLElement; offset: number } | null = null;
+    for (const slot of slots) {
+      const rect = slot.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      const offset = rect.top - viewTop;
+      if (!fallback) fallback = { el: slot, offset };
+      if (rect.bottom > viewTop + 1) return { el: slot, offset };
+    }
+    return fallback;
+  };
+
   const loadOlderHistory = async () => {
     const session = opts.activeSession();
     const connection = opts.client.initResult;
@@ -175,9 +191,22 @@ export function useRpcBootstrap(opts: {
     try {
       const result = await opts.safeRpc(() => readOlderTimeline(opts.client, id, before, stillOpen));
       if (!result.ok || !result.value || !stillOpen()) return;
+      const anchor = captureTimelineAnchor(container);
       const { scrollHeight, scrollTop } = container;
       opts.dispatch({ type: "session.history_prepended", sessionId: id, before, ...result.value });
-      container.scrollTop = scrollTop + (container.scrollHeight - scrollHeight);
+      const alignToAnchor = () => {
+        if (anchor && anchor.el.isConnected) {
+          const currentOffset = anchor.el.getBoundingClientRect().top - container.getBoundingClientRect().top;
+          const delta = currentOffset - anchor.offset;
+          adjustTimelineScroll(container, Math.max(0, container.scrollTop + delta), { unfollow: true });
+          return;
+        }
+        adjustTimelineScroll(container, Math.max(0, scrollTop + (container.scrollHeight - scrollHeight)), { unfollow: true });
+      };
+      alignToAnchor();
+      if (revealNearSlots(container) > 0) {
+        alignToAnchor();
+      }
     } finally {
       setOlderLoading(false);
     }

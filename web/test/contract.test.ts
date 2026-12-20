@@ -1369,6 +1369,38 @@ test("rewind squash keeps a notification whose run produced tool calls and text"
   assert.deepEqual(paged.sessions["sess-1"].messages.map(m => m.message_id), ["human", "summary"]);
 });
 
+test("session.history_prepended preserves already hydrated deferred message content", () => {
+  const older = [
+    makeEvent("1", "1", "input.enqueued", { input_id: "i1", message_id: "u1", text: "Older question" }),
+    makeEvent("2", "2", "message.finalized", { message_id: "a1", role: "assistant", text: "Older answer" }),
+  ];
+  const newer = [
+    makeEvent("3", "3", "input.enqueued", { input_id: "i2", message_id: "u2", text: "Newer question" }),
+    makeEvent("4", "4", "message.finalized", { message_id: "a2", role: "assistant", text: "Preview...", content_deferred: true }),
+  ];
+  let state = reduceState(createInitialState(), {
+    type: "baseline.commit",
+    logEpoch: "ep",
+    baseline: { subscriptionKey: "sub", cutGseq: "4", timeline: newer, liveBlocks: [], sessionIds: ["sess-1"], historyBeforeSeq: "3" },
+  });
+  state = reduceState(state, {
+    type: "message.content.loaded",
+    sessionId: "sess-1",
+    messageId: "a2",
+    text: "Full expanded answer text",
+  });
+  assert.equal(state.sessions["sess-1"].messages.find(m => m.message_id === "a2")?.contentDeferred, false);
+  state = reduceState(state, {
+    type: "session.history_prepended",
+    sessionId: "sess-1",
+    before: "3",
+    events: older,
+  });
+  const hydrated = state.sessions["sess-1"].messages.find(m => m.message_id === "a2");
+  assert.equal(hydrated?.text, "Full expanded answer text");
+  assert.equal(hydrated?.contentDeferred, false);
+});
+
 test("user finalization and context activation keep the original send timestamp", () => {
   const input = { ...makeEvent("1", "1", "input.enqueued", { input_id: "i", message_id: "u", text: "Request" }), at_ms: 1000 };
   const reply = { ...makeEvent("2", "2", "message.part", { message_id: "reply", kind: "text", text: "Response" }), at_ms: 2000 };

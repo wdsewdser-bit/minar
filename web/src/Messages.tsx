@@ -1,5 +1,5 @@
 import { createLogMemo } from "./state.tsx";
-import { TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
+import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { turnClock } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
@@ -35,21 +35,27 @@ function observeSlot(root: HTMLElement, record: SlotObserverRecord): () => void 
     const records = new Map<Element, SlotObserverRecord>();
     const io = new IntersectionObserver((entries) => {
       // Phase 1: READS ONLY (use entry.boundingClientRect to avoid forced synchronous reflows).
-      const toMount: Array<{ rec: SlotObserverRecord; slotTop: number }> = [];
+      const toMount: Array<{ rec: SlotObserverRecord; slotTop: number; oldHeight: number }> = [];
       const toUnmount: Array<{ rec: SlotObserverRecord; height: number }> = [];
       for (const entry of entries) {
         const rec = records.get(entry.target);
         if (!rec) continue;
         rec.setNear(entry.isIntersecting);
         if (entry.isIntersecting) {
-          if (!rec.isMounted()) toMount.push({ rec, slotTop: entry.boundingClientRect.top });
+          if (!rec.isMounted()) {
+            toMount.push({
+              rec,
+              slotTop: entry.boundingClientRect.top,
+              oldHeight: entry.boundingClientRect.height,
+            });
+          }
         } else if (rec.isMounted() && !rec.isPinned() && !rec.el.querySelector(".history-jump-focus")) {
           toUnmount.push({ rec, height: entry.boundingClientRect.height });
         }
       }
       if (toMount.length === 0 && toUnmount.length === 0) return;
       const viewTop = toMount.length > 0 ? root.getBoundingClientRect().top : 0;
-      const atBottom = toMount.length > 0 && root.scrollHeight - root.clientHeight - root.scrollTop <= 2;
+      const atBottom = toMount.length > 0 && isTimelineFollowing(root) && root.scrollHeight - root.clientHeight - root.scrollTop <= 4;
 
       // Phase 2: WRITES ONLY inside one Solid batch.
       batch(() => {
@@ -66,10 +72,16 @@ function observeSlot(root: HTMLElement, record: SlotObserverRecord): () => void 
       if (toMount.length > 0) {
         let totalAdjust = 0;
         for (const item of toMount) {
-          totalAdjust += item.rec.win().mount(item.rec.id(), item.rec.el.getBoundingClientRect().height, item.slotTop, viewTop);
+          totalAdjust += item.rec.win().mount(
+            item.rec.id(),
+            item.rec.el.getBoundingClientRect().height,
+            item.slotTop,
+            viewTop,
+            item.oldHeight,
+          );
         }
-        if (atBottom) root.scrollTop = root.scrollHeight;
-        else if (totalAdjust) root.scrollTop += totalAdjust;
+        if (atBottom) adjustTimelineScroll(root, root.scrollHeight);
+        else if (totalAdjust) adjustTimelineScroll(root, Math.max(0, root.scrollTop + totalAdjust));
       }
     }, { root, rootMargin: `${SLOT_MARGIN_PX}px 0px` });
     shared = { io, records };
@@ -79,6 +91,37 @@ function observeSlot(root: HTMLElement, record: SlotObserverRecord): () => void 
   current.records.set(record.el, record);
   current.io.observe(record.el);
   return () => { current.io.unobserve(record.el); current.records.delete(record.el); };
+}
+
+/**
+ * 同步挂载视口及上方缓冲区内尚未渲染的槽位（用于加载更早历史后消除占位闪烁）/
+ * Synchronously mount unmounted slots near the viewport (eliminates placeholder flash after prepending older history).
+ */
+export function revealNearSlots(root: HTMLElement, marginAbove = 800, marginBelow = 200): number {
+  const shared = slotObservers.get(root);
+  if (!shared) return 0;
+  const view = root.getBoundingClientRect();
+  const minTop = view.top - marginAbove;
+  const maxBottom = view.bottom + marginBelow;
+  const toMount: SlotObserverRecord[] = [];
+  for (const rec of shared.records.values()) {
+    if (rec.isMounted()) continue;
+    const rect = rec.el.getBoundingClientRect();
+    if (rect.bottom >= minTop && rect.top <= maxBottom) {
+      toMount.push(rec);
+    }
+  }
+  if (toMount.length === 0) return 0;
+  batch(() => {
+    for (const rec of toMount) {
+      rec.setNear(true);
+      rec.setMounted(true);
+    }
+  });
+  for (const rec of toMount) {
+    rec.win().record(rec.id(), rec.el.getBoundingClientRect().height);
+  }
+  return toMount.length;
 }
 
 const SLOT_REVEAL_EVENT = "minar-slot-reveal";
@@ -112,15 +155,17 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
   let root: HTMLElement | null = null;
   const show = () => {
     if (mounted()) return;
-    const slotTop = el.getBoundingClientRect().top;
+    const rect = el.getBoundingClientRect();
+    const slotTop = rect.top;
+    const oldHeight = rect.height;
     const viewTop = root ? root.getBoundingClientRect().top : 0;
     // 贴底跟随时补偿后要重新贴底，否则 TimelineFollow 会当成用户上滚 / While following the bottom, stay at the bottom after the change.
-    const atBottom = !!root && root.scrollHeight - root.clientHeight - root.scrollTop <= 2;
+    const atBottom = !!root && isTimelineFollowing(root) && root.scrollHeight - root.clientHeight - root.scrollTop <= 4;
     setMounted(true);
-    const adjust = props.win.mount(props.id, el.getBoundingClientRect().height, slotTop, viewTop);
+    const adjust = props.win.mount(props.id, el.getBoundingClientRect().height, slotTop, viewTop, oldHeight);
     if (!root) return;
-    if (atBottom) root.scrollTop = root.scrollHeight;
-    else if (adjust) root.scrollTop += adjust;
+    if (atBottom) adjustTimelineScroll(root, root.scrollHeight);
+    else if (adjust) adjustTimelineScroll(root, Math.max(0, root.scrollTop + adjust));
   };
   const hide = () => {
     // 查找/跳转刚展开的目标不收回：展开前排队的离开视口回调会晚到 / Keep a just-revealed jump target; a stale "far" IO callback can arrive after reveal.

@@ -936,11 +936,13 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "session.history_prepended": {
       const current = state.sessions[action.sessionId];
       if (!current || current.archived || current.historyBeforeSeq !== action.before) return state;
+      const loaded = loadedFinalizedText(current);
       const events = new Map(action.events.map(event => [event.event_id, event]));
       for (const event of current.events) events.set(event.event_id, event);
       // Rebuild historical derivations in order without rewinding the live/CAS state.
       const history = [...events.values()].sort((a, b) => compareDecimal(a.gseq, b.gseq))
-        .reduce(applyEventToSession, freshReplaySession(action.sessionId, current));
+        .reduce((session, event) => applyEventToSession(session, hydrateReplayEvent(event, loaded)),
+          freshReplaySession(action.sessionId, current));
       return { ...state, sessions: { ...state.sessions, [action.sessionId]: {
         ...current, historyBeforeSeq: action.earlier, events: history.events,
         seenGseqs: history.seenGseqs, seenEventIds: history.seenEventIds, messages: history.messages,

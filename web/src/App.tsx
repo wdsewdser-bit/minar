@@ -17,7 +17,7 @@ import { ApprovalCards, Composer, ContextMeter, PermissionTag, QuotaExpiry, Sess
 import { ComposerDrafts } from "./composerDraftCore.ts";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
 import { FirstSession } from "./firstSessionCore.ts";
-import { followTimeline } from "./followScroll.ts";
+import { followTimeline, resetTimelineFollow } from "./followScroll.ts";
 import { HistorySearchDialog } from "./HistorySearch.tsx";
 import type { HistorySearchHit } from "./historySearchCore.ts";
 import { useAuth } from "./hooks/useAuth.ts";
@@ -113,17 +113,12 @@ export function App() {
   const [fileDragging, setFileDragging] = createSignal(false);
   const [timelineContainer, setTimelineContainer] = createSignal<HTMLDivElement>();
   const [timelineContent, setTimelineContent] = createSignal<HTMLDivElement>();
-  let lastTimelineScrollTop = 0;
 
   createEffect(() => {
     const message = actionFeedback();
     if (!message) return;
     const timer = setTimeout(() => setActionFeedback((prev) => (prev === message ? "" : prev)), 8000);
     onCleanup(() => clearTimeout(timer));
-  });
-  createEffect(() => {
-    const container = timelineContainer(), content = timelineContent();
-    if (container && content) onCleanup(followTimeline(container, content));
   });
 
   const openSettings = (section: SettingsSection = settingsSection()) => {
@@ -624,6 +619,19 @@ export function App() {
 
   const [finding, setFinding] = createSignal(false);
   createEffect(on([activeSessionId, view], () => setFinding(false)));
+  createEffect(() => {
+    const container = timelineContainer(), content = timelineContent();
+    if (!container || !content) return;
+    onCleanup(followTimeline(container, content, {
+      onUserScroll: ({ top, movingUp }) => {
+        if (!finding() && movingUp && top < 96) void bootstrap.loadOlderHistory();
+      },
+    }));
+  });
+  createEffect(on(activeSessionId, () => {
+    const container = timelineContainer();
+    if (container) resetTimelineFollow(container, { scrollToBottom: true });
+  }, { defer: true }));
   const [historySearchSession, setHistorySearchSession] = createSignal<string | null>(null);
   const historySearchAvailable = () => !!activeSessionId() && !isUnsupported("history.search");
   const openHistorySearch = () => {
@@ -1409,12 +1417,7 @@ export function App() {
           >
             <div class="chat-area">
               <div class={`chat-col${!activeSession() ? " is-home" : ""}`}>
-                <div class="messages-scroll" ref={(el) => { lastTimelineScrollTop = el.scrollTop; setTimelineContainer(el); }} onScroll={(e) => {
-                  const top = e.currentTarget.scrollTop;
-                  const movingUp = top < lastTimelineScrollTop;
-                  lastTimelineScrollTop = top;
-                  if (!finding() && movingUp && top < 96) void bootstrap.loadOlderHistory();
-                }}>
+                <div class="messages-scroll" ref={setTimelineContainer}>
                   <div class="timeline-content col" ref={setTimelineContent}>
                     <Show when={backgroundJobs().length > 0}>
                       <details class="fold" aria-label="后台作业">

@@ -55,8 +55,8 @@ export class SlotWindow {
   }
 
   /** 渲染后的实际高度与占位比较，得到滚动补偿 / Scroll correction once a placeholder has been replaced by content. */
-  mount(id: string, height: number, slotTop: number, viewTop: number): number {
-    const before = this.placeholder(id);
+  mount(id: string, height: number, slotTop: number, viewTop: number, beforeHeight?: number): number {
+    const before = beforeHeight !== undefined && beforeHeight > 0 ? beforeHeight : this.placeholder(id);
     this.record(id, height);
     return slotScrollAdjust(slotTop, viewTop, before, height);
   }
