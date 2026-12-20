@@ -132,6 +132,7 @@ pub struct GeminiNativeProvider {
     capabilities_table: CapabilityTable,
     buckets: PreparedBucketStore,
     gateway_sidecar: Option<Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>>,
+    agy_accounts: Option<Arc<crate::agy_accounts::AgyAccountSession>>,
 }
 
 impl GeminiNativeProvider {
@@ -148,6 +149,7 @@ impl GeminiNativeProvider {
             capabilities_table: CapabilityTable::default(),
             buckets: PreparedBucketStore::default(),
             gateway_sidecar: None,
+            agy_accounts: None,
         }
     }
 
@@ -166,6 +168,14 @@ impl GeminiNativeProvider {
         sidecar: Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>,
     ) -> Self {
         self.gateway_sidecar = Some(sidecar);
+        self
+    }
+
+    pub fn with_agy_accounts(
+        mut self,
+        accounts: Arc<crate::agy_accounts::AgyAccountSession>,
+    ) -> Self {
+        self.agy_accounts = Some(accounts);
         self
     }
 
@@ -266,6 +276,7 @@ impl RequestProvider for GeminiNativeProvider {
         let body = request.payload;
         let sidecar = self.gateway_sidecar.clone();
         let base_url = self.config.base_url.clone();
+        let agy_accounts = self.agy_accounts.clone();
 
         Box::pin(async move {
             if let Some(sidecar) = sidecar {
@@ -275,16 +286,22 @@ impl RequestProvider for GeminiNativeProvider {
             if let Some(key) = api_key {
                 headers.push(("x-goog-api-key".to_owned(), key));
             }
-            let spec = HttpRequestSpec { url, headers, body };
+            let base_spec = HttpRequestSpec { url, headers, body };
             let opener_transport = Arc::clone(&transport);
             let opener_policy = retry_policy.clone();
+            let opener_accounts = agy_accounts.clone();
             let opener = Arc::new(move |cancel: CancellationToken| -> BoxFuture<Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError>> {
                 let transport = Arc::clone(&opener_transport);
-                let spec = spec.clone();
+                let base_spec = base_spec.clone();
                 let policy = opener_policy.clone();
+                let accounts = opener_accounts.clone();
                 Box::pin(async move {
-                    let resp = post_gemini_sse_with_retry(&transport, spec.clone(), &policy, cancel).await?;
-                    Ok((resp, spec))
+                    if let Some(accounts) = accounts {
+                        post_gemini_sse_with_agy_accounts(&transport, base_spec, &policy, &accounts, cancel).await
+                    } else {
+                        let resp = post_gemini_sse_with_retry(&transport, base_spec.clone(), &policy, cancel).await?;
+                        Ok((resp, base_spec))
+                    }
                 })
             });
             crate::stream::open_model_stream_with_opener(
@@ -1081,11 +1098,18 @@ impl GeminiErrorInfo {
 pub fn classify_gemini_http_failure(
     failure: HttpStatusFailure,
 ) -> (ProviderError, bool, Option<u64>) {
+    let inferred_retry_after = failure.retry_after_ms.or_else(|| {
+        let now = chrono::Utc::now().timestamp_millis();
+        crate::quota_reset::quota_reset_from_message(&failure.body, now)
+            .and_then(|at| at.checked_sub(now))
+            .filter(|d| *d > 0)
+            .map(|d| d as u64)
+    });
     if let Ok(parsed) = serde_json::from_str::<Value>(&failure.body) {
         if parsed.get("error").is_some() {
             let info = extract_gemini_error_info(Some(failure.status), &parsed);
             let formatted = info.format_summary("Gemini gateway");
-            return classify_parsed_gemini_error(failure.status, &info, formatted, failure.retry_after_ms);
+            return classify_parsed_gemini_error(failure.status, &info, formatted, inferred_retry_after);
         }
     }
 
@@ -1102,10 +1126,10 @@ pub fn classify_gemini_http_failure(
         429 => (
             ProviderError::RateLimited {
                 message: msg,
-                retry_after_ms: failure.retry_after_ms,
+                retry_after_ms: inferred_retry_after,
             },
             true,
-            failure.retry_after_ms,
+            inferred_retry_after,
         ),
         s if s >= 500 => (
             ProviderError::Transport {
@@ -1178,6 +1202,16 @@ async fn post_gemini_sse_with_retry(
     policy: &RetryPolicy,
     cancel: CancellationToken,
 ) -> Result<crate::stream::HttpSseResponse, ProviderError> {
+    post_gemini_sse_with_retry_inner(transport, req, policy, cancel, true).await
+}
+
+async fn post_gemini_sse_with_retry_inner(
+    transport: &Arc<dyn HttpTransport>,
+    req: HttpRequestSpec,
+    policy: &RetryPolicy,
+    cancel: CancellationToken,
+    retry_rate_limit: bool,
+) -> Result<crate::stream::HttpSseResponse, ProviderError> {
     let mut attempt: u32 = 0;
     loop {
         if cancel.is_cancelled() {
@@ -1186,7 +1220,7 @@ async fn post_gemini_sse_with_retry(
         match transport.post_sse(req.clone(), cancel.clone()).await {
             Ok(resp) => return Ok(resp),
             Err(err) => {
-                let (mapped, retryable, retry_after_ms) = match err {
+                let (mapped, mut retryable, retry_after_ms) = match err {
                     HttpTransportError::Status(failure) => classify_gemini_http_failure(failure),
                     HttpTransportError::Transport { message, retryable } => (
                         ProviderError::Transport {
@@ -1198,6 +1232,11 @@ async fn post_gemini_sse_with_retry(
                     ),
                     HttpTransportError::Cancelled => (ProviderError::Cancelled, false, None),
                 };
+                if !retry_rate_limit
+                    && matches!(mapped, ProviderError::RateLimited { ref message, .. } if !message.contains("[BUSY]"))
+                {
+                    retryable = false;
+                }
                 if !retryable || attempt >= policy.max_retries {
                     return Err(mapped);
                 }
@@ -1208,6 +1247,77 @@ async fn post_gemini_sse_with_retry(
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
+        }
+    }
+}
+
+async fn post_gemini_sse_with_agy_accounts(
+    transport: &Arc<dyn HttpTransport>,
+    base_spec: HttpRequestSpec,
+    policy: &RetryPolicy,
+    accounts: &Arc<crate::agy_accounts::AgyAccountSession>,
+    cancel: CancellationToken,
+) -> Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError> {
+    let Some(mut account) = accounts.select_account()? else {
+        let resp = post_gemini_sse_with_retry(transport, base_spec.clone(), policy, cancel).await?;
+        return Ok((resp, base_spec));
+    };
+
+    let mut attempted = std::collections::HashSet::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        attempted.insert(account.key.clone());
+        let mut spec = base_spec.clone();
+        spec.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
+        spec.headers
+            .push(("x-harness-agy-account".to_owned(), account.slot.clone()));
+
+        match post_gemini_sse_with_retry_inner(transport, spec.clone(), policy, cancel.clone(), false).await {
+            Ok(resp) => {
+                accounts.record_success(&account.key);
+                return Ok((resp, spec));
+            }
+            Err(ProviderError::RateLimited { message, retry_after_ms }) => {
+                let now = chrono::Utc::now().timestamp_millis();
+                let reset_at_ms = crate::quota_reset::quota_reset_from_message(&message, now)
+                    .or_else(|| retry_after_ms.map(|ms| now.saturating_add(ms.min(i64::MAX as u64) as i64)));
+                match accounts.handle_rate_limit(&account.key, reset_at_ms, &message) {
+                    crate::agy_accounts::AgyRotateOutcome::Rotated(next)
+                        if !attempted.contains(&next.key) =>
+                    {
+                        account = next;
+                        continue;
+                    }
+                    crate::agy_accounts::AgyRotateOutcome::Rotated(_) => {
+                        return Err(ProviderError::RateLimited {
+                            message,
+                            retry_after_ms,
+                        });
+                    }
+                    crate::agy_accounts::AgyRotateOutcome::NoAlternate(err) => {
+                        return Err(err);
+                    }
+                }
+            }
+            Err(ProviderError::AuthRequired { message }) => {
+                match accounts.handle_auth_failure(&account.key, &message) {
+                    crate::agy_accounts::AgyRotateOutcome::Rotated(next)
+                        if !attempted.contains(&next.key) =>
+                    {
+                        account = next;
+                        continue;
+                    }
+                    crate::agy_accounts::AgyRotateOutcome::Rotated(_) => {
+                        return Err(ProviderError::AuthRequired { message });
+                    }
+                    crate::agy_accounts::AgyRotateOutcome::NoAlternate(err) => {
+                        return Err(err);
+                    }
+                }
+            }
+            Err(other) => return Err(other),
         }
     }
 }
@@ -2494,5 +2604,149 @@ mod tests {
         assert_eq!(user_parts.len(), 2, "adjacent harness note + queued user text merge into separate user turn");
         assert!(user_parts[0]["text"].as_str().unwrap().contains("run_code [#68896]"));
         assert_eq!(user_parts[1]["text"], "also check tests");
+    }
+
+    #[tokio::test]
+    async fn agy_multi_account_rotates_on_429_and_401_and_passes_slot_header() {
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll};
+
+        struct BytesOnce(Option<bytes::Bytes>);
+        impl futures_core::Stream for BytesOnce {
+            type Item = Result<bytes::Bytes, ProviderError>;
+            fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(self.0.take().map(Ok))
+            }
+        }
+
+        struct ScriptedTransport {
+            seen_slots: Arc<Mutex<Vec<Option<String>>>>,
+            responses: Mutex<VecDeque<Result<crate::stream::HttpSseResponse, HttpTransportError>>>,
+        }
+
+        impl HttpTransport for ScriptedTransport {
+            fn post_sse(
+                &self,
+                request: HttpRequestSpec,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+                let slot = request
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-harness-agy-account"))
+                    .map(|(_, v)| v.clone());
+                self.seen_slots.lock().unwrap().push(slot);
+                let next = self.responses.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { next })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "harness-agy-rot-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(
+            root.clone(),
+            None,
+        ));
+        for (i, email) in ["a@team.test", "b@team.test", "c@team.test"].iter().enumerate() {
+            let stg = root.join(format!("_staging-seed-{i}"));
+            let cli = stg.join("antigravity-cli");
+            std::fs::create_dir_all(&cli).unwrap();
+            std::fs::write(stg.join("antigravity-unified-session"), "").unwrap();
+            std::fs::write(
+                cli.join("antigravity-oauth-token-unified"),
+                serde_json::to_string(&json!({
+                    "token": { "access_token": format!("tok-{i}"), "refresh_token": format!("rt-{i}") },
+                    "id_token_email": email
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            accounts
+                .commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000)
+                .unwrap();
+        }
+        let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
+        let key_b = crate::agy_accounts::account_key_for_email("b@team.test");
+        let key_c = crate::agy_accounts::account_key_for_email("c@team.test");
+        accounts.switch_account(&key_a).unwrap();
+
+        let status_before = accounts.status();
+        let slot_of = |key: &str| -> String {
+            status_before["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["key"] == key)
+                .unwrap()["slot"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let slot_a = slot_of(&key_a);
+        let slot_b = slot_of(&key_b);
+        let slot_c = slot_of(&key_c);
+
+        let sse_ok: &'static [u8] = br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok-from-c"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}}
+
+"#;
+        let ok_stream: crate::ByteChunkStream = Box::pin(BytesOnce(Some(bytes::Bytes::from_static(sse_ok))));
+        let seen_slots = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(ScriptedTransport {
+            seen_slots: Arc::clone(&seen_slots),
+            responses: Mutex::new(VecDeque::from([
+                Err(HttpTransportError::Status(HttpStatusFailure {
+                    status: 429,
+                    body: r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You've reached your quota limit. Resets in 1h30m."}}"#.to_owned(),
+                    retry_after_ms: None,
+                })),
+                Err(HttpTransportError::Status(HttpStatusFailure {
+                    status: 401,
+                    body: r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"AGY account authentication required"}}"#.to_owned(),
+                    retry_after_ms: None,
+                })),
+                Ok(crate::stream::HttpSseResponse {
+                    status: 200,
+                    stream: ok_stream,
+                }),
+            ])),
+        });
+
+        let provider = GeminiNativeProvider::with_transport(
+            GeminiNativeConfig::agy_gateway(),
+            transport,
+        )
+        .with_agy_accounts(Arc::clone(&accounts));
+
+        let req = sample_prepared(
+            "gemini-4-neon",
+            ThinkingLevel::High,
+            vec![sample_message("u1", 1, Role::User, vec![Block::Text { text: "hi".into() }], vec![])],
+            json!([]),
+        );
+        let wire = provider.prepare(req).unwrap();
+        let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+        let mut text = String::new();
+        while let Some(ev) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            if let Ok(ModelEvent::TextDelta { text: delta }) = ev {
+                text.push_str(&delta);
+            }
+        }
+        assert_eq!(text, "ok-from-c");
+        assert_eq!(
+            *seen_slots.lock().unwrap(),
+            vec![Some(slot_a), Some(slot_b), Some(slot_c)]
+        );
+        let status_after = accounts.status();
+        assert_eq!(status_after["active"], key_c);
+        let accs = status_after["accounts"].as_array().unwrap();
+        assert!(accs.iter().find(|a| a["key"] == key_a).unwrap()["cooldown_until"].as_i64().is_some());
+        assert_eq!(accs.iter().find(|a| a["key"] == key_b).unwrap()["needs_login"], true);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

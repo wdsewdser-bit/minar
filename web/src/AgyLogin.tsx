@@ -1,0 +1,261 @@
+import { visibleTimer } from "./visibility.ts";
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { agyAuthorizationUrl, type AgyAccount } from "./agyCore.ts";
+
+export type AgyAction = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
+  const [busy, setBusy] = createSignal(false);
+  const [loaded, setLoaded] = createSignal(false);
+  const [accounts, setAccounts] = createSignal<AgyAccount[]>([]);
+  const [autoRotate, setAutoRotate] = createSignal(true);
+  const [loginState, setLoginState] = createSignal("idle");
+  const [url, setUrl] = createSignal("");
+  const [browserOpenedByCli, setBrowserOpenedByCli] = createSignal(false);
+  const [manualCode, setManualCode] = createSignal("");
+  const [notice, setNotice] = createSignal("");
+  let stopPoll: (() => void) | undefined;
+
+  const isPending = () => loginState() === "pending_browser" || loginState() === "pending_manual";
+
+  const apply = (value: Record<string, unknown>) => {
+    setAccounts(Array.isArray(value.accounts) ? (value.accounts as AgyAccount[]) : []);
+    if (typeof value.auto_rotate === "boolean") setAutoRotate(value.auto_rotate);
+    const nextState = typeof value.login_state === "string" ? value.login_state : "idle";
+    setLoginState(nextState);
+    setBrowserOpenedByCli(value.browser_opened_by_cli === true);
+    if (typeof value.authorization_url === "string" && value.authorization_url) {
+      try {
+        setUrl(agyAuthorizationUrl(value.authorization_url));
+      } catch {
+        setUrl("");
+      }
+    } else if (nextState !== "pending_browser" && nextState !== "pending_manual") {
+      setUrl("");
+    }
+    if (nextState === "complete") {
+      setManualCode("");
+      setNotice("AGY 账号已添加到本地隔离目录。");
+    } else if (nextState.startsWith("failed:")) {
+      setNotice(nextState.slice("failed:".length).trim() || "AGY 登录失败");
+    }
+  };
+
+  const stopPolling = () => {
+    stopPoll?.();
+    stopPoll = undefined;
+  };
+
+  const poll = () => {
+    stopPolling();
+    stopPoll = visibleTimer(() => {
+      void props.action("agy.status").then((v) => {
+        apply(v);
+        const st = typeof v.login_state === "string" ? v.login_state : "idle";
+        if (st !== "pending_browser" && st !== "pending_manual") stopPolling();
+      }).catch(() => {});
+    }, 2000);
+  };
+
+  const refresh = async () => {
+    if (!props.canManage) return;
+    try {
+      const value = await props.action("agy.status");
+      apply(value);
+      setLoaded(true);
+      const st = typeof value.login_state === "string" ? value.login_state : "idle";
+      if (st === "pending_browser" || st === "pending_manual") poll();
+    } catch {
+      setLoaded(false);
+    }
+  };
+
+  createEffect(() => {
+    if (props.canManage) void refresh();
+  });
+  onCleanup(stopPolling);
+
+  const run = async (
+    kind: "browser" | "manual" | "submit" | "cancel" | "switch" | "delete" | "auto_rotate",
+    arg?: string | boolean,
+  ) => {
+    setBusy(true);
+    setNotice("");
+    try {
+      if (kind === "browser") {
+        const res = await props.action("agy.add", { method: "browser" });
+        apply(res);
+        setNotice("已启动 AGY 浏览器登录，请在弹出的 Google 登录页完成授权。");
+        poll();
+      } else if (kind === "manual") {
+        const res = await props.action("agy.add", { method: "manual" });
+        apply(res);
+        setManualCode("");
+        setNotice("请打开下方 Google 授权页完成登录，并将回调授权码粘贴到输入框提交。");
+        poll();
+      } else if (kind === "submit") {
+        const code = manualCode().trim();
+        if (!code) {
+          setNotice("请先粘贴回调授权码或完整回调 URL。");
+          return;
+        }
+        const res = await props.action("agy.submit_code", { code });
+        apply(res);
+        setNotice("已提交授权码，正在等待 AGY 完成凭据落盘…");
+        poll();
+      } else if (kind === "cancel") {
+        stopPolling();
+        const res = await props.action("agy.cancel_login");
+        apply(res);
+        setManualCode("");
+        setNotice("已取消当前 AGY 登录。");
+      } else if (kind === "switch" && typeof arg === "string") {
+        apply(await props.action("agy.switch", { key: arg }));
+      } else if (kind === "delete" && typeof arg === "string") {
+        apply(await props.action("agy.delete", { key: arg }));
+      } else if (kind === "auto_rotate" && typeof arg === "boolean") {
+        apply(await props.action("agy.set_auto_rotate", { enabled: arg }));
+      }
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section class="settings-section" aria-label="AGY 账号池">
+      <h3>AGY 账号池（agy_gateway）</h3>
+      <p class="row-d">
+        每个账号独立隔离在 ~/.harness/agy-accounts/ 下，按 --gemini_dir 切换而不改动 Windows 凭据管理器。未添加任何账号时沿用本机全局 agy 登录。
+      </p>
+      <Show when={notice()}><p class="status-note">{notice()}</p></Show>
+      <Show when={!props.canManage}>
+        <p class="row-d">需要管理权限才能管理 AGY 账号。</p>
+      </Show>
+      <Show when={props.canManage && loaded()}>
+        <div class="row">
+          <div class="row-l">
+            <div>已配置 {accounts().length} 个 AGY 账号</div>
+            <div class="row-d">
+              {accounts().length === 0
+                ? "当前使用全局默认 agy 凭据；点击下方按钮用浏览器逐个登录即可开启多号轮换。"
+                : "429 配额耗尽或 401 失效时自动无缝切换到下一个可用账号（保留全部会话历史）。"}
+            </div>
+          </div>
+          <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => void refresh()}>刷新</button>
+        </div>
+
+        <label class="row">
+          <div class="row-l">
+            <div>自动轮换账号</div>
+            <div class="row-d">遇到 429 限额或 401 失效时，自动标记当前账号冷却并透明切换到下一个可用 AGY 账号。</div>
+          </div>
+          <input
+            type="checkbox"
+            checked={autoRotate()}
+            disabled={busy()}
+            onChange={(e) => void run("auto_rotate", e.currentTarget.checked)}
+          />
+        </label>
+
+        <For each={accounts()}>{(account, i) => (
+          <div class="row">
+            <div class="row-l">
+              <div>
+                {account.email || `账号 ${i() + 1}`}
+                {account.active ? " · 当前使用" : ""}
+              </div>
+              <div class="row-d mono">槽位：{account.slot}</div>
+              <Show when={account.needs_login}>
+                <div class="row-d">此账号凭据已失效，需要重新登录，暂不作为自动轮换目标。</div>
+              </Show>
+              <Show when={account.cooldown_until}>{(until) => (
+                <div class="row-d">
+                  冷却至 {new Date(until()).toLocaleString()}{account.cooldown_estimated ? "（本地估计）" : ""}
+                </div>
+              )}</Show>
+              <Show when={account.last_error}>{(err) => (
+                <div class="row-d">最近错误：{err()}</div>
+              )}</Show>
+            </div>
+            <div class="settings-actions">
+              <button
+                type="button"
+                class="btn-secondary btn-sm"
+                disabled={busy() || (account.active && !account.cooldown_until && !account.needs_login)}
+                onClick={() => void run("switch", account.key)}
+              >
+                切换
+              </button>
+              <button
+                type="button"
+                class="btn-ghost btn-sm"
+                disabled={busy()}
+                onClick={() => {
+                  if (window.confirm(`删除 AGY 账号 ${account.email || account.slot}？`)) {
+                    void run("delete", account.key);
+                  }
+                }}
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        )}</For>
+
+        <div class="row">
+          <div class="row-l">
+            <div>添加 / 重登账号</div>
+            <div class="row-d">
+              本机点「用浏览器添加账号」会直接唤起系统浏览器进行 Google 授权；远程/无头终端可使用手动粘贴码模式。同一邮箱重登会自动覆盖更新。
+            </div>
+          </div>
+          <div class="settings-actions">
+            <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("browser")}>
+              用浏览器添加账号
+            </button>
+            <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void run("manual")}>
+              手动粘贴码添加（远程）
+            </button>
+            <Show when={isPending()}>
+              <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => void run("cancel")}>
+                取消登录
+              </button>
+            </Show>
+          </div>
+        </div>
+
+        <Show when={url()}>
+          <p>
+            <a href={url()} target="_blank" rel="noopener noreferrer">
+              {browserOpenedByCli() ? "打开 Google 授权页（浏览器未自动弹出时点此）" : "打开 Google 授权页"}
+            </a>
+          </p>
+        </Show>
+
+        <Show when={loginState() === "pending_manual"}>
+          <div class="row">
+            <div class="row-l">
+              <div>粘贴回调授权码</div>
+              <div class="row-d">在授权页完成登录后，把页面给出的授权码或完整回调 URL 粘贴到这里。</div>
+            </div>
+            <div class="settings-actions">
+              <input
+                type="text"
+                class="input-sm"
+                placeholder="粘贴授权码或回调 URL"
+                value={manualCode()}
+                onInput={(e) => setManualCode(e.currentTarget.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") void run("submit"); }}
+              />
+              <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("submit")}>
+                提交授权码
+              </button>
+            </div>
+          </div>
+        </Show>
+      </Show>
+    </section>
+  );
+}

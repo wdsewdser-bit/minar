@@ -42,6 +42,7 @@ impl ProviderRegistry {
         crate::provider_catalog::register_secret_source(&catalog, &decision);
         Self {
             chatgpt: Default::default(),
+            agy_accounts: Default::default(),
             catalog,
             decision,
             cache_keepalive: Default::default(),
@@ -124,7 +125,8 @@ impl ProviderRegistry {
             .lock()
             .expect("agy_gateway_config")
             .clone();
-        let mut provider = harness_providers::GeminiNativeProvider::new(cfg);
+        let mut provider = harness_providers::GeminiNativeProvider::new(cfg)
+            .with_agy_accounts(Arc::clone(&self.agy_accounts));
         if let Some(sidecar) = &self.agy_gateway_sidecar {
             provider = provider.with_agy_gateway_sidecar(Arc::clone(sidecar));
         }

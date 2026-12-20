@@ -231,6 +231,7 @@ struct RegisteredProvider {
 
 pub struct ProviderRegistry {
     pub(crate) chatgpt: Arc<harness_providers::chatgpt::session::ChatGptSession>,
+    pub(crate) agy_accounts: Arc<harness_providers::agy_accounts::AgyAccountSession>,
     pub(crate) catalog: Arc<crate::provider_catalog::Catalog>,
     pub(crate) decision: Arc<harness_providers::decision::DecisionBackend>,
     pub(crate) cache_keepalive: Arc<crate::cache_keepalive::State>,

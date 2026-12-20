@@ -13,6 +13,125 @@ pub fn parse_quota_reset_time(value: &str) -> Option<i64> {
         .map(|at| at.timestamp_millis())
 }
 
+/// Parse Go/Google duration strings like "2h30m15s", "45m", "9000s", "39.5s", "500ms", "1d 2h 15m".
+pub fn parse_duration_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '.' | ',' | ';' | ')' | ']'));
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms: f64 = 0.0;
+    let mut matched_any = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let num_start = i;
+        let mut seen_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (!seen_dot && bytes[i] == b'.')) {
+            if bytes[i] == b'.' {
+                seen_dot = true;
+            }
+            i += 1;
+        }
+        if i == num_start {
+            break;
+        }
+        let value: f64 = trimmed[num_start..i].parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = trimmed[unit_start..i].to_ascii_lowercase();
+        let mult_ms: f64 = match unit.as_str() {
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+            "d" | "day" | "days" => 86_400_000.0,
+            _ => return if matched_any { None } else { None },
+        };
+        total_ms += value * mult_ms;
+        matched_any = true;
+    }
+    if !matched_any || total_ms <= 0.0 || !total_ms.is_finite() || total_ms > (i64::MAX / 2) as f64 {
+        return None;
+    }
+    Some(total_ms.ceil() as i64)
+}
+
+fn extract_leading_duration_ms(tail: &str) -> Option<i64> {
+    let s = tail.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\''));
+    if s.is_empty() {
+        return None;
+    }
+    // Consume contiguous "<number><unit>" tokens (allowing spaces between tokens, stopping at non-unit words).
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut last_valid_end = 0usize;
+    while i < bytes.len() {
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || !bytes[j].is_ascii_digit() {
+            break;
+        }
+        let num_start = j;
+        let mut seen_dot = false;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || (!seen_dot && bytes[j] == b'.')) {
+            if bytes[j] == b'.' {
+                seen_dot = true;
+            }
+            j += 1;
+        }
+        if j == num_start {
+            break;
+        }
+        let after_num = j;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let unit_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if unit_start == j {
+            break;
+        }
+        let unit = s[unit_start..j].to_ascii_lowercase();
+        let valid_unit = matches!(
+            unit.as_str(),
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds"
+                | "s" | "sec" | "secs" | "second" | "seconds"
+                | "m" | "min" | "mins" | "minute" | "minutes"
+                | "h" | "hr" | "hrs" | "hour" | "hours"
+                | "d" | "day" | "days"
+        );
+        if !valid_unit {
+            // Undo whitespace if there was a trailing word after a valid unit.
+            let _ = after_num;
+            break;
+        }
+        last_valid_end = j;
+        i = j;
+    }
+    if last_valid_end == 0 {
+        return None;
+    }
+    parse_duration_ms(&s[..last_valid_end])
+}
+
 pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
     let future = |at: i64| at > now;
     if let Some(obj) = message.find('{').and_then(|start| {
@@ -22,7 +141,7 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
             .ok()
     }) {
         let fields = obj.get("error").unwrap_or(&obj);
-        let absolute = ["resets_at", "reset_at", "resetsAt"]
+        let absolute = ["resets_at", "reset_at", "resetsAt", "quotaResetTimeStamp"]
             .iter()
             .find_map(|key| {
                 let value = &fields[*key];
@@ -43,6 +162,30 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
         {
             return Some(after);
         }
+        // Google / AGY RPC error details: metadata.quotaResetTimeStamp / quotaResetDelay / retryDelay.
+        if let Some(details) = fields.get("details").and_then(Value::as_array) {
+            for detail in details {
+                if let Some(meta) = detail.get("metadata") {
+                    if let Some(at) = meta["quotaResetTimeStamp"]
+                        .as_str()
+                        .and_then(parse_quota_reset_time)
+                        .filter(|at| future(*at))
+                    {
+                        return Some(at);
+                    }
+                    if let Some(ms) = meta["quotaResetDelay"].as_str().and_then(parse_duration_ms) {
+                        if let Some(at) = now.checked_add(ms).filter(|at| future(*at)) {
+                            return Some(at);
+                        }
+                    }
+                }
+                if let Some(ms) = detail["retryDelay"].as_str().and_then(parse_duration_ms) {
+                    if let Some(at) = now.checked_add(ms).filter(|at| future(*at)) {
+                        return Some(at);
+                    }
+                }
+            }
+        }
     }
     // AGY's reset_time field and some Claude CLI errors carry an ISO time.
     for word in message.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
@@ -52,8 +195,19 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
             return Some(at);
         }
     }
-    // Claude CLI also uses e.g. "resets 4:20am (Asia/Singapore)".
+    // AGY / Gemini relative duration messages: "Resets in 2h30m.", "quota will reset after 45m", "quotaResetDelay: 1h5m".
     let lower = message.to_ascii_lowercase();
+    for marker in ["resets in ", "reset in ", "reset after ", "resets after ", "quotaresetdelay"] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = &message[pos + marker.len()..];
+            if let Some(ms) = extract_leading_duration_ms(tail) {
+                if let Some(at) = now.checked_add(ms).filter(|at| future(*at)) {
+                    return Some(at);
+                }
+            }
+        }
+    }
+    // Claude CLI also uses e.g. "resets 4:20am (Asia/Singapore)".
     let start = lower.find("resets")? + "resets".len();
     let tail = message[start..].trim_start();
     let tail = tail.strip_prefix("at ").unwrap_or(tail);
@@ -140,5 +294,37 @@ mod tests {
             Some(t("2026-11-16T22:00:00Z"))
         );
         assert_eq!(quota_reset_from_message("429 resets 4:20am", 0), None);
+    }
+
+    #[test]
+    fn parses_agy_google_durations_and_details() {
+        let t = |s| parse_quota_reset_time(s).unwrap();
+        assert_eq!(parse_duration_ms("2h30m15s"), Some((2 * 3600 + 30 * 60 + 15) * 1000));
+        assert_eq!(parse_duration_ms("9000s"), Some(9_000_000));
+        assert_eq!(parse_duration_ms("39.5s"), Some(39_500));
+        assert_eq!(parse_duration_ms("2h 15m"), Some((2 * 3600 + 15 * 60) * 1000));
+        assert_eq!(parse_duration_ms("0s"), None);
+        assert_eq!(parse_duration_ms("nonsense"), None);
+
+        let body = r#"HTTP 429 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h30m0s"}}]}}"#;
+        assert_eq!(quota_reset_from_message(body, 1_000), Some(1_000 + (2 * 3600 + 30 * 60) * 1000));
+
+        let body_ts = r#"{"error":{"code":429,"details":[{"metadata":{"quotaResetTimeStamp":"2026-12-20T10:00:00Z"}}]}}"#;
+        assert_eq!(
+            quota_reset_from_message(body_ts, t("2026-12-20T08:00:00Z")),
+            Some(t("2026-12-20T10:00:00Z"))
+        );
+
+        let body_retry = r#"{"error":{"code":429,"details":[{"retryDelay":"120s"}]}}"#;
+        assert_eq!(quota_reset_from_message(body_retry, 5_000), Some(125_000));
+
+        assert_eq!(
+            quota_reset_from_message("You have exhausted your capacity. Your quota will reset after 45m.", 10_000),
+            Some(10_000 + 45 * 60 * 1000)
+        );
+        assert_eq!(
+            quota_reset_from_message("You've reached your quota limit. Resets in 2h 15m.", 10_000),
+            Some(10_000 + (2 * 3600 + 15 * 60) * 1000)
+        );
     }
 }

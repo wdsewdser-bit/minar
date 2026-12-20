@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { AgyLogin, type AgyAction } from "../AgyLogin.tsx";
 import { ChatGptLogin, type ChatGptAction } from "../ChatGptLogin.tsx";
 import { ClaudeChannelSettings, type createChannelDraft } from "../ClaudeChannelSettings.tsx";
 import { ProvidersSection } from "../Providers.tsx";
@@ -10,6 +11,7 @@ import type { ProviderDeleteResult } from "../types.ts";
 export function ProvidersSettingsSection(props: {
   providers: ProviderStatus[];
   chatgptAction?: ChatGptAction;
+  agyAction?: AgyAction;
   fields: ReturnType<typeof createFieldDrafts>;
   channel: ReturnType<typeof createChannelDraft>;
   hasClaudeChannel: boolean;
@@ -28,6 +30,13 @@ export function ProvidersSettingsSection(props: {
         {(action) => (
           <section class="sv2-card sv2-card-embed">
             <ChatGptLogin fields={props.fields} saving={props.saving} action={action()} canManage={props.canManage} />
+          </section>
+        )}
+      </Show>
+      <Show when={props.agyAction}>
+        {(action) => (
+          <section class="sv2-card sv2-card-embed">
+            <AgyLogin action={action()} canManage={props.canManage} />
           </section>
         )}
       </Show>

@@ -272,6 +272,14 @@ fn launch(port: u16) -> Result<ManagedChild, String> {
             command.env("AGY_GW_STATE", Path::new(&home).join(".harness").join("agy-gateway"));
         }
     }
+    if std::env::var_os("AGY_GW_ACCOUNTS_ROOT").is_none() {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            command.env(
+                "AGY_GW_ACCOUNTS_ROOT",
+                Path::new(&home).join(".harness").join("agy-accounts"),
+            );
+        }
+    }
     if std::env::var_os("AGY_GW_BIN").is_none() {
         command.env("AGY_GW_BIN", crate::agy_bridge::resolve_agy_bin(None));
     }

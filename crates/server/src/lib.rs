@@ -9,6 +9,7 @@ pub use harness_server_core::{
 };
 pub use harness_server_export::{prefetch_outcome, replay};
 
+mod agy_accounts;
 mod chatgpt;
 mod codex_companion;
 mod usage;

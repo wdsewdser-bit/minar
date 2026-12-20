@@ -2,6 +2,7 @@ import http from 'node:http'
 import net from 'node:net'
 import tls from 'node:tls'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import zlib from 'node:zlib'
@@ -18,11 +19,14 @@ import {
   parseIdleTimeoutMs,
   isCachedBinaryFresh,
   resolveDefaultAgyBin,
+  resolveAccountGeminiDir,
+  isAgyAuthFailureStderr,
 } from './protocol.mjs'
 
 const env=process.env, root=import.meta.dirname
 const managed=process.argv.includes('--harness-managed')
 const state=path.resolve(env.AGY_GW_STATE??path.join(root,'.runtime'))
+const accountsRoot=path.resolve(env.AGY_GW_ACCOUNTS_ROOT??path.join(os.homedir(),'.harness','agy-accounts'))
 fs.mkdirSync(state,{recursive:true})
 const idleTimeoutMs=parseIdleTimeoutMs(env.AGY_GW_IDLE_TIMEOUT_MS)
 const log=(id,route,detail)=>console.log(JSON.stringify({time:new Date().toISOString(),id,route,...detail}))
@@ -57,7 +61,7 @@ function send(res,status,obj) {
   if(!res.headersSent)res.writeHead(status,{'content-type':'application/json; charset=utf-8'})
   res.end(JSON.stringify(obj))
 }
-const errObj=(status,code,message)=>({error:{code:status,message,status:status===400?'INVALID_ARGUMENT':status===429?'RESOURCE_EXHAUSTED':status===404?'NOT_FOUND':'UNAVAILABLE',details:[{'@type':'type.googleapis.com/google.rpc.ErrorInfo',reason:code,domain:'harness.agy-gateway'}]}})
+const errObj=(status,code,message)=>({error:{code:status,message,status:status===400?'INVALID_ARGUMENT':status===401?'UNAUTHENTICATED':status===403?'PERMISSION_DENIED':status===429?'RESOURCE_EXHAUSTED':status===404?'NOT_FOUND':'UNAVAILABLE',details:[{'@type':'type.googleapis.com/google.rpc.ErrorInfo',reason:code,domain:'harness.agy-gateway'}]}})
 function fail(job,status,code,message) {
   if(job.cancelled||job.res.destroyed)return
   log(job.ref,'error',{code,status,model:job.model})
@@ -174,7 +178,10 @@ const service=http.createServer(async(req,res)=>{
     replaceRequest({},body)
     if(jobs.size>=4||stopping||res.destroyed){if(res.destroyed)return;throw new GatewayError('BUSY',429,'Gateway is busy')}
     const model=cliModel(m[1],body.generationConfig)
-    Object.assign(job,{model,body,stream:m[2]==='streamGenerateContent'})
+    const rawSlot=Array.isArray(req.headers['x-harness-agy-account'])?req.headers['x-harness-agy-account'][0]:req.headers['x-harness-agy-account']
+    const accountDir=resolveAccountGeminiDir(accountsRoot,rawSlot)
+    const accountSlot=accountDir?String(rawSlot).trim():null
+    Object.assign(job,{model,body,stream:m[2]==='streamGenerateContent',accountSlot})
     jobs.set(ref,job)
     bindAbort(res,job,kill)
     const idle=bindIdleTimeout(res,job,idleTimeoutMs,()=>{
@@ -183,18 +190,35 @@ const service=http.createServer(async(req,res)=>{
       fail(job,504,'AGY_TIMEOUT','No completed Gemini response before idle deadline')
     })
     job.touch=idle.reset
-    res.once('close',()=>{idle.clear();jobs.delete(ref);if(job.cancelled&&!job.timedOut)log(ref,'error',{code:'CLIENT_DISCONNECTED',model})})
+    res.once('close',()=>{idle.clear();jobs.delete(ref);if(job.cancelled&&!job.timedOut)log(ref,'error',{code:'CLIENT_DISCONNECTED',model,account:accountSlot})})
     res.once('finish',()=>{idle.clear();setTimeout(()=>kill(job.child),12000).unref()})
     const proxyUrl='http://'+ref+':x@'+HOST+':'+proxyPort
-    const child=track(spawn(agy,['--print=HARNESS-GATEWAY-'+ref,'--model',model,'--output-format','stream-json'],{
-      cwd:state,env:{...plainEnv,HTTPS_PROXY:proxyUrl,HTTP_PROXY:proxyUrl,NO_PROXY:'127.0.0.1,localhost,::1'},windowsHide:true,stdio:'ignore',
+    const agyArgs=accountDir
+      ?['--gemini_dir='+accountDir,'--print=HARNESS-GATEWAY-'+ref,'--model',model,'--output-format','stream-json']
+      :['--print=HARNESS-GATEWAY-'+ref,'--model',model,'--output-format','stream-json']
+    const childEnv={
+      ...plainEnv,
+      ...(accountDir?{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:'1'}:{}),
+      HTTPS_PROXY:proxyUrl,HTTP_PROXY:proxyUrl,NO_PROXY:'127.0.0.1,localhost,::1',
+    }
+    const child=track(spawn(agy,agyArgs,{
+      cwd:state,env:childEnv,windowsHide:true,stdio:['ignore','ignore','pipe'],
     }))
     job.child=child
-    child.once('spawn',()=>log(ref,'gateway',{event:'agy_spawn',pid:child.pid,model}))
+    let stderrBuf=''
+    child.stderr?.on('data',chunk=>{
+      if(stderrBuf.length<4096)stderrBuf+=chunk.toString('utf8').slice(0,4096-stderrBuf.length)
+      if(!job.used&&!job.authFailed&&!job.cancelled&&!job.timedOut&&isAgyAuthFailureStderr(stderrBuf)){
+        job.authFailed=true
+        kill(child)
+        fail(job,401,'AGY_AUTH_REQUIRED','AGY account authentication required; please re-login')
+      }
+    })
+    child.once('spawn',()=>log(ref,'gateway',{event:'agy_spawn',pid:child.pid,model,account:accountSlot}))
     child.once('error',()=>{if(!job.cancelled&&!job.timedOut)fail(job,502,'AGY_SPAWN_FAILED','Could not start agy')})
     child.once('close',()=>{
-      log(ref,job.cancelled?'error':'gateway',{event:'agy_exit',pid:child.pid,model})
-      if(!job.used&&!job.cancelled&&!job.timedOut&&!res.writableEnded)fail(job,502,'AGY_NO_REQUEST','agy exited before sending a generation request')
+      log(ref,job.cancelled?'error':'gateway',{event:'agy_exit',pid:child.pid,model,account:accountSlot})
+      if(!job.used&&!job.authFailed&&!job.cancelled&&!job.timedOut&&!res.writableEnded)fail(job,502,'AGY_NO_REQUEST','agy exited before sending a generation request')
     })
   }catch(e){fail(job,e.status??500,e.code??'INTERNAL',e instanceof GatewayError?e.message:'Gateway request failed')}
 })

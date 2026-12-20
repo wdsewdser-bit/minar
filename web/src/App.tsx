@@ -1309,6 +1309,7 @@ export function App() {
                     if (["chatgpt.import", "chatgpt.switch", "chatgpt.delete"].includes(method) || (refreshOnComplete && value.login_state === "complete")) await bootstrap.refreshProviders();
                     return value;
                   }}
+                  agyAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
                   onRecheck={async (id) => { await client.call("provider.check", { provider_id: id }); await bootstrap.refreshProviders(); }}
                   onSaveProvider={async (provider) => {
                     await client.call("provider.save", { provider });

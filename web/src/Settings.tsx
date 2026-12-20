@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createResource, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import type { AgyAction } from "./AgyLogin.tsx";
 import type { ChatGptAction } from "./ChatGptLogin.tsx";
 import { createChannelDraft, type ClaudeChannel } from "./ClaudeChannelSettings.tsx";
 import { createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
@@ -190,6 +191,7 @@ export interface SettingsProps {
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
   chatgptAction?: ChatGptAction;
+  agyAction?: AgyAction;
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
@@ -970,6 +972,7 @@ export function Settings(props: SettingsProps) {
               <ProvidersSettingsSection
                 providers={props.providers}
                 chatgptAction={props.chatgptAction}
+                agyAction={props.agyAction}
                 fields={fields}
                 channel={channel}
                 hasClaudeChannel={Boolean(props.loadClaudeChannel && props.saveClaudeChannel)}

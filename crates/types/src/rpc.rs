@@ -219,6 +219,13 @@ rpc_methods! {
     ChatGptSetAutoRotate => "chatgpt.set_auto_rotate",
     ChatGptSetFastMode => "chatgpt.set_fast_mode",
     ChatGptDelete => "chatgpt.delete",
+    AgyStatus => "agy.status",
+    AgyAdd => "agy.add",
+    AgySubmitCode => "agy.submit_code",
+    AgyCancelLogin => "agy.cancel_login",
+    AgySwitch => "agy.switch",
+    AgyDelete => "agy.delete",
+    AgySetAutoRotate => "agy.set_auto_rotate",
     DecisionGet => "decision.get",
     DecisionSet => "decision.set",
     /// 预热决策 API 连接池，无参数、立即返回 / Warm the decision pool; no params, returns at once.

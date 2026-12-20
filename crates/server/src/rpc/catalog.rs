@@ -11,6 +11,12 @@ const CHATGPT_STATUS: super::registry::Handler =
         None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     });
 
+const AGY_ACCOUNTS: super::registry::Handler =
+    handler!(async |server, device, method, params| match &server.runtime {
+        Some(rt) => rt.agy_accounts_command(device, method, params).await,
+        None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+    });
+
 pub(super) const ROUTES: &[Route] = &[
     Route::runtime(ChatGptStatus, Manage, CHATGPT_STATUS),
     Route::runtime(ChatGptLogin, Manage, CHATGPT_STATUS),
@@ -21,6 +27,13 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(ChatGptSetAutoRotate, Manage, CHATGPT_STATUS),
     Route::runtime(ChatGptSetFastMode, Manage, CHATGPT_STATUS),
     Route::runtime(ChatGptDelete, Manage, CHATGPT_STATUS),
+    Route::runtime(AgyStatus, Manage, AGY_ACCOUNTS),
+    Route::runtime(AgyAdd, Manage, AGY_ACCOUNTS),
+    Route::runtime(AgySubmitCode, Manage, AGY_ACCOUNTS),
+    Route::runtime(AgyCancelLogin, Manage, AGY_ACCOUNTS),
+    Route::runtime(AgySwitch, Manage, AGY_ACCOUNTS),
+    Route::runtime(AgyDelete, Manage, AGY_ACCOUNTS),
+    Route::runtime(AgySetAutoRotate, Manage, AGY_ACCOUNTS),
     Route::runtime(
         ProviderList,
         Read,

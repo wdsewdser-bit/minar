@@ -14,6 +14,8 @@ import {
   bindIdleTimeout,
   isCachedBinaryFresh,
   resolveDefaultAgyBin,
+  resolveAccountGeminiDir,
+  isAgyAuthFailureStderr,
 } from './protocol.mjs'
 
 test('replace agy defaults and recursively strip only $schema from tools',()=>{
@@ -215,4 +217,29 @@ test('resolveDefaultAgyBin scans Windows MSIX LocalCache and picks newest mtime'
   }finally{
     fs.rmSync(dir,{recursive:true,force:true})
   }
+})
+
+test('resolveAccountGeminiDir validates slot names and resolves inside accounts root',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'agy-gw-acc-'))
+  try{
+    const slotDir=path.join(root,'acc-1a2b3c4d')
+    fs.mkdirSync(slotDir)
+    assert.equal(resolveAccountGeminiDir(root,undefined),null)
+    assert.equal(resolveAccountGeminiDir(root,''),null)
+    assert.equal(resolveAccountGeminiDir(root,'  '),null)
+    assert.equal(resolveAccountGeminiDir(root,'acc-1a2b3c4d'),slotDir)
+    assert.throws(()=>resolveAccountGeminiDir(root,'../outside'),e=>e.code==='INVALID_ACCOUNT'&&e.status===400)
+    assert.throws(()=>resolveAccountGeminiDir(root,'a/b'),e=>e.code==='INVALID_ACCOUNT'&&e.status===400)
+    assert.throws(()=>resolveAccountGeminiDir(root,'a\\b'),e=>e.code==='INVALID_ACCOUNT'&&e.status===400)
+    assert.throws(()=>resolveAccountGeminiDir(root,'missing-slot'),e=>e.code==='ACCOUNT_NOT_FOUND'&&e.status===404)
+  }finally{
+    fs.rmSync(root,{recursive:true,force:true})
+  }
+})
+
+test('isAgyAuthFailureStderr detects unauthenticated CLI stderr',()=>{
+  assert.equal(isAgyAuthFailureStderr('Authentication required. Please visit the URL to log in:'),true)
+  assert.equal(isAgyAuthFailureStderr('Not signed in: sign in from the conversation'),true)
+  assert.equal(isAgyAuthFailureStderr('oauth2: invalid_grant'),true)
+  assert.equal(isAgyAuthFailureStderr('normal stderr warning'),false)
 })

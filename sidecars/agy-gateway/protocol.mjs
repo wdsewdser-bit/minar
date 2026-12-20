@@ -139,3 +139,28 @@ export function resolveDefaultAgyBin(env = process.env, platform = process.platf
   }
   return 'agy'
 }
+
+const ACCOUNT_SLOT_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/
+
+export function resolveAccountGeminiDir(accountsRoot, rawSlot, statSync = fs.statSync) {
+  if (rawSlot === undefined || rawSlot === null) return null
+  const slot = String(rawSlot).trim()
+  if (!slot) return null
+  if (!ACCOUNT_SLOT_RE.test(slot)) {
+    throw new GatewayError('INVALID_ACCOUNT', 400, 'Invalid AGY account slot')
+  }
+  const root = path.resolve(accountsRoot)
+  const dir = path.resolve(root, slot)
+  const rel = path.relative(root, dir)
+  if (!rel || rel !== slot || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new GatewayError('INVALID_ACCOUNT', 400, 'Invalid AGY account path')
+  }
+  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new GatewayError('ACCOUNT_NOT_FOUND', 404, 'AGY account directory not found')
+  }
+  return dir
+}
+
+export function isAgyAuthFailureStderr(text) {
+  return /Authentication required|Not signed in|invalid_grant|UNAUTHENTICATED/i.test(String(text ?? ''))
+}
