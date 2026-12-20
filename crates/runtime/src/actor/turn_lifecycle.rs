@@ -225,16 +225,22 @@ where
                     }
                     let steer = deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer);
                     let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id);
-                    // Anything queued behind this run, a job notice included, waits for its next tool boundary.
-                    let open_tool_calls = if boundary != InputBoundary::NextTurn { turn.input_control.enqueue(steer) } else { 0 };
+                    // Signal waiting/steer on input_control for all boundaries so native bridges
+                    // (including AGY CLI) can yield cleanly at tool boundaries and promote running tools on steer.
+                    let open_tool_calls = turn.input_control.enqueue(steer);
                     // A steer does not wait for the model. A native run is interrupted only while it has
-                    // no tool call open: open calls are detached by the fence and its batch hook ends the run.
+                    // no tool call open: open calls are detached by the fence and then end the run.
                     // A steer-policy notice (quota wrap-up) still waits for the native run's own boundary.
+                    let is_user_steer = steer && !turn.cancel.is_cancelled() && request.job_notification_meta.is_none();
                     let interrupt = steer && !turn.cancel.is_cancelled() && match boundary {
                         InputBoundary::Api => true,
-                        InputBoundary::ClaudeSdk => open_tool_calls == 0 && request.job_notification_meta.is_none(),
-                        InputBoundary::NextTurn => false,
+                        InputBoundary::ClaudeSdk | InputBoundary::NextTurn => {
+                            open_tool_calls == 0 && request.job_notification_meta.is_none()
+                        }
                     };
+                    if is_user_steer && boundary == InputBoundary::NextTurn {
+                        turn.end_reason = Some("user_steered".to_string());
+                    }
                     if interrupt {
                         turn.end_reason = Some("user_steered".to_string());
                         // In-flight tools get the fence, not the hard stop token.

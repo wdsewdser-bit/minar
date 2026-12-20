@@ -20,12 +20,25 @@ impl Default for TurnInputControl {
 
 /// One tool call of a native run, from its arrival at the host until its result is returned.
 #[derive(Debug)]
-pub struct OpenToolCall(Arc<TurnInputControl>);
+pub struct OpenToolCall(Option<Arc<TurnInputControl>>);
+
+impl OpenToolCall {
+    /// Releases this tool call and returns true when no open calls remain and the run was steered.
+    pub fn finish_and_check_steered(mut self) -> bool {
+        let Some(control) = self.0.take() else { return false; };
+        let mut open = control.fence.lock().expect("run admission fence");
+        *open = open.saturating_sub(1);
+        let state = control.state();
+        *open == 0 && state.steer && !state.hard_stopped
+    }
+}
 
 impl Drop for OpenToolCall {
     fn drop(&mut self) {
-        let mut open = self.0.fence.lock().expect("run admission fence");
-        *open = open.saturating_sub(1);
+        if let Some(control) = self.0.take() {
+            let mut open = control.fence.lock().expect("run admission fence");
+            *open = open.saturating_sub(1);
+        }
     }
 }
 
@@ -75,7 +88,7 @@ impl TurnInputControl {
         let state = self.state();
         if state.steer || state.hard_stopped { return None; }
         *open += 1;
-        Some(OpenToolCall(Arc::clone(self)))
+        Some(OpenToolCall(Some(Arc::clone(self))))
     }
     pub fn promote<T>(&self, promote: impl FnOnce() -> T) -> Option<T> {
         let _fence = self.fence.lock().expect("run admission fence");

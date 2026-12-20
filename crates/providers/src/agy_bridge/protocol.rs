@@ -135,7 +135,8 @@ pub struct AgyStreamParser {
     pub(crate) defer_sync_thinking_poll: bool,
     pub(super) scoped_usage: bool,
     pub(super) rate_limited_summary: Option<TokenUsage>,
-    interactive_usage_sum: Option<TokenUsage>,
+    step_usage_sum: Option<TokenUsage>,
+    seen_usage_steps: HashSet<u64>,
     raw_sample: String,
 }
 
@@ -166,7 +167,8 @@ impl AgyStreamParser {
             defer_sync_thinking_poll: false,
             scoped_usage: false,
             rate_limited_summary: None,
-            interactive_usage_sum: None,
+            step_usage_sum: None,
+            seen_usage_steps: HashSet::new(),
             raw_sample: String::new(),
         }
     }
@@ -365,9 +367,63 @@ impl AgyStreamParser {
         if self.scoped_usage {
             BackendEvent::AgyUsage { usage, turn_total }
         } else {
-            // Preserve the existing per-step and turn usage stream for main sessions.
+            // Preserve the existing turn-total usage stream for main sessions.
             BackendEvent::Model(ModelEvent::Usage { usage })
         }
+    }
+
+    fn emit_step_usage(
+        &mut self,
+        step_index: Option<u64>,
+        step_u: TokenUsage,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        if let Some(idx) = step_index {
+            if !self.seen_usage_steps.insert(idx) {
+                return;
+            }
+        }
+        let cumulative = match &mut self.step_usage_sum {
+            None => {
+                self.step_usage_sum = Some(step_u.clone());
+                step_u.clone()
+            }
+            Some(acc) => {
+                acc.input_tokens = acc.input_tokens.saturating_add(step_u.input_tokens);
+                acc.output_tokens = acc.output_tokens.saturating_add(step_u.output_tokens);
+                acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(step_u.cache_read_tokens);
+                acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(step_u.cache_write_tokens);
+                acc.reasoning_tokens = match (acc.reasoning_tokens, step_u.reasoning_tokens) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    (a, b) => a.or(b),
+                };
+                acc.clone()
+            }
+        };
+        if self.scoped_usage {
+            out.push(Ok(BackendEvent::AgyUsage {
+                usage: step_u,
+                turn_total: false,
+            }));
+            return;
+        }
+        // Per-request context snapshot must precede RequestCacheUsage and PartialUsage so
+        // terminal cumulative `result.usage` never overwrites true window occupancy.
+        let context_tokens = step_u.total_input_tokens();
+        if context_tokens > 0 {
+            out.push(Ok(BackendEvent::Model(ModelEvent::ContextSnapshot {
+                input_tokens: context_tokens,
+            })));
+        }
+        if context_tokens > 0 || step_u.cache_read_tokens > 0 || step_u.cache_write_tokens > 0 {
+            out.push(Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage {
+                cache_read_tokens: step_u.cache_read_tokens,
+                cache_write_tokens: step_u.cache_write_tokens,
+            })));
+        }
+        out.push(Ok(BackendEvent::Model(ModelEvent::PartialUsage {
+            usage: cumulative,
+        })));
     }
 
     fn emit_turn_success(
@@ -475,19 +531,7 @@ impl AgyStreamParser {
             || step.get("thinking_tokens").is_some()
         {
             let u = self.map_usage(step);
-            match &mut self.interactive_usage_sum {
-                None => self.interactive_usage_sum = Some(u.clone()),
-                Some(acc) => {
-                    acc.input_tokens = acc.input_tokens.saturating_add(u.input_tokens);
-                    acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
-                    acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(u.cache_read_tokens);
-                    acc.reasoning_tokens = match (acc.reasoning_tokens, u.reasoning_tokens) {
-                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                        (a, b) => a.or(b),
-                    };
-                }
-            }
-            out.push(Ok(BackendEvent::Model(ModelEvent::Usage { usage: u })));
+            self.emit_step_usage(step.get("step_index").and_then(Value::as_u64), u, &mut out);
         }
         out
     }
@@ -500,7 +544,7 @@ impl AgyStreamParser {
     ) -> Vec<Result<BackendEvent, ProviderError>> {
         let mut out = Vec::new();
         self.maybe_capture_conv(conv_id, &mut out);
-        let summary = self.interactive_usage_sum.take();
+        let summary = self.step_usage_sum.take();
         self.emit_turn_success(final_text, summary, false, &mut out);
         out
     }
@@ -546,9 +590,12 @@ impl AgyStreamParser {
                             if !self.defer_sync_thinking_poll {
                                 out.extend(self.poll_thinking());
                             }
-                            // 逐步 usage 仅用于实时显示；回合汇总在 `result` 处发出。
+                            // Per-step usage emits ContextSnapshot + RequestCacheUsage + PartialUsage;
+                            // the turn-total Usage is emitted once on `result`.
                             if let Some(u) = su.get("usage") {
-                                out.push(Ok(self.usage_event(self.map_usage(u), false)));
+                                let step_idx = su.get("step_index").and_then(Value::as_u64);
+                                let mapped = self.map_usage(u);
+                                self.emit_step_usage(step_idx, mapped, &mut out);
                             }
                         }
                     }

@@ -155,6 +155,24 @@ fn transcript_fixture_converts_to_provider_events_via_shared_parser() {
         .collect();
     assert_eq!(texts, "OK: 42");
 
+    let snapshots: Vec<u64> = ok_events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens }) => Some(*input_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots, vec![800, 1400], "each step emits single-request ContextSnapshot");
+
+    let partials: Vec<_> = ok_events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::Model(ModelEvent::PartialUsage { usage }) => Some(usage.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(partials.len(), 2, "2 cumulative PartialUsage checkpoints");
+
     let usages: Vec<_> = ok_events
         .iter()
         .filter_map(|e| match e {
@@ -162,7 +180,7 @@ fn transcript_fixture_converts_to_provider_events_via_shared_parser() {
             _ => None,
         })
         .collect();
-    assert_eq!(usages.len(), 3, "2 step usages + 1 turn summary usage");
+    assert_eq!(usages.len(), 1, "1 final turn summary Usage");
     let summary = usages.last().unwrap();
     assert_eq!(summary.input_tokens, 1500);
     assert_eq!(summary.cache_read_tokens, 700);

@@ -658,8 +658,34 @@ impl AgyMcpServer {
             .map(|reg| reg.activity.clone()).unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_bridge_turn(&self, session: &str, run: String, parent: &CancellationToken, native: CancellationToken) {
-        self.bind_bridge_turn(session, run, parent, native, None);
+        self.set_bridge_turn_with_control(session, run, parent, native, None);
+    }
+
+    pub(crate) fn set_bridge_turn_with_control(
+        &self,
+        session: &str,
+        run: String,
+        parent: &CancellationToken,
+        native: CancellationToken,
+        input_control: Option<Arc<harness_runtime::TurnInputControl>>,
+    ) {
+        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        if let Some(reg) = sessions.get_mut(session) {
+            let mut index = self.inner.token_index.lock().expect("token_index");
+            if let Some(old) = reg.scoped_token.take() { index.remove(&old); }
+            reg.completed = Default::default();
+            reg.hot_calls = Default::default();
+            reg.turn_cancel = Arc::new(Mutex::new(native));
+            reg.turn_jobs = Some(Arc::new(
+                jobs::TurnJobs::new(run, parent)
+                    .with_input_control(input_control)
+                    .with_keeper_bash(reg.keeper_bash_enabled),
+            ));
+            reg.window = None;
+            reg.api_window = None;
+        }
     }
 
     pub(crate) fn bind_bridge_turn(&self, session: &str, run: String, parent: &CancellationToken, native: CancellationToken,
@@ -812,11 +838,28 @@ async fn execute_mcp_tool(
     stable_id: Option<CallId>,
 ) -> McpHttpReply {
     // Counted while open, so a steer can tell a run that is only generating from one that is running tools.
-    let _open_call = match reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()) {
-        Some(control) => match control.open_tool_call() {
-            Some(open) => Some(open),
-            None => return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"}))),
-        },
+    // On non-scoped native bridges (AGY CLI), a queued user input also stops starting new tool calls cleanly.
+    let agy_native_boundary = reg.scoped_token.is_none() && !reg.is_subagent;
+    let open_call = match reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()) {
+        Some(control) => {
+            if agy_native_boundary {
+                let state = control.state();
+                if state.waiting && !state.steer && !state.hard_stopped {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": false,
+                            "is_error": true,
+                            "output": "QUEUED_USER_INPUT_WAITING: A newer user message is queued and waiting. Do not start additional tool calls; conclude your reply concisely now so the queued message can be delivered immediately."
+                        })),
+                    );
+                }
+            }
+            match control.open_tool_call() {
+                Some(open) => Some(open),
+                None => return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"}))),
+            }
+        }
         None => None,
     };
     let readonly = reg.tool_runner.readonly_tool_access();
@@ -933,17 +976,39 @@ async fn execute_mcp_tool(
         reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
         if exec_res.reported_stop().is_some() {
             if let Some(turn) = &reg.turn_jobs {
-                if let Some(control) = turn.input_control.as_ref().filter(|_| !reg.is_subagent) {
+                if let Some(control) = turn.input_control.as_ref().filter(|_| !reg.is_subagent && reg.scoped_token.is_some()) {
                     // The Claude SDK reads this after receiving the tool results and yields at the batch boundary.
                     control.enqueue(false);
                 } else {
-                    // Legacy bridges stop the provider step without cancelling the owning actor turn.
+                    // Legacy / AGY bridges stop the provider step without cancelling the owning actor turn.
                     turn.stop_provider_step();
                 }
             } else {
                 reg.turn_cancel.lock().expect("turn_cancel").cancel();
             }
         }
+    }
+    if agy_native_boundary {
+        if let Some(turn) = &reg.turn_jobs {
+            if let Some(control) = turn.input_control.as_ref() {
+                let state = control.state();
+                if state.waiting && !state.steer && !state.hard_stopped {
+                    content.push(json!({
+                        "type": "text",
+                        "text": "[Harness] A newer user message is queued and waiting. Do not start additional tool calls; conclude this turn briefly now so the queued message can be delivered immediately."
+                    }));
+                }
+            }
+        }
+        if let Some(open) = open_call {
+            if open.finish_and_check_steered() {
+                if let Some(turn) = &reg.turn_jobs {
+                    turn.stop_provider_step();
+                }
+            }
+        }
+    } else {
+        drop(open_call);
     }
 
     (

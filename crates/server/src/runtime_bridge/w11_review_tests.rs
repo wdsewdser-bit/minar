@@ -4283,3 +4283,148 @@ async fn hot_handoff_preserves_only_session_always_approval() {
     ).await;
     assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machine_agy_gateway_propagates_to_existing_sessions_and_step_one_boundary() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, Arc::clone(&mock));
+    let sid = create_agy_session(&f).await;
+
+    // Default: machine and session agy_gateway are both false.
+    assert!(!f.service.registry.session_agy_gateway_enabled(&sid));
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let img_blocks = vec![Block::Image {
+        blob: harness_types::BlobRef::from_bytes(b"png", "image/png"),
+        alt_text: None,
+    }];
+    assert_eq!(
+        crate::attachments::validate_model(&f.service, &handle, &sid, None, None, &img_blocks)
+            .await
+            .unwrap(),
+        "skipped"
+    );
+
+    // Enable agy_gateway globally at machine scope: existing session immediately inherits it.
+    f.service
+        .features_set(
+            &f.admin,
+            command(
+                "enable-machine-agy-gw",
+                json!({"scope":"machine","patch":{"agy_gateway":true}}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.service.registry.session_agy_gateway_enabled(&sid),
+        "existing session must inherit global machine agy_gateway=true"
+    );
+    assert_eq!(
+        crate::attachments::validate_model(&f.service, &handle, &sid, None, None, &img_blocks)
+            .await
+            .unwrap(),
+        "sent",
+        "images must be sent (not skipped) once global agy_gateway is enabled"
+    );
+
+    // Even before step 1 pins run_live_states, input_boundary must already be Api.
+    let backend = SessionBackend {
+        registry: Arc::clone(&f.service.registry),
+        session_id: sid.clone(),
+        provider: Mutex::new("agy".to_owned()),
+        api_child: None,
+    };
+    assert_eq!(
+        backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy"), &RunId::new("unpinned-step-1")),
+        harness_runtime::InputBoundary::Api
+    );
+
+    // Disabling agy_gateway globally clears existing sessions back to native.
+    f.service
+        .features_set(
+            &f.admin,
+            command(
+                "disable-machine-agy-gw",
+                json!({"scope":"machine","patch":{"agy_gateway":false}}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!f.service.registry.session_agy_gateway_enabled(&sid));
+    assert_eq!(
+        backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy"), &RunId::new("unpinned-step-2")),
+        harness_runtime::InputBoundary::NextTurn
+    );
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_multi_step_cumulative_usage_does_not_overwrite_context_snapshot_or_trigger_false_handoff() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    mock.push(
+        vec![
+            agy_init_line("conv-run5-repro"),
+            json!({
+                "event":"step_update",
+                "step_update":{
+                    "conversation_id":"conv-run5-repro",
+                    "step_index":1,
+                    "step_type":"agent_response",
+                    "state":"DONE",
+                    "usage":{"input_tokens":17427,"cache_read_tokens":0,"output_tokens":500}
+                }
+            }).to_string(),
+            json!({
+                "event":"step_update",
+                "step_update":{
+                    "conversation_id":"conv-run5-repro",
+                    "step_index":3,
+                    "step_type":"agent_response",
+                    "state":"DONE",
+                    "usage":{"input_tokens":9500,"cache_read_tokens":108331,"output_tokens":800}
+                }
+            }).to_string(),
+            json!({
+                "event":"result",
+                "result":{
+                    "conversation_id":"conv-run5-repro",
+                    "status":"SUCCESS",
+                    "response":"done",
+                    "usage":{"input_tokens":121915,"cache_read_tokens":994979,"output_tokens":26748}
+                }
+            }).to_string(),
+        ],
+        Duration::ZERO,
+    );
+    install_agy(&f.service.registry, Arc::clone(&mock));
+    let sid = create_agy_session(&f).await;
+    register_mcp(&f.service.registry, &sid);
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "agy-run5-ctx",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"go"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+
+    let ctx_events = f.events(&sid, "context.usage");
+    assert!(
+        ctx_events.iter().all(|e| e["context_tokens"].as_u64() != Some(1_116_894)),
+        "cumulative turn usage must never overwrite context.usage: {ctx_events:?}"
+    );
+    assert!(
+        ctx_events.iter().any(|e| e["context_tokens"].as_u64() == Some(117_831)),
+        "final per-step ContextSnapshot (117,831) must be recorded: {ctx_events:?}"
+    );
+    assert!(
+        f.events(&sid, "context.activated").is_empty(),
+        "46% real context (117.8k / 256k) must not trigger a false forced skeletal_handoff"
+    );
+    let usage = f.service.usage_get(json!({"session_id":sid})).unwrap();
+    assert_eq!(usage["context_usage"]["context_tokens"], 117_831);
+}

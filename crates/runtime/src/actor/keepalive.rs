@@ -69,9 +69,7 @@ where
         let (started, write) = match self.cache_request.as_ref() {
             Some((request, step_started)) => {
                 let at = if observation.from_step_usage { *step_started } else { observation.at };
-                let write = if observation.from_step_usage
-                    && self.backend.tier_cache_provider_kind(&request.provider_id) == "agy"
-                {
+                let write = if self.backend.tier_cache_provider_kind(&request.provider_id) == "agy" {
                     observation.write.max(observation.input_tokens)
                 } else {
                     observation.write

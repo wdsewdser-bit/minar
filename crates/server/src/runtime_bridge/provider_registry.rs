@@ -7,7 +7,7 @@ use harness_providers::{
 };
 
 pub(crate) fn session_agy_gateway_from_store(store: &Store, session_id: &str) -> bool {
-    store
+    let session_enabled = store
         .read_with(|c| {
             Ok(c.query_row(
                 "SELECT features_json FROM session WHERE id=?1",
@@ -16,6 +16,21 @@ pub(crate) fn session_agy_gateway_from_store(store: &Store, session_id: &str) ->
             )?)
         })
         .ok()
+        .and_then(|raw| serde_json::from_str::<HarnessFeatures>(&raw).ok())
+        .is_some_and(|f| f.agy_gateway);
+    if session_enabled {
+        return true;
+    }
+    store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT json_extract(body_json, '$.features') FROM config_entry WHERE scope='machine' AND owner_id='default'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )?)
+        })
+        .ok()
+        .flatten()
         .and_then(|raw| serde_json::from_str::<HarnessFeatures>(&raw).ok())
         .is_some_and(|f| f.agy_gateway)
 }

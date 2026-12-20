@@ -1050,36 +1050,72 @@ fn multi_step_turn_keeps_result_usage_summary() {
     let raw = read_fixture("w14d/q4-mcp-skip.jsonl");
     let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
     let mut usages = Vec::new();
+    let mut partials = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut cache_requests = Vec::new();
     for line in raw.lines() {
         for ev in parser.feed_line(line) {
-            if let Ok(BackendEvent::Model(ModelEvent::Usage { usage })) = ev {
-                usages.push(usage);
+            match ev {
+                Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => usages.push(usage),
+                Ok(BackendEvent::Model(ModelEvent::PartialUsage { usage })) => partials.push(usage),
+                Ok(BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens })) => {
+                    snapshots.push(input_tokens);
+                }
+                Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage {
+                    cache_read_tokens,
+                    cache_write_tokens,
+                })) => cache_requests.push((cache_read_tokens, cache_write_tokens)),
+                _ => {}
             }
         }
     }
-    assert_eq!(usages.len(), 3, "expected step usages + result summary");
-    // runtime 语义：同一步模型流内的 usage 按字段取最大值累计。
-    let mut merged: Option<(u64, u64, Option<u64>)> = None;
-    for u in &usages {
-        merged = Some(match merged {
-            None => (u.input_tokens, u.output_tokens, u.reasoning_tokens),
-            Some((i, o, r)) => (
-                i.max(u.input_tokens),
-                o.max(u.output_tokens),
-                match (r, u.reasoning_tokens) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                },
-            ),
-        });
-    }
-    assert_eq!(merged, Some((1847, 185, Some(85))), "usages={usages:?}");
-    let last = usages.last().expect("last usage");
+    assert_eq!(snapshots, vec![798, 1049], "per-step ContextSnapshot must reflect single-request input");
+    assert_eq!(cache_requests, vec![(0, 0), (0, 0)]);
+    assert_eq!(partials.len(), 2, "expected 2 cumulative PartialUsage checkpoints");
+    assert_eq!(partials[0].input_tokens, 798);
+    assert_eq!(partials[1].input_tokens, 1847);
+    assert_eq!(usages.len(), 1, "only terminal result emits final ModelEvent::Usage");
+    let last = &usages[0];
     assert_eq!(
         (last.input_tokens, last.output_tokens, last.reasoning_tokens),
         (1847, 185, Some(85)),
         "final usage must be the result summary"
     );
+}
+
+#[test]
+fn multi_step_agy_turn_separates_context_snapshot_from_cumulative_result_usage() {
+    let mut parser = AgyStreamParser::new("gemini-4-neon-high", "1.5.15", None);
+    let lines = [
+        json!({"event":"init","conversation_id":"conv-run5"}).to_string(),
+        json!({"event":"step_update","step_update":{
+            "conversation_id":"conv-run5","step_index":1,"step_type":"agent_response","state":"DONE",
+            "usage":{"input_tokens":17427,"cache_read_tokens":0,"output_tokens":500}
+        }}).to_string(),
+        json!({"event":"step_update","step_update":{
+            "conversation_id":"conv-run5","step_index":3,"step_type":"agent_response","state":"DONE",
+            "usage":{"input_tokens":9500,"cache_read_tokens":108331,"output_tokens":800}
+        }}).to_string(),
+        json!({"event":"result","result":{
+            "conversation_id":"conv-run5","status":"SUCCESS","response":"done",
+            "usage":{"input_tokens":121915,"cache_read_tokens":994979,"output_tokens":26748}
+        }}).to_string(),
+    ];
+    let mut snapshots = Vec::new();
+    let mut final_usages = Vec::new();
+    for line in &lines {
+        for ev in parser.feed_line(line) {
+            match ev {
+                Ok(BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens })) => snapshots.push(input_tokens),
+                Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => final_usages.push(usage),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(snapshots, vec![17_427, 117_831]);
+    assert_eq!(final_usages.len(), 1);
+    assert_eq!(final_usages[0].input_tokens, 121_915);
+    assert_eq!(final_usages[0].cache_read_tokens, 994_979);
 }
 
 #[tokio::test]

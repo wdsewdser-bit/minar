@@ -176,8 +176,11 @@ impl RuntimeService {
             })?;
             let json_str = s.ok_or_else(Error::not_found)?;
             let mut features: HarnessFeatures = serde_json::from_str(&json_str)?;
+            let machine = self.load_features("machine", "default")?;
             // `enable_mistake_notes` is a single universal global switch across all sessions/channels.
-            features.enable_mistake_notes = self.load_features("machine", "default")?.enable_mistake_notes;
+            features.enable_mistake_notes = machine.enable_mistake_notes;
+            // Machine-level `agy_gateway` applies to existing sessions as well as newly created ones.
+            features.agy_gateway |= machine.agy_gateway;
             return Ok(features);
         }
         let s: Option<String> = self.store.read_with(|c| {
@@ -496,6 +499,7 @@ impl RuntimeService {
         }).transpose()?;
         let mut features = self.load_features(&scope, &owner_id)?;
         let initial_browser = features.enable_browser;
+        let initial_agy_gateway = features.agy_gateway;
         if let Some(preset_val) = params.get("preset").filter(|v| !v.is_null()) {
             let preset: FeaturePreset = serde_json::from_value(preset_val.clone())?;
             features = HarnessFeatures::from_preset(preset);
@@ -611,6 +615,7 @@ impl RuntimeService {
             let sc = scope.clone();
             let oid = owner_id.clone();
             let f_val = serde_json::to_value(&features)?;
+            let sync_agy_gateway_off = scope == "machine" && initial_agy_gateway && !features.agy_gateway;
             self.store.write_with(move |tx, _| {
                 if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                     return Ok(prev);
@@ -692,6 +697,13 @@ impl RuntimeService {
                         body_json = excluded.body_json",
                     (&sc, &oid, &body_str),
                 )?;
+                if sync_agy_gateway_off {
+                    tx.execute(
+                        "UPDATE session SET features_json = json_remove(features_json, '$.agy_gateway')
+                         WHERE json_extract(features_json, '$.agy_gateway') IS NOT NULL",
+                        [],
+                    )?;
+                }
                 let gseq: u64 = tx.query_row(
                     "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
                     [],
@@ -704,6 +716,21 @@ impl RuntimeService {
 
         if scope == "machine" {
             if makefun_changed { self.registry.makefun.wake.notify_one(); }
+            if features.agy_gateway != initial_agy_gateway {
+                let live_sessions: Vec<(SessionActorHandle, HarnessFeatures)> = {
+                    let map = self.sessions.lock().expect("sessions");
+                    map.values()
+                        .map(|st| {
+                            let mut f = st.features.lock().expect("features");
+                            f.agy_gateway = features.agy_gateway;
+                            (st.handle.clone(), f.clone())
+                        })
+                        .collect()
+                };
+                for (h, f) in live_sessions {
+                    let _ = h.update_features(f).await;
+                }
+            }
             if has_model_overrides {
                 self.refresh_catalog_sessions().await?;
             }

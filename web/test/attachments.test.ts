@@ -9,9 +9,12 @@ test('image-only send references uploaded IDs, never base64',async()=>{
  assert.equal(await sendComposerDraft(client,{session_id:'s',expected_seq:'0',text:' ',delivery:'queue',attachments:['att_a']},()=>{cleared=true;}),true);
  assert.equal(called.method,'turn.send');assert.deepEqual(called.params.content,[]);assert.deepEqual(called.params.attachments,['att_a']);assert.equal(cleared,true);
 });
-test('unsupported vision blocks before send; AGY explicitly warns skipped',()=>{
+test('unsupported vision blocks before send; AGY warns only when gateway is off',()=>{
  assert.match(visionNotice('deepseek','deepseek-flash',false)!,/不支持看图/);
  assert.match(visionNotice('agy','gemini',true)!,/图片未送达/);
+ assert.match(visionNotice('agy','gemini-4-neon',true,false)!,/图片未送达/);
+ assert.equal(visionNotice('agy','gemini-4-neon',true,true),undefined);
+ assert.match(visionNotice('agy','gemini-4-neon',false,true)!,/不支持看图/);
  assert.equal(visionNotice('claude-bridge','claude-haiku-5-5',true),undefined);
 });
 test('limits and unsupported image formats are actionable',()=>{

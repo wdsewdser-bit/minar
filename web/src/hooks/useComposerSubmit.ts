@@ -126,7 +126,12 @@ export function useComposerSubmit(opts: {
   const imageNotice = () => {
     const t = opts.currentTarget();
     const prov = opts.providers().find((p) => p.provider_id === t.provider_id);
-    return visionNotice(prov?.kind ?? "", t.model_id, modelVisionSupport(prov, t.model_id, opts.state().availableModels));
+    return visionNotice(
+      prov?.kind ?? "",
+      t.model_id,
+      modelVisionSupport(prov, t.model_id, opts.state().availableModels),
+      opts.state().features?.agy_gateway,
+    );
   };
 
   const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported" | "route"): string => {

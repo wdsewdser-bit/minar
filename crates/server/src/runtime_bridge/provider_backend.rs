@@ -495,7 +495,7 @@ impl RuntimeBackend for SessionBackend {
             None => RequestCapabilities::default(),
         }
     }
-    fn input_boundary(&self, _sid: &SessionId, provider: &ProviderId, run: &RunId) -> harness_runtime::InputBoundary {
+    fn input_boundary(&self, sid: &SessionId, provider: &ProviderId, run: &RunId) -> harness_runtime::InputBoundary {
         use harness_runtime::InputBoundary;
         match self.registry.get_provider(provider.as_str()) {
             Some(entry) if matches!(entry.kind.as_str(), "claude" | "claude-bridge") => {
@@ -506,8 +506,8 @@ impl RuntimeBackend for SessionBackend {
             Some(entry) if entry.kind == "agy" => {
                 let pinned = self.registry.run_live_states.lock().expect("run_live").get(run.as_str())
                     .and_then(|st| st.lock().expect("live_state").agy_gateway_route);
-                // Until the provider pins the route, never hard-cancel a possible native batch.
-                if pinned == Some(true) { InputBoundary::Api } else { InputBoundary::NextTurn }
+                let gateway = pinned.unwrap_or_else(|| self.registry.session_agy_gateway_enabled(sid.as_str()));
+                if gateway { InputBoundary::Api } else { InputBoundary::NextTurn }
             }
             Some(entry) if entry.provider.is_some() => InputBoundary::Api,
             _ => InputBoundary::NextTurn,
@@ -1475,6 +1475,7 @@ impl ProviderRegistry {
                 let sid_cb = session_id.clone();
                 let run_cb = run_id_ev.clone();
                 let turn_cancel_cb = cancel.clone();
+                let input_control_cb = input_control.clone();
                 // 每回合按思考档位展开模型 ID 传给 --model；实测续接 --conversation 时采用新档位，故可下发 effort。
                 // Each turn passes the level-expanded model ID; resumed conversations honor it (verified 2026-11-18).
                 let catalog = agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, true)
@@ -1494,7 +1495,13 @@ impl ProviderRegistry {
                     tool_cancel: None,
                     tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
-                        agy_mcp_cb.set_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc);
+                        agy_mcp_cb.set_bridge_turn_with_control(
+                            &sid_cb,
+                            run_cb.clone(),
+                            &turn_cancel_cb,
+                            tc,
+                            Some(input_control_cb.clone()),
+                        );
                         agy_mcp_cb.set_bridge_window(&sid_cb, window.clone());
                     })),
                 };

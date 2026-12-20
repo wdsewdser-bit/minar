@@ -3197,6 +3197,80 @@ async fn steer_leaves_a_native_run_alone_while_a_tool_call_is_open() {
 }
 
 #[tokio::test]
+async fn steer_and_queue_work_on_next_turn_native_boundary() {
+    use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
+
+    // 1. Steer interrupts immediately when no tool call is open.
+    let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(
+        FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn),
+    );
+    backend.push_scripts([
+        FakeStepScript::text("long agy turn").with_barriers(started.clone(), never_released),
+        FakeStepScript::text("steered agy reply"),
+    ]);
+    let cfg = SessionActorConfig::new(
+        SessionId::new("next-turn-steer"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let old = actor.submit_turn_channel(TurnRequest::new("work")).await.unwrap();
+    entered.await;
+    let (disposition, prepare, next) = actor
+        .admit_turn(TurnRequest::new("switch direction"), InputPolicy::Steer)
+        .await
+        .unwrap();
+    let old = tokio::time::timeout(Duration::from_secs(3), old)
+        .await
+        .expect("steer must interrupt NextTurn native run immediately")
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.status, RunStatus::Cancelled);
+    assert!(old
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
+    assert_eq!(disposition.await.unwrap(), InputDisposition::Prepare);
+    prepare.send(TurnRequest::new("switch direction")).unwrap();
+    assert_eq!(next.await.unwrap().unwrap().assistant_text, "steered agy reply");
+
+    // 2. Queue marks input_control waiting (without steer) so native MCP tools yield cleanly.
+    let (started2, release2) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend2 = Arc::new(
+        FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn),
+    );
+    backend2.push_scripts([
+        FakeStepScript::text("first turn").with_barriers(started2.clone(), release2.clone()),
+        FakeStepScript::text("queued reply"),
+    ]);
+    let cfg2 = SessionActorConfig::new(
+        SessionId::new("next-turn-queue"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
+    let actor2 = SessionActorHandle::spawn(cfg2, backend2.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered2 = started2.notified();
+    let first = actor2.submit_turn_channel(TurnRequest::new("first")).await.unwrap();
+    entered2.await;
+    let control = backend2.input_controls()[0].clone();
+    assert!(!control.state().waiting);
+    let (disp2, prep2, second) = actor2
+        .admit_turn(TurnRequest::new("follow up"), InputPolicy::Queue)
+        .await
+        .unwrap();
+    assert_eq!(actor2.snapshot().await.unwrap().pending_turns, 1);
+    assert!(control.state().waiting, "queued input must signal waiting on NextTurn boundary");
+    assert!(!control.state().steer, "queue must not mark steer");
+    release2.notify_one();
+    assert_eq!(first.await.unwrap().unwrap().status, RunStatus::Succeeded);
+    assert_eq!(disp2.await.unwrap(), InputDisposition::Prepare);
+    prep2.send(TurnRequest::new("follow up")).unwrap();
+    assert_eq!(second.await.unwrap().unwrap().assistant_text, "queued reply");
+}
+
+#[tokio::test]
 async fn steer_cancels_an_api_step_that_is_still_generating() {
     use harness_runtime::{InputDisposition, InputPolicy};
     let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));

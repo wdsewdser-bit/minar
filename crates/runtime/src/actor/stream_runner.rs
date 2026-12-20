@@ -290,11 +290,14 @@ pub(super) async fn collect_step(
                     native_items.iter().find(|item| item.kind == "request_backend").cloned()
                 };
                 observed_request_usage = true;
+                let sample = context_sample.load(std::sync::atomic::Ordering::Relaxed);
                 let observation = CacheRequestObservation {
                     at,
                     read: cache_read_tokens,
                     write: cache_write_tokens,
-                    input_tokens: 0,
+                    input_tokens: sample
+                        .saturating_sub(cache_read_tokens)
+                        .saturating_sub(cache_write_tokens),
                     from_step_usage: false,
                     identity,
                 };
