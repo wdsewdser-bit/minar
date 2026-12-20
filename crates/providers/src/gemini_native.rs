@@ -321,13 +321,9 @@ impl RequestProvider for GeminiNativeProvider {
 pub fn normalize_gemini_model_id(model_id: &str) -> String {
     let trimmed = model_id.trim();
     let without_prefix = trimmed.strip_prefix("agy/").unwrap_or(trimmed);
-    if let Some(rest) = without_prefix.strip_prefix("gemini-4-") {
-        for suffix in ["-low", "-medium", "-high", "-xhigh"] {
-            if let Some(family) = rest.strip_suffix(suffix) {
-                if !family.is_empty() {
-                    return format!("gemini-4-{family}");
-                }
-            }
+    if crate::catalog::is_agy_family_model(without_prefix) {
+        if let Some((base, _effort)) = without_prefix.rsplit_once('-') {
+            return base.to_owned();
         }
     }
     without_prefix.to_owned()
@@ -1728,6 +1724,11 @@ mod tests {
         assert_eq!(
             normalize_gemini_model_id("gemini-4-neon"),
             "gemini-4-neon"
+        );
+        assert_eq!(normalize_gemini_model_id("gemini-helium-xhigh"), "gemini-helium");
+        assert_eq!(
+            normalize_gemini_model_id("gemini-pro-orchestrator-neon"),
+            "gemini-pro-orchestrator-neon"
         );
         assert_eq!(
             resolve_gemini_stream_endpoint("http://127.0.0.1:8790/", "gemini-4-carbon"),

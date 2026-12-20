@@ -244,8 +244,21 @@ fn agy_credentials_exist() -> bool {
     if let Some(home)=home {for suffix in [".gemini/oauth_creds.json",".config/agy/auth.json",".gemini/antigravity-cli/auth.json","AppData/Roaming/Antigravity/credential-user-scope"] {paths.push(home.join(suffix));}}
     paths.into_iter().any(|p|p.is_file())
 }
-/// 解析 `agy models` 输出，仅保留 `gemini-4-*` 模型 ID 并去重保序。
-/// Parse `agy models` output (`<id>\t<display_name>`), keeping only `gemini-4-*` IDs.
+/// AGY 聊天模型家族：`gemini-4-<family>-<effort>` 或新命名的 `gemini-<family>-<effort>`（如 `gemini-helium-high`）。
+/// 排除 Argon、编排器（`gemini-pro-orchestrator*`）和带版本号的其他 Gemini（如 `gemini-3.8-flash-*`）。
+/// AGY chat model families: `gemini-4-<family>-<effort>` or the newer `gemini-<family>-<effort>`.
+pub fn is_agy_family_model(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("gemini-") else { return false };
+    let rest = rest.strip_prefix("4-").unwrap_or(rest);
+    let Some((family, effort)) = rest.split_once('-') else { return false };
+    !family.is_empty()
+        && family != "argon"
+        && family.chars().all(|c| c.is_ascii_lowercase())
+        && matches!(effort, "low" | "medium" | "high" | "xhigh")
+}
+
+/// 解析 `agy models` 输出，仅保留 AGY 聊天模型家族（见 [`is_agy_family_model`]）并去重保序。
+/// Parse `agy models` output (`<id>\t<display_name>`), keeping only AGY chat model families.
 pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut ids = Vec::new();
@@ -262,7 +275,7 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
             .next()
             .unwrap_or("")
             .trim();
-        if id.starts_with("gemini-4-") && !id.starts_with("gemini-4-argon-") && seen.insert(id.to_owned()) {
+        if is_agy_family_model(id) && seen.insert(id.to_owned()) {
             ids.push(id.to_owned());
         }
     }
@@ -308,7 +321,7 @@ fn parse_agy_models_command_result(
     }
 }
 
-/// 执行 `agy models` 拉取 `gemini-4-*` 模型 ID（仅在手动重新检测时调用）。
+/// 执行 `agy models` 拉取 AGY 聊天模型 ID（仅在手动重新检测时调用）。
 pub async fn discover_agy_models() -> std::result::Result<Vec<String>, String> {
     let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
     command.arg("models");
@@ -819,6 +832,9 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)
 gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
 gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
 gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gemini-pro-orchestrator\tOrchestrator (Carbon)
+gemini-helium-high\tGemini Helium (High)
+gemini-helium-low\tGemini Helium (Low)
 gemini-3.8-flash-high\tGemini 3.8 Flash (High)
 claude-opus-5-5-low\tClaude Opus 5.5 (Low)
 gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
@@ -836,6 +852,8 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
             "gemini-4-carbon-high",
             "gemini-4-carbon-low",
             "gemini-4-hydrogen-low",
+            "gemini-helium-high",
+            "gemini-helium-low",
         ]
     );
     let existing = vec!["gemini-4-hydrogen-low".to_owned(), "gemini-4-argon-low".to_owned()];
@@ -852,6 +870,8 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
             "gemini-4-carbon-medium",
             "gemini-4-carbon-high",
             "gemini-4-carbon-low",
+            "gemini-helium-high",
+            "gemini-helium-low",
         ]
     );
  }

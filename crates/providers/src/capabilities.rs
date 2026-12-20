@@ -821,6 +821,18 @@ impl CapabilityTable {
                 vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
                 vec![("gemini-4-neon-high", 512_000_u64)],
             ),
+            (
+                // Helium：2026-12 起 `agy models` 新列出的家族，ID 不带 "4-"。窗口按同代模型设定，未实测。
+                // Helium: newer AGY family without the "4-" prefix; window assumed from siblings, not measured.
+                "gemini-helium",
+                "Gemini Helium",
+                512_000_u64,
+                16_384_u64,
+                "agy:gemini",
+                ThinkingLevel::High,
+                vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
+                vec![("gemini-helium-high", 512_000_u64)],
+            ),
         ];
 
         for (
