@@ -509,6 +509,9 @@ pub enum PersistentEvent {
         previous_epoch_id: Option<EpochId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_freed: Option<u64>,
+        /// Why a skeletal handoff fired; absent on older events and non-handoff activations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<HandoffTrigger>,
     },
     #[serde(rename = "input.enqueued")]
     InputEnqueued {
@@ -1043,4 +1046,20 @@ pub struct JobNotificationPayload {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_refs: Option<Vec<BlobRef>>,
+}
+
+/// Recorded trigger of a skeletal handoff (all fields optional for old-event compatibility).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffTrigger {
+    /// force_threshold / cache_expired / agy_micro_window / urge_threshold / hint_threshold ...
+    pub handoff_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_tokens: Option<u64>,
+    /// reported_canonical | local_estimated
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }

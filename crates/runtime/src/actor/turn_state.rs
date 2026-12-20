@@ -243,6 +243,8 @@ macro_rules! active_turn {
             pub(super) phase: InFlightPhase,
             pub(super) cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
             pub(super) context_sample: Arc<std::sync::atomic::AtomicU64>,
+            /// Last non-zero per-request provider sample of an earlier step this window (survives the per-step reset).
+            pub(super) last_reported_sample: u64,
         }
         impl ActiveTurn {
             pub(super) fn progress(&self) -> ActiveProgress {
@@ -260,7 +262,7 @@ macro_rules! active_turn {
                 cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
-                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample,
+                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
                     cache_observations: Some(observations), reply: Some(reply), dispatching: None, cancel_deadline: None, interrupted_text: String::new() }
             }
         }

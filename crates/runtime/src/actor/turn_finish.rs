@@ -238,6 +238,7 @@ where
             // 桥接的回合用量是多次请求的累加（失败时只剩本地估算），窗口占用以单请求快照为准。
             // Bridge turn usage sums every request; the single-request snapshot is the real window occupancy.
             let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
+            let sample = if sample == 0 && status != RunStatus::Succeeded { turn.last_reported_sample } else { sample };
             let canonical = turn.last_usage.as_ref().map(compute_handoff_input_usage)
                 .filter(|usage| usage.total_input_tokens > 0);
             if let Some(tokens) = (sample > 0).then_some(sample).or(canonical.map(|u| u.total_input_tokens)) {
@@ -779,6 +780,7 @@ where
         // 失败或取消后仍保留订阅后端的实测占用，供换窗判断和取消检查点使用。
         // Keep any measured input size for subsequent handoffs and the cancellation checkpoint.
         let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
+        let sample = if sample == 0 { turn.last_reported_sample } else { sample };
         if status != RunStatus::Succeeded && !notification_turn && sample > 0 {
             if self.can_keep_interrupted_sample(sample) {
                 self.apply_context_sample(sample);

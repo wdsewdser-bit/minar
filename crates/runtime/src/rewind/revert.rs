@@ -507,6 +507,7 @@ fn execute_store_revert_inner(
                     context_spec_ref: spec_ref.clone(),
                     previous_epoch_id: Some(prev_epoch_id),
                     tokens_freed: None,
+                    trigger: None,
                 };
                 let _ = append_persistent_event_in_tx!(
                     tx,

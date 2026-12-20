@@ -945,6 +945,7 @@ where
             reasoning_text: String::new(),
             last_usage: None,
             context_sample: Default::default(),
+            last_reported_sample: 0,
             rollovers: 0,
             stalled_windows: 0,
             window_start_changes: notified_changes,
@@ -1117,7 +1118,7 @@ where
             if let Some(engine_ref) = self.tower_engine.as_ref() {
                 let idle_secs = self.last_cache_activity_ms
                     .map(|last_ms| ((self.clock.now_ms() - last_ms).max(0) / 1000) as u64).unwrap_or(0);
-                let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
+                let (usage_tokens, usage_source) = self.effective_window_input_tokens();
                 let decision = engine_ref.evaluate_handoff(
                     usage_tokens,
                     &self.features,
@@ -1139,7 +1140,17 @@ where
                         let store_opt = self.store.clone();
                         let engine_mut = self.tower_engine.as_mut().expect("checked");
                         let handoff_opt = if let Some(store) = store_opt {
-                            match execute_store_skeletal_handoff(
+                            let trigger = harness_types::HandoffTrigger {
+                                handoff_reason: handoff_reason_label(reason).to_string(),
+                                usage_tokens: Some(usage_tokens),
+                                usage_source: Some(match usage_source {
+                                    WindowUsageSource::ReportedCanonical => "reported_canonical",
+                                    WindowUsageSource::LocalEstimated => "local_estimated",
+                                }.to_string()),
+                                effective_limit: Some(decision.effective_limit),
+                                idle_secs: self.last_cache_activity_ms.map(|_| idle_secs),
+                            };
+                            match crate::rewind::execute_store_skeletal_handoff_with_trigger(
                                 &store,
                                 &self.session_id,
                                 engine_mut,
@@ -1147,6 +1158,7 @@ where
                                 &self.window_messages,
                                 reason,
                                 self.last_file_change_cut,
+                                Some(trigger),
                             ) {
                                 Ok(out) => {
                                     for (_, ev) in out.persisted_events {
@@ -1333,7 +1345,10 @@ where
         self.publish_cache_status(true);
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
-        turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+        // Keep the last measured window size across the per-step reset: a step that fails before
+        // reporting usage must not erase the previous request's provider-reported occupancy.
+        let previous_sample = turn.context_sample.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if previous_sample > 0 { turn.last_reported_sample = previous_sample; }
         let context_sample = Arc::clone(&turn.context_sample);
         // The parent subagent event owns the aggregate usage of a private delegation.
         let meter_store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
@@ -1943,6 +1958,7 @@ where
         self.cumulative_tx_thinking_tokens = 0;
         self.invalidate_cache("context_changed");
         turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+        turn.last_reported_sample = 0;
         turn.prepared_input_estimate = None;
         turn.last_assembled = None;
         self.last_assembled = None;
@@ -2725,3 +2741,13 @@ pub(super) fn parse_effort_selector(input: &Value) -> Result<ModelSelector, Stri
     })
 }
 
+
+pub(super) fn handoff_reason_label(reason: HandoffReason) -> &'static str {
+    match reason {
+        HandoffReason::HintThreshold => "hint_threshold",
+        HandoffReason::UrgeThreshold => "urge_threshold",
+        HandoffReason::ForceThreshold => "force_threshold",
+        HandoffReason::CacheExpired => "cache_expired",
+        HandoffReason::AgyMicroWindow => "agy_micro_window",
+    }
+}

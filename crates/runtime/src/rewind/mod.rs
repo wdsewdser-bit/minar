@@ -77,7 +77,7 @@ pub use revert::{
 };
 
 pub use compaction::{
-    execute_store_bridge_handoff, execute_store_rewind_squash, execute_store_skeletal_handoff,
+    execute_store_bridge_handoff, execute_store_rewind_squash, execute_store_skeletal_handoff, execute_store_skeletal_handoff_with_trigger,
     BridgeFirstRequestMetrics, NativeHandoffCommit,
 };
 pub(crate) use compaction::{

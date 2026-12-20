@@ -69,3 +69,26 @@ async fn failed_turn_keeps_the_last_request_sample() {
     .await;
     assert_eq!(used, 490_000);
 }
+
+// A later step that fails before reporting usage (e.g. repeated gateway 502) must not erase the
+// provider-reported size measured by an earlier request of the same turn.
+#[tokio::test]
+async fn failed_step_after_measured_step_keeps_reported_window_size() {
+    let backend = Arc::new(FakeBackend::default());
+    let mut first = FakeStepScript::tool_calls(vec![(CallId("c1".into()), "read".into(), serde_json::json!({}))]);
+    first.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens: 174_939 }));
+    let mut second = FakeStepScript::text("never");
+    second.events = vec![Err(ProviderError::Protocol { message: "502 bad gateway".into() })];
+    backend.push_scripts([first, second]);
+    let mut context = ContextAssemblyConfig::default();
+    context.auto_handoff_on_force = false;
+    let config = SessionActorConfig::new(SessionId("sess-sample".into()), HarnessFeatures::ultra_saver(), router())
+        .with_context_config(context);
+    let actor = SessionActorHandle::spawn(config, backend, Arc::new(FakeToolRunner::new())).unwrap();
+    let out = actor.submit_turn(TurnRequest::new("work")).await;
+    assert!(!matches!(&out, Ok(o) if o.status == harness_types::events::RunStatus::Succeeded), "second step must fail");
+    let snap = actor.context_snapshot().await.unwrap();
+    assert_eq!(snap.last_canonical_input_usage.expect("reported usage kept").total_input_tokens, 174_939);
+    assert_eq!(snap.window_usage_source, WindowUsageSource::ReportedCanonical);
+    actor.shutdown().await.unwrap();
+}

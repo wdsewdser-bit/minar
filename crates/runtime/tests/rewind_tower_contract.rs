@@ -4914,3 +4914,32 @@ async fn midturn_window_switch_follows_input_boundary_not_kind() {
     assert_eq!(midturn_epoch_for("agy", harness_runtime::InputBoundary::Api).await, 2, "agy gateway (Api) switches");
     assert_eq!(midturn_epoch_for("agy", harness_runtime::InputBoundary::NextTurn).await, 1, "agy native (NextTurn) does not");
 }
+
+// 回合首步强制换窗必须把触发原因写进 context.activated / Forced turn-start handoff records its trigger.
+#[tokio::test]
+async fn forced_turn_start_handoff_records_trigger_on_context_activated() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("trigger-rec");
+    let wid = WorkspaceId::new("trigger-rec-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid.clone(), root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()).with_auto_handoff_on_force(true))
+        .with_estimated_window_tokens(199_000);
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("go")).await.unwrap();
+    handle.shutdown().await.unwrap();
+    let sidc = sid.clone();
+    let payload: String = store.read_with(move |c| Ok(c.query_row(
+        "SELECT payload_json FROM event WHERE stream_id=?1 AND type='context.activated' AND json_extract(payload_json,'$.reason')='skeletal_handoff' ORDER BY rowid DESC LIMIT 1",
+        [sidc.as_str()], |r| r.get::<_, String>(0))?)).unwrap();
+    let v: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(v["trigger"]["handoff_reason"], "force_threshold", "{payload}");
+    assert_eq!(v["trigger"]["usage_tokens"], 199_000, "{payload}");
+    assert_eq!(v["trigger"]["usage_source"], "local_estimated", "{payload}");
+    assert!(v["trigger"]["effective_limit"].as_u64().unwrap() > 0, "{payload}");
+}

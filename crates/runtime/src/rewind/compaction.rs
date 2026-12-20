@@ -266,6 +266,7 @@ fn execute_store_rewind_squash_inner(
             context_spec_ref: spec_ref.clone(),
             previous_epoch_id: Some(prev_epoch_id),
             tokens_freed: Some(tokens_saved),
+            trigger: None,
         };
         let _ = append_persistent_event_in_tx!(
             tx,
@@ -378,7 +379,21 @@ pub fn execute_store_skeletal_handoff(
     reason: HandoffReason,
     file_change_cut: u64,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, false)
+    execute_store_skeletal_handoff_with_trigger(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None)
+}
+
+/// Same as `execute_store_skeletal_handoff`, recording the trigger on `context.activated`.
+pub fn execute_store_skeletal_handoff_with_trigger(
+    store: &Store,
+    session_id: &SessionId,
+    tower_engine: &mut TowerEngine,
+    features: &HarnessFeatures,
+    window_messages: &[Message],
+    reason: HandoffReason,
+    file_change_cut: u64,
+    trigger: Option<harness_types::HandoffTrigger>,
+) -> Result<StoreHandoffOutcome, RuntimeError> {
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, false, trigger)
 }
 
 pub(crate) fn execute_store_api_delegation_handoff(
@@ -391,7 +406,7 @@ pub(crate) fn execute_store_api_delegation_handoff(
     file_change_cut: u64,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     execute_store_handoff_inner(
-        store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, true,
+        store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, true, None,
     )
 }
 
@@ -437,7 +452,7 @@ pub fn execute_store_bridge_handoff(
     migration: NativeHandoffCommit,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     let reason = if migration.forced { HandoffReason::ForceThreshold } else { HandoffReason::UrgeThreshold };
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration), false)
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration), false, None)
 }
 
 fn execute_store_handoff_inner(
@@ -450,6 +465,7 @@ fn execute_store_handoff_inner(
     file_change_cut: u64,
     migration: Option<NativeHandoffCommit>,
     api_delegation: bool,
+    trigger: Option<harness_types::HandoffTrigger>,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     // 写时复制：在副本上执行抽骨计算，仅当 Store 事务提交成功后才替换在线状态。
     let prev_epoch_id = tower_engine.state().epoch_id.clone();
@@ -568,6 +584,7 @@ fn execute_store_handoff_inner(
             context_spec_ref: spec_ref.clone(),
             previous_epoch_id: Some(prev_epoch_id),
             tokens_freed: Some(tokens_freed),
+            trigger: trigger.clone(),
         };
         let activation_gseq = append_persistent_event_in_tx!(
             tx,

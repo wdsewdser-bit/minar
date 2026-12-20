@@ -609,12 +609,28 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
             context_spec_ref: blob,
             previous_epoch_id: None,
             tokens_freed: None,
+            trigger: None,
         },
     };
     let env_val = serde_json::to_value(&env).unwrap();
     assert_eq!(env_val["type"], "context.activated");
     assert_eq!(env_val["data"]["reason"], "initial");
+    assert!(env_val["data"].get("trigger").is_none(), "absent trigger must not serialize");
     assert_eq!(roundtrip(&env), env);
+    let mut with_trigger = env.clone();
+    if let PersistentEvent::ContextActivated { trigger, .. } = &mut with_trigger.event {
+        *trigger = Some(harness_types::HandoffTrigger {
+            handoff_reason: "force_threshold".into(),
+            usage_tokens: Some(174_939),
+            usage_source: Some("reported_canonical".into()),
+            effective_limit: Some(256_000),
+            idle_secs: Some(165),
+        });
+    }
+    let trig_val = serde_json::to_value(&with_trigger).unwrap();
+    assert_eq!(trig_val["data"]["trigger"]["handoff_reason"], "force_threshold");
+    assert_eq!(trig_val["data"]["trigger"]["usage_tokens"], 174_939);
+    assert_eq!(roundtrip(&with_trigger), with_trigger);
 
     let created_evt = PersistentEvent::SessionCreated {
         session_id: SessionId::new("sess-1"),

@@ -114,6 +114,7 @@ pub fn execute_store_pin_toggle(
             context_spec_ref: spec_ref,
             previous_epoch_id: Some(epoch_id),
             tokens_freed: None,
+            trigger: None,
         };
         let _ = append_persistent_event_in_tx!(
             tx,
