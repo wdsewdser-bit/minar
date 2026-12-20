@@ -621,6 +621,85 @@ impl AgyAccountSession {
         self.begin_login(LoginKind::Manual).await
     }
 
+    /// Import an exported CPA or AGY OAuth credential JSON into an isolated slot after validating it with `agy login --status`.
+    pub async fn import_credentials(
+        self: &Arc<Self>,
+        raw_json: &str,
+    ) -> Result<Value, AgyAccountError> {
+        self.ensure_loaded();
+        let parsed = parse_imported_credentials(raw_json)?;
+
+        fs::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        let staging_dir = self.root.join(format!("_staging-{}", random_hex(8)));
+        let cli_dir = staging_dir.join("antigravity-cli");
+        fs::create_dir_all(&cli_dir)
+            .map_err(|e| AgyAccountError::Storage(format!("creating staging cli dir: {e}")))?;
+
+        let write_res = write_imported_credentials_to_cli_dir(&cli_dir, &parsed);
+        if let Err(err) = write_res {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        let probe_res = self.verify_slot_credentials(&staging_dir).await;
+        let verified_email = match probe_res {
+            Ok(email) => email.or(parsed.email),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.commit_staging_dir(None, &staging_dir, verified_email, now_ms()) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+        Ok(self.status())
+    }
+
+    async fn verify_slot_credentials(
+        &self,
+        dir: &Path,
+    ) -> Result<Option<String>, AgyAccountError> {
+        let agy_bin = self.resolve_bin();
+        let mut std_cmd = harness_process::command(&agy_bin);
+        std_cmd
+            .arg(format!("--gemini_dir={}", dir.display()))
+            .arg("login")
+            .arg("--status")
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::process::Command::from(std_cmd).output(),
+        )
+        .await
+        .map_err(|_| AgyAccountError::LoginFailed("校验 AGY 凭证超时（20 秒）".into()))?
+        .map_err(|e| {
+            AgyAccountError::LoginFailed(format!("无法启动 agy 校验凭证 ({}): {e}", agy_bin.display()))
+        })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stdout}
+{stderr}");
+        if !output.status.success() {
+            let detail = combined
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("凭证无效或已过期");
+            return Err(AgyAccountError::LoginFailed(format!(
+                "AGY 凭证校验失败: {}",
+                truncate_error(detail)
+            )));
+        }
+        Ok(combined.lines().find_map(extract_logged_in_email))
+    }
+
     pub async fn submit_code(&self, code: &str) -> Result<Value, AgyAccountError> {
         self.ensure_loaded();
         let trimmed = code.trim();
@@ -744,7 +823,7 @@ impl AgyAccountSession {
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
                 let mut pending = String::new();
-                let mut handle_line = |line: &str| {
+                let handle_line = |line: &str| {
                     {
                         let mut tail = output_tail.lock().unwrap();
                         if tail.len() < 4096 {
@@ -1105,6 +1184,146 @@ pub fn account_key_for_email(email: &str) -> String {
     hasher.finalize().to_hex()[..32].to_owned()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportedAgyCredential {
+    access_token: String,
+    refresh_token: String,
+    token_type: String,
+    expiry: String,
+    auth_method: String,
+    unified: bool,
+    email: Option<String>,
+}
+
+fn parse_imported_credentials(raw_json: &str) -> Result<ImportedAgyCredential, AgyAccountError> {
+    let trimmed = raw_json.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Err(AgyAccountError::InvalidArgument(
+            "凭证 JSON 为空".into(),
+        ));
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| AgyAccountError::InvalidArgument(format!("凭证 JSON 格式错误: {e}")))?;
+    let Some(obj) = val.as_object() else {
+        return Err(AgyAccountError::InvalidArgument(
+            "凭证 JSON 顶层必须是对象".into(),
+        ));
+    };
+
+    // Support both AGY native StoredToken ({ token: { ... }, auth_method, unified, id_token_email })
+    // and CPA / flat OAuth exports ({ access_token, refresh_token, expired, email, type: "antigravity" }).
+    let tok_obj = obj
+        .get("token")
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+
+    let access_token = tok_obj
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let refresh_token = tok_obj
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if refresh_token.is_empty() && access_token.is_empty() {
+        return Err(AgyAccountError::InvalidArgument(
+            "凭证 JSON 缺少 refresh_token / access_token".into(),
+        ));
+    }
+    let token_type = tok_obj
+        .get("token_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Bearer")
+        .to_owned();
+
+    let expiry = tok_obj
+        .get("expiry")
+        .or_else(|| tok_obj.get("expired"))
+        .or_else(|| obj.get("expiry"))
+        .or_else(|| obj.get("expired"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let ts = obj.get("timestamp").and_then(Value::as_i64)?;
+            let expires_in = obj.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+            let exp_ms = ts.saturating_add(expires_in.saturating_mul(1000));
+            chrono::DateTime::from_timestamp_millis(exp_ms).map(|dt| dt.to_rfc3339())
+        })
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
+
+    let auth_method = obj
+        .get("auth_method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("consumer")
+        .to_owned();
+
+    // Only treat as unified (884354919052 client_id) when explicitly flagged unified: true.
+    // CPA Antigravity exports use the standard 1071006060591 client_id -> antigravity-oauth-token.
+    let unified = obj.get("unified").and_then(Value::as_bool).unwrap_or(false);
+
+    let email = obj
+        .get("id_token_email")
+        .or_else(|| obj.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Ok(ImportedAgyCredential {
+        access_token,
+        refresh_token,
+        token_type,
+        expiry,
+        auth_method,
+        unified,
+        email,
+    })
+}
+
+fn write_imported_credentials_to_cli_dir(
+    cli_dir: &Path,
+    cred: &ImportedAgyCredential,
+) -> Result<(), AgyAccountError> {
+    let mut payload = json!({
+        "token": {
+            "access_token": cred.access_token,
+            "token_type": cred.token_type,
+            "refresh_token": cred.refresh_token,
+            "expiry": cred.expiry,
+        },
+        "auth_method": cred.auth_method,
+    });
+    if cred.unified {
+        payload["unified"] = json!(true);
+    }
+    if let Some(email) = cred.email.as_deref() {
+        payload["id_token_email"] = json!(email);
+    }
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| AgyAccountError::Storage(format!("serializing imported credential: {e}")))?;
+
+    if cred.unified {
+        fs::write(cli_dir.join("antigravity-oauth-token-unified"), bytes)
+            .map_err(|e| AgyAccountError::Storage(format!("writing unified token: {e}")))?;
+        fs::write(cli_dir.join("antigravity-oauth-token-unified-session"), [])
+            .map_err(|e| AgyAccountError::Storage(format!("writing unified session marker: {e}")))?;
+    } else {
+        fs::write(cli_dir.join("antigravity-oauth-token"), bytes)
+            .map_err(|e| AgyAccountError::Storage(format!("writing oauth token: {e}")))?;
+    }
+    Ok(())
+}
+
 struct SlotTokenInfo {
     email: Option<String>,
 }
@@ -1165,6 +1384,7 @@ fn copy_credentials_into_slot(staging: &Path, target: &Path) -> Result<(), AgyAc
     // Remove stale token files so only the newly minted credentials remain.
     for old_name in [
         "antigravity-oauth-token-unified",
+        "antigravity-oauth-token-unified-session",
         "antigravity-oauth-token",
     ] {
         let _ = fs::remove_file(target_cli.join(old_name));
@@ -1696,6 +1916,108 @@ process.stdin.on('data', chunk => {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(completed, "expected multi-plan login to complete after submit_code(2); status={}", session.status());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_cpa_and_stored_token_import_formats() {
+        let cpa = r#"{
+            "access_token": "ya29.abc",
+            "refresh_token": "1//0refresh",
+            "email": "cpa@example.com",
+            "expired": "2026-12-20T12:00:00Z",
+            "type": "antigravity"
+        }"#;
+        let parsed = parse_imported_credentials(cpa).unwrap();
+        assert_eq!(parsed.access_token, "ya29.abc");
+        assert_eq!(parsed.refresh_token, "1//0refresh");
+        assert_eq!(parsed.token_type, "Bearer");
+        assert_eq!(parsed.expiry, "2026-12-20T12:00:00Z");
+        assert_eq!(parsed.auth_method, "consumer");
+        assert!(!parsed.unified);
+        assert_eq!(parsed.email.as_deref(), Some("cpa@example.com"));
+
+        let stored = r#"{
+            "token": {
+                "access_token": "ya29.u",
+                "token_type": "Bearer",
+                "refresh_token": "1//0u",
+                "expiry": "2026-12-20T20:00:00+08:00"
+            },
+            "auth_method": "consumer",
+            "unified": true,
+            "id_token_email": "uni@example.com"
+        }"#;
+        let parsed_u = parse_imported_credentials(stored).unwrap();
+        assert!(parsed_u.unified);
+        assert_eq!(parsed_u.email.as_deref(), Some("uni@example.com"));
+
+        assert!(matches!(
+            parse_imported_credentials("{}"),
+            Err(AgyAccountError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_imported_credentials("not-json"),
+            Err(AgyAccountError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn import_credentials_validates_with_agy_and_deduplicates_by_email() {
+        let root = std::env::temp_dir().join(format!("harness-agy-import-{}", random_hex(6)));
+        fs::create_dir_all(&root).unwrap();
+        let fake_agy = write_fake_agy_login_cmd(
+            &root,
+            "fake-agy-import",
+            r#"
+const fs = require('fs');
+const path = require('path');
+const gdArg = process.argv.find(a => a.startsWith('--gemini_dir=')) || '';
+const gd = gdArg.slice('--gemini_dir='.length);
+const tokPath = path.join(gd, 'antigravity-cli', 'antigravity-oauth-token');
+if (!fs.existsSync(tokPath)) {
+  process.stderr.write('Error: not signed in\n');
+  process.exit(1);
+}
+const data = JSON.parse(fs.readFileSync(tokPath, 'utf8'));
+if (!data.token || data.token.refresh_token === 'bad-token') {
+  process.stderr.write('Error: not signed in (saved credentials are expired or revoked)\n');
+  process.exit(1);
+}
+process.stdout.write('Signed in as ' + data.id_token_email + ' (Google OAuth).\n');
+"#,
+        );
+
+        let session = Arc::new(AgyAccountSession::with_root(root.clone(), Some(fake_agy)));
+
+        // Invalid token is rejected and leaves no accounts behind.
+        let bad = r#"{"access_token":"ya29.x","refresh_token":"bad-token","email":"bad@example.com","expired":"2026-12-20T12:00:00Z"}"#;
+        assert!(matches!(
+            session.import_credentials(bad).await,
+            Err(AgyAccountError::LoginFailed(_))
+        ));
+        assert_eq!(session.status()["accounts"].as_array().unwrap().len(), 0);
+
+        // Valid CPA export succeeds and creates an isolated slot.
+        let good1 = r#"{"access_token":"ya29.v1","refresh_token":"1//0good1","email":"team@example.com","expired":"2026-12-20T12:00:00Z","type":"antigravity"}"#;
+        let st1 = session.import_credentials(good1).await.unwrap();
+        assert_eq!(st1["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(st1["accounts"][0]["email"], "team@example.com");
+        let slot1 = st1["accounts"][0]["slot"].as_str().unwrap().to_owned();
+        assert!(root.join(&slot1).join("antigravity-cli").join("antigravity-oauth-token").is_file());
+
+        // Re-importing the same email updates credentials in place without creating a duplicate slot.
+        let good2 = r#"{"access_token":"ya29.v2","refresh_token":"1//0good2","email":"TEAM@example.com","expired":"2026-12-20T13:00:00Z","type":"antigravity"}"#;
+        let st2 = session.import_credentials(good2).await.unwrap();
+        assert_eq!(st2["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(st2["accounts"][0]["slot"], slot1);
+        let raw_tok = fs::read_to_string(
+            root.join(&slot1).join("antigravity-cli").join("antigravity-oauth-token"),
+        )
+        .unwrap();
+        assert!(raw_tok.contains("1//0good2"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

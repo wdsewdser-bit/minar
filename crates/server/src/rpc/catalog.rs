@@ -29,6 +29,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(ChatGptDelete, Manage, CHATGPT_STATUS),
     Route::runtime(AgyStatus, Manage, AGY_ACCOUNTS),
     Route::runtime(AgyAdd, Manage, AGY_ACCOUNTS),
+    Route::runtime(AgyImport, Manage, AGY_ACCOUNTS),
     Route::runtime(AgySubmitCode, Manage, AGY_ACCOUNTS),
     Route::runtime(AgyCancelLogin, Manage, AGY_ACCOUNTS),
     Route::runtime(AgySwitch, Manage, AGY_ACCOUNTS),

@@ -472,8 +472,8 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 1.3 方法清单唯一性
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 86);
-    for m in ["agy.status", "agy.add", "agy.submit_code", "agy.cancel_login", "agy.switch", "agy.delete", "agy.set_auto_rotate"] {
+    assert_eq!(RpcMethod::ALL.len(), 87);
+    for m in ["agy.status", "agy.add", "agy.import", "agy.submit_code", "agy.cancel_login", "agy.switch", "agy.delete", "agy.set_auto_rotate"] {
         assert!(method_strs.contains(m), "{m}");
     }
     assert!(method_strs.contains("ledger.evidence"));

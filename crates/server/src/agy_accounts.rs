@@ -20,6 +20,14 @@ impl RuntimeService {
                 "manual" => session.manual_begin().await,
                 _ => return Err(Error::invalid()),
             },
+            "agy.import" => {
+                let raw_json = params["json"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(Error::invalid)?;
+                session.import_credentials(raw_json).await
+            }
             "agy.submit_code" => {
                 let code = params["code"]
                     .as_str()

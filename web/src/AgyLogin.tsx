@@ -15,7 +15,10 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   const [planOptions, setPlanOptions] = createSignal<string[]>([]);
   const [planMax, setPlanMax] = createSignal<number>(0);
   const [manualCode, setManualCode] = createSignal("");
+  const [showImport, setShowImport] = createSignal(false);
+  const [importJson, setImportJson] = createSignal("");
   const [notice, setNotice] = createSignal("");
+  let fileInputRef: HTMLInputElement | undefined;
   let stopPoll: (() => void) | undefined;
 
   const isPendingState = (st: string) =>
@@ -83,8 +86,37 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   });
   onCleanup(stopPolling);
 
+  const importFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setBusy(true);
+    setNotice("");
+    let ok = 0;
+    const errors: string[] = [];
+    try {
+      for (const file of Array.from(files)) {
+        try {
+          const text = await file.text();
+          apply(await props.action("agy.import", { json: text }));
+          ok += 1;
+        } catch (e) {
+          errors.push(`${file.name}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      if (ok > 0 && errors.length === 0) {
+        setNotice(`已成功导入 ${ok} 个 AGY 账号并完成凭证校验。`);
+      } else if (ok > 0) {
+        setNotice(`成功导入 ${ok} 个账号；部分失败：${errors.join("；")}`);
+      } else if (errors.length > 0) {
+        setNotice(`导入失败：${errors.join("；")}`);
+      }
+    } finally {
+      if (fileInputRef) fileInputRef.value = "";
+      setBusy(false);
+    }
+  };
+
   const run = async (
-    kind: "browser" | "manual" | "submit" | "plan" | "cancel" | "switch" | "delete" | "auto_rotate",
+    kind: "browser" | "manual" | "import_paste" | "submit" | "plan" | "cancel" | "switch" | "delete" | "auto_rotate",
     arg?: string | boolean,
   ) => {
     setBusy(true);
@@ -101,6 +133,16 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
         setManualCode("");
         setNotice("请打开下方 Google 授权页完成登录，并将回调授权码粘贴到输入框提交。");
         poll();
+      } else if (kind === "import_paste") {
+        const raw = importJson().trim();
+        if (!raw) {
+          setNotice("请先粘贴 CPA 或 AGY 导出的 JSON 凭证。");
+          return;
+        }
+        apply(await props.action("agy.import", { json: raw }));
+        setImportJson("");
+        setShowImport(false);
+        setNotice("已成功导入 AGY 账号并完成凭证校验。");
       } else if (kind === "submit") {
         const code = manualCode().trim();
         if (!code) {
@@ -221,7 +263,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
           <div class="row-l">
             <div>添加 / 重登账号</div>
             <div class="row-d">
-              本机点「用浏览器添加账号」会直接唤起系统浏览器进行 Google 授权；远程/无头终端可使用手动粘贴码模式。同一邮箱重登会自动覆盖更新。
+              支持浏览器直登、手动粘贴授权码，或直接导入 CPA / AGY 导出的 OAuth JSON 凭证（可一次多选多个文件）。同一邮箱会自动覆盖更新。
             </div>
           </div>
           <div class="settings-actions">
@@ -231,6 +273,20 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
             <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void run("manual")}>
               手动粘贴码添加（远程）
             </button>
+            <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => fileInputRef?.click()}>
+              导入 CPA 凭证（JSON）
+            </button>
+            <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => setShowImport((v) => !v)}>
+              {showImport() ? "收起粘贴框" : "粘贴 JSON"}
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              multiple
+              style="display:none"
+              onChange={(e) => void importFiles(e.currentTarget.files)}
+            />
             <Show when={isPending()}>
               <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => void run("cancel")}>
                 取消登录
@@ -283,6 +339,26 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
               />
               <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("submit")}>
                 提交授权码
+              </button>
+            </div>
+          </div>
+        </Show>
+
+        <Show when={showImport()}>
+          <div class="row">
+            <div class="row-l">
+              <div>粘贴 CPA / AGY 凭证 JSON</div>
+              <div class="row-d">支持 CPA 导出的 antigravity-*.json 或 AGY StoredToken JSON，提交后自动调用 agy 校验并落槽。</div>
+              <textarea
+                rows={4}
+                placeholder='{"access_token":"...","refresh_token":"...","email":"...","expired":"..."}'
+                value={importJson()}
+                onInput={(e) => setImportJson(e.currentTarget.value)}
+              />
+            </div>
+            <div class="settings-actions">
+              <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("import_paste")}>
+                校验并导入
               </button>
             </div>
           </div>

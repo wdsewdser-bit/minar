@@ -221,6 +221,7 @@ rpc_methods! {
     ChatGptDelete => "chatgpt.delete",
     AgyStatus => "agy.status",
     AgyAdd => "agy.add",
+    AgyImport => "agy.import",
     AgySubmitCode => "agy.submit_code",
     AgyCancelLogin => "agy.cancel_login",
     AgySwitch => "agy.switch",
