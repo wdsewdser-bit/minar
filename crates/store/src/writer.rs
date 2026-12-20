@@ -1389,23 +1389,50 @@ impl Store {
 
     pub fn get_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let root_dir = self.inner.config.root_dir.clone();
-        let result = self.read_with(|conn| {
-            if self.inner.read_pool.quiet {
-                // A supplied database must not redirect offline replay to arbitrary local files.
-                if let Some(meta) = get_blob_meta_with_conn(conn, hash)? {
-                    if let Some(rel) = meta.relpath {
-                        let Ok(root) = root_dir.canonicalize() else { return Ok(None) };
-                        let Ok(base) = root_dir.join("blobs").canonicalize() else { return Ok(None) };
-                        let Ok(path) = root_dir.join(rel).canonicalize() else { return Ok(None) };
-                        if !base.starts_with(root) || !path.starts_with(base) || !path.is_file() {
-                            return Ok(None);
+        // Only query SQLite metadata under the read-pool connection; perform external
+        // filesystem reads after returning the connection so slow disk I/O never starves ReadPool.
+        let row: Option<(String, Option<Vec<u8>>, Option<String>)> = self.read_with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1",
+                    params![hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?)
+        })?;
+        let result: Result<Option<Vec<u8>>, StoreError> = match row {
+            None => Ok(None),
+            Some((storage, inline_data, relpath)) => match storage.as_str() {
+                "inline" => Ok(inline_data),
+                "file" => {
+                    let rel = relpath.ok_or_else(|| {
+                        StoreError::InvalidArgument(format!("missing relpath for file blob {hash}"))
+                    })?;
+                    if self.inner.read_pool.quiet {
+                        // A supplied database must not redirect offline replay to arbitrary local files.
+                        let resolved = root_dir
+                            .canonicalize()
+                            .ok()
+                            .zip(root_dir.join("blobs").canonicalize().ok())
+                            .zip(root_dir.join(&rel).canonicalize().ok())
+                            .and_then(|((root, base), path)| {
+                                (base.starts_with(&root) && path.starts_with(&base) && path.is_file())
+                                    .then_some(path)
+                            });
+                        match resolved {
+                            Some(path) => Ok(Some(fs::read(path)?)),
+                            None => Ok(None),
                         }
-                        return Ok(Some(fs::read(path)?));
+                    } else {
+                        Ok(Some(fs::read(root_dir.join(rel))?))
                     }
                 }
-            }
-            get_blob_with_conn(conn, &root_dir, hash)
-        });
+                "evicted" => Ok(None),
+                other => Err(StoreError::InvalidArgument(format!(
+                    "unknown blob storage kind: {other}"
+                ))),
+            },
+        };
         if self.inner.read_pool.quiet && matches!(&result, Ok(None)) {
             self.inner.offline_missing_blobs.fetch_add(1, Ordering::Relaxed);
         }

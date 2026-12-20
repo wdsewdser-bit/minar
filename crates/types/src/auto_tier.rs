@@ -69,7 +69,7 @@ pub fn decision_input(tier:Tier,effort:ThinkingLevel,user:&str,assistant:&str)->
  let tail=assistant.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>();
  serde_json::json!({"current_tier":tier,"current_effort":effort,"user_message":user.chars().take(8000).collect::<String>(),"previous_assistant_tail":tail}).to_string()
 }
-pub fn relative_tier(current:Tier,direction:&str)->Tier {match direction {"up"=>match current {Tier::Low=>Tier::Med,Tier::Med=>Tier::High,_=>current},"down"=>match current {Tier::High=>Tier::Med,Tier::Med=>Tier::Low,_=>current},_=>current}}
+pub fn relative_tier(current:Tier,direction:&str)->Tier {match direction {"up"=>match current {Tier::Low=>Tier::Med,Tier::Med=>Tier::High,_=>current},"down"=>match current {Tier::XHigh=>Tier::High,Tier::High=>Tier::Med,Tier::Med=>Tier::Low,_=>current},_=>current}}
 pub fn relative_effort(current:ThinkingLevel,direction:&str)->ThinkingLevel {use ThinkingLevel::*;match direction {"up"=>match current {Off=>Low,Low=>Medium,Medium=>High,High=>XHigh,XHigh=>Max,Max=>Max,Persistent=>Persistent},"down"=>match current {Max=>XHigh,XHigh=>High,High=>Medium,Medium=>Low,Low=>Off,Off=>Off,Persistent=>Persistent},_=>current}}
 pub fn accepted_direction<'a>(direction:&'a str,confidence:Option<f64>,up:f64,down:f64,protected:bool)->&'a str {
  if direction=="down"&&(protected||confidence.is_none_or(|c|c<down))||direction=="up"&&confidence.is_none_or(|c|c<up) {"keep"} else {direction}
@@ -98,4 +98,5 @@ mod tests {
   a.suggested_effort=None;let d=h.decide_effort(Tier::Med,ThinkingLevel::High,None,false,a,true);assert_eq!(d.selected_effort,Some(ThinkingLevel::Medium));assert!(!d.adopted);
  }
  #[test] fn explicit_session_state_not_inferred_from_missing_overrides() {let mut s=AutoSelection::manual(Tier::High,ThinkingLevel::High);assert!(!s.enabled(AutoTierMode::Tier));assert!(!s.enabled(AutoTierMode::Effort));s.effort_auto=true;assert!(s.enabled(AutoTierMode::Effort));assert_eq!(s.baseline_effort,ThinkingLevel::High);}
+ #[test] fn relative_tier_steps_down_from_xhigh() {assert_eq!(relative_tier(Tier::XHigh,"down"),Tier::High);assert_eq!(relative_tier(Tier::XHigh,"up"),Tier::XHigh);}
 }

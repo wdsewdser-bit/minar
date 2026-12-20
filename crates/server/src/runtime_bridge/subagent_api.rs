@@ -590,7 +590,11 @@ impl SessionToolRunner {
         registry.configure_keeper_tool_runner(&mut runner);
         runner.window_server = Arc::downgrade(&registry.agy_mcp());
         settings.apply_runner(&mut runner, self.session_id.clone());
-        if team_lead { runner.subagent_registry = Some(Arc::downgrade(&registry)); }
+        if team_lead {
+            runner.subagent_registry = Some(Arc::downgrade(&registry));
+            runner.child_override = self.child_override.clone();
+            runner.child_slots = self.child_slots.clone();
+        }
         if !settings.readonly {
             if let Some(host) = &self.mcp_host {
                 runner.attach_mcp_host(Arc::clone(host));

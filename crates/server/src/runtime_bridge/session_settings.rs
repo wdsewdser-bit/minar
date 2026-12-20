@@ -1005,7 +1005,7 @@ impl RuntimeService {
                         }
                     }
                     if let Some((settings_str, selected)) = model_write {
-                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.origin',json_extract(settings_json,'$.origin'),'$.makefun_child',json_extract(settings_json,'$.makefun_child')), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.origin',json_extract(settings_json,'$.origin'),'$.makefun_child',json_extract(settings_json,'$.makefun_child'),'$.child_override',json_extract(settings_json,'$.child_override')), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
                             (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
                     }
                     if let Some(ultra) = ultra_upd {
@@ -1046,7 +1046,13 @@ impl RuntimeService {
                             (st, now, &sid),
                         )?;
                         tx.execute(
-                            "UPDATE session SET state=?1, updated_at_ms=?2 WHERE parent_session_id=?3 AND state<>'deleted'",
+                            "WITH RECURSIVE descendants(id) AS (
+                                SELECT id FROM session WHERE parent_session_id=?3
+                                UNION ALL
+                                SELECT s.id FROM session s JOIN descendants d ON s.parent_session_id=d.id
+                             )
+                             UPDATE session SET state=?1, updated_at_ms=?2
+                             WHERE id IN (SELECT id FROM descendants) AND state<>'deleted'",
                             (st, now, &sid),
                         )?;
                     }

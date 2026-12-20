@@ -406,12 +406,18 @@ impl RuntimeService {
                     auth::now_ms(),
                 )?;
                 // 返回实际换窗后的 epoch / Return the epoch after the actual handoff.
+                let handoff_expected: u64 = self.store.read_with(|c| {
+                    Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| r.get(0))?)
+                })?;
                 epoch_id = handle
-                    .compact(ActorCompactRequest {
-                        mode: harness_types::rpc::CompactMode::SkeletalHandoff,
-                        target_checkpoint_id: None,
-                        explicit_squash_requested: false,
-                    })
+                    .compact_checked(
+                        ActorCompactRequest {
+                            mode: harness_types::rpc::CompactMode::SkeletalHandoff,
+                            target_checkpoint_id: None,
+                            explicit_squash_requested: false,
+                        },
+                        Some(handoff_expected),
+                    )
                     .await
                     .map_err(runtime_rpc_error)?
                     .epoch_id;

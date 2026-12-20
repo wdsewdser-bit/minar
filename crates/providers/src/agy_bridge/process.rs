@@ -162,16 +162,12 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         })?;
         let pid = child.id();
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(stdin_payload.as_bytes());
-            let _ = stdin.flush();
-            drop(stdin);
-        }
-
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (tx, rx) = mpsc::unbounded_channel();
 
+        // Spawn stdout & stderr drainers before feeding stdin to prevent Windows 4KiB pipe deadlocks.
         std::thread::spawn(move || {
             if let Some(out) = stdout {
                 let mut reader = BufReader::new(out);
@@ -191,12 +187,35 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         });
 
         let stderr_handle = std::thread::spawn(move || {
+            const MAX_STDERR_BUF: usize = 16 * 1024;
+            const KEEP_STDERR_TAIL: usize = 8 * 1024;
             let mut buf = Vec::new();
             if let Some(mut err) = stderr {
-                let _ = err.read_to_end(&mut buf);
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match err.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.len() > MAX_STDERR_BUF {
+                                let drop_len = buf.len() - KEEP_STDERR_TAIL;
+                                buf.drain(..drop_len);
+                            }
+                        }
+                    }
+                }
             }
-            tail_utf8_bytes(&String::from_utf8_lossy(&buf), 8192).to_owned()
+            tail_utf8_bytes(&String::from_utf8_lossy(&buf), KEEP_STDERR_TAIL).to_owned()
         });
+
+        if let Some(mut stdin) = stdin {
+            let payload = stdin_payload.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+                let _ = stdin.flush();
+                drop(stdin);
+            });
+        }
 
         let wait_handle = std::thread::spawn(move || child.wait().ok().and_then(|st| st.code()));
 

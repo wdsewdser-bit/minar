@@ -573,8 +573,8 @@ impl BridgeProcessClient {
                                 active_turn_tx.lock().expect("active_turn_tx").as_ref()
                             {
                                 let _ = tx.send(BridgeOutputFrame::Event(val));
-                                } else {
-                                    eprintln!("[claude-bridge] event outside active turn: {}", val["event"]);
+                            } else if val["event"] != "state_changed" {
+                                eprintln!("[claude-bridge] event outside active turn: {}", val["event"]);
                             }
                         }
                     }

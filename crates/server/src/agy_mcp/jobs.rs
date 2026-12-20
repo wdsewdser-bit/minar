@@ -23,7 +23,11 @@ pub(crate) async fn wait_run_code_watchdog(jobs: &JobRegistry, id: &JobId, limit
     // A paused or advanced Tokio clock must not expire the wall-clock budget early.
     let start = std::time::Instant::now();
     while start.elapsed() < limit { tokio::time::sleep(Duration::from_millis(250)).await; }
-    while !jobs.claim_run_code_timeout(id) { tokio::time::sleep(Duration::from_millis(20)).await; }
+    let mut backoff_ms = 20u64;
+    while !jobs.claim_run_code_timeout(id) {
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms.saturating_mul(2)).min(250);
+    }
 }
 
 // The slot can change hands while a call is queued. Read its current owner

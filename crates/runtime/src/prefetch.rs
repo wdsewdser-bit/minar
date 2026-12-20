@@ -17,6 +17,7 @@ mod windows;
 
 pub const FAST_PASS_BUDGET: Duration = Duration::from_millis(300);
 pub const HARD_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_AGENT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SLICES: usize = 16;
 const MAX_LINES: usize = 200;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -211,7 +212,7 @@ impl SmartSlicePrefetcher {
                 )
             }
         };
-        let total_budget = self.model.total_budget().min(HARD_TIMEOUT);
+        let total_budget = self.model.total_budget().min(MAX_AGENT_TIMEOUT);
         let decision_budget = self.model.decision_budget(&target).min(total_budget);
         let model_id = Some(target.model_id.clone());
         let id = input.input_id.clone();

@@ -144,8 +144,9 @@ const usageTokens = (row: TeamUsageTokens) =>
 const costText = (usd: number | null) => usd === null ? "" : ` · 已报告费用 $${usd.toLocaleString("en-US", { maximumFractionDigits: 6 })}`;
 
 function TeamUsage(props: { usage: NonNullable<TeamBoard["usage"]> }) {
-  const buckets = () => Object.keys(props.usage.tiers)
-    .sort((a, b) => Object.keys(tierLabels).indexOf(a) - Object.keys(tierLabels).indexOf(b));
+  const tierOrder = Object.keys(tierLabels);
+  const tierRank = (k: string) => { const idx = tierOrder.indexOf(k); return idx === -1 ? Number.MAX_SAFE_INTEGER : idx; };
+  const buckets = () => Object.keys(props.usage.tiers).sort((a, b) => tierRank(a) - tierRank(b));
   const Bucket = (p: { title: string; bucket: TeamUsageBucket }) => <details class="team-usage-bucket">
     <summary><b>{p.title}</b> · {p.bucket.attempts.length} 次<span>{usageTokens(p.bucket)}{costText(p.bucket.cost_usd)}</span></summary>
     <ul><For each={p.bucket.attempts}>{row => <li>
