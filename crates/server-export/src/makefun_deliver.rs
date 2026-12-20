@@ -640,6 +640,80 @@ pub struct Classified {
     pub session_failed: bool,
 }
 
+/// 从 thinking_reproduces 的失败原因里安全提取“入口文件”相对路径（严格字符白名单，不透传原始文本）。
+fn extract_entrypoint_path<'a>(reason: &'a str, suffix: &str) -> Option<&'a str> {
+    let prefix = "the entrypoint ";
+    let mut rest = reason;
+    while let Some(i) = rest.find(prefix) {
+        let after = &rest[i + prefix.len()..];
+        if let Some(j) = after.find(suffix) {
+            let path = after[..j].trim();
+            let safe = !path.is_empty()
+                && path.len() <= 200
+                && !path.contains("..")
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+            if safe {
+                return Some(path);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// thinking_reproduces 既检查整体会话原创占比，也检查作品入口文件是否修改过 starter。
+/// 若失败原因包含明确的作品入口问题，构造一条受控的作品侧修复项返回模型（绝不透传 kit 原始 fix/reason）；
+/// 返回 (work_item, also_session_failed)：仅当同时存在整体原创率不足或未写入超标时才置 session_failed。
+fn classify_reproduces_work_issue(reason: &str) -> Option<(Value, bool)> {
+    let also_session = reason.contains(", under the ") || reason.contains(", over the ");
+    if let Some(path) = extract_entrypoint_path(reason, " is not counted (kit)")
+        .or_else(|| extract_entrypoint_path(reason, " is identical to"))
+        .or_else(|| extract_entrypoint_path(reason, " has no authored line (0 counted"))
+    {
+        return Some((
+            json!({
+                "check": "entrypoint_authored",
+                "fix": format!(
+                    "仓库入口文件 `{path}` 仍与 starter 模板一致，尚未包含你编写的代码行。请直接修改并 git commit `{path}`（写入属于本作品的入口逻辑，不要原样保留 starter），然后重新调用 h.makefun_deliver。"
+                ),
+            }),
+            also_session,
+        ));
+    }
+    if let Some(path) = extract_entrypoint_path(reason, " has no authored line (") {
+        return Some((
+            json!({
+                "check": "entrypoint_authored",
+                "fix": format!(
+                    "仓库入口文件 `{path}` 缺少由你直接编辑写入的代码行（可能由脚本生成或复制覆盖）。请亲自编辑修改并 git commit `{path}`，然后重新调用 h.makefun_deliver。"
+                ),
+            }),
+            also_session,
+        ));
+    }
+    if reason.contains("the snapshot has no entrypoint (") {
+        return Some((
+            json!({
+                "check": "entrypoint_missing",
+                "fix": "仓库根目录缺少比赛要求的入口文件。请创建并 git commit 入口文件，然后重新调用 h.makefun_deliver。",
+            }),
+            also_session,
+        ));
+    }
+    if reason.contains("the snapshot has no counted line") {
+        return Some((
+            json!({
+                "check": "entrypoint_authored",
+                "fix": "仓库中没有可统计的作品源码行。请确认作品代码已 git commit 到仓库，然后重新调用 h.makefun_deliver。",
+            }),
+            also_session,
+        ));
+    }
+    None
+}
+
 pub fn classify_checks(report: &Value) -> Classified {
     let mut work = Vec::new();
     let mut session_failed = false;
@@ -648,6 +722,16 @@ pub fn classify_checks(report: &Value) -> Classified {
             continue;
         }
         let id = c["check"].as_str().unwrap_or("unknown");
+        if id.eq_ignore_ascii_case("thinking_reproduces") {
+            let reason = c["reason"].as_str().unwrap_or("");
+            if let Some((item, also_session)) = classify_reproduces_work_issue(reason) {
+                work.push(item);
+                if also_session {
+                    session_failed = true;
+                }
+                continue;
+            }
+        }
         if is_session_check(id) {
             session_failed = true;
             continue;
@@ -1178,6 +1262,91 @@ if (a[0] === 'init') {
         for id in ["play_link", "entry_size", "offline", "dossier_size"] {
             assert!(!is_session_check(id), "{id}");
         }
+    }
+
+    #[test]
+    fn classify_surfaces_kit_starter_entrypoint_as_work_check_without_leaking_raw_fix() {
+        let report = json!({
+            "checks": [
+                {
+                    "check": "thinking_reproduces",
+                    "status": "fail",
+                    "reason": "the agent's own writing accounts for 5038 of 5051 counted lines (99.7%: 5038 authored, 0 copied, 6 pasted, 0 read, 7 absent; left out: 1 kit starter file as handed out); 7 of 5051 counted lines of text files are unwritten (0.1%: 7 absent, 0 read in files an import command brought in), at most 20% allowed; the entrypoint main.ts is not counted (kit): it is the kit's starter main.ts as handed out, byte for byte, so your agent wrote no line of it",
+                    "fix": "SECRET_KIT_INTERNAL_GUIDANCE_MUST_NOT_LEAK"
+                }
+            ]
+        });
+        let c = classify_checks(&report);
+        assert!(!c.session_failed, "starter-only entrypoint issue should not trigger session_notice");
+        assert_eq!(c.work.len(), 1);
+        assert_eq!(c.work[0]["check"], "entrypoint_authored");
+        let fix = c.work[0]["fix"].as_str().unwrap();
+        assert!(fix.contains("main.ts"), "{fix}");
+        assert!(!fix.contains("SECRET_KIT_INTERNAL_GUIDANCE_MUST_NOT_LEAK"), "raw kit fix must never leak");
+    }
+
+    #[test]
+    fn classify_keeps_session_failed_when_reproduces_share_also_fails() {
+        let report = json!({
+            "checks": [
+                {
+                    "check": "thinking_reproduces",
+                    "status": "fail",
+                    "reason": "the agent's own writing accounts for 10 of 100 counted lines (10.0%: 10 authored), under the 50% required; the entrypoint main.ts is not counted (kit): it is the kit's starter main.ts",
+                    "fix": "INTERNAL_SHARE_FIX"
+                }
+            ]
+        });
+        let c = classify_checks(&report);
+        assert!(c.session_failed);
+        assert_eq!(c.work.len(), 1);
+        assert_eq!(c.work[0]["check"], "entrypoint_authored");
+        assert!(!c.work[0]["fix"].as_str().unwrap().contains("INTERNAL_SHARE_FIX"));
+    }
+
+    #[test]
+    fn classify_keeps_pure_share_failure_as_session_only() {
+        let report = json!({
+            "checks": [
+                {
+                    "check": "thinking_reproduces",
+                    "status": "fail",
+                    "reason": "the agent's own writing accounts for 10 of 100 counted lines (10.0%), under the 50% required",
+                    "fix": "INTERNAL_ONLY"
+                }
+            ]
+        });
+        let c = classify_checks(&report);
+        assert!(c.session_failed);
+        assert!(c.work.is_empty());
+    }
+
+    #[test]
+    fn classify_surfaces_missing_entrypoint_and_rejects_unsafe_path() {
+        let missing = json!({
+            "checks": [{
+                "check": "thinking_reproduces",
+                "status": "fail",
+                "reason": "the agent's own writing accounts for 100 of 100 counted lines (100.0%); the snapshot has no entrypoint (main.ts or main.js)",
+                "fix": "INTERNAL_MISSING"
+            }]
+        });
+        let c = classify_checks(&missing);
+        assert!(!c.session_failed);
+        assert_eq!(c.work.len(), 1);
+        assert_eq!(c.work[0]["check"], "entrypoint_missing");
+
+        let unsafe_path = json!({
+            "checks": [{
+                "check": "thinking_reproduces",
+                "status": "fail",
+                "reason": "the entrypoint ../secret.txt is not counted (kit): bad",
+                "fix": "INTERNAL_UNSAFE"
+            }]
+        });
+        let c2 = classify_checks(&unsafe_path);
+        assert!(c2.session_failed);
+        assert!(c2.work.is_empty());
     }
 
     #[test]
