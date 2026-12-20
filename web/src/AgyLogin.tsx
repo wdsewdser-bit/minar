@@ -12,11 +12,15 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   const [loginState, setLoginState] = createSignal("idle");
   const [url, setUrl] = createSignal("");
   const [browserOpenedByCli, setBrowserOpenedByCli] = createSignal(false);
+  const [planOptions, setPlanOptions] = createSignal<string[]>([]);
+  const [planMax, setPlanMax] = createSignal<number>(0);
   const [manualCode, setManualCode] = createSignal("");
   const [notice, setNotice] = createSignal("");
   let stopPoll: (() => void) | undefined;
 
-  const isPending = () => loginState() === "pending_browser" || loginState() === "pending_manual";
+  const isPendingState = (st: string) =>
+    st === "pending_browser" || st === "pending_manual" || st === "pending_plan";
+  const isPending = () => isPendingState(loginState());
 
   const apply = (value: Record<string, unknown>) => {
     setAccounts(Array.isArray(value.accounts) ? (value.accounts as AgyAccount[]) : []);
@@ -24,18 +28,22 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
     const nextState = typeof value.login_state === "string" ? value.login_state : "idle";
     setLoginState(nextState);
     setBrowserOpenedByCli(value.browser_opened_by_cli === true);
+    setPlanOptions(Array.isArray(value.plan_options) ? (value.plan_options as string[]) : []);
+    setPlanMax(typeof value.plan_max === "number" ? value.plan_max : 0);
     if (typeof value.authorization_url === "string" && value.authorization_url) {
       try {
         setUrl(agyAuthorizationUrl(value.authorization_url));
       } catch {
         setUrl("");
       }
-    } else if (nextState !== "pending_browser" && nextState !== "pending_manual") {
+    } else if (!isPendingState(nextState)) {
       setUrl("");
     }
     if (nextState === "complete") {
       setManualCode("");
       setNotice("AGY 账号已添加到本地隔离目录。");
+    } else if (nextState === "pending_plan") {
+      setNotice("该 Google 账号下有多个 AGY 计划，请在下方选择要绑定的计划。");
     } else if (nextState.startsWith("failed:")) {
       setNotice(nextState.slice("failed:".length).trim() || "AGY 登录失败");
     }
@@ -52,7 +60,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
       void props.action("agy.status").then((v) => {
         apply(v);
         const st = typeof v.login_state === "string" ? v.login_state : "idle";
-        if (st !== "pending_browser" && st !== "pending_manual") stopPolling();
+        if (!isPendingState(st)) stopPolling();
       }).catch(() => {});
     }, 2000);
   };
@@ -64,7 +72,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
       apply(value);
       setLoaded(true);
       const st = typeof value.login_state === "string" ? value.login_state : "idle";
-      if (st === "pending_browser" || st === "pending_manual") poll();
+      if (isPendingState(st)) poll();
     } catch {
       setLoaded(false);
     }
@@ -76,7 +84,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   onCleanup(stopPolling);
 
   const run = async (
-    kind: "browser" | "manual" | "submit" | "cancel" | "switch" | "delete" | "auto_rotate",
+    kind: "browser" | "manual" | "submit" | "plan" | "cancel" | "switch" | "delete" | "auto_rotate",
     arg?: string | boolean,
   ) => {
     setBusy(true);
@@ -102,6 +110,11 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
         const res = await props.action("agy.submit_code", { code });
         apply(res);
         setNotice("已提交授权码，正在等待 AGY 完成凭据落盘…");
+        poll();
+      } else if (kind === "plan" && typeof arg === "string") {
+        const res = await props.action("agy.submit_code", { code: arg });
+        apply(res);
+        setNotice("已选择订阅计划，正在完成登录…");
         poll();
       } else if (kind === "cancel") {
         stopPolling();
@@ -232,6 +245,25 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
               {browserOpenedByCli() ? "打开 Google 授权页（浏览器未自动弹出时点此）" : "打开 Google 授权页"}
             </a>
           </p>
+        </Show>
+
+        <Show when={loginState() === "pending_plan"}>
+          <div class="row">
+            <div class="row-l">
+              <div>选择 AGY 计划</div>
+              <div class="row-d">请选择此 Google 账号对应的 AGY 计划：</div>
+            </div>
+            <div class="settings-actions">
+              <For each={planOptions().length > 0
+                ? planOptions().map((label, idx) => ({ num: String(idx + 1), label }))
+                : Array.from({ length: Math.max(planMax(), 1) }, (_, idx) => ({ num: String(idx + 1), label: `计划 ${idx + 1}` }))
+              }>{(opt) => (
+                <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("plan", opt.num)}>
+                  {opt.label}
+                </button>
+              )}</For>
+            </div>
+          </div>
         </Show>
 
         <Show when={loginState() === "pending_manual"}>

@@ -27,6 +27,8 @@ export interface AgyStatusResponse {
   login_state: string;
   authorization_url: string | null;
   browser_opened_by_cli: boolean;
+  plan_options?: string[];
+  plan_max?: number | null;
   accounts_root?: string;
   accounts: AgyAccount[];
 }

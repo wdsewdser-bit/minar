@@ -16,6 +16,10 @@ test("E5 actual model mismatch is conspicuous, matching model has no warning and
  s=reduceState(s,{type:"event.received",event});const m=s.sessions.s.messages[0];assert(modelMismatch(m.selectedModel,m.actualModel));assert.equal(m.reasoning,"think");
  assert.equal(modelMismatch("claude-haiku-5-5","claude-haiku-5-5"),false);
  assert.equal(modelMismatch("haiku","claude-haiku-5-5"),false);
+ assert.equal(modelMismatch("gemini-4-neon","gemini-4-neon-high"),false);
+ assert.equal(modelMismatch("gemini-4-neon","gemini-4-neon-low"),false);
+ assert.equal(modelMismatch("gemini-4-neon-low","gemini-4-neon-high"),true);
+ assert.equal(modelMismatch("gemini-4-neon","gemini-4-carbon-high"),true);
  assert.equal(modelMismatch(undefined,undefined),false);
 });
 test("E2 live snapshots and deltas retain thinking separately from text",()=>{

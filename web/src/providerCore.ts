@@ -111,9 +111,12 @@ export function modelLabel(id: string, pool?: ModelPoolItem[], providerId?: stri
 }
 export function modelMismatch(selected?: string, actual?: string): boolean {
   if (!selected || !actual) return false;
+  if (selected === actual) return false;
+  // Folded base models (e.g. gemini-4-neon) resolve to effort-suffixed wire IDs (gemini-4-neon-high).
+  if (selected === family(actual)) return false;
   // Old replay may contain only a Claude short name, not its resolved model ID.
   const actualFamily = actual.match(/^claude-(fable|opus|haiku|sonnet)-[0-9]/);
-  return selected !== actual && selected !== actualFamily?.[1];
+  return selected !== actualFamily?.[1];
 }
 export function modelVisionSupport(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): boolean | undefined {
   const item = findPoolItem(pool, p?.provider_id, model);

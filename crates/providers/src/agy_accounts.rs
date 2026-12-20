@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use harness_types::ProviderError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -166,6 +166,8 @@ struct PendingLogin {
     kind: LoginKind,
     staging_dir: PathBuf,
     authorization_url: Option<String>,
+    plan_options: Vec<String>,
+    plan_max: Option<u32>,
     cancel: CancellationToken,
     stdin_tx: Option<mpsc::Sender<String>>,
 }
@@ -327,6 +329,12 @@ impl AgyAccountSession {
             .pending
             .as_ref()
             .is_some_and(|p| p.kind == LoginKind::Browser);
+        let plan_options = guard
+            .pending
+            .as_ref()
+            .map(|p| p.plan_options.clone())
+            .unwrap_or_default();
+        let plan_max = guard.pending.as_ref().and_then(|p| p.plan_max);
         json!({
             "logged_in": !guard.index.accounts.is_empty(),
             "active": guard.index.active,
@@ -334,6 +342,8 @@ impl AgyAccountSession {
             "login_state": guard.login_state,
             "authorization_url": authorization_url,
             "browser_opened_by_cli": browser_opened_by_cli,
+            "plan_options": plan_options,
+            "plan_max": plan_max,
             "accounts_root": self.root.to_string_lossy(),
             "accounts": accounts,
         })
@@ -620,12 +630,24 @@ impl AgyAccountSession {
             ));
         }
         let tx = {
-            let guard = self.state.lock().unwrap();
-            guard
+            let mut guard = self.state.lock().unwrap();
+            let waiting_plan = guard.login_state == "pending_plan";
+            let tx = guard
                 .pending
                 .as_ref()
-                .filter(|p| p.kind == LoginKind::Manual)
-                .and_then(|p| p.stdin_tx.clone())
+                .filter(|p| waiting_plan || p.kind == LoginKind::Manual)
+                .and_then(|p| p.stdin_tx.clone());
+            if waiting_plan && tx.is_some() {
+                if let Some(p) = guard.pending.as_mut() {
+                    p.plan_options.clear();
+                    p.plan_max = None;
+                    guard.login_state = match p.kind {
+                        LoginKind::Browser => "pending_browser".to_owned(),
+                        LoginKind::Manual => "pending_manual".to_owned(),
+                    };
+                }
+            }
+            tx
         }
         .ok_or(AgyAccountError::NoPendingManualLogin)?;
 
@@ -659,12 +681,10 @@ impl AgyAccountSession {
             std_cmd.arg("--no-browser");
         }
         std_cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-        std_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        if kind == LoginKind::Manual {
-            std_cmd.stdin(Stdio::piped());
-        } else {
-            std_cmd.stdin(Stdio::null());
-        }
+        std_cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let mut child = tokio::process::Command::from(std_cmd).spawn().map_err(|e| {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -675,22 +695,16 @@ impl AgyAccountSession {
         })?;
 
         let cancel = CancellationToken::new();
-        let (stdin_tx, mut stdin_rx) = if kind == LoginKind::Manual {
-            let (tx, rx) = mpsc::channel::<String>(2);
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(4);
 
-        if let (Some(mut child_stdin), Some(mut rx)) = (child.stdin.take(), stdin_rx.take()) {
+        if let Some(mut child_stdin) = child.stdin.take() {
             tokio::spawn(async move {
-                while let Some(code) = rx.recv().await {
-                    let line = format!("{code}
-");
-                    if child_stdin.write_all(line.as_bytes()).await.is_ok() {
-                        let _ = child_stdin.flush().await;
+                while let Some(code) = stdin_rx.recv().await {
+                    let line = format!("{code}\n");
+                    if child_stdin.write_all(line.as_bytes()).await.is_err() {
+                        break;
                     }
-                    break;
+                    let _ = child_stdin.flush().await;
                 }
             });
         }
@@ -707,8 +721,10 @@ impl AgyAccountSession {
                 kind,
                 staging_dir: staging_dir.clone(),
                 authorization_url: None,
+                plan_options: Vec::new(),
+                plan_max: None,
                 cancel: cancel.clone(),
-                stdin_tx,
+                stdin_tx: Some(stdin_tx.clone()),
             });
         }
 
@@ -716,25 +732,29 @@ impl AgyAccountSession {
         let url_tx = Arc::new(Mutex::new(Some(url_tx)));
         let parsed_email = Arc::new(Mutex::new(None::<String>));
         let output_tail = Arc::new(Mutex::new(String::new()));
+        let seen_plan_options = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        let spawn_reader = |reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        let spawn_reader = |mut reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
                             session: Arc<AgyAccountSession>,
                             url_tx: Arc<Mutex<Option<oneshot::Sender<String>>>>,
                             parsed_email: Arc<Mutex<Option<String>>>,
-                            output_tail: Arc<Mutex<String>>| {
+                            output_tail: Arc<Mutex<String>>,
+                            seen_plan_options: Arc<Mutex<Vec<String>>>,
+                            stdin_tx: mpsc::Sender<String>| {
             tokio::spawn(async move {
-                let mut lines = BufReader::new(reader).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut buf = [0u8; 1024];
+                let mut pending = String::new();
+                let mut handle_line = |line: &str| {
                     {
                         let mut tail = output_tail.lock().unwrap();
-                        if tail.len() < 2048 {
+                        if tail.len() < 4096 {
                             if !tail.is_empty() {
                                 tail.push('\n');
                             }
-                            tail.push_str(&line);
+                            tail.push_str(line);
                         }
                     }
-                    if let Some(url) = extract_oauth_url(&line) {
+                    if let Some(url) = extract_oauth_url(line) {
                         {
                             let mut guard = session.state.lock().unwrap();
                             if let Some(p) = guard.pending.as_mut().filter(|p| p.id == login_id) {
@@ -747,11 +767,72 @@ impl AgyAccountSession {
                             let _ = tx.send(url);
                         }
                     }
-                    if let Some(email) = extract_logged_in_email(&line) {
+                    if let Some(email) = extract_logged_in_email(line) {
                         let mut slot = parsed_email.lock().unwrap();
                         if slot.is_none() {
                             *slot = Some(email);
                         }
+                    }
+                    if let Some(opt) = parse_plan_option_line(line) {
+                        let mut opts = seen_plan_options.lock().unwrap();
+                        if !opts.contains(&opt) {
+                            opts.push(opt);
+                        }
+                    }
+                };
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) => {
+                            let rem = pending.trim_end_matches('\r');
+                            if !rem.is_empty() {
+                                handle_line(rem);
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            while let Some(nl) = pending.find('\n') {
+                                let line = pending[..nl].trim_end_matches('\r').to_owned();
+                                pending.drain(..=nl);
+                                handle_line(&line);
+                                if let Some(max_plans) = parse_plan_number_prompt(&line) {
+                                    if max_plans == 1 {
+                                        let _ = stdin_tx.try_send("1".to_owned());
+                                    } else if max_plans > 1 {
+                                        let opts = seen_plan_options.lock().unwrap().clone();
+                                        let mut guard = session.state.lock().unwrap();
+                                        if let Some(p) =
+                                            guard.pending.as_mut().filter(|p| p.id == login_id)
+                                        {
+                                            p.plan_options = opts;
+                                            p.plan_max = Some(max_plans);
+                                            guard.login_state = "pending_plan".to_owned();
+                                        }
+                                    }
+                                }
+                            }
+                            // Handle interactive prompts printed without a trailing newline
+                            // (e.g. "Enter plan number (1-1, or q to cancel): ").
+                            if let Some(max_plans) = parse_plan_number_prompt(&pending) {
+                                let prompt_text = pending.trim_end_matches('\r').to_owned();
+                                pending.clear();
+                                handle_line(&prompt_text);
+                                if max_plans == 1 {
+                                    let _ = stdin_tx.try_send("1".to_owned());
+                                } else if max_plans > 1 {
+                                    let opts = seen_plan_options.lock().unwrap().clone();
+                                    let mut guard = session.state.lock().unwrap();
+                                    if let Some(p) =
+                                        guard.pending.as_mut().filter(|p| p.id == login_id)
+                                    {
+                                        p.plan_options = opts;
+                                        p.plan_max = Some(max_plans);
+                                        guard.login_state = "pending_plan".to_owned();
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
             })
@@ -765,6 +846,8 @@ impl AgyAccountSession {
                 Arc::clone(&url_tx),
                 Arc::clone(&parsed_email),
                 Arc::clone(&output_tail),
+                Arc::clone(&seen_plan_options),
+                stdin_tx.clone(),
             ));
         }
         if let Some(stderr) = child.stderr.take() {
@@ -774,8 +857,11 @@ impl AgyAccountSession {
                 Arc::clone(&url_tx),
                 Arc::clone(&parsed_email),
                 Arc::clone(&output_tail),
+                Arc::clone(&seen_plan_options),
+                stdin_tx.clone(),
             ));
         }
+        drop(stdin_tx);
 
         let session_bg = Arc::clone(self);
         let staging_bg = staging_dir.clone();
@@ -1088,14 +1174,22 @@ fn copy_credentials_into_slot(staging: &Path, target: &Path) -> Result<(), AgyAc
         let _ = fs::copy(&marker, target.join("antigravity-unified-session"));
     }
     let src_cli = staging.join("antigravity-cli");
-    for name in [
-        "antigravity-oauth-token-unified",
-        "antigravity-oauth-token",
-    ] {
-        let src = src_cli.join(name);
-        if src.is_file() {
-            fs::copy(&src, target_cli.join(name))
-                .map_err(|e| AgyAccountError::Storage(format!("copying token {name}: {e}")))?;
+    if let Ok(entries) = fs::read_dir(&src_cli) {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            if !src.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(".log") {
+                continue;
+            }
+            fs::copy(&src, target_cli.join(&name)).map_err(|e| {
+                AgyAccountError::Storage(format!(
+                    "copying credential file {}: {e}",
+                    name.to_string_lossy()
+                ))
+            })?;
         }
     }
     Ok(())
@@ -1246,6 +1340,8 @@ pub(crate) fn extract_logged_in_email(line: &str) -> Option<String> {
         "authenticated successfully as ",
         "Authenticated as ",
         "Signed in as ",
+        "Signed in (",
+        "Select a plan for ",
     ] {
         if let Some(pos) = line.find(prefix) {
             let rest = line[pos + prefix.len()..].trim();
@@ -1253,10 +1349,42 @@ pub(crate) fn extract_logged_in_email(line: &str) -> Option<String> {
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
-                .trim_matches(|c| matches!(c, '.' | ',' | ';' | '"' | '\'' | ')' | '('));
+                .trim_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '"' | '\'' | ')' | '('));
             if token.contains('@') && token.len() >= 3 {
                 return Some(token.to_owned());
             }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_plan_number_prompt(text: &str) -> Option<u32> {
+    let marker = "Enter plan number (1-";
+    let pos = text.find(marker)?;
+    let rest = &text[pos + marker.len()..];
+    let digits_end = rest.find(|c: char| !c.is_ascii_digit())?;
+    if digits_end == 0 {
+        return None;
+    }
+    let max_num = rest[..digits_end].parse::<u32>().ok()?;
+    if rest[digits_end..].contains(':') {
+        Some(max_num)
+    } else {
+        None
+    }
+}
+
+fn parse_plan_option_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 || digits_len > 2 {
+        return None;
+    }
+    let rest = &trimmed[digits_len..];
+    if rest.starts_with(". ") || rest.starts_with(") ") {
+        let label = rest[2..].trim();
+        if !label.is_empty() {
+            return Some(trimmed.to_owned());
         }
     }
     None
@@ -1415,5 +1543,159 @@ mod tests {
             extract_logged_in_email("OAuth: authenticated successfully as bob@team.io"),
             Some("bob@team.io".into())
         );
+        assert_eq!(
+            extract_logged_in_email("Select a plan for team@example.com:"),
+            Some("team@example.com".into())
+        );
+        assert_eq!(
+            extract_logged_in_email("Signed in (carol@example.com)."),
+            Some("carol@example.com".into())
+        );
+        assert_eq!(
+            parse_plan_number_prompt("Enter plan number (1-1, or q to cancel): "),
+            Some(1)
+        );
+        assert_eq!(
+            parse_plan_number_prompt("Enter plan number (1-3, or q to cancel):"),
+            Some(3)
+        );
+        assert_eq!(parse_plan_number_prompt("Enter plan number (1-"), None);
+    }
+
+    #[cfg(windows)]
+    fn write_fake_agy_login_cmd(root: &Path, name: &str, js_body: &str) -> PathBuf {
+        let js_path = root.join(format!("{name}.cjs"));
+        fs::write(&js_path, js_body).unwrap();
+        let cmd_path = root.join(format!("{name}.cmd"));
+        fs::write(
+            &cmd_path,
+            format!("@echo off\r\nnode \"{}\" %*\r\n", js_path.display()),
+        )
+        .unwrap();
+        cmd_path
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn browser_login_auto_selects_single_plan_prompt_without_newline() {
+        let root = temp_root("auto-plan");
+        let fake_agy = write_fake_agy_login_cmd(
+            &root,
+            "fake-agy-single",
+            r#"
+const fs = require('fs');
+const path = require('path');
+const gdArg = process.argv.find(a => a.startsWith('--gemini_dir='));
+const gd = gdArg.slice('--gemini_dir='.length);
+process.stdout.write('Opening browser for Google sign-in: https://accounts.google.com/o/oauth2/v2/auth?test=1\n');
+process.stdout.write('Select a plan for team1@example.com:\n');
+process.stdout.write('  1. Antigravity Team\n');
+process.stdout.write('Enter plan number (1-1, or q to cancel): ');
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk;
+  if (buf.includes('\n')) {
+    const pick = buf.trim();
+    if (pick !== '1') { process.exit(2); }
+    fs.mkdirSync(path.join(gd, 'antigravity-cli'), { recursive: true });
+    fs.writeFileSync(path.join(gd, 'antigravity-unified-session'), '');
+    fs.writeFileSync(path.join(gd, 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+      token: { access_token: 'tok-1', refresh_token: 'ref-1' },
+      id_token_email: 'team1@example.com'
+    }));
+    process.stdout.write('Signed in (team1@example.com).\n');
+    process.exit(0);
+  }
+});
+"#,
+        );
+
+        let session = Arc::new(AgyAccountSession::with_root(root.clone(), Some(fake_agy)));
+        let res = session.browser_begin().await.unwrap();
+        assert_eq!(res["method"], "browser");
+
+        let mut completed = false;
+        for _ in 0..40 {
+            let st = session.status();
+            if st["login_state"] == "complete" {
+                assert_eq!(st["accounts"].as_array().unwrap().len(), 1);
+                assert_eq!(st["accounts"][0]["email"], "team1@example.com");
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(completed, "expected browser login to auto-select plan 1-1 and complete; status={}", session.status());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn browser_login_exposes_multi_plan_prompt_and_accepts_selection() {
+        let root = temp_root("multi-plan");
+        let fake_agy = write_fake_agy_login_cmd(
+            &root,
+            "fake-agy-multi",
+            r#"
+const fs = require('fs');
+const path = require('path');
+const gdArg = process.argv.find(a => a.startsWith('--gemini_dir='));
+const gd = gdArg.slice('--gemini_dir='.length);
+process.stdout.write('Opening browser for Google sign-in: https://accounts.google.com/o/oauth2/v2/auth?test=2\n');
+process.stdout.write('Select a plan for multi@example.com:\n');
+process.stdout.write('  1. Personal\n');
+process.stdout.write('  2. Team Pro\n');
+process.stdout.write('Enter plan number (1-2, or q to cancel): ');
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk;
+  if (buf.includes('\n')) {
+    const pick = buf.trim();
+    if (pick !== '2') { process.exit(3); }
+    fs.mkdirSync(path.join(gd, 'antigravity-cli'), { recursive: true });
+    fs.writeFileSync(path.join(gd, 'antigravity-unified-session'), '');
+    fs.writeFileSync(path.join(gd, 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+      token: { access_token: 'tok-2', refresh_token: 'ref-2' },
+      id_token_email: 'multi@example.com'
+    }));
+    process.stdout.write('Signed in (multi@example.com).\n');
+    process.exit(0);
+  }
+});
+"#,
+        );
+
+        let session = Arc::new(AgyAccountSession::with_root(root.clone(), Some(fake_agy)));
+        session.browser_begin().await.unwrap();
+
+        let mut saw_pending_plan = false;
+        for _ in 0..40 {
+            let st = session.status();
+            if st["login_state"] == "pending_plan" {
+                assert_eq!(st["plan_max"], 2);
+                assert_eq!(st["plan_options"].as_array().unwrap().len(), 2);
+                saw_pending_plan = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(saw_pending_plan, "expected pending_plan state; status={}", session.status());
+
+        session.submit_code("2").await.unwrap();
+        let mut completed = false;
+        for _ in 0..40 {
+            let st = session.status();
+            if st["login_state"] == "complete" {
+                assert_eq!(st["accounts"].as_array().unwrap().len(), 1);
+                assert_eq!(st["accounts"][0]["email"], "multi@example.com");
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(completed, "expected multi-plan login to complete after submit_code(2); status={}", session.status());
+        let _ = fs::remove_dir_all(&root);
     }
 }
