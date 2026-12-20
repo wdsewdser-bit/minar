@@ -672,9 +672,11 @@ impl RuntimeService {
                 context.tower_state.clone(),
             );
             let rendered = engine.rebuild_sealed_layer3(&features, &context.window_messages);
-            resp["tower_summary"] = json!(context.tower_state);
-            resp["tower_summary"]["projection"] = json!(rendered);
-            resp["tower_summary"]["budget"] = json!(engine.tower_budget());
+            resp["tower_summary"] = build_tower_summary_value(
+                &context.tower_state,
+                json!(rendered),
+                json!(engine.tower_budget()),
+            );
             resp["checkpoints"] = json!(context.checkpoints);
         }
         if include == "timeline" {
@@ -698,6 +700,10 @@ impl RuntimeService {
         }
         resp["auto_tier_selection"] = json!(auto_selection::load(&self.store, &session_id));
         resp["summary"]["auto_tier_selection"] = resp["auto_tier_selection"].clone();
+        fit_session_get_response_budget(
+            &mut resp,
+            harness_types::rpc::MAX_WS_FRAME_BYTES.saturating_sub(65_536),
+        );
         Ok((resp, context.last_cache_activity_ms))
     }
 
@@ -1837,5 +1843,251 @@ pub(super) fn derive_session_title(text: &str) -> Option<String> {
         None
     } else {
         Some(title)
+    }
+}
+
+/// Build a compact read-only projection of TowerStateSnapshot for session.get(include="tower").
+/// Compacts `recent_skeletal_history` to lightweight metadata rows (preserving exact array
+/// length for UI digests) and drops large internal-only fields like `legacy_prompt_prefix`,
+/// preventing multi-megabyte sessions from exceeding MAX_WS_FRAME_BYTES (RESULT_TOO_LARGE).
+fn build_tower_summary_value(
+    tower: &harness_runtime::TowerStateSnapshot,
+    projection: Value,
+    budget: Value,
+) -> Value {
+    let recent_history: Vec<Value> = tower
+        .recent_skeletal_history
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "seq": m.seq,
+                "role": m.role,
+                "is_pinned": m.is_pinned,
+                "block_count": m.blocks.len(),
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "epoch_no": tower.epoch_no,
+        "epoch_id": tower.epoch_id,
+        "handoff_advice_level": tower.handoff_advice_level,
+        "handoff_advice_prompt": tower.handoff_advice_prompt,
+        "core_ledger_summary": tower.core_ledger_summary,
+        "pinned_items": tower.pinned_items,
+        "notes": tower.notes,
+        "hot_files": tower.hot_files,
+        "chapter_cards": tower.chapter_cards,
+        "recent_skeletal_history": recent_history,
+        "projection": projection,
+        "budget": budget,
+    });
+    if let Some(ref h) = tower.last_prefix_blake3 {
+        out["last_prefix_blake3"] = json!(h);
+    }
+    if let Some(ref h) = tower.last_canonical_blake3 {
+        out["last_canonical_blake3"] = json!(h);
+    }
+    out
+}
+
+fn truncate_utf8_with_suffix(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let keep = max_bytes.saturating_sub(suffix.len());
+    let mut cut = keep.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = String::with_capacity(cut + suffix.len());
+    out.push_str(&s[..cut]);
+    out.push_str(suffix);
+    out
+}
+
+fn serialized_len(v: &Value) -> usize {
+    serde_json::to_string(v).map_or(usize::MAX, |s| s.len())
+}
+
+fn trim_tower_projection_field(resp: &mut Value, max_str_bytes: usize) {
+    let Some(ts) = resp.get_mut("tower_summary").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(proj) = ts.get_mut("projection") else {
+        return;
+    };
+    let mut truncated = false;
+    match proj {
+        Value::String(s) if s.len() > max_str_bytes => {
+            *s = truncate_utf8_with_suffix(s, max_str_bytes, "
+... [truncated for RPC frame limit]");
+            truncated = true;
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                if let Value::String(s) = v {
+                    if s.len() > max_str_bytes {
+                        *s = truncate_utf8_with_suffix(
+                            s,
+                            max_str_bytes,
+                            "
+... [truncated for RPC frame limit]",
+                        );
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if truncated {
+        ts.insert("projection_truncated".into(), json!(true));
+    }
+}
+
+/// Ensure `session.get` replies always fit within the WebSocket RPC frame budget.
+fn fit_session_get_response_budget(resp: &mut Value, max_bytes: usize) {
+    if serialized_len(resp) <= max_bytes {
+        return;
+    }
+    // 1. Trim large tower_summary projection text if present.
+    trim_tower_projection_field(resp, 65_536);
+    if serialized_len(resp) <= max_bytes {
+        return;
+    }
+    // 2. Cap recent_skeletal_history tail to 200 rows.
+    if let Some(ts) = resp.get_mut("tower_summary").and_then(Value::as_object_mut) {
+        if let Some(arr) = ts.get_mut("recent_skeletal_history").and_then(Value::as_array_mut) {
+            let total = arr.len();
+            if total > 200 {
+                arr.drain(..total - 200);
+                ts.insert("recent_skeletal_history_total".into(), json!(total));
+                ts.insert("truncated".into(), json!(true));
+            }
+        }
+    }
+    if serialized_len(resp) <= max_bytes {
+        return;
+    }
+    // 3. Cap checkpoints tail to 200 rows.
+    if let Some(cps) = resp.get_mut("checkpoints").and_then(Value::as_array_mut) {
+        let total = cps.len();
+        if total > 200 {
+            cps.drain(..total - 200);
+            resp["checkpoints_total"] = json!(total);
+        }
+    }
+    if serialized_len(resp) <= max_bytes {
+        return;
+    }
+    // 4. Trim tower_summary further if still oversized (e.g., thousands of notes/pins).
+    trim_tower_projection_field(resp, 8_192);
+    for key in ["recent_skeletal_history", "hot_files", "chapter_cards", "pinned_items", "notes"] {
+        if serialized_len(resp) <= max_bytes {
+            return;
+        }
+        if let Some(ts) = resp.get_mut("tower_summary").and_then(Value::as_object_mut) {
+            if let Some(arr) = ts.get_mut(key).and_then(Value::as_array_mut) {
+                let total = arr.len();
+                if total > 50 {
+                    arr.drain(..total - 50);
+                    ts.insert(format!("{key}_total"), json!(total));
+                    ts.insert("truncated".into(), json!(true));
+                }
+            }
+        }
+    }
+    // 5. Guard timeline responses with huge message text/reasoning as well.
+    if serialized_len(resp) > max_bytes {
+        let mut dropped = 0usize;
+        let mut original_total = 0usize;
+        if let Some(msgs) = resp.get_mut("messages").and_then(Value::as_array_mut) {
+            original_total = msgs.len();
+            for msg in msgs.iter_mut() {
+                for field in ["reasoning", "text"] {
+                    if let Some(s) = msg.get(field).and_then(Value::as_str).map(str::to_owned) {
+                        if s.len() > 32_768 {
+                            msg[field] = json!(truncate_utf8_with_suffix(
+                                &s,
+                                32_768,
+                                "
+... [truncated for RPC frame limit]"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        while serialized_len(resp) > max_bytes {
+            let can_pop = resp
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() > 1);
+            if !can_pop {
+                break;
+            }
+            if let Some(msgs) = resp.get_mut("messages").and_then(Value::as_array_mut) {
+                msgs.remove(0);
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            resp["messages_truncated"] = json!(true);
+            resp["messages_total"] = json!(original_total);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tower_budget_tests {
+    use super::*;
+    use harness_types::{Block, Message, Provenance, Role};
+
+    #[test]
+    fn tower_summary_compacts_multimegabyte_skeletal_history_within_ws_limit() {
+        let mut tower = harness_runtime::TowerStateSnapshot::default();
+        let big_text = "x".repeat(6_000);
+        for i in 0..400u64 {
+            tower.recent_skeletal_history.push(Message {
+                id: format!("m-{i}").into(),
+                seq: i + 1,
+                role: Role::Assistant,
+                source: Provenance::Model {
+                    provider_id: "test".into(),
+                    model_id: "test".into(),
+                    tier: Tier::High,
+                },
+                blocks: vec![Block::Text { text: big_text.clone() }],
+                complete: true,
+                is_pinned: i == 0,
+                native_items: Vec::new(),
+                skeletal_summary: String::new(),
+                canonical_bytes_ref: None,
+                extracted_notes: Vec::new(),
+            });
+        }
+        // Raw snapshot would exceed 2.4 MiB (> MAX_WS_FRAME_BYTES).
+        assert!(serde_json::to_string(&tower).unwrap().len() > harness_types::rpc::MAX_WS_FRAME_BYTES);
+
+        let mut resp = json!({
+            "tower_summary": build_tower_summary_value(&tower, json!("rendered layer3"), json!({"used": 100})),
+            "checkpoints": [],
+        });
+        fit_session_get_response_budget(
+            &mut resp,
+            harness_types::rpc::MAX_WS_FRAME_BYTES - 65_536,
+        );
+        let serialized = serde_json::to_string(&resp).unwrap();
+        assert!(
+            serialized.len() < harness_types::rpc::MAX_WS_FRAME_BYTES,
+            "expected < MAX_WS_FRAME_BYTES, got {}",
+            serialized.len()
+        );
+        assert_eq!(
+            resp["tower_summary"]["recent_skeletal_history"].as_array().unwrap().len(),
+            400
+        );
+        assert_eq!(resp["tower_summary"]["epoch_id"], "epoch-1");
     }
 }
