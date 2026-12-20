@@ -519,12 +519,31 @@ fn coalesce_gemini_parts(parts: Vec<Value>) -> Vec<Value> {
     coalesced
 }
 
-fn push_or_merge_content(contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>) {
+fn is_function_response_part(part: &Value) -> bool {
+    part.get("functionResponse").is_some()
+}
+
+fn content_is_function_response(content: &Value) -> bool {
+    content
+        .get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| !parts.is_empty() && parts.iter().all(is_function_response_part))
+}
+
+fn push_or_merge_single_run(
+    contents: &mut Vec<Value>,
+    role: &str,
+    mut parts: Vec<Value>,
+    is_function_response_run: bool,
+) {
     if parts.is_empty() {
         return;
     }
     if let Some(last) = contents.last_mut() {
-        if last.get("role").and_then(Value::as_str) == Some(role) {
+        let same_role = last.get("role").and_then(Value::as_str) == Some(role);
+        let compatible_kind =
+            role != "user" || content_is_function_response(last) == is_function_response_run;
+        if same_role && compatible_kind {
             if let Some(existing_parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
                 existing_parts.append(&mut parts);
                 return;
@@ -535,6 +554,37 @@ fn push_or_merge_content(contents: &mut Vec<Value>, role: &str, mut parts: Vec<V
         "role": role,
         "parts": parts,
     }));
+}
+
+fn push_or_merge_content(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if role == "user" {
+        // Gemini 4 / CloudCode rejects a `user` Content that mixes `functionResponse`
+        // with trailing non-`functionResponse` parts (`text`, `inlineData`, etc.),
+        // returning HTTP 400 "Requests ending with a model turn are not supported."
+        // Keep pure `functionResponse` turns isolated from plain `user` parts (such as
+        // `HarnessNote` or mid-turn queued user messages) while still merging adjacent
+        // tool results with each other and adjacent plain user messages with each other.
+        let mut run: Vec<Value> = Vec::new();
+        let mut run_is_fr: Option<bool> = None;
+        for part in parts {
+            let is_fr = is_function_response_part(&part);
+            if let Some(prev_is_fr) = run_is_fr {
+                if prev_is_fr != is_fr {
+                    push_or_merge_single_run(contents, "user", std::mem::take(&mut run), prev_is_fr);
+                }
+            }
+            run_is_fr = Some(is_fr);
+            run.push(part);
+        }
+        if let Some(is_fr) = run_is_fr {
+            push_or_merge_single_run(contents, "user", run, is_fr);
+        }
+        return;
+    }
+    push_or_merge_single_run(contents, role, parts, false);
 }
 
 fn format_function_response_object(text: &str, is_error: bool) -> Value {
@@ -580,19 +630,25 @@ fn build_native_tool_result_parts(
         "response".to_owned(),
         format_function_response_object(&text_with_fallback, is_error),
     );
-    let mut out = vec![json!({ "functionResponse": Value::Object(fr) })];
     if let Some(resolver) = image_resolver {
+        // Embed multimodal tool outputs inside `functionResponse.parts` instead of as
+        // sibling `inlineData` parts in the `user` turn; Gemini 4 rejects sibling
+        // non-`functionResponse` parts following `functionResponse` with HTTP 400.
+        let mut nested_parts = Vec::with_capacity(images.len());
         for image in images {
             let b64 = resolve_image_base64(Some(resolver), &image.blob)?;
-            out.push(json!({
+            nested_parts.push(json!({
                 "inlineData": {
                     "mimeType": image.blob.media_type,
                     "data": b64,
                 }
             }));
         }
+        if !nested_parts.is_empty() {
+            fr.insert("parts".to_owned(), Value::Array(nested_parts));
+        }
     }
-    Ok(out)
+    Ok(vec![json!({ "functionResponse": Value::Object(fr) })])
 }
 
 fn build_plain_text_tool_result_parts(
@@ -1777,8 +1833,9 @@ mod tests {
         );
         let payload2 = build_gemini_native_payload(&req2, &GeminiNativeConfig::agy_gateway()).unwrap();
         let contents = payload2["contents"].as_array().unwrap();
-        // user -> model -> user (ToolResult 与相邻 HarnessNote 合并为同一 user Content，不把历史压扁成单条用户消息)
-        assert_eq!(contents.len(), 3);
+        // user -> model -> user(纯 functionResponse) -> user(HarnessNote)
+        // Gemini 4 拒绝在同一个 user Content 中将 functionResponse 与后续 text 合并，必须保持独立 turn。
+        assert_eq!(contents.len(), 4);
         assert_eq!(contents[0]["role"], "user");
         assert_eq!(contents[1]["role"], "model");
         assert_eq!(
@@ -1804,16 +1861,17 @@ mod tests {
         );
         assert_eq!(contents[2]["role"], "user");
         assert_eq!(
-            contents[2]["parts"][0],
-            json!({
+            contents[2]["parts"],
+            json!([{
                 "functionResponse": {
                     "id": "call_abc_1",
                     "name": "probe",
                     "response": { "value": 815 }
                 }
-            })
+            }])
         );
-        assert!(contents[2]["parts"][1]["text"]
+        assert_eq!(contents[3]["role"], "user");
+        assert!(contents[3]["parts"][0]["text"]
             .as_str()
             .unwrap()
             .contains("<harness_note source=\"gate\">"));
@@ -2306,5 +2364,135 @@ mod tests {
         let mut st = provider.start(wire, CancellationToken::new()).await.unwrap();
         let first = next_event(&mut st).await.expect("error event");
         assert!(matches!(first, Err(ProviderError::Protocol { message }) if message.contains("echoed a credential")));
+    }
+
+    #[test]
+    fn function_response_turn_stays_isolated_from_user_notes_and_nests_tool_images() {
+        struct StubImageResolver;
+        impl ImageResolver for StubImageResolver {
+            fn resolve(&self, _blob: &harness_types::BlobRef) -> Result<Vec<u8>, ProviderError> {
+                Ok(vec![1, 2, 3])
+            }
+        }
+        let u1 = sample_message("u1", 1, Role::User, vec![Block::Text { text: "inspect".into() }], vec![]);
+        let a1 = sample_message(
+            "a1",
+            2,
+            Role::Assistant,
+            vec![
+                Block::ToolUse {
+                    call_id: CallId::new("fc_1"),
+                    name: "run_code".into(),
+                    input: json!({"code": "1"}),
+                    rationale: None,
+                },
+                Block::ToolUse {
+                    call_id: CallId::new("fc_2"),
+                    name: "run_code".into(),
+                    input: json!({"code": "2"}),
+                    rationale: None,
+                },
+            ],
+            vec![
+                NativeItem {
+                    backend: GEMINI_NATIVE_BACKEND.to_owned(),
+                    kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+                    payload: json!({
+                        "functionCall": { "id": "fc_1", "name": "run_code", "args": {"code": "1"} },
+                        "thoughtSignature": "sig_1"
+                    }),
+                },
+                NativeItem {
+                    backend: GEMINI_NATIVE_BACKEND.to_owned(),
+                    kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+                    payload: json!({
+                        "functionCall": { "id": "fc_2", "name": "run_code", "args": {"code": "2"} },
+                        "thoughtSignature": "sig_2"
+                    }),
+                },
+            ],
+        );
+        let t1 = sample_message(
+            "t1",
+            3,
+            Role::Tool,
+            vec![Block::ToolResult {
+                call_id: CallId::new("fc_1"),
+                content: r#"{"ok":true}"#.into(),
+                is_error: false,
+                images: vec![harness_types::ToolImage {
+                    blob: harness_types::BlobRef {
+                        blake3: "deadbeef".into(),
+                        rev_short: "deadbeef".into(),
+                        bytes: 3,
+                        media_type: "image/png".into(),
+                    },
+                    path: "shot.png".into(),
+                    width: 1,
+                    height: 1,
+                }],
+                artifact_ref: None,
+            }],
+            vec![],
+        );
+        let t2 = sample_message(
+            "t2",
+            4,
+            Role::Tool,
+            vec![Block::ToolResult {
+                call_id: CallId::new("fc_2"),
+                content: r#"{"ok":true}"#.into(),
+                is_error: false,
+                images: vec![],
+                artifact_ref: None,
+            }],
+            vec![],
+        );
+        let note = sample_message(
+            "n1",
+            5,
+            Role::User,
+            vec![Block::HarnessNote {
+                source: "history".into(),
+                text: "run_code [#68896]".into(),
+            }],
+            vec![],
+        );
+        let queued = sample_message(
+            "u2",
+            6,
+            Role::User,
+            vec![Block::Text { text: "also check tests".into() }],
+            vec![],
+        );
+
+        let req = sample_prepared(
+            "gemini-4-neon",
+            ThinkingLevel::High,
+            vec![u1, a1, t1, t2, note, queued],
+            json!([]),
+        );
+        let payload = build_gemini_native_payload_with_options(
+            &req,
+            &GeminiNativeConfig::agy_gateway(),
+            Some(&StubImageResolver),
+        )
+        .unwrap();
+        let contents = payload["contents"].as_array().unwrap();
+        // [0] u1 (user), [1] a1 (model), [2] t1+t2 (pure functionResponse user), [3] note+queued (plain user)
+        assert_eq!(contents.len(), 4, "contents: {contents:?}");
+        assert_eq!(contents[2]["role"], "user");
+        let fr_parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(fr_parts.len(), 2, "two parallel tool responses must merge into one pure functionResponse turn");
+        assert!(fr_parts.iter().all(|p| p.get("functionResponse").is_some()), "no non-functionResponse parts allowed: {fr_parts:?}");
+        assert_eq!(
+            fr_parts[0]["functionResponse"]["parts"],
+            json!([{ "inlineData": { "mimeType": "image/png", "data": "AQID" } }])
+        );
+        assert_eq!(contents[3]["role"], "user");
+        let user_parts = contents[3]["parts"].as_array().unwrap();
+        assert_eq!(user_parts.len(), 2, "adjacent harness note + queued user text merge into separate user turn");
+        assert!(user_parts[0]["text"].as_str().unwrap().contains("run_code [#68896]"));
+        assert_eq!(user_parts[1]["text"], "also check tests");
     }
 }

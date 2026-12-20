@@ -2810,10 +2810,23 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   assert_eq!(model_turn["parts"][0]["thoughtSignature"], "sig_t_1");
   assert_eq!(model_turn["parts"][1]["thoughtSignature"], "sig_fc_1");
   assert_eq!(model_turn["parts"][1]["functionCall"]["id"], "gw_call_1");
-  let fr_turn = step2_contents.last().unwrap();
+  let fr_turn = step2_contents
+   .iter()
+   .find(|c| {
+    c["role"] == "user"
+     && c["parts"]
+      .as_array()
+      .is_some_and(|p| p.iter().any(|x| x.get("functionResponse").is_some()))
+   })
+   .expect("pure functionResponse user turn");
   assert_eq!(fr_turn["role"], "user");
-  assert_eq!(fr_turn["parts"][0]["functionResponse"]["id"], "gw_call_1");
-  assert_eq!(fr_turn["parts"][0]["functionResponse"]["name"], "run_code");
+  let fr_parts = fr_turn["parts"].as_array().unwrap();
+  assert!(
+   fr_parts.iter().all(|p| p.get("functionResponse").is_some()),
+   "Gemini 4 requires functionResponse turn to remain unmixed with text parts: {fr_parts:?}"
+  );
+  assert_eq!(fr_parts[0]["functionResponse"]["id"], "gw_call_1");
+  assert_eq!(fr_parts[0]["functionResponse"]["name"], "run_code");
  }
 
  // 3) Gateway error with agy_gateway=true: fails directly, NO silent fallback to native AgyMock
