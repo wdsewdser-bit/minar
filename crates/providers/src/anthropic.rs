@@ -380,6 +380,8 @@ pub fn build_anthropic_payload_with_options(
         .map(|s| json!({ "type": "text", "text": s }))
         .collect();
 
+    let stable_system_len = system_blocks.len();
+
     // 原生系统折叠不能被消息角色过滤丢弃 / Preserve native system squashes before role filtering.
     system_blocks.extend(req.messages.iter().filter(|m|m.role == Role::System).flat_map(|m|m.blocks.iter().filter_map(|b|match b {Block::Text{text} => Some(text),Block::SystemSquash{summary,..} => Some(summary),_ => None})).map(|text|json!({"type":"text","text":text})));
 
@@ -404,6 +406,7 @@ pub fn build_anthropic_payload_with_options(
     inject_anthropic_cache_breakpoints(
         &mut tools_arr,
         &mut system_blocks,
+        stable_system_len,
         &mut wire_messages,
         &real_user_wire_indices,
         config.max_cache_breakpoints,
@@ -761,6 +764,7 @@ pub fn count_cache_breakpoints(payload: &Value) -> usize {
 fn inject_anthropic_cache_breakpoints(
     tools: &mut [Value],
     system: &mut [Value],
+    stable_system_len: usize,
     messages: &mut [Value],
     real_user_wire_indices: &[usize],
     max_breakpoints: usize,
@@ -790,16 +794,21 @@ fn inject_anthropic_cache_breakpoints(
         }
     }
 
-    // 2 & 3. 系统提示层边界（若有多层，例如系统提示 + 交接底座，可分别锚定第一层与最后一层；若只有 1 层则锚定该层）。
-    if used < budget && system.len() > 1 {
+    // 2 & 3. 系统提示层边界：仅锚定稳定系统层（排除动态追加的 Role::System / SystemSquash），避免后续折叠破坏缓存前缀。
+    let stable_end = if stable_system_len > 0 {
+        stable_system_len.min(system.len())
+    } else {
+        system.len()
+    };
+    if used < budget && stable_end > 1 {
         if let Some(first_sys) = system.first_mut().and_then(Value::as_object_mut) {
             attach_ephemeral_cache(first_sys, cache_ttl_secs);
             used += 1;
         }
     }
-    if used < budget {
-        if let Some(last_sys) = system.last_mut().and_then(Value::as_object_mut) {
-            attach_ephemeral_cache(last_sys, cache_ttl_secs);
+    if used < budget && stable_end >= 1 {
+        if let Some(last_stable_sys) = system.get_mut(stable_end - 1).and_then(Value::as_object_mut) {
+            attach_ephemeral_cache(last_stable_sys, cache_ttl_secs);
             used += 1;
         }
     }

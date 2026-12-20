@@ -990,72 +990,61 @@ impl TowerEngine {
         }).map(|msg| msg.id.clone()).collect();
 
         let budget = self.tower_budget();
-        let initial_input = self.build_tower_input(budget, &combined_messages, image_ttl_turns);
-        let initial_tower = build_skeletal_tower_with_live_pins(&initial_input, features, &live_pins);
-
-        let mut evicted_seqs: BTreeSet<u64> = initial_tower
-            .chapter_compression_candidate_seqs
-            .iter()
-            .copied()
-            .collect();
+        const MAX_COMPACTION_PASSES: usize = 5;
+        let card_id = format!(
+            "chap-ep{}-{}",
+            previous_epoch_no,
+            self.state.chapter_cards.len() + 1
+        );
+        let mut evicted_seqs: BTreeSet<u64> = BTreeSet::new();
         let mut new_chapter_card = None;
-        let mut tier3_retained: Vec<Message> = combined_messages
-            .iter()
-            .filter(|m| m.is_pinned || !evicted_seqs.contains(&m.seq))
-            .cloned()
-            .collect();
-
-        let final_tower = if !evicted_seqs.is_empty() {
-            let card_id = format!(
-                "chap-ep{}-{}",
-                previous_epoch_no,
-                self.state.chapter_cards.len() + 1
-            );
+        let mut card_slot: Option<usize> = None;
+        let mut tier3_retained: Vec<Message> = combined_messages.clone();
+        let mut final_tower = {
+            let input = self.build_tower_input(budget, &tier3_retained, image_ttl_turns);
+            build_skeletal_tower_with_live_pins(&input, features, &live_pins)
+        };
+        for _ in 0..MAX_COMPACTION_PASSES {
+            if final_tower.chapter_compression_candidate_seqs.is_empty() {
+                break;
+            }
+            let before_len = evicted_seqs.len();
+            evicted_seqs.extend(final_tower.chapter_compression_candidate_seqs.iter().copied());
+            if evicted_seqs.len() == before_len {
+                break;
+            }
+            tier3_retained = combined_messages
+                .iter()
+                .filter(|m| m.is_pinned || !evicted_seqs.contains(&m.seq))
+                .cloned()
+                .collect();
             let evicted_vec: Vec<u64> = evicted_seqs.iter().copied().collect();
-            if let Some(card) =
-                compress_messages_to_chapter_card(card_id.clone(), &combined_messages, &evicted_vec)
-            {
-                let already_exists = self
+            if let Some(card) = compress_messages_to_chapter_card(
+                card_id.clone(),
+                &combined_messages,
+                &evicted_vec,
+            ) {
+                if let Some(idx) = card_slot {
+                    if let Some(slot) = self.state.chapter_cards.get_mut(idx) {
+                        *slot = card.clone();
+                    }
+                    new_chapter_card = Some(card);
+                } else if let Some(existing_idx) = self
                     .state
                     .chapter_cards
                     .iter()
-                    .any(|c| c.start_seq == card.start_seq && c.end_seq == card.end_seq);
-                if !already_exists {
+                    .position(|c| c.start_seq == card.start_seq && c.end_seq == card.end_seq)
+                {
+                    card_slot = Some(existing_idx);
+                } else {
+                    card_slot = Some(self.state.chapter_cards.len());
                     self.state.chapter_cards.push(card.clone());
                     new_chapter_card = Some(card);
                 }
             }
-
-            let mid_input = self.build_tower_input(budget, &tier3_retained, image_ttl_turns);
-            let mid_tower = build_skeletal_tower_with_live_pins(&mid_input, features, &live_pins);
-            if !mid_tower.chapter_compression_candidate_seqs.is_empty() {
-                evicted_seqs.extend(mid_tower.chapter_compression_candidate_seqs.iter().copied());
-                tier3_retained = combined_messages
-                    .iter()
-                    .filter(|m| m.is_pinned || !evicted_seqs.contains(&m.seq))
-                    .cloned()
-                    .collect();
-                let full_evicted: Vec<u64> = evicted_seqs.iter().copied().collect();
-                if let Some(updated_card) = compress_messages_to_chapter_card(
-                    card_id,
-                    &combined_messages,
-                    &full_evicted,
-                ) {
-                    if new_chapter_card.is_some() {
-                        if let Some(last) = self.state.chapter_cards.last_mut() {
-                            *last = updated_card.clone();
-                        }
-                        new_chapter_card = Some(updated_card);
-                    }
-                }
-                let final_input = self.build_tower_input(budget, &tier3_retained, image_ttl_turns);
-                build_skeletal_tower_with_live_pins(&final_input, features, &live_pins)
-            } else {
-                mid_tower
-            }
-        } else {
-            initial_tower
-        };
+            let next_input = self.build_tower_input(budget, &tier3_retained, image_ttl_turns);
+            final_tower = build_skeletal_tower_with_live_pins(&next_input, features, &live_pins);
+        }
 
         self.state.recent_skeletal_history = tier3_retained;
 
@@ -1188,7 +1177,7 @@ impl TowerEngine {
         // Preserve intra-epoch cache prefix stability: only build if Layer 3 is not yet sealed.
         if features.enable_skeletal_handoff && self.state.sealed_layer3_text.is_none() {
             self.rebuild_sealed_layer3(features, window_messages);
-        } else if changed {
+        } else if !features.enable_skeletal_handoff && changed {
             self.epoch_prefix = None;
             self.prefix_version = self.prefix_version.wrapping_add(1);
         }

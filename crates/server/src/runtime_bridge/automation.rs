@@ -1038,7 +1038,9 @@ impl RuntimeService {
         if !root.is_absolute() {
             return Err(Error::invalid());
         }
-        std::fs::create_dir_all(root).map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))?;
+        tokio::fs::create_dir_all(root)
+            .await
+            .map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))?;
         let workspace_str = root.to_str().ok_or_else(Error::invalid)?;
         let canonical = Self::validate_explicit_workspace_dir(workspace_str)?;
         if !Path::new(&Self::display_workspace_path(&canonical)).eq(root) {
@@ -1050,7 +1052,7 @@ impl RuntimeService {
         } else if automation.template == "auto_makefun" {
             let prompt_path = harness_tools::files::resolve_workspace_path(root, ".auto/prompt.md")
                 .map_err(|_| Error::rpc(-32603, "MAKEFUN_PROMPT"))?;
-            match std::fs::read_to_string(prompt_path.abs) {
+            match tokio::fs::read_to_string(prompt_path.abs).await {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if automation.prompt_template.trim().is_empty() {
@@ -1076,7 +1078,8 @@ impl RuntimeService {
             )?)
         })?;
         let run_workspace = root.join(format!("{stamp}-{}", &id[..8]));
-        std::fs::create_dir(&run_workspace)
+        tokio::fs::create_dir(&run_workspace)
+            .await
             .map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))?;
 
         let cmd_prefix = if automation.template == "auto_makefun" {

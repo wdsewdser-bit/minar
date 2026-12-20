@@ -675,6 +675,8 @@ impl ReqwestTransport {
     pub fn with_timeouts(timeouts: HttpTimeoutConfig) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(timeouts.connect_timeout)
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .expect("reqwest rustls client builder should succeed");
         Self::with_client(client)
@@ -683,6 +685,8 @@ impl ReqwestTransport {
     pub(crate) fn without_redirects(timeouts: HttpTimeoutConfig) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(timeouts.connect_timeout)
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest rustls client builder should succeed");

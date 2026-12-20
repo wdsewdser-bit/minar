@@ -1147,6 +1147,11 @@ export function App() {
         readEvidence={ready() && state().connection.advertisedMethods.includes("ledger.evidence")
           && !isUnsupported("ledger.evidence") && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("read")
           ? (address) => client.call("ledger.evidence", address) : undefined}
+        noteActions={inspectorData.capabilities.ledgerUpdate() ? {
+          disabled: inspectorData.busyAction() !== null,
+          onUpdateStatus: (id, st) => void inspectorData.updateLedgerNoteStatus(id, st),
+          onDelete: (id) => void inspectorData.deleteLedgerNote(id),
+        } : undefined}
         onRefreshTower={() => void refreshTower()}
         onTogglePin={(kind, id, pinned) => void sessionCrud.handleTogglePin(kind, id, pinned)}
       />

@@ -275,23 +275,22 @@ export function bashOutputMatches(raw) {
     return false;
   }
   const ref = raw.output_ref;
-  if (!isPlainObject(ref)) return false;
+  if (!isPlainObject(ref) || ref.media_type !== "text/plain; charset=utf-8") return false;
 
   const combined = combineStreams(raw.stdout, raw.stderr);
-  if (combined.length === 0) return false;
+  if (combined.length === 0 || !raw.output.startsWith(combined)) return false;
+
+  const byteLen = Buffer.byteLength(combined, "utf8");
+  if (ref.bytes !== byteLen) return false;
 
   const combinedBytes = Buffer.from(combined, "utf8");
   const expectedHash = blake3Hex(combinedBytes);
   if (
     ref.blake3 !== expectedHash ||
-    ref.rev_short !== expectedHash.slice(0, 8) ||
-    ref.bytes !== combinedBytes.length ||
-    ref.media_type !== "text/plain; charset=utf-8"
+    ref.rev_short !== expectedHash.slice(0, 8)
   ) {
     return false;
   }
-
-  if (!raw.output.startsWith(combined)) return false;
   let suffix = raw.output.slice(combined.length);
   if (raw.warnings !== undefined) {
     if (!Array.isArray(raw.warnings)) return false;

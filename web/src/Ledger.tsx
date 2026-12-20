@@ -11,9 +11,14 @@ import { Icon } from "./ui.tsx";
 export interface TowerSnapshot { sessionId: string; revision: string; raw: unknown; text: string }
 
 const KIND_LABELS: Record<string, string> = { message: "消息", file_slice: "文件片段", note: "笔记" };
-const NOTE_KINDS: Record<string, string> = { note: "笔记", progress: "进展", decision: "决定" };
+const NOTE_KINDS: Record<string, string> = { note: "笔记", progress: "进展", decision: "决定", constraint: "约束", reasoning: "推理" };
 
 export interface PinControl { disabled: boolean; toggle: (noteId: string, pinned: boolean) => void }
+export interface NoteActions {
+  disabled?: boolean;
+  onUpdateStatus: (noteId: string, status: string) => void;
+  onDelete: (noteId: string) => void;
+}
 
 function Block(props: { block: TextBlock }) {
   return <Show when={props.block.kind === "decision"} fallback={
@@ -96,6 +101,45 @@ function PinButton(props: { record: LedgerRecord; pin?: PinControl }) {
   </Show>;
 }
 
+function NoteActionButtons(props: { record: LedgerRecord; actions?: NoteActions }) {
+  const done = () => isClosedStatus(props.record.status ?? "");
+  return <Show when={props.actions && props.record.noteId}>
+    <button
+      type="button"
+      class="btn-ghost btn-sm lg-pin"
+      disabled={props.actions!.disabled}
+      onClick={() => props.actions!.onUpdateStatus(props.record.noteId!, done() ? "active" : "done")}
+    >
+      {done() ? "重开" : "完成"}
+    </button>
+    <button
+      type="button"
+      class="btn-ghost btn-sm lg-pin lg-del"
+      disabled={props.actions!.disabled}
+      onClick={() => props.actions!.onDelete(props.record.noteId!)}
+    >
+      删除
+    </button>
+  </Show>;
+}
+
+function formatLooseText(record: LedgerRecord): string {
+  const raw = record.text || record.content;
+  if (!raw || !raw.trim().startsWith("{")) return raw;
+  try {
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      const lines: string[] = [];
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0)) continue;
+        lines.push(k + ": " + (typeof v === "string" ? v : JSON.stringify(v)));
+      }
+      if (lines.length > 0) return lines.join("\n");
+    }
+  } catch {}
+  return raw;
+}
+
 /** 决定与标记过的旧记录：不能只藏在历史里 / Older decisions and flagged records kept visible. */
 function KeptRecord(props: { record: LedgerRecord; foldId: string; pin?: PinControl }) {
   return <li class="lg-record">
@@ -119,7 +163,7 @@ function HistoryEntry(props: { record: LedgerRecord; foldId: string; pin?: PinCo
 
 const fileName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 
-export function LedgerTaskCard(props: { card: LedgerCard; foldKey: string; pin?: PinControl }) {
+export function LedgerTaskCard(props: { card: LedgerCard; foldKey: string; pin?: PinControl; noteActions?: NoteActions }) {
   const card = () => props.card;
   const open = () => isFoldOpen(props.foldKey, !isClosedStatus(card().status));
   const entry = () => card().latest.entry;
@@ -142,6 +186,22 @@ export function LedgerTaskCard(props: { card: LedgerCard; foldKey: string; pin?:
       <div class="lg-body">
         <Show when={card().latest.text}><LongText text={card().latest.text} foldId={key("latest")} /></Show>
         <Show when={nextStep()}><div class="lg-next"><b>下一步</b><LongText text={nextStep()} foldId={key("next")} limit={160} /></div></Show>
+        <Show when={card().standing}>
+          <details class="lg-standing" open={isFoldOpen(key("standing"))} onToggle={(event) => setFoldOpen(key("standing"), event.currentTarget.open)}>
+            <summary><span class="chev" aria-hidden="true" />硬性约束（跨换窗永驻）</summary>
+            <Show when={isFoldOpen(key("standing"))}>
+              <div class="lg-standing-body"><LongText text={card().standing!} foldId={key("standing:text")} limit={320} /></div>
+            </Show>
+          </details>
+        </Show>
+        <Show when={card().workStyle}>
+          <details class="lg-workstyle" open={isFoldOpen(key("workstyle"))} onToggle={(event) => setFoldOpen(key("workstyle"), event.currentTarget.open)}>
+            <summary><span class="chev" aria-hidden="true" />工作习惯与经验（跨换窗）</summary>
+            <Show when={isFoldOpen(key("workstyle"))}>
+              <div class="lg-standing-body"><LongText text={card().workStyle!} foldId={key("workstyle:text")} limit={260} /></div>
+            </Show>
+          </details>
+        </Show>
         <Show when={card().decisions.length}>
           <div class="lg-kept"><h5>此前的决定</h5><ul><For each={card().decisions}>{(record) => <KeptRecord record={record} foldId={key("kept:" + record.seq)} pin={props.pin} />}</For></ul></div>
         </Show>
@@ -158,6 +218,7 @@ export function LedgerTaskCard(props: { card: LedgerCard; foldKey: string; pin?:
           <Show when={card().latest.pinned}><span class="lg-pinned"><Icon name="pin" size={12} />已钉住</span></Show>
           <span class="spacer" />
           <PinButton record={card().latest} pin={props.pin} />
+          <NoteActionButtons record={card().latest} actions={props.noteActions} />
         </div>
         <Show when={card().history.length}>
           <details class="lg-history" open={isFoldOpen(key("history"))} onToggle={(event) => setFoldOpen(key("history"), event.currentTarget.open)}>
@@ -173,13 +234,13 @@ export function LedgerTaskCard(props: { card: LedgerCard; foldKey: string; pin?:
 }
 
 /** 任务卡（进行中的展开，结束的收进一组）加零散笔记 / Task cards plus loose notes; shared with the subagent ledger tab. */
-export function LedgerTasks(props: { model: LedgerModel; foldPrefix: string; pin?: PinControl; emptyText: string }) {
+export function LedgerTasks(props: { model: LedgerModel; foldPrefix: string; pin?: PinControl; noteActions?: NoteActions; emptyText: string }) {
   const openIds = createMemo(() => props.model.open.map((card) => card.id));
   const closedIds = createMemo(() => props.model.closed.map((card) => card.id));
   const byId = createMemo(() => new Map([...props.model.open, ...props.model.closed].map((card) => [card.id, card])));
   const closedKey = () => props.foldPrefix + ":closed";
   // 按任务编号做 key，新记录到达时卡片和展开状态保持 / Keyed by task id so new records keep cards and fold state.
-  const Card = (cardProps: { id: string }) => <Show when={byId().get(cardProps.id)}>{(card) => <LedgerTaskCard card={card()} foldKey={props.foldPrefix + ":task:" + cardProps.id} pin={props.pin} />}</Show>;
+  const Card = (cardProps: { id: string }) => <Show when={byId().get(cardProps.id)}>{(card) => <LedgerTaskCard card={card()} foldKey={props.foldPrefix + ":task:" + cardProps.id} pin={props.pin} noteActions={props.noteActions} />}</Show>;
   return <>
     <Show when={openIds().length || closedIds().length || props.model.loose.length} fallback={<p class="empty-hint">{props.emptyText}</p>}>
       <Show when={openIds().length || closedIds().length}>
@@ -206,8 +267,9 @@ export function LedgerTasks(props: { model: LedgerModel; foldPrefix: string; pin
                 <Evidence record={record} />
                 <span class="spacer" />
                 <PinButton record={record} pin={props.pin} />
+                <NoteActionButtons record={record} actions={props.noteActions} />
               </div>
-              <LongText text={record.text || record.content} foldId={props.foldPrefix + ":note:" + (record.noteId ?? record.seq)} />
+              <LongText text={formatLooseText(record)} foldId={props.foldPrefix + ":note:" + (record.noteId ?? record.seq)} />
             </li>
           }</For></ul>
         </section>
@@ -226,6 +288,7 @@ export function LedgerPanel(props: {
   towerBusy: boolean;
   pinUnsupported: boolean;
   readEvidence?: ReadEvidence;
+  noteActions?: NoteActions;
   onRefreshTower: () => void;
   onTogglePin: (kind: "message" | "file_slice" | "note", id: string, pinned: boolean) => void;
 }) {
@@ -239,20 +302,31 @@ export function LedgerPanel(props: {
     toggle: (id, pinned) => props.onTogglePin("note", id, pinned),
   };
   const blocked = () => model().open.filter((card) => card.status === "blocked").length;
-  /** 钉住项尽量显示内容而不是内部编号 / Show what was pinned rather than its internal id. */
+  const messageLabelById = createMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of props.session?.messages ?? []) {
+      if (m.text) map.set(m.message_id, (m.role === "user" ? "你：" : "助手：") + m.text.replace(/\s+/g, " ").trim());
+    }
+    return map;
+  });
+  const noteLabelById = createMemo(() => {
+    const map = new Map<string, string>();
+    const cur = model();
+    for (const card of [...cur.open, ...cur.closed]) {
+      for (const r of [card.latest, ...card.history]) {
+        if (r.noteId) map.set(r.noteId, card.title + "：" + recordLine(r));
+      }
+    }
+    for (const r of cur.loose) {
+      if (r.noteId) map.set(r.noteId, recordLine(r));
+    }
+    return map;
+  });
+  /** 钉住项尽量显示内容而不是内部编号（O(1) 索引查询） / Show what was pinned rather than its internal id. */
   const pinnedText = (item: PinnedItem) => {
     if (item.label) return item.label;
-    if (item.target_kind === "message") {
-      const message = props.session?.messages.find((m) => m.message_id === item.target_id);
-      if (message?.text) return (message.role === "user" ? "你：" : "助手：") + message.text.replace(/\s+/g, " ").trim();
-    }
-    if (item.target_kind === "note") {
-      const record = [...model().open, ...model().closed].flatMap((card) => [card.latest, ...card.history].map((r) => ({ r, title: card.title })))
-        .find(({ r }) => r.noteId === item.target_id);
-      if (record) return record.title + "：" + recordLine(record.r);
-      const loose = model().loose.find((r) => r.noteId === item.target_id);
-      if (loose) return recordLine(loose);
-    }
+    if (item.target_kind === "message") return messageLabelById().get(item.target_id) ?? item.target_id;
+    if (item.target_kind === "note") return noteLabelById().get(item.target_id) ?? item.target_id;
     return item.target_id;
   };
   return (
@@ -296,7 +370,7 @@ export function LedgerPanel(props: {
 
       <EvidenceReader.Provider value={() => props.session && props.readEvidence
         ? { sessionId: props.session.session_id, read: props.readEvidence } : undefined}>
-        <LedgerTasks model={model()} foldPrefix={prefix()} pin={pin} emptyText="暂无笔记" />
+        <LedgerTasks model={model()} foldPrefix={prefix()} pin={pin} noteActions={props.noteActions} emptyText="暂无笔记" />
       </EvidenceReader.Provider>
 
       <Show when={!props.pinUnsupported && props.session && !props.session.pinnedItems.length}><p class="empty-hint lg-pin-hint">还没有钉住的内容。可在消息的操作菜单里“钉住”。</p></Show>

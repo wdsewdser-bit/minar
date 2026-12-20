@@ -1120,11 +1120,22 @@ pub fn note_display_kind(kind: &str) -> &str {
 fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
     // Keep the pinned/decision content, evidence and anchors, not its obsolete execution fields.
     // Work on a rendering copy only: ledger reads and checkpoint bytes retain the original entry.
+    let is_bridge = n.id.starts_with("bridge-ledger-");
     let mut content = normalize_newlines(&n.content);
-    if historical {
+    if historical || is_bridge {
         if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&n.content) {
-            entry.remove("status");
-            entry.remove("next_step");
+            if historical {
+                entry.remove("status");
+                entry.remove("next_step");
+            }
+            if is_bridge {
+                entry.retain(|k, v| match v {
+                    serde_json::Value::Array(arr) => !arr.is_empty(),
+                    serde_json::Value::String(s) if matches!(k.as_str(), "standing" | "work_style") => !s.trim().is_empty(),
+                    serde_json::Value::Null => false,
+                    _ => true,
+                });
+            }
             content = serde_json::Value::Object(entry).to_string();
         }
     }

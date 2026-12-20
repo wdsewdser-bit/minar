@@ -270,10 +270,20 @@ impl Drain {
             let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
             self.inflight.lock().unwrap().extend(ids.iter().cloned());
             let kind = rows[0].kind.clone();
+            let lead_id = rows[0].id.clone();
             let continuation = request.input_id.clone().filter(|_| kind == AUTO_WAKE_KIND);
             let submitted = submit_notification(&self.handle, request, &kind, gate).await;
             let settled = async {
-                let Some(mut outcome) = submitted? else { return Ok(()); };
+                let mut outcome = match submitted? {
+                    SubmitOutcome::Turn(outcome) => outcome,
+                    SubmitOutcome::Settled => return Ok(()),
+                    SubmitOutcome::Deferred => {
+                        if kind == "job.subagent" {
+                            dismiss_read_subagent_notification(&self.dispatcher, sid, &lead_id, &ids, auth::now_ms())?;
+                        }
+                        return Ok(());
+                    }
+                };
                 let run_id = outcome.run_id.as_str().to_owned();
                 let features = self.features.lock().expect("features").clone();
                 turns::finalize_turn_outcome(
@@ -518,9 +528,15 @@ pub(super) fn notification_policy(kind: &str) -> Option<harness_runtime::InputPo
 }
 
 /// Admits a notification turn, releases the admission gate, then waits for its outcome.
-/// Returns None when the input was injected into another run and has no turn of its own.
+/// Distinguishes an independent turn outcome from an in-flight injection or a deferred wake.
+pub(super) enum SubmitOutcome {
+    Turn(harness_runtime::TurnOutcome),
+    Settled,
+    Deferred,
+}
+
 pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request: TurnRequest, kind: &str, gate: G)
-    -> Result<Option<harness_runtime::TurnOutcome>> {
+    -> Result<SubmitOutcome> {
     use harness_runtime::InputDisposition;
     let Some(policy) = notification_policy(kind) else {
         let reply = handle.submit_turn_channel(request).await.map_err(runtime_rpc_error)?;
@@ -532,17 +548,55 @@ pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request:
     drop(gate);
     match disposition.await {
         Ok(InputDisposition::Prepare) => { if prepare.send(prepared).is_err() { return Err(Error::internal()); } }
-        Ok(InputDisposition::Injected | InputDisposition::Uncertain) => return Ok(None),
+        Ok(InputDisposition::Injected | InputDisposition::Uncertain) => return Ok(SubmitOutcome::Settled),
         Err(_) => {}
     }
     notification_outcome(reply.await.map_err(|_| Error::internal())?)
 }
 
-fn notification_outcome(outcome: std::result::Result<harness_runtime::TurnOutcome, RuntimeError>) -> Result<Option<harness_runtime::TurnOutcome>> {
+fn notification_outcome(outcome: std::result::Result<harness_runtime::TurnOutcome, RuntimeError>) -> Result<SubmitOutcome> {
     match outcome {
-        Err(RuntimeError::JobWakeDeferred) => Ok(None),
-        other => Ok(Some(other.map_err(runtime_rpc_error)?)),
+        Err(RuntimeError::JobWakeDeferred) => Ok(SubmitOutcome::Deferred),
+        other => Ok(SubmitOutcome::Turn(other.map_err(runtime_rpc_error)?)),
     }
+}
+
+/// Settle a queued subagent notification card when every underlying child report was
+/// already read/acknowledged (e.g. via subagent wait/list) before its wake turn started.
+/// Keeps the card intact if any report is still pending (e.g. deferred by quota pause).
+pub(super) fn dismiss_read_subagent_notification(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    lead_id: &str,
+    ids: &[String],
+    now: i64,
+) -> Result<()> {
+    let input_id = format!("jinp_{lead_id}");
+    let payload = json!({
+        "input_id": input_id,
+        "message_id": format!("jmsg_{lead_id}"),
+        "reason": "subagent_already_read",
+    }).to_string();
+    let (sid, lead_id, ids) = (sid.to_owned(), lead_id.to_owned(), ids.to_vec());
+    dispatcher.commit(move |s| s.write_with(move |tx, _| {
+        if !harness_store::job_notifications::pending_receipt_indices(tx, &sid, &ids)?.is_empty() {
+            return Ok(());
+        }
+        let inserted = tx.execute(
+            "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+             SELECT ?1,s.id,s.last_seq+1,'input.cancelled',1,?4,?5
+             FROM stream s JOIN event queued ON queued.stream_id=s.id AND queued.event_id=?3
+             WHERE s.id=?2 AND NOT EXISTS (
+                 SELECT 1 FROM event e INDEXED BY event_stream_type_seq
+                 WHERE e.stream_id=s.id AND e.type IN ('run.started','input.delivered','input.uncertain') AND e.seq>queued.seq
+                 AND (json_extract(e.payload_json,'$.input_id')=?6
+                      OR EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value=?6)))
+             ON CONFLICT(event_id) DO NOTHING",
+            (format!("evt_jnotif_read_{lead_id}"), &sid, format!("evt_jnotif_{lead_id}"), now, payload, input_id),
+        )?;
+        if inserted != 0 { tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&sid])?; }
+        Ok(())
+    }).map_err(Error::from))
 }
 
 /// Settle a wrap for an account we no longer use, including any queue card

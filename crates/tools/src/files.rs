@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use harness_types::RejectionCode;
 use ignore::WalkBuilder;
@@ -199,6 +199,26 @@ pub fn resolve_workspace_path(
     })
 }
 
+fn cached_workspace_roots(workspace_root: &Path) -> Result<(PathBuf, PathBuf), ToolsError> {
+    static CACHE: LazyLock<RwLock<HashMap<PathBuf, (PathBuf, PathBuf)>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = CACHE.read() {
+        if let Some(hit) = guard.get(workspace_root) {
+            return Ok(hit.clone());
+        }
+    }
+    let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
+    let root_lexical = strip_verbatim_prefix(&normalize_lexical(workspace_root));
+    let pair = (root_canon, root_lexical);
+    if let Ok(mut guard) = CACHE.write() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(workspace_root.to_path_buf(), pair.clone());
+    }
+    Ok(pair)
+}
+
 fn resolve_workspace_path_impl(
     workspace_root: &Path,
     user_path: &str,
@@ -211,8 +231,7 @@ fn resolve_workspace_path_impl(
         ));
     }
 
-    let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
-    let root_lexical = strip_verbatim_prefix(&normalize_lexical(workspace_root));
+    let (root_canon, root_lexical) = cached_workspace_roots(workspace_root)?;
     let candidate = Path::new(user_path);
 
     let initial_steps: Vec<PathStep> = if candidate.is_absolute() {
@@ -2316,52 +2335,67 @@ fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok> {
 /// 精确路径 Glob 匹配：'*' 与 '?' 绝不跨越 '/'，仅 '**' / '**/' 跨目录边界。
 /// Exact path glob matching: '*' and '?' never cross '/'; only '**' / '**/' spans directories.
 fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
+    // Fast path for the most common patterns: `*.ext` and `**/*.ext` with literal suffix.
+    if let Some(suffix) = pat.strip_prefix(b"**/*") {
+        if !suffix.iter().any(|&b| b == b'*' || b == b'?' || b == b'/') {
+            return text.ends_with(suffix);
+        }
+    } else if let Some(suffix) = pat.strip_prefix(b"*") {
+        if !suffix.iter().any(|&b| b == b'*' || b == b'?' || b == b'/') {
+            return text.ends_with(suffix) && !text[..text.len() - suffix.len()].contains(&b'/');
+        }
+    }
+
     let toks = tokenize_glob(pat);
     let m = toks.len();
     let n = text.len();
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[m][n] = true;
+    let mut next_row = vec![false; n + 1];
+    let mut curr_row = vec![false; n + 1];
+    next_row[n] = true;
 
     for i in (0..m).rev() {
         match toks[i] {
             GlobTok::DoubleStarSlash => {
-                // in_seg[j]：位于某个目录段内部，必须吃到下一个 '/' 才能退出到后续 token，
+                // in_seg：位于某个目录段内部，必须吃到下一个 '/' 才能退出到后续 token，
                 // 保证 '**/' 只匹配完整目录段，不会在文件名中途停下。
-                let mut in_seg = vec![false; n + 1];
+                let mut in_seg = false;
                 for j in (0..=n).rev() {
-                    in_seg[j] = j < n
+                    in_seg = j < n
                         && if text[j] == b'/' {
-                            dp[i + 1][j + 1] || dp[i][j + 1]
+                            next_row[j + 1] || curr_row[j + 1]
                         } else {
-                            in_seg[j + 1]
+                            in_seg
                         };
-                    dp[i][j] = dp[i + 1][j] || in_seg[j];
+                    curr_row[j] = next_row[j] || in_seg;
                 }
             }
             GlobTok::DoubleStar => {
                 for j in (0..=n).rev() {
-                    dp[i][j] = dp[i + 1][j] || (j < n && dp[i][j + 1]);
+                    curr_row[j] = next_row[j] || (j < n && curr_row[j + 1]);
                 }
             }
             GlobTok::Star => {
                 for j in (0..=n).rev() {
-                    dp[i][j] = dp[i + 1][j] || (j < n && text[j] != b'/' && dp[i][j + 1]);
+                    curr_row[j] = next_row[j] || (j < n && text[j] != b'/' && curr_row[j + 1]);
                 }
             }
             GlobTok::Question => {
+                curr_row[n] = false;
                 for j in 0..n {
-                    dp[i][j] = text[j] != b'/' && dp[i + 1][j + 1];
+                    curr_row[j] = text[j] != b'/' && next_row[j + 1];
                 }
             }
             GlobTok::Lit(c) => {
+                curr_row[n] = false;
                 for j in 0..n {
-                    dp[i][j] = text[j] == c && dp[i + 1][j + 1];
+                    curr_row[j] = text[j] == c && next_row[j + 1];
                 }
             }
         }
+        std::mem::swap(&mut curr_row, &mut next_row);
     }
 
-    dp[0][0]
+    next_row[0]
 }
 
 #[cfg(test)]

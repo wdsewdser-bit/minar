@@ -1743,13 +1743,15 @@ impl ToolGateway {
                 if !(a.force || a.fresh) {
                     let cap = 32 * 1024;
                     for key in ["content", "numbered_content"] {
-                        if let Some(text) = value[key].as_str().filter(|s| s.chars().nth(cap).is_some()) {
+                        if let Some(text) = value[key].as_str().filter(|s| s.len() > cap && s.chars().nth(cap).is_some()) {
                             value[key] = json!(crate::output_limit::clip(text, cap));
                             value["output_truncated"] = json!(true);
                         }
                     }
                     if value["output_truncated"] == true {
-                        value.as_object_mut().unwrap().remove("outline");
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove("outline");
+                        }
                         value["hint"] = json!("Middle omitted. Read a smaller start/end line range; check rev_short.");
                     }
                 }

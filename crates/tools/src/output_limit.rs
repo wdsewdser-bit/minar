@@ -12,7 +12,7 @@ pub fn bounds(text: &str, cap: usize) -> (usize, usize) {
 }
 
 pub fn clip(text: &str, cap: usize) -> String {
-    if text.chars().nth(cap).is_none() { return text.to_owned(); }
+    if text.len() <= cap || text.chars().nth(cap).is_none() { return text.to_owned(); }
     let (left, right) = bounds(text, cap.saturating_sub(MARK.len()));
     format!("{}{MARK}{}", &text[..left], &text[right..])
 }
@@ -27,8 +27,8 @@ pub fn bash_model_output(raw: &str) -> String {
         value.remove("error_context");
         value.remove("output");
     }
-    let text = Value::Object(value.clone()).to_string();
-    if text.chars().nth(MODEL_CHARS).is_none() { return text; }
+    let text = serde_json::to_string(&value).unwrap_or_else(|_| raw.to_owned());
+    if text.len() <= MODEL_CHARS || text.chars().nth(MODEL_CHARS).is_none() { return text; }
     let mut kept = serde_json::Map::new();
     for key in ["job_id", "status", "exit_code", "timed_out", "cancelled", "evidence_handle", "output_ref", "stdout_truncated", "stderr_truncated"] {
         if let Some(v) = value.remove(key) { kept.insert(key.to_owned(), v); }
@@ -42,8 +42,8 @@ pub fn bash_model_output(raw: &str) -> String {
         for &(key, stream) in &streams {
             kept.insert(key.into(), json!(clip(stream, share)));
         }
-        let out = serde_json::to_string(&kept).unwrap();
-        if out.chars().nth(MODEL_CHARS).is_none() || budget <= 64 { return out; }
+        let out = serde_json::to_string(&kept).unwrap_or_else(|_| clip(raw, MODEL_CHARS));
+        if out.len() <= MODEL_CHARS || out.chars().nth(MODEL_CHARS).is_none() || budget <= 64 { return out; }
         budget /= 2;
     }
 }
@@ -67,14 +67,39 @@ impl Capture {
     pub(crate) fn truncated(&self) -> bool { self.truncated }
     pub(crate) fn finish(mut self, cap: usize) -> (Vec<u8>, bool) {
         if self.truncated && cap >= MARK.len()+2 {
-            if let Err(error) = std::str::from_utf8(&self.head) {
-                if error.error_len().is_none() { self.head.truncate(error.valid_up_to()); }
-            }
+            // Trim any trailing incomplete UTF-8 multibyte sequence in O(1),
+            // even if invalid bytes appeared earlier in `head`.
+            trim_incomplete_utf8_tail(&mut self.head);
             while self.tail.front().is_some_and(|b| *b & 0xc0 == 0x80) { self.tail.pop_front(); }
             self.head.extend_from_slice(MARK.as_bytes());
         }
         self.head.extend(self.tail);
         (self.head, self.truncated)
+    }
+}
+
+fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    if len == 0 { return; }
+    let mut start = len - 1;
+    let floor = len.saturating_sub(4);
+    while start > floor && (buf[start] & 0xc0) == 0x80 {
+        start -= 1;
+    }
+    let lead = buf[start];
+    let expected = if lead < 0x80 {
+        1
+    } else if (lead & 0xe0) == 0xc0 {
+        2
+    } else if (lead & 0xf0) == 0xe0 {
+        3
+    } else if (lead & 0xf8) == 0xf0 {
+        4
+    } else {
+        return;
+    };
+    if len - start < expected {
+        buf.truncate(start);
     }
 }
 

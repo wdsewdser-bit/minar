@@ -1220,7 +1220,7 @@ try {
     $SmokeTimeoutSeconds = PrepareRecoveryPoint $Backup $SmokeTimeoutSeconds ($PSBoundParameters.ContainsKey('SmokeTimeoutSeconds'))
     }
     # A new run may have started during the backup; do not enter rollback on refusal.
-    Wait-DeployIdle $owner 0
+    if ($BackupNeeded) { Wait-DeployIdle $owner 0 }
     if ($managedOwner) {
         $currentOwner = InspectCurrent $state
         if (!$currentOwner -or $currentOwner.id -ne $owner.id -or $currentOwner.brain_id -ne $owner.brain_id -or

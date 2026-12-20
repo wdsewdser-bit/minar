@@ -627,39 +627,6 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                 </form>
               </Show>
 
-              <Show when={props.canUpdateLedger && (props.session?.ledgerNotes.length ?? 0) > 0}>
-                <div class="insp-quick-notes">
-                  <For each={(props.session?.ledgerNotes ?? []).slice(0, 6)}>
-                    {(note) => {
-                      const done = () => note.status === "done" || note.status === "completed";
-                      return (
-                        <div class={`panel-card quick-note${done() ? " is-done" : ""}`}>
-                          <div class="kv-row">
-                            <label class="inline-check">
-                              <input
-                                type="checkbox"
-                                checked={done()}
-                                onChange={(e) => props.onUpdateLedgerNoteStatus(note.note_id, e.currentTarget.checked ? "done" : "active")}
-                              />
-                              <span class="quick-note-kind micro-badge">{note.kind}</span>
-                            </label>
-                            <button
-                              type="button"
-                              class="op-link danger"
-                              title="删除此记录"
-                              onClick={() => props.onDeleteLedgerNote(note.note_id)}
-                            >
-                              删除
-                            </button>
-                          </div>
-                          <div class="quick-note-body">{note.content}</div>
-                        </div>
-                      );
-                    }}
-                  </For>
-                </div>
-              </Show>
-
               <div class="insp-ledger-host">
                 {props.ledgerView}
               </div>

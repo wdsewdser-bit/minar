@@ -150,8 +150,13 @@ function Publish-WebOnly([string]$Hash, $Owner) {
                 $markerFile = Join-Path $cachedDist 'build-info.json'
                 if ((Test-Path -LiteralPath $readyMarker -PathType Leaf) -and (Test-Path -LiteralPath $markerFile -PathType Leaf)) {
                     $cachedInfo = Get-Content -Raw -LiteralPath $markerFile | ConvertFrom-Json
-                    if ($cachedInfo.web_commit -ceq $Hash) {
+                    if ($cachedInfo.web_commit -and $cachedInfo.web_commit -match '^[0-9a-f]{40}$') {
                         Copy-Item -LiteralPath $cachedDist -Destination $dist -Recurse -Force
+                        if ($cachedInfo.web_commit -cne $Hash) {
+                            $cachedInfo.web_commit = $Hash
+                            $restamped = $cachedInfo | ConvertTo-Json -Compress -Depth 8
+                            [IO.File]::WriteAllText((Join-Path $dist 'build-info.json'), $restamped, $Utf8)
+                        }
                         Log "Reuse cached web/dist for $Hash (web tree $($webTreeHash.Substring(0,16)))"
                         $reusedDist = $true
                     }

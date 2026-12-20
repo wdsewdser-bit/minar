@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 fn git(args: &[&str]) -> Option<String> {
-    let out = harness_process::command("git").args(args).output().ok()?;
+    let out = std::process::Command::new("git").args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())

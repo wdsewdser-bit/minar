@@ -56,7 +56,12 @@ export function CreateSessionDialog(props: {
             }
           >
             <Select ariaLabel="选择已有工作区" class="full" width={400} value={props.wsSelected} onChange={props.onWsSelected}
-              options={props.workspaces.map((ws) => ({ value: ws.workspace_id, label: workspaceOptionLabel(ws) }))} />
+              options={props.workspaces.map((ws) => ({
+                value: ws.workspace_id,
+                label: workspaceOptionLabel(ws),
+                hint: (ws.session_count ?? 0) > 0 ? `${ws.session_count} 个会话` : undefined,
+                disabled: ws.exists === false,
+              }))} />
           </Show>
         </div>
         <label class="inline-field">

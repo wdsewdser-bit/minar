@@ -1,5 +1,7 @@
 //! One explicitly read-only run_code operation. No runner, gateway lock,
 //! write journal, permissions state or model callbacks enter the workers.
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::{fs, path::Path, thread};
 
 use serde::Deserialize;
@@ -95,36 +97,63 @@ fn ordered_reads<T: Sync>(
     cancel: Option<&CancelToken>,
     read: impl Fn(&T) -> Result<Value, ToolsError> + Sync,
 ) -> Result<Value, ToolsError> {
+    active(cancel)?;
+    let count = requests.len();
     let width = thread::available_parallelism()
         .map_or(2, usize::from)
-        .clamp(2, MAX_WORKERS);
-    let mut results = Vec::with_capacity(requests.len());
+        .clamp(2, MAX_WORKERS)
+        .min(count.max(1));
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let slots: Vec<Mutex<Option<Result<Value, ToolsError>>>> =
+        (0..count).map(|_| Mutex::new(None)).collect();
+
+    // Spawn at most `width` threads once for the whole batch instead of per chunk.
+    // All workers join before any error is propagated; results are consumed strictly in source order.
+    thread::scope(|scope| -> Result<(), ToolsError> {
+        let mut workers = Vec::with_capacity(width);
+        for _ in 0..width {
+            let next_idx = &next_idx;
+            let failed = &failed;
+            let slots = &slots;
+            let read = &read;
+            workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                loop {
+                    if failed.load(Ordering::Relaxed) || active(cancel).is_err() {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    let outcome = active(cancel).and_then(|()| read(&requests[idx]));
+                    if outcome.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    *slots[idx].lock().expect("read_many slot lock") = Some(outcome);
+                }
+            })?);
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| ToolsError::InvalidArgument("read_many worker failed".into()))?;
+        }
+        Ok(())
+    })?;
+
+    active(cancel)?;
+    let mut results = Vec::with_capacity(count);
     let mut remaining = MAX_REPLY - 2; // array brackets, plus separators below
-    for group in requests.chunks(width) {
+    for slot in slots {
         active(cancel)?;
-        // All reads in the group join before we propagate any error, including
-        // cancellation. Consume in source order, never completion order.
-        thread::scope(|scope| -> Result<(), ToolsError> {
-            let mut workers = Vec::with_capacity(group.len());
-            for item in group {
-                active(cancel)?;
-                let read = &read;
-                workers.push(thread::Builder::new().spawn_scoped(scope, move || {
-                    active(cancel)?;
-                    read(item)
-                })?);
-            }
-            for worker in workers {
-                let value = worker
-                    .join()
-                    .map_err(|_| ToolsError::InvalidArgument("read_many worker failed".into()))??;
-                active(cancel)?;
-                let bytes = serde_json::to_vec(&value)?.len() + usize::from(!results.is_empty());
-                remaining = remaining.checked_sub(bytes).ok_or_else(too_large)?;
-                results.push(value);
-            }
-            Ok(())
-        })?;
+        let value = match slot.into_inner().expect("read_many slot lock") {
+            Some(res) => res?,
+            None => return Err(ToolsError::Cancelled("CANCELLED: read_many".into())),
+        };
+        let bytes = serde_json::to_vec(&value)?.len() + usize::from(!results.is_empty());
+        remaining = remaining.checked_sub(bytes).ok_or_else(too_large)?;
+        results.push(value);
     }
     active(cancel)?;
     Ok(Value::Array(results))

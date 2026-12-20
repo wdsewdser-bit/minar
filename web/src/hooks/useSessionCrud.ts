@@ -136,11 +136,12 @@ export function useSessionCrud(opts: {
     setCreateError("");
     const currentWs = opts.activeSession()?.workspaceId;
     const known = opts.state().workspaces;
+    const validKnown = known.filter((w) => w.exists !== false);
     setCreateWsMode("existing");
     setCreateWsSelected(
-      currentWs && known.some((w) => w.workspace_id === currentWs)
+      currentWs && validKnown.some((w) => w.workspace_id === currentWs)
         ? currentWs
-        : known[0]?.workspace_id ?? "default",
+        : validKnown[0]?.workspace_id ?? known[0]?.workspace_id ?? "default",
     );
     setCreateWsCustom("");
     setCreateModalOpen(true);

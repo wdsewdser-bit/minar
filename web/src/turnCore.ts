@@ -160,7 +160,8 @@ function createProjectionAcc(): ProjectionAcc {
 }
 
 function dismissedQuotaMessage(e: DurableEvent): string | undefined {
-  return e.type === "input.cancelled" && e.data?.reason === "quota_account_switched"
+  return e.type === "input.cancelled"
+    && (e.data?.reason === "quota_account_switched" || e.data?.reason === "subagent_already_read")
     && typeof e.data.message_id === "string" ? e.data.message_id : undefined;
 }
 

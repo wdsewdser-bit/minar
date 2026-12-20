@@ -9,6 +9,9 @@ export interface LedgerEntry {
   status?: string;
   text?: string;
   next_step?: string;
+  standing?: string;
+  work_style?: string;
+  progress_seq?: number;
   anchors: { path: string; text?: string; match?: string; note?: string }[];
   evidence: (number | string)[];
 }
@@ -18,8 +21,10 @@ export function parseLedgerEntry(content: string): LedgerEntry | null {
     const v = JSON.parse(content);
     if (typeof v?.task_id !== "string" || !v.task_id.trim() || typeof v.title !== "string" || !v.title.trim()) return null;
     const string = (x: unknown) => typeof x === "string" ? x : undefined;
+    const num = (x: unknown) => typeof x === "number" && Number.isFinite(x) ? x : undefined;
     return {
       task_id: v.task_id, title: v.title, status: string(v.status), text: string(v.text), next_step: string(v.next_step),
+      standing: string(v.standing), work_style: string(v.work_style), progress_seq: num(v.progress_seq),
       anchors: Array.isArray(v.anchors) ? v.anchors.flatMap((a: LedgerEntry["anchors"][number] | null) => typeof a?.path === "string" ? [{ path: a.path, text: string(a.text), match: string(a.match), note: string(a.note) }] : []) : [],
       evidence: Array.isArray(v.evidence) ? v.evidence.filter((n: unknown) => typeof n === "number" || typeof n === "string") : [],
     };

@@ -1031,7 +1031,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const activeSessionId =
         action.keepHome && !state.activeSessionId ? null : keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
       const nextWorkspaces =
-        Array.isArray(action.workspaces) && action.workspaces.length > 0
+        Array.isArray(action.workspaces)
           ? action.workspaces
           : state.workspaces;
       return {

@@ -320,6 +320,24 @@ pub fn build_chat_completions_payload_with_options(
         payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
+    if config.dialect == ChatCompletionsDialect::OpenAi
+        && table
+            .resolve(req.provider_id.as_str(), "openai", &req.model_id)
+            .is_some_and(|entry| matches!(entry.thinking_mode, ProviderThinkingMode::OpenAi(_)))
+    {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(req.session_id.as_str().as_bytes());
+        hasher.update(b":");
+        hasher.update(req.provider_id.as_str().as_bytes());
+        hasher.update(b":");
+        hasher.update(req.model_id.as_bytes());
+        let digest = hasher.finalize();
+        payload.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(format!("minar-{}", &digest.to_hex()[..32])),
+        );
+    }
+
     let messages = convert_chat_messages(
         &req.system_layers,
         &req.messages,

@@ -19,6 +19,10 @@ export interface LedgerCard {
   title: string;
   status: string;
   latest: LedgerRecord;
+  /** 该任务最新一条非空的长期硬性约束（去重后每张卡只展示一次） / Latest non-empty standing requirements, shown once per task. */
+  standing?: string;
+  /** 该任务最新一条非空的跨换窗工作习惯 / Latest non-empty work_style notes, shown once per task. */
+  workStyle?: string;
   /** 旧记录，最新的在前 / Older records, newest first. */
   history: LedgerRecord[];
   /** 旧记录里的决定：折叠进历史会丢，单独列出 / Decisions from older records stay on the card. */
@@ -52,7 +56,7 @@ export function ledgerItems(notes: readonly LedgerNote[]): LedgerItem[] {
 
 const DECISION = /^\s*Decision\s*[:：]/i;
 export const isDecision = (record: LedgerRecord) => record.kind === "decision" || DECISION.test(record.text);
-export const isClosedStatus = (status: string) => status === "done" || status === "superseded" || status === "revoked";
+export const isClosedStatus = (status: string) => status === "done" || status === "completed" || status === "superseded" || status === "revoked";
 
 export function buildLedgerModel(items: LedgerItem[]): LedgerModel {
   const model: LedgerModel = { open: [], closed: [], loose: [] };
@@ -63,11 +67,16 @@ export function buildLedgerModel(items: LedgerItem[]): LedgerModel {
     }
     const history = [...task.history].reverse();
     const status = task.latest.status ?? "";
+    const allRecords = [task.latest, ...history];
+    const standing = allRecords.map((r) => r.entry?.standing?.trim()).find(Boolean);
+    const workStyle = allRecords.map((r) => r.entry?.work_style?.trim()).find(Boolean);
     const card: LedgerCard = {
       id: task.id,
       title: task.title,
       status,
       latest: task.latest,
+      standing,
+      workStyle,
       history,
       decisions: history.filter(isDecision),
       flagged: history.filter((record) => (record.pinned || record.unverified) && !isDecision(record)),

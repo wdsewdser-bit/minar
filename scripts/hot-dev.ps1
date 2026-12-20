@@ -7,6 +7,7 @@
 param(
     [ValidateRange(1,65535)][int]$Port = 8787,
     [switch]$DryRun,
+    [switch]$StageOnly,
     [switch]$BuildWeb,
     [switch]$SkipWebBuild,
     [switch]$RequireClaudeReady,
@@ -351,6 +352,13 @@ try {
     }
     $null = New-SlimDevStage $Repo $builtExe $stageDir $headCommit $devStamp $hotProtocol
     $stageTimer.Stop()
+
+    if ($StageOnly) {
+        $totalTimer.Stop()
+        Log ("Staged {0} at {1} in {2:N2}s (build {3:N2}s, stage {4:N2}s); listener unchanged" -f `
+            $devStamp, $stageDir, $totalTimer.Elapsed.TotalSeconds, $buildTimer.Elapsed.TotalSeconds, $stageTimer.Elapsed.TotalSeconds)
+        exit 0
+    }
 
     # Trigger keeper hot switch (never cold fallback).
     $switchTimer = [Diagnostics.Stopwatch]::StartNew()

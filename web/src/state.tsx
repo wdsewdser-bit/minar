@@ -56,6 +56,19 @@ export function createAppStore(initial?: AppState) {
     }
   };
 
+  const finalizedIdsCache = new WeakMap<readonly { message_id: string; finalized: boolean }[], Set<string>>();
+  const isFinalizedMessage = (messages: readonly { message_id: string; finalized: boolean }[], messageId: string): boolean => {
+    let ids = finalizedIdsCache.get(messages);
+    if (!ids) {
+      ids = new Set<string>();
+      for (let i = 0; i < messages.length; i++) {
+        if (messages[i].finalized) ids.add(messages[i].message_id);
+      }
+      finalizedIdsCache.set(messages, ids);
+    }
+    return ids.has(messageId);
+  };
+
   const dispatch = (action: StateAction) => {
     // Fast-path streaming updates: update ONLY the active live block path.
     if (action.type === "stream.delta") {
@@ -76,7 +89,7 @@ export function createAppStore(initial?: AppState) {
         setStore("sessions", d.session_id, created);
         return;
       }
-      if (existing.messages.some((m) => m.message_id === d.message_id && m.finalized)) return;
+      if (isFinalizedMessage(existing.messages, d.message_id)) return;
       const prev = existing.liveBlocks[d.message_id];
       if (prev && compareDecimal(d.rev, prev.rev) < 0) return;
       const nextText = typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
@@ -102,7 +115,7 @@ export function createAppStore(initial?: AppState) {
         setStore("sessions", b.session_id, created);
         return;
       }
-      if (existing.messages.some((m) => m.message_id === b.message_id && m.finalized)) return;
+      if (isFinalizedMessage(existing.messages, b.message_id)) return;
       const prev = existing.liveBlocks[b.message_id];
       if (prev && compareDecimal(b.rev, prev.rev) < 0) return;
       setStore("sessions", b.session_id, "liveBlocks", b.message_id, {

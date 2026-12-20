@@ -39,12 +39,15 @@ pub(super) const WORKSPACE_LIST_SQL: &str = "SELECT w.id, w.path_display, w.crea
                  FROM workspace w
                  LEFT JOIN session s ON s.workspace_id = w.id AND s.state <> 'deleted'
                       AND s.parent_session_id IS NULL
+                      AND COALESCE(json_extract(s.settings_json, '$.origin'), '') NOT IN ('auto_makefun', 'automation')
                  GROUP BY w.id, w.path_display, w.created_at_ms
                  HAVING COUNT(s.id) > 0 OR w.id = 'default'
                  ORDER BY last_active_at_ms DESC,
                           CASE WHEN w.id = 'default' THEN 0 ELSE 1 END,
                           w.path_display ASC,
                           w.id ASC";
+
+
 
 impl RuntimeService {
     /// 一次性回填 0920590 之前的旧会话标题：那时标题只由前端从 input.enqueued 推导，
