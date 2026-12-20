@@ -3728,6 +3728,44 @@ async fn api_delegation_rollover_sends_live_task_brief_once_with_recent_evidence
 }
 
 #[tokio::test]
+async fn api_delegation_rollover_marks_kept_request_as_already_handled() {
+    const NOTE: &str = "[Harness 换窗说明]";
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
+        ScriptedStep { events: vec![
+            ModelEvent::ToolCall { call_id: CallId::new("first"), name: "read".into(), input: json!({"path":"a.txt"}) },
+            ModelEvent::ContextSnapshot { input_tokens: 20_000 },
+            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+        ] },
+        ScriptedStep { events: vec![
+            ModelEvent::ToolCall { call_id: CallId::new("second"), name: "read".into(), input: json!({"path":"b.txt"}) },
+            ModelEvent::ContextSnapshot { input_tokens: 175_000 },
+            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+        ] },
+    ]));
+    let (_tmp, store, _cfg, handle) = context_retention_fixture("resume-note", backend.clone(), true);
+    handle.submit_turn(TurnRequest::new("REREAD_SKILL_REQUEST")).await.unwrap();
+
+    let requests = backend.requests();
+    assert_eq!(requests.len(), 3);
+    let has_note = |wire: &PreparedRequest| wire.messages.iter().any(|m| {
+        m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.starts_with(NOTE)))
+    });
+    assert!(!has_note(&requests[1]), "no note before any rollover");
+    let wire = &requests[2];
+    let has_call = |id: &str| wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
+        matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == id)
+    });
+    assert!(!has_call("first"), "earlier step is moved out of the live window");
+    assert!(has_call("second"));
+    let trigger = wire.messages.iter().find(|m| m.blocks.iter().any(|b| {
+        matches!(b, Block::Text { text } if text == "REREAD_SKILL_REQUEST")
+    })).expect("trigger kept");
+    assert_eq!(trigger.blocks.iter().filter(|b| matches!(b, Block::Text { text } if text.starts_with(NOTE))).count(), 1);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn native_handoff_preview_does_not_hide_task_brief_from_the_tower() {
     use harness_runtime::{FakeBackend, FakeStepScript};
     use tokio::sync::Notify;
