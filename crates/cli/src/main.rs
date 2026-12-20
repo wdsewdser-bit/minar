@@ -248,8 +248,11 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     if managed.is_some() {
         server = server.with_web_overlay(&auth_dir, port)?;
     }
+    let master_key = load_or_create_key(&auth_dir)?;
+    // Hot switches skip bootstrap but must derive the same CSRF seed, or open pages get 403 on stop/upload.
+    harness_server::auth::init_csrf_seed(&master_key);
     if hot_manifest.is_none(){
-        server.auth.bootstrap(&load_or_create_key(&auth_dir)?,now_ms())?;
+        server.auth.bootstrap(&master_key,now_ms())?;
     }
     let auth = server.auth.clone();
     let ready = move || {

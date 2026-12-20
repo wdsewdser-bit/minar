@@ -820,13 +820,40 @@ impl Auth {
         ))
     }
     pub fn csrf(&self, device: &Device) -> String {
-        // 不持久化第二份秘密；每次进程启动重置 CSRF 种子 / Ephemeral per-process CSRF seed, never persisted.
-        static SEED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let seed = SEED.get_or_init(|| random_secret().expect("OS entropy unavailable"));
-        digest(
-            b"harness.csrf.v1\0",
-            &format!("{seed}:{}:{}", device.id, device.auth_revision),
-        )
+        // 种子由已持久化的主密钥派生（不另存第二份秘密），热切到新进程后旧页面的令牌仍然有效。
+        // 未调用 init_csrf_seed（如测试）时退回进程内随机种子。
+        // Seed derived from the persisted master key (no second stored secret) so tokens survive a hot switch;
+        // falls back to a per-process random seed when init_csrf_seed was not called (tests).
+        let seed = CSRF_SEED.get_or_init(|| random_secret().expect("OS entropy unavailable"));
+        csrf_token(seed, device)
+    }
+}
+
+static CSRF_SEED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 启动时（冷启动和热切都要）用主密钥初始化 CSRF 种子；只生效一次。
+/// Initialise the CSRF seed from the master key at startup (cold and hot); first call wins.
+pub fn init_csrf_seed(master_key: &str) {
+    let _ = CSRF_SEED.set(csrf_seed_from_key(master_key));
+}
+
+fn csrf_seed_from_key(master_key: &str) -> String {
+    digest(b"harness.csrf-seed.v1\0", master_key)
+}
+
+fn csrf_token(seed: &str, device: &Device) -> String {
+    digest(b"harness.csrf.v1\0", &format!("{seed}:{}:{}", device.id, device.auth_revision))
+}
+
+#[cfg(test)]
+mod csrf_seed_tests {
+    use super::*;
+    #[test]
+    fn csrf_seed_is_stable_across_processes_for_the_same_key() {
+        let key = "k".repeat(64);
+        assert_eq!(csrf_seed_from_key(&key), csrf_seed_from_key(&key));
+        assert_ne!(csrf_seed_from_key(&key), csrf_seed_from_key(&"j".repeat(64)));
+        assert_ne!(csrf_seed_from_key(&key), digest(TOKEN_DOMAIN, &key), "seed must not equal the stored token hash");
     }
 }
 
