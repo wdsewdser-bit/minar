@@ -913,6 +913,20 @@ impl Stream for OpeningStream {
                     self.pending = Some((self.reopen)(delay));
                     continue;
                 }
+                // HTTP 200 headers arrived, then the body stream broke (e.g. HTTP/2 reset /
+                // "error decoding response body") before any model output was committed.
+                // Persistent sets max_retries=0 so it is never replayed here; idle timeouts
+                // are excluded so long stalls do not multiply by max_retries.
+                Some(Err(ProviderError::Transport { retryable: true, message }))
+                    if !self.committed
+                        && self.attempt < self.policy.max_retries
+                        && !message.starts_with("SSE stream read idle timeout after ") =>
+                {
+                    let delay = self.policy.delay_for_attempt(self.attempt, None);
+                    self.attempt += 1;
+                    self.pending = Some((self.reopen)(delay));
+                    continue;
+                }
                 Some(Ok(ModelEvent::ContextSnapshot { .. })) => {}
                 Some(Ok(ModelEvent::NativeItemCaptured { item })) if item.kind == "service_tier" => {}
                 Some(Ok(_)) => self.committed = true,
@@ -1268,5 +1282,76 @@ mod stream_hardening_tests {
         let res = post_sse_with_retry(&transport, spec, &RetryPolicy::default(), CancellationToken::new()).await;
         assert!(res.is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 1, "600s header timeout must not multiply by max_retries");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_stream_retries_pre_output_transport_decode_error_unless_max_retries_zero() {
+        struct VecStream(VecDeque<Result<Bytes, ProviderError>>);
+        impl Stream for VecStream {
+            type Item = Result<Bytes, ProviderError>;
+            fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(self.0.pop_front())
+            }
+        }
+        struct DecodeErrorThenOkTransport {
+            hits: Arc<AtomicUsize>,
+        }
+        impl HttpTransport for DecodeErrorThenOkTransport {
+            fn post_sse(&self, _req: HttpRequestSpec, _cancel: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        let stream = VecStream(VecDeque::from([Err(ProviderError::Transport {
+                            message: "error decoding response body".into(),
+                            retryable: true,
+                        })]));
+                        Ok(HttpSseResponse { status: 200, stream: Box::pin(stream) })
+                    } else {
+                        let stream = VecStream(VecDeque::from([Ok(Bytes::from_static(b"data: ok\n\n"))]));
+                        Ok(HttpSseResponse { status: 200, stream: Box::pin(stream) })
+                    }
+                })
+            }
+        }
+        struct OkDecoder;
+        impl SseEventDecoder for OkDecoder {
+            fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
+                Ok(vec![
+                    ModelEvent::TextDelta { text: event.data },
+                    ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+                ])
+            }
+        }
+
+        // Standard API / ChatGPT policy retries pre-output body decode errors transparently.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let transport: Arc<dyn HttpTransport> = Arc::new(DecodeErrorThenOkTransport { hits: Arc::clone(&hits) });
+        let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+        let mut stream = open_model_stream(
+            Arc::clone(&transport),
+            spec.clone(),
+            RetryPolicy { max_retries: 2, initial_backoff_ms: 10, max_backoff_ms: 50, multiplier: 2.0 },
+            CancellationToken::new(),
+            Duration::from_secs(5),
+            |_| OkDecoder,
+        ).await.unwrap();
+        let first = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await.unwrap().unwrap();
+        assert!(matches!(first, ModelEvent::TextDelta { text } if text == "ok"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "must reopen once after pre-output decode error");
+
+        // Persistent (max_retries == 0) must never replay on transport error.
+        let hits_zero = Arc::new(AtomicUsize::new(0));
+        let transport_zero: Arc<dyn HttpTransport> = Arc::new(DecodeErrorThenOkTransport { hits: Arc::clone(&hits_zero) });
+        let mut stream_zero = open_model_stream(
+            transport_zero,
+            spec,
+            RetryPolicy { max_retries: 0, initial_backoff_ms: 10, max_backoff_ms: 50, multiplier: 2.0 },
+            CancellationToken::new(),
+            Duration::from_secs(5),
+            |_| OkDecoder,
+        ).await.unwrap();
+        let err = std::future::poll_fn(|cx| stream_zero.as_mut().poll_next(cx)).await.unwrap();
+        assert!(matches!(err, Err(ProviderError::Transport { retryable: true, .. })));
+        assert_eq!(hits_zero.load(Ordering::SeqCst), 1);
     }
 }
