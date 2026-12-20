@@ -473,7 +473,6 @@ async fn serve(
     let mut baseline_resumable = false;
     let mut subscription: Option<Subscription> = None;
     let mut normal: Option<BoxFuture<'_, Value>> = None;
-    let mut queued_normal: Option<(String, String, Value, Instant)> = None;
     let mut reads = FuturesUnordered::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -484,11 +483,7 @@ async fn serve(
     // Drain a pending replay without waiting for the tick, but only while pages make progress.
     let mut drain = false;
     loop {
-        let (id, method, mut params, received_at) = if let Some(queued) =
-            normal.is_none().then(|| queued_normal.take()).flatten()
-        {
-            queued
-        } else {
+        let (id, method, mut params, received_at) = {
             tokio::select! {
             _ = conn.revoked.changed() => return Err(CloseReason::Unauthenticated),
             _ = tokio::time::sleep_until(deadline), if !initialized => return Err(CloseReason::InitTimeout),
@@ -553,7 +548,9 @@ async fn serve(
                 conn.send_reply(reply).await?;
                 continue;
             }
-            message = requests.recv(), if queued_normal.is_none() && reads.len() < PARALLEL_READ_CAP => {
+            // Do not take the next request while a normal RPC is pending: a parallel read sent after a
+            // write on the same connection must observe that write (read-your-writes).
+            message = requests.recv(), if normal.is_none() && reads.len() < PARALLEL_READ_CAP => {
                 let (text, received_at) = match message {
                     Some((Message::Text(t), received_at)) => (t, received_at),
                     None => return Ok(()),
@@ -568,10 +565,6 @@ async fn serve(
                 };
                 if initialized && is_parallel_read(&method) {
                     reads.push(dispatch_parallel_read(server.clone(), device.clone(), id, method, params, received_at));
-                    continue;
-                }
-                if normal.is_some() {
-                    queued_normal = Some((id, method, params, received_at));
                     continue;
                 }
                 (id, method, params, received_at)
