@@ -225,7 +225,7 @@ fn resolve_subagent_model(
     let mut examples = Vec::new();
     for entry in registry.list_entries() {
         let pid = entry.id.as_str();
-        if registry.catalog_available(pid) == Some(false) {
+        if registry.catalog_definitely_unavailable(pid) {
             continue;
         }
         // The UI pool folds effort variants. Keep exact wire IDs (e.g. AGY -low) valid too.

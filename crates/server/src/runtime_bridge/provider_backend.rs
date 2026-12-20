@@ -717,7 +717,7 @@ impl ProviderRegistry {
             }
         } else { None };
         let mut fallback_reason = None;
-        if !persistent && !api_child && quota_notice.is_none() && auto_handoff.is_none() && self.catalog_available(request.provider_id.as_str()) == Some(false) {
+        if !persistent && !api_child && quota_notice.is_none() && auto_handoff.is_none() && self.catalog_definitely_unavailable(request.provider_id.as_str()) {
             if let Some(store) = self.store() {
                 // A pinned model may coincide with a tier primary. Only tier routing
                 // consents to fallback; fail closed if the selection cannot be read.

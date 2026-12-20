@@ -385,11 +385,19 @@ pub async fn inspect_with_key(p: &ProviderConfig, clock: &dyn harness_types::Clo
     if p.kind=="agy" {
         let mut command=harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
         command.arg("--version");
-        let probe=probe_cli(command, Duration::from_secs(5)).await;
+        let mut probe=probe_cli(command, Duration::from_secs(5)).await;
+        if probe.as_ref().err().is_some_and(|e|e.contains("超时")) {
+            // Startup/hot-switch load can stall a cold CLI start; retry once with a longer budget.
+            let mut retry=harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
+            retry.arg("--version");
+            probe=probe_cli(retry, Duration::from_secs(20)).await;
+        }
         let timed_out=probe.as_ref().err().is_some_and(|e|e.contains("超时"));
         let version_ok=probe.as_ref().is_ok_and(|o|o.status.success());
         if let Some(reason)=agy_login_reason(version_ok,agy_credentials_exist(),timed_out) {
             result["reason"]=json!(reason);
+            // A timed-out probe is inconclusive, not a confirmed outage.
+            if timed_out { result["transient"]=json!(true); }
             if discover_agy {
                 result["models_error"]=json!(reason);
             }

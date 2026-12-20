@@ -155,6 +155,8 @@ impl ProviderRegistry {
     pub(crate) fn set_test_availability(&self,id:&str,available:bool){self.catalog.states.lock().unwrap().insert(id.into(),json!({"available":available}));}
 
     pub(crate) fn thinking_capability(&self,provider:&str,model:&str)->Option<Value> {self.catalog.states.lock().ok()?.get(provider)?.get("thinking_capabilities")?.get(model).cloned()}
+    /// True only for a confirmed outage; an inconclusive (transient) check is not one.
+    pub fn catalog_definitely_unavailable(&self,id:&str)->bool{self.catalog.states.lock().unwrap().get(id).is_some_and(|v|v["available"]==false&&v["transient"]!=true)}
     pub fn catalog_available(&self,id:&str)->Option<bool>{self.catalog.states.lock().unwrap().get(id).and_then(|v|v["available"].as_bool())}
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
@@ -312,6 +314,11 @@ impl ProviderRegistry {
         entry.has_key=state["key_set"]==true;
         entry.provider = key.and_then(|key| assemble_with_images(&p, key, self.image_resolver()));
         self.register(entry);
+        let mut state=state;
+        if state["transient"]==true {
+            // Inconclusive check (e.g. timeout): never replace a known-good state with available=false.
+            if let Some(prev)=self.catalog.state_of(id).filter(|v|v["available"]==true) { state=prev; }
+        }
         self.catalog.states.lock().unwrap().insert(id.into(),state.clone());Ok(state)
     }
     pub async fn recheck_provider(&self,id:&str)->Result<Value>{
@@ -513,6 +520,20 @@ mod tests {
         assert!(shared_provider_key("GEMINI_API_KEY_2", "", std::iter::empty()));
     }
     use harness_providers::catalog::{merge_agy_models, parse_agy_models_output};
+
+    #[test]
+    fn transient_check_failure_is_not_a_definite_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let registry = ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap());
+        registry.catalog.set_test_state("agy", json!({"available":false,"transient":true,"reason":"AGY 版本检测超时"}));
+        assert_eq!(registry.catalog_available("agy"), Some(false));
+        assert!(!registry.catalog_definitely_unavailable("agy"));
+        registry.catalog.set_test_state("agy", json!({"available":false,"reason":"AGY 登录凭证不存在"}));
+        assert!(registry.catalog_definitely_unavailable("agy"));
+        registry.catalog.set_test_state("agy", json!({"available":true}));
+        assert!(!registry.catalog_definitely_unavailable("agy"));
+    }
 
     #[tokio::test]
     async fn account_bound_auth_failure_never_invalidates_entire_subscription_catalog() {
