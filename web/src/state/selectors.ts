@@ -94,7 +94,7 @@ const backendNoticesCache = createWeakAppendCache<{
   out: string[];
 }>();
 
-function eventFixedNotice(event: DurableEvent): string | null {
+export function eventNoticeMessage(event: DurableEvent): string | null {
   const data = event.data ?? {};
   if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return String(data.message ?? `Context handoff: ${data.level}`);
   if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
@@ -118,7 +118,7 @@ export function backendNotices(events: DurableEvent[]): string[] {
     () => ({ fixed: [], pendingAutoHandoff: undefined, out: [] }),
     (st, event) => {
       let dirty = false;
-      const notice = eventFixedNotice(event);
+      const notice = eventNoticeMessage(event);
       if (notice !== null) {
         const fixed = pushNotice(st.fixed, notice);
         dirty = fixed !== st.fixed;

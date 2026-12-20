@@ -120,6 +120,61 @@ test("render window: server rendering keeps every slot rendered (no placeholders
   assert.match(html, /问题 0/);
   assert.match(html, /回答 59/);
 });
+test("warnings render inline in their turn instead of pinned above history", () => {
+  const events: DurableEvent[] = [
+    ev(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "第一问" }, ""),
+    ev(2, "run.started", { input_ids: ["i1"] }, "r1"),
+    ev(3, "run.finished", { status: "succeeded" }, "r1"),
+    ev(4, "input.enqueued", { input_id: "i2", message_id: "u2", role: "user", text: "第二问" }, ""),
+    ev(5, "run.started", { input_ids: ["i2"] }, "r2"),
+    ev(6, "provider.warning", { code: "BACKEND_CONTEXT_RESET", message: "BACKEND_CONTEXT_RESET: 期望续接旧会话" }, "r2"),
+    ev(7, "run.finished", { status: "succeeded" }, "r2"),
+    ev(8, "context.bridge_auto_handoff_planned", { message: "将自动换窗；5 秒内发送消息可取消。" }, ""),
+  ];
+  const messages = [
+    { message_id: "u1", role: "user", text: "第一问", created_at_ms: 100 },
+    { message_id: "a1", role: "assistant", text: "第一答", created_at_ms: 200, run_id: "r1" },
+    { message_id: "u2", role: "user", text: "第二问", created_at_ms: 300 },
+    { message_id: "a2", role: "assistant", text: "第二答", created_at_ms: 400, run_id: "r2" },
+  ];
+  const html = renderToString(() => ReplayTimeline({ session: session(events, messages) }));
+  const iQ1 = html.indexOf("第一问");
+  const iA1 = html.indexOf("第一答");
+  const iQ2 = html.indexOf("第二问");
+  const iWarn = html.indexOf("BACKEND_CONTEXT_RESET: 期望续接旧会话");
+  const iA2 = html.indexOf("第二答");
+  const iUnscoped = html.indexOf("将自动换窗");
+  assert.ok(iQ1 >= 0 && iA1 > iQ1 && iQ2 > iA1 && iA2 > iQ2);
+  assert.ok(iWarn > iQ2 && iWarn < iA2, "turn-scoped warning should render inside turn 2, not above history");
+  assert.ok(iUnscoped > iA2, "unscoped notice should render at bottom after messages, not above history");
+  assert.equal((html.match(/class="inline-alert"/g) ?? []).length, 2);
+});
+
+test("failed turn notice renders inline once and skips duplicate when failure message exists", () => {
+  const reason = "protocol error: HTTP 400 INVALID_ARGUMENT";
+  const events: DurableEvent[] = [
+    ev(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "提问" }, ""),
+    ev(2, "run.started", { input_ids: ["i1"] }, "r1"),
+    ev(3, "run.finished", { status: "failed", reason }, "r1"),
+  ];
+  const withFailureMsg = renderToString(() => ReplayTimeline({
+    session: session(events, [
+      { message_id: "u1", role: "user", text: "提问", created_at_ms: 100 },
+      { message_id: "a1", role: "assistant", text: "", status: "failed", failureReason: reason, created_at_ms: 200, run_id: "r1" },
+    ]),
+  }));
+  assert.equal((withFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
+  assert.doesNotMatch(withFailureMsg, /<summary>原始信息<\/summary>/);
+  assert.ok(withFailureMsg.indexOf("提问") < withFailureMsg.indexOf(reason));
+
+  const withoutFailureMsg = renderToString(() => ReplayTimeline({
+    session: session(events, [
+      { message_id: "u1", role: "user", text: "提问", created_at_ms: 100 },
+    ]),
+  }));
+  assert.equal((withoutFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
+  assert.ok(withoutFailureMsg.indexOf("提问") < withoutFailureMsg.indexOf(reason));
+});
 
 // ---- 3. 返回键关弹层 / Back closes modals
 function fakeHistory() {

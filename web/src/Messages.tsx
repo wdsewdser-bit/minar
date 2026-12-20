@@ -200,7 +200,7 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
 }
 import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isQuotaWrapFinish, isWindowSwitch, orderMessagesByRun, pendingTurnTails, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
-import { backendNotices } from "./state.tsx";
+
 import { blockerSummary, createTurnAuxScanner, safetyBlockReason, SAFETY_RETRY_CODES } from "./stateCore.ts";
 import { zhOnly } from "./prefs.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
@@ -465,7 +465,29 @@ export function MessageList(props: MessageListProps) {
   const pinned = createMemo(() => new Set((pinnedItems() ?? []).filter((p) => p.target_kind === "message").map((p) => p.target_id)));
   const turnUsages = () => projection().turnUsages;
   const turnQuotas = createMemo(() => props.showTurnQuota === false ? new Map<string, string[]>() : turnQuotaByRun(events(), props.turnQuotaReadings));
-  const notices = createMemo(() => backendNotices(events()));
+  const failureReasonsByOwner = createMemo(() => {
+    const map = new Map<string, Set<string>>();
+    const ownerMap = owners();
+    for (const m of messages()) {
+      if ((m.status !== "failed" && m.status !== "uncertain") || !m.failureReason) continue;
+      const owner = isTurnInput(m) ? m.message_id : ownerMap.get(m.message_id);
+      if (!owner) continue;
+      let set = map.get(owner);
+      if (!set) { set = new Set(); map.set(owner, set); }
+      set.add(m.failureReason);
+    }
+    return map;
+  });
+  const turnNoticesFor = (anchorId: string): string[] => {
+    const raw = projection().noticesByAnchor.get(anchorId);
+    if (!raw?.length) return [];
+    const shownFailures = failureReasonsByOwner().get(anchorId);
+    return shownFailures ? raw.filter((message) => !shownFailures.has(message)) : raw;
+  };
+  const tailNotices = createMemo(() => {
+    const p = projection();
+    return p.pendingAutoHandoffNotice ? [...p.orphanNotices, p.pendingAutoHandoffNotice] : p.orphanNotices;
+  });
   const lastAssistantByRun = createMemo(() => {
     const map = new Map<string, string>();
     for (const id of ids()) {
@@ -487,14 +509,6 @@ export function MessageList(props: MessageListProps) {
           <button type="button" class="btn-primary" onClick={props.onConfigure}>去配置供应商</button>
         </div>
       </Show>
-      <For each={notices()}>
-        {(message) => (
-          <div class="inline-alert" role="alert">
-            <Icon name="alert" size={15} />
-            <div>{zhOnly(explainError(message))}<details class="raw"><summary>原始信息</summary><pre>{message}</pre></details></div>
-          </div>
-        )}
-      </For>
       <Show
         when={ids().length > 0 || live().size > 0}
         fallback={
@@ -582,6 +596,7 @@ export function MessageList(props: MessageListProps) {
                         return rid && !lastAssistantByRun().has(rid) ? receiptLink(rid) : undefined;
                       })()}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
+                      notices={turnNoticesFor(id)}
                       truncation={lastTurnInput() === id && !!lastTruncation() && inputRunIds().get(id) === lastTruncation()?.runId ? lastTruncation() : null}
                       onContinue={!props.session?.activeRunId && lastTurnInput() === id ? props.onContinue : undefined}
                       continueBusy={props.continueBusy}
@@ -603,6 +618,14 @@ export function MessageList(props: MessageListProps) {
           )}</Show>}
         </For>
       </Show>
+      <For each={tailNotices()}>
+        {(message) => (
+          <div class="inline-alert" role="alert">
+            <Icon name="alert" size={15} />
+            <div>{zhOnly(explainError(message))}<details class="raw"><summary>原始信息</summary><pre>{message}</pre></details></div>
+          </div>
+        )}
+      </For>
       <Show when={props.waiting}>
         {(w) => (
           <div class="run-status">
@@ -830,7 +853,7 @@ export function TruncatedNotice(props: { reason: string; onContinue?: () => void
   </div>;
 }
 
-function TurnBody(props: { truncation?: import("./truncationCore.ts").TruncationInfo | null; onContinue?: () => void; continueBusy?: boolean; events: DurableEvent[]; pending?: import("./turnCore.ts").TurnFlowOptions["pending"]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { notices?: string[]; truncation?: import("./truncationCore.ts").TruncationInfo | null; onContinue?: () => void; continueBusy?: boolean; events: DurableEvent[]; pending?: import("./turnCore.ts").TurnFlowOptions["pending"]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
@@ -975,6 +998,14 @@ function TurnBody(props: { truncation?: import("./truncationCore.ts").Truncation
       </Show>
       <For each={quotaPausedRuns()}>
         {() => <div class="inline-note" role="status">旧回合已因额度收尾</div>}
+      </For>
+      <For each={props.notices ?? []}>
+        {(message) => (
+          <div class="inline-alert" role="alert">
+            <Icon name="alert" size={15} />
+            <div>{zhOnly(explainError(message))}<details class="raw"><summary>原始信息</summary><pre>{message}</pre></details></div>
+          </div>
+        )}
       </For>
       <For each={safetyNotes()}>{(note) => <div class="inline-note" role="status">{note}</div>}</For>
       <Show when={safetyBlock()}>{(reason) => <div class="inline-note" role="status">模型确认拦截：{reason()}</div>}</Show>

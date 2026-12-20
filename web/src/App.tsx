@@ -374,6 +374,7 @@ export function App() {
   const activeSessions = createMemo(() => partitionedSessions().active);
   const archivedSessions = createMemo(() => partitionedSessions().archived);
   const backgroundJobs = createMemo(() => backgroundJobsFromEvents(activeEvents()));
+  const runningBackgroundJobs = createMemo(() => backgroundJobs().filter((job) => job.state === "running"));
   const backgroundJobState = (status: string) => ({ running: "正在运行", succeeded: "已完成", failed: "失败", timed_out: "超时", cancelled: "已取消", interrupted: "重启中断" } as Record<string, string>)[status] ?? status;
   const canManage = createMemo(() => (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("manage"));
   const liveBlockList = createMemo(() => {
@@ -1419,12 +1420,6 @@ export function App() {
               <div class={`chat-col${!activeSession() ? " is-home" : ""}`}>
                 <div class="messages-scroll" ref={setTimelineContainer}>
                   <div class="timeline-content col" ref={setTimelineContent}>
-                    <Show when={backgroundJobs().length > 0}>
-                      <details class="fold" aria-label="后台作业">
-                        <summary>后台作业（{backgroundJobs().filter((job) => job.state === "running").length} 个正在运行）</summary>
-                        <ul><For each={backgroundJobs()}>{(job) => <li><strong>{String(job.command_summary ?? job.kind ?? "作业")}</strong> · {backgroundJobState(String(job.state))}<code> {String(job.job_id)}</code><Show when={typeof job.output_summary === "string" && job.output_summary}><pre>{String(job.output_summary)}</pre></Show></li>}</For></ul>
-                      </details>
-                    </Show>
                     <Show when={activeSession()?.historyBeforeSeq}>
                       <button type="button" class="btn-secondary" disabled={!ready() || bootstrap.olderLoading()} onClick={() => void bootstrap.loadOlderHistory()}>
                         {bootstrap.olderLoading() ? "正在加载更早的回合…" : "加载更早的回合"}
@@ -1474,6 +1469,12 @@ export function App() {
                     </SubagentLive.Provider>
                     </ChildSessionOpener.Provider>
                     </ToolContentReader.Provider>
+                    <Show when={runningBackgroundJobs().length > 0}>
+                      <details class="fold" aria-label="后台作业">
+                        <summary>后台作业（{runningBackgroundJobs().length} 个正在运行）</summary>
+                        <ul><For each={runningBackgroundJobs()}>{(job) => <li><strong>{String(job.command_summary ?? job.kind ?? "作业")}</strong> · {backgroundJobState(String(job.state))}<code> {String(job.job_id)}</code><Show when={typeof job.output_summary === "string" && job.output_summary}><pre>{String(job.output_summary)}</pre></Show></li>}</For></ul>
+                      </details>
+                    </Show>
                   </div>
                 </div>
                 <div class="composer-dock col">

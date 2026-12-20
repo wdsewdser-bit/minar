@@ -1,6 +1,6 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
 import type { ContextUsage, DurableEvent, LiveBlock, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
-import { blockerSummary, safetyBlockReason, SAFETY_RETRY_CODES, canApplyContextUsage, compareDecimal, createWeakAppendCache, runWeakAppendCache } from "./stateCore.ts";
+import { blockerSummary, eventNoticeMessage, NOTICE_LIMIT, safetyBlockReason, SAFETY_RETRY_CODES, canApplyContextUsage, compareDecimal, createWeakAppendCache, runWeakAppendCache } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
@@ -92,6 +92,12 @@ export interface SessionTimelineProjection {
   partTurns: Set<string>;
   partMessageIds: Set<string>;
   partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
+  /** 按回合锚点归属的后端告警，随各自回合展示而非堆在历史最顶部 / Backend notices grouped by turn anchor. */
+  noticesByAnchor: Map<string, string[]>;
+  /** 尚未归属到任何回合的会话级告警 / Session-level notices not tied to any loaded turn. */
+  orphanNotices: string[];
+  /** 当前待触发的自动换窗提醒（发送消息或取消后自动消失）/ Active auto-handoff countdown notice. */
+  pendingAutoHandoffNotice: string | null;
 }
 
 interface ProjectionAcc extends SessionTimelineProjection {
@@ -109,6 +115,7 @@ interface ProjectionAcc extends SessionTimelineProjection {
   runIdsInputs: Map<string, string>;
   runIdsOwner: string;
   deliveryByInput: Map<string, string>;
+  pendingAutoHandoff: DurableEvent | undefined;
 }
 
 function createProjectionAcc(): ProjectionAcc {
@@ -132,6 +139,9 @@ function createProjectionAcc(): ProjectionAcc {
     partTurns: new Set(),
     partMessageIds: new Set(),
     partOffsets: new Map(),
+    noticesByAnchor: new Map(),
+    orphanNotices: [],
+    pendingAutoHandoffNotice: null,
     lastSeq: "0",
     outOfOrder: false,
     inputs: new Map(),
@@ -145,6 +155,7 @@ function createProjectionAcc(): ProjectionAcc {
     runIdsInputs: new Map(),
     runIdsOwner: "",
     deliveryByInput: new Map(),
+    pendingAutoHandoff: undefined,
   };
 }
 
@@ -263,6 +274,10 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     st.owner = String(d.message_id ?? d.input_id ?? "");
     if (typeof d.input_id === "string") st.inputs.set(d.input_id, st.owner);
     if (st.openRun && st.owner) st.continuation = st.owner;
+    if (st.pendingAutoHandoff) {
+      st.pendingAutoHandoff = undefined;
+      st.pendingAutoHandoffNotice = null;
+    }
     return;
   }
   if (e.type === "run.started") {
@@ -273,7 +288,34 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     if (st.openRun && runOwner) {
       st.runOwners.set(st.openRun, runOwner);
     }
+    if (st.pendingAutoHandoff) {
+      st.pendingAutoHandoff = undefined;
+      st.pendingAutoHandoffNotice = null;
+    }
     return;
+  }
+  if (e.type === "context.bridge_auto_handoff_planned") {
+    st.pendingAutoHandoff = e;
+    st.pendingAutoHandoffNotice = String(d.message ?? "将自动换窗；5 秒内发送消息可取消。");
+  } else if (
+    st.pendingAutoHandoff &&
+    e.type === "context.bridge_auto_handoff_cancelled" &&
+    e.run_id === st.pendingAutoHandoff.run_id
+  ) {
+    st.pendingAutoHandoff = undefined;
+    st.pendingAutoHandoffNotice = null;
+  }
+  const notice = eventNoticeMessage(e);
+  if (notice !== null) {
+    const noticeAnchor = (explicitRun ? st.runOwners.get(explicitRun) : undefined) ?? st.continuation ?? st.owner;
+    if (noticeAnchor) {
+      const list = st.noticesByAnchor.get(noticeAnchor);
+      if (!list) st.noticesByAnchor.set(noticeAnchor, [notice]);
+      else if (!list.includes(notice)) list.push(notice);
+    } else if (!st.orphanNotices.includes(notice)) {
+      st.orphanNotices.push(notice);
+      if (st.orphanNotices.length > NOTICE_LIMIT) st.orphanNotices.splice(0, st.orphanNotices.length - NOTICE_LIMIT);
+    }
   }
   if (e.type === "run.finished" && explicitRun === st.openRun) {
     st.openRun = st.continuation = st.textPart = undefined;
@@ -383,6 +425,9 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     partTurns: st.partTurns,
     partMessageIds: st.partMessageIds,
     partOffsets: st.partOffsets,
+    noticesByAnchor: st.noticesByAnchor,
+    orphanNotices: st.orphanNotices,
+    pendingAutoHandoffNotice: st.pendingAutoHandoffNotice,
   };
 }
 
