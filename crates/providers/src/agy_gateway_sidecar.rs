@@ -306,6 +306,8 @@ fn launch_from_dir(dir: &Path, port: u16) -> Result<ManagedChild, String> {
     if !cfg!(windows) {
         return Err("automatic launch requires Windows; start a gateway externally".into());
     }
+    // Keeper pool canonicalizes to a \\?\ verbatim path; Node ESM realpath rejects it (EISDIR lstat 'D:').
+    let dir = harness_process::path_for_node(dir);
     let script = dir.join("server.mjs");
     if !script.is_file() {
         return Err(format!(
