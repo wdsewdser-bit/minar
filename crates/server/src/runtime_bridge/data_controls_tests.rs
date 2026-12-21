@@ -403,6 +403,38 @@ async fn ui2_models_default_enabled_filter_persist_and_protect_tier() {
     assert_eq!(f.service.tier_list().unwrap()["available_models"].as_array().unwrap().len(),1);
 }
 #[harness_fixture_test::test]
+async fn deleted_project_tier_binding_does_not_block_model_disable() {
+    let f = Fixture::new();
+    let live_dir = tempfile::tempdir().unwrap();
+    let live_path = live_dir.path().to_string_lossy().to_string();
+    let gone_dir = tempfile::tempdir().unwrap();
+    let gone_path = gone_dir.path().to_string_lossy().to_string();
+    drop(gone_dir);
+
+    // 1. Live project binding still protects model "two" from being disabled.
+    f.service.tier_set(&f.admin, ui2_command("live-proj-tier", json!({
+        "scope":"project", "id": live_path, "tier":"low",
+        "primary":{"provider_id":"test","model_id":"two","default_thinking":"low"},
+        "fallback":null
+    }))).await.unwrap();
+    let err = f.service.model_set_enabled(&f.admin, json!({"provider_id":"test","model_id":"two","enabled":false})).await.unwrap_err();
+    assert_eq!(err.message, "MODEL_TIER_BOUND");
+
+    // 2. Replace live project binding with a deleted project directory binding; disabling must now succeed.
+    f.service.tier_set(&f.admin, ui2_command("live-proj-clear", json!({
+        "scope":"project", "id": live_path, "tier":"low",
+        "primary":{"provider_id":"test","model_id":"one","default_thinking":"low"},
+        "fallback":null
+    }))).await.unwrap();
+    f.service.tier_set(&f.admin, ui2_command("gone-proj-tier", json!({
+        "scope":"project", "id": gone_path, "tier":"low",
+        "primary":{"provider_id":"test","model_id":"two","default_thinking":"low"},
+        "fallback":null
+    }))).await.unwrap();
+    f.service.model_set_enabled(&f.admin, json!({"provider_id":"test","model_id":"two","enabled":false})).await.unwrap();
+    assert!(!f.service.registry.model_enabled("test", "two"));
+}
+#[harness_fixture_test::test]
 async fn tier_list_returns_only_saved_overrides_for_requested_workspace() {
     let f = Fixture::new();
     f.service.tier_set(&f.admin, ui2_command("project-tier", json!({

@@ -84,10 +84,30 @@ impl RuntimeService {
         let override_key = format!("model_capability_override:{provider}/{model}");
         if enabled_param == Some(false) {
             let bound = self.store.read_with(|c| {
-                let mut stmt = c.prepare("SELECT primary_model_id FROM tier_binding WHERE primary_provider_id=?1 UNION SELECT fallback_model_id FROM tier_binding WHERE fallback_provider_id=?1")?;
-                let ids = stmt.query_map([provider], |row| row.get::<_, String>(0))?;
-                for id in ids {
-                    let id = id?;
+                let mut stmt = c.prepare(
+                    "SELECT tb.scope, tb.owner_id, w.path_display, tb.primary_model_id                      FROM tier_binding tb LEFT JOIN workspace w ON w.id = tb.owner_id                      WHERE tb.primary_provider_id=?1                      UNION ALL                      SELECT tb.scope, tb.owner_id, w.path_display, tb.fallback_model_id                      FROM tier_binding tb LEFT JOIN workspace w ON w.id = tb.owner_id                      WHERE tb.fallback_provider_id=?1",
+                )?;
+                let rows = stmt.query_map([provider], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (scope, owner_id, path_display, id) = row?;
+                    if scope == "project" {
+                        let fs_path = path_display
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                            .or_else(|| std::path::Path::new(&owner_id).is_absolute().then_some(owner_id.as_str()));
+                        if let Some(p) = fs_path {
+                            if !std::path::Path::new(p).is_dir() {
+                                continue;
+                            }
+                        }
+                    }
                     if id == model || table.get(provider, &id).is_some_and(|e| e.model_id == model) {
                         return Ok(true);
                     }
