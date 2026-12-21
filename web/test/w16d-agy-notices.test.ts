@@ -33,6 +33,24 @@ test("AGY 启动阶段并入状态行，输出开始或回合结束后消失 / p
   assert.equal(runPhaseLabel(started, "run-3"), null);
 });
 
+test("回退恢复提示不长挂在回合底部告警条，并入状态行并在输出开始后消失 / REWIND_RECOVERED is normal flow, not a persistent inline alert", () => {
+  const coded = [
+    ev("1", "run.started", {}),
+    ev("2", "provider.warning", { code: "REWIND_RECOVERED", message: "已用 Squash 上下文新开 Claude 会话 / Rebuilt Claude conversation with Squash context: no deliverable sealed native checkpoint" }),
+  ];
+  const uncoded = [
+    ev("1", "run.started", {}),
+    ev("2", "provider.warning", { message: "[REWIND_RECOVERED] Rebuilt Claude conversation with Squash context" }),
+  ];
+  assert.deepEqual(backendNotices(coded), []);
+  assert.deepEqual(backendNotices(uncoded), []);
+  assert.match(runPhaseLabel(coded, "run-2") ?? "", /已用回退上下文重建会话/);
+  assert.match(runPhaseLabel(uncoded, "run-2") ?? "", /已用回退上下文重建会话/);
+  assert.equal(runPhaseLabel(coded, "run-2", true), null);
+  assert.equal(runPhaseLabel([...coded, ev("3", "message.part", { kind: "reasoning", text: "ok" })], "run-2"), null);
+  assert.equal(runPhaseLabel(coded, null), null);
+});
+
 test("未知错误显示具体原因而非通用文案 / unknown errors show the concrete reason", () => {
   assert.equal(explainError("upstream said: model overloaded\nstack..."), "upstream said: model overloaded");
   assert.match(explainError(""), /请检查供应商状态/);

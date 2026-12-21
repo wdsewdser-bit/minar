@@ -85,9 +85,14 @@ export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
   "AGY_HANDOFF_REBUILD",
   "AGY_STARTING",
   "PROVIDER_RETRYING",
+  "REWIND_RECOVERED",
   "SAFETY_BLOCK_RETRY",
   "SAFETY_BLOCK_RETRY_EXHAUSTED",
 ]);
+
+const isRewindRecoveredWarning = (data: Record<string, unknown>): boolean =>
+  data.code === "REWIND_RECOVERED" ||
+  (typeof data.message === "string" && /REWIND_RECOVERED|Squash.*上下文|Squash.*prefix/.test(data.message));
 
 const backendNoticesCache = createWeakAppendCache<{
   fixed: string[];
@@ -101,7 +106,7 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
   if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return String(data.message ?? "Claude 回合内换窗未启用");
   if (event.type === "provider.warning") {
-    if (INFO_PROVIDER_CODES.has(String(data.code ?? ""))) return null;
+    if (INFO_PROVIDER_CODES.has(String(data.code ?? "")) || isRewindRecoveredWarning(data)) return null;
     return String(data.message ?? data.code ?? "Provider warning");
   }
   if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
@@ -177,6 +182,9 @@ export function runPhaseLabel(
     if (event.type === "provider.warning") {
       if (event.data?.code === "AGY_STARTING") {
         return hasLiveBlocks ? null : "AGY 启动中 / AGY starting";
+      }
+      if (isRewindRecoveredWarning((event.data ?? {}) as Record<string, unknown>)) {
+        return hasLiveBlocks ? null : "已用回退上下文重建会话 / Rebuilt session with rewind context";
       }
       if (event.data?.code === "PROVIDER_RETRYING") {
         if (latestLiveEventSeq && compareDecimal(latestLiveEventSeq, event.seq) >= 0) {
