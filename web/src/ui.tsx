@@ -1,6 +1,7 @@
 import { For, Show, createSignal, onCleanup, type JSX } from "solid-js";
-import { dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR } from "./uiCore.ts";
-import { registerModal } from "./modalStack.ts";
+import { Portal, isServer } from "solid-js/web";
+import { computePopoverStyle, dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR, type PopoverPlacement } from "./uiCore.ts";
+import { registerModal, registerPopoverOwner } from "./modalStack.ts";
 
 /** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
 const ICONS: Record<string, string> = {
@@ -56,7 +57,7 @@ export function Icon(props: { name: keyof typeof ICONS | string; size?: number; 
   );
 }
 
-type Placement = "bottom-start" | "bottom-end" | "top-start" | "top-end";
+type Placement = PopoverPlacement;
 
 const FOCUSABLE = "button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
 
@@ -89,19 +90,11 @@ export function Popover(props: {
 
   const place = () => {
     if (!trigger) return;
-    const r = trigger.getBoundingClientRect();
-    const placement = props.placement ?? "bottom-end";
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = Math.min(props.width ?? 240, vw - 16);
-    const style: JSX.CSSProperties = { position: "fixed", width: `${width}px` };
-    let left = placement.endsWith("end") ? r.right - width : r.left;
-    left = Math.max(8, Math.min(left, vw - width - 8));
-    style.left = `${left}px`;
-    if (placement.startsWith("top")) style.bottom = `${vh - r.top + 6}px`;
-    else style.top = `${r.bottom + 6}px`;
-    style["max-height"] = placement.startsWith("top") ? `${r.top - 16}px` : `${vh - r.bottom - 16}px`;
-    setPos(style);
+    setPos(computePopoverStyle(
+      trigger.getBoundingClientRect(),
+      { width: window.innerWidth, height: window.innerHeight },
+      { placement: props.placement, width: props.width },
+    ));
   };
 
   const close = (restoreFocus = true) => {
@@ -160,7 +153,17 @@ export function Popover(props: {
   onCleanup(detach);
 
   const panelEl = () => (
-    <div ref={panel} class={`popover ${props.panelClass ?? ""}`} role={props.role ?? "dialog"} aria-label={props.ariaLabel} style={pos()} hidden={!open()}>
+    <div
+      ref={(el) => {
+        panel = el;
+        if (trigger) registerPopoverOwner(el, trigger);
+      }}
+      class={`popover ${props.panelClass ?? ""}`}
+      role={props.role ?? "dialog"}
+      aria-label={props.ariaLabel}
+      style={pos()}
+      hidden={!open()}
+    >
       {props.children(() => close())}
     </div>
   );
@@ -180,7 +183,11 @@ export function Popover(props: {
       >
         {props.label}
       </button>
-      <Show when={props.keepMounted} fallback={<Show when={open()}>{panelEl()}</Show>}>{panelEl()}</Show>
+      <Show when={!isServer} fallback={<Show when={props.keepMounted}>{panelEl()}</Show>}>
+        <Show when={props.keepMounted} fallback={<Show when={open()}><Portal>{panelEl()}</Portal></Show>}>
+          <Portal>{panelEl()}</Portal>
+        </Show>
+      </Show>
     </>
   );
 }

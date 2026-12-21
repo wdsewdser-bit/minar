@@ -252,7 +252,7 @@ details.raw pre { max-height: 220px; white-space: pre-wrap; overflow-wrap: anywh
 
 /* 浮层与菜单 */
 .popover {
-  z-index: 60; overflow: auto; padding: 6px;
+  z-index: 95; overflow: auto; padding: 6px;
   background: var(--raised); border: 1px solid var(--line); border-radius: var(--r2); box-shadow: var(--shadow);
   font-size: var(--fs-sm);
 }

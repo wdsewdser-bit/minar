@@ -27,6 +27,18 @@ const stack: Entry[] = [];
 const top = () => stack.at(-1);
 const [hasActiveModal, setHasActiveModal] = createSignal(false);
 export { hasActiveModal };
+const popoverOwners = new WeakMap<HTMLElement, HTMLElement>();
+/** Record which trigger owns a portaled popover so modal focus trapping allows focus inside it. */
+export function registerPopoverOwner(panel: HTMLElement, trigger: HTMLElement) {
+  popoverOwners.set(panel, trigger);
+}
+function isOwnedPopoverTarget(target: EventTarget | null, root: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const pop = target.closest<HTMLElement>(".popover:not([hidden])");
+  if (!pop) return false;
+  const owner = popoverOwners.get(pop);
+  return !!owner && root.contains(owner);
+}
 const focusable = 'a[href],button,input:not([type="hidden"]),select,textarea,details > summary:first-child,[tabindex],[contenteditable="true"]';
 
 function candidates(root: HTMLElement) {
@@ -54,7 +66,7 @@ function onKey(event: KeyboardEvent) {
     if (!event.repeat && !entry.busy?.()) entry.close();
   } else if (event.key === "Tab") {
     const root = entry.root();
-    if (!root) return;
+    if (!root || isOwnedPopoverTarget(document.activeElement, root)) return;
     const items = candidates(root);
     const target = items.length ? trapFocusTarget(items, document.activeElement as HTMLElement | null, event.shiftKey) : root;
     if (target) { event.preventDefault(); target.focus(); }
@@ -64,7 +76,9 @@ function onKey(event: KeyboardEvent) {
 function onFocus(event: FocusEvent) {
   const entry = top();
   const root = entry?.root();
-  if (entry && root?.isConnected && !root.contains(event.target as Node)) focusInitial(entry);
+  if (entry && root?.isConnected && !root.contains(event.target as Node) && !isOwnedPopoverTarget(event.target, root)) {
+    focusInitial(entry);
+  }
 }
 
 export function registerModal(options: ModalOptions) {

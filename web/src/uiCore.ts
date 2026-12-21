@@ -89,6 +89,45 @@ export function setFoldOpen(id: string, open: boolean): void {
   fold(id)[1](open);
 }
 
+export type PopoverPlacement = "bottom-start" | "bottom-end" | "top-start" | "top-end";
+
+export interface PopoverRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+/** Compute viewport-fixed coordinates for a portaled popover, flipping vertically when cramped. */
+export function computePopoverStyle(
+  rect: PopoverRect,
+  viewport: { width: number; height: number },
+  options: { placement?: PopoverPlacement; width?: number } = {},
+): Record<string, string> {
+  const placement = options.placement ?? "bottom-end";
+  const vw = viewport.width;
+  const vh = viewport.height;
+  const width = Math.min(options.width ?? 240, Math.max(120, vw - 16));
+  const style: Record<string, string> = { position: "fixed", width: `${width}px` };
+  let left = placement.endsWith("end") ? rect.right - width : rect.left;
+  left = Math.max(8, Math.min(left, vw - width - 8));
+  style.left = `${left}px`;
+  const spaceAbove = rect.top - 16;
+  const spaceBelow = vh - rect.bottom - 16;
+  const preferTop = placement.startsWith("top");
+  const openTop = preferTop
+    ? !(spaceAbove < 180 && spaceBelow > spaceAbove)
+    : (spaceBelow < 180 && spaceAbove > spaceBelow);
+  if (openTop) {
+    style.bottom = `${Math.max(8, vh - rect.top + 6)}px`;
+    style["max-height"] = `${Math.max(80, Math.floor(spaceAbove))}px`;
+  } else {
+    style.top = `${Math.max(8, rect.bottom + 6)}px`;
+    style["max-height"] = `${Math.max(80, Math.floor(spaceBelow))}px`;
+  }
+  return style;
+}
+
 /** Shared click-popover behavior, independent of rendering or viewport geometry. */
 export function popoverInteractions(options: {
   isOpen: () => boolean;

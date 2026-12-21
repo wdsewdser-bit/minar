@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { listHighlight, popoverInteractions } from "../src/uiCore.ts";
+import { computePopoverStyle, listHighlight, popoverInteractions } from "../src/uiCore.ts";
 
 function setup(explicitDismissal: boolean) {
   const trigger = new EventTarget(), panel = new EventTarget(), other = new EventTarget();
@@ -109,4 +109,35 @@ test("model pool popover with inputs stays open when the mobile keyboard resizes
   const src = readFileSync(new URL("../src/ModelPool.tsx", import.meta.url), "utf8");
   const pool = src.slice(src.indexOf('ariaLabel="管理可用模型"'), src.indexOf("label={", src.indexOf('ariaLabel="管理可用模型"')));
   assert.match(pool, /explicitDismissal/);
+});
+
+test("Popover portals to document.body above modal layers so msg-slot layout containment cannot trap or misposition it", () => {
+  const ui = readFileSync(new URL("../src/ui.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(ui, /from "solid-js\/web"/);
+  assert.match(ui, /<Portal>\{panelEl\(\)\}<\/Portal>/);
+  const zMatch = css.match(/\.popover\s*\{[^}]*z-index:\s*(\d+)/);
+  assert.ok(zMatch, "expected .popover z-index rule");
+  assert.ok(Number(zMatch[1]) > 85, `expected .popover z-index (${zMatch[1]}) > 85 (above dialogs/sheets/cmd-modal)`);
+});
+
+test("computePopoverStyle positions below trigger and auto-flips upward when bottom space is cramped", () => {
+  const below = computePopoverStyle(
+    { top: 240, bottom: 284, left: 320, right: 364 },
+    { width: 390, height: 844 },
+    { placement: "bottom-end", width: 200 },
+  );
+  assert.equal(below.position, "fixed");
+  assert.equal(below.top, "290px");
+  assert.equal(below.bottom, undefined);
+  assert.equal(below.left, "164px");
+
+  const flippedUp = computePopoverStyle(
+    { top: 720, bottom: 764, left: 16, right: 60 },
+    { width: 390, height: 844 },
+    { placement: "bottom-start", width: 200 },
+  );
+  assert.equal(flippedUp.top, undefined);
+  assert.equal(flippedUp.bottom, "130px");
+  assert.equal(flippedUp.left, "16px");
 });
