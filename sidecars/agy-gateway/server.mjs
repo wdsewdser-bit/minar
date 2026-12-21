@@ -105,13 +105,17 @@ const mitm=http.createServer(async(req,res)=>{
     const u=forward(req,headers,async r=>{
       job.touch?.()
       const unzip=r.headers['content-encoding']==='gzip'?zlib.createGunzip():null
-      if(unzip)r.on('error',e=>unzip.destroy(e))
+      if(unzip){
+        r.on('error',e=>unzip.destroy(e))
+        r.on('aborted',()=>unzip.destroy(new Error('upstream aborted')))
+      }
       const body=unzip?r.pipe(unzip):r
       job.abort=()=>{u.destroy();r.destroy();unzip?.destroy()}
       if(job.cancelled||job.timedOut){job.abort();return}
       try{
         if(r.statusCode!==200){
           const raw=await read(body,16*1024*1024,()=>job.touch?.());let obj
+          if(!r.complete||r.aborted)throw new Error('upstream error body truncated')
           try{obj=JSON.parse(raw)}catch{}
           const snippet=String(raw??'').replace(/\s+/g,' ').trim().slice(0,400)
           log(job.ref,'error',{status:r.statusCode,code:'UPSTREAM_REJECTED',model:job.model,body:snippet})
@@ -134,12 +138,13 @@ const mitm=http.createServer(async(req,res)=>{
           }else merge(merged,payload)
           seen=true
         }
+        if(!r.complete||r.aborted)throw new Error('upstream SSE stream truncated')
         if(!job.cancelled&&!job.timedOut){
           if(!seen)fail(job,502,'UPSTREAM_EMPTY','Gemini returned no events')
           else if(job.stream)job.res.end()
           else send(job.res,200,merged)
         }
-      }catch{if(!job.cancelled&&!job.timedOut)fail(job,502,'UPSTREAM_STREAM_ERROR','Could not read Gemini response')}
+      }catch(err){if(!job.cancelled&&!job.timedOut)fail(job,502,'UPSTREAM_STREAM_ERROR','Could not read Gemini response'+(err?.message?': '+String(err.message).slice(0,200):''))}
       finally{ack()}
     })
     job.abort=()=>u.destroy()

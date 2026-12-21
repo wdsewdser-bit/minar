@@ -140,3 +140,69 @@ func TestTimeoutsConfigured(t *testing.T) {
 		t.Errorf("Server.ReadHeaderTimeout = %v, want > 0", srv.ReadHeaderTimeout)
 	}
 }
+
+
+type failingBody struct {
+	chunks [][]byte
+	err    error
+}
+
+func (f *failingBody) Read(p []byte) (int, error) {
+	if len(f.chunks) > 0 {
+		n := copy(p, f.chunks[0])
+		f.chunks[0] = f.chunks[0][n:]
+		if len(f.chunks[0]) == 0 {
+			f.chunks = f.chunks[1:]
+		}
+		return n, nil
+	}
+	return 0, f.err
+}
+
+func (f *failingBody) Close() error { return nil }
+
+func TestTransportKeepAliveAndIdleTimeout(t *testing.T) {
+	tr := newTransport()
+	if tr.DialContext == nil {
+		t.Fatalf("expected DialContext with TCP KeepAlive configured")
+	}
+	if tr.IdleConnTimeout != 30*time.Second {
+		t.Fatalf("expected IdleConnTimeout=30s, got %v", tr.IdleConnTimeout)
+	}
+	if tr.ResponseHeaderTimeout != 300*time.Second {
+		t.Fatalf("expected ResponseHeaderTimeout=300s, got %v", tr.ResponseHeaderTimeout)
+	}
+}
+
+func TestHandlerAbortsDownstreamOnMidStreamReadError(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body: &failingBody{
+					chunks: [][]byte{[]byte(`data: {"partial":true}` + "\n\n")},
+					err:    io.ErrUnexpectedEOF,
+				},
+			}, nil
+		}),
+	}
+	srv := httptest.NewServer(newHandler(client))
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1internal:streamGenerateContent?alt=sse", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Upstream-Host", "daily-cloudcode-pa.googleapis.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	_, readErr := io.ReadAll(resp.Body)
+	if readErr == nil {
+		t.Fatalf("expected downstream read error when upstream drops mid-stream, got clean EOF")
+	}
+}

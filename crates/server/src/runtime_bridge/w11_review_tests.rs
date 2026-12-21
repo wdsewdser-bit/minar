@@ -2657,8 +2657,8 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
  let captured_clone = Arc::clone(&captured_reqs);
 
  let server_task = tokio::spawn(async move {
-  // Turn 2 makes 2 requests (step 1 + step 2); Turn 3 gets 502 AGY_NO_REQUEST and retries max_retries=2 times (3 requests).
-  for idx in 0..5usize {
+  // Turn 2 makes 2 requests (step 1 + step 2); Turn 3 gets 502 AGY_NO_REQUEST and retries max_retries=4 times (5 requests).
+  for idx in 0..7usize {
    let (mut sock, _) = listener.accept().await.unwrap();
    let mut buf = Vec::new();
    let mut tmp = [0u8; 4096];
@@ -2836,7 +2836,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   .turn_send(&f.admin, command("turn-gw-err", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "trigger error"}]})))
   .await
   .unwrap();
- tokio::time::timeout(Duration::from_secs(5), async {
+ tokio::time::timeout(Duration::from_secs(15), async {
   while f.events(&sid, "run.finished").len() < 3 {
    tokio::time::sleep(Duration::from_millis(10)).await;
   }

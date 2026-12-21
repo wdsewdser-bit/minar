@@ -6,8 +6,11 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"flag"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -61,12 +64,17 @@ func newTransport() *http.Transport {
 	// 和 agy 一样只协商 http/1.1。代理按环境变量（正常运行不设，测试指纹时指向记录代理）。
 	var protos http.Protocols
 	protos.SetHTTP1(true)
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
 		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}}, // agy 的 ClientHello 带 ALPN http/1.1
 		Protocols:             &protos,
 		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 300 * time.Second,
 		DisableCompression:    true, // Accept-Encoding 由调用方原样带（agy 发 gzip），不自动解压
@@ -97,17 +105,23 @@ func newHandler(client *http.Client) http.Handler {
 		w.WriteHeader(resp.StatusCode)
 		fl, _ := w.(http.Flusher)
 		buf := make([]byte, 16*1024)
+		var totalWritten int64
 		for {
 			n, err := resp.Body.Read(buf)
 			if n > 0 {
 				if _, werr := w.Write(buf[:n]); werr != nil {
 					return
 				}
+				totalWritten += int64(n)
 				if fl != nil {
 					fl.Flush()
 				}
 			}
 			if err != nil {
+				if !errors.Is(err, io.EOF) && r.Context().Err() == nil {
+					log.Printf("upstream stream read error after %d bytes (%s %s): %v", totalWritten, r.Method, r.URL.Path, err)
+					panic(http.ErrAbortHandler)
+				}
 				return
 			}
 		}

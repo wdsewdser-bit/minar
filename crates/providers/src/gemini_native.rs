@@ -89,7 +89,7 @@ impl fmt::Debug for GeminiNativeConfig {
 }
 
 impl GeminiNativeConfig {
-    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key）。上游偶发 5xx 在发出任何输出前最多重试 2 次，不做长重试。
+    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key）。上游偶发 502/EOF 在发出任何输出前最多重试 4 次，300s 响应头超时仍受累计预算约束。
     /// Deterministic configuration for the local AGY gateway sidecar.
     pub fn agy_gateway() -> Self {
         Self {
@@ -99,8 +99,12 @@ impl GeminiNativeConfig {
             include_thoughts: true,
             default_quota_bucket_id: QuotaBucketId::new("agy:gemini"),
             retry_policy: RetryPolicy {
-                // A transient upstream 502 used to fail the whole turn on the first attempt.
-                max_retries: 2,
+                // Transient upstream 502/EOF bursts (e.g. proxy/edge drops after 25-65s)
+                // benefit from up to 4 retries with gentle backoff; 300s header timeouts
+                // remain capped by MAX_CUMULATIVE_HEADER_TIMEOUT_RETRY_ELAPSED.
+                max_retries: 4,
+                initial_backoff_ms: 500,
+                max_backoff_ms: 3_000,
                 ..RetryPolicy::default()
             },
             http_timeouts: HttpTimeoutConfig {
@@ -1622,16 +1626,25 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         if !self.saw_any_event {
-            return Err(ProviderError::Protocol {
+            return Err(ProviderError::Transport {
                 message: "Gemini SSE stream ended with no events".to_owned(),
+                retryable: true,
             });
         }
         let Some(native_finish) = self.finish_reason.clone() else {
             // S2: 未收到 finishReason 即断流视为提前截断，严禁刷新未确认工具调用。
+            // 若存在未确认工具调用则按协议错误拒绝；纯文本/思考半途断流归类为可重试传输中断。
             self.captured_parts.clear();
+            let had_pending_calls = !self.pending_tool_calls.is_empty();
             self.pending_tool_calls.clear();
-            return Err(ProviderError::Protocol {
+            if had_pending_calls {
+                return Err(ProviderError::Protocol {
+                    message: "premature Gemini SSE EOF before candidate finishReason".to_owned(),
+                });
+            }
+            return Err(ProviderError::Transport {
                 message: "premature Gemini SSE EOF before candidate finishReason".to_owned(),
+                retryable: true,
             });
         };
 
@@ -2950,7 +2963,54 @@ mod tests {
         let recorded = notices.lock().expect("notices").clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].attempt, 1);
-        assert_eq!(recorded[0].max_retries, 2);
+        assert_eq!(recorded[0].max_retries, 4);
         assert_eq!(recorded[0].reason, "上游响应超时");
+    }
+
+    #[tokio::test]
+    async fn premature_eof_without_pending_tool_calls_and_in_stream_502_are_retryable() {
+        // 1. 0-event empty SSE stream -> retryable Transport error
+        let empty_stream: crate::stream::ByteChunkStream =
+            Box::pin(VecChunkStream(VecDeque::new()));
+        let mut s0 = sse_bytes_to_model_stream_with_idle_timeout(
+            empty_stream,
+            GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        let e0 = next_event(&mut s0).await.unwrap().expect_err("empty SSE must error");
+        assert!(matches!(e0, ProviderError::Transport { retryable: true, .. }), "{e0:?}");
+
+        // 2. Partial thinking SSE without finishReason and without tool calls -> retryable Transport error
+        let partial_thought = r#"data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"thinking...","thought":true}]}}]}"# .to_owned() + "\n\n";
+        let s1_bytes: crate::stream::ByteChunkStream =
+            Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(partial_thought))])));
+        let mut s1 = sse_bytes_to_model_stream_with_idle_timeout(
+            s1_bytes,
+            GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        let mut s1_events = Vec::new();
+        while let Some(ev) = next_event(&mut s1).await {
+            s1_events.push(ev);
+        }
+        assert!(
+            matches!(s1_events.last(), Some(Err(ProviderError::Transport { retryable: true, .. }))),
+            "{s1_events:?}"
+        );
+
+        // 3. In-stream UPSTREAM_STREAM_ERROR SSE emitted by gateway on mid-stream abort -> retryable Transport error
+        let stream_err = r#"data: {"error":{"code":502,"message":"Could not read Gemini response: unexpected EOF","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UPSTREAM_STREAM_ERROR","domain":"harness.agy-gateway"}]}}"# .to_owned() + "\n\n";
+        let s2_bytes: crate::stream::ByteChunkStream =
+            Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(stream_err))])));
+        let mut s2 = sse_bytes_to_model_stream_with_idle_timeout(
+            s2_bytes,
+            GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        let e2 = next_event(&mut s2).await.unwrap().expect_err("UPSTREAM_STREAM_ERROR must fail");
+        assert!(matches!(e2, ProviderError::Transport { retryable: true, .. }), "{e2:?}");
     }
 }
