@@ -37,7 +37,7 @@ async fn replay_stream_batch_publishes_before_commit_and_flushes_on_end_or_drop(
         let state = Arc::new(Mutex::new(TurnLiveState {
             session_id: sid.clone(), agy_gateway_route: None, message_id: "stream-m".into(),
             last_step_id: String::new(), step_has_emitted: false, run_started_emitted: true,
-            hot_persist_failed: false, rev: 0, text: String::new(), reasoning: String::new(),
+            hot_persist_failed: false, rev: 0, text: String::new(), reasoning: String::new(), thinking_tokens: None,
         }));
         let fragments = ["先", "🦀", "后", "!", "end"];
         let mut events: Vec<_> = fragments.into_iter().map(|s| {
@@ -126,7 +126,7 @@ async fn replay_stream_batch_complete_when_turn_finishes() {
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
-    let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{session_id:sid.clone(),agy_gateway_route:None,message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,hot_persist_failed:false,rev:0,text:String::new(),reasoning:String::new()}));
+    let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{session_id:sid.clone(),agy_gateway_route:None,message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,hot_persist_failed:false,rev:0,text:String::new(),reasoning:String::new(),thinking_tokens:None}));
     let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into(),has_context_snapshot:false,hot_durable:true,part_failure:None,pending_event:None,stream_open:Arc::new(AtomicBool::new(true))};
     use futures_util::StreamExt;
     stream.next().await;stream.next().await;
@@ -134,6 +134,61 @@ async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     stream.next().await;
     let events=f.service.store.list_events(&sid,0,1000).unwrap();let ordered:Vec<_>=events.iter().filter(|e|e.event_type=="message.part"||e.event_type=="tool.state").map(|e|if e.event_type=="tool.state"{"tool".into()}else{e.payload_json["text"].as_str().unwrap().to_owned()}).collect();assert_eq!(ordered,vec!["think","before","tool","after"]);
     let replay=f.service.store.list_events(&sid,0,1000).unwrap();assert_eq!(events,replay);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thinking_progress_updates_live_block_without_persisting_empty_parts() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let dispatcher = f.service.dispatcher.clone();
+    let mut sub = dispatcher.begin_with_live_deltas(&f.admin, crate::replay::Subscribe {
+        session_ids: vec![sid.clone()], include_global: false, mode: "baseline".into(), cursor: None,
+    }, true).unwrap().subscription;
+    let state = Arc::new(Mutex::new(TurnLiveState {
+        session_id: sid.clone(), agy_gateway_route: None, message_id: "think-m".into(),
+        last_step_id: String::new(), step_has_emitted: false, run_started_emitted: true,
+        hot_persist_failed: false, rev: 0, text: String::new(), reasoning: String::new(), thinking_tokens: None,
+    }));
+    let events_in = vec![
+        Ok(ModelEvent::ThinkingProgress { estimated_tokens: 120 }),
+        Ok(ModelEvent::ReasoningDelta { text: String::new() }),
+        Ok(ModelEvent::ThinkingProgress { estimated_tokens: 340 }),
+        Ok(ModelEvent::TextDelta { text: "answer".into() }),
+    ];
+    let mut stream = LiveBridgeStream {
+        inner: Box::pin(futures_util::stream::iter(events_in)),
+        dispatcher: dispatcher.clone(), session_id: sid.clone(), step_id: "step".into(),
+        live_state: state, provider_id: "claude-bridge".into(), model_id: "claude-opus-5-5".into(),
+        context_window: Some(100), context_window_source: Some("model".into()), physical_window: None,
+        clamped: false, run_id: "think-run".into(), has_context_snapshot: false, hot_durable: true,
+        part_failure: None, pending_event: None, stream_open: Arc::new(AtomicBool::new(true)),
+    };
+    use futures_util::StreamExt;
+    // 1. ThinkingProgress(120) -> live snapshot carries thinking_tokens=120 & updated_at_ms; zero durable parts
+    stream.next().await;
+    let batch1 = dispatcher.poll(&mut sub).unwrap();
+    let snap = batch1.iter().find(|n| n["method"] == "stream.snapshot").expect("snapshot");
+    assert_eq!(snap["params"]["thinking_tokens"], 120);
+    assert!(snap["params"]["updated_at_ms"].as_i64().unwrap_or(0) > 0);
+    // 2. Empty ReasoningDelta("") -> ignored, no durable part written
+    stream.next().await;
+    // 3. ThinkingProgress(340) -> compact stream.delta carries thinking_tokens=340
+    stream.next().await;
+    let batch2 = dispatcher.poll(&mut sub).unwrap();
+    let delta1 = batch2.iter().find(|n| n["method"] == "stream.delta").expect("delta 340");
+    assert_eq!(delta1["params"]["thinking_tokens"], 340);
+    // 4. TextDelta("answer") -> clears thinking_tokens to 0 on delta and persists only the text part
+    stream.next().await;
+    let batch3 = dispatcher.poll(&mut sub).unwrap();
+    let delta2 = batch3.iter().find(|n| n["method"] == "stream.delta").expect("delta clear");
+    assert_eq!(delta2["params"]["thinking_tokens"], 0);
+    assert_eq!(delta2["params"]["text"], json!({"append": "answer"}));
+    drop(stream);
+    let persisted = f.service.store.list_events(&sid, 0, 1000).unwrap();
+    let parts: Vec<_> = persisted.iter().filter(|e| e.event_type == "message.part").collect();
+    assert_eq!(parts.len(), 1, "only non-empty text part should persist, got {parts:?}");
+    assert_eq!(parts[0].payload_json["kind"], "text");
+    assert_eq!(parts[0].payload_json["text"], "answer");
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() {

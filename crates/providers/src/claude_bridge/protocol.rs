@@ -25,6 +25,10 @@ pub struct ClaudeStreamParser {
     streamed_thinking: HashMap<String, HashMap<u64, String>>,
     #[serde(default)]
     snapshot_thinking: HashMap<String, HashMap<usize, String>>,
+    #[serde(default)]
+    thinking_tokens_estimated: u64,
+    #[serde(default)]
+    saw_system_thinking_tokens: bool,
     pub(super) safe_rewind_anchor: Option<String>,
     pub(super) observed_safe_anchors: Vec<String>,
     pub(super) emitted_anchors: HashSet<String>,
@@ -73,6 +77,8 @@ impl ClaudeStreamParser {
             partial_thinking_blocks: Default::default(),
             streamed_thinking: Default::default(),
             snapshot_thinking: Default::default(),
+            thinking_tokens_estimated: 0,
+            saw_system_thinking_tokens: false,
             safe_rewind_anchor: None,
             observed_safe_anchors: Vec::new(),
             emitted_anchors: HashSet::new(),
@@ -417,6 +423,10 @@ impl ClaudeStreamParser {
                 if event["type"] == "message_start" {
                     self.partial_text_blocks.clear();
                     self.partial_thinking_blocks.clear();
+                    if v["parent_tool_use_id"].is_null() {
+                        self.thinking_tokens_estimated = 0;
+                        self.saw_system_thinking_tokens = false;
+                    }
                     let message = &event["message"];
                     self.stream_message_id = message["id"].as_str().map(str::to_owned)
                         .unwrap_or_else(|| format!("anonymous-{}", self.streamed_text.len()));
@@ -468,10 +478,35 @@ impl ClaudeStreamParser {
                 if event["type"]=="content_block_delta" {
                     let index=event["index"].as_u64().unwrap_or(0);
                     if let Some(text)=event["delta"]["text"].as_str(){self.partial_text_blocks.insert(index);self.streamed_text.entry(self.stream_message_id.clone()).or_default().entry(index).or_default().push_str(text);self.emitted_text_any=true;out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta{text:text.into()})));}
-                    if let Some(text)=event["delta"]["thinking"].as_str(){self.partial_thinking_blocks.insert(index);self.streamed_thinking.entry(self.stream_message_id.clone()).or_default().entry(index).or_default().push_str(text);out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text:text.into()})));}
+                    if let Some(text)=event["delta"]["thinking"].as_str(){
+                        if !text.is_empty() {
+                            self.partial_thinking_blocks.insert(index);
+                            self.streamed_thinking.entry(self.stream_message_id.clone()).or_default().entry(index).or_default().push_str(text);
+                            out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text:text.into()})));
+                        } else if v["parent_tool_use_id"].is_null() && !self.saw_system_thinking_tokens {
+                            if let Some(delta_tokens) = event["delta"]["estimated_tokens"].as_u64().filter(|&t| t > 0) {
+                                self.thinking_tokens_estimated = self.thinking_tokens_estimated.saturating_add(delta_tokens);
+                                out.push(Ok(BackendEvent::Model(ModelEvent::ThinkingProgress {
+                                    estimated_tokens: self.thinking_tokens_estimated,
+                                })));
+                            }
+                        }
+                    }
                 }
             }
-            "system" => {}
+            "system" => {
+                if v["parent_tool_use_id"].is_null() && v["subtype"] == "thinking_tokens" {
+                    if let Some(tokens) = v["estimated_tokens"].as_u64() {
+                        self.saw_system_thinking_tokens = true;
+                        self.thinking_tokens_estimated = self.thinking_tokens_estimated.max(tokens);
+                        if self.thinking_tokens_estimated > 0 {
+                            out.push(Ok(BackendEvent::Model(ModelEvent::ThinkingProgress {
+                                estimated_tokens: self.thinking_tokens_estimated,
+                            })));
+                        }
+                    }
+                }
+            }
             "assistant" => {
                 let Some(message) = v.get("message") else {
                     return;

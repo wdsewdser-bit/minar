@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createInitialState,reduceState,backendNotices,latestLiveBlockSeq,runPhaseLabel} from "../src/stateCore.ts";import {runActivity} from "../src/runStatusCore.ts";import {explainError} from "../src/providerCore.ts";
+import test from "node:test";import assert from "node:assert/strict";import {createInitialState,reduceState,backendNotices,latestLiveBlockSeq,runPhaseLabel} from "../src/stateCore.ts";import {formatThinkingTokensHint,liveThinkingProgress,runActivity} from "../src/runStatusCore.ts";import {explainError} from "../src/providerCore.ts";
 const ev=(seq:number,type:string,data:any)=>({event_id:"e"+seq,stream_id:"s",seq:String(seq),gseq:String(seq),event_version:1,at_ms:seq,type,data,run_id:"r"});
 for (const late of [false, true]) test("only the last reply shows the run failure; out of order " + late, () => {
   let s = createInitialState();
@@ -62,4 +62,26 @@ test("provider retry phase is visible mid-turn, excluded from alert banner, and 
 
   const afterOutput = [...events, ev(101, "message.part", { kind: "reasoning", text: "resumed" })];
   assert.equal(runPhaseLabel(afterOutput, "r", true), null);
+});
+
+test("live thinking_tokens updates status hint, heartbeat timestamp, and clears when text arrives", () => {
+  let s = createInitialState();
+  s = reduceState(s, { type: "event.received", event: ev(1, "run.started", {}) });
+  s = reduceState(s, {
+    type: "stream.snapshot",
+    block: { session_id: "s", message_id: "m1", rev: "1", text: "", reasoning: "", thinking_tokens: 8400, updated_at_ms: 5000 },
+  });
+  const live1 = Object.values(s.sessions.s.liveBlocks);
+  assert.deepEqual(liveThinkingProgress(live1), { thinkingTokens: 8400, lastLiveAtMs: 5000 });
+  assert.equal(formatThinkingTokensHint("思考中", 8400), " · 约 8,400 tokens");
+  assert.equal(formatThinkingTokensHint("输出正文", 8400), "");
+  assert.equal(formatThinkingTokensHint("执行工具（运行）", 8400), "");
+
+  // When text starts streaming and thinking_tokens is cleared, hint disappears
+  s = reduceState(s, {
+    type: "stream.snapshot",
+    block: { session_id: "s", message_id: "m1", rev: "2", text: "结果", reasoning: "", thinking_tokens: undefined, updated_at_ms: 6000 },
+  });
+  const live2 = Object.values(s.sessions.s.liveBlocks);
+  assert.deepEqual(liveThinkingProgress(live2), { thinkingTokens: null, lastLiveAtMs: 6000 });
 });

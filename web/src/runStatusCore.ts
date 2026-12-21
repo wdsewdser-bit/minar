@@ -141,6 +141,32 @@ export function runActivity(events: readonly DurableEvent[], runId: string | nul
   return { activity, lastOutputAtMs: st.lastAt };
 }
 
+export interface LiveThinkingProgress {
+  thinkingTokens: number | null;
+  lastLiveAtMs: number | null;
+}
+
+/** 提取实时流中的思考 token 估算与最新活跃时间戳 / Extract live thinking token estimate and heartbeat time. */
+export function liveThinkingProgress(liveBlocks: readonly { thinking_tokens?: number; updated_at_ms?: number }[]): LiveThinkingProgress {
+  let thinkingTokens: number | null = null;
+  let lastLiveAtMs: number | null = null;
+  for (const b of liveBlocks) {
+    if (typeof b.thinking_tokens === "number" && b.thinking_tokens > 0) {
+      thinkingTokens = Math.max(thinkingTokens ?? 0, b.thinking_tokens);
+    }
+    if (typeof b.updated_at_ms === "number" && b.updated_at_ms > 0) {
+      lastLiveAtMs = Math.max(lastLiveAtMs ?? 0, b.updated_at_ms);
+    }
+  }
+  return { thinkingTokens, lastLiveAtMs };
+}
+
+/** 格式化状态栏中的实时思考 token 提示 / Format live thinking token hint for the status bar. */
+export function formatThinkingTokensHint(activity: string | undefined, thinkingTokens: number | null | undefined): string {
+  if (activity !== "思考中" || typeof thinkingTokens !== "number" || thinkingTokens <= 0) return "";
+  return ` · 约 ${thinkingTokens.toLocaleString("en-US")} tokens`;
+}
+
 /** 主会话空闲但子代理还在跑 / Idle main session with background children. */
 export function idleBackgroundNote(running: boolean, runningSubagents: number): string | null {
   return !running && runningSubagents > 0 ? `空闲 · ${runningSubagents} 个子代理在后台运行` : null;

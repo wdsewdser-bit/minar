@@ -890,6 +890,10 @@ pub struct LiveBlock {
     pub text: String,
     #[serde(default)]
     pub reasoning: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 /// RPC stream.delta params for live_block_delta_v1, distinct from the
@@ -904,6 +908,10 @@ pub struct LiveBlockDelta {
     pub text: Option<LiveFieldChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<LiveFieldChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -949,6 +957,10 @@ impl LiveBlock {
             rev: self.rev.clone(),
             text: LiveFieldChange::between(&base.text, &self.text),
             reasoning: LiveFieldChange::between(&base.reasoning, &self.reasoning),
+            thinking_tokens: (self.thinking_tokens != base.thinking_tokens)
+                .then(|| self.thinking_tokens.unwrap_or(0)),
+            updated_at_ms: (self.updated_at_ms != base.updated_at_ms)
+                .then(|| self.updated_at_ms.unwrap_or(0)),
         })
     }
 
@@ -966,6 +978,12 @@ impl LiveBlock {
         }
         if let Some(change) = delta.reasoning {
             change.apply(&mut self.reasoning);
+        }
+        if let Some(tokens) = delta.thinking_tokens {
+            self.thinking_tokens = (tokens > 0).then_some(tokens);
+        }
+        if let Some(at) = delta.updated_at_ms {
+            self.updated_at_ms = (at > 0).then_some(at);
         }
         self.rev = delta.rev;
         true

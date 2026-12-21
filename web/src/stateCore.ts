@@ -885,8 +885,10 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const nextText =
         typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
       const nextReasoning = d.reasoning ?? prev?.reasoning;
-      const changed = !prev || compareDecimal(d.rev, prev.rev) > 0 || prev.text !== nextText || (d.reasoning !== undefined && d.reasoning !== prev.reasoning);
-      const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0;
+      const nextThinkingTokens = d.thinking_tokens !== undefined ? (d.thinking_tokens > 0 ? d.thinking_tokens : undefined) : prev?.thinking_tokens;
+      const nextUpdatedAtMs = d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev?.updated_at_ms;
+      const changed = !prev || compareDecimal(d.rev, prev.rev) > 0 || prev.text !== nextText || (d.reasoning !== undefined && d.reasoning !== prev.reasoning) || nextThinkingTokens !== prev.thinking_tokens;
+      const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0 || (nextThinkingTokens ?? 0) > 0;
       const updated: SessionLiveBlock = {
         session_id: d.session_id,
         message_id: d.message_id,
@@ -894,6 +896,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         text: nextText,
         reasoning: nextReasoning,
         role: d.role ?? prev?.role ?? "assistant",
+        thinking_tokens: nextThinkingTokens,
+        updated_at_ms: nextUpdatedAtMs,
         lastEventSeq: changed && hasContent ? session.lastSeq : prev?.lastEventSeq,
       };
       return {
@@ -922,8 +926,10 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         return state;
       }
       const nextReasoning = b.reasoning ?? prev?.reasoning;
-      const changed = !prev || compareDecimal(b.rev, prev.rev) > 0 || b.text !== prev.text || (b.reasoning !== undefined && b.reasoning !== prev.reasoning);
-      const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0;
+      const nextThinkingTokens = b.thinking_tokens && b.thinking_tokens > 0 ? b.thinking_tokens : undefined;
+      const nextUpdatedAtMs = b.updated_at_ms && b.updated_at_ms > 0 ? b.updated_at_ms : undefined;
+      const changed = !prev || compareDecimal(b.rev, prev.rev) > 0 || b.text !== prev.text || (b.reasoning !== undefined && b.reasoning !== prev.reasoning) || nextThinkingTokens !== prev.thinking_tokens;
+      const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0 || (nextThinkingTokens ?? 0) > 0;
       return {
         ...state,
         sessions: {
@@ -935,6 +941,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
               [b.message_id]: {
                 ...prev,
                 ...b,
+                thinking_tokens: nextThinkingTokens,
+                updated_at_ms: nextUpdatedAtMs,
                 role: b.role ?? prev?.role ?? "assistant",
                 lastEventSeq: changed && hasContent ? session.lastSeq : prev?.lastEventSeq,
               },

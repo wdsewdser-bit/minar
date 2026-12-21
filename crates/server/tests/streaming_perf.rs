@@ -190,6 +190,8 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
                     rev: step.to_string(),
                     text: "delta".repeat(step),
                     reasoning: String::new(),
+                    thinking_tokens: None,
+                    updated_at_ms: None,
                 })
                 .unwrap();
         }

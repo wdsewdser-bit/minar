@@ -47,7 +47,7 @@ import {
 } from "./rpc.tsx";
 import { RunReceiptDialog } from "./RunReceipt.tsx";
 import { receiptAvailable } from "./runReceiptCore.ts";
-import { formatElapsed, idleBackgroundNote, runActivity } from "./runStatusCore.ts";
+import { formatElapsed, idleBackgroundNote, liveThinkingProgress, runActivity } from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
@@ -838,7 +838,19 @@ export function App() {
     const live = liveBlockList();
     const phase = runPhaseLabel(evs, rid, live.length > 0, latestLiveBlockSeq(live));
     const act = runActivity(evs, rid, subagents.runningSubagents());
-    return { since, phase, activity: act.activity, lastOutputAtMs: act.lastOutputAtMs };
+    const liveProg = liveThinkingProgress(live);
+    const lastOutputAtMs = act.lastOutputAtMs === null
+      ? liveProg.lastLiveAtMs
+      : liveProg.lastLiveAtMs === null
+        ? act.lastOutputAtMs
+        : Math.max(act.lastOutputAtMs, liveProg.lastLiveAtMs);
+    return {
+      since,
+      phase,
+      activity: act.activity,
+      lastOutputAtMs,
+      thinkingTokens: act.activity === "思考中" ? liveProg.thinkingTokens : null,
+    };
   });
 
   const waiting = createMemo(() => {
@@ -849,6 +861,7 @@ export function App() {
       seconds: Math.max(0, Math.floor((now - meta.since) / 1000)),
       phase: meta.phase,
       activity: meta.activity,
+      thinkingTokens: meta.thinkingTokens,
       lastOutputSeconds: meta.lastOutputAtMs === null ? null : Math.max(0, Math.floor((now - meta.lastOutputAtMs) / 1000)),
     };
   });

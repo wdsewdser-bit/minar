@@ -122,4 +122,77 @@ mod review_tests {
         client.clear_turn_channel(new);
         assert!(client.install_turn_channel().is_ok());
     }
+
+    #[test]
+    fn empty_thinking_deltas_emit_progress_not_empty_reasoning_and_reset_on_message_start() {
+        let mut parser = ClaudeStreamParser::new();
+        // Start message 1
+        let _ = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": { "type": "message_start", "message": { "id": "msg-1", "model": "claude-opus-5-5" } }
+        }));
+        // Claude 2.1.348 sends system.thinking_tokens followed by empty thinking_delta
+        let e1 = parser.feed_value(&json!({
+            "type": "system",
+            "subtype": "thinking_tokens",
+            "estimated_tokens": 50,
+            "estimated_tokens_delta": 50
+        }));
+        assert!(e1.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 50 })))));
+
+        let e2 = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "", "estimated_tokens": 50 }
+            }
+        }));
+        // Must NOT emit empty ReasoningDelta or double-count ThinkingProgress
+        assert!(e2.is_empty(), "empty thinking_delta after system.thinking_tokens should emit nothing: {e2:?}");
+
+        let e3 = parser.feed_value(&json!({
+            "type": "system",
+            "subtype": "thinking_tokens",
+            "estimated_tokens": 180,
+            "estimated_tokens_delta": 130
+        }));
+        assert!(e3.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 180 })))));
+
+        // Non-empty thinking_delta still streams ReasoningDelta immediately
+        let e4 = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "Summary arrives.", "estimated_tokens": null }
+            }
+        }));
+        assert!(e4.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })) if text == "Summary arrives.")));
+
+        // Next message_start resets fallback state; empty thinking_delta without system.thinking_tokens accumulates delta
+        let _ = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": { "type": "message_start", "message": { "id": "msg-2", "model": "claude-opus-5-5" } }
+        }));
+        let e5 = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "", "estimated_tokens": 40 }
+            }
+        }));
+        assert!(e5.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 40 })))));
+        assert!(e5.iter().all(|e| !matches!(e, Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { .. })))));
+        let e6 = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "", "estimated_tokens": 60 }
+            }
+        }));
+        assert!(e6.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 100 })))));
+    }
 }

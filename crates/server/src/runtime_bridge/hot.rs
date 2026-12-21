@@ -1043,6 +1043,8 @@ impl RuntimeService {
                         rev: state.rev.to_string(),
                         text: state.text.clone(),
                         reasoning: state.reasoning.clone(),
+                        thinking_tokens: state.thinking_tokens,
+                        updated_at_ms: None,
                     })
                     .map_err(serr)?;
             }
@@ -1130,6 +1132,7 @@ impl RuntimeService {
             self.dispatcher.set_live(LiveBlock {
                 session_id: sid.clone(), message_id: live.message_id.clone(),
                 rev: live.rev.to_string(), text: live.text.clone(), reasoning: live.reasoning.clone(),
+                thinking_tokens: live.thinking_tokens, updated_at_ms: None,
             }).map_err(serr)?;
         }
         self.registry.run_live_states.lock().unwrap().insert(

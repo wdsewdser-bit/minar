@@ -172,6 +172,8 @@ export interface LiveBlock {
   rev: string;
   text: string;
   role?: string;
+  thinking_tokens?: number;
+  updated_at_ms?: number;
 }
 
 export interface SessionLiveBlock extends LiveBlock {
@@ -188,6 +190,8 @@ export interface LiveBlockDelta {
   rev: string;
   text?: LiveFieldChange;
   reasoning?: LiveFieldChange;
+  thinking_tokens?: number;
+  updated_at_ms?: number;
 }
 
 export interface StreamDelta {
@@ -198,6 +202,8 @@ export interface StreamDelta {
   delta?: string;
   text?: string;
   role?: string;
+  thinking_tokens?: number;
+  updated_at_ms?: number;
 }
 
 export interface DurableEvent {

@@ -173,6 +173,8 @@ struct TurnLiveState {
     rev: u64,
     text: String,
     reasoning: String,
+    #[serde(default)]
+    thinking_tokens: Option<u64>,
 }
 
 /// 包装 ModelStream，整回合共用同一 message_id 与单调 revision 推送 LiveBlock，确保回合结束时一次性退役。

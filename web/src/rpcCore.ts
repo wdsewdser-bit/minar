@@ -699,6 +699,8 @@ export class HarnessRpcClient {
       rev: d.rev,
       text: apply(prev.text, d.text),
       reasoning: d.reasoning ? apply(prev.reasoning ?? "", d.reasoning) : prev.reasoning,
+      thinking_tokens: d.thinking_tokens !== undefined ? (d.thinking_tokens > 0 ? d.thinking_tokens : undefined) : prev.thinking_tokens,
+      updated_at_ms: d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev.updated_at_ms,
     };
     this.rememberLive(block);
     this.opts.onNotification?.({ type: "stream.snapshot", block });

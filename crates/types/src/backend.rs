@@ -344,6 +344,10 @@ pub enum ModelEvent {
     ReasoningDelta {
         text: String,
     },
+    /// Live-only thinking progress update (never persisted as durable message.part).
+    ThinkingProgress {
+        estimated_tokens: u64,
+    },
     ToolCall {
         call_id: CallId,
         name: String,

@@ -68,6 +68,8 @@ struct LiveBase {
     rev: String,
     text: usize,
     reasoning: usize,
+    thinking_tokens: Option<u64>,
+    updated_at_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -97,6 +99,10 @@ impl LiveFrame {
             session_id: self.session_id.clone(), message_id: self.message_id.clone(),
             base_rev: base.rev.clone(), rev: self.rev.clone(),
             text: field(&self.text, base.text), reasoning: field(&self.reasoning, base.reasoning),
+            thinking_tokens: (self.thinking_tokens != base.thinking_tokens)
+                .then(|| self.thinking_tokens.unwrap_or(0)),
+            updated_at_ms: (self.updated_at_ms != base.updated_at_ms)
+                .then(|| self.updated_at_ms.unwrap_or(0)),
         })
     }
 }
@@ -292,6 +298,7 @@ impl Subscription {
     fn remember_live(&mut self, frame: Arc<LiveFrame>) {
         self.live_bases.insert(frame.message_id.clone(), LiveBase {
             rev: frame.rev.clone(), text: frame.text.len(), reasoning: frame.reasoning.len(),
+            thinking_tokens: frame.thinking_tokens, updated_at_ms: frame.updated_at_ms,
         });
     }
     pub fn replay_pending(&self) -> bool {
@@ -372,6 +379,27 @@ impl Dispatcher {
     pub fn append_live(
         &self, session: &str, id: &str, rev: u64, text: &str, reasoning: &str,
     ) -> Result<()> {
+        self.append_live_with_meta(session, id, rev, text, reasoning, None, None)
+    }
+
+    pub fn append_live_with_meta(
+        &self,
+        session: &str,
+        id: &str,
+        rev: u64,
+        text: &str,
+        reasoning: &str,
+        thinking_tokens: Option<u64>,
+        updated_at_ms: Option<i64>,
+    ) -> Result<()> {
+        let opt_u64_len = |key_len: usize, val: Option<u64>| match val {
+            Some(v) => 1 + key_len + 3 + v.to_string().len(),
+            None => 0,
+        };
+        let opt_i64_len = |key_len: usize, val: Option<i64>| match val {
+            Some(v) => 1 + key_len + 3 + v.to_string().len(),
+            None => 0,
+        };
         let mut state = self.state.lock().expect("dispatcher");
         if let Some(frame) = state.live.get_mut(id) {
             if frame.session_id != session || decimal(&frame.rev)?.checked_add(1) != Some(rev) {
@@ -380,12 +408,18 @@ impl Dispatcher {
             let added = text.get(frame.text.len()..).ok_or_else(Error::invalid)?;
             let thought = reasoning.get(frame.reasoning.len()..).ok_or_else(Error::invalid)?;
             let next = rev.to_string();
-            let encoded = frame.encoded - frame.rev.len() + next.len()
+            let old_meta = opt_u64_len(15, frame.block.thinking_tokens)
+                + opt_i64_len(13, frame.block.updated_at_ms);
+            let new_meta = opt_u64_len(15, thinking_tokens)
+                + opt_i64_len(13, updated_at_ms);
+            let encoded = frame.encoded - frame.rev.len() - old_meta + next.len() + new_meta
                 + serde_json::to_vec(added)?.len() + serde_json::to_vec(thought)?.len() - 4;
             if encoded > ROW_BYTES { return Err(budget()); }
             let frame = Arc::make_mut(frame);
             frame.block.text.push_str(added);
             frame.block.reasoning.push_str(thought);
+            frame.block.thinking_tokens = thinking_tokens;
+            frame.block.updated_at_ms = updated_at_ms;
             frame.block.rev = next;
             frame.encoded = encoded;
             drop(state);
@@ -394,8 +428,13 @@ impl Dispatcher {
         }
         drop(state);
         self.set_live(LiveBlock {
-            session_id: session.to_owned(), message_id: id.to_owned(), rev: rev.to_string(),
-            text: text.to_owned(), reasoning: reasoning.to_owned(),
+            session_id: session.to_owned(),
+            message_id: id.to_owned(),
+            rev: rev.to_string(),
+            text: text.to_owned(),
+            reasoning: reasoning.to_owned(),
+            thinking_tokens,
+            updated_at_ms,
         })
     }
 

@@ -47,9 +47,43 @@ impl Stream for LiveBridgeStream {
             let usage = context_tokens.filter(|tokens| *tokens > 0).map(|tokens|
                 json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"context_window_source":self.context_window_source,"physical_window":self.physical_window,"clamped":self.clamped,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()})
             );
+            if let ModelEvent::ThinkingProgress { estimated_tokens } = &event {
+                let mut st = self.live_state.lock().expect("live_state");
+                if st.last_step_id != self.step_id {
+                    st.last_step_id = self.step_id.clone();
+                    st.step_has_emitted = false;
+                }
+                st.thinking_tokens = (*estimated_tokens > 0).then_some(*estimated_tokens);
+                st.rev += 1;
+                let _ = self.dispatcher.append_live_with_meta(
+                    &self.session_id,
+                    &st.message_id,
+                    st.rev,
+                    &st.text,
+                    &st.reasoning,
+                    st.thinking_tokens,
+                    Some(auth::now_ms()),
+                );
+                return Poll::Ready(Some(Ok(event)));
+            }
+            if matches!(event, ModelEvent::ToolCall { .. } | ModelEvent::Finished { .. }) {
+                let mut st = self.live_state.lock().expect("live_state");
+                if st.thinking_tokens.take().is_some() {
+                    st.rev += 1;
+                    let _ = self.dispatcher.append_live_with_meta(
+                        &self.session_id,
+                        &st.message_id,
+                        st.rev,
+                        &st.text,
+                        &st.reasoning,
+                        None,
+                        Some(auth::now_ms()),
+                    );
+                }
+            }
             let chunk = match &event {
                 ModelEvent::TextDelta { text } => Some((text, false)),
-                ModelEvent::ReasoningDelta { text } => Some((text, true)),
+                ModelEvent::ReasoningDelta { text } if !text.is_empty() => Some((text, true)),
                 _ => None,
             };
             if let Some((text, reasoning)) = chunk {
@@ -62,6 +96,7 @@ impl Stream for LiveBridgeStream {
                     if reasoning {
                         st.reasoning.push_str(text);
                     } else {
+                        st.thinking_tokens = None;
                         if !st.step_has_emitted {
                             st.step_has_emitted = true;
                             if !st.text.is_empty() {
@@ -71,7 +106,15 @@ impl Stream for LiveBridgeStream {
                         st.text.push_str(text);
                     }
                     st.rev += 1;
-                    let _ = self.dispatcher.append_live(&self.session_id, &st.message_id, st.rev, &st.text, &st.reasoning);
+                    let _ = self.dispatcher.append_live_with_meta(
+                        &self.session_id,
+                        &st.message_id,
+                        st.rev,
+                        &st.text,
+                        &st.reasoning,
+                        st.thinking_tokens,
+                        Some(auth::now_ms()),
+                    );
                     json!({"message_id":st.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text})
                 };
                 // Admit synchronously to the same FIFO as tools and terminals,

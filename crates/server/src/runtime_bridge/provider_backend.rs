@@ -168,11 +168,13 @@ impl RuntimeBackend for SessionBackend {
             let end = prefix.len();
             st.reasoning.truncate(end);
         }
+        st.thinking_tokens = None;
         st.rev += 1;
         // append_live only accepts growing prefixes. A retry needs a replacement frame.
         let _ = self.registry.dispatcher.set_live(LiveBlock {
             session_id: st.session_id.clone(), message_id: st.message_id.clone(), rev: st.rev.to_string(),
             text: st.text.clone(), reasoning: st.reasoning.clone(),
+            thinking_tokens: None, updated_at_ms: Some(auth::now_ms()),
         });
     }
 
@@ -864,6 +866,7 @@ impl ProviderRegistry {
                         rev: 0,
                         text: String::new(),
                         reasoning: String::new(),
+                        thinking_tokens: None,
                     }))
                 }))
             };

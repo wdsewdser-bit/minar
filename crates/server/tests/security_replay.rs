@@ -164,6 +164,8 @@ fn live(f: &Fixture, rev: &str, text: &str) {
             message_id: "m-a".into(),
             rev: rev.into(),
             text: text.into(),
+            thinking_tokens: None,
+            updated_at_ms: None,
         })
         .unwrap();
 }
@@ -873,6 +875,8 @@ fn live_deltas_bound_long_stream_bytes_and_reconstruct_every_revision() {
         rev: "1".into(),
         text: "开始".into(),
         reasoning: "思考".into(),
+        thinking_tokens: None,
+        updated_at_ms: None,
     };
     f.server.dispatcher.set_live(current.clone()).unwrap();
     let poll = |sub: &mut harness_server::replay::Subscription| {
@@ -994,7 +998,9 @@ fn resume_events_during_replay_and_finalize_after_cut_are_exactly_once() {
             session_id: "s-a".into(),
             message_id: "m-a".into(),
             rev: "3".into(),
-            text: "stale".into()
+            text: "stale".into(),
+            thinking_tokens: None,
+            updated_at_ms: None,
         })
         .is_err());
 }
@@ -1271,7 +1277,9 @@ fn live_revision_boundaries_and_private_management_events() {
                 session_id: "s-a".into(),
                 message_id: "m-a".into(),
                 rev: rev.into(),
-                text: "bad".into()
+                text: "bad".into(),
+                thinking_tokens: None,
+                updated_at_ms: None,
             })
             .is_err());
     }
@@ -3532,6 +3540,8 @@ fn live_snapshots_are_frozen_and_split_across_bounded_chunks() {
                 message_id: format!("m-{i}"),
                 rev: "1".into(),
                 text: "l".repeat(100 * 1024),
+                thinking_tokens: None,
+                updated_at_ms: None,
             })
             .unwrap();
     }
@@ -3550,6 +3560,8 @@ fn live_snapshots_are_frozen_and_split_across_bounded_chunks() {
             message_id: "m-0".into(),
             rev: "2".into(),
             text: "changed".into(),
+            thinking_tokens: None,
+            updated_at_ms: None,
         })
         .unwrap();
     while sub.replay_pending() {
@@ -3952,7 +3964,7 @@ fn finalizing_one_turn_keeps_the_next_queued_turn_live_block() {
     for (mid, text) in [("m-a", "turn A partial"), ("m-b", "turn B partial")] {
         f.server
             .dispatcher
-            .set_live(LiveBlock { reasoning: String::new(), session_id: "s-a".into(), message_id: mid.into(), rev: "1".into(), text: text.into() })
+            .set_live(LiveBlock { reasoning: String::new(), session_id: "s-a".into(), message_id: mid.into(), rev: "1".into(), text: text.into(), thinking_tokens: None, updated_at_ms: None })
             .unwrap();
     }
     assert_eq!(f.server.dispatcher.live_message_ids("s-a"), vec!["m-a".to_owned(), "m-b".to_owned()]);

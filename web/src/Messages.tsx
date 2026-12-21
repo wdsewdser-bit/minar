@@ -11,7 +11,7 @@ import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.t
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, cleanRationale, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
-import { formatElapsed } from "./runStatusCore.ts";
+import { formatElapsed, formatThinkingTokensHint } from "./runStatusCore.ts";
 import { groupTimeline } from "./toolTimeline.ts";
 import { formatDurationMs } from "./subagentCore.ts";
 import { CONTINUE_TEXT, truncationLabel, turnTruncation } from "./truncationCore.ts";
@@ -230,7 +230,7 @@ export interface MessageListProps {
   noProvider: boolean;
   /** 没有选中会话时代替空状态的首页内容 / Shown instead of the empty state when no session is selected. */
   home?: JSX.Element;
-  waiting: { seconds: number; phase: string | null; activity?: string; lastOutputSeconds?: number | null } | null;
+  waiting: { seconds: number; phase: string | null; activity?: string; thinkingTokens?: number | null; lastOutputSeconds?: number | null } | null;
   /** 主会话空闲但子代理在后台运行时的说明 / Idle note while background children run. */
   idleNote?: string | null;
   unsupported: (method: string) => boolean;
@@ -434,7 +434,11 @@ export function MessageList(props: MessageListProps) {
   }, [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
   const live = createMemo(() => {
     const partIds = partMessageIds();
-    return new Map(props.live.filter((b) => !partIds.has(b.message_id)).map((b) => [b.message_id, b]));
+    return new Map(
+      props.live
+        .filter((b) => !partIds.has(b.message_id) && (!!b.text || !!b.reasoning))
+        .map((b) => [b.message_id, b]),
+    );
   });
   const inputDelivery = () => projection().inputDelivery;
   const lastInput = createMemo(() => {
@@ -631,7 +635,7 @@ export function MessageList(props: MessageListProps) {
           <div class="run-status">
             {/* 活动在前，计时退后 / Activity leads; timings recede. */}
             <span class="act-dot is-running" aria-hidden="true" />
-            <span role="status" class="run-activity">{w().activity ?? "思考中"}{w().phase ? ` · ${zhOnly(w().phase!)}` : ""}</span>
+            <span role="status" class="run-activity">{w().activity ?? "思考中"}{formatThinkingTokensHint(w().activity ?? "思考中", w().thinkingTokens)}{w().phase ? ` · ${zhOnly(w().phase!)}` : ""}</span>
             <span class="run-elapsed">回合已运行 {formatElapsed(w().seconds)}</span>
             <Show when={typeof w().lastOutputSeconds === "number"}><span class="t run-last">最后输出 {w().lastOutputSeconds} 秒前</span></Show>
           </div>

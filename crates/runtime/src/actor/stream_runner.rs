@@ -161,6 +161,7 @@ pub(super) async fn collect_step(
         match next_item {
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
             Some(Ok(ModelEvent::ReasoningDelta { text: chunk })) => reasoning_text.push_str(&chunk),
+            Some(Ok(ModelEvent::ThinkingProgress { .. })) => {}
             Some(Ok(ModelEvent::NativeItemCaptured { item })) => {
                 if matches!(item.backend.as_str(), "claude-bridge" | "native-keeper") && item.kind == "keeper_fence" {
                     let Some(deploy_id) = item.payload["deploy_id"].as_u64() else {
