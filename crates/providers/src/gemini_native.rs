@@ -89,7 +89,7 @@ impl fmt::Debug for GeminiNativeConfig {
 }
 
 impl GeminiNativeConfig {
-    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key）。上游偶发 502/EOF 在发出任何输出前最多重试 4 次，300s 响应头超时仍受累计预算约束。
+    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key）。上游偶发 502/EOF 在发出任何输出前最多重试 5 次，300s 响应头超时仍受累计预算约束。
     /// Deterministic configuration for the local AGY gateway sidecar.
     pub fn agy_gateway() -> Self {
         Self {
@@ -100,9 +100,9 @@ impl GeminiNativeConfig {
             default_quota_bucket_id: QuotaBucketId::new("agy:gemini"),
             retry_policy: RetryPolicy {
                 // Transient upstream 502/EOF bursts (e.g. proxy/edge drops after 25-65s)
-                // benefit from up to 4 retries with gentle backoff; 300s header timeouts
-                // remain capped by MAX_CUMULATIVE_HEADER_TIMEOUT_RETRY_ELAPSED.
-                max_retries: 4,
+                // benefit from up to 5 retries with gentle backoff; 300s header timeouts
+                // remain capped by MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL.
+                max_retries: 5,
                 initial_backoff_ms: 500,
                 max_backoff_ms: 3_000,
                 ..RetryPolicy::default()
@@ -2963,7 +2963,7 @@ mod tests {
         let recorded = notices.lock().expect("notices").clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].attempt, 1);
-        assert_eq!(recorded[0].max_retries, 4);
+        assert_eq!(recorded[0].max_retries, 5);
         assert_eq!(recorded[0].reason, "上游响应超时");
     }
 
