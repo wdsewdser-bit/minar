@@ -84,6 +84,7 @@ export function canApplyContextUsage(current: ContextUsage | null | undefined, i
 export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
   "AGY_HANDOFF_REBUILD",
   "AGY_STARTING",
+  "PROVIDER_RETRYING",
   "SAFETY_BLOCK_RETRY",
   "SAFETY_BLOCK_RETRY_EXHAUSTED",
 ]);
@@ -144,14 +145,36 @@ export function backendNotices(events: DurableEvent[]): string[] {
   ).out;
 }
 
-/** 活动回合的阶段说明，并入“正在思考”状态行；回合结束即消失。 */
-export function runPhaseLabel(events: DurableEvent[], activeRunId: string | null): string | null {
+/** 活动回合的阶段说明，并入“正在思考”状态行；回合结束或恢复输出即消失。 */
+export function runPhaseLabel(
+  events: DurableEvent[],
+  activeRunId: string | null,
+  hasLiveBlocks = false,
+): string | null {
   if (!activeRunId) return null;
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.run_id !== activeRunId) continue;
-    if ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user") return null;
-    if (event.type === "provider.warning" && event.data?.code === "AGY_STARTING") return "AGY 启动中 / AGY starting";
+    if (event.run_id && event.run_id !== activeRunId) continue;
+    if (event.type === "run.started" && event.run_id === activeRunId) return null;
+    if (
+      event.type === "message.part" ||
+      event.type === "tool.state" ||
+      ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user")
+    ) {
+      return null;
+    }
+    if (event.type === "provider.warning") {
+      if (event.data?.code === "AGY_STARTING") {
+        return hasLiveBlocks ? null : "AGY 启动中 / AGY starting";
+      }
+      if (event.data?.code === "PROVIDER_RETRYING") {
+        const msg = typeof event.data?.message === "string" ? event.data.message.trim() : "";
+        if (msg) return msg;
+        const attempt = typeof event.data?.attempt === "number" ? event.data.attempt : 1;
+        const max = typeof event.data?.max_retries === "number" ? event.data.max_retries : attempt;
+        return `上游重试中（第 ${attempt}/${max} 次） / Retrying (${attempt}/${max})`;
+      }
+    }
   }
   return null;
 }

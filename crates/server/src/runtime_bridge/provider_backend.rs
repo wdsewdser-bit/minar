@@ -1,6 +1,53 @@
 //! Provider and per-session implementations of the runtime backend.
 
 use super::*;
+
+fn make_retry_observer(
+    dispatcher: Dispatcher,
+    session_id: String,
+    run_id: String,
+    step_id: String,
+    provider_id: String,
+    model_id: String,
+) -> harness_providers::stream::RetryObserver {
+    Arc::new(move |notice: harness_providers::stream::RetryNotice| {
+        eprintln!(
+            "[provider-retry] session={} run={} step={} provider={} model={} attempt={}/{} delay_ms={} reason={}",
+            session_id,
+            run_id,
+            step_id,
+            provider_id,
+            model_id,
+            notice.attempt,
+            notice.max_retries,
+            notice.delay_ms,
+            notice.reason
+        );
+        let message = format!(
+            "{}，正在重试（第 {}/{} 次） / Retrying ({}/{})",
+            notice.reason, notice.attempt, notice.max_retries, notice.attempt, notice.max_retries
+        );
+        append_observed_event(
+            &dispatcher,
+            &session_id,
+            "provider.warning",
+            Some(&run_id),
+            json!({
+                "code": "PROVIDER_RETRYING",
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "step_id": step_id,
+                "attempt": notice.attempt,
+                "max_retries": notice.max_retries,
+                "delay_ms": notice.delay_ms,
+                "reason": notice.reason,
+                "message": message,
+            }),
+            None,
+            auth::now_ms(),
+        );
+    })
+}
 use harness_types::backend::StableDeveloperPrefix;
 
 /// Take only the system/developer text actually present on the prepared API wire.
@@ -1415,7 +1462,21 @@ impl ProviderRegistry {
                 // AGY explicitly disallows cache keepalive, including on this gateway.
                 // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
                 if let Some(dispatch) = &dispatch { dispatch.begin()?; }
-                let inner = ready_deltas::model(provider.start(wire, cancel).await?);
+                let retry_observer = make_retry_observer(
+                    dispatcher.clone(),
+                    session_id.clone(),
+                    run_id_ev.clone(),
+                    step_id.clone(),
+                    "agy".to_owned(),
+                    cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
+                );
+                let inner = ready_deltas::model(
+                    harness_providers::stream::with_retry_observer(
+                        retry_observer,
+                        provider.start(wire, cancel),
+                    )
+                    .await?,
+                );
                 if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
                     record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt)
                         .map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })?;
@@ -1772,7 +1833,20 @@ impl ProviderRegistry {
                 tokio::task::spawn_blocking(move || catalog.fingerprint(&id)).await.unwrap_or_default()
             };
             if let Some(dispatch) = &dispatch { dispatch.begin()?; }
-            let inner = match provider.start(wire, cancel).await {
+            let retry_observer = make_retry_observer(
+                dispatcher.clone(),
+                session_id.clone(),
+                run_id_ev.clone(),
+                step_id.clone(),
+                entry.id.clone(),
+                cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
+            );
+            let inner = match harness_providers::stream::with_retry_observer(
+                retry_observer,
+                provider.start(wire, cancel),
+            )
+            .await
+            {
                 Ok(stream) => stream,
                 Err(error) => {
                     catalog.observe(

@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createInitialState,reduceState,backendNotices} from "../src/stateCore.ts";import {explainError} from "../src/providerCore.ts";
+import test from "node:test";import assert from "node:assert/strict";import {createInitialState,reduceState,backendNotices,runPhaseLabel} from "../src/stateCore.ts";import {runActivity} from "../src/runStatusCore.ts";import {explainError} from "../src/providerCore.ts";
 const ev=(seq:number,type:string,data:any)=>({event_id:"e"+seq,stream_id:"s",seq:String(seq),gseq:String(seq),event_version:1,at_ms:seq,type,data,run_id:"r"});
 for (const late of [false, true]) test("only the last reply shows the run failure; out of order " + late, () => {
   let s = createInitialState();
@@ -26,3 +26,17 @@ test("only the user's message is marked failed when no reply was delivered", () 
   assert.deepEqual(s.sessions.s.messages.filter(m => m.status === "failed" || m.status === "partial" || m.failureReason).map(m => [m.message_id, m.status, m.failureReason]), [["u", "failed", reason]]);
 });
 test("queued and failed borrowed turn reasons remain visible",()=>{const events=[ev(1,"provider.warning",{code:"SLUMP_GUARD_QUEUED",message:"下一完整回合"}),ev(2,"provider.warning",{code:"SLUMP_GUARD_FALLBACK",message:"恢复原档，原因"})];assert.deepEqual(backendNotices(events),["下一完整回合","恢复原档，原因"]);});
+test("provider retry phase is visible mid-turn, excluded from alert banner, and clears on new output", () => {
+  const retryMsg = "上游响应超时，正在重试（第 1/2 次） / Retrying (1/2)";
+  const events = [
+    ev(1, "run.started", {}),
+    ev(2, "message.part", { kind: "reasoning", text: "step1" }),
+    ev(3, "tool.state", { call_id: "c1", name: "run_code", state: "succeeded" }),
+    ev(100, "provider.warning", { code: "PROVIDER_RETRYING", attempt: 1, max_retries: 2, message: retryMsg }),
+  ];
+  assert.deepEqual(backendNotices(events), []);
+  assert.equal(runPhaseLabel(events, "r", true), retryMsg);
+  assert.equal(runActivity(events, "r").lastOutputAtMs, 3);
+  const afterOutput = [...events, ev(101, "message.part", { kind: "reasoning", text: "resumed" })];
+  assert.equal(runPhaseLabel(afterOutput, "r", true), null);
+});

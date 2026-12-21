@@ -1702,3 +1702,38 @@ test("h.history and h.ledger forward through host JSON-RPC bridge", async (t) =>
     ],
   );
 });
+
+test("h.apply_patch accepts positional string and object overloads ({ patch, partial })", async (t) => {
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.apply_patch") {
+      return { ok: true, args: msg.args };
+    }
+    throw new Error("unexpected tool: " + msg.tool);
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const res = await runner.exec(
+    "apply-patch-overloads",
+    `
+      const p1 = await h.apply_patch("*** Begin Patch\\n*** End Patch");
+      const p2 = await h.apply_patch("*** Begin Patch\\n*** End Patch", { partial: true });
+      const p3 = await h.apply_patch({ patch: "*** Begin Patch\\n*** End Patch" });
+      const p4 = await h.apply_patch({ patch: "*** Begin Patch\\n*** End Patch", partial: true });
+      const p5 = await h.apply_patch({ patchText: "*** Begin Patch\\n*** End Patch", partial: false });
+      return { p1, p2, p3, p4, p5 };
+    `,
+    2000,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(
+    runner.rpcCalls.map(({ tool, args }) => [tool, args]),
+    [
+      ["h.apply_patch", { patch: "*** Begin Patch\n*** End Patch" }],
+      ["h.apply_patch", { patch: "*** Begin Patch\n*** End Patch", partial: true }],
+      ["h.apply_patch", { patch: "*** Begin Patch\n*** End Patch" }],
+      ["h.apply_patch", { patch: "*** Begin Patch\n*** End Patch", partial: true }],
+      ["h.apply_patch", { patch: "*** Begin Patch\n*** End Patch", partial: false }],
+    ],
+  );
+});

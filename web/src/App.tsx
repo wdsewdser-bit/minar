@@ -313,7 +313,7 @@ export function App() {
               restartChildPollOnDispatch(note.event, subagents.childView(), subagents.restartChildPoll);
             }
           }
-          if (note.event.type === "provider.warning" || note.event.type === "run.finished") void safeRpc(bootstrap.refreshProviders);
+          if ((note.event.type === "provider.warning" && note.event.data?.code !== "PROVIDER_RETRYING") || note.event.type === "run.finished") void safeRpc(bootstrap.refreshProviders);
           if (note.event.type === "run.finished" || note.event.type === "context.activated" || note.event.type === "context.usage") {
             usage.setUsageRefreshPending(true);
           }
@@ -834,7 +834,7 @@ export function App() {
     if (!since) return null;
     const evs = activeEvents();
     const rid = activeRunId();
-    const phase = liveBlockList().length > 0 ? null : runPhaseLabel(evs, rid);
+    const phase = runPhaseLabel(evs, rid, liveBlockList().length > 0);
     const act = runActivity(evs, rid, subagents.runningSubagents());
     return { since, phase, activity: act.activity, lastOutputAtMs: act.lastOutputAtMs };
   });

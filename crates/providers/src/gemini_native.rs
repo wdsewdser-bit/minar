@@ -1202,6 +1202,21 @@ async fn post_gemini_sse_with_retry(
     post_gemini_sse_with_retry_inner(transport, req, policy, cancel, true).await
 }
 
+/// 本地 AGY 网关上游响应头超时跨重试累计时间预算：单次网关超时为 120s，允许至多重试 1 次（总计约 4 分钟），避免连续 3 次 120s 静默空等 6 分钟。
+/// Cumulative retry budget for upstream response-header timeouts via local AGY gateway (120s per attempt => at most 1 retry / ~4 min).
+const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(200);
+
+fn is_upstream_header_timeout(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Transport { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("timeout awaiting response headers")
+                || lower.contains("no response headers after ")
+        }
+        _ => false,
+    }
+}
+
 async fn post_gemini_sse_with_retry_inner(
     transport: &Arc<dyn HttpTransport>,
     req: HttpRequestSpec,
@@ -1210,10 +1225,12 @@ async fn post_gemini_sse_with_retry_inner(
     retry_rate_limit: bool,
 ) -> Result<crate::stream::HttpSseResponse, ProviderError> {
     let mut attempt: u32 = 0;
+    let mut header_timeout_elapsed = Duration::ZERO;
     loop {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        let attempt_started = tokio::time::Instant::now();
         match transport.post_sse(req.clone(), cancel.clone()).await {
             Ok(resp) => return Ok(resp),
             Err(err) => {
@@ -1234,11 +1251,24 @@ async fn post_gemini_sse_with_retry_inner(
                 {
                     retryable = false;
                 }
+                if is_upstream_header_timeout(&mapped) {
+                    header_timeout_elapsed = header_timeout_elapsed
+                        .saturating_add(attempt_started.elapsed());
+                    if header_timeout_elapsed >= MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL {
+                        return Err(mapped);
+                    }
+                }
                 if !retryable || attempt >= policy.max_retries {
                     return Err(mapped);
                 }
                 let delay = policy.delay_for_attempt(attempt, retry_after_ms);
                 attempt += 1;
+                crate::stream::notify_retry(crate::stream::RetryNotice {
+                    attempt,
+                    max_retries: policy.max_retries,
+                    delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
+                    reason: crate::stream::compact_retry_reason(&mapped),
+                });
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                     _ = tokio::time::sleep(delay) => {}
@@ -2854,5 +2884,52 @@ mod tests {
             assert!(acc["cooldown_until"].is_null(), "BUSY must not cool down account: {acc}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SlowTimeout502Transport(Arc<AtomicUsize>);
+        impl HttpTransport for SlowTimeout502Transport {
+            fn post_sse(
+                &self,
+                _req: HttpRequestSpec,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+                let hits = Arc::clone(&self.0);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    Err(HttpTransportError::Status(HttpStatusFailure {
+                        status: 502,
+                        retry_after_ms: None,
+                        body: r#"{"error":{"code":502,"message":"Gemini rejected the upstream request (upstream HTTP 502: upstream: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": net/http: timeout awaiting response headers)","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UPSTREAM_REJECTED"}]}}"#.into(),
+                    }))
+                })
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let notices = Arc::new(Mutex::new(Vec::<crate::stream::RetryNotice>::new()));
+        let notices_cb = Arc::clone(&notices);
+        let transport: Arc<dyn HttpTransport> = Arc::new(SlowTimeout502Transport(Arc::clone(&hits)));
+        let spec = HttpRequestSpec {
+            url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".into(),
+            headers: vec![],
+            body: Value::Null,
+        };
+        let policy = GeminiNativeConfig::agy_gateway().retry_policy;
+        let res = crate::stream::with_retry_observer(
+            Arc::new(move |n| notices_cb.lock().expect("notices").push(n)),
+            post_gemini_sse_with_retry(&transport, spec, &policy, CancellationToken::new()),
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "120s header timeout should retry at most once (2 total attempts)");
+        let recorded = notices.lock().expect("notices").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].attempt, 1);
+        assert_eq!(recorded[0].max_retries, 2);
+        assert_eq!(recorded[0].reason, "上游响应超时");
     }
 }

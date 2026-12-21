@@ -834,6 +834,75 @@ where
 /// 响应头超时跨重试的累计时间上限 / Total time budget for retrying response-header timeouts.
 pub const MAX_HEADER_TIMEOUT_RETRY_TOTAL: Duration = DEFAULT_RESPONSE_HEADER_TIMEOUT;
 
+/// 供应商请求重试通知 / Notification emitted before sleeping for a provider retry attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryNotice {
+    /// 第几次重试（从 1 开始）/ 1-based retry attempt index.
+    pub attempt: u32,
+    /// 本步骤最多重试次数 / Maximum configured retry count.
+    pub max_retries: u32,
+    /// 退避等待毫秒数 / Backoff delay in milliseconds before the retry fires.
+    pub delay_ms: u64,
+    /// 简短可读失败原因 / Compact human-readable reason for the retry.
+    pub reason: String,
+}
+
+pub type RetryObserver = Arc<dyn Fn(RetryNotice) + Send + Sync>;
+
+tokio::task_local! {
+    static RETRY_OBSERVER: RetryObserver;
+}
+
+/// 在给定异步任务作用域内注册重试观察回调 / Scope a retry observer for provider calls in this task.
+pub fn with_retry_observer<F: Future>(
+    observer: RetryObserver,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    RETRY_OBSERVER.scope(observer, fut)
+}
+
+pub(crate) fn current_retry_observer() -> Option<RetryObserver> {
+    RETRY_OBSERVER.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn notify_retry(notice: RetryNotice) {
+    let _ = RETRY_OBSERVER.try_with(|obs| obs(notice));
+}
+
+pub(crate) fn compact_retry_reason(err: &ProviderError) -> String {
+    match err {
+        ProviderError::RateLimited { message, .. } => {
+            if message.contains("[BUSY]") {
+                "本地网关繁忙".to_owned()
+            } else {
+                "触发限流 (429)".to_owned()
+            }
+        }
+        ProviderError::Transport { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("timeout awaiting response headers")
+                || lower.contains("no response headers after")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+            {
+                "上游响应超时".to_owned()
+            } else if message.contains("502") {
+                "上游网关 502".to_owned()
+            } else if message.contains("503") || lower.contains("unavailable") {
+                "上游暂不可用 (503)".to_owned()
+            } else if message.contains("504") || lower.contains("deadline_exceeded") {
+                "上游网关超时 (504)".to_owned()
+            } else if message.contains("500") || lower.contains("internal") {
+                "上游内部错误 (500)".to_owned()
+            } else {
+                "上游连接中断".to_owned()
+            }
+        }
+        ProviderError::Protocol { .. } => "上游返回异常".to_owned(),
+        _ => "上游暂时失败".to_owned(),
+    }
+}
+
 /// 带 429/529 指数退避重试的 SSE 请求执行器（支持取消）。
 /// Execute an SSE POST request with 429/529 exponential backoff retry and cancellation support.
 pub async fn post_sse_with_retry(
@@ -870,6 +939,12 @@ pub async fn post_sse_with_retry(
                 }
                 let delay = policy.delay_for_attempt(attempt, retry_after_ms);
                 attempt += 1;
+                notify_retry(RetryNotice {
+                    attempt,
+                    max_retries: policy.max_retries,
+                    delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
+                    reason: compact_retry_reason(&mapped),
+                });
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                     _ = tokio::time::sleep(delay) => {}
@@ -892,6 +967,7 @@ struct OpeningStream {
     policy: RetryPolicy,
     attempt: u32,
     committed: bool,
+    observer: Option<RetryObserver>,
     reopen: Box<dyn Fn(Duration) -> BoxFuture<Result<ModelStream, ProviderError>> + Send>,
     pending: Option<BoxFuture<Result<ModelStream, ProviderError>>>,
 }
@@ -910,10 +986,18 @@ impl Stream for OpeningStream {
             }
             let item = std::task::ready!(self.inner.as_mut().poll_next(cx));
             match &item {
-                Some(Err(ProviderError::Protocol { .. })) if !self.committed && self.attempt < self.policy.max_retries
+                Some(Err(err @ ProviderError::Protocol { .. })) if !self.committed && self.attempt < self.policy.max_retries
                     && self.signal.0.swap(false, std::sync::atomic::Ordering::AcqRel) => {
                     let delay = self.policy.delay_for_attempt(self.attempt, None);
                     self.attempt += 1;
+                    if let Some(obs) = &self.observer {
+                        obs(RetryNotice {
+                            attempt: self.attempt,
+                            max_retries: self.policy.max_retries,
+                            delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
+                            reason: compact_retry_reason(err),
+                        });
+                    }
                     self.pending = Some((self.reopen)(delay));
                     continue;
                 }
@@ -921,13 +1005,21 @@ impl Stream for OpeningStream {
                 // "error decoding response body") before any model output was committed.
                 // Persistent sets max_retries=0 so it is never replayed here; idle timeouts
                 // are excluded so long stalls do not multiply by max_retries.
-                Some(Err(ProviderError::Transport { retryable: true, message }))
+                Some(Err(err @ ProviderError::Transport { retryable: true, ref message }))
                     if !self.committed
                         && self.attempt < self.policy.max_retries
                         && !message.starts_with("SSE stream read idle timeout after ") =>
                 {
                     let delay = self.policy.delay_for_attempt(self.attempt, None);
                     self.attempt += 1;
+                    if let Some(obs) = &self.observer {
+                        obs(RetryNotice {
+                            attempt: self.attempt,
+                            max_retries: self.policy.max_retries,
+                            delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
+                            reason: compact_retry_reason(err),
+                        });
+                    }
                     self.pending = Some((self.reopen)(delay));
                     continue;
                 }
@@ -956,6 +1048,7 @@ where
         + 'static,
 {
     let signal = RetrySignal::default();
+    let observer = current_retry_observer();
     let (response, spec) = opener(cancel.clone()).await?;
     let inner = sse_bytes_to_model_stream_with_idle_timeout(
         response.stream,
@@ -965,22 +1058,28 @@ where
     );
     let retry_signal = signal.clone();
     let decoder = Arc::new(decoder);
+    let reopen_observer = observer.clone();
     let reopen = Box::new(move |delay| -> BoxFuture<Result<ModelStream, ProviderError>> {
         let opener = Arc::clone(&opener);
         let cancel = cancel.clone();
         let retry_signal = retry_signal.clone();
         let decoder = Arc::clone(&decoder);
+        let reopen_observer = reopen_observer.clone();
         Box::pin(async move {
             tokio::select! {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 _ = tokio::time::sleep(delay) => {}
             }
-            let (response, spec) = opener(cancel.clone()).await?;
+            let (response, spec) = if let Some(obs) = reopen_observer {
+                with_retry_observer(obs, opener(cancel.clone())).await?
+            } else {
+                opener(cancel.clone()).await?
+            };
             let protected = spec.protected(decoder(retry_signal));
             Ok(sse_bytes_to_model_stream_with_idle_timeout(response.stream, protected, cancel, idle))
         })
     });
-    Ok(Box::pin(OpeningStream { inner, signal, policy, attempt: 0, committed: false, reopen, pending: None }))
+    Ok(Box::pin(OpeningStream { inner, signal, policy, attempt: 0, committed: false, observer, reopen, pending: None }))
 }
 
 pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(

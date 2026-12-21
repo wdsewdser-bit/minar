@@ -407,10 +407,32 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.write", payload);
     },
-    apply_patch: function apply_patch(patch, opts = {}) {
-      const payload = { patch };
-      if (opts && typeof opts === "object" && opts.partial !== undefined) {
-        payload.partial = _Boolean(opts.partial);
+    apply_patch: function apply_patch(patchOrObj, opts = {}) {
+      let payload;
+      if (patchOrObj && typeof patchOrObj === "object" && !_Array_isArray(patchOrObj)) {
+        const patchText =
+          typeof patchOrObj.patch === "string"
+            ? patchOrObj.patch
+            : typeof patchOrObj.patchText === "string"
+              ? patchOrObj.patchText
+              : typeof patchOrObj.patch_text === "string"
+                ? patchOrObj.patch_text
+                : patchOrObj.patch;
+        payload = { patch: patchText };
+        const partial =
+          patchOrObj.partial !== undefined
+            ? patchOrObj.partial
+            : opts && typeof opts === "object"
+              ? opts.partial
+              : undefined;
+        if (partial !== undefined) {
+          payload.partial = _Boolean(partial);
+        }
+      } else {
+        payload = { patch: patchOrObj };
+        if (opts && typeof opts === "object" && opts.partial !== undefined) {
+          payload.partial = _Boolean(opts.partial);
+        }
       }
       return invokeHost("h.apply_patch", payload);
     },

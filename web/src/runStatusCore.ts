@@ -41,7 +41,9 @@ const runActivityCaches = new Map<string, AppendCacheEntry<RunActivityState>[]>(
 
 function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
   if (st.startSeq === null || compareDecimal(e.seq ?? "0", st.startSeq) <= 0) return;
-  if (typeof e.at_ms === "number") st.lastAt = Math.max(st.lastAt ?? 0, e.at_ms);
+  if (typeof e.at_ms === "number" && !(e.type === "provider.warning" && e.data?.code === "PROVIDER_RETRYING")) {
+    st.lastAt = Math.max(st.lastAt ?? 0, e.at_ms);
+  }
   const d = (e.data ?? {}) as Record<string, unknown>;
   if (e.type === "message.part") st.lastPart = e;
   else if (e.type === "tool.state" && typeof d.call_id === "string" && !isChildTool(d)) {
