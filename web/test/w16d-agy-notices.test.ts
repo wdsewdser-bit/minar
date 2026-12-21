@@ -66,6 +66,38 @@ test("切换模型重建会话提示不长挂底部告警条，并入状态行�
   assert.equal(runPhaseLabel(switched, null), null);
 });
 
+test("正常换窗重建上下文、路由切换、跳过自动挤压不进底部告警条；意外会话重置仍保留告警 / normal rebuilds are phase-only while unexpected context resets still warn", () => {
+  const normal = [
+    ev("1", "run.started", {}),
+    ev("2", "provider.warning", {
+      code: "BACKEND_CONTEXT_RESET",
+      message: "闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix",
+    }),
+    ev("3", "provider.warning", {
+      code: "AGY_ROUTE_SWITCH",
+      message: "AGY 路由切换（原生→网关）：切换前的工具与思考历史已转为普通文本上下文 / Switched to AGY gateway",
+    }),
+    ev("4", "provider.warning", {
+      code: "REWIND_SQUASH_SKIPPED",
+      message: "自动挤压未执行 / Automatic squash skipped: invalid argument: UNSAFE_REWIND_ANCHOR",
+    }),
+  ];
+  assert.deepEqual(backendNotices(normal), []);
+  assert.match(runPhaseLabel(normal.slice(0, 2), "run-2") ?? "", /已新建会话并带上下文前缀/);
+  assert.match(runPhaseLabel(normal.slice(0, 3), "run-2") ?? "", /已切换 AGY 路由/);
+  assert.equal(runPhaseLabel(normal.slice(0, 2), "run-2", true), null);
+  assert.equal(runPhaseLabel([...normal.slice(0, 2), ev("5", "tool.state", { call_id: "c1", state: "running" })], "run-2"), null);
+
+  const unexpected = [
+    ev("1", "run.started", {}),
+    ev("2", "provider.warning", {
+      code: "BACKEND_CONTEXT_RESET",
+      message: "BACKEND_CONTEXT_RESET: 期望续接旧会话",
+    }),
+  ];
+  assert.deepEqual(backendNotices(unexpected), ["BACKEND_CONTEXT_RESET: 期望续接旧会话"]);
+});
+
 test("未知错误显示具体原因而非通用文案 / unknown errors show the concrete reason", () => {
   assert.equal(explainError("upstream said: model overloaded\nstack..."), "upstream said: model overloaded");
   assert.match(explainError(""), /请检查供应商状态/);

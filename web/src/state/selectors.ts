@@ -83,10 +83,12 @@ export function canApplyContextUsage(current: ContextUsage | null | undefined, i
 /** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
 export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
   "AGY_HANDOFF_REBUILD",
+  "AGY_ROUTE_SWITCH",
   "AGY_STARTING",
   "MODEL_SWITCH_CONTEXT_REBUILT",
   "PROVIDER_RETRYING",
   "REWIND_RECOVERED",
+  "REWIND_SQUASH_SKIPPED",
   "SAFETY_BLOCK_RETRY",
   "SAFETY_BLOCK_RETRY_EXHAUSTED",
 ]);
@@ -94,6 +96,11 @@ export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
 const isRewindRecoveredWarning = (data: Record<string, unknown>): boolean =>
   data.code === "REWIND_RECOVERED" ||
   (typeof data.message === "string" && /REWIND_RECOVERED|Squash.*上下文|Squash.*prefix/.test(data.message));
+
+const isContextPrefixRebuildWarning = (data: Record<string, unknown>): boolean =>
+  data.code === "BACKEND_CONTEXT_RESET" &&
+  typeof data.message === "string" &&
+  /闪回不可用或抽骨换窗|New Claude conversation with context prefix/.test(data.message);
 
 const backendNoticesCache = createWeakAppendCache<{
   fixed: string[];
@@ -107,7 +114,11 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
   if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return String(data.message ?? "Claude 回合内换窗未启用");
   if (event.type === "provider.warning") {
-    if (INFO_PROVIDER_CODES.has(String(data.code ?? "")) || isRewindRecoveredWarning(data)) return null;
+    if (
+      INFO_PROVIDER_CODES.has(String(data.code ?? "")) ||
+      isRewindRecoveredWarning(data) ||
+      isContextPrefixRebuildWarning(data)
+    ) return null;
     return String(data.message ?? data.code ?? "Provider warning");
   }
   if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
@@ -189,6 +200,15 @@ export function runPhaseLabel(
       }
       if (event.data?.code === "MODEL_SWITCH_CONTEXT_REBUILT") {
         return hasLiveBlocks ? null : "已切换模型并重建会话 / Switched model and rebuilt session";
+      }
+      if (isContextPrefixRebuildWarning((event.data ?? {}) as Record<string, unknown>)) {
+        return hasLiveBlocks ? null : "已新建会话并带上下文前缀 / Started new session with context prefix";
+      }
+      if (event.data?.code === "AGY_HANDOFF_REBUILD") {
+        return hasLiveBlocks ? null : "已重建 AGY 会话上下文 / Rebuilt AGY session context";
+      }
+      if (event.data?.code === "AGY_ROUTE_SWITCH") {
+        return hasLiveBlocks ? null : "已切换 AGY 路由并重建上下文 / Switched AGY route";
       }
       if (event.data?.code === "PROVIDER_RETRYING") {
         if (latestLiveEventSeq && compareDecimal(latestLiveEventSeq, event.seq) >= 0) {

@@ -482,12 +482,15 @@ export function MessageList(props: MessageListProps) {
     }
     return map;
   });
-  const turnNoticesFor = (anchorId: string): string[] => {
-    const raw = projection().noticesByAnchor.get(anchorId);
+  const filterTurnNotices = (anchorId: string, raw: string[] | undefined): string[] => {
     if (!raw?.length) return [];
     const shownFailures = failureReasonsByOwner().get(anchorId);
     return shownFailures ? raw.filter((message) => !shownFailures.has(message)) : raw;
   };
+  const turnLeadingNoticesFor = (anchorId: string): string[] =>
+    filterTurnNotices(anchorId, projection().leadingNoticesByAnchor.get(anchorId));
+  const turnTailNoticesFor = (anchorId: string): string[] =>
+    filterTurnNotices(anchorId, projection().tailNoticesByAnchor.get(anchorId));
   const tailNotices = createMemo(() => {
     const p = projection();
     return p.pendingAutoHandoffNotice ? [...p.orphanNotices, p.pendingAutoHandoffNotice] : p.orphanNotices;
@@ -600,7 +603,8 @@ export function MessageList(props: MessageListProps) {
                         return rid && !lastAssistantByRun().has(rid) ? receiptLink(rid) : undefined;
                       })()}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
-                      notices={turnNoticesFor(id)}
+                      leadingNotices={turnLeadingNoticesFor(id)}
+                      notices={turnTailNoticesFor(id)}
                       truncation={lastTurnInput() === id && !!lastTruncation() && inputRunIds().get(id) === lastTruncation()?.runId ? lastTruncation() : null}
                       onContinue={!props.session?.activeRunId && lastTurnInput() === id ? props.onContinue : undefined}
                       continueBusy={props.continueBusy}
@@ -857,7 +861,7 @@ export function TruncatedNotice(props: { reason: string; onContinue?: () => void
   </div>;
 }
 
-function TurnBody(props: { notices?: string[]; truncation?: import("./truncationCore.ts").TruncationInfo | null; onContinue?: () => void; continueBusy?: boolean; events: DurableEvent[]; pending?: import("./turnCore.ts").TurnFlowOptions["pending"]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { leadingNotices?: string[]; notices?: string[]; truncation?: import("./truncationCore.ts").TruncationInfo | null; onContinue?: () => void; continueBusy?: boolean; events: DurableEvent[]; pending?: import("./turnCore.ts").TurnFlowOptions["pending"]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
@@ -945,6 +949,14 @@ function TurnBody(props: { notices?: string[]; truncation?: import("./truncation
   return (
     <>
       <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
+      <For each={props.leadingNotices ?? []}>
+        {(message) => (
+          <div class="inline-alert" role="alert">
+            <Icon name="alert" size={15} />
+            <div>{zhOnly(explainError(message))}<details class="raw"><summary>原始信息</summary><pre>{message}</pre></details></div>
+          </div>
+        )}
+      </For>
       <Show when={parts()} fallback={<>
         <For each={events().filter(isWindowSwitch)}>{(e) => <WindowSwitchCard detail={windowSwitchDetail(e, events())} />}</For>
         <ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} settle={(tool) => settledTool(tool, !!props.idle || !!props.runEnded?.(String(tool.call_id ?? "")), !!props.inBackground?.(String(tool.call_id ?? "")))} />

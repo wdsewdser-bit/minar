@@ -176,6 +176,26 @@ test("failed turn notice renders inline once and skips duplicate when failure me
   assert.ok(withoutFailureMsg.indexOf("提问") < withoutFailureMsg.indexOf(reason));
 });
 
+test("non-terminal turn warnings render above turn-flow while terminal failures render below", () => {
+  const events: DurableEvent[] = [
+    ev(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "开始长任务" }, ""),
+    ev(2, "run.started", { input_ids: ["i1"] }, "r1"),
+    ev(3, "provider.warning", { code: "QUOTA_HIGH", message: "订阅额度提醒：5 小时额度已用 90%" }, "r1"),
+    ev(4, "message.part", { message_id: "a1", kind: "text", text: "正在持续输出正文内容" }, "r1"),
+    ev(5, "run.finished", { status: "failed", reason: "upstream timeout at end" }, "r1"),
+  ];
+  const html = renderToString(() => ReplayTimeline({
+    session: session(events, [
+      { message_id: "u1", role: "user", text: "开始长任务", created_at_ms: 100 },
+    ]),
+  }));
+  const iWarn = html.indexOf("订阅额度提醒：5 小时额度已用 90%");
+  const iFlow = html.indexOf("正在持续输出正文内容");
+  const iFail = html.indexOf("upstream timeout at end");
+  assert.ok(iWarn >= 0 && iFlow > iWarn, "non-terminal warning should stay above turn-flow instead of hanging at bottom");
+  assert.ok(iFail > iFlow, "terminal run failure should render after turn-flow");
+});
+
 // ---- 3. 返回键关弹层 / Back closes modals
 function fakeHistory() {
   const entries: unknown[] = [{ minarPanel: { token: "p", stack: [{ kind: "ledger" }] } }];

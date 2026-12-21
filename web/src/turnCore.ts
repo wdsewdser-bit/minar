@@ -94,6 +94,10 @@ export interface SessionTimelineProjection {
   partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
   /** 按回合锚点归属的后端告警，随各自回合展示而非堆在历史最顶部 / Backend notices grouped by turn anchor. */
   noticesByAnchor: Map<string, string[]>;
+  /** 非终态回合告警（展示在 turn-flow 上方，不随工具输出一直挂在底部）/ Non-terminal turn notices shown above turn-flow. */
+  leadingNoticesByAnchor: Map<string, string[]>;
+  /** 终态回合失败告警（run.finished 失败等，展示在 turn-flow 末尾）/ Terminal turn failure notices shown after turn-flow. */
+  tailNoticesByAnchor: Map<string, string[]>;
   /** 尚未归属到任何回合的会话级告警 / Session-level notices not tied to any loaded turn. */
   orphanNotices: string[];
   /** 当前待触发的自动换窗提醒（发送消息或取消后自动消失）/ Active auto-handoff countdown notice. */
@@ -140,6 +144,8 @@ function createProjectionAcc(): ProjectionAcc {
     partMessageIds: new Set(),
     partOffsets: new Map(),
     noticesByAnchor: new Map(),
+    leadingNoticesByAnchor: new Map(),
+    tailNoticesByAnchor: new Map(),
     orphanNotices: [],
     pendingAutoHandoffNotice: null,
     lastSeq: "0",
@@ -313,6 +319,10 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       const list = st.noticesByAnchor.get(noticeAnchor);
       if (!list) st.noticesByAnchor.set(noticeAnchor, [notice]);
       else if (!list.includes(notice)) list.push(notice);
+      const bucket = e.type === "run.finished" ? st.tailNoticesByAnchor : st.leadingNoticesByAnchor;
+      const bucketList = bucket.get(noticeAnchor);
+      if (!bucketList) bucket.set(noticeAnchor, [notice]);
+      else if (!bucketList.includes(notice)) bucketList.push(notice);
     } else if (!st.orphanNotices.includes(notice)) {
       st.orphanNotices.push(notice);
       if (st.orphanNotices.length > NOTICE_LIMIT) st.orphanNotices.splice(0, st.orphanNotices.length - NOTICE_LIMIT);
@@ -427,6 +437,8 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     partMessageIds: st.partMessageIds,
     partOffsets: st.partOffsets,
     noticesByAnchor: st.noticesByAnchor,
+    leadingNoticesByAnchor: st.leadingNoticesByAnchor,
+    tailNoticesByAnchor: st.tailNoticesByAnchor,
     orphanNotices: st.orphanNotices,
     pendingAutoHandoffNotice: st.pendingAutoHandoffNotice,
   };
