@@ -74,6 +74,7 @@ export interface UsageResult {
   ttl_ms?: number | null;
   cache_ttl_secs?: number | null;
   turn_running?: boolean;
+  active_turn_usage?: TurnUsageSummary | null;
 }
 export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
 export interface AutoMakefunSettings {

@@ -230,29 +230,105 @@ function parseUnifiedDiffLines(diffText: string): { add: number; del: number; li
  * Extract file change summaries directly from session timeline events (file.changed / tool.state)
  * so the Workbench Diff tab always displays real modified files & diffs even without extra RPCs.
  */
+function parseRunCodeAppliedChanges(d: Record<string, unknown>): Record<string, unknown>[] {
+  const out = d.output;
+  if (out && typeof out === "object" && !Array.isArray(out)) {
+    const ac = (out as Record<string, unknown>).applied_changes;
+    if (Array.isArray(ac)) return ac.filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
+  }
+  const display = d.display && typeof d.display === "object" ? (d.display as Record<string, unknown>) : null;
+  const candidates = [
+    typeof out === "string" ? out : "",
+    typeof display?.body === "string" ? display.body : "",
+  ];
+  for (const raw of candidates) {
+    if (!raw || !raw.includes("applied_changes")) continue;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (Array.isArray(parsed?.applied_changes)) {
+        return parsed.applied_changes.filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
+      }
+    } catch {
+      // Truncated/non-JSON output; ignore.
+    }
+  }
+  return [];
+}
+
+function normalizeChangePath(raw: string): string {
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  return trimmed.startsWith("repo/") ? trimmed.slice(5) : trimmed;
+}
+
 export function extractDiffFilesFromEvents(events: readonly DurableEvent[]): DiffFileSummary[] {
   const byPath = new Map<string, DiffFileSummary>();
+  const seenDiffChangeIds = new Set<string>();
   for (const ev of events) {
     const d = (ev.data ?? {}) as Record<string, unknown>;
-    if (ev.type === "file.changed" || ev.type === "file_change.recorded") {
-      const path = String(d.path_display ?? d.path ?? "").trim();
+    if (ev.type === "file.changed" || ev.type === "file_change.recorded" || ev.type === "file.change") {
+      if (ev.type === "file.change" && d.phase !== "applied") continue;
+      const rawPath = String(d.path_display ?? d.path ?? d.path_key ?? "").trim();
+      const path = ev.type === "file.change" ? normalizeChangePath(rawPath) : rawPath;
       if (!path) continue;
+      const changeId = typeof d.change_id === "string" ? d.change_id : "";
       const diffText = typeof d.diff === "string" ? d.diff : typeof d.unified_diff === "string" ? d.unified_diff : "";
+      const hasDiff = !!diffText || Number(d.lines_added ?? 0) > 0 || Number(d.lines_removed ?? 0) > 0;
+      if (changeId && hasDiff) {
+        if (seenDiffChangeIds.has(changeId)) continue;
+        seenDiffChangeIds.add(changeId);
+      }
       const parsed = diffText ? parseUnifiedDiffLines(diffText) : { add: Number(d.lines_added ?? 0) || 0, del: Number(d.lines_removed ?? 0) || 0, lines: [] };
       const rev = typeof d.after_blake3 === "string" ? d.after_blake3.slice(0, 8) : typeof d.rev_short === "string" ? d.rev_short : undefined;
       const prev = byPath.get(path);
+      const status: DiffFileSummary["status"] =
+        d.deleted || (d.after_blake3 === null && !!d.before_blake3) ? "deleted"
+        : d.created || (ev.type === "file.change" && d.before_blake3 === null && !!d.after_blake3) ? "added"
+        : prev?.status ?? "modified";
       byPath.set(path, {
         path,
         add: (prev?.add ?? 0) + parsed.add,
         del: (prev?.del ?? 0) + parsed.del,
         rev: rev ?? prev?.rev,
-        status: d.deleted ? "deleted" : d.created ? "added" : "modified",
+        status,
         lines: parsed.lines.length > 0 ? parsed.lines : (prev?.lines ?? []),
       });
       continue;
     }
     if (ev.type === "tool.state" && (d.state === "completed" || d.state === "succeeded")) {
       const name = String(d.name ?? "");
+      if (name === "run_code") {
+        const changes = parseRunCodeAppliedChanges(d);
+        for (const ch of changes) {
+          const path = normalizeChangePath(String(ch.path ?? ch.path_display ?? ch.path_key ?? ""));
+          if (!path) continue;
+          const changeId = typeof ch.change_id === "string" ? ch.change_id : "";
+          if (changeId && seenDiffChangeIds.has(changeId)) continue;
+          if (changeId) seenDiffChangeIds.add(changeId);
+          const diffText = typeof ch.unified_diff === "string" ? ch.unified_diff : typeof ch.diff === "string" ? ch.diff : "";
+          const parsed = diffText
+            ? parseUnifiedDiffLines(diffText)
+            : { add: Number(ch.lines_added ?? 0) || 0, del: Number(ch.lines_removed ?? 0) || 0, lines: [] };
+          const rev =
+            typeof ch.after_rev_short === "string" ? ch.after_rev_short
+            : typeof ch.after_blake3 === "string" ? ch.after_blake3.slice(0, 8)
+            : undefined;
+          const op = String(ch.operation ?? "");
+          const prev = byPath.get(path);
+          const status: DiffFileSummary["status"] =
+            op === "delete" ? "deleted"
+            : op === "create" || op === "add" ? (prev && prev.status !== "added" ? "modified" : "added")
+            : prev?.status ?? "modified";
+          byPath.set(path, {
+            path,
+            add: (prev?.add ?? 0) + parsed.add,
+            del: (prev?.del ?? 0) + parsed.del,
+            rev: rev ?? prev?.rev,
+            status,
+            lines: parsed.lines.length > 0 ? parsed.lines : (prev?.lines ?? []),
+          });
+        }
+        continue;
+      }
       if (!["edit", "write", "delete", "fs.edit", "fs.write", "apply_patch"].includes(name)) continue;
       const args = (d.arguments ?? d.input ?? {}) as Record<string, unknown>;
       const path = String(args.path ?? args.file_path ?? d.path ?? "").trim();

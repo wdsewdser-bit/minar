@@ -12,9 +12,10 @@ import type {
   SessionView,
   TierBindingTarget,
   TurnQuotaReadings,
+  TurnUsageSummary,
   UsageResult,
 } from "../types.ts";
-import { selectContextUsage } from "../turnCore.ts";
+import { parseTurnUsage, selectContextUsage } from "../turnCore.ts";
 import { resolvePromptCacheState, type PromptCacheState } from "../usageCore.ts";
 import { visibleClock, visibleTimer } from "../visibility.ts";
 import { supportsRpcMethod } from "../workbenchRpc.ts";
@@ -50,6 +51,7 @@ export function useUsagePolling(opts: {
   const [serverCacheMeta, setServerCacheMeta] = createSignal<ServerCacheMeta>(EMPTY_CACHE_META);
   const [currentProvider, setCurrentProvider] = createSignal<CurrentProvider | null>(null);
   const [usageContext, setUsageContext] = createSignal<{ usage: ContextUsage; revision?: string } | null>(null);
+  const [activeTurnUsage, setActiveTurnUsage] = createSignal<TurnUsageSummary | null>(null);
   const [turnQuotaBySession, setTurnQuotaBySession] = createSignal<Record<string, TurnQuotaReadings>>({});
   const [lastStreamActivityBySession, setLastStreamActivityBySession] = createSignal<Record<string, number>>({});
   const [systemHealth, setSystemHealth] = createSignal<SystemHealthInfo | null>(null);
@@ -95,6 +97,7 @@ export function useUsagePolling(opts: {
     });
     setCurrentProvider(res.current_provider ?? null);
     setUsageContext(res.context_usage ? { usage: res.context_usage, revision: res.context_usage_view_revision } : null);
+    setActiveTurnUsage(res.active_turn_usage ? parseTurnUsage({ usage: res.active_turn_usage }) : null);
     const quota = res.turn_quota;
     if (quota && Object.keys(quota.readings).length) {
       setTurnQuotaBySession((prev) => ({
@@ -171,7 +174,8 @@ export function useUsagePolling(opts: {
     onCleanup(visibleClock(() => setNowMs(Date.now()), 1000));
     onCleanup(visibleClock(() => setSidebarNowMs(Date.now()), 30_000));
     const timer = visibleTimer(() => {
-      if (opts.client.isConnected && (usageRefreshPending() || Date.now() - lastUsagePoll > 15_000) && !usageBusy) {
+      const pollIntervalMs = opts.running() ? 3_000 : 15_000;
+      if (opts.client.isConnected && (usageRefreshPending() || Date.now() - lastUsagePoll > pollIntervalMs) && !usageBusy) {
         usageBusy = true;
         lastUsagePoll = Date.now();
         const usageSession = opts.state().activeSessionId;
@@ -215,8 +219,20 @@ export function useUsagePolling(opts: {
       setServerCacheMeta(EMPTY_CACHE_META);
       setCurrentProvider(null);
       setUsageContext(null);
+      setActiveTurnUsage(null);
       setUsageRefreshPending(true);
       opts.dispatch({ type: "usage.updated", cacheTtlRemainingMs: null, observedAtMs: Date.now() });
+    }
+  });
+
+  // Trigger an immediate refresh when live context.usage advances or running state changes.
+  let lastLiveUsageKey = "";
+  createEffect(() => {
+    const s = opts.activeSession();
+    const key = s ? `${s.session_id}:${s.contextUsageSeq ?? ""}:${opts.running() ? 1 : 0}` : "";
+    if (key !== lastLiveUsageKey) {
+      lastLiveUsageKey = key;
+      if (s && opts.ready()) setUsageRefreshPending(true);
     }
   });
 
@@ -292,6 +308,7 @@ export function useUsagePolling(opts: {
     currentProvider,
     usageContext,
     contextUsage,
+    activeTurnUsage,
     turnQuotaBySession,
     systemHealth,
     hasSystemHealth,

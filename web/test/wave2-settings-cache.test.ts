@@ -256,6 +256,7 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
       cache_read_tokens: 447_000,
       cache_hit_rate: 0.94,
     },
+    isLiveRunUsage: true,
     cacheMs: 0,
     cacheState,
     cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
@@ -299,6 +300,8 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
   assert.ok(!inspectorHtml.includes("缓存已过期"), "Context Inspector must NEVER show 缓存已过期 during active turn");
   assert.ok(inspectorHtml.includes("59:42 · 回合维持中"), "Context Inspector must show live countdown + 回合维持中");
   assert.ok(inspectorHtml.includes("70% 软提醒 · 88% 自动换窗"), "Context Inspector reflects configurable handoff thresholds");
+  assert.ok(inspectorHtml.includes("当前回合用量（实时）"), "Context Inspector marks in-flight turn usage as real-time");
+  assert.ok(inspectorHtml.includes("KV-Cache 命中率 94%（实时）"), "Context Inspector marks live KV-Cache hit rate as real-time");
   assert.ok(inspectorHtml.includes("宿主运行与磁盘健康"));
   assert.ok(inspectorHtml.includes("v35"));
   assert.ok(inspectorHtml.includes("热更新就绪"));

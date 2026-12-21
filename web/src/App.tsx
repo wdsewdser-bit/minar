@@ -963,7 +963,9 @@ export function App() {
   const effortAutoMode = () => !!bootstrap.autoConfig()?.auto_tier && (bootstrap.autoConfig()?.auto_tier_mode ?? "effort") === "effort";
   const targetInvalid = () => usage.currentProvider()?.selection_status === "provider_deleted" || sessionCrud.currentTarget().selection_status === "provider_deleted";
   const currentWindow = createMemo(() => getSessionTimelineProjection(activeEvents()).window);
-  const lastRunUsage = createMemo(() => { let last: TurnUsageSummary | undefined; for (const u of getSessionTimelineProjection(activeEvents()).turnUsages.values()) last = u; return last; });
+  const completedRunUsage = createMemo(() => { let last: TurnUsageSummary | undefined; for (const u of getSessionTimelineProjection(activeEvents()).turnUsages.values()) last = u; return last; });
+  const liveActiveTurnUsage = createMemo(() => (running() ? usage.activeTurnUsage() ?? undefined : undefined));
+  const lastRunUsage = createMemo(() => liveActiveTurnUsage() ?? completedRunUsage());
 
   const pillProps = () => ({
     target: sessionCrud.currentTarget(),
@@ -1582,6 +1584,7 @@ export function App() {
                 contextUsage={usage.contextUsage() ?? null}
                 currentWindow={currentWindow()}
                 lastRunUsage={lastRunUsage()}
+                isLiveRunUsage={!!liveActiveTurnUsage()}
                 cacheMs={usage.promptCacheState().remainingMs}
                 cacheState={usage.promptCacheState()}
                 cacheKeepalive={usage.cacheKeepalive()}

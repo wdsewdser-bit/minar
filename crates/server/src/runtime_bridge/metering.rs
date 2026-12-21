@@ -17,6 +17,7 @@ struct LiveCacheDbSnapshot {
     meta_record: Option<String>,
     active_run: Option<(String, i64)>,
     active_run_activity_ms: Option<i64>,
+    active_run_usage: Option<harness_types::TurnUsageSummary>,
     keepalive_hit_ms: Option<i64>,
 }
 
@@ -233,6 +234,10 @@ impl RuntimeService {
                 None
             };
 
+            let active_run_usage = active_run
+                .as_ref()
+                .and_then(|(run_id, _)| harness_store::metering::summarize_run_usage(c, run_id).ok().flatten());
+
             let keepalive_hit_ms: Option<i64> = c
                 .query_row(
                     "SELECT MAX(e.at_ms) FROM event e
@@ -256,6 +261,7 @@ impl RuntimeService {
                 meta_record,
                 active_run,
                 active_run_activity_ms,
+                active_run_usage,
                 keepalive_hit_ms,
             })
         })?)
@@ -408,6 +414,9 @@ impl RuntimeService {
             result["cache_expires_at_ms"] = json!(resolved.expires_at_ms);
             result["turn_running"] = json!(resolved.turn_running);
             result["cache_status"] = json!(resolved.cache_status);
+            if let Some(active_usage) = db_snap.active_run_usage {
+                result["active_turn_usage"] = json!(active_usage);
+            }
             if let Some(backend) = resolved.cache_backend {
                 result["cache_backend"] = json!(backend);
             }
@@ -687,6 +696,20 @@ mod active_cache_tests {
             None,
             fresh_ms,
         );
+        // Seed a live reported main-request usage row for the in-progress run -> usage.get exposes active_turn_usage!
+        let rid_u = run_id.clone();
+        f.service
+            .store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,input_uncached,cache_write_5m,cache_write_1h,cache_read,output_total,reasoning_output_subset,native_json,cost_policy_json,finalized_at_ms,purpose,provider_id,model_id,cache_write_total,cache_write_30m,cache_write_12h)
+                     VALUES('u-live-1',?1,'req-live-1','test:default','reported',1000,500,0,9000,300,0,'{}','{}',?2,'main','test','one',500,0,0)",
+                    (&rid_u, fresh_ms),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
         let live_after = f.service.usage_get(json!({"session_id": sid})).unwrap();
         assert_eq!(live_after["turn_running"], true);
         assert_eq!(live_after["cache_status"], "active_turn");
@@ -695,6 +718,10 @@ mod active_cache_tests {
         assert!(rem > 250_000 && rem <= 300_000, "expected fresh remaining_ms, got {rem}");
         assert_eq!(live_after["cache_remaining_ms"], live_after["cache_ttl_remaining_ms"]);
         assert_eq!(live_after["cache_keepalive"]["remaining_ms"], live_after["cache_ttl_remaining_ms"]);
+        assert_eq!(live_after["active_turn_usage"]["input_tokens"], json!(10_500));
+        assert_eq!(live_after["active_turn_usage"]["cache_read_tokens"], json!(9_000));
+        assert_eq!(live_after["active_turn_usage"]["cache_write_tokens"], json!(500));
+        assert_eq!(live_after["active_turn_usage"]["output_tokens"], json!(300));
 
         gate.notify_one();
         f.finalized(&sid).await;

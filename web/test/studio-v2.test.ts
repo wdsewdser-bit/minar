@@ -386,6 +386,58 @@ test("workbenchRpc capability checks and local fallback projections work cleanly
   assert.equal(autos[0].concurrency_limit, 3);
 });
 
+test("extractDiffFilesFromEvents parses live file.change and run_code applied_changes without double counting", () => {
+  const events: DurableEvent[] = [
+    makeEvent("1", "1", "file.change", {
+      phase: "planned",
+      change_id: "chg-1",
+      path_key: "repo/src/sky.wgsl",
+    }),
+    makeEvent("2", "2", "file.change", {
+      phase: "applied",
+      change_id: "chg-1",
+      path_key: "repo/src/sky.wgsl",
+      before_blake3: null,
+      after_blake3: "a53dd0c19c6ccb9d59ad5dd6babbd3d0",
+    }),
+    makeEvent("3", "3", "tool.state", {
+      name: "run_code",
+      state: "completed",
+      display: {
+        body: JSON.stringify({
+          applied_changes: [
+            {
+              change_id: "chg-1",
+              path: "src/sky.wgsl",
+              operation: "create",
+              after_rev_short: "a53dd0c1",
+              unified_diff: "--- a/src/sky.wgsl\n+++ b/src/sky.wgsl\n@@ -0,0 +1,2 @@\n+line1\n+line2",
+            },
+            {
+              change_id: "chg-2",
+              path: "src/main.ts",
+              operation: "replace",
+              after_rev_short: "beef1234",
+              unified_diff: "@@ -4,2 +4,2 @@\n-old();\n+new();",
+            },
+          ],
+        }),
+      },
+    }),
+  ];
+  const diffs = extractDiffFilesFromEvents(events);
+  assert.equal(diffs.length, 2);
+  assert.equal(diffs[0].path, "src/sky.wgsl");
+  assert.equal(diffs[0].status, "added");
+  assert.equal(diffs[0].rev, "a53dd0c1");
+  assert.equal(diffs[0].add, 2);
+  assert.equal(diffs[0].del, 0);
+  assert.equal(diffs[1].path, "src/main.ts");
+  assert.equal(diffs[1].rev, "beef1234");
+  assert.equal(diffs[1].add, 1);
+  assert.equal(diffs[1].del, 1);
+});
+
 test("FEATURE_FLAGS_META exposes enable_subagents", () => {
   assert.ok(
     FEATURE_FLAGS_META.some((f) => f.key === "enable_subagents"),

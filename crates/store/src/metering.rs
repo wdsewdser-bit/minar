@@ -606,6 +606,13 @@ pub fn summarize_run_usage_in_tx(
     tx: &Transaction<'_>,
     run_id: &str,
 ) -> Result<Option<harness_types::TurnUsageSummary>, StoreError> {
+    summarize_run_usage(tx, run_id)
+}
+
+pub fn summarize_run_usage(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+) -> Result<Option<harness_types::TurnUsageSummary>, StoreError> {
     let (reported_rows, uncached, output, cache_read, known_write_rows, cache_write): (
         i64,
         i64,
@@ -613,7 +620,7 @@ pub fn summarize_run_usage_in_tx(
         i64,
         i64,
         i64,
-    ) = tx.query_row(
+    ) = conn.query_row(
         "SELECT
             COUNT(*),
             COALESCE(SUM(input_uncached), 0),

@@ -29,6 +29,7 @@ export interface WorkbenchInspectorProps {
   contextUsage: ContextUsage | null;
   currentWindow: SessionWindow;
   lastRunUsage?: TurnUsageSummary;
+  isLiveRunUsage?: boolean;
   cacheMs: number | null;
   cacheState?: PromptCacheState | null;
   cacheKeepalive?: CacheKeepaliveStatus | null;
@@ -354,7 +355,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                     <Show when={props.lastRunUsage}>
                       {(u) => (
                         <div class="ok-text">
-                          KV-Cache 命中率 {Math.round(u().cache_hit_rate * 1000) / 10}%
+                          KV-Cache 命中率 {Math.round(u().cache_hit_rate * 1000) / 10}%{props.isLiveRunUsage ? "（实时）" : ""}
                         </div>
                       )}
                     </Show>
@@ -414,7 +415,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                 <Show when={lastUsageFmt()}>
                   {(fmt) => (
                     <div class="kv-row">
-                      <span class="k">最近回合用量</span>
+                      <span class="k">{props.isLiveRunUsage ? "当前回合用量（实时）" : "最近回合用量"}</span>
                       <span class="v mono" style={{ "font-size": "11.5px" }}>{fmt().text}</span>
                     </div>
                   )}
