@@ -162,7 +162,7 @@ pub(super) async fn collect_step(
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
             Some(Ok(ModelEvent::ReasoningDelta { text: chunk })) => reasoning_text.push_str(&chunk),
             Some(Ok(ModelEvent::NativeItemCaptured { item })) => {
-                if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
+                if matches!(item.backend.as_str(), "claude-bridge" | "native-keeper") && item.kind == "keeper_fence" {
                     let Some(deploy_id) = item.payload["deploy_id"].as_u64() else {
                         return Err(ProviderError::Protocol { message: "keeper fence lacks a deployment id".into() }.into());
                     };

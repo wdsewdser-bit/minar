@@ -4,6 +4,7 @@ mod backup_verify;
 mod build_identity;
 mod hot;
 mod hot_bridge;
+mod hot_http;
 mod hot_ipc;
 mod hot_managed;
 mod hot_process;
@@ -198,6 +199,8 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     let registry = cfg.build_registry_for_data(server.dispatcher.clone(), Some(data));
     if let Some(endpoint) = keeper_ipc {
         registry.set_keeper_processes(Arc::new(hot_process::ProcessClient(endpoint.clone())))?;
+        registry.set_keeper_http(Arc::new(hot_http::HttpClient(endpoint.clone())));
+        registry.set_keeper_agy_gateway(Arc::new(hot_http::AgyGatewayClient(endpoint.clone())));
         if managed.is_some(){
             registry.allow_background_breakaway();
             let address=endpoint.clone();

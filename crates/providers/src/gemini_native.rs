@@ -253,9 +253,9 @@ impl RequestProvider for GeminiNativeProvider {
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
-        let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
+        let http_timeouts = self.config.http_timeouts;
+        let idle_timeout = http_timeouts.stream_idle_timeout;
         let model_id = normalize_gemini_model_id(&request.model_id);
-        let url = resolve_gemini_stream_endpoint(&self.config.base_url, &model_id);
         let api_key = self
             .config
             .api_key
@@ -280,14 +280,35 @@ impl RequestProvider for GeminiNativeProvider {
         let agy_accounts = self.agy_accounts.clone();
 
         Box::pin(async move {
-            if let Some(sidecar) = sidecar {
-                sidecar.ensure_ready(&base_url, &cancel).await?;
-            }
+            let (resolved_base_url, agy_gen_id) = if let Some(sidecar) = sidecar {
+                sidecar.ensure_ready_resolved(&base_url, &cancel).await?
+            } else {
+                (base_url, None)
+            };
+            let url = resolve_gemini_stream_endpoint(&resolved_base_url, &model_id);
             let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
             if let Some(key) = api_key {
                 headers.push(("x-goog-api-key".to_owned(), key));
             }
             let base_spec = HttpRequestSpec { url, headers, body };
+            if let Some(mut ctx) = crate::keeper_http::current_native_stream_context() {
+                ctx.agy_gen_id = agy_gen_id;
+                return crate::keeper_http::open_keeper_model_stream_with_agy_accounts(
+                    ctx,
+                    base_spec,
+                    http_timeouts,
+                    idle_timeout,
+                    retry_policy,
+                    MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL,
+                    crate::keeper_http::NativeDecoderSpec::GeminiNative {
+                        quota_bucket_id: bucket.0,
+                    },
+                    agy_accounts,
+                    crate::stream::current_retry_observer(),
+                    cancel,
+                )
+                .await;
+            }
             let opener_transport = Arc::clone(&transport);
             let opener_policy = retry_policy.clone();
             let opener_accounts = agy_accounts.clone();

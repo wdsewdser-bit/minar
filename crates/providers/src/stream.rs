@@ -360,7 +360,7 @@ pub struct HttpRequestSpec {
 }
 
 impl HttpRequestSpec {
-    fn credentials(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn credentials(&self) -> impl Iterator<Item = &str> {
         self.headers.iter().filter(|(name, _)| is_sensitive_header(name))
             .map(|(_, value)| value.strip_prefix("Bearer ").unwrap_or(value))
             .filter(|value| !value.is_empty())
@@ -630,7 +630,7 @@ pub enum HttpTransportError {
 }
 
 impl HttpTransportError {
-    fn into_retry_parts(self) -> (ProviderError, bool, Option<u64>) {
+    pub(crate) fn into_retry_parts(self) -> (ProviderError, bool, Option<u64>) {
         match self {
             Self::Status(failure) => classify_http_failure(failure),
             Self::Transport { message, retryable } => (

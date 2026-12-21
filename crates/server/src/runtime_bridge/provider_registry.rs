@@ -56,6 +56,10 @@ impl ProviderRegistry {
             ),
             agy_gateway: Mutex::new(None),
             agy_gateway_sidecar: None,
+            keeper_http: Mutex::new(None),
+            native_stream_tracker: Arc::new(
+                harness_providers::keeper_http::NativeStreamTracker::new(),
+            ),
             claude_bridge: Mutex::new(None),
             claude_channel_write: Mutex::new(()),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
@@ -78,6 +82,28 @@ impl ProviderRegistry {
     pub fn with_agy_gateway_autostart(mut self) -> Self {
         self.agy_gateway_sidecar = Some(Arc::new(Default::default()));
         self
+    }
+
+    pub fn set_keeper_http(
+        &self,
+        client: Arc<dyn harness_providers::keeper_http::KeeperHttpClient>,
+    ) {
+        *self.keeper_http.lock().expect("keeper_http") = Some(client);
+    }
+
+    pub fn keeper_http(
+        &self,
+    ) -> Option<Arc<dyn harness_providers::keeper_http::KeeperHttpClient>> {
+        self.keeper_http.lock().expect("keeper_http").clone()
+    }
+
+    pub fn set_keeper_agy_gateway(
+        &self,
+        client: Arc<dyn harness_providers::keeper_http::KeeperAgyGatewayClient>,
+    ) {
+        if let Some(sidecar) = &self.agy_gateway_sidecar {
+            sidecar.set_keeper_client(client);
+        }
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn harness_types::Clock>) -> Self {

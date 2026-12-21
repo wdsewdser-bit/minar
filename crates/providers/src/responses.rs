@@ -220,7 +220,8 @@ impl RequestProvider for ResponsesProvider {
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
-        let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
+        let http_timeouts = self.config.http_timeouts;
+        let idle_timeout = http_timeouts.stream_idle_timeout;
         let url = resolve_v1_endpoint(&self.config.base_url, "responses");
         let read_openai_cache_writes = crate::direct_usage_billing_profile("responses", &self.config.base_url)
             == harness_types::UsageBillingProfile::OpenAiApi;
@@ -256,6 +257,23 @@ impl RequestProvider for ResponsesProvider {
                 ],
                 body,
             };
+            if let Some(ctx) = crate::keeper_http::current_native_stream_context() {
+                return crate::keeper_http::open_keeper_model_stream(
+                    ctx,
+                    spec,
+                    http_timeouts,
+                    idle_timeout,
+                    retry_policy,
+                    crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL,
+                    crate::keeper_http::NativeDecoderSpec::Responses {
+                        quota_bucket_id: bucket.0,
+                        read_openai_cache_writes,
+                    },
+                    crate::stream::current_retry_observer(),
+                    cancel,
+                )
+                .await;
+            }
             open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move |signal| {
                 let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
                 decoder.retry_signal = signal;
@@ -592,7 +610,7 @@ pub struct ResponsesStreamDecoder {
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,
     // The subscription adapter and compatible relays are not the direct pricing protocol.
-    read_openai_cache_writes: bool,
+    pub(crate) read_openai_cache_writes: bool,
 }
 
 impl ResponsesStreamDecoder {

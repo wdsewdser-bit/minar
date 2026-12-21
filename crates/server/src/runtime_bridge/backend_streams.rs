@@ -15,7 +15,9 @@ impl Stream for LiveBridgeStream {
         }
         if let Poll::Ready(Some(Ok(mut event))) = poll {
             if let ModelEvent::NativeItemCaptured { item } = &mut event {
-                if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
+                if matches!(item.backend.as_str(), "claude-bridge" | "native-keeper")
+                    && item.kind == "keeper_fence"
+                {
                     // A failed commit invalidates this cut, never the running turn.
                     self.flush_parts();
                     if !self.hot_durable {

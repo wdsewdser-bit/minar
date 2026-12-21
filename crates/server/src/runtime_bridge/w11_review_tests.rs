@@ -2657,7 +2657,8 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
  let captured_clone = Arc::clone(&captured_reqs);
 
  let server_task = tokio::spawn(async move {
-  for idx in 0..3usize {
+  // Turn 2 makes 2 requests (step 1 + step 2); Turn 3 gets 502 AGY_NO_REQUEST and retries max_retries=2 times (3 requests).
+  for idx in 0..5usize {
    let (mut sock, _) = listener.accept().await.unwrap();
    let mut buf = Vec::new();
    let mut tmp = [0u8; 4096];

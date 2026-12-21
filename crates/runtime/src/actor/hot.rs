@@ -177,6 +177,9 @@ impl ActorHandoff {
     pub fn is_native_boundary(&self) -> bool {
         matches!(self.step, HandoffStep::BeforeNextStep { .. } | HandoffStep::PersistentBoundary { .. })
     }
+    pub fn is_native_stream_fence(&self) -> bool {
+        matches!(self.step, HandoffStep::Claude(_)) && self.backend.get("native").is_some()
+    }
     pub fn mark_hot_persistent(&mut self) {
         if let HandoffStep::BeforeNextStep { previous_step } = &self.step {
             self.step = HandoffStep::PersistentBoundary { persistent_previous_step: previous_step.clone() };
@@ -565,9 +568,15 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 let _ = reply.send(Ok(run));
             }
             HotCommand::NativeParked(id, reply) => {
-                let parked = self.active_turn.as_ref().filter(|t| {
-                    t.native_arm == Some(id) && matches!(t.phase, InFlightPhase::BeforeNextStep(_))
-                }).map(|t| t.run_id.clone());
+                let parked = self
+                    .active_turn
+                    .as_ref()
+                    .filter(|t| {
+                        (t.native_arm == Some(id)
+                            && matches!(t.phase, InFlightPhase::BeforeNextStep(_)))
+                            || t.fence.snapshot(id).is_some()
+                    })
+                    .map(|t| t.run_id.clone());
                 let _ = reply.send(Ok(parked));
             }
             HotCommand::Release(id, verdict, reply) => {
@@ -580,9 +589,8 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                         {
                             self.before_next_step(&mut turn);
                         }
-                    } else {
-                        turn.fence.finish(id, Disposition::Resume);
                     }
+                    turn.fence.finish(id, Disposition::Resume);
                     self.active_turn = Some(turn);
                 }
                 let _ = reply.send(Ok(()));

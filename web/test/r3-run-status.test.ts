@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createInitialState,reduceState,backendNotices,runPhaseLabel} from "../src/stateCore.ts";import {runActivity} from "../src/runStatusCore.ts";import {explainError} from "../src/providerCore.ts";
+import test from "node:test";import assert from "node:assert/strict";import {createInitialState,reduceState,backendNotices,latestLiveBlockSeq,runPhaseLabel} from "../src/stateCore.ts";import {runActivity} from "../src/runStatusCore.ts";import {explainError} from "../src/providerCore.ts";
 const ev=(seq:number,type:string,data:any)=>({event_id:"e"+seq,stream_id:"s",seq:String(seq),gseq:String(seq),event_version:1,at_ms:seq,type,data,run_id:"r"});
 for (const late of [false, true]) test("only the last reply shows the run failure; out of order " + late, () => {
   let s = createInitialState();
@@ -26,8 +26,9 @@ test("only the user's message is marked failed when no reply was delivered", () 
   assert.deepEqual(s.sessions.s.messages.filter(m => m.status === "failed" || m.status === "partial" || m.failureReason).map(m => [m.message_id, m.status, m.failureReason]), [["u", "failed", reason]]);
 });
 test("queued and failed borrowed turn reasons remain visible",()=>{const events=[ev(1,"provider.warning",{code:"SLUMP_GUARD_QUEUED",message:"下一完整回合"}),ev(2,"provider.warning",{code:"SLUMP_GUARD_FALLBACK",message:"恢复原档，原因"})];assert.deepEqual(backendNotices(events),["下一完整回合","恢复原档，原因"]);});
-test("provider retry phase is visible mid-turn, excluded from alert banner, and clears on new output", () => {
+test("provider retry phase is visible mid-turn, excluded from alert banner, and clears on live or durable output", () => {
   const retryMsg = "上游响应超时，正在重试（第 1/2 次） / Retrying (1/2)";
+  const retry2Msg = "上游响应超时，正在重试（第 2/2 次） / Retrying (2/2)";
   const events = [
     ev(1, "run.started", {}),
     ev(2, "message.part", { kind: "reasoning", text: "step1" }),
@@ -36,7 +37,29 @@ test("provider retry phase is visible mid-turn, excluded from alert banner, and 
   ];
   assert.deepEqual(backendNotices(events), []);
   assert.equal(runPhaseLabel(events, "r", true), retryMsg);
+  assert.equal(runPhaseLabel(events, "r", true, "3"), retryMsg);
   assert.equal(runActivity(events, "r").lastOutputAtMs, 3);
+
+  // Live streaming delta arriving after PROVIDER_RETRYING immediately clears the retry pill
+  let s = createInitialState();
+  for (const event of events) s = reduceState(s, { type: "event.received", event });
+  // Stale live block from before retry (simulate by emitting delta at earlier seq first)
+  let sBefore = createInitialState();
+  for (const event of events.slice(0, 3)) sBefore = reduceState(sBefore, { type: "event.received", event });
+  sBefore = reduceState(sBefore, { type: "stream.delta", delta: { session_id: "s", message_id: "m1", rev: "1", reasoning: "step1 thinking" } });
+  sBefore = reduceState(sBefore, { type: "event.received", event: events[3] });
+  const liveBefore = Object.values(sBefore.sessions.s.liveBlocks);
+  assert.equal(runPhaseLabel(sBefore.sessions.s.events, "r", liveBefore.length > 0, latestLiveBlockSeq(liveBefore)), retryMsg);
+
+  // Once retry succeeds and live reasoning resumes, the retry phase clears even before message.part commits
+  const sResumed = reduceState(sBefore, { type: "stream.delta", delta: { session_id: "s", message_id: "m1", rev: "2", reasoning: "step2 thinking" } });
+  const liveAfter = Object.values(sResumed.sessions.s.liveBlocks);
+  assert.equal(runPhaseLabel(sResumed.sessions.s.events, "r", liveAfter.length > 0, latestLiveBlockSeq(liveAfter)), null);
+
+  // A subsequent retry warning re-displays the retry pill until newer output arrives
+  const sRetry2 = reduceState(sResumed, { type: "event.received", event: ev(101, "provider.warning", { code: "PROVIDER_RETRYING", attempt: 2, max_retries: 2, message: retry2Msg }) });
+  assert.equal(runPhaseLabel(sRetry2.sessions.s.events, "r", liveAfter.length > 0, latestLiveBlockSeq(Object.values(sRetry2.sessions.s.liveBlocks))), retry2Msg);
+
   const afterOutput = [...events, ev(101, "message.part", { kind: "reasoning", text: "resumed" })];
   assert.equal(runPhaseLabel(afterOutput, "r", true), null);
 });

@@ -286,7 +286,8 @@ impl RequestProvider for AnthropicProvider {
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
-        let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
+        let http_timeouts = self.config.http_timeouts;
+        let idle_timeout = http_timeouts.stream_idle_timeout;
         let url = endpoint(&self.config.base_url, "messages");
         let headers_res = self.build_headers(&request.payload);
         let bucket = self
@@ -309,6 +310,22 @@ impl RequestProvider for AnthropicProvider {
                 headers,
                 body,
             };
+            if let Some(ctx) = crate::keeper_http::current_native_stream_context() {
+                return crate::keeper_http::open_keeper_model_stream(
+                    ctx,
+                    spec,
+                    http_timeouts,
+                    idle_timeout,
+                    retry_policy,
+                    crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL,
+                    crate::keeper_http::NativeDecoderSpec::Anthropic {
+                        quota_bucket_id: bucket.0,
+                    },
+                    crate::stream::current_retry_observer(),
+                    cancel,
+                )
+                .await;
+            }
             open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move |signal| {
                 let mut decoder = AnthropicStreamDecoder::new(bucket.clone());
                 decoder.retry_signal = signal;
@@ -862,7 +879,7 @@ pub struct AnthropicStreamDecoder {
     cache_write_5m_tokens: Option<u64>,
     cache_write_1h_tokens: Option<u64>,
     saw_usage: bool,
-    retry_signal: RetrySignal,
+    pub(crate) retry_signal: RetrySignal,
     saw_any_event: bool,
     saw_message_stop: bool,
     emitted_finished: bool,

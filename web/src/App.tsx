@@ -59,6 +59,7 @@ import {
   createLogMemo,
   isMethodUnsupported,
   needsPartBaseline,
+  latestLiveBlockSeq,
   partitionSessions,
   runPhaseLabel,
   workspaceOptionLabel,
@@ -834,7 +835,8 @@ export function App() {
     if (!since) return null;
     const evs = activeEvents();
     const rid = activeRunId();
-    const phase = runPhaseLabel(evs, rid, liveBlockList().length > 0);
+    const live = liveBlockList();
+    const phase = runPhaseLabel(evs, rid, live.length > 0, latestLiveBlockSeq(live));
     const act = runActivity(evs, rid, subagents.runningSubagents());
     return { since, phase, activity: act.activity, lastOutputAtMs: act.lastOutputAtMs };
   });

@@ -219,7 +219,8 @@ impl RequestProvider for ChatCompletionsProvider {
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
-        let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
+        let http_timeouts = self.config.http_timeouts;
+        let idle_timeout = http_timeouts.stream_idle_timeout;
         let url = resolve_v1_endpoint(&self.config.base_url, "chat/completions");
         let api_key = self
             .config
@@ -257,6 +258,22 @@ impl RequestProvider for ChatCompletionsProvider {
                 ],
                 body,
             };
+            if let Some(ctx) = crate::keeper_http::current_native_stream_context() {
+                return crate::keeper_http::open_keeper_model_stream(
+                    ctx,
+                    spec,
+                    http_timeouts,
+                    idle_timeout,
+                    retry_policy,
+                    crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL,
+                    crate::keeper_http::NativeDecoderSpec::ChatCompletions {
+                        quota_bucket_id: bucket.0,
+                    },
+                    crate::stream::current_retry_observer(),
+                    cancel,
+                )
+                .await;
+            }
             let decoder = spec.protected(ChatCompletionsStreamDecoder::new(bucket));
             let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
             Ok(sse_bytes_to_model_stream_with_idle_timeout(

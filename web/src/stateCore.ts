@@ -9,6 +9,7 @@ import type {
   HarnessFeatures,
   JobNotification,
   LiveBlock,
+  SessionLiveBlock,
   ModelPoolItem,
   QuotaBucketStatus,
   SessionDirectoryItem,
@@ -51,6 +52,7 @@ export {
   canApplyContextUsage,
   eventNoticeMessage,
   backendNotices,
+  latestLiveBlockSeq,
   runPhaseLabel,
   createEmptySession,
   sessionSortAtMs,
@@ -882,13 +884,17 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       }
       const nextText =
         typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
-      const updated: LiveBlock = {
+      const nextReasoning = d.reasoning ?? prev?.reasoning;
+      const changed = !prev || compareDecimal(d.rev, prev.rev) > 0 || prev.text !== nextText || (d.reasoning !== undefined && d.reasoning !== prev.reasoning);
+      const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0;
+      const updated: SessionLiveBlock = {
         session_id: d.session_id,
         message_id: d.message_id,
         rev: d.rev,
         text: nextText,
-        reasoning: d.reasoning ?? prev?.reasoning,
+        reasoning: nextReasoning,
         role: d.role ?? prev?.role ?? "assistant",
+        lastEventSeq: changed && hasContent ? session.lastSeq : prev?.lastEventSeq,
       };
       return {
         ...state,
@@ -915,6 +921,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       if (prev && compareDecimal(b.rev, prev.rev) < 0) {
         return state;
       }
+      const nextReasoning = b.reasoning ?? prev?.reasoning;
+      const changed = !prev || compareDecimal(b.rev, prev.rev) > 0 || b.text !== prev.text || (b.reasoning !== undefined && b.reasoning !== prev.reasoning);
+      const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0;
       return {
         ...state,
         sessions: {
@@ -927,6 +936,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
                 ...prev,
                 ...b,
                 role: b.role ?? prev?.role ?? "assistant",
+                lastEventSeq: changed && hasContent ? session.lastSeq : prev?.lastEventSeq,
               },
             },
           },

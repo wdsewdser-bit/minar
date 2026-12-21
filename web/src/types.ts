@@ -174,6 +174,11 @@ export interface LiveBlock {
   role?: string;
 }
 
+export interface SessionLiveBlock extends LiveBlock {
+  /** Durable event seq observed on the session when live output last advanced. */
+  lastEventSeq?: string;
+}
+
 export type LiveFieldChange = { append: string } | { replace: string };
 
 export interface LiveBlockDelta {
@@ -455,7 +460,7 @@ export interface SessionView {
   seenEventIds: Record<string, true>;
   /** 换窗后移出模型上下文、但界面仍显示的消息 / Messages folded out of model context yet still shown. */
   foldedMessageIds?: string[];
-  liveBlocks: Record<string, LiveBlock>;
+  liveBlocks: Record<string, SessionLiveBlock>;
   messages: TimelineMessage[];
   activeRunId: string | null;
   lastSeq: string;

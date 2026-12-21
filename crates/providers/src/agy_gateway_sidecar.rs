@@ -28,6 +28,7 @@ pub struct AgyGatewaySidecar {
     closed: CancellationToken,
     launcher: Box<Launcher>,
     startup_timeout: Duration,
+    keeper_client: std::sync::RwLock<Option<Arc<dyn crate::keeper_http::KeeperAgyGatewayClient>>>,
 }
 
 #[derive(Default)]
@@ -56,25 +57,56 @@ impl AgyGatewaySidecar {
             closed: CancellationToken::new(),
             launcher,
             startup_timeout,
+            keeper_client: std::sync::RwLock::new(None),
         }
     }
 
+    pub fn set_keeper_client(
+        &self,
+        client: Arc<dyn crate::keeper_http::KeeperAgyGatewayClient>,
+    ) {
+        *self.keeper_client.write().unwrap() = Some(client);
+    }
+
+    #[cfg(test)]
     pub(crate) async fn ensure_ready(
         &self,
         base_url: &str,
         cancel: &CancellationToken,
     ) -> Result<(), ProviderError> {
+        let _ = self.ensure_ready_resolved(base_url, cancel).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_ready_resolved(
+        &self,
+        base_url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<String>), ProviderError> {
         let Some(port) = managed_port(base_url) else {
-            return Ok(()); // Explicit nonlocal URLs / custom paths are externally managed.
+            return Ok((base_url.to_owned(), None)); // Explicit nonlocal URLs / custom paths are externally managed.
         };
         if port < 1024 || [8766, 18766, 18767, 8787, 8788].contains(&port) {
             return Err(gateway_error(format!("port {port} is reserved or invalid")));
+        }
+        let keeper = self.keeper_client.read().unwrap().clone();
+        if let Some(keeper) = keeper {
+            let dir = resolve_current_gateway_dir().map_err(gateway_error)?;
+            let info = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                _ = self.closed.cancelled() => return Err(ProviderError::Cancelled),
+                res = keeper.ensure_gateway(dir, Some(port)) => res?,
+            };
+            let rewritten = rewrite_base_url_origin(base_url, &info.url);
+            let gen_id = (!info.gen_id.is_empty()).then_some(info.gen_id);
+            return Ok((rewritten, gen_id));
         }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ProviderError::Cancelled),
             _ = self.closed.cancelled() => Err(ProviderError::Cancelled),
-            result = self.ensure_local(port) => result,
+            result = self.ensure_local(port) => result.map(|()| (base_url.to_owned(), None)),
         }
     }
 
@@ -242,17 +274,38 @@ fn gateway_dir(exe: &Path, repo: &Path) -> PathBuf {
     }
 }
 
-fn launch(port: u16) -> Result<ManagedChild, String> {
-    if !cfg!(windows) {
-        return Err("automatic launch requires Windows; start a gateway externally".into());
-    }
+pub fn resolve_current_gateway_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("locating Harness executable: {e}"))?;
-    let dir = gateway_dir(
+    Ok(gateway_dir(
         &exe,
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .as_path(),
-    );
+    ))
+}
+
+fn rewrite_base_url_origin(base_url: &str, new_origin: &str) -> String {
+    let Ok(orig) = reqwest::Url::parse(base_url.trim()) else {
+        return new_origin.trim_end_matches('/').to_owned();
+    };
+    let path = orig.path().trim_end_matches('/');
+    let origin = new_origin.trim_end_matches('/');
+    if path.is_empty() {
+        origin.to_owned()
+    } else {
+        format!("{origin}{path}")
+    }
+}
+
+fn launch(port: u16) -> Result<ManagedChild, String> {
+    let dir = resolve_current_gateway_dir()?;
+    launch_from_dir(&dir, port)
+}
+
+fn launch_from_dir(dir: &Path, port: u16) -> Result<ManagedChild, String> {
+    if !cfg!(windows) {
+        return Err("automatic launch requires Windows; start a gateway externally".into());
+    }
     let script = dir.join("server.mjs");
     if !script.is_file() {
         return Err(format!(
@@ -399,6 +452,315 @@ async fn read_log(mut pipe: impl AsyncRead + Unpin, log: Log) {
         let overflow = (log.len() + n).saturating_sub(LOG_BYTES);
         log.drain(..overflow);
         log.extend_from_slice(&chunk[..n]);
+    }
+}
+
+struct GatewayGeneration {
+    gen_id: String,
+    gateway_dir: PathBuf,
+    port: u16,
+    child: ManagedChild,
+    draining: bool,
+}
+
+/// Keeper-owned generational AGY gateway pool (Option C).
+///
+/// Survives brain restarts across hot-deploys so in-flight HTTP SSE streams through the local
+/// AGY gateway never drop. When a new release ships an updated `sidecars/agy-gateway`, the old
+/// generation stays alive while `active_streams > 0` and auto-reaps as soon as its last stream
+/// finishes, while new requests immediately start on a new generation bound to a free loopback port.
+pub struct KeeperAgyGatewayPool {
+    client: reqwest::Client,
+    generations: tokio::sync::Mutex<std::collections::HashMap<String, GatewayGeneration>>,
+    refcounts: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    draining_gens: Arc<Mutex<std::collections::HashSet<String>>>,
+    seq: AtomicU64,
+    startup_timeout: Duration,
+}
+
+impl Default for KeeperAgyGatewayPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeeperAgyGatewayPool {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(PROBE_TIMEOUT)
+                .build()
+                .expect("keeper AGY gateway health client"),
+            generations: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            refcounts: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            draining_gens: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            seq: AtomicU64::new(1),
+            startup_timeout: STARTUP_TIMEOUT,
+        }
+    }
+
+    pub fn gen_ref_hooks(self: &Arc<Self>) -> crate::keeper_http::GenRefHooks {
+        let acquire_pool = Arc::clone(self);
+        let release_pool = Arc::clone(self);
+        crate::keeper_http::GenRefHooks {
+            on_acquire: Arc::new(move |gen_id: &str| {
+                acquire_pool.acquire_gen(gen_id);
+            }),
+            on_release: Arc::new(move |gen_id: &str| {
+                release_pool.release_gen(gen_id);
+            }),
+        }
+    }
+
+    pub fn acquire_gen(&self, gen_id: &str) {
+        if gen_id.is_empty() {
+            return;
+        }
+        let mut counts = self.refcounts.lock().unwrap();
+        *counts.entry(gen_id.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn release_gen(self: &Arc<Self>, gen_id: &str) {
+        if gen_id.is_empty() {
+            return;
+        }
+        let should_reap = {
+            let mut counts = self.refcounts.lock().unwrap();
+            let remaining = match counts.get_mut(gen_id) {
+                Some(c) if *c > 1 => {
+                    *c -= 1;
+                    *c
+                }
+                _ => {
+                    counts.remove(gen_id);
+                    0
+                }
+            };
+            remaining == 0 && self.draining_gens.lock().unwrap().contains(gen_id)
+        };
+        if should_reap {
+            let pool = Arc::clone(self);
+            let gid = gen_id.to_owned();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    pool.reap_draining_gen(&gid).await;
+                });
+            }
+        }
+    }
+
+    async fn reap_draining_gen(&self, gen_id: &str) {
+        let removed = {
+            let still_zero = self.refcounts.lock().unwrap().get(gen_id).copied().unwrap_or(0) == 0;
+            if !still_zero {
+                return;
+            }
+            let mut gens = self.generations.lock().await;
+            if gens.get(gen_id).is_some_and(|g| g.draining) {
+                self.draining_gens.lock().unwrap().remove(gen_id);
+                gens.remove(gen_id)
+            } else {
+                None
+            }
+        };
+        if let Some(mut gen) = removed {
+            gen.child.stop(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn healthy(&self, port: u16, owner_pid: Option<u32>) -> bool {
+        async {
+            let mut response = self
+                .client
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if body.len() + chunk.len() > 1024 {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let health: serde_json::Value = serde_json::from_slice(&body).ok()?;
+            Some(
+                health["ok"].as_bool() == Some(true)
+                    && owner_pid.is_none_or(|pid| health["pid"].as_u64() == Some(u64::from(pid))),
+            )
+        }
+        .await
+        .unwrap_or(false)
+    }
+
+    pub async fn ensure_gateway(
+        &self,
+        gateway_dir: PathBuf,
+        preferred_port: Option<u16>,
+    ) -> Result<crate::keeper_http::KeeperAgyGatewayInfo, ProviderError> {
+        let canonical_dir = std::fs::canonicalize(&gateway_dir).unwrap_or(gateway_dir);
+        let preferred = preferred_port.unwrap_or(8790);
+        if preferred < 1024 || [8766, 18766, 18767, 8787, 8788].contains(&preferred) {
+            return Err(gateway_error(format!(
+                "port {preferred} is reserved or invalid"
+            )));
+        }
+
+        let mut gens = self.generations.lock().await;
+
+        // Reap any dead generations first.
+        let dead_ids: Vec<String> = gens
+            .iter_mut()
+            .filter_map(|(id, g)| {
+                matches!(g.child.status(), Ok(Some(_))).then(|| id.clone())
+            })
+            .collect();
+        for id in dead_ids {
+            gens.remove(&id);
+            self.draining_gens.lock().unwrap().remove(&id);
+        }
+
+        // Reuse an active non-draining generation for the exact same gateway_dir.
+        let matching = gens
+            .values()
+            .find(|g| !g.draining && g.gateway_dir == canonical_dir)
+            .map(|g| (g.gen_id.clone(), g.port, g.child.child.id()));
+        if let Some((gen_id, port, pid)) = matching {
+            if self.healthy(port, Some(pid)).await {
+                return Ok(crate::keeper_http::KeeperAgyGatewayInfo {
+                    url: format!("http://127.0.0.1:{port}"),
+                    port,
+                    gen_id,
+                });
+            }
+            if let Some(g) = gens.get(&gen_id) {
+                return Err(gateway_error(format!(
+                    "keeper AGY gateway on 127.0.0.1:{port} is running but /health is not ready{}",
+                    g.child.log_tail()
+                )));
+            }
+        }
+
+        // If no keeper-owned generation holds preferred_port and an external gateway is already
+        // healthy there, reuse the external gateway without fighting over the port.
+        let preferred_owned_by_us = gens.values().any(|g| g.port == preferred);
+        if !preferred_owned_by_us && self.healthy(preferred, None).await {
+            return Ok(crate::keeper_http::KeeperAgyGatewayInfo {
+                url: format!("http://127.0.0.1:{preferred}"),
+                port: preferred,
+                gen_id: String::new(),
+            });
+        }
+
+        // Retire previous active generations for other gateway_dirs:
+        // stop immediately if idle (0 active streams), otherwise mark draining so in-flight
+        // streams finish uninterrupted.
+        let mut to_stop = Vec::new();
+        let mut to_drain = Vec::new();
+        for (id, g) in gens.iter_mut() {
+            if !g.draining && g.gateway_dir != canonical_dir {
+                let active = self.refcounts.lock().unwrap().get(id).copied().unwrap_or(0);
+                if active == 0 {
+                    to_stop.push(id.clone());
+                } else {
+                    g.draining = true;
+                    to_drain.push(id.clone());
+                }
+            }
+        }
+        for id in to_drain {
+            self.draining_gens.lock().unwrap().insert(id);
+        }
+        for id in to_stop {
+            if let Some(mut g) = gens.remove(&id) {
+                g.child.stop(Duration::from_secs(2)).await;
+            }
+        }
+
+        // Pick preferred_port if free; otherwise pick a fresh free loopback port so the new
+        // generation runs alongside draining generations without port collision.
+        let preferred_busy = gens.values().any(|g| g.port == preferred)
+            || matches!(
+                timeout(
+                    PROBE_TIMEOUT,
+                    tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, preferred))
+                )
+                .await,
+                Ok(Ok(_))
+            );
+        let port = if !preferred_busy {
+            preferred
+        } else {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .map_err(|e| gateway_error(format!("allocating loopback port: {e}")))?;
+            let free = listener
+                .local_addr()
+                .map_err(|e| gateway_error(format!("reading loopback port: {e}")))?
+                .port();
+            drop(listener);
+            free
+        };
+
+        let deadline = Instant::now() + self.startup_timeout;
+        let mut child = launch_from_dir(&canonical_dir, port).map_err(gateway_error)?;
+        let pid = child.child.id();
+        let wait = async {
+            loop {
+                if let Some(status) = child.status().map_err(|e| format!("checking child: {e}"))? {
+                    return Err(format!("sidecar exited before readiness ({status})"));
+                }
+                if self.healthy(port, Some(pid)).await {
+                    return Ok(());
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        };
+        let reason = match tokio::time::timeout_at(deadline, wait).await {
+            Ok(Ok(())) => {
+                let gen_id = format!("agygw-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+                gens.insert(
+                    gen_id.clone(),
+                    GatewayGeneration {
+                        gen_id: gen_id.clone(),
+                        gateway_dir: canonical_dir,
+                        port,
+                        child,
+                        draining: false,
+                    },
+                );
+                return Ok(crate::keeper_http::KeeperAgyGatewayInfo {
+                    url: format!("http://127.0.0.1:{port}"),
+                    port,
+                    gen_id,
+                });
+            }
+            Ok(Err(reason)) => reason,
+            Err(_) => format!(
+                "timed out after {:?} waiting for /health",
+                self.startup_timeout
+            ),
+        };
+        child.stop(Duration::from_millis(500)).await;
+        child.drain_logs().await;
+        Err(gateway_error(format!(
+            "{reason} on 127.0.0.1:{port}{}",
+            child.log_tail()
+        )))
+    }
+
+    pub async fn shutdown(&self, grace: Duration) {
+        let mut gens = self.generations.lock().await;
+        let all: Vec<_> = gens.drain().collect();
+        drop(gens);
+        self.draining_gens.lock().unwrap().clear();
+        for (_, mut gen) in all {
+            gen.child.stop(grace).await;
+        }
     }
 }
 

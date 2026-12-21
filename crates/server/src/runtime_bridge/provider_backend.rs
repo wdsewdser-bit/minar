@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn make_retry_observer(
+pub(super) fn make_retry_observer(
     dispatcher: Dispatcher,
     session_id: String,
     run_id: String,
@@ -803,6 +803,8 @@ impl ProviderRegistry {
         let agy_bridge = self.agy_bridge();
         let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
         let gw_sidecar = self.agy_gateway_sidecar.clone();
+        let keeper_http = self.keeper_http();
+        let native_stream_tracker = Arc::clone(&self.native_stream_tracker);
         let gw_cfg_snapshot = self
             .agy_gateway_config
             .lock()
@@ -1470,13 +1472,24 @@ impl ProviderRegistry {
                     "agy".to_owned(),
                     cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
                 );
-                let inner = ready_deltas::model(
-                    harness_providers::stream::with_retry_observer(
-                        retry_observer,
-                        provider.start(wire, cancel),
-                    )
-                    .await?,
+                let gw_start = harness_providers::stream::with_retry_observer(
+                    retry_observer,
+                    provider.start(wire, cancel),
                 );
+                let inner = ready_deltas::model(match keeper_http.clone() {
+                    Some(client) => {
+                        let ctx = harness_providers::keeper_http::NativeStreamContext {
+                            session_id: session_id.clone(),
+                            run_id: run_id_ev.clone(),
+                            client,
+                            tracker: Arc::clone(&native_stream_tracker),
+                            agy_gen_id: None,
+                        };
+                        harness_providers::keeper_http::with_native_stream_context(ctx, gw_start)
+                            .await?
+                    }
+                    None => gw_start.await?,
+                });
                 if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
                     record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt)
                         .map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })?;
@@ -1841,12 +1854,24 @@ impl ProviderRegistry {
                 entry.id.clone(),
                 cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
             );
-            let inner = match harness_providers::stream::with_retry_observer(
+            let std_start = harness_providers::stream::with_retry_observer(
                 retry_observer,
                 provider.start(wire, cancel),
-            )
-            .await
-            {
+            );
+            let started = match keeper_http.filter(|_| !persistent) {
+                Some(client) => {
+                    let ctx = harness_providers::keeper_http::NativeStreamContext {
+                        session_id: session_id.clone(),
+                        run_id: run_id_ev.clone(),
+                        client,
+                        tracker: Arc::clone(&native_stream_tracker),
+                        agy_gen_id: None,
+                    };
+                    harness_providers::keeper_http::with_native_stream_context(ctx, std_start).await
+                }
+                None => std_start.await,
+            };
+            let inner = match started {
                 Ok(stream) => stream,
                 Err(error) => {
                     catalog.observe(

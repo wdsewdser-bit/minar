@@ -95,12 +95,38 @@ fn decode(bytes: &[u8]) -> Hot<Manifest> {
             return Err("inconsistent Claude run/step manifest".into());
         }
     }
-    if m.native_turns.iter().any(|t| !t.actor.is_native_boundary()
-        || t.live.session_id != t.actor.session_id.as_str() || t.live.hot_persist_failed
-        || t.actor.is_hot_persistent() != t.persistent.is_some()
-        || t.user.is_some() == t.child.is_some()
-        || t.child.as_ref().is_some_and(|c| c.child_id != t.actor.session_id.as_str())) {
-        return Err("invalid native turn continuation".into());
+    for t in &m.native_turns {
+        let is_boundary = t.actor.is_native_boundary();
+        let is_stream_fence = t.actor.is_native_stream_fence();
+        if (!is_boundary && !is_stream_fence)
+            || t.live.session_id != t.actor.session_id.as_str()
+            || t.live.hot_persist_failed
+            || t.actor.is_hot_persistent() != t.persistent.is_some()
+            || (is_stream_fence && t.persistent.is_some())
+            || t.user.is_some() == t.child.is_some()
+            || t.child
+                .as_ref()
+                .is_some_and(|c| c.child_id != t.actor.session_id.as_str())
+        {
+            return Err("invalid native turn continuation".into());
+        }
+        if is_stream_fence {
+            let _: harness_providers::keeper_http::NativeStreamHandoff =
+                serde_json::from_value(t.actor.backend["native"].clone())
+                    .map_err(|_| "incompatible native stream handoff manifest")?;
+            let live = &t.actor.backend["live"];
+            let _: TurnLiveState = serde_json::from_value(live["state"].clone())
+                .map_err(|_| "invalid native live stream manifest")?;
+            if t.actor.backend["deploy_id"] != m.deploy
+                || live["step"] != t.actor.step_id().as_str()
+                || live["run"] != t.actor.run_id().as_str()
+                || live["session"] != t.actor.session_id.as_str()
+                || live["provider"].as_str().is_none()
+                || live["model"].as_str().is_none()
+            {
+                return Err("inconsistent native stream fence manifest".into());
+            }
+        }
     }
     validate_child_waits(&m.turns)?;
     Ok(m)
@@ -159,12 +185,50 @@ impl RuntimeService {
     }
     async fn hot_native_armed(&self, id: u64) -> Hot<Vec<(String, String)>> {
         let mut armed = Vec::new();
+        self.hot_native_arm_new(id, &mut armed).await?;
+        Ok(armed)
+    }
+    async fn hot_native_arm_new(
+        &self,
+        id: u64,
+        armed: &mut Vec<(String, String)>,
+    ) -> Hot<()> {
         for (sid, actor, _) in self.hot_sessions() {
+            if armed.iter().any(|(s, _)| s == &sid) {
+                continue;
+            }
             if let Some(run) = actor.hot_arm_native(id).await.map_err(serr)? {
                 armed.push((sid, run.0));
             }
         }
-        Ok(armed)
+        Ok(())
+    }
+    async fn fence_active_native_streams(
+        &self,
+        id: u64,
+        armed: &[(String, String)],
+        fenced_streams: &mut std::collections::HashSet<String>,
+    ) {
+        for (sid, _) in armed {
+            let Some((stream_id, _)) = self.registry.native_stream_tracker.active_stream_for(sid)
+            else {
+                continue;
+            };
+            if !fenced_streams.insert(stream_id.clone()) {
+                continue;
+            }
+            match self
+                .registry
+                .native_stream_tracker
+                .fence_session(sid, id)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    fenced_streams.remove(&stream_id);
+                }
+            }
+        }
     }
     async fn hot_native_ready(&self, id: u64, armed: &[(String, String)]) -> Hot<Vec<(String, String)>> {
         let mut ready = Vec::new();
@@ -387,7 +451,8 @@ impl RuntimeService {
             self.hot_drain.store(true, Ordering::Release);
             self.hot_drain_started.notify_waiters();
         }
-        let native = self.hot_native_armed(id).await?;
+        let mut native = self.hot_native_armed(id).await?;
+        let mut fenced_native_streams = std::collections::HashSet::<String>::new();
         let mut last_blocker = "work is still running".to_owned();
         let pre = async {
             self.registry.cache_keepalive.hot_probes.close().await;
@@ -395,6 +460,9 @@ impl RuntimeService {
                 if let Some(b) = self.persistent_hot_blocker() {
                     return Err(b.into());
                 }
+                self.hot_native_arm_new(id, &mut native).await?;
+                self.fence_active_native_streams(id, &native, &mut fenced_native_streams)
+                    .await;
                 let mut live = bridge.hot_active_turns();
                 live.extend(self.hot_native_ready(id, &native).await?);
                 match self.transient_hot_blocker(&live).await? {
@@ -480,8 +548,22 @@ impl RuntimeService {
             if let Some(b) = self.persistent_hot_blocker() {
                 return Err(b.into());
             }
+            self.hot_native_arm_new(id, &mut native).await?;
+            self.fence_active_native_streams(id, &native, &mut fenced_native_streams)
+                .await;
             waiting = format!("native sessions={native:?}");
-            let native = self.hot_native_ready(id, &native).await?;
+            let native = loop {
+                let ready = self.hot_native_ready(id, &native).await?;
+                let mut all_check = kept.clone();
+                all_check.extend(ready.iter().cloned());
+                if self.transient_hot_blocker(&all_check).await?.is_none() {
+                    break ready;
+                }
+                self.hot_native_arm_new(id, &mut native).await?;
+                self.fence_active_native_streams(id, &native, &mut fenced_native_streams)
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
             let mut all = kept.clone();
             all.extend(native.iter().cloned());
             waiting = format!("settlement sessions={all:?}");
@@ -516,11 +598,24 @@ impl RuntimeService {
                     };
                     turns.push(Parked { actor, mcp: saved, supervisor });
                 } else if native.iter().any(|(s, _)| s == &sid) {
-                    let mut actor = handle.hot_snapshot(id).await.map_err(serr)?
-                        .filter(ActorHandoff::is_native_boundary)
-                        .ok_or("native actor left its registered boundary")?;
+                    let mut actor = loop {
+                        match handle.hot_snapshot(id).await {
+                            Ok(Some(state))
+                                if state.is_native_boundary() || state.is_native_stream_fence() =>
+                            {
+                                break state;
+                            }
+                            Ok(_) => return Err("native actor left its registered boundary".into()),
+                            Err(RuntimeError::SessionBusy) => {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            Err(e) => return Err(serr(e)),
+                        }
+                    };
                     let run = actor.run_id().as_str();
-                    let persistent = if self.registry.chatgpt.is_persistent_run(run) {
+                    let persistent = if !actor.is_native_stream_fence()
+                        && self.registry.chatgpt.is_persistent_run(run)
+                    {
                         let state = self.registry.chatgpt.export_hot_persistent(run)
                             .ok_or("native Persistent account or budget changed before the fence")?;
                         actor.mark_hot_persistent();
@@ -533,11 +628,20 @@ impl RuntimeService {
                     } else {
                         (Some(self.hot_user_epilogue(&sid, actor.input_id())?), None)
                     };
-                    let live = self.registry.run_live_states.lock().unwrap()
-                        .get(actor.run_id().as_str())
-                        .map(|state| state.lock().unwrap().clone())
+                    let live = if actor.is_native_stream_fence() {
+                        serde_json::from_value::<TurnLiveState>(
+                            actor.backend["live"]["state"].clone(),
+                        )
+                        .ok()
                         .filter(|state| !state.hot_persist_failed)
-                        .ok_or("native run persistence did not settle")?;
+                        .ok_or("native stream live persistence did not settle")?
+                    } else {
+                        self.registry.run_live_states.lock().unwrap()
+                            .get(actor.run_id().as_str())
+                            .map(|state| state.lock().unwrap().clone())
+                            .filter(|state| !state.hot_persist_failed)
+                            .ok_or("native run persistence did not settle")?
+                    };
                     native_turns.push(NativeParked { actor, persistent, live, user, child });
                 } else if handle.hot_snapshot(id).await.map_err(serr)?.is_some() {
                     return Err("unregistered running actor".into());
@@ -624,7 +728,8 @@ impl RuntimeService {
                 }
             })).await
         };
-        let (actors, bridges) = tokio::join!(actors, bridges);
+        let native_streams = self.registry.native_stream_tracker.resume_all(id);
+        let (actors, bridges, ()) = tokio::join!(actors, bridges, native_streams);
         errors.extend(actors.into_iter().chain(bridges).filter_map(|r| r.err()));
         self.registry.cache_keepalive.hot_probes.reopen();
         self.hot_drain.store(false, Ordering::Release);
@@ -772,8 +877,22 @@ impl RuntimeService {
             mcp.restore_hot_session(&sid, saved, self.store.clone(), self.dispatcher.clone())?;
         }
         let mut native = Vec::with_capacity(manifest.native_turns.len());
-        for turn in manifest.native_turns {
+        let mut native_turns = manifest.native_turns;
+        while !native_turns.is_empty() {
+            let idx = native_turns
+                .iter()
+                .position(|turn| match &turn.child {
+                    None => true,
+                    Some(child) => !native_turns
+                        .iter()
+                        .any(|other| other.actor.session_id.as_str() == child.parent_id),
+                })
+                .ok_or("cannot prepare native child before its owning supervisor")?;
+            let turn = native_turns.swap_remove(idx);
             let actor = turn.actor;
+            if actor.is_native_stream_fence() && self.registry.keeper_http().is_none() {
+                return Err("candidate lacks keeper HTTP stream client".into());
+            }
             if let Some(state) = turn.persistent {
                 if !self.registry.chatgpt.restore_hot_persistent(actor.run_id().as_str(), state).await {
                     return Err("cannot restore Persistent account before GO".into());
@@ -830,6 +949,11 @@ impl RuntimeService {
             }
         }
         for turn in &m.native_turns {
+            if turn.actor.is_native_stream_fence() {
+                self.registry
+                    .native_stream_tracker
+                    .preserve_session(turn.actor.session_id.as_str());
+            }
             if turn.child.is_some() {
                 if self.registry.hot_child_snapshot(turn.actor.session_id.as_str()).is_none() {
                     return Err("child supervisor stopped before commit".into());
@@ -898,8 +1022,110 @@ impl RuntimeService {
     async fn attach_native(&self, deploy: u64, turn: NativePrepared) -> Hot<()> {
         let NativePrepared { actor, live, handle, user, child } = turn;
         let sid = actor.session_id.0.clone();
+        let run = actor.run_id().0.clone();
         let input = actor.new_input_control();
         let cancel = CancellationToken::new();
+        if actor.is_native_stream_fence() {
+            let client = self
+                .registry
+                .keeper_http()
+                .ok_or("keeper HTTP stream client unavailable")?;
+            let handoff: harness_providers::keeper_http::NativeStreamHandoff =
+                serde_json::from_value(actor.backend["native"].clone()).map_err(serr)?;
+            let live_meta = &actor.backend["live"];
+            let state: TurnLiveState =
+                serde_json::from_value(live_meta["state"].clone()).map_err(serr)?;
+            if state.rev != 0 {
+                self.dispatcher
+                    .set_live(LiveBlock {
+                        session_id: sid.clone(),
+                        message_id: state.message_id.clone(),
+                        rev: state.rev.to_string(),
+                        text: state.text.clone(),
+                        reasoning: state.reasoning.clone(),
+                    })
+                    .map_err(serr)?;
+            }
+            let state = Arc::new(Mutex::new(state));
+            self.registry
+                .run_live_states
+                .lock()
+                .unwrap()
+                .insert(run.clone(), state.clone());
+            let _ = deploy; // attach() atomically supersedes the old brain attachment and clears its fence.
+            let provider_id: String = live_meta["provider"]
+                .as_str()
+                .ok_or("missing native provider")?
+                .into();
+            let model_id: String = live_meta["model"]
+                .as_str()
+                .ok_or("missing native model")?
+                .into();
+            let step_id = actor.step_id().0.clone();
+            let retry_observer = provider_backend::make_retry_observer(
+                self.dispatcher.clone(),
+                sid.clone(),
+                run.clone(),
+                step_id.clone(),
+                provider_id.clone(),
+                model_id.clone(),
+            );
+            let ctx = harness_providers::keeper_http::NativeStreamContext {
+                session_id: sid.clone(),
+                run_id: run.clone(),
+                client,
+                tracker: Arc::clone(&self.registry.native_stream_tracker),
+                agy_gen_id: None,
+            };
+            let inner = harness_providers::keeper_http::resume_keeper_model_stream(
+                ctx,
+                handoff,
+                Some(retry_observer),
+                cancel.clone(),
+            )
+            .await
+            .map_err(serr)?;
+            let stream: ModelStream = Box::pin(LiveBridgeStream {
+                inner: ready_deltas::model(inner),
+                dispatcher: self.dispatcher.clone(),
+                session_id: sid.clone(),
+                step_id,
+                run_id: run.clone(),
+                live_state: state,
+                provider_id,
+                model_id,
+                context_window: live_meta["window"].as_u64(),
+                context_window_source: live_meta["source"].as_str().map(str::to_owned),
+                physical_window: live_meta["physical"].as_u64(),
+                clamped: live_meta["clamped"] == true,
+                has_context_snapshot: live_meta["sampled"] == true,
+                hot_durable: true,
+                part_failure: None,
+                pending_event: None,
+                stream_open: Arc::new(AtomicBool::new(true)),
+            });
+            let stream = match &child {
+                Some(child) => child.wrap_stream(stream, self.registry.clone()),
+                None => stream,
+            };
+            let pending =
+                turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
+            let reply = handle
+                .hot_attach(actor, stream, cancel, input)
+                .await
+                .map_err(serr)?;
+            match (user, child) {
+                (_, Some(child)) => self.hot_finish_child(child, pending, reply),
+                (Some(user), None) => {
+                    let svc = self.clone();
+                    tokio::spawn(async move {
+                        svc.finish_user_reply(sid, handle, user, pending, reply).await;
+                    });
+                }
+                (None, None) => return Err("native turn has no completion supervisor".into()),
+            }
+            return Ok(());
+        }
         if live.rev != 0 {
             self.dispatcher.set_live(LiveBlock {
                 session_id: sid.clone(), message_id: live.message_id.clone(),
@@ -907,7 +1133,7 @@ impl RuntimeService {
             }).map_err(serr)?;
         }
         self.registry.run_live_states.lock().unwrap().insert(
-            actor.run_id().0.clone(), Arc::new(Mutex::new(live)),
+            run, Arc::new(Mutex::new(live)),
         );
         let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
         let reply = handle.hot_attach_native(deploy, actor, cancel, input).await.map_err(serr)?;

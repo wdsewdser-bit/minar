@@ -1,5 +1,5 @@
 import { PRESET_FEATURES } from "../settingsCore.ts";
-import type {
+import type { SessionLiveBlock,
   AppState,
   ContextUsage,
   DurableEvent,
@@ -145,11 +145,22 @@ export function backendNotices(events: DurableEvent[]): string[] {
   ).out;
 }
 
+export function latestLiveBlockSeq(blocks: readonly SessionLiveBlock[]): string | undefined {
+  let best: string | undefined;
+  for (const b of blocks) {
+    if (b.lastEventSeq && (!best || compareDecimal(b.lastEventSeq, best) > 0)) {
+      best = b.lastEventSeq;
+    }
+  }
+  return best;
+}
+
 /** 活动回合的阶段说明，并入“正在思考”状态行；回合结束或恢复输出即消失。 */
 export function runPhaseLabel(
   events: DurableEvent[],
   activeRunId: string | null,
   hasLiveBlocks = false,
+  latestLiveEventSeq?: string,
 ): string | null {
   if (!activeRunId) return null;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -168,6 +179,9 @@ export function runPhaseLabel(
         return hasLiveBlocks ? null : "AGY 启动中 / AGY starting";
       }
       if (event.data?.code === "PROVIDER_RETRYING") {
+        if (latestLiveEventSeq && compareDecimal(latestLiveEventSeq, event.seq) >= 0) {
+          return null;
+        }
         const msg = typeof event.data?.message === "string" ? event.data.message.trim() : "";
         if (msg) return msg;
         const attempt = typeof event.data?.attempt === "number" ? event.data.attempt : 1;

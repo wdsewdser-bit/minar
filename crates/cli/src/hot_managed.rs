@@ -4,6 +4,7 @@ mod deploy_state;
 
 use crate::{
     hot_bridge::{BridgeBroker, GateDecision},
+    hot_http::HttpBroker,
     hot_process::ProcessBroker,
     hot_switch::{self, Brain, DeployStatus, Health, Participants, StatusBook},
 };
@@ -318,16 +319,29 @@ pub(crate) struct Manager {
     book: Arc<StatusBook>,
     broker: BridgeBroker,
     processes: ProcessBroker,
+    http: HttpBroker,
     serving: std::sync::RwLock<Serving>,
     cutover_timeouts: CutoverTimeouts,
 }
 impl Manager {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn start(
         launch: Launch,
         release: &Path,
         book: Arc<StatusBook>,
         broker: BridgeBroker,
         processes: ProcessBroker,
+    ) -> Phase<Arc<Self>> {
+        Self::start_with_http(launch, release, book, broker, processes, HttpBroker::new()).await
+    }
+
+    pub async fn start_with_http(
+        launch: Launch,
+        release: &Path,
+        book: Arc<StatusBook>,
+        broker: BridgeBroker,
+        processes: ProcessBroker,
+        http: HttpBroker,
     ) -> Phase<Arc<Self>> {
         let (peer, pid) = boot(release, &launch).await?;
         let identity = ReleaseIdentity::from(&peer);
@@ -337,6 +351,7 @@ impl Manager {
             book,
             broker,
             processes,
+            http,
             serving: std::sync::RwLock::new(Serving { pid: Some(pid), current: identity, previous: None, fallback_reason: None }),
             cutover_timeouts: CutoverTimeouts::default(),
         }))
@@ -387,6 +402,7 @@ impl Manager {
                     }
                     tokio::time::sleep(Duration::from_secs(1 << failures)).await;
                     failures += 1;
+                    manager.http.cancel_all_streams();
                     manager.processes.stop_all().await;
                     match timeout(RECOVERY_START, boot(&release, &manager.launch)).await {
                         Ok(Ok((mut peer, pid))) => {
@@ -668,6 +684,7 @@ impl Manager {
         previous: Option<ReleaseIdentity>,
     ) -> Option<Peer> {
         // Treat this like a keeper restart; a leftover `browser` would also block the new brain's own.
+        self.http.cancel_all_streams();
         self.processes.stop_all().await;
         let started = tokio::time::timeout(RECOVERY_START, boot(release, &self.launch))
             .await

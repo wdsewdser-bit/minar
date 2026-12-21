@@ -1,7 +1,7 @@
 import { batch, createMemo } from "solid-js";
 import { createStore, unwrap } from "solid-js/store";
 import { compareDecimal, createEmptySession, createInitialState, reduceState, type StateAction } from "./stateCore.ts";
-import type { AppState, LiveBlock, SessionView } from "./types.ts";
+import type { AppState, SessionLiveBlock, SessionView } from "./types.ts";
 
 export * from "./stateCore.ts";
 
@@ -77,13 +77,16 @@ export function createAppStore(initial?: AppState) {
       const existing = raw.sessions[d.session_id];
       if (!existing) {
         const created = createEmptySession(d.session_id);
-        const block: LiveBlock = {
+        const text = typeof d.text === "string" ? d.text : (d.delta ?? "");
+        const hasContent = text.length > 0 || (d.reasoning ?? "").length > 0;
+        const block: SessionLiveBlock = {
           session_id: d.session_id,
           message_id: d.message_id,
           rev: d.rev,
-          text: typeof d.text === "string" ? d.text : (d.delta ?? ""),
+          text,
           reasoning: d.reasoning,
           role: d.role ?? "assistant",
+          lastEventSeq: hasContent ? created.lastSeq : undefined,
         };
         created.liveBlocks[d.message_id] = block;
         setStore("sessions", d.session_id, created);
@@ -93,13 +96,17 @@ export function createAppStore(initial?: AppState) {
       const prev = existing.liveBlocks[d.message_id];
       if (prev && compareDecimal(d.rev, prev.rev) < 0) return;
       const nextText = typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
-      const updated: LiveBlock = {
+      const nextReasoning = d.reasoning ?? prev?.reasoning;
+      const changed = !prev || compareDecimal(d.rev, prev.rev) > 0 || prev.text !== nextText || (d.reasoning !== undefined && d.reasoning !== prev.reasoning);
+      const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0;
+      const updated: SessionLiveBlock = {
         session_id: d.session_id,
         message_id: d.message_id,
         rev: d.rev,
         text: nextText,
-        reasoning: d.reasoning ?? prev?.reasoning,
+        reasoning: nextReasoning,
         role: d.role ?? prev?.role ?? "assistant",
+        lastEventSeq: changed && hasContent ? existing.lastSeq : prev?.lastEventSeq,
       };
       setStore("sessions", d.session_id, "liveBlocks", d.message_id, updated);
       return;
@@ -111,17 +118,26 @@ export function createAppStore(initial?: AppState) {
       const existing = raw.sessions[b.session_id];
       if (!existing) {
         const created = createEmptySession(b.session_id);
-        created.liveBlocks[b.message_id] = { ...b, role: b.role ?? "assistant" };
+        const hasContent = b.text.length > 0 || (b.reasoning ?? "").length > 0;
+        created.liveBlocks[b.message_id] = {
+          ...b,
+          role: b.role ?? "assistant",
+          lastEventSeq: hasContent ? created.lastSeq : undefined,
+        };
         setStore("sessions", b.session_id, created);
         return;
       }
       if (isFinalizedMessage(existing.messages, b.message_id)) return;
       const prev = existing.liveBlocks[b.message_id];
       if (prev && compareDecimal(b.rev, prev.rev) < 0) return;
+      const nextReasoning = b.reasoning ?? prev?.reasoning;
+      const changed = !prev || compareDecimal(b.rev, prev.rev) > 0 || b.text !== prev.text || (b.reasoning !== undefined && b.reasoning !== prev.reasoning);
+      const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0;
       setStore("sessions", b.session_id, "liveBlocks", b.message_id, {
         ...prev,
         ...b,
         role: b.role ?? prev?.role ?? "assistant",
+        lastEventSeq: changed && hasContent ? existing.lastSeq : prev?.lastEventSeq,
       });
       return;
     }

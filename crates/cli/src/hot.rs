@@ -1,6 +1,6 @@
 //! Opt-in keeper entry points: managed brain handoff, process ownership and preflight.
 
-use crate::{hot_bridge::BridgeBroker, hot_ipc, hot_process::ProcessBroker, hot_switch::StatusBook};
+use crate::{hot_bridge::BridgeBroker, hot_http::HttpBroker, hot_ipc, hot_process::ProcessBroker, hot_switch::StatusBook};
 use harness_cli::config::AppConfig;
 use harness_providers::{ClaudeBridgeRunner, SpawnedClaudeBridge};
 use harness_types::ProviderError;
@@ -32,12 +32,14 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         let book = Arc::new(StatusBook::default());
         let manager = Arc::new(std::sync::OnceLock::new());
         let processes = ProcessBroker::default();
-        let startup = crate::hot_managed::Manager::start(
+        let http = HttpBroker::new();
+        let startup = crate::hot_managed::Manager::start_with_http(
             launch,
             &release,
             book.clone(),
             broker.clone(),
             processes.clone(),
+            http.clone(),
         );
         let (end, ended) = tokio::sync::oneshot::channel::<()>();
         // The initial brain already needs the broker for its Claude startup probe.
@@ -45,6 +47,7 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             listener,
             broker.clone(),
             processes,
+            http,
             book,
             manager.clone(),
             async {
@@ -140,7 +143,16 @@ pub(crate) async fn serve(
     statuses: Arc<StatusBook>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> io::Result<()> {
-    serve_with(listener, broker, ProcessBroker::default(), statuses, Arc::default(), shutdown).await
+    serve_with(
+        listener,
+        broker,
+        ProcessBroker::default(),
+        HttpBroker::new(),
+        statuses,
+        Arc::default(),
+        shutdown,
+    )
+    .await
 }
 
 type Managed = Arc<std::sync::OnceLock<Arc<crate::hot_managed::Manager>>>;
@@ -148,6 +160,7 @@ async fn serve_with(
     mut listener: hot_ipc::Listener,
     broker: BridgeBroker,
     processes: ProcessBroker,
+    http: HttpBroker,
     statuses: Arc<StatusBook>,
     managed: Managed,
     shutdown: impl std::future::Future<Output = ()>,
@@ -166,13 +179,15 @@ async fn serve_with(
         let broker = broker.clone();
         let statuses = Arc::clone(&statuses);
         let processes = processes.clone();
+        let http = http.clone();
         let manager = managed.clone();
         links.spawn(async move {
             // Never print untrusted commands: the spawn request includes bridge env.
-            let _ = dispatch(link, broker, statuses, processes, manager).await;
+            let _ = dispatch(link, broker, statuses, processes, http, manager).await;
         });
     };
     links.shutdown().await;
+    http.stop_all().await;
     broker.stop_all().await;
     result
 }
@@ -182,6 +197,7 @@ async fn dispatch(
     broker: BridgeBroker,
     statuses: Arc<StatusBook>,
     processes: ProcessBroker,
+    http: HttpBroker,
     managed: Managed,
 ) -> io::Result<()> {
     let mut link = tokio::io::BufReader::new(link);
@@ -231,6 +247,12 @@ async fn dispatch(
         let result = tokio::task::spawn_blocking(move || processes.run(command)).await.map_err(io::Error::other)?;
         let response = result.unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
         return link.get_mut().write_all(format!("{response}\n").as_bytes()).await;
+    }
+    if msg["op"]
+        .as_str()
+        .is_some_and(|op| op.starts_with("http_") || op == "agy_gateway_ensure")
+    {
+        return http.serve(msg, link).await;
     }
     broker.serve(serde_json::from_value(msg)?, link).await
 }

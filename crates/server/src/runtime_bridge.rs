@@ -244,6 +244,8 @@ pub struct ProviderRegistry {
     agy_gateway_config: Mutex<harness_providers::GeminiNativeConfig>,
     agy_gateway: Mutex<Option<Arc<harness_providers::GeminiNativeProvider>>>,
     agy_gateway_sidecar: Option<Arc<harness_providers::agy_gateway_sidecar::AgyGatewaySidecar>>,
+    keeper_http: Mutex<Option<Arc<dyn harness_providers::keeper_http::KeeperHttpClient>>>,
+    native_stream_tracker: Arc<harness_providers::keeper_http::NativeStreamTracker>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     claude_channel_write: Mutex<()>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
