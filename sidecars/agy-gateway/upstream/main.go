@@ -68,7 +68,7 @@ func newTransport() *http.Transport {
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: 300 * time.Second,
 		DisableCompression:    true, // Accept-Encoding 由调用方原样带（agy 发 gzip），不自动解压
 	}
 }

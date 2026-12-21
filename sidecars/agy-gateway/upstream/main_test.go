@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"time"
 	"testing"
 )
 
@@ -131,8 +132,8 @@ func TestHandlerStripsHopByHopHeadersOnRequestAndResponse(t *testing.T) {
 
 func TestTimeoutsConfigured(t *testing.T) {
 	tr := newTransport()
-	if tr.ResponseHeaderTimeout <= 0 {
-		t.Errorf("Transport.ResponseHeaderTimeout = %v, want > 0", tr.ResponseHeaderTimeout)
+	if tr.ResponseHeaderTimeout < 300*time.Second {
+		t.Errorf("Transport.ResponseHeaderTimeout = %v, want >= 300s", tr.ResponseHeaderTimeout)
 	}
 	srv := newServer("127.0.0.1:0", http.NotFoundHandler())
 	if srv.ReadHeaderTimeout <= 0 {

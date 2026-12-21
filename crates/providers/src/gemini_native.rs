@@ -32,7 +32,7 @@ pub const DEFAULT_AGY_GATEWAY_BASE_URL: &str = "http://127.0.0.1:8790";
 
 /// 默认流空闲读超时（两次收到字节之间的最大等待；网关本身不再有整回合硬截止）。
 /// Default SSE idle timeout between chunks; the gateway itself no longer enforces a total deadline.
-pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(130);
+pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(315);
 
 /// `Message.native_items` 中标记 Gemini 原生项的 backend 名称 / Backend tag for Gemini native items.
 pub const GEMINI_NATIVE_BACKEND: &str = "gemini_native";
@@ -1202,9 +1202,9 @@ async fn post_gemini_sse_with_retry(
     post_gemini_sse_with_retry_inner(transport, req, policy, cancel, true).await
 }
 
-/// 本地 AGY 网关上游响应头超时跨重试累计时间预算：单次网关超时为 120s，允许至多重试 1 次（总计约 4 分钟），避免连续 3 次 120s 静默空等 6 分钟。
-/// Cumulative retry budget for upstream response-header timeouts via local AGY gateway (120s per attempt => at most 1 retry / ~4 min).
-const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(200);
+/// 本地 AGY 网关上游响应头超时跨重试累计时间预算：单次网关超时为 300s，允许至多重试 1 次（总计至多 2 次尝试），避免连续 3 次 300s 空等 15 分钟。
+/// Cumulative retry budget for upstream response-header timeouts via local AGY gateway (300s per attempt => at most 1 retry / 2 attempts).
+const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(420);
 
 fn is_upstream_header_timeout(err: &ProviderError) -> bool {
     match err {
@@ -2899,7 +2899,7 @@ mod tests {
                 let hits = Arc::clone(&self.0);
                 Box::pin(async move {
                     hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    tokio::time::sleep(Duration::from_secs(300)).await;
                     Err(HttpTransportError::Status(HttpStatusFailure {
                         status: 502,
                         retry_after_ms: None,
@@ -2925,7 +2925,7 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "120s header timeout should retry at most once (2 total attempts)");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "300s header timeout should retry at most once (2 total attempts)");
         let recorded = notices.lock().expect("notices").clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].attempt, 1);

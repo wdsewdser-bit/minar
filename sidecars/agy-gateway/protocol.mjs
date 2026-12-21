@@ -67,7 +67,7 @@ export function bindAbort(response, job, kill) {
   })
 }
 
-export const DEFAULT_IDLE_TIMEOUT_MS = 120_000
+export const DEFAULT_IDLE_TIMEOUT_MS = 300_000
 
 export function parseIdleTimeoutMs(raw, fallback = DEFAULT_IDLE_TIMEOUT_MS) {
   if (raw === undefined || raw === null || raw === '') return fallback
