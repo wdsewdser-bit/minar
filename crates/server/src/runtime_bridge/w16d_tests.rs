@@ -828,3 +828,73 @@ return reply;
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_daemon_and_background_subagent_do_not_block_window_handoff() {
+    use super::w11_review_tests::Fixture;
+    use harness_runtime::ToolRunner;
+    use harness_tools::{CancelToken, DaemonStartOptions, JobKind, JobState};
+
+    let f = Fixture::new();
+    let sid = f.create();
+    let _handle = f.service.ensure_session(&sid).unwrap();
+    let runner = f.service.sessions.lock().unwrap()[&sid]
+        .session_tool_runner
+        .clone();
+
+    // 1. A running session daemon keeps cache keepalive background work active,
+    //    but must NOT block Claude window handoff.
+    #[cfg(windows)]
+    let cmd = "ping -n 30 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let cmd = "sleep 30";
+    let status = runner
+        .gateway
+        .lock()
+        .unwrap()
+        .daemon_start("handoff-bg-srv", cmd, DaemonStartOptions::default())
+        .unwrap();
+    assert_eq!(status.state, harness_types::events::DaemonState::Running);
+    assert!(runner.has_background_work());
+    assert!(!runner.blocks_window_handoff());
+    assert!(runner.window_handoff_block_reason().is_none());
+    let _ = runner.gateway.lock().unwrap().daemon_stop("handoff-bg-srv");
+    assert!(!runner.has_background_work());
+
+    // 2. An active background subagent keeps cache keepalive active,
+    //    but must NOT block parent window handoff.
+    f.service
+        .registry
+        .cache_keepalive
+        .subagents
+        .lock()
+        .unwrap()
+        .insert(sid.clone(), 1);
+    assert!(runner.has_background_work());
+    assert!(!runner.blocks_window_handoff());
+    assert!(runner.window_handoff_block_reason().is_none());
+    f.service
+        .registry
+        .cache_keepalive
+        .subagents
+        .lock()
+        .unwrap()
+        .remove(&sid);
+    assert!(!runner.has_background_work());
+
+    // 3. An unsettled foreground/non-durable job STILL blocks window handoff
+    //    and reports the blocking job ID clearly.
+    let job_id = runner
+        .jobs
+        .register_foreground_job(JobKind::Exec, "still-running", CancelToken::new());
+    assert!(runner.blocks_window_handoff());
+    let reason = runner.window_handoff_block_reason().unwrap();
+    assert!(reason.contains(job_id.as_str()), "unexpected reason: {reason}");
+    runner
+        .jobs
+        .finish_job(&job_id, JobState::Succeeded, Some(0), vec![], None);
+    assert!(!runner.blocks_window_handoff());
+    assert!(runner.window_handoff_block_reason().is_none());
+
+    f.shutdown().await;
+}

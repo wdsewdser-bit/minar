@@ -1727,9 +1727,9 @@ impl WindowTurn {
         let explicit = !automatic && !resume && !safety && std::mem::take(&mut state.requested);
         let ledger_rejected = explicit && state.batch_ledger_failed;
         if explicit { state.model_requested = false; }
-        if unsafe_boundary(reg) {
+        if let Some(reason) = unsafe_boundary_reason(reg) {
             if explicit && !ledger_rejected {
-                return self.reject_at_boundary(old, "tools or background jobs are still active, or the run was cancelled");
+                return self.reject_at_boundary(old, &reason);
             }
             return Ok(if ledger_rejected { json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}) }
                 else { json!({"switch":false}) });
@@ -1940,8 +1940,8 @@ impl WindowTurn {
             .filter(|p| p.token == token && p.old != new)
             .cloned()
             .ok_or("No matching candidate")?;
-        if unsafe_boundary(reg) {
-            return Err("Run has active or cancelled tools/jobs".into());
+        if let Some(reason) = unsafe_boundary_reason(reg) {
+            return Err(format!("Cannot commit window switch at unsafe boundary: {reason}"));
         }
         if let Some(wake) = &self.after_turn {
             if pending.old == wake.native && (!self.store.read_with(|db| {
@@ -2023,10 +2023,14 @@ impl WindowTurn {
     }
 }
 
-fn unsafe_boundary(reg: &SessionMcpRegistration) -> bool {
-    reg.turn_cancel.lock().expect("turn_cancel").is_cancelled()
-        || reg.activity.is_active()
-        || reg.tool_runner.blocks_window_handoff()
+fn unsafe_boundary_reason(reg: &SessionMcpRegistration) -> Option<String> {
+    if reg.turn_cancel.lock().expect("turn_cancel").is_cancelled() {
+        return Some("the run was cancelled".into());
+    }
+    if reg.activity.is_active() {
+        return Some("a foreground tool call is still active".into());
+    }
+    reg.tool_runner.window_handoff_block_reason()
 }
 
 fn required<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {

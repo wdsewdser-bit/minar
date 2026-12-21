@@ -286,14 +286,6 @@ impl ToolRunner for SessionToolRunner {
             || self.blocks_window_handoff()
             || self.gateway.try_lock().map_or(true, |gw| gw.daemon_list().iter()
                 .any(|d| d.state == harness_types::events::DaemonState::Running))
-    }
-    fn blocks_window_handoff(&self) -> bool {
-        if self.jobs.blocks_handoff() { return true; }
-        let Ok(gateway) = self.gateway.try_lock() else { return true; };
-        gateway.daemons()
-                .list_session_daemons()
-                .iter()
-                .any(|d| matches!(d.state, harness_types::events::DaemonState::Running))
             || self
                 .subagent_registry
                 .as_ref()
@@ -308,6 +300,16 @@ impl ToolRunner for SessionToolRunner {
                         .unwrap_or(0)
                         > 0
                 })
+    }
+    fn blocks_window_handoff(&self) -> bool {
+        // Session daemons (owned by ToolGateway/Keeper) and detached background subagents
+        // (independent child sessions reporting via durable job_notification) outlive
+        // Claude native windows cleanly and must not trap a session past its context limit.
+        // Foreground tools and foreground subagents are already gated by ToolActivity.
+        self.jobs.blocks_handoff()
+    }
+    fn window_handoff_block_reason(&self) -> Option<String> {
+        self.jobs.handoff_block_reason()
     }
     fn on_turn_start(&self) {
         self.slump_context.lock().expect("slump context").consulted = false;

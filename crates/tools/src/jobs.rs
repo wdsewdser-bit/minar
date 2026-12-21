@@ -694,11 +694,45 @@ impl JobRegistry {
     }
 
     pub fn blocks_handoff(&self) -> bool {
-        self.jobs.lock().unwrap().values().any(|e| {
-            let durable = (e.background && e.origin_run.is_some())
-                || e.cancel.parent_execution.as_ref().is_some_and(|parent| parent.0.lock().unwrap().promoted);
-            !e.settled && (!durable || e.cancel.is_cancelled())
-        })
+        self.handoff_block_reason().is_some()
+    }
+
+    pub fn handoff_block_reason(&self) -> Option<String> {
+        let jobs = self.jobs.lock().unwrap();
+        let mut blocking: Vec<String> = jobs
+            .values()
+            .filter(|e| {
+                let durable = (e.background && e.origin_run.is_some())
+                    || e.cancel
+                        .parent_execution
+                        .as_ref()
+                        .is_some_and(|parent| parent.0.lock().unwrap().promoted);
+                !e.settled && (!durable || e.cancel.is_cancelled())
+            })
+            .map(|e| {
+                let suffix = if e.cancel.is_cancelled() {
+                    "cancelling"
+                } else {
+                    "foreground/non-durable"
+                };
+                format!("{} ({suffix})", e.record.job_id.as_str())
+            })
+            .collect();
+        if blocking.is_empty() {
+            return None;
+        }
+        blocking.sort();
+        let total = blocking.len();
+        blocking.truncate(3);
+        let more = if total > 3 {
+            format!(" (+{} more)", total - 3)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "unsettled job(s) still active: {}{more}",
+            blocking.join(", ")
+        ))
     }
 
     pub fn is_bridge_background(&self, id: &JobId) -> bool {
@@ -1077,13 +1111,17 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     let outer = registry.register_bridge_job(JobKind::RunCode,"script".into(),token.clone(),"test");
     let inner = registry.register_foreground_job(JobKind::Exec,"nested",token.nested());
     assert!(registry.blocks_handoff() && slot.try_lock().is_err());
+    assert!(registry.handoff_block_reason().unwrap().contains(outer.as_str()));
     assert!(registry.promote(&outer).unwrap());
     assert!(!registry.blocks_handoff() && slot.try_lock().is_ok());
+    assert!(registry.handoff_block_reason().is_none());
     assert!(registry.cancel(&outer));
     assert!(registry.blocks_handoff());
+    assert!(registry.handoff_block_reason().unwrap().contains("cancelling"));
     registry.finish_job(&inner, JobState::Cancelled, None, vec![], None);
     registry.finish_job(&outer, JobState::Cancelled, None, vec![], None);
     assert!(!registry.blocks_handoff());
+    assert!(registry.handoff_block_reason().is_none());
     let id = registry.register_bridge_job(JobKind::RunCode,"large output".into(),CancelToken::new(),"test");
     assert!(registry.promote(&id).unwrap());
     let output = "中".repeat(60_000);

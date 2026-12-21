@@ -276,6 +276,10 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn blocks_window_handoff(&self) -> bool {
         self.has_background_work() || self.bridge_job_registry().is_some_and(|jobs| jobs.blocks_handoff())
     }
+    fn window_handoff_block_reason(&self) -> Option<String> {
+        self.blocks_window_handoff()
+            .then(|| "background work is still active".to_owned())
+    }
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
     fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
