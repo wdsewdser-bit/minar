@@ -84,6 +84,7 @@ export function canApplyContextUsage(current: ContextUsage | null | undefined, i
 export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
   "AGY_HANDOFF_REBUILD",
   "AGY_STARTING",
+  "MODEL_SWITCH_CONTEXT_REBUILT",
   "PROVIDER_RETRYING",
   "REWIND_RECOVERED",
   "SAFETY_BLOCK_RETRY",
@@ -185,6 +186,9 @@ export function runPhaseLabel(
       }
       if (isRewindRecoveredWarning((event.data ?? {}) as Record<string, unknown>)) {
         return hasLiveBlocks ? null : "已用回退上下文重建会话 / Rebuilt session with rewind context";
+      }
+      if (event.data?.code === "MODEL_SWITCH_CONTEXT_REBUILT") {
+        return hasLiveBlocks ? null : "已切换模型并重建会话 / Switched model and rebuilt session";
       }
       if (event.data?.code === "PROVIDER_RETRYING") {
         if (latestLiveEventSeq && compareDecimal(latestLiveEventSeq, event.seq) >= 0) {

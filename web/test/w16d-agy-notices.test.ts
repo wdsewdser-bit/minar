@@ -51,6 +51,21 @@ test("回退恢复提示不长挂在回合底部告警条，并入状态行并�
   assert.equal(runPhaseLabel(coded, null), null);
 });
 
+test("切换模型重建会话提示不长挂底部告警条，并入状态行并在输出开始后消失 / MODEL_SWITCH_CONTEXT_REBUILT is normal flow", () => {
+  const switched = [
+    ev("1", "run.started", {}),
+    ev("2", "provider.warning", {
+      code: "MODEL_SWITCH_CONTEXT_REBUILT",
+      message: "切换模型：已使用公开正文重建独立原生会话，不转交前一模型的 thinking / Model switched with public text only",
+    }),
+  ];
+  assert.deepEqual(backendNotices(switched), []);
+  assert.match(runPhaseLabel(switched, "run-2") ?? "", /已切换模型并重建会话/);
+  assert.equal(runPhaseLabel(switched, "run-2", true), null);
+  assert.equal(runPhaseLabel([...switched, ev("3", "message.part", { kind: "reasoning", text: "ok" })], "run-2"), null);
+  assert.equal(runPhaseLabel(switched, null), null);
+});
+
 test("未知错误显示具体原因而非通用文案 / unknown errors show the concrete reason", () => {
   assert.equal(explainError("upstream said: model overloaded\nstack..."), "upstream said: model overloaded");
   assert.match(explainError(""), /请检查供应商状态/);
