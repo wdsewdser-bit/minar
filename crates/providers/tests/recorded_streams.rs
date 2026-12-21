@@ -1807,8 +1807,8 @@ fn capability_table_models_and_channel_cache_ttl() {
 
     for model_id in [
         "claude-fable-5-2",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
     ] {
         let entry = table.get("anthropic", model_id).unwrap();
@@ -1817,11 +1817,12 @@ fn capability_table_models_and_channel_cache_ttl() {
         assert!(entry.capabilities.can_strip_thinking_in_window);
     }
     assert!(!table.get("anthropic", "claude-fable-5-2").unwrap().capabilities.lossless_thinking_switch);
-    assert!(!table.get("anthropic", "claude-opus-5-5").unwrap().capabilities.lossless_thinking_switch);
+    assert!(!table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.lossless_thinking_switch);
+    assert!(!table.get("anthropic", "claude-sonnet-5-6").unwrap().capabilities.lossless_thinking_switch);
 
     let updated = table.set_channel_cache_ttl("anthropic", 3600);
     assert_eq!(updated, 4);
-    assert_eq!(table.get("anthropic", "claude-opus-5-5").unwrap().capabilities.cache_ttl_secs, 3600);
+    assert_eq!(table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.cache_ttl_secs, 3600);
     assert_eq!(table.get("deepseek", "ds4.1f").unwrap().capabilities.cache_ttl_secs, 600);
 }
 

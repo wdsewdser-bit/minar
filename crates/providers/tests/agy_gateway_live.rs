@@ -42,6 +42,7 @@ async fn drain_stream(
             ModelEvent::Usage { usage } => usage_out = Some(usage),
             ModelEvent::PartialUsage { .. }
             | ModelEvent::ContextSnapshot { .. } | ModelEvent::RequestCacheUsage { .. }
+            | ModelEvent::ThinkingProgress { .. }
             | ModelEvent::Finished { .. } => {}
         }
     }

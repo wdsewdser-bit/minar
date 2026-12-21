@@ -6,10 +6,12 @@
   {"id":"claude-opus-4-7","context":1000000,"output":32000,"thinking":{"kind":"adaptive","off_behavior":"unsupported","max_effort":"max"},"prices":[15,75],"aliases":[]},
   {"id":"claude-opus-4-8","context":1000000,"output":32000,"thinking":{"kind":"adaptive","off_behavior":"unsupported","max_effort":"max"},"prices":[15,75],"aliases":[]},
   {"id":"claude-opus-5","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"unsupported","max_effort":"max"},"prices":[15,75],"aliases":[]},
-  {"id":"claude-opus-5-5","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"unsupported","max_effort":"max"},"prices":[15,75],"native_alias":"claude/opus","aliases":["opus"],"fallback":true},
+  {"id":"claude-opus-5-5","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"unsupported","max_effort":"max"},"prices":[15,75],"aliases":[],"fallback":true},
+  {"id":"claude-opus-5-6","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"unsupported","max_effort":"max"},"prices":[4,20],"native_alias":"claude/opus","aliases":["opus"],"fallback":true},
   {"id":"claude-sonnet-4-6","context":1000000,"output":64000,"thinking":{"kind":"adaptive","off_behavior":"between_tools","max_effort":"high"},"prices":[3,15],"aliases":[]},
   {"id":"claude-sonnet-5","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"between_tools","max_effort":"high"},"prices":[3,15],"aliases":[]},
-  {"id":"claude-sonnet-5-5","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"between_tools","max_effort":"high"},"prices":[3,15],"native_alias":"claude/sonnet","aliases":["sonnet"]},
+  {"id":"claude-sonnet-5-5","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"between_tools","max_effort":"high"},"prices":[3,15],"aliases":[]},
+  {"id":"claude-sonnet-5-6","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"unsupported","max_effort":"max"},"prices":[2,10],"native_alias":"claude/sonnet","aliases":["sonnet"],"fallback":true},
   {"id":"claude-haiku-4-5","context":200000,"output":16384,"thinking":{"kind":"adaptive","off_behavior":"disabled","max_effort":"high"},"prices":[1,5],"aliases":[]},
   {"id":"claude-haiku-5-5","context":1000000,"output":128000,"thinking":{"kind":"adaptive","off_behavior":"disabled","max_effort":"high"},"prices":[1,5],"native_alias":"claude/haiku","aliases":["haiku"],"fallback":true}
 ]

@@ -183,6 +183,7 @@ async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, Provider
             | ModelEvent::ToolCall { .. }
             | ModelEvent::PartialUsage { .. }
             | ModelEvent::ContextSnapshot { .. } | ModelEvent::RequestCacheUsage { .. }
+            | ModelEvent::ThinkingProgress { .. }
             | ModelEvent::Finished { .. } => {}
         }
     }
