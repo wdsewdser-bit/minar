@@ -45,7 +45,8 @@ const id=()=>crypto.randomBytes(18).toString('hex')
 const stopKey=id(), control=path.join(state,'control.json')
 const plainEnv={...env}
 for(const k of Object.keys(plainEnv)) if(/^(https?_proxy|all_proxy|no_proxy)$/i.test(k))delete plainEnv[k]
-const agent=new http.Agent({keepAlive:true})
+const MAX_BODY_BYTES=64*1024*1024
+const agent=new http.Agent({keepAlive:true,keepAliveMsecs:15_000,maxSockets:64})
 let stopping=false, shutdownTask
 function track(proc) { children.add(proc); proc.once('close',()=>children.delete(proc)); return proc }
 function kill(proc) {
@@ -55,21 +56,21 @@ function kill(proc) {
   killer.on('error',()=>proc.kill())
   killer.on('exit',code=>{if(code!==0&&proc.exitCode===null&&proc.signalCode===null)proc.kill()})
 }
-function conn(sock){sockets.add(sock);sock.once('close',()=>sockets.delete(sock))}
-function send(res,status,obj) {
+function conn(sock){sock.setNoDelay?.(true);sockets.add(sock);sock.once('close',()=>sockets.delete(sock))}
+function send(res,status,obj,extraHeaders) {
   if(res.destroyed||res.writableEnded)return
-  if(!res.headersSent)res.writeHead(status,{'content-type':'application/json; charset=utf-8'})
+  if(!res.headersSent)res.writeHead(status,{'content-type':'application/json; charset=utf-8',...extraHeaders})
   res.end(JSON.stringify(obj))
 }
 const errObj=(status,code,message)=>({error:{code:status,message,status:status===400?'INVALID_ARGUMENT':status===401?'UNAUTHENTICATED':status===403?'PERMISSION_DENIED':status===429?'RESOURCE_EXHAUSTED':status===404?'NOT_FOUND':'UNAVAILABLE',details:[{'@type':'type.googleapis.com/google.rpc.ErrorInfo',reason:code,domain:'harness.agy-gateway'}]}})
 function fail(job,status,code,message) {
   if(job.cancelled||job.res.destroyed)return
-  log(job.ref,'error',{code,status,model:job.model})
+  log(job.ref,'error',{code,status,model:job.model,detail:String(message??'').slice(0,300)})
   const payload=errObj(status,code,message)
   if(job.res.headersSent){job.res.end('data: '+JSON.stringify(payload)+'\n\n');return}
   send(job.res,status,payload)
 }
-async function read(req,n=16*1024*1024,onChunk){
+async function read(req,n=MAX_BODY_BYTES,onChunk){
   const chunks=[];let count=0
   for await(const c of req){onChunk?.(c);count+=c.length;if(count>n)throw new GatewayError('REQUEST_TOO_LARGE',400,'Request too large');chunks.push(c)}
   return Buffer.concat(chunks)
@@ -95,9 +96,9 @@ const mitm=http.createServer(async(req,res)=>{
   job.used=true
   job.touch?.()
   try{
-    let raw=await read(req,16*1024*1024,()=>job.touch?.())
+    let raw=await read(req,MAX_BODY_BYTES,()=>job.touch?.())
     if(job.cancelled||job.timedOut)return
-    if(req.headers['content-encoding']==='gzip')raw=zlib.gunzipSync(raw,{maxOutputLength:16*1024*1024})
+    if(req.headers['content-encoding']==='gzip')raw=zlib.gunzipSync(raw,{maxOutputLength:MAX_BODY_BYTES})
     const envelope=JSON.parse(raw)
     const out=Buffer.from(JSON.stringify(replaceRequest(envelope,job.body)))
     const headers=proxyHeaders(req,host)
@@ -114,14 +115,20 @@ const mitm=http.createServer(async(req,res)=>{
       if(job.cancelled||job.timedOut){job.abort();return}
       try{
         if(r.statusCode!==200){
-          const raw=await read(body,16*1024*1024,()=>job.touch?.());let obj
+          const raw=await read(body,MAX_BODY_BYTES,()=>job.touch?.());let obj
           if(!r.complete||r.aborted)throw new Error('upstream error body truncated')
           try{obj=JSON.parse(raw)}catch{}
           const snippet=String(raw??'').replace(/\s+/g,' ').trim().slice(0,400)
           log(job.ref,'error',{status:r.statusCode,code:'UPSTREAM_REJECTED',model:job.model,body:snippet})
-          // Keep the upstream status and reason visible; a 429 stays a rate limit so the caller backs off.
-          if(obj?.error)send(job.res,r.statusCode,obj)
-          else fail(job,r.statusCode===429?429:502,'UPSTREAM_REJECTED','Gemini rejected the upstream request (upstream HTTP '+r.statusCode+(snippet?': '+snippet:'')+')')
+          const passthrough={}
+          if(r.headers['retry-after'])passthrough['retry-after']=String(r.headers['retry-after'])
+          if(r.headers['retry-after-ms'])passthrough['retry-after-ms']=String(r.headers['retry-after-ms'])
+          // Keep the upstream status and reason visible; a 429/401/403 stays accurate so the caller backs off or rotates.
+          if(obj?.error)send(job.res,r.statusCode,obj,passthrough)
+          else {
+            const mappedStatus=[400,401,403,404,429].includes(r.statusCode)?r.statusCode:502
+            fail(job,mappedStatus,'UPSTREAM_REJECTED','Gemini rejected the upstream request (upstream HTTP '+r.statusCode+(snippet?': '+snippet:'')+')')
+          }
           return
         }
         const merged={};let seen=false
@@ -148,10 +155,10 @@ const mitm=http.createServer(async(req,res)=>{
       finally{ack()}
     })
     job.abort=()=>u.destroy()
-    u.on('error',()=>{if(!job.cancelled&&!job.timedOut)fail(job,502,'UPSTREAM_CONNECTION_ERROR','Could not reach Gemini');ack()})
+    u.on('error',err=>{if(!job.cancelled&&!job.timedOut)fail(job,502,'UPSTREAM_CONNECTION_ERROR','Could not reach Gemini'+(err?.message?': '+String(err.message).slice(0,200):''));ack()})
     u.end(out)
     log(job.ref,'gateway',{model:job.model,stream:job.stream})
-  }catch{if(!job.cancelled&&!job.timedOut)fail(job,502,'AGY_REQUEST_INVALID','Could not read agy generation request');ack()}
+  }catch(err){if(!job.cancelled&&!job.timedOut)fail(job,502,'AGY_REQUEST_INVALID','Could not read agy generation request'+(err?.message?': '+String(err.message).slice(0,200):''));ack()}
 })
 const proxy=http.createServer((_q,res)=>send(res,400,{}))
 proxy.on('connection',conn)
@@ -198,8 +205,10 @@ const service=http.createServer(async(req,res)=>{
       fail(job,504,'AGY_TIMEOUT','No completed Gemini response before idle deadline')
     })
     job.touch=idle.reset
+    let killTimer=null
+    const clearKillTimer=()=>{if(killTimer!==null){clearTimeout(killTimer);killTimer=null}}
     res.once('close',()=>{idle.clear();jobs.delete(ref);if(job.cancelled&&!job.timedOut)log(ref,'error',{code:'CLIENT_DISCONNECTED',model,account:accountSlot})})
-    res.once('finish',()=>{idle.clear();setTimeout(()=>kill(job.child),12000).unref()})
+    res.once('finish',()=>{idle.clear();killTimer=setTimeout(()=>kill(job.child),5000);killTimer.unref?.()})
     const proxyUrl='http://'+ref+':x@'+HOST+':'+proxyPort
     const agyArgs=accountDir
       ?['--gemini_dir='+accountDir,'--print=HARNESS-GATEWAY-'+ref,'--model',model,'--output-format','stream-json']
@@ -223,13 +232,22 @@ const service=http.createServer(async(req,res)=>{
       }
     })
     child.once('spawn',()=>log(ref,'gateway',{event:'agy_spawn',pid:child.pid,model,account:accountSlot}))
-    child.once('error',()=>{if(!job.cancelled&&!job.timedOut)fail(job,502,'AGY_SPAWN_FAILED','Could not start agy')})
-    child.once('close',()=>{
-      log(ref,job.cancelled?'error':'gateway',{event:'agy_exit',pid:child.pid,model,account:accountSlot})
-      if(!job.used&&!job.authFailed&&!job.cancelled&&!job.timedOut&&!res.writableEnded)fail(job,502,'AGY_NO_REQUEST','agy exited before sending a generation request')
+    child.once('error',err=>{clearKillTimer();if(!job.cancelled&&!job.timedOut)fail(job,502,'AGY_SPAWN_FAILED','Could not start agy'+(err?.message?': '+String(err.message).slice(0,200):''))})
+    child.once('close',(code,signal)=>{
+      clearKillTimer()
+      const stderrTail=stderrBuf.replace(/\s+/g,' ').trim().slice(-240)
+      log(ref,job.cancelled?'error':'gateway',{event:'agy_exit',pid:child.pid,code,signal,model,account:accountSlot,...(!job.used&&stderrTail?{stderr:stderrTail}:{})})
+      if(!job.used&&!job.authFailed&&!job.cancelled&&!job.timedOut&&!res.writableEnded){
+        const reason=stderrTail?': '+stderrTail:(code!==null?' (exit '+code+')':signal?' (signal '+signal+')':'')
+        fail(job,502,'AGY_NO_REQUEST','agy exited before sending a generation request'+reason)
+      }
     })
   }catch(e){fail(job,e.status??500,e.code??'INTERNAL',e instanceof GatewayError?e.message:'Gateway request failed')}
 })
+// Exceed reqwest's 30s pool_idle_timeout so client always closes idle keep-alive sockets first.
+service.keepAliveTimeout=65_000
+service.headersTimeout=70_000
+service.requestTimeout=0
 service.on('connection',conn)
 
 function shutdown(){

@@ -12,6 +12,7 @@ import {
   merge,
   bindAbort,
   bindIdleTimeout,
+  DEFAULT_IDLE_TIMEOUT_MS,
   isCachedBinaryFresh,
   resolveDefaultAgyBin,
   resolveAccountGeminiDir,
@@ -245,4 +246,8 @@ test('isAgyAuthFailureStderr detects unauthenticated CLI stderr',()=>{
   assert.equal(isAgyAuthFailureStderr('Not signed in: sign in from the conversation'),true)
   assert.equal(isAgyAuthFailureStderr('oauth2: invalid_grant'),true)
   assert.equal(isAgyAuthFailureStderr('normal stderr warning'),false)
+})
+
+test('DEFAULT_IDLE_TIMEOUT_MS strictly wraps Go 300s ResponseHeaderTimeout',()=>{
+  assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 315_000)
 })

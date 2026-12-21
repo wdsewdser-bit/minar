@@ -74,7 +74,7 @@ func newTransport() *http.Transport {
 		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}}, // agy 的 ClientHello 带 ALPN http/1.1
 		Protocols:             &protos,
 		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       30 * time.Second,
+		IdleConnTimeout:       15 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 300 * time.Second,
 		DisableCompression:    true, // Accept-Encoding 由调用方原样带（agy 发 gzip），不自动解压
@@ -95,8 +95,12 @@ func newHandler(client *http.Client) http.Handler {
 		}
 		copyFilteredHeaders(req.Header, r.Header, "X-Upstream-Host", "Host")
 		req.ContentLength = r.ContentLength
+		started := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
+			if r.Context().Err() == nil {
+				log.Printf("upstream request error after %s (%s %s): %v", time.Since(started).Round(time.Millisecond), r.Method, r.URL.Path, err)
+			}
 			http.Error(w, "upstream: "+err.Error(), http.StatusBadGateway)
 			return
 		}

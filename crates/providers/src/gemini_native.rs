@@ -32,7 +32,7 @@ pub const DEFAULT_AGY_GATEWAY_BASE_URL: &str = "http://127.0.0.1:8790";
 
 /// 默认流空闲读超时（两次收到字节之间的最大等待；网关本身不再有整回合硬截止）。
 /// Default SSE idle timeout between chunks; the gateway itself no longer enforces a total deadline.
-pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(315);
+pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// `Message.native_items` 中标记 Gemini 原生项的 backend 名称 / Backend tag for Gemini native items.
 pub const GEMINI_NATIVE_BACKEND: &str = "gemini_native";
@@ -142,7 +142,11 @@ pub struct GeminiNativeProvider {
 
 impl GeminiNativeProvider {
     pub fn new(config: GeminiNativeConfig) -> Self {
-        let transport = Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts));
+        let transport = if crate::keeper_http::is_loopback_url(&config.base_url) {
+            Arc::new(ReqwestTransport::with_timeouts_no_proxy(config.http_timeouts))
+        } else {
+            Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts))
+        };
         Self::with_transport(config, transport)
     }
 
@@ -1237,6 +1241,8 @@ fn is_upstream_header_timeout(err: &ProviderError) -> bool {
             let lower = message.to_ascii_lowercase();
             lower.contains("timeout awaiting response headers")
                 || lower.contains("no response headers after ")
+                || lower.contains("agy_timeout")
+                || lower.contains("timed out waiting for gemini")
         }
         _ => false,
     }
@@ -3012,5 +3018,15 @@ mod tests {
         );
         let e2 = next_event(&mut s2).await.unwrap().expect_err("UPSTREAM_STREAM_ERROR must fail");
         assert!(matches!(e2, ProviderError::Transport { retryable: true, .. }), "{e2:?}");
+    }
+
+    #[test]
+    fn is_upstream_header_timeout_recognizes_agy_timeout_and_idle_ladder() {
+        assert_eq!(DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT, Duration::from_secs(330));
+        let err = ProviderError::Transport {
+            message: "Gemini gateway HTTP 504 [AGY_TIMEOUT]: Timed out waiting for Gemini".into(),
+            retryable: true,
+        };
+        assert!(is_upstream_header_timeout(&err));
     }
 }

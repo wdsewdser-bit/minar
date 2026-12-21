@@ -676,9 +676,24 @@ impl ReqwestTransport {
         let client = reqwest::Client::builder()
             .connect_timeout(timeouts.connect_timeout)
             .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(30))
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .expect("reqwest rustls client builder should succeed");
+        Self::with_client(client)
+    }
+
+    /// 面向本机回环地址构建跳过系统代理的 `rustls` 客户端（避免 Windows/Clash 系统代理劫持或额外查找）。
+    /// Construct a `rustls` client with `.no_proxy()` for loopback sidecar endpoints.
+    pub(crate) fn with_timeouts_no_proxy(timeouts: HttpTimeoutConfig) -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(timeouts.connect_timeout)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .build()
+            .expect("reqwest rustls loopback client builder should succeed");
         Self::with_client(client)
     }
 
@@ -686,6 +701,7 @@ impl ReqwestTransport {
         let client = reqwest::Client::builder()
             .connect_timeout(timeouts.connect_timeout)
             .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(30))
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .redirect(reqwest::redirect::Policy::none())
             .build()

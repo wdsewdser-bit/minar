@@ -166,8 +166,8 @@ func TestTransportKeepAliveAndIdleTimeout(t *testing.T) {
 	if tr.DialContext == nil {
 		t.Fatalf("expected DialContext with TCP KeepAlive configured")
 	}
-	if tr.IdleConnTimeout != 30*time.Second {
-		t.Fatalf("expected IdleConnTimeout=30s, got %v", tr.IdleConnTimeout)
+	if tr.IdleConnTimeout != 15*time.Second {
+		t.Fatalf("expected IdleConnTimeout=15s, got %v", tr.IdleConnTimeout)
 	}
 	if tr.ResponseHeaderTimeout != 300*time.Second {
 		t.Fatalf("expected ResponseHeaderTimeout=300s, got %v", tr.ResponseHeaderTimeout)
