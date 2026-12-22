@@ -38,6 +38,7 @@ const { AutomationsSection } = await vite.ssrLoadModule("/src/settings/Automatio
 const { CommandPalette } = await vite.ssrLoadModule("/src/CommandPalette.tsx");
 const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
 const { ChatImageThumbs, sessionImages } = await vite.ssrLoadModule("/src/ChatImagePreview.tsx");
+const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
 const nodes = await vite.ssrLoadModule("virtual:nodes");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await vite.ssrLoadModule("/src/rpcCore.ts");
 
@@ -668,4 +669,36 @@ test("C19. a tool card without images leaves the gallery alone, and images keep 
   second.dispose();
   assert.deepEqual(gallery(), []);
   stop();
+});
+
+test("C19. an event reaches only the tool card it belongs to, and that card still follows its call and its run", () => {
+  const { state, dispatch } = createAppStore();
+  let built = 0;
+  const call = (seq: number, id: string, step: string) => event(seq, "tool.state", { call_id: id, name: "read", state: step, get rationale() { built++; return `步骤 ${id}`; } });
+  const say = (seq: number, id: string) => event(seq, "message.part", { message_id: id, step_id: id, kind: "text", text: `正文 ${id}` });
+  const inRun = (e: DurableEvent) => ({ ...e, run_id: "r1" });
+  dispatch(baseline([
+    event(1, "session.created", { session_id: "s1", title: "t" }),
+    event(2, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "问题" }),
+    ...[event(3, "run.started", { run_id: "r1", input_ids: ["i1"] }), say(4, "m1"), call(5, "甲", "succeeded"), say(6, "m2"), call(7, "乙", "running"), say(8, "m3"), call(9, "丙", "running")].map(inRun),
+  ]));
+  const page = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  for (const key of ["document", "window"]) Object.defineProperty(globalThis, key, { configurable: true, value: page });
+  const { root, dispose } = mountWith(nodes, MessageList, {
+    get session() { return state().sessions.s1; }, live: [], noProvider: false, waiting: null, unsupported: () => false,
+    onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {},
+  });
+  try {
+    const dots = () => findAll(root, (node) => String(node.props.class ?? "").startsWith("act-dot is-")).map((node) => node.props.class.slice("act-dot is-".length));
+    /** How many call events the update read again. */
+    const readBy = (e: DurableEvent) => { built = 0; dispatch({ type: "event.received", event: inRun(e) }); return built; };
+    assert.deepEqual(dots(), ["done", "running", "running"]);
+    assert.equal(readBy(call(10, "乙", "succeeded")), 2, "only the two events of 乙 itself");
+    assert.deepEqual(dots(), ["done", "done", "running"]);
+    assert.equal(readBy(event(11, "run.finished", { run_id: "r1", status: "cancelled", reason: "cancelled", pending_input_ids: [] })), 0);
+    assert.deepEqual(dots(), ["done", "done", "stopped"], "a call cut off by its run stops spinning");
+  } finally {
+    dispose();
+    for (const key of ["document", "window"]) Reflect.deleteProperty(globalThis, key);
+  }
 });

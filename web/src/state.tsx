@@ -1,4 +1,4 @@
-import { batch, createMemo } from "solid-js";
+import { batch, createComputed, createMemo, createSignal } from "solid-js";
 import { $RAW, createStore, unwrap } from "solid-js/store";
 import { compareDecimal, createEmptySession, createInitialState, reduceState, type StateAction } from "./stateCore.ts";
 import type { AppState, SessionLiveBlock, SessionView } from "./types.ts";
@@ -13,6 +13,14 @@ export function createLogMemo<T extends readonly unknown[]>(read: () => T) {
     return { list: ((list as { [$RAW]?: T })[$RAW] ?? list) as T, length: list.length };
   }, undefined, { equals: (a, b) => a?.list === b.list && a.length === b.length });
   return () => snapshot().list;
+}
+
+/** A memo visits every reader whenever something upstream changes, even if its own value stays. This one leaves them
+ *  alone: in a long session one event would otherwise visit tens of thousands of mounted readers. */
+export function createQuiet<T>(read: () => T): () => T {
+  const [value, setValue] = createSignal(undefined as T);
+  createComputed(() => { const next = read(); setValue(() => next); });
+  return value;
 }
 
 const SESSION_KEYS: ReadonlyArray<keyof SessionView> = [
