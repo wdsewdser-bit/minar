@@ -56,6 +56,8 @@ export function ApprovalCards(props: {
           tabindex="0"
           aria-label={`${props.items.length} 项等你批准`}
           onKeyDown={(e) => {
+            // 按住不放只算一次，否则会接着处理排在后面的几项 / A held key counts once, or it would answer the queued cards too.
+            if (e.repeat && (e.key === "Enter" || e.key === "Escape")) { e.preventDefault(); e.stopPropagation(); return; }
             if (e.target !== e.currentTarget || busy(perm()) || e.isComposing) return;
             if (e.key === "Enter") { e.preventDefault(); props.onReply(perm().permission_id, "once"); }
             if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); props.onReply(perm().permission_id, "reject"); }

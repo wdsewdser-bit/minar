@@ -2,17 +2,17 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { after, test } from "node:test";
 import { createServer } from "vite";
-import solid from "vite-plugin-solid";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { findAll, mountable, mountWith, textOf } from "./mountNodes.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
 const vite = await createServer({
   configFile: false,
-  plugins: [solid({ ssr: false })],
+  plugins: mountable(),
   resolve: { conditions: ["browser"] },
   ssr: { resolve: { conditions: ["browser"], externalConditions: ["browser"] }, noExternal: ["solid-js"] },
   server: { middlewareMode: true, ws: false, watch: null },
@@ -27,6 +27,9 @@ const { useSubagentSync } = await vite.ssrLoadModule("/src/hooks/useSubagentSync
 const { useSessionCrud } = await vite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
 const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await vite.ssrLoadModule("/src/hooks/useComposerSubmit.ts");
 const { createInspectorData } = await vite.ssrLoadModule("/src/appInspectorData.ts");
+const { Markdown } = await vite.ssrLoadModule("/src/Markdown.tsx");
+const { ApprovalCards } = await vite.ssrLoadModule("/src/Composer.tsx");
+const nodes = await vite.ssrLoadModule("virtual:nodes");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await vite.ssrLoadModule("/src/rpcCore.ts");
 
 /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
@@ -382,4 +385,63 @@ test("B16. an unconfirmed “继续” keeps its command for a retry instead of 
     assert.match(feedback, /“继续”未发出/, "a definite refusal still says it was not sent");
     assert.equal(composer.currentUnconfirmedSend(), undefined);
   });
+});
+
+test("B6. a streamed delta rebuilds only the block it touches", () => {
+  const [text, setText] = solidReactive.createSignal("# 标题\n\n第一段\n\n- 条目\n\n```js\nlet a = 1;\n```\n\n尾段");
+  const { root, dispose } = mountWith(nodes, Markdown, { get text() { return text(); }, streaming: true });
+  const body = root.children[0];
+  const kept = (delta: string) => { const before = [...body.children]; setText(text() + delta); return before.map((node) => body.children.includes(node)); };
+  assert.deepEqual(kept("继续"), [true, true, true, true, false]);
+  assert.deepEqual(kept("\n\n新段"), [true, true, true, true, true]);
+  assert.equal(textOf(body.children[5]), "新段");
+  dispose();
+});
+
+test("B6. a code block keeps its coloured part while it streams and recolours every 100 ms", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const [text, setText] = solidReactive.createSignal("```js\nlet a = 1;");
+  const { root, dispose } = mountWith(nodes, Markdown, { get text() { return text(); }, streaming: true });
+  const body = root.children[0], box = body.children[0];
+  const code = () => findAll(body, (node) => node.tag === "code")[0];
+  const words = () => findAll(code(), (node) => node.tag === "span").map(textOf);
+  const firstWord = () => findAll(code(), (node) => node.tag === "span")[0];
+  assert.deepEqual(words(), ["let", "1"]);
+  for (const delta of ["\nlet b", " = 2;"]) {
+    setText(text() + delta);
+    t.mock.timers.tick(60);
+    assert.equal(textOf(code()), text().slice(6), "new text shows at once");
+  }
+  assert.ok(body.children[0] === box, "the box and its copy button stay");
+  assert.deepEqual(words(), ["let", "1", "let", "2"], "a steady stream still gets coloured");
+  const settled = firstWord();
+  setText(text() + "\nlet c = 3;");
+  assert.ok(firstWord() === settled, "a delta does not rebuild the coloured part");
+  setText(text() + "\n```\n\n完");
+  assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"], "a finished block is coloured right away");
+  dispose();
+});
+
+test("B8. holding Enter or Esc answers one approval, not the queue behind it", () => {
+  const [items, setItems] = solidReactive.createSignal(["p1", "p2", "p3"].map((permission_id) => ({ permission_id, action: "shell.exec", resources: ["git push"] })));
+  const replies: string[] = [];
+  const { root, dispose } = mountWith(nodes, ApprovalCards, {
+    get items() { return items(); }, submitting: {}, unsupported: false,
+    onReply: (id: string, decision: string) => { replies.push(`${id}:${decision}`); setItems(items().slice(1)); },
+  });
+  const card = root.children[0], allow = findAll(root, (node) => node.tag === "button")[0];
+  const press = (key: string, repeat: boolean, target: unknown = card) => {
+    let prevented = false;
+    card.props.onKeyDown({ key, repeat, target, currentTarget: card, isComposing: false, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+    return prevented;
+  };
+  press("Enter", false);
+  for (let i = 0; i < 5; i++) press("Enter", true);
+  assert.deepEqual(replies, ["p1:once"]);
+  assert.equal(press("Enter", true, allow), true, "a held Enter on the button does not click it again");
+  assert.equal(press("Enter", false, allow), false, "a normal press still clicks the button");
+  press("Escape", false);
+  for (let i = 0; i < 5; i++) press("Escape", true);
+  assert.deepEqual(replies, ["p1:once", "p2:reject"]);
+  dispose();
 });

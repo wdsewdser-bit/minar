@@ -110,6 +110,7 @@ export function Popover(props: {
     close,
     contains: (target) => isInPanel(target) || (target instanceof Node && !!trigger?.contains(target)),
     isInPanel,
+    movesTrigger: (target) => !(target instanceof Node) || !!trigger && target.contains(trigger),
     reposition: place,
     explicitDismissal: () => props.explicitDismissal === true,
     open: () => {
