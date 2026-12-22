@@ -1521,6 +1521,70 @@ async fn explicit_checkpoint_never_overrides_a_decision_pause_or_no_progress() {
     assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().is_none());
 }
 
+/// A progress report may say "confirmed", "blocked" or "whether"; only a close that asks the user stops it.
+#[tokio::test]
+async fn an_explicit_continuation_stops_only_for_a_question_and_says_so() {
+    use harness_types::events::RunStatus;
+    let (_dir, turn) = fixture();
+    let turn = turn.with_route("test".into(), "model".into(), None);
+    turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    turn.control(&review_registration(), json!({"op":"complete","normal":true})).await.unwrap();
+    record_auto_ledger(&turn, "next", "in_progress", "Run tests");
+    turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+    let plan = |text| turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, text);
+    let progress = "The log confirms the retry path; the second case is no longer blocked.";
+    assert!(plan(progress).await.unwrap().is_none(), "nobody asked to continue");
+    assert!(turn.skipped_continuation(progress).await.is_none());
+    turn.state.lock().await.continue_after_turn = true;
+    for text in [
+        progress,
+        "已确认是否会超时：不会。下一步在新窗口里验证能否恢复。",
+        "为什么会失败？\n\n端口被旧网关占着。第一步任务已完成，接着改端口。",
+        "Fixed `a ? b : c` and https://example.test/x?y=1, maybe one more case left.",
+        "```\nContinue? [y/N]\n```\n安装脚本已改好，等待时间也缩短了。",
+    ] {
+        assert!(plan(text).await.unwrap().is_some(), "{text}");
+    }
+    for text in [
+        "两种做法都行。你想用哪一种？",
+        "用哪个方案？\n\n- A：快\n- B：稳",
+        "**要我接着合并吗**",
+        "改完了。\n\n请确认后续计划。",
+        "Both are ready. Let me know which one to keep.",
+        "没有权限，无法继续。",
+    ] {
+        assert!(plan(text).await.unwrap().is_none(), "{text}");
+        assert!(turn.skipped_continuation(text).await.unwrap().contains("等你答复"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_declined_safety_or_automatic_switch_says_why() {
+    let (_dir, turn) = fixture();
+    let mut turn = turn.with_route("test".into(), "model".into(), None);
+    let reg = review_registration();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    let pending = Pending { token: "t".into(), epoch: "e".into(), old: "old".into(), forced: false, resume: false,
+        tokens: 75, first_sdk_request: None };
+    turn.state.lock().await.pending = Some(pending);
+    let safety = json!({"op":"prepare_safety","native":"old"});
+    let plan = turn.control(&reg, safety.clone()).await.unwrap();
+    assert_eq!((&plan["switch"], plan["reason"].as_str().unwrap().contains("already")), (&json!(false), true), "{plan}");
+    turn.state.lock().await.pending = None;
+
+    turn.after_turn = Some(AutoHandoff { native: "old".into(), depth: 1, origin_run: "r".into(), input_seq: 0,
+        finished_seq: 0, provider_id: "test".into(), model_id: "model".into() });
+    turn.event("input.enqueued", json!({"input_id":"later","role":"user"})).unwrap();
+    let plan = turn.control(&reg, json!({"op":"prepare_auto"})).await.unwrap();
+    assert_eq!(plan["switch"], false);
+    assert!(plan["reason"].as_str().unwrap().contains("new message"), "{plan}");
+
+    reg.turn_cancel.lock().unwrap().cancel();
+    let plan = turn.control(&reg, safety).await.unwrap();
+    assert_eq!(plan, json!({"switch":false,"reason":"the run was cancelled"}));
+}
+
 #[tokio::test]
 async fn opt_in_progress_excerpt_is_bounded_deduplicated_and_never_replayed() {
     let (_dir, turn) = fixture();

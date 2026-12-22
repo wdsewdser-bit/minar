@@ -1021,13 +1021,15 @@ impl RuntimeService {
 /// delivery guards. Other background notifications never start a handoff chain.
 /// Tell clients that wait for a continuation (the CLI) that none was scheduled.
 /// Only runs that wrote a ledger entry can be continued, so only they get the event.
-fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: &str) {
+fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: &str, message: Option<&str>) {
     let had_ledger = store.read_with(|c| Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_ledger')",
         [sid, run], |r| r.get::<_, bool>(0))?)).unwrap_or(false);
     if had_ledger {
+        let mut payload = json!({"source":"claude_sdk"});
+        if let Some(message) = message { payload["message"] = json!(message); }
         append_observed_event(dispatcher, sid, "context.bridge_auto_handoff_skipped",
-            Some(run), json!({"source":"claude_sdk"}), None, auth::now_ms());
+            Some(run), payload, None, auth::now_ms());
     }
 }
 
@@ -1048,12 +1050,13 @@ pub(super) async fn consider_auto_handoff(
     let wake = match window.plan_auto_handoff(run, input, outcome.status, &outcome.assistant_text).await {
         Ok(Some(wake)) => wake,
         Ok(None) => {
-            note_handoff_skipped(store, dispatcher, sid, run);
+            let message = if outcome.status == RunStatus::Succeeded { window.skipped_continuation(&outcome.assistant_text).await } else { None };
+            note_handoff_skipped(store, dispatcher, sid, run, message);
             return;
         }
         Err(error) => {
             eprintln!("automatic handoff check for {sid}: {error}");
-            note_handoff_skipped(store, dispatcher, sid, run);
+            note_handoff_skipped(store, dispatcher, sid, run, None);
             return;
         }
     };

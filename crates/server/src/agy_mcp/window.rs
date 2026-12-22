@@ -540,6 +540,35 @@ fn automatic_handoff_blocked(text: &str) -> bool {
         })
 }
 
+/// 明确要求接续之后，只有收尾真的在问用户、或者说要停下，才取消；进度里的“是否”“blocked”不算。
+/// After an explicit request to continue, only a close that asks the user something, or says the work stops,
+/// cancels it. The close is the last paragraph and a list after it; code is not addressed to the user.
+fn close_waits_for_user(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let prose = text.split("```").step_by(2).flat_map(|part| part.split('`').step_by(2)).collect::<Vec<_>>().join(" ");
+    let mut close = String::new();
+    let mut paragraph = false;
+    for line in prose.lines().rev().map(str::trim) {
+        if line.is_empty() && paragraph { break; }
+        let item = line.starts_with(['-', '|', '>']) || line.starts_with("* ")
+            || line.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['.', ')', '、']);
+        paragraph |= !line.is_empty() && !item;
+        close.push_str(line);
+        close.push('\n');
+    }
+    if close.trim().is_empty() || close.contains('？') { return true; }
+    // A "?" that runs into a word is a URL query or code, not the end of a question.
+    close.split('?').skip(1).any(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '=')))
+        || close.split(['。', '！', '!', '，', '*', '\n']).any(|part| part.trim_end().ends_with('吗'))
+        || [
+            "请确认", "请回复", "请回答", "请告诉", "请指示", "请批准", "请选择", "请决定", "等你", "等您", "等用户",
+            "等待你", "等待您", "等待用户", "让我知道", "回复我", "你决定", "您决定", "需要你", "需要您", "无法继续", "不要继续",
+            "please", "let me know", "your choice", "you decide", "up to you", "should i", "shall i", "do you want",
+            "waiting for you", "waiting for approval", "awaiting", "need your", "need approval", "your call",
+            "do not continue", "cannot continue",
+        ].iter().any(|phrase| close.contains(phrase))
+}
+
 fn allows_automatic_handoff(text: &str) -> bool {
     if automatic_handoff_blocked(text) { return false; }
     let text = text.trim().to_lowercase();
@@ -843,6 +872,18 @@ impl WindowTurn {
         Ok((tokens > 0 && tokens <= (1u64 << 53) - 1).then_some(tokens))
     }
 
+    /// 模型明确要求接续却没有开始时的原因 / Why a continuation the model explicitly asked for did not start.
+    pub(crate) async fn skipped_continuation(&self, final_text: &str) -> Option<&'static str> {
+        if !self.state.lock().await.continue_after_turn {
+            return None;
+        }
+        Some(if close_waits_for_user(final_text) {
+            "没有自动继续：这条回答的结尾在等你答复 / Not continued automatically: the reply ends by waiting for you"
+        } else {
+            "没有自动继续：还不满足换新窗口的条件，发“继续”可以接着做 / Not continued automatically: a fresh window could not be opened; say \"continue\" to go on"
+        })
+    }
+
     pub(crate) async fn plan_auto_handoff(
         &self,
         run: &str,
@@ -861,7 +902,7 @@ impl WindowTurn {
         // Legacy declarative closes may start one wake only. Further wakes
         // require an explicit, current ledger request; a question always wins.
         let allow_close = if state.continue_after_turn {
-            !automatic_handoff_blocked(final_text)
+            !close_waits_for_user(final_text)
         } else {
             self.after_turn.is_none() && allows_automatic_handoff(final_text)
         };
@@ -1680,6 +1721,12 @@ impl WindowTurn {
         Ok(result)
     }
 
+    /// 没有换窗，并说明原因（不放编号或数字，服务端按错误文字归类）。
+    /// No switch, and why. Keep ids and counts out: the host classifies errors by their text.
+    fn declined(reason: &str) -> Value {
+        json!({"switch":false,"reason":reason})
+    }
+
     fn reject_at_boundary(&self, native: &str, reason: &str) -> Result<Value, String> {
         let message = format!("Context switch cancelled at the tool boundary: {reason}. Continue in this window; request a switch again only when ready.");
         self.event("context.bridge_handoff_cancelled", json!({"native":native,"message":message}))?;
@@ -1700,7 +1747,7 @@ impl WindowTurn {
         let mut state = self.state.lock().await;
         if safety {
             if state.pending.is_some() {
-                return Ok(json!({"switch":false}));
+                return Ok(Self::declined("another window switch is already in progress"));
             }
             if state.window.native != old {
                 state.window = Window { native: old.into(), ..Window::default() };
@@ -1727,7 +1774,8 @@ impl WindowTurn {
             self.persist(&state.window)?;
         }
         if state.window.native != old || state.pending.is_some() {
-            return Ok(json!({"switch":false}));
+            return Ok(Self::declined(if state.pending.is_some() { "another window switch is already in progress" }
+                else { "the request came from a window that is no longer current" }));
         }
         // A request belongs to one tool batch. Don't silently switch on a later batch.
         let explicit = !automatic && !resume && !safety && std::mem::take(&mut state.requested);
@@ -1738,13 +1786,13 @@ impl WindowTurn {
                 return self.reject_at_boundary(old, &reason);
             }
             return Ok(if ledger_rejected { json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}) }
-                else { json!({"switch":false}) });
+                else { Self::declined(&reason) });
         }
         if automatic && (!self.store.read_with(|db| {
             let wake = self.after_turn.as_ref().expect("automatic wake");
             Ok(db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, Some(&self.run)), |row| row.get::<_, bool>(0))?)
         }).map_err(|e| e.to_string())?) {
-            return Ok(json!({"switch":false}));
+            return Ok(Self::declined("a new message arrived, or the session changed after the last turn"));
         }
         let hard = !automatic && !resume && !safety && state.window.tokens >= self.limit;
         if hard && state.failed_hard_native.as_deref() == Some(old) {
