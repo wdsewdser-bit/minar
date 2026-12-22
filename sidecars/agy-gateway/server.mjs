@@ -17,7 +17,7 @@ import {
   bindAbort,
   bindIdleTimeout,
   parseIdleTimeoutMs,
-  isCachedBinaryFresh,
+  cachedUpstream,
   resolveDefaultAgyBin,
   resolveAccountGeminiDir,
   isAgyAuthFailureStderr,
@@ -280,28 +280,13 @@ function requireExe(name, setting){
   throw Error(setting+' executable not found: '+name)
 }
 
-async function ensureUpstream(){
-  const ext=process.platform==='win32'?'.exe':''
-  const cached=path.join(state,'upstream'+ext)
-  const upstreamDir=path.join(root,'upstream')
-  const sources=[path.join(upstreamDir,'main.go'),path.join(upstreamDir,'go.mod')]
-  if(isCachedBinaryFresh(cached,sources))return cached
-  const tmpBinary=path.join(state,'upstream-'+process.pid+'-'+Date.now()+'.tmp'+ext)
-  const go=track(spawn('go',['build','-o',tmpBinary,'.'],{
+const upstreamDir=path.join(root,'upstream')
+async function buildUpstream(out){
+  const go=track(spawn('go',['build','-o',out,'.'],{
     cwd:upstreamDir,env:{...env,GOTOOLCHAIN:'local'},windowsHide:true,stdio:['ignore','inherit','inherit'],
   }))
   const [code,signal]=await once(go,'close').catch(e=>{throw Error('Could not execute Go (go on PATH): '+e.message)})
-  if(code!==0){
-    try{fs.rmSync(tmpBinary,{force:true})}catch{}
-    throw Error('Go forwarder build failed ('+(signal??code)+')')
-  }
-  try{
-    fs.renameSync(tmpBinary,cached)
-    return cached
-  }catch{
-    process.once('exit',()=>{try{fs.rmSync(tmpBinary,{force:true})}catch{}})
-    return tmpBinary
-  }
+  if(code!==0)throw Error('Go forwarder build failed ('+(signal??code)+')')
 }
 const listen=(s,n)=>new Promise((ok,no)=>{s.once('error',no);s.listen(n,HOST,ok)})
 const open=()=>new Promise(resolve=>{const c=net.connect(forwardPort,HOST);c.setTimeout(200);c.once('timeout',()=>{c.destroy();resolve(false)});c.once('error',()=>resolve(false));c.once('connect',()=>{c.destroy();resolve(true)})})
@@ -314,7 +299,7 @@ try{
     process.stdin.once('error',()=>void shutdown())
     process.stdin.resume()
     agy=requireExe(agy,'AGY_GW_BIN')
-    forwarded=env.AGY_GW_FORWARD_EXE?requireExe(forwarded,'AGY_GW_FORWARD_EXE'):await ensureUpstream()
+    forwarded=env.AGY_GW_FORWARD_EXE?requireExe(forwarded,'AGY_GW_FORWARD_EXE'):await cachedUpstream(state,upstreamDir,buildUpstream)
   }else{
     // Exclusive state prevents two manual starters from replacing each other's control token.
     fs.writeFileSync(control,JSON.stringify({pid:process.pid,port,token:stopKey}),{flag:'wx',mode:0o600})

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
@@ -112,6 +113,46 @@ export function isCachedBinaryFresh(binaryPath, sourcePaths, statSync = fs.statS
     if (srcStat && binStat.mtimeMs <= srcStat.mtimeMs) return false
   }
   return true
+}
+
+// The Go forwarder in `state`, named after its sources: releases with the same sources share one
+// build, and a new one never has to replace the file a running gateway holds open.
+export async function cachedUpstream(state, sourceDir, build, ext = process.platform === 'win32' ? '.exe' : '') {
+  let sources = []
+  try {
+    sources = fs.readdirSync(sourceDir).filter(name => /\.go$|^go\.(mod|sum)$/.test(name) && !name.endsWith('_test.go')).sort()
+  } catch {}
+  const hash = crypto.createHash('sha256')
+  for (const name of sources) {
+    const content = fs.readFileSync(path.join(sourceDir, name))
+    hash.update(`${name}\0${content.length}\0`).update(content)
+  }
+  const cached = path.join(state, `upstream-${hash.digest('hex')}${ext}`)
+  const built = () => fs.statSync(cached, { throwIfNoEntry: false })?.size > 0
+  if (built()) return cached
+  const tmp = path.join(state, `upstream-${crypto.randomUUID()}.tmp${ext}`)
+  const discard = () => { try { fs.rmSync(tmp, { force: true }) } catch {} }
+  try {
+    await build(tmp)
+  } catch (e) {
+    discard()
+    // Earlier versions left an unhashed binary here; it is the only one a machine without Go has.
+    const legacy = path.join(state, 'upstream' + ext)
+    if (isCachedBinaryFresh(legacy, sources.map(name => path.join(sourceDir, name)))) return legacy
+    throw e
+  }
+  try {
+    // Flushed before it gets its final name: nothing rebuilds a file that a power cut left broken there.
+    const file = fs.openSync(tmp, 'r+')
+    try { fs.fsyncSync(file) } finally { fs.closeSync(file) }
+    if (!built()) fs.renameSync(tmp, cached)
+  } catch {}
+  if (!built()) {
+    process.once('exit', discard)
+    return tmp
+  }
+  discard()
+  return cached
 }
 
 export function resolveDefaultAgyBin(env = process.env, platform = process.platform) {
