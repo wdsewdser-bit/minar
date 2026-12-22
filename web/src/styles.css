@@ -46,7 +46,7 @@
   --ac: #2dd4bf; --ac-hover: #5eead4; --ac-text: #2dd4bf; --on-ac: #042f2e;
   --ac-soft: rgba(45, 212, 191, 0.12); --ac-border: rgba(45, 212, 191, 0.30);
   --attn: #fbbf24; --attn-soft: rgba(251, 191, 36, 0.11); --attn-line: rgba(251, 191, 36, 0.34);
-  --danger: #f87171; --danger-soft: rgba(248, 113, 113, 0.12);
+  --danger: #f87171; --danger-soft: rgba(248, 113, 113, 0.12); --on-danger: #450a0a;
   --ok: #34d399; --ok-soft: rgba(52, 211, 153, 0.12);
   --add: #6ee7b7; --del: #fca5a5; --add-bg: rgba(52, 211, 153, 0.11); --del-bg: rgba(248, 113, 113, 0.12);
   --syn-kw: #c084fc; --syn-str: #86efac; --syn-num: #fbbf24; --syn-com: #64748b; --syn-add: var(--add); --syn-del: var(--del);
@@ -76,10 +76,10 @@
   --panel: var(--sunken); --raised: #ffffff;
   --line: #e4e4e0; --line-strong: #d1d1cc; --text: #16181d; --sub: #4b5260; --mute: #5d6472;
   --text-user: #102a27;
-  --ac: #0d9488; --ac-hover: #0f766e; --ac-text: #0f766e; --on-ac: #ffffff;
+  --ac: #0f766e; --ac-hover: #115e59; --ac-text: #0f766e; --on-ac: #ffffff;
   --ac-soft: rgba(13, 148, 136, 0.10); --ac-border: rgba(13, 148, 136, 0.28);
   --attn: #b45309; --attn-soft: rgba(180, 83, 9, 0.10); --attn-line: rgba(180, 83, 9, 0.28);
-  --danger: #dc2626; --danger-soft: rgba(220, 38, 38, 0.10);
+  --danger: #dc2626; --danger-soft: rgba(220, 38, 38, 0.10); --on-danger: #ffffff;
   --ok: #15803d; --ok-soft: rgba(21, 128, 61, 0.10);
   --add: #15803d; --del: #b91c1c; --add-bg: rgba(22, 163, 74, 0.10); --del-bg: rgba(220, 38, 38, 0.10);
   --syn-kw: #7c3aed; --syn-str: #15803d; --syn-num: #b45309; --syn-com: #64748b; --syn-add: var(--add); --syn-del: var(--del);
@@ -175,8 +175,8 @@ textarea { resize: vertical; }
 .btn-secondary:hover:not(:disabled) { background: var(--hover); }
 .btn-ghost { color: var(--sub); }
 .btn-ghost:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-.btn-danger { background: var(--danger); color: #fff; }
-.btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
+.btn-danger { background: var(--danger); color: var(--on-danger); }
+.btn-danger:hover:not(:disabled) { filter: brightness(0.92); }
 .btn-danger-ghost { color: var(--danger); border-color: transparent; }
 .btn-danger-ghost:hover:not(:disabled) { background: var(--danger-soft); }
 .btn-link { color: var(--ac-text); display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); padding: 2px 0; }

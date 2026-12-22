@@ -32,6 +32,9 @@ const { Markdown } = await vite.ssrLoadModule("/src/Markdown.tsx");
 const { ApprovalCards } = await vite.ssrLoadModule("/src/Composer.tsx");
 const { WorkbenchInspector } = await vite.ssrLoadModule("/src/WorkbenchInspector.tsx");
 const { FeaturesSection } = await vite.ssrLoadModule("/src/settings/FeaturesSection.tsx");
+const { AutomationsSection } = await vite.ssrLoadModule("/src/settings/AutomationsSection.tsx");
+const { CommandPalette } = await vite.ssrLoadModule("/src/CommandPalette.tsx");
+const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
 const nodes = await vite.ssrLoadModule("virtual:nodes");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await vite.ssrLoadModule("/src/rpcCore.ts");
 
@@ -509,4 +512,88 @@ test("B12. the revert badge follows real checkpoints and server support", () => 
   assert.deepEqual(badge({ session: session([]) }), ["还没有检查点", false]);
   assert.deepEqual(badge({ session: null }), ["还没有检查点", false]);
   assert.deepEqual(badge({ session: session(["cp-1"]), revertPreviewAvailable: false }), ["当前服务不支持", false]);
+});
+
+test("B17. a switch whose save failed goes back, and one that saved stays", async () => {
+  const auto = { id: "a1", name: "夜间整理", template: "generic", enabled: true, schedule: { kind: "manual" }, concurrency_limit: 1, prompt_template: "", completion_markers: [] };
+  const flip = async (saved: boolean) => {
+    const noop = () => {};
+    const { root, dispose } = mountWith(nodes, AutomationsSection, {
+      automations: [auto], loading: false, canSave: true, canDelete: true, canRun: true, busyAction: "", providers: [], pool: [],
+      onRefresh: noop, onSave: async () => saved, onDelete: noop, onRun: noop, onConfigureProviders: noop, onRecheckProvider: async () => {},
+    });
+    const input = findAll(root, (node) => node.props.role === "switch")[0];
+    const el = { checked: false };
+    input.props.onChange({ currentTarget: el });
+    await new Promise((done) => setTimeout(done));
+    dispose();
+    return el.checked;
+  };
+  assert.equal(await flip(false), true, "still enabled on the server, so shown as enabled");
+  assert.equal(await flip(true), false);
+});
+
+test("B17. the arrow keys keep the chosen command in view", () => {
+  const items = Array.from({ length: 30 }, (_, i) => ({ id: `c${i}`, label: `命令 ${i}`, category: "命令", onSelect: () => {} }));
+  const { root, dispose } = mountWith(nodes, CommandPalette, { open: true, items, onClose: () => {} });
+  Object.assign(findAll(root, (node) => node.tag === "input")[0], { focus: () => {} });
+  const dialog = findAll(root, (node) => node.props.role === "dialog")[0];
+  const options = findAll(root, (node) => node.props.role === "option");
+  const shown: number[] = [];
+  options.forEach((node, i) => Object.assign(node, { scrollIntoView: (how: { block: string }) => { assert.equal(how.block, "nearest"); shown.push(i); } }));
+  for (const key of ["ArrowDown", "ArrowDown", "ArrowUp", "ArrowUp", "ArrowUp"]) dialog.props.onKeyDown({ key, preventDefault: () => {} });
+  assert.deepEqual(shown, [1, 2, 1, 0, 29]);
+  assert.equal(options[29].props["aria-selected"], true);
+  dispose();
+});
+
+test("B17. an empty filter says what is missing instead of “还没有会话”", () => {
+  const noop = () => {};
+  const session = { session_id: "s1", title: "写周报", pendingPermissions: [], activeRunId: null, archived: false, last_activity_at_ms: 1 };
+  const emptyAfter = (active: object[], pill: string) => {
+    const { root, dispose } = mountWith(nodes, SessionPanel, {
+      parts: { active, archived: [] }, activeSessionId: null, nowMs: 1, creating: false, createUnsupported: false, canManage: true, archivingId: null, deleting: false,
+      filter: "active", onFilter: noop, onCreate: noop, onSelect: noop, onArchive: noop, onRename: noop, onDelete: noop,
+    });
+    findAll(root, (node) => node.props.role === "tab" && textOf(node) === pill)[0].props.onClick();
+    const hint = findAll(root, (node) => node.props.class === "empty-hint").map(textOf).join();
+    dispose();
+    return hint;
+  };
+  assert.equal(emptyAfter([session], "运行"), "没有运行中的会话");
+  assert.equal(emptyAfter([session], "待批"), "没有等你批准的会话");
+  assert.equal(emptyAfter([session], "自动"), "没有自动化创建的会话");
+  assert.equal(emptyAfter([], "全部"), "还没有会话，点上方“新建会话”开始");
+});
+
+test("B17. button text reaches 4.5:1 in every theme and accent", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const declared = (selector: string) => {
+    const vars: Record<string, string> = {};
+    for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!rule[1].split(",").some((part) => part.trim() === selector)) continue;
+      for (const [, name, value] of rule[2].matchAll(/([\w-]+)\s*:\s*([^;]+);/g)) vars[name] = value.trim();
+    }
+    return vars;
+  };
+  const luminance = (hex: string, brightness: number) => {
+    const full = hex.length === 4 ? hex.replace(/[^#]/g, "$&$&") : hex;
+    const [r, g, b] = [1, 3, 5].map((at) => Math.min(1, (parseInt(full.slice(at, at + 2), 16) / 255) * brightness)).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const low: string[] = [];
+  for (const theme of ["dark", "charcoal", "light"]) for (const accent of ["teal", "indigo", "terra", "graphite"]) {
+    const vars = { ...declared(":root"), ...declared("[data-theme]"), ...declared(`[data-theme="${theme}"]`), ...declared(`[data-accent="${accent}"]`), ...declared(`[data-theme="${theme}"][data-accent="${accent}"]`) };
+    const colour = (value: string): string => { const name = value.match(/^var\((--[\w-]+)\)$/)?.[1]; return name ? colour(vars[name]) : value; };
+    for (const button of [".btn-primary", ".btn-danger"]) {
+      const rule = declared(button), hover = declared(`${button}:hover:not(:disabled)`);
+      const hoverBrightness = Number(hover.filter?.match(/brightness\(([\d.]+)\)/)?.[1] ?? 1);
+      for (const [background, brightness] of [[rule.background, 1], [hover.background ?? rule.background, hoverBrightness]] as const) {
+        const [x, y] = [luminance(colour(background), brightness), luminance(colour(rule.color), brightness)].sort((a, b) => b - a);
+        const ratio = (x + 0.05) / (y + 0.05);
+        if (ratio < 4.5) low.push(`${theme}/${accent} ${button} ${background} ×${brightness} ${ratio.toFixed(2)}`);
+      }
+    }
+  }
+  assert.deepEqual([...new Set(low)], []);
 });

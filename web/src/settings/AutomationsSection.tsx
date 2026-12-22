@@ -403,7 +403,7 @@ export function AutomationsSection(props: AutomationsSectionProps) {
                       label={`启用 ${title()}`}
                       checked={auto.enabled}
                       disabled={!props.canSave || props.busyAction === `auto:save:${auto.id}`}
-                      onChange={(enabled) => void props.onSave({ ...auto, enabled })}
+                      onChange={(enabled) => props.onSave({ ...auto, enabled })}
                     />
                   </div>
 
