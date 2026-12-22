@@ -70,7 +70,8 @@ jobs:
         run: |
           $tests = (Get-ChildItem scripts/*.test.mjs).FullName
           node --test @tests runners/run-code/test/runner.test.mjs sidecars/agy-gateway/protocol.test.mjs
-      - run: cargo check --locked --workspace --all-targets
+      # Clippy does everything `cargo check` does. Only its deny-by-default lints (likely bugs) fail here.
+      - run: cargo clippy --locked --workspace --all-targets
       # Includes harness-process, CLI/keeper, server, providers and integration targets.
       # Keep #[ignore] opt-in: paid live providers, local AGY sidecar, WG/phone,
       # browser/IPC deployment rehearsals and large timing fixtures need dedicated hosts.

@@ -59,7 +59,7 @@ pub fn parse_duration_ms(raw: &str) -> Option<i64> {
             "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
             "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
             "d" | "day" | "days" => 86_400_000.0,
-            _ => return if matched_any { None } else { None },
+            _ => return None,
         };
         total_ms += value * mult_ms;
         matched_any = true;

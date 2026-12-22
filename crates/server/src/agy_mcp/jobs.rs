@@ -172,16 +172,18 @@ fn mark_result_read(store: Option<&harness_store::Store>, sid: &str, notice: &st
     }) { eprintln!("could not mark the notice of a read {kind} result: {error}"); }
 }
 
+#[cfg(test)]
 pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value, cancel: CancellationToken) -> ToolExecResult {
     control_in_turn(store, sid, jobs, args, cancel, None).await
 }
 
-/// `input` is the running turn's input control: a wait ends early on a steer, the job keeps running.
+#[cfg(test)]
 pub(crate) async fn control_in_turn(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value,
     cancel: CancellationToken, input: Option<&harness_runtime::TurnInputControl>) -> ToolExecResult {
     control_keyed_in_turn(store, sid, jobs, args, cancel, input, None).await
 }
 
+/// `input` is the running turn's input control: a wait ends early on a steer, the job keeps running.
 pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value,
     cancel: CancellationToken, input: Option<&harness_runtime::TurnInputControl>, call: Option<&CallId>) -> ToolExecResult {
     let Some(id) = args["job_id"].as_str().map(JobId::new) else { return failure("job_id is required"); };
