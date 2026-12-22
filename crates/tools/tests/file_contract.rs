@@ -1480,6 +1480,41 @@ fn glob_star_respects_directory_boundaries_and_expands_multiple_braces() {
 }
 
 #[test]
+fn glob_patterns_may_start_with_dot_slash_or_the_workspace_path() {
+    let fx = TestFixture::new();
+    for rel in ["top.rs", "src/a.rs", "src/nested/b.rs", "tests/c.rs"] {
+        fx.seed_file(rel, b"pub fn ghit() {}\n");
+    }
+    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let glob = |pat: &str| gw.glob(pat, GlobOptions::default()).map(|r| r.files);
+    let root = fx.workspace_root.display().to_string();
+
+    assert_eq!(glob("./src/**/*.rs").unwrap(), ["src/a.rs", "src/nested/b.rs"]);
+    assert_eq!(glob(r".\src\*.rs").unwrap(), ["src/a.rs"]);
+    assert_eq!(glob(&format!("{root}/src/*.rs")).unwrap(), ["src/a.rs"]);
+    assert_eq!(glob(&format!("{{{root}/src,./tests}}/*.rs")).unwrap(), ["src/a.rs", "tests/c.rs"]);
+    #[cfg(windows)]
+    assert_eq!(glob(&format!(r"{}\src\*.rs", root.to_ascii_uppercase())).unwrap(), ["src/a.rs"]);
+
+    // A bare name still matches in every directory; written from the root it means the root only.
+    assert_eq!(glob("*.rs").unwrap().len(), 4);
+    assert_eq!(glob("./*.rs").unwrap(), ["top.rs"]);
+    assert_eq!(glob(&format!("{root}/*.rs")).unwrap(), ["top.rs"]);
+
+    let hits = gw
+        .grep("ghit", GrepOptions { glob: Some("./src/*.rs".to_owned()), ..GrepOptions::default() })
+        .unwrap();
+    assert_eq!(hits.matches.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), ["src/a.rs"]);
+
+    // Patterns that can never match say so instead of reporting no files.
+    let outside = fx.workspace_root.with_file_name("elsewhere").display().to_string();
+    for pat in [format!("{outside}/*.rs"), "../elsewhere/*.rs".to_owned(), "/src/*.rs".to_owned()] {
+        let got = glob(&pat);
+        assert!(matches!(got, Err(ToolsError::PathEscape { .. })), "{pat}: {got:?}");
+    }
+}
+
+#[test]
 fn rollback_aggregates_multi_edits_per_file_and_survives_external_dir_replacement() {
     let fx = TestFixture::new();
     let v0 = b"pub fn ver() -> i32 { 0 }\n";

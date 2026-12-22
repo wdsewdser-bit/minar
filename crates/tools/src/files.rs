@@ -888,7 +888,7 @@ pub fn glob_workspace_with_cancel(
     cancel: Option<&CancelToken>,
 ) -> Result<GlobResult, ToolsError> {
     check_cancelled(cancel, "glob cancelled before execution")?;
-    let glob_pat = parse_glob_pattern(pattern)?;
+    let glob_pat = parse_glob_pattern(workspace_root, pattern)?;
     let max_files = opts.max_files.unwrap_or(500).max(1);
     let search_base = match &opts.path {
         Some(p) => resolve_workspace_path(workspace_root, p)?,
@@ -958,7 +958,7 @@ pub fn grep_workspace_with_cancel(
     let regex = Regex::new(pattern).map_err(|e| {
         ToolsError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}"))
     })?;
-    let glob_pat = opts.glob.as_deref().map(parse_glob_pattern).transpose()?;
+    let glob_pat = opts.glob.as_deref().map(|g| parse_glob_pattern(workspace_root, g)).transpose()?;
     let max_matches = opts.max_matches.unwrap_or(200).max(1);
 
     let search_base = match &opts.path {
@@ -2271,7 +2271,26 @@ fn format_numbered_slice(lines: &[&str], start_1: usize, end_1: usize) -> String
 // --- 精确 Glob 路径过滤（正则已交由线性时间 regex crate 执行）---
 // --- Exact Glob path filter (regex matching delegated to linear-time regex crate) ---
 
-fn parse_glob_pattern(glob: &str) -> Result<Vec<String>, ToolsError> {
+/// Matching is against paths relative to the workspace root, so a pattern written from the root ("./x" or an
+/// absolute path) is rewritten to "./x". The mark stays because a bare "*.rs" matches names in any directory.
+fn anchor_glob(workspace_root: &Path, pat: String) -> Result<String, ToolsError> {
+    let path = Path::new(&pat);
+    let rel = match path.components().next() {
+        Some(Component::Prefix(_) | Component::RootDir) => {
+            let (canon, lexical) = cached_workspace_roots(workspace_root)?;
+            strip_prefix_case_aware(path, &canon).or_else(|()| strip_prefix_case_aware(path, &lexical))
+        }
+        Some(Component::CurDir) => strip_prefix_case_aware(path, Path::new("")),
+        _ if path.components().any(|c| c == Component::ParentDir) => Err(()),
+        _ => return Ok(pat),
+    };
+    rel.map(|parts| format!("./{}", parts.join("/"))).map_err(|()| ToolsError::PathEscape {
+        path: pat,
+        root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
+    })
+}
+
+fn parse_glob_pattern(workspace_root: &Path, glob: &str) -> Result<Vec<String>, ToolsError> {
     if glob.is_empty() {
         return Err(ToolsError::InvalidArgument(
             "glob pattern must be non-empty".to_owned(),
@@ -2294,7 +2313,7 @@ fn parse_glob_pattern(glob: &str) -> Result<Vec<String>, ToolsError> {
                 work.push(format!("{prefix}{alt}{suffix}"));
             }
         } else {
-            expanded.push(pat);
+            expanded.push(anchor_glob(workspace_root, pat)?);
         }
     }
     Ok(expanded)
@@ -2321,7 +2340,7 @@ fn glob_matches(patterns: &[String], path: &str) -> bool {
             let file_name = path.rsplit('/').next().unwrap_or(path);
             wildcard_match(p.as_bytes(), file_name.as_bytes())
         } else {
-            wildcard_match(p.as_bytes(), path.as_bytes())
+            wildcard_match(p.strip_prefix("./").unwrap_or(p).as_bytes(), path.as_bytes())
         }
     })
 }
