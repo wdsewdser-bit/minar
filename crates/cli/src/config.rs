@@ -256,17 +256,24 @@ impl AppConfig {
         if version<19 {
             let backup=path.with_file_name("config.json.bak-w16d-v19");
             if !backup.exists(){std::fs::write(&backup,&text)?;}
-            let caps = harness_providers::CapabilityTable::default();
+            // 一次性迁移要一直得到同样的结果，不能跟着现行别名表变 / Frozen: a one-time migration must not follow later alias changes.
+            let canonical = |raw: &str| match raw.strip_prefix("claude/").unwrap_or(raw) {
+                "haiku" => Some("claude-haiku-5-5"),
+                "opus" => Some("claude-opus-5-5"),
+                "sonnet" => Some("claude-sonnet-5-5"),
+                "fable" => Some("claude-fable-5-2"),
+                _ => None,
+            };
             for provider in value["providers"].as_array_mut().into_iter().flatten() {
                 if provider["kind"].as_str().is_some_and(|k|k.starts_with("claude")) {
                     for model in provider["models"].as_array_mut().into_iter().flatten() {
-                        if let Some(id)=model.as_str().filter(|s|caps.is_claude_alias(s)) {*model=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}
+                        if let Some(id)=model.as_str().and_then(canonical) {*model=serde_json::json!(id);}
                     }
                 }
             }
             for tier in ["low","med","high","xhigh"] {for kind in ["primary","fallback"] {
                 let target=&mut value["tiers"][tier][kind];
-                if target["provider_id"]=="claude-bridge" {if let Some(id)=target["model_id"].as_str().filter(|s|caps.is_claude_alias(s)) {target["model_id"]=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}}
+                if target["provider_id"]=="claude-bridge" {if let Some(id)=target["model_id"].as_str().and_then(canonical) {target["model_id"]=serde_json::json!(id);}}
             }}
             value["schema_version"]=serde_json::json!(19);
             std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;

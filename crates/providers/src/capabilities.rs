@@ -1012,15 +1012,6 @@ impl CapabilityTable {
         }
     }
 
-    /// 检查给定模型或短别名是否为可规范化的 Claude 别名 / Check if string is a Claude alias.
-    pub fn is_claude_alias(&self, raw: &str) -> bool {
-        let trimmed = raw.trim().strip_prefix("claude/").unwrap_or(raw.trim());
-        self.entries.iter().any(|e| {
-            e.provider_id.as_str() == "claude-bridge"
-                && e.model_aliases.iter().any(|a| a == trimmed)
-        })
-    }
-
     /// 返回指定供应商登记的线上传输模型列表（AGY 会展开变体；Claude 排除仅补充的已知模型）。
     pub fn provider_wire_models(&self, provider_id: &str) -> Vec<String> {
         let mut out = Vec::new();
