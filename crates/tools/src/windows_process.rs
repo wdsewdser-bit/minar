@@ -418,6 +418,8 @@ mod win_impl {
         }
 
         /// Assign a process handle into this Job Object (all descendants inherit membership).
+        // The kernel checks the handle; it is never dereferenced here.
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub fn assign_process(&self, process_handle: HANDLE) -> io::Result<()> {
             let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
             if ok == 0 {
