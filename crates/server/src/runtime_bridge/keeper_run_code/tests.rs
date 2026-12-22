@@ -13,6 +13,8 @@ struct Wire {
     port: u16,
     replies: Mutex<Vec<String>>,
     stopped: Mutex<Vec<String>>,
+    /// Reads that fail in transit before one is answered.
+    unanswered: std::sync::atomic::AtomicUsize,
 }
 
 impl KeeperProcesses for Wire {
@@ -46,6 +48,10 @@ impl KeeperProcesses for Wire {
     }
 
     fn read(&self, id: &str, pipe: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+        let lost = |n: usize| n.checked_sub(1);
+        if self.unanswered.fetch_update(Ordering::AcqRel, Ordering::Acquire, lost).is_ok() {
+            return Err(io::Error::from_raw_os_error(231)); // all pipe instances are busy
+        }
         let streams = self.streams.lock().unwrap();
         let stream: &[u8] = if matches!(pipe, OutputStream::Stdout) {
             &streams[id]
@@ -102,6 +108,27 @@ impl KeeperProcesses for Wire {
     fn forget(&self, _: &str) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn an_unanswered_poll_does_not_end_the_script() {
+    let wire = Wire {
+        unanswered: 2.into(),
+        ..Default::default()
+    };
+    let ready = b"{\"type\":\"ready\"}\n".to_vec();
+    wire.streams.lock().unwrap().insert("guest".into(), ready);
+    let mut guest = Guest {
+        id: "guest".into(),
+        pid: 42,
+        started_ms: 0,
+        deadline_ms: i64::MAX,
+        offset: 0,
+        pending: vec![],
+        silence: Silence::default(),
+    };
+    let frame = (0..8).find_map(|_| guest.next(&wire).unwrap());
+    assert_eq!(frame.unwrap()["type"], "ready");
 }
 
 async fn until(mut done: impl FnMut() -> bool) {

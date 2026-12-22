@@ -3,7 +3,7 @@
 use super::*;
 use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput, SpawnProcess};
 use harness_tools::{
-    exec::keeper::KeeperBash,
+    exec::keeper::{KeeperBash, Silence},
     jobs::{JobExecution, KeeperRunCodeJob},
     run_code::{
         decode_exec_result, encode_tools_error_info, resolve_runner_script, RunCodeConfig,
@@ -44,6 +44,8 @@ struct Guest {
     deadline_ms: i64,
     offset: u64,
     pending: Vec<u8>,
+    #[serde(skip)]
+    silence: Silence,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -683,6 +685,7 @@ impl Guest {
             deadline_ms: now + startup as i64,
             offset: 0,
             pending: vec![],
+            silence: Silence::default(),
         };
         let started = (|| {
             loop {
@@ -723,7 +726,12 @@ impl Guest {
             self.pending.drain(..=newline);
             return Ok(Some(frame?));
         }
-        let read = processes.read(&self.id, OutputStream::Stdout, self.offset)?;
+        let read = processes.read(&self.id, OutputStream::Stdout, self.offset);
+        if self.silence.forgives(&read) {
+            std::thread::sleep(Duration::from_millis(15));
+            return Ok(None);
+        }
+        let read = read?;
         if read.start != self.offset {
             return Err(ToolsError::Io(std::io::Error::other(
                 "keeper lost a run_code protocol byte",

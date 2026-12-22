@@ -7,9 +7,25 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) type BashSlot = Arc<Mutex<Slot>>;
 
-/// How long a command outlives a keeper that does not answer. The keeper runs it, enforces its
+/// How long a process outlives a keeper that does not answer. The keeper runs it, enforces its
 /// deadline and buffers its output meanwhile, so asking again loses nothing.
 const KEEPER_SILENCE: Duration = Duration::from_secs(60);
+
+/// Since when the keeper has left polls unanswered.
+#[derive(Clone, Default)]
+pub struct Silence(Option<std::time::Instant>);
+
+impl Silence {
+    /// Whether to put up with this result and poll again.
+    pub fn forgives<T>(&mut self, result: &io::Result<T>) -> bool {
+        let lost = result.as_ref().is_err_and(unanswered);
+        if lost && self.0.get_or_insert_with(std::time::Instant::now).elapsed() < KEEPER_SILENCE {
+            return true;
+        }
+        self.0 = None;
+        false
+    }
+}
 
 /// Whether a request or its answer got lost on the way, unlike one the keeper refused.
 fn unanswered(err: &io::Error) -> bool {
@@ -57,7 +73,10 @@ pub struct KeeperBash {
     retain_background: bool,
     exit: Option<Exit>,
     #[serde(skip)]
-    silent_since: Option<std::time::Instant>,
+    silence: Silence,
+    /// The keeper was asked to let go. It may have, even if its answer got lost: nothing more to read.
+    #[serde(default)]
+    released: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -122,15 +141,9 @@ impl KeeperBash {
         cancel: &crate::CancelToken,
     ) -> io::Result<(bool, Option<ProcessTreeOutcome>)> {
         let result = self.poll_once(host, cancel);
-        if result.as_ref().is_err_and(unanswered) && !cancel.is_cancelled() {
-            let since = self
-                .silent_since
-                .get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() < KEEPER_SILENCE {
-                return Ok((false, None));
-            }
+        if !cancel.is_cancelled() && self.silence.forgives(&result) {
+            return Ok((false, None));
         }
-        self.silent_since = None;
         result
     }
 
@@ -165,7 +178,7 @@ impl KeeperBash {
             (OutputStream::Stdout, &mut self.stdout),
             (OutputStream::Stderr, &mut self.stderr),
         ] {
-            if capture.eof {
+            if capture.eof || self.released {
                 continue;
             }
             let chunk = host.read(id, stream, capture.offset)?;
@@ -203,6 +216,7 @@ impl KeeperBash {
         if !drained {
             warnings.push("keeper output drain did not finish before cleanup deadline".into());
         }
+        self.released = true;
         match host.forget(id) {
             // The command itself is over and its output is here; only what it left behind is lost.
             Err(err) if self.retain_background && !unanswered(&err) => {
@@ -310,7 +324,8 @@ fn start(
         stderr: Capture::default(),
         retain_background,
         exit: None,
-        silent_since: None,
+        silence: Silence::default(),
+        released: false,
     })
 }
 
@@ -572,6 +587,64 @@ mod tests {
         }
     }
 
+    /// A command that is over while something it left behind holds its output open. The keeper lets
+    /// go of it when asked, but the answer gets lost.
+    #[derive(Default)]
+    struct LostRelease(std::sync::atomic::AtomicBool);
+
+    impl KeeperProcesses for LostRelease {
+        fn spawn(&self, _: SpawnProcess) -> io::Result<ProcessStatus> {
+            panic!("reattachment must not spawn")
+        }
+        fn status(&self, _: &str) -> io::Result<ProcessStatus> {
+            Ok(ProcessStatus {
+                pid: 42,
+                running: false,
+                exit_code: Some(0),
+                timed_out: false,
+                endpoint: None,
+            })
+        }
+        fn read(&self, id: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+            if self.0.load(Ordering::Acquire) {
+                return Err(io::Error::other("unknown keeper process"));
+            }
+            let kept: &[u8] = match stream {
+                OutputStream::Stdout => b"kept\n",
+                OutputStream::Stderr => b"",
+            };
+            assert_eq!(id, "job-exec-unsteady");
+            Ok(OutputChunk {
+                start: offset,
+                end: kept.len() as u64,
+                data: kept[offset as usize..].into(),
+                eof: false,
+            })
+        }
+        fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
+            self.status(id)
+        }
+        fn forget(&self, _: &str) -> io::Result<()> {
+            if self.0.swap(true, Ordering::AcqRel) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_to_the_release_keeps_the_command_result() {
+        let host = LostRelease::default();
+        let (outcome, _) =
+            collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+        assert_eq!(
+            (outcome.exit_code, outcome.stdout.text.as_str()),
+            (Some(0), "kept\n")
+        );
+        assert!(outcome.cleanup_incomplete);
+    }
+
     fn running_bash() -> KeeperBash {
         KeeperBash {
             id: JobId::new("job-exec-unsteady"),
@@ -585,7 +658,8 @@ mod tests {
             stderr: Capture::default(),
             retain_background: true,
             exit: None,
-            silent_since: None,
+            silence: Silence::default(),
+            released: false,
         }
     }
 
@@ -656,7 +730,8 @@ mod tests {
             stderr: Capture::default(),
             retain_background: false,
             exit: None,
-            silent_since: None,
+            silence: Silence::default(),
+            released: false,
         };
         assert!(old.poll(&host, &cancel).unwrap().1.is_none());
         let slot = old.slot();
