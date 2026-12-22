@@ -195,6 +195,11 @@ impl AgyBridge {
         self.usage_probe_for(account_dir).snapshot()
     }
 
+    /// 手动刷新：不等缓存到期就重新探测，同样立即返回 / Manual refresh: probe again without waiting for the cache to expire; returns at once as well.
+    pub fn refresh_usage_for(&self, account_dir: Option<&Path>) -> crate::agy_usage::UsageSnapshot {
+        self.usage_probe_for(account_dir).refresh()
+    }
+
     /// 模型容量不能从 usage 猜测 / Do not infer model capacity from token usage.
     pub fn context_window(&self, model: &str) -> u64 {
         self.config.context_windows.get(model).copied().filter(|n| *n > 0)

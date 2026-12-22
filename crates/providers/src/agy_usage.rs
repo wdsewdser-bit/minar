@@ -7,12 +7,15 @@ use harness_types::ProviderError;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 type ProbeResult = Result<AgyQuotaSnapshot, ProviderError>;
+/// 主动查询可接受的样本年龄，也是失败后的重试间隔 / How old a sample may be for an explicit query; also the wait after a failed probe.
+const RECENT: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 struct State {
     result: Option<ProbeResult>,
@@ -71,7 +74,7 @@ impl UsageProbe {
             account_dir: Some(account_dir.to_owned()),
         })
     }
-    fn request(self: &Arc<Self>) -> watch::Receiver<Option<ProbeResult>> {
+    fn request(self: &Arc<Self>, max_age: Duration) -> watch::Receiver<Option<ProbeResult>> {
         let mut state = self.state.lock().expect("usage_state");
         if let Some(rx) = &state.active {
             return rx.clone();
@@ -79,7 +82,9 @@ impl UsageProbe {
         if state.stopped || self.cancel.is_cancelled() {
             return watch::channel(Some(Err(ProviderError::Cancelled))).1;
         }
-        if state.attempted.is_some_and(|t| t.elapsed() < self.ttl) {
+        let failed = state.result.as_ref().is_some_and(|r| r.is_err());
+        let max_age = if failed { max_age.min(RECENT) } else { max_age };
+        if state.attempted.is_some_and(|t| t.elapsed() < max_age) {
             return watch::channel(state.result.clone()).1;
         }
         let (tx, rx) = watch::channel(None);
@@ -118,7 +123,7 @@ impl UsageProbe {
     pub(crate) fn query(self: &Arc<Self>) -> BoxFuture<ProbeResult> {
         let this = Arc::clone(self);
         Box::pin(async move {
-            let mut rx = this.request();
+            let mut rx = this.request(this.ttl.min(RECENT));
             loop {
                 if let Some(result) = rx.borrow().clone() {
                     return result;
@@ -130,7 +135,14 @@ impl UsageProbe {
         })
     }
     pub(crate) fn snapshot(self: &Arc<Self>) -> UsageSnapshot {
-        let _ = self.request();
+        self.snapshot_within(self.ttl)
+    }
+    /// 不看缓存年龄，立即重新探测；已有探针在跑则沿用 / Probe again whatever the age of the cache, or join the probe already running.
+    pub(crate) fn refresh(self: &Arc<Self>) -> UsageSnapshot {
+        self.snapshot_within(Duration::ZERO)
+    }
+    fn snapshot_within(self: &Arc<Self>, max_age: Duration) -> UsageSnapshot {
+        let _ = self.request(max_age);
         let state = self.state.lock().expect("usage_state");
         UsageSnapshot {
             snapshot: state.last_good.clone(),

@@ -311,6 +311,68 @@ async fn cache_returns_immediately_preserves_snapshot_and_cools_down_failures() 
     bridge.shutdown(Duration::from_secs(1)).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
+    #[derive(Default)]
+    struct Counting {
+        probes: AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl AgyCommandRunner for Counting {
+        fn version(&self, _: &Path) -> Result<String, ProviderError> {
+            Ok("fake".into())
+        }
+        fn usage(&self, _: &Path) -> Result<String, ProviderError> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(ProviderError::Cancelled);
+            }
+            Ok(serde_json::json!({"command":{"name":"usage","data":{"groups":[]}}}).to_string())
+        }
+        fn mcp_add(&self, _: &Path, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn spawn_turn(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &Path,
+            _: &str,
+            _: &[(String, String)],
+        ) -> Result<SpawnedAgyTurn, ProviderError> {
+            unreachable!()
+        }
+    }
+    let runner = Arc::new(Counting::default());
+    let bridge = AgyBridge::with_runner(AgyBridgeConfig::default(), runner.clone());
+    let probes = || runner.probes.load(Ordering::SeqCst);
+    // 1 额度自动化每 5 秒读一次缓存，持续一小时；每次探测都是一个约 200 MB 的进程 / Quota automation reads the cache every 5 seconds for an hour; each probe is a process of about 200 MB.
+    for _ in 0..720 {
+        if bridge.cached_usage().refreshing {
+            bridge.query_usage().await.unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    assert_eq!(probes(), 20);
+    // 2 手动刷新不等缓存到期；3 主动查询（解释限流）只认半分钟内的样本 / A manual refresh ignores the cache; an explicit query (explaining a rate limit) wants a sample from the last half minute.
+    assert!(bridge.refresh_usage_for(None).refreshing);
+    bridge.query_usage().await.unwrap();
+    assert_eq!(probes(), 21);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(!bridge.cached_usage().refreshing);
+    bridge.query_usage().await.unwrap();
+    assert_eq!(probes(), 22);
+    // 4 失败半分钟后就重试，不等几分钟 / A failure is retried after half a minute, not after minutes.
+    runner.fail.store(true, Ordering::SeqCst);
+    bridge.refresh_usage_for(None);
+    assert!(bridge.query_usage().await.is_err());
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(!bridge.cached_usage().refreshing);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(bridge.cached_usage().refreshing);
+    bridge.shutdown(Duration::from_secs(1)).await;
+}
+
 #[test]
 fn invalid_remaining_fraction_is_unknown_not_exhausted() {
     use serde_json::{json, Value};
