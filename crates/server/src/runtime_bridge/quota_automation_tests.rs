@@ -542,6 +542,70 @@ async fn account_switch_withdraws_the_queued_old_wrap_even_if_its_wait_was_rejec
     f.shutdown().await;
 }
 
+/// 一条 AGY 通道，账号额度由 PerAccount 回答；`open` 时会话里有一个正在运行的 AGY 回合。
+/// An AGY route whose quota PerAccount answers; with `open` the session has a running AGY turn.
+fn agy_route(f: &Fixture, accounts: &[&str]) -> (String, Arc<harness_providers::AgyBridge>, Arc<crate::usage::tests::PerAccount>) {
+    let registry = &f.service.registry;
+    crate::usage::tests::write_agy_accounts(registry.agy_accounts.accounts_root(), accounts);
+    let runner = Arc::new(crate::usage::tests::PerAccount::default());
+    let bridge = Arc::new(harness_providers::AgyBridge::with_runner(Default::default(), runner.clone()));
+    registry.set_agy_bridge(Arc::clone(&bridge));
+    registry.register(ProviderEntry { id: "agy-fixture".into(), kind: "agy".into(), base_url: "".into(),
+        models: vec!["gemini-fixture".into()], has_key: true, provider: Some(f.model.clone()) });
+    (f.create(), bridge, runner)
+}
+
+fn open_agy_turn(f: &Fixture, sid: &str) {
+    let sid = sid.to_owned();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET backend_id='agy-fixture',model_id='gemini-fixture',state='running' WHERE id=?1", [&sid])?;
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+            VALUES ('agy-open',?1,1,'low','agy-fixture','gemini-fixture','low','running','{}','{}',0)", [&sid])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[harness_fixture_test::test]
+async fn agy_quota_is_probed_only_while_an_agy_turn_is_open() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let (sid, bridge, runner) = agy_route(&f, &[]);
+    let probes = || runner.0.load(std::sync::atomic::Ordering::SeqCst);
+    rt.quota_tick(auth::now_ms()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(probes(), 0, "each probe is a process of about 200 MB");
+    open_agy_turn(&f, &sid);
+    rt.quota_tick(auth::now_ms()).unwrap();
+    bridge.query_usage().await.unwrap();
+    assert_eq!(probes(), 1);
+    // 额度样本缓存几分钟；手动刷新不等它过期 / A sample is kept for minutes; a manual refresh does not wait for that.
+    assert_eq!(rt.usage_get(json!({})).unwrap()["refreshing"], false);
+    assert_eq!(rt.usage_get(json!({"refresh":true})).unwrap()["refreshing"], true);
+    let _ = std::fs::remove_dir_all(rt.registry.agy_accounts.accounts_root());
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn an_agy_account_with_a_spare_one_warns_without_telling_the_model_to_stop() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let (sid, bridge, _) = agy_route(&f, &["high", "spare"]);
+    open_agy_turn(&f, &sid);
+    let accounts = &rt.registry.agy_accounts;
+    bridge.query_usage_for(Some(&accounts.account_dir("slot-high"))).await.unwrap();
+    let now = auth::now_ms();
+    rt.quota_tick(now).unwrap();
+    assert_eq!(f.events(&sid, "provider.warning").len(), 1);
+    assert_eq!(wait_reset(&rt.store, &sid), None);
+    assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    // 没有备用账号时照旧收尾并等重置 / Without a spare account it wraps up and waits for the reset as before.
+    accounts.delete_account("spare").unwrap();
+    rt.quota_tick(now + 1).unwrap();
+    assert!(wait_reset(&rt.store, &sid).is_some());
+    let _ = std::fs::remove_dir_all(accounts.accounts_root());
+    f.shutdown().await;
+}
+
 #[harness_fixture_test::test]
 async fn available_alternate_at_quota_threshold_warns_without_telling_the_model_to_stop() {
     let f = Fixture::new();

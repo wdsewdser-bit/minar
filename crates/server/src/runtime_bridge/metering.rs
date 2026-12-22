@@ -268,7 +268,7 @@ impl RuntimeService {
     }
 
     pub fn usage_get(&self, params: Value) -> Result<Value> {
-        let mut result = crate::usage::get(&self.registry);
+        let mut result = crate::usage::get(&self.registry, params["refresh"] == true);
         result["cache_ttl_remaining_ms"] = Value::Null;
         result["cache_remaining_ms"] = Value::Null;
         result["cache_last_activity_ms"] = Value::Null;

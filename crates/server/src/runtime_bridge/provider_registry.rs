@@ -42,7 +42,16 @@ impl ProviderRegistry {
         crate::provider_catalog::register_secret_source(&catalog, &decision);
         Self {
             chatgpt: Default::default(),
+            #[cfg(not(test))]
             agy_accounts: Default::default(),
+            // 测试不读本机真实的账号表 / Tests never read the real account list of this machine.
+            #[cfg(test)]
+            agy_accounts: {
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Arc::new(harness_providers::agy_accounts::AgyAccountSession::with_root(
+                    std::env::temp_dir().join(format!("harness-test-agy-accounts-{}-{n}", std::process::id())), None))
+            },
             catalog,
             decision,
             cache_keepalive: Default::default(),
@@ -127,6 +136,18 @@ impl ProviderRegistry {
 
     pub fn agy_bridge(&self) -> Option<Arc<AgyBridge>> {
         self.agy_bridge.lock().expect("agy_bridge").clone()
+    }
+
+    /// 在用 AGY 账号的额度样本：立即返回缓存，过期时在后台重查；`refresh` 不等过期就重查。
+    /// 账号表读不出时为 `None`，不拿默认登录的额度顶替。
+    /// Quota sample of the AGY account in use: returns the cache at once and probes again in the
+    /// background when it is old, or right away with `refresh`. `None` when the account list cannot
+    /// be read, never the quota of the default login instead.
+    pub(crate) fn agy_usage(&self, refresh: bool) -> Option<harness_providers::agy_usage::UsageSnapshot> {
+        let bridge = self.agy_bridge()?;
+        let dir = self.agy_accounts.current_account().ok()?
+            .map(|account| self.agy_accounts.account_dir(&account.slot));
+        Some(if refresh { bridge.refresh_usage_for(dir.as_deref()) } else { bridge.cached_usage_for(dir.as_deref()) })
     }
 
     pub fn set_agy_gateway(&self, provider: Arc<harness_providers::GeminiNativeProvider>) {

@@ -192,8 +192,7 @@ fn cached_windows_for(registry: &ProviderRegistry, account: &str, now: i64, usag
                 })
                 .and_then(|w| Some((w.used_percent, w.reset_at_ms?)))
         } else if account.starts_with("agy:") {
-            registry.agy_bridge().and_then(|b| {
-                let cache = b.cached_usage();
+            registry.agy_usage(false).and_then(|cache| {
                 if cache.stale || !usage.accepts(cache.observed_at_ms, now) {
                     return None;
                 }
@@ -345,7 +344,7 @@ pub(super) fn quota_pause_confirmed(registry: &ProviderRegistry, sid: &str, run:
     // evidence that a new account has successfully taken over its boundary.
     let persistent = target.thinking == ThinkingLevel::Persistent && provider == "chatgpt"
         && model == harness_providers::chatgpt::persistent::MODEL;
-    if !persistent && chatgpt_has_quota_alternate(registry, provider, &account) { return Ok(false); }
+    if !persistent && has_quota_alternate(registry, provider, &account) { return Ok(false); }
     let now = registry.clock.now_ms();
     Ok(store.read_with(|db| {
         let reset: Option<i64> = db.query_row(
@@ -668,8 +667,15 @@ fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<(
     Ok(())
 }
 
-pub(super) fn chatgpt_has_quota_alternate(registry: &ProviderRegistry, provider: &str, account: &str) -> bool {
+pub(super) fn has_quota_alternate(registry: &ProviderRegistry, provider: &str, account: &str) -> bool {
+    if account.starts_with("agy:") {
+        return is_agy_route(registry, provider) && registry.agy_accounts.can_rotate_to_another_account();
+    }
     is_chatgpt_route(registry, provider, account) && registry.chatgpt.can_rotate_to_another_account()
+}
+
+fn is_agy_route(registry: &ProviderRegistry, provider: &str) -> bool {
+    registry.get_provider(provider).is_some_and(|entry| crate::usage::provider_class(&entry.kind) == "agy")
 }
 
 fn is_chatgpt_route(registry: &ProviderRegistry, provider: &str, account: &str) -> bool {
@@ -759,11 +765,19 @@ impl RuntimeService {
         if !config.enabled {
             return Ok(());
         }
+        // 每查一次 AGY 额度都要起一个约 200 MB 的进程，所以只在有 AGY 回合时才看。
+        // Every AGY quota probe starts a process of about 200 MB, so look only while an AGY turn is open.
+        let open: Vec<String> = self.store.read_with(|c| {
+            let mut q = c.prepare("SELECT DISTINCT backend_id FROM run WHERE state IN ('starting','running','gated','stopping')")?;
+            let rows = q.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        let agy = open.iter().any(|provider| is_agy_route(&self.registry, provider));
         let accounts = [
             claude_account(&self.registry),
             gpt_account(&self.registry),
-            Some("agy:gemini".into()),
-            Some("agy:argon".into()),
+            agy.then(|| "agy:gemini".into()),
+            agy.then(|| "agy:argon".into()),
         ];
         let cache: HashMap<_, _> = accounts
             .into_iter()
@@ -837,7 +851,7 @@ impl RuntimeService {
             for window in windows {
                 if switch && window.period == Period::Week { continue; }
                 let warn_only = thinking != "persistent"
-                    && chatgpt_has_quota_alternate(&self.registry, &target.provider, &target.account);
+                    && has_quota_alternate(&self.registry, &target.provider, &target.account);
                 if !warn_only && team::root_is_ultra(&self.store, &target.sid)? {
                     team::root_notice(self, &target, *window, now, switch)?;
                 } else {
@@ -853,7 +867,7 @@ impl RuntimeService {
             let Some(window) = cache.get(&account).and_then(|w| w.iter().find(|w| w.period == Period::FiveHour)) else {
                 continue;
             };
-            if chatgpt_has_quota_alternate(&self.registry, &provider, &account) { continue; }
+            if has_quota_alternate(&self.registry, &provider, &account) { continue; }
             // The parent owns the wake. It is asked to stop only when it spends the same account.
             let parent_account = self.session_route(&parent)?.and_then(|(p, m)| current_account(&self.registry, &p, &m));
             let target = Target { sid: parent, account: account.clone(), provider, model };

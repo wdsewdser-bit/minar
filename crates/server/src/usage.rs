@@ -3,9 +3,9 @@ use crate::runtime_bridge::ProviderRegistry;
 use harness_providers::agy_bridge::AgyQuotaSnapshot;
 use serde_json::{json, Value};
 
-pub fn get(registry: &ProviderRegistry) -> Value {
+pub fn get(registry: &ProviderRegistry, refresh: bool) -> Value {
     registry.chatgpt.request_usage();
-    let cache = registry.agy_bridge().map(|bridge| bridge.cached_usage());
+    let cache = registry.agy_usage(refresh);
     let mut result = report(cache.as_ref().and_then(|c| c.snapshot.as_ref()));
     if let Some(at) = cache.as_ref().and_then(|c| c.observed_at_ms) {
         for bucket in result["quota_buckets"].as_array_mut().into_iter().flatten() {
@@ -88,8 +88,66 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::path::Path;
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+
+    /// 每个登录目录回答自己的剩余额度，并记下探测次数；默认登录剩 0.9。
+    /// Every login directory reports its own remaining quota and counts the probe; the default login has 0.9 left.
+    #[derive(Default)]
+    pub(crate) struct PerAccount(pub(crate) AtomicUsize);
+    impl harness_providers::AgyCommandRunner for PerAccount {
+        fn version(&self, _: &Path) -> Result<String, harness_types::ProviderError> { Ok("fake".into()) }
+        fn usage(&self, _: &Path) -> Result<String, harness_types::ProviderError> { unreachable!() }
+        fn usage_for_account(&self, _: &Path, dir: Option<&Path>, _: &tokio_util::sync::CancellationToken,
+            _: std::time::Duration) -> Result<String, harness_types::ProviderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let left = match dir.and_then(Path::file_name).and_then(|name| name.to_str()) {
+                None => 0.9, Some("slot-high") => 0.05, Some("slot-a") => 0.25, Some(_) => 0.75,
+            };
+            Ok(json!({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[
+                {"id":"gemini-5h","window":"5h","remaining_fraction":left,"reset_time":"2100-01-01T00:00:00Z"}]}]}}}).to_string())
+        }
+        fn mcp_add(&self, _: &Path, _: &str) -> Result<(), harness_types::ProviderError> { Ok(()) }
+        fn spawn_turn(&self, _: &Path, _: &[String], _: &Path, _: &str, _: &[(String, String)])
+            -> Result<harness_providers::SpawnedAgyTurn, harness_types::ProviderError> { unreachable!() }
+    }
+
+    /// 账号表里依次放这些账号，第一个在用 / An account list holding these accounts, the first one active.
+    pub(crate) fn write_agy_accounts(root: &Path, keys: &[&str]) {
+        for key in keys { std::fs::create_dir_all(root.join(format!("slot-{key}"))).unwrap(); }
+        std::fs::create_dir_all(root).unwrap();
+        let accounts: Vec<Value> = keys.iter().map(|key| json!({"key":key,"slot":format!("slot-{key}"),"email":null})).collect();
+        std::fs::write(root.join("index.json"), json!({"accounts":accounts,"active":keys.first()}).to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_reports_the_agy_account_in_use_and_never_another_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let mut registry = ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap());
+        let root = dir.path().join("accounts");
+        write_agy_accounts(&root, &["a", "b"]);
+        let accounts = || Arc::new(harness_providers::agy_accounts::AgyAccountSession::with_root(root.clone(), None));
+        registry.agy_accounts = accounts();
+        let bridge = Arc::new(harness_providers::AgyBridge::with_runner(Default::default(), Arc::new(PerAccount::default())));
+        registry.set_agy_bridge(Arc::clone(&bridge));
+        bridge.query_usage().await.unwrap();
+        for (key, used) in [("a", 75.0), ("b", 25.0)] {
+            registry.agy_accounts.switch_account(key).unwrap();
+            get(&registry, false);
+            bridge.query_usage_for(Some(&root.join(format!("slot-{key}")))).await.unwrap();
+            assert_eq!(get(&registry, false)["quota_buckets"][0]["windows"][0]["used_percent"], used, "{key}");
+        }
+        // 账号表读不出时显示未知，不拿默认登录的额度顶替。
+        // An unreadable account list means unknown, never the quota of the default login.
+        std::fs::write(root.join("index.json"), "{").unwrap();
+        registry.agy_accounts = accounts();
+        assert_eq!(get(&registry, false)["unknown_fields"]["agy"], true);
+        bridge.shutdown(std::time::Duration::from_secs(1)).await;
+    }
+
     #[test]
     fn e_usage_timeout_is_not_auth_failure() {
         assert_eq!(unavailable_reason(Some("agy usage deadline exceeded")),"额度查询超时");
@@ -109,12 +167,12 @@ mod tests {
                 ..Default::default()
             },
         )));
-        let r = get(&registry);
+        let r = get(&registry, false);
         assert_eq!(r["unknown_fields"]["agy"], true);
         assert!(r.get("error").is_none());
         let bridge = registry.agy_bridge().unwrap();
         assert!(bridge.query_usage().await.is_err());
-        let completed = get(&registry);
+        let completed = get(&registry, false);
         assert_eq!(completed["refreshing"], false);
         assert_eq!(completed["stale"], true);
         bridge.shutdown(std::time::Duration::from_secs(1)).await;
