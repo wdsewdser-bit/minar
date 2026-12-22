@@ -378,6 +378,10 @@ Hot files:
         if config.prefetch_backend != "gemini" && !has_auto_mode {
             return if config.prefetch_next {
                 Ok(PrefetchDecision::Pass)
+            } else if config.prefetch_auto_off.as_ref().is_some_and(|off| off.active) {
+                // Turned off for costing more than it saved: asking the low tier on every turn instead would undo that.
+                self.timings.lock().expect("timings").skip_decision_reason = Some("net_negative_auto_off".into());
+                Ok(PrefetchDecision::Skipped { reason: "rule:net_negative_auto_off".into() })
             } else {
                 self.decide_low(prompt).await
             };

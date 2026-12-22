@@ -1031,6 +1031,17 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     assert_eq!(completed["reason_code"], "net_negative_auto_off");
     assert_eq!(completed["reason_label"], "净收益为负，已自动关闭决策 API");
 
+    // With the default switches, off means off: the low tier must not be asked on every later turn instead.
+    let mut default_switches = f.service.registry.decision.stored_config();
+    default_switches.prefetch_next = false;
+    f.service.registry.decision.configure(default_switches);
+    let skipped = run_turn("auto-off-default").await;
+    assert_eq!(skipped.action, harness_types::events::PrefetchAction::Skipped);
+    assert_eq!(f.events(&sid, "prefetch.completed")[1]["reason_code"], "net_negative_auto_off");
+    // The settings page sends the whole form on every save; that alone is not turning it back on.
+    let saved = f.service.registry.decision_set(&f.admin, json!({"config": {"prefetch_backend": "low", "max_files": 4}})).unwrap();
+    assert_eq!(saved["prefetch_auto_off"]["active"], true);
+
     // Manual re-enable clears auto-off and advances watermark past old negative events.
     let reenabled = f
         .service

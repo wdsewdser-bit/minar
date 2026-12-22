@@ -38,7 +38,8 @@ impl ProviderRegistry {
             saved[key]=value.clone();
         }
         let mut config:DecisionConfig=serde_json::from_value(saved)?;
-        if patch.contains_key("prefetch_backend") {
+        // The settings page sends every field on each save; only a changed backend is the user's own choice.
+        if patch.contains_key("prefetch_backend") && config.prefetch_backend != current.prefetch_backend {
             config.prefetch_auto_off = None;
             if config.prefetch_backend == "gemini" {
                 if let Some(store) = self.store() {
