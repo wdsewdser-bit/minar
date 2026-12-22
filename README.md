@@ -5,7 +5,7 @@
 
 Minar 在本机运行；Web、TUI 和 CLI 共用会话、工作区工具与配置，也可在局域网为手机浏览器配对。
 
-> **命名说明**：对外名称为 Minar，内部 Rust crate 沿用 harness 前缀。Windows 二进制为 harness.exe，其他平台为 harness。默认实例主目录是用户主目录下的 .harness，可通过 `HARNESS_HOME` 覆盖。
+> **命名说明**：对外名称为 Minar，内部 Rust crate 沿用 harness 前缀。Windows 二进制为 harness.exe，其他平台为 harness。默认实例主目录是用户主目录下的 .harness，可通过 `HARNESS_HOME` 覆盖。全部开关、`config.json` 字段和环境变量见[配置说明](docs/configuration.md)。
 
 ## 主要功能
 

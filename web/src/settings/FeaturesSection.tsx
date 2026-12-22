@@ -457,8 +457,8 @@ export function FeaturesSection(props: FeaturesSectionProps) {
           <dt>anti_slump_mode</dt><dd>{props.features.anti_slump_mode ?? "subagent"}</dd>
           <dt>tool_surface_mode</dt><dd>{props.features.tool_surface_mode}</dd>
           <dt>image_ttl_turns</dt><dd>{String(props.features.image_ttl_turns)}</dd>
-          <dt>handoff_soft_remind_percent</dt><dd>{String(props.features.handoff_soft_remind_percent ?? "auto (75)")}</dd>
-          <dt>handoff_force_percent</dt><dd>{String(props.features.handoff_force_percent ?? "auto (90)")}</dd>
+          <dt>handoff_soft_remind_percent</dt><dd>{String(props.features.handoff_soft_remind_percent ?? "auto (Claude 75, others 65)")}</dd>
+          <dt>handoff_force_percent</dt><dd>{String(props.features.handoff_force_percent ?? "auto (Claude 90, others 75)")}</dd>
           <dt>active_preset</dt><dd>{props.activePreset ?? detectPreset(props.savedFeatures) ?? "custom"}</dd>
         </dl>
       </details>
