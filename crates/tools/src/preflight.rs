@@ -1795,7 +1795,7 @@ fn check_independent_files(
     std::thread::scope(|scope| {
         for _ in 1..width {
             // This thread works through the files too, so a failed spawn only costs time.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, &work);
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
         }
         work();
     });
