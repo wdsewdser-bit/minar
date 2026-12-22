@@ -533,16 +533,29 @@ async fn transient_stream_rejections_retry_only_before_content() {
         assert_eq!(events.iter().any(Result::is_err), partial);
         assert_eq!(transport.request_count(), if partial { 1 } else { 2 });
     }
-    let error = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n";
-    let transport = MockTransport::with_outcomes(vec![chunk(error.to_vec()), chunk(fixture_bytes("responses_stream.sse"))]);
-    let mut config = responses_test_config();
-    config.retry_policy.initial_backoff_ms = 0;
-    config.retry_policy.max_retries = 1;
-    let provider = ResponsesProvider::with_transport(config, transport.clone());
-    let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
-    let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
-    assert!(events.iter().all(Result::is_ok));
-    assert_eq!(transport.request_count(), 2);
+    for code in ["server_error", "server_is_overloaded", "slow_down"] {
+        let error = format!("data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"{code}\"}}}}}}\n\n");
+        let transport = MockTransport::with_outcomes(vec![
+            chunk(error.into_bytes()),
+            chunk(fixture_bytes("responses_stream.sse")),
+        ]);
+        let mut config = responses_test_config();
+        config.retry_policy.initial_backoff_ms = 0;
+        config.retry_policy.max_retries = 1;
+        let provider = ResponsesProvider::with_transport(config, transport.clone());
+        let wire = provider
+            .prepare(base_prepared_request("openai", "gpt-6-sol"))
+            .unwrap();
+        let events = collect_model_events(
+            provider
+                .start(wire, CancellationToken::new())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(events.iter().all(Result::is_ok), "{code}");
+        assert_eq!(transport.request_count(), 2);
+    }
 }
 
 #[tokio::test]

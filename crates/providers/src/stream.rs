@@ -975,6 +975,16 @@ pub async fn post_sse_with_retry(
 pub(crate) struct RetrySignal(Arc<std::sync::atomic::AtomicBool>);
 impl RetrySignal {
     pub(crate) fn reject(&self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
+    pub(crate) fn take(&self) -> bool { self.0.swap(false, std::sync::atomic::Ordering::AcqRel) }
+}
+
+/// 上下文快照和服务档位只是元数据，之后仍可重放 / The context snapshot and service tier are metadata; a replay is still safe after them.
+pub(crate) fn commits_output(event: &ModelEvent) -> bool {
+    match event {
+        ModelEvent::ContextSnapshot { .. } => false,
+        ModelEvent::NativeItemCaptured { item } => item.kind != "service_tier",
+        _ => true,
+    }
 }
 
 struct OpeningStream {
@@ -1003,7 +1013,7 @@ impl Stream for OpeningStream {
             let item = std::task::ready!(self.inner.as_mut().poll_next(cx));
             match &item {
                 Some(Err(err @ ProviderError::Protocol { .. })) if !self.committed && self.attempt < self.policy.max_retries
-                    && self.signal.0.swap(false, std::sync::atomic::Ordering::AcqRel) => {
+                    && self.signal.take() => {
                     let delay = self.policy.delay_for_attempt(self.attempt, None);
                     self.attempt += 1;
                     if let Some(obs) = &self.observer {
@@ -1039,9 +1049,7 @@ impl Stream for OpeningStream {
                     self.pending = Some((self.reopen)(delay));
                     continue;
                 }
-                Some(Ok(ModelEvent::ContextSnapshot { .. })) => {}
-                Some(Ok(ModelEvent::NativeItemCaptured { item })) if item.kind == "service_tier" => {}
-                Some(Ok(_)) => self.committed = true,
+                Some(Ok(event)) => self.committed |= commits_output(event),
                 _ => {}
             }
             return Poll::Ready(item);

@@ -22,6 +22,23 @@ pub trait AgyCommandRunner: Send + Sync + 'static {
         if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
         self.usage(agy_bin)
     }
+    /// 查询一个账号的额度：`account_dir` 是它独立的登录目录，`None` 为本机默认登录。
+    /// Quota of one account: `account_dir` is its isolated login, `None` the default login of the machine.
+    fn usage_for_account(
+        &self,
+        agy_bin: &Path,
+        account_dir: Option<&Path>,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<String, ProviderError> {
+        if account_dir.is_some() {
+            return Err(ProviderError::Transport {
+                message: "account usage not supported by this runner".into(),
+                retryable: true,
+            });
+        }
+        self.usage_controlled(agy_bin, cancel, timeout)
+    }
     fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError>;
     fn spawn_turn(
         &self,
@@ -122,8 +139,16 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
     }
 
     fn usage_controlled(&self, agy_bin: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
+        self.usage_for_account(agy_bin, None, cancel, timeout)
+    }
+
+    fn usage_for_account(&self, agy_bin: &Path, account_dir: Option<&Path>, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
         run_usage_command(|| {
             let mut cmd=harness_process::command(agy_bin);
+            // 与网关为该账号起回合时的隔离方式一致 / Isolated the way the gateway runs a turn of that account.
+            if let Some(dir)=account_dir {
+                cmd.arg(format!("--gemini_dir={}", dir.display())).env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+            }
             cmd.args(["--print=/usage", "--output-format", "json"]);
             cmd
         }, cancel, timeout)

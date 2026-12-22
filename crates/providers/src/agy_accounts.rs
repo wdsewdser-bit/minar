@@ -80,6 +80,11 @@ pub struct AgyCooldown {
 
 impl AgyCooldown {
     pub fn from_reset(now: i64, reset: Option<i64>, previous: Option<&Self>) -> Self {
+        // Requests that were already running when the account hit its limit report it once more.
+        // That is still the same round: keep the cooldown, or the reset time, that it started with.
+        if let (None, Some(current)) = (reset, previous.filter(|c| c.until > now)) {
+            return current.clone();
+        }
         let attempts = if reset.is_some() {
             0
         } else {
@@ -139,6 +144,24 @@ impl Default for AgyAccountIndex {
             active: None,
             auto_rotate: true,
         }
+    }
+}
+
+impl AgyAccountIndex {
+    /// Position of the account the next request would use. If none can serve it, the active one.
+    fn current(&self, now: i64) -> Option<usize> {
+        if self.accounts.is_empty() {
+            return None;
+        }
+        let active = self
+            .active
+            .as_deref()
+            .and_then(|k| self.accounts.iter().position(|a| a.key == k))
+            .unwrap_or(0);
+        if self.accounts[active].eligible(now) || !self.auto_rotate {
+            return Some(active);
+        }
+        Some(find_next_eligible_index(&self.accounts, active, now).unwrap_or(active))
     }
 }
 
@@ -227,24 +250,35 @@ impl AgyAccountSession {
         self.root.join("index.json")
     }
 
-    fn ensure_loaded(&self) {
-        self.ensure_loaded_preserving(None);
+    fn ensure_loaded(&self) -> Result<(), AgyAccountError> {
+        self.ensure_loaded_preserving(None)
     }
 
-    fn ensure_loaded_preserving(&self, preserve: Option<&Path>) {
+    /// Only a missing index means "no accounts". One that is there but cannot be used is an error:
+    /// taken as empty, requests would run on the default login of the machine and the next save
+    /// would replace the file. Until it loads the index stays empty and nothing may save it; the
+    /// next call reads the file again.
+    fn ensure_loaded_preserving(&self, preserve: Option<&Path>) -> Result<(), AgyAccountError> {
         if self.loaded.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let mut guard = self.state.lock().unwrap();
         if self.loaded.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
-        if let Ok(raw) = fs::read_to_string(self.index_path()) {
-            if let Ok(mut parsed) = serde_json::from_str::<AgyAccountIndex>(&raw) {
+        let path = self.index_path();
+        match fs::read(&path) {
+            Ok(raw) => {
+                let mut parsed: AgyAccountIndex = serde_json::from_slice(&raw).map_err(|e| {
+                    AgyAccountError::Storage(format!(
+                        "{} is damaged; logging in again starts a new list and keeps this file: {e}",
+                        path.display()
+                    ))
+                })?;
                 // Prune records whose directory was manually deleted outside Minar.
                 parsed
                     .accounts
-                    .retain(|acc| self.root.join(&acc.slot).is_dir());
+                    .retain(|acc| self.root.join(&acc.slot).try_exists().unwrap_or(true));
                 if parsed
                     .active
                     .as_deref()
@@ -252,7 +286,20 @@ impl AgyAccountSession {
                 {
                     parsed.active = parsed.accounts.first().map(|a| a.key.clone());
                 }
+                // Earlier versions asked for a new login after any 403.
+                for acc in &mut parsed.accounts {
+                    if acc.last_error.as_deref().is_some_and(is_temporary_denial) {
+                        acc.needs_login = false;
+                    }
+                }
                 guard.index = parsed;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AgyAccountError::Storage(format!(
+                    "reading {}: {e}",
+                    path.display()
+                )));
             }
         }
         // Best-effort cleanup of abandoned staging directories from previous runs.
@@ -260,6 +307,21 @@ impl AgyAccountSession {
             cleanup_stale_staging_dirs(&self.root, preserve);
         }
         self.loaded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Moves a damaged index aside, so that a login can start a new one. An index that cannot be
+    /// read at all may still be fine and stays where it is.
+    fn set_damaged_index_aside(&self) -> Result<(), AgyAccountError> {
+        let path = self.index_path();
+        let damaged = fs::read(&path)
+            .is_ok_and(|raw| serde_json::from_slice::<AgyAccountIndex>(&raw).is_err());
+        if damaged {
+            let kept = self.root.join(format!("index.json.damaged-{}", now_ms()));
+            fs::rename(&path, kept)
+                .map_err(|e| AgyAccountError::Storage(format!("keeping damaged index: {e}")))?;
+        }
+        Ok(())
     }
 
     fn save_index(&self, index: &AgyAccountIndex) -> Result<(), AgyAccountError> {
@@ -288,9 +350,43 @@ impl AgyAccountSession {
     }
 
     pub fn has_accounts(&self) -> bool {
-        self.ensure_loaded();
+        let unknown = self.ensure_loaded().is_err();
         let guard = self.state.lock().unwrap();
-        !guard.index.accounts.is_empty()
+        unknown || !guard.index.accounts.is_empty()
+    }
+
+    /// The account the next request would use, without switching to it. Its quota is
+    /// `AgyBridge::cached_usage_for(Some(&accounts.account_dir(&account.slot)))`. `Ok(None)` means
+    /// the default login of the machine, as for `select_account`.
+    pub fn current_account(&self) -> Result<Option<SelectedAgyAccount>, AgyAccountError> {
+        self.ensure_loaded()?;
+        let guard = self.state.lock().unwrap();
+        Ok(guard.index.current(now_ms()).map(|i| {
+            let acc = &guard.index.accounts[i];
+            SelectedAgyAccount {
+                key: acc.key.clone(),
+                slot: acc.slot.clone(),
+                email: acc.email.clone(),
+            }
+        }))
+    }
+
+    /// Whether another account takes over once the current one runs out.
+    pub fn can_rotate_to_another_account(&self) -> bool {
+        if self.ensure_loaded().is_err() {
+            return false;
+        }
+        let now = now_ms();
+        let index = &self.state.lock().unwrap().index;
+        index.auto_rotate
+            && index
+                .current(now)
+                .is_some_and(|i| find_next_eligible_index(&index.accounts, i, now).is_some())
+    }
+
+    /// The isolated login directory of an account.
+    pub fn account_dir(&self, slot: &str) -> PathBuf {
+        self.root.join(slot)
     }
 
     pub fn status(&self) -> Value {
@@ -298,7 +394,7 @@ impl AgyAccountSession {
     }
 
     pub fn status_at(&self, now: i64) -> Value {
-        self.ensure_loaded();
+        let unusable = self.ensure_loaded().err();
         let guard = self.state.lock().unwrap();
         let active_key = guard.index.active.as_deref();
         let accounts: Vec<Value> = guard
@@ -335,11 +431,17 @@ impl AgyAccountSession {
             .map(|p| p.plan_options.clone())
             .unwrap_or_default();
         let plan_max = guard.pending.as_ref().and_then(|p| p.plan_max);
+        let login_state = match unusable {
+            Some(e) if guard.pending.is_none() => {
+                format!("failed: 账号列表读取失败，原文件没有改动：{e}")
+            }
+            _ => guard.login_state.clone(),
+        };
         json!({
             "logged_in": !guard.index.accounts.is_empty(),
             "active": guard.index.active,
             "auto_rotate": guard.index.auto_rotate,
-            "login_state": guard.login_state,
+            "login_state": login_state,
             "authorization_url": authorization_url,
             "browser_opened_by_cli": browser_opened_by_cli,
             "plan_options": plan_options,
@@ -356,7 +458,10 @@ impl AgyAccountSession {
     }
 
     pub fn select_account_at(&self, now: i64) -> Result<Option<SelectedAgyAccount>, ProviderError> {
-        self.ensure_loaded();
+        self.ensure_loaded().map_err(|e| ProviderError::Transport {
+            message: e.to_string(),
+            retryable: true,
+        })?;
         let (result, to_save) = {
             let mut guard = self.state.lock().unwrap();
             if guard.index.accounts.is_empty() {
@@ -415,7 +520,7 @@ impl AgyAccountSession {
     }
 
     pub fn record_success_at(&self, key: &str, now: i64) {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let to_save = {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
@@ -456,7 +561,7 @@ impl AgyAccountSession {
         message: &str,
         now: i64,
     ) -> AgyRotateOutcome {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let (outcome, to_save) = {
             let mut guard = self.state.lock().unwrap();
             let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
@@ -509,7 +614,7 @@ impl AgyAccountSession {
         message: &str,
         now: i64,
     ) -> AgyRotateOutcome {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let (outcome, to_save) = {
             let mut guard = self.state.lock().unwrap();
             let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
@@ -517,11 +622,19 @@ impl AgyAccountSession {
                     message: message.to_owned(),
                 });
             };
-            guard.index.accounts[idx].needs_login = true;
+            let temporary = is_temporary_denial(message);
+            guard.index.accounts[idx].needs_login = !temporary;
             guard.index.accounts[idx].last_error = Some(truncate_error(message));
 
             if guard.index.auto_rotate {
                 if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, idx, now) {
+                    if temporary {
+                        // Only while another account takes over: with none left, this one still
+                        // serves the requests it does have access to.
+                        let previous = guard.index.accounts[idx].cooldown.as_ref();
+                        let cooldown = AgyCooldown::from_reset(now, None, previous);
+                        guard.index.accounts[idx].cooldown = Some(cooldown);
+                    }
                     let selected = {
                         let next = &guard.index.accounts[next_idx];
                         SelectedAgyAccount {
@@ -532,6 +645,13 @@ impl AgyAccountSession {
                     };
                     guard.index.active = Some(selected.key.clone());
                     (AgyRotateOutcome::Rotated(selected), Some(guard.index.clone()))
+                } else if temporary {
+                    (
+                        AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired {
+                            message: message.to_owned(),
+                        }),
+                        Some(guard.index.clone()),
+                    )
                 } else {
                     (
                         AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&guard.index.accounts, now)),
@@ -554,13 +674,15 @@ impl AgyAccountSession {
     }
 
     pub fn switch_account(&self, key: &str) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        self.ensure_loaded()?;
         let index = {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
                 return Err(AgyAccountError::AccountNotFound);
             };
-            // Manual switch clears cooldown so the user can explicitly retry this account.
+            // Manual switch clears cooldown and login mark so the user can explicitly retry this
+            // account. A login that is really gone is marked again by that request.
+            acc.needs_login = false;
             acc.cooldown = None;
             acc.last_error = None;
             guard.index.active = Some(key.to_owned());
@@ -571,7 +693,7 @@ impl AgyAccountSession {
     }
 
     pub fn delete_account(&self, key: &str) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        self.ensure_loaded()?;
         let (slot_dir, index) = {
             let mut guard = self.state.lock().unwrap();
             let Some(pos) = guard.index.accounts.iter().position(|a| a.key == key) else {
@@ -589,7 +711,7 @@ impl AgyAccountSession {
     }
 
     pub fn set_auto_rotate(&self, enabled: bool) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        self.ensure_loaded()?;
         let index = {
             let mut guard = self.state.lock().unwrap();
             guard.index.auto_rotate = enabled;
@@ -600,7 +722,7 @@ impl AgyAccountSession {
     }
 
     pub fn cancel_login(&self) -> Value {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let old = {
             let mut guard = self.state.lock().unwrap();
             guard.login_state = "idle".to_owned();
@@ -626,7 +748,8 @@ impl AgyAccountSession {
         self: &Arc<Self>,
         raw_json: &str,
     ) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        // An unusable index is dealt with once there are credentials to store.
+        let _ = self.ensure_loaded();
         let parsed = parse_imported_credentials(raw_json)?;
 
         fs::create_dir_all(&self.root)
@@ -701,7 +824,7 @@ impl AgyAccountSession {
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let trimmed = code.trim();
         if trimmed.is_empty() {
             return Err(AgyAccountError::InvalidArgument(
@@ -737,7 +860,7 @@ impl AgyAccountSession {
     }
 
     async fn begin_login(self: &Arc<Self>, kind: LoginKind) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         fs::create_dir_all(&self.root)
             .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
 
@@ -1096,7 +1219,10 @@ impl AgyAccountSession {
         email: Option<String>,
         now: i64,
     ) -> Result<(), AgyAccountError> {
-        self.ensure_loaded_preserving(Some(staging_dir));
+        if self.ensure_loaded_preserving(Some(staging_dir)).is_err() {
+            self.set_damaged_index_aside()?;
+            self.ensure_loaded_preserving(Some(staging_dir))?;
+        }
         let normalized_email = email
             .map(|e| e.trim().to_owned())
             .filter(|e| !e.is_empty());
@@ -1482,6 +1608,20 @@ fn find_next_eligible_index(accounts: &[AgyAccountRecord], start_idx: usize, now
     None
 }
 
+/// Whether a rejected request may work again without the user doing anything: a 403 can be about one
+/// model or a passing policy decision. A dead login (401) and the reasons listed here are not.
+fn is_temporary_denial(message: &str) -> bool {
+    let denied = ["HTTP 403", "code 403", "PERMISSION_DENIED"];
+    let lasting = [
+        "UNAUTHENTICATED",
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+        "ACCOUNT_STATE_INVALID",
+        "USER_BLOCKED_BY_ADMIN",
+        "CONSUMER_SUSPENDED",
+    ];
+    denied.iter().any(|s| message.contains(s)) && !lasting.iter().any(|s| message.contains(s))
+}
+
 fn single_account_unavailable_error(acc: &AgyAccountRecord, now: i64) -> ProviderError {
     let who = acc.email.as_deref().unwrap_or(acc.slot.as_str());
     if acc.needs_login {
@@ -1742,6 +1882,228 @@ mod tests {
             2
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Two logged-in accounts with A active: (root, session, key of A, key of B).
+    fn two_accounts(tag: &str) -> (PathBuf, AgyAccountSession, String, String) {
+        let root = temp_root(tag);
+        let session = AgyAccountSession::with_root(root.clone(), None);
+        for (em, tok) in [("a@team.com", "tok-a"), ("b@team.com", "tok-b")] {
+            let stg = seed_staging(&root, em, tok);
+            session
+                .commit_staging_dir(None, &stg, Some(em.into()), 10_000)
+                .unwrap();
+        }
+        let key_a = account_key_for_email("a@team.com");
+        session.switch_account(&key_a).unwrap();
+        (root, session, key_a, account_key_for_email("b@team.com"))
+    }
+
+    fn account(status: &Value, key: &str) -> Value {
+        let accounts = status["accounts"].as_array().unwrap();
+        accounts.iter().find(|a| a["key"] == key).unwrap().clone()
+    }
+
+    #[test]
+    fn the_current_account_is_the_one_the_next_request_uses() {
+        let (root, session, key_a, key_b) = two_accounts("current");
+        let current = || session.current_account().unwrap().unwrap();
+        let limit = |key: &str| {
+            session.handle_rate_limit(key, Some(now_ms() + 3_600_000), "HTTP 429");
+        };
+        assert_eq!(current().key, key_a);
+        assert!(session.account_dir(&current().slot).is_dir());
+        assert!(session.can_rotate_to_another_account());
+
+        // Without rotation nobody takes over from A.
+        session.set_auto_rotate(false).unwrap();
+        limit(&key_a);
+        assert_eq!(current().key, key_a);
+        assert!(!session.can_rotate_to_another_account());
+
+        // With it B is next. Asking does not switch, the next request does.
+        session.set_auto_rotate(true).unwrap();
+        assert_eq!(current().key, key_b);
+        assert!(!session.can_rotate_to_another_account());
+        assert_eq!(session.status()["active"], key_a);
+        assert_eq!(session.select_account().unwrap(), Some(current()));
+
+        // Nobody left: the quota of the active account is the one that explains the failure.
+        limit(&key_b);
+        assert_eq!(current().key, key_b);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
+        let (root, _, key_a, _) = two_accounts("unusable");
+        let index = root.join("index.json");
+        let intact = fs::read(&index).unwrap();
+        let assert_refused = |session: &AgyAccountSession| {
+            // Ok(None) would send the request to the default login of the machine.
+            assert!(session.select_account_at(20_000).is_err());
+            assert!(session.current_account().is_err());
+            let status = session.status_at(20_000);
+            let state = status["login_state"].as_str().unwrap();
+            assert!(state.starts_with("failed:"), "{state}");
+            assert!(session.set_auto_rotate(false).is_err());
+            session.record_success_at(&key_a, 20_000);
+            session.handle_rate_limit_at(&key_a, None, "HTTP 429", 20_000);
+        };
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = AgyAccountSession::with_root(root.clone(), None);
+            let mut exclusive = fs::OpenOptions::new();
+            let held = exclusive.read(true).share_mode(0).open(&index).unwrap();
+            assert_refused(&locked);
+            drop(held);
+            assert_eq!(fs::read(&index).unwrap(), intact);
+            // Readable again: the same session continues with every account.
+            assert_eq!(
+                locked.select_account_at(20_000).unwrap().unwrap().key,
+                key_a
+            );
+            assert_eq!(
+                locked.status_at(20_000)["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+
+        let damaged = &intact[..intact.len() / 2];
+        fs::write(&index, damaged).unwrap();
+        let session = AgyAccountSession::with_root(root.clone(), None);
+        assert_refused(&session);
+        assert_eq!(fs::read(&index).unwrap(), damaged);
+
+        // A new login is the way out. It starts a new list next to the damaged one.
+        let stg = seed_staging(&root, "c@team.com", "tok-c");
+        session
+            .commit_staging_dir(None, &stg, Some("c@team.com".into()), 30_000)
+            .unwrap();
+        assert_eq!(
+            session.status_at(30_000)["accounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let kept = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .find(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with("index.json.damaged-")
+            })
+            .expect("the damaged index is kept");
+        assert_eq!(fs::read(kept.path()).unwrap(), damaged);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_rate_limits_of_one_account_count_as_one_round() {
+        let (root, session, key_a, _) = two_accounts("concurrent");
+        let until = |now| account(&session.status_at(now), &key_a)["cooldown_until"].clone();
+        // Three requests were already running when the account hit its limit.
+        for now in [20_000, 20_100, 21_000] {
+            session.handle_rate_limit_at(&key_a, None, "HTTP 429", now);
+        }
+        assert_eq!(until(21_000), 20_000 + 300_000);
+        // Limited again after the cooldown: that is the second round.
+        session.handle_rate_limit_at(&key_a, None, "HTTP 429", 400_000);
+        assert_eq!(until(400_000), 400_000 + 600_000);
+        // A reset time from the upstream wins, and a late reply without one does not shorten it.
+        session.handle_rate_limit_at(&key_a, Some(9_000_000), "HTTP 429", 400_500);
+        session.handle_rate_limit_at(&key_a, None, "HTTP 429", 401_000);
+        assert_eq!(until(401_000), 9_000_000);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What the provider hands over after an upstream rejection with this status and reason.
+    fn rejection(status: u16, google_status: &str, reason: &str) -> String {
+        let body = json!({"error": {"code": status, "status": google_status, "message": "no access",
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}]}});
+        let failure = crate::stream::HttpStatusFailure {
+            status,
+            retry_after_ms: None,
+            body: body.to_string(),
+        };
+        match crate::gemini_native::classify_gemini_http_failure(failure).0 {
+            ProviderError::AuthRequired { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
+        let (root, session, key_a, key_b) = two_accounts("forbidden");
+        let forbidden = rejection(403, "PERMISSION_DENIED", "MODEL_NOT_ALLOWED");
+        match session.handle_auth_failure_at(&key_a, &forbidden, 20_000) {
+            AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_b),
+            other => panic!("{other:?}"),
+        }
+        let a = account(&session.status_at(20_000), &key_a);
+        assert_eq!(
+            (&a["needs_login"], &a["cooldown_until"]),
+            (&json!(false), &json!(320_000))
+        );
+
+        // Nobody can take over from B, so it stays usable for requests it does have access to.
+        match session.handle_auth_failure_at(&key_b, &forbidden, 20_000) {
+            AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message }) => {
+                assert_eq!(message, forbidden)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            session.select_account_at(20_000).unwrap().unwrap().key,
+            key_b
+        );
+
+        // Once its cooldown is over, A is used again without anyone touching it.
+        match session.handle_auth_failure_at(&key_b, &forbidden, 330_000) {
+            AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_a),
+            other => panic!("{other:?}"),
+        }
+
+        // A dead login or a blocked account waits for the user, who can also just switch back to it.
+        for dead in [
+            rejection(401, "UNAUTHENTICATED", "ACCESS_TOKEN_EXPIRED"),
+            rejection(403, "PERMISSION_DENIED", "ACCOUNT_STATE_INVALID"),
+        ] {
+            session.switch_account(&key_a).unwrap();
+            session.handle_auth_failure_at(&key_a, &dead, 340_000);
+            let a = account(&session.status_at(9_000_000), &key_a);
+            assert_eq!(a["needs_login"], true, "{dead}");
+            session.switch_account(&key_a).unwrap();
+            assert_eq!(
+                session.select_account_at(340_000).unwrap().unwrap().key,
+                key_a
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accounts_an_earlier_version_locked_out_after_a_forbidden_reply_are_usable_again() {
+        let (root, _, key_a, key_b) = two_accounts("lockout");
+        let index = root.join("index.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        for (account, status, name) in [(0, 403, "PERMISSION_DENIED"), (1, 401, "UNAUTHENTICATED")]
+        {
+            saved["accounts"][account]["needs_login"] = json!(true);
+            saved["accounts"][account]["last_error"] = json!(rejection(status, name, "X"));
+        }
+        fs::write(&index, saved.to_string()).unwrap();
+        let status = AgyAccountSession::with_root(root.clone(), None).status_at(20_000);
+        assert_eq!(account(&status, &key_a)["needs_login"], false);
+        assert_eq!(account(&status, &key_b)["needs_login"], true);
         let _ = fs::remove_dir_all(&root);
     }
 

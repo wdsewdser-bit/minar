@@ -29,7 +29,7 @@ use crate::chat_completions::ChatCompletionsStreamDecoder;
 use crate::gemini_native::GeminiNativeStreamDecoder;
 use crate::responses::ResponsesStreamDecoder;
 use crate::stream::{
-    classify_http_failure, compact_retry_reason, notify_retry, HttpRequestSpec,
+    classify_http_failure, commits_output, compact_retry_reason, notify_retry, HttpRequestSpec,
     HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport,
     RetryNotice, RetryObserver, RetryPolicy, RetrySignal, SseEventDecoder, SseParser,
     DEFAULT_ERROR_BODY_TIMEOUT, DEFAULT_RESPONSE_HEADER_TIMEOUT,
@@ -1171,6 +1171,10 @@ enum KeeperStreamPhase {
     Reopening {
         fut: BoxFuture<Result<(String, mpsc::Receiver<KeeperHttpFrame>), ProviderError>>,
     },
+    /// 先交出同一批里已解出的事件，再报错 / Hand out the events already decoded from the same batch, then the error.
+    Failed {
+        err: Option<ProviderError>,
+    },
     Done,
 }
 
@@ -1203,8 +1207,12 @@ struct KeeperModelStream {
     agy_rotator: Option<AgyAccountRotator>,
     sse: SseParser,
     decoder: Box<dyn SseEventDecoder>,
+    /// 上游在流内明确拒绝（如过载）时由解码器置位 / Set by the decoder when the upstream refuses inside the stream, such as overload.
+    retry_signal: RetrySignal,
     pending_events: VecDeque<ModelEvent>,
     has_emitted_output: bool,
+    /// 已交出元数据以外的内容 / Something other than metadata went out.
+    committed: bool,
     phase: KeeperStreamPhase,
 }
 
@@ -1256,6 +1264,31 @@ impl KeeperModelStream {
             }
         }
         Ok(())
+    }
+
+    /// 连接中断：没交出过事件才重放；上游明确拒绝：没产生过输出才重放。
+    /// A broken connection is replayed only before any event went out, an explicit refusal only before any output.
+    fn may_replay(&self, err: &ProviderError) -> bool {
+        match err {
+            ProviderError::Transport { retryable, .. } => *retryable && !self.has_emitted_output,
+            ProviderError::Protocol { .. } => {
+                self.retry_signal.take()
+                    && !self.committed
+                    && !self.pending_events.iter().any(commits_output)
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_stream_failure(&mut self, err: ProviderError) {
+        let outcome = if self.may_replay(&err) {
+            self.handle_retryable_failure(err, true, None, false, None)
+        } else {
+            Err(err)
+        };
+        if let Err(err) = outcome {
+            self.phase = KeeperStreamPhase::Failed { err: Some(err) };
+        }
     }
 
     fn handle_head_error(
@@ -1428,6 +1461,7 @@ impl Stream for KeeperModelStream {
             if let Some(ev) = this.pending_events.pop_front() {
                 if !is_keeper_fence_event(&ev) {
                     this.has_emitted_output = true;
+                    this.committed |= commits_output(&ev);
                 }
                 return Poll::Ready(Some(Ok(ev)));
             }
@@ -1440,6 +1474,11 @@ impl Stream for KeeperModelStream {
 
             match &mut this.phase {
                 KeeperStreamPhase::Done => return Poll::Ready(None),
+                KeeperStreamPhase::Failed { err } => {
+                    let err = err.take();
+                    this.phase = KeeperStreamPhase::Done;
+                    return Poll::Ready(err.map(Err));
+                }
                 KeeperStreamPhase::SleepingRetry {
                     sleep,
                     reopen_prev_id,
@@ -1466,7 +1505,7 @@ impl Stream for KeeperModelStream {
                         *this.stream_id_slot.lock().unwrap() = new_id;
                         this.rx = new_rx;
                         this.sse = SseParser::new();
-                        this.decoder = this.decoder_spec.build(RetrySignal::default());
+                        this.decoder = this.decoder_spec.build(this.retry_signal.clone());
                         this.phase = KeeperStreamPhase::AwaitingHead {
                             attempt_started: tokio::time::Instant::now(),
                         };
@@ -1698,21 +1737,8 @@ impl Stream for KeeperModelStream {
                             };
                             let end = offset.saturating_add(bytes.len() as u64);
                             if let Err(err) = this.process_bytes(&bytes, true) {
-                                let retryable = matches!(
-                                    &err,
-                                    ProviderError::Transport { retryable: true, .. }
-                                );
-                                if !this.has_emitted_output && retryable {
-                                    if let Err(final_err) = this.handle_retryable_failure(
-                                        err, true, None, false, None,
-                                    ) {
-                                        this.phase = KeeperStreamPhase::Done;
-                                        return Poll::Ready(Some(Err(final_err)));
-                                    }
-                                    continue;
-                                }
-                                this.phase = KeeperStreamPhase::Done;
-                                return Poll::Ready(Some(Err(err)));
+                                this.handle_stream_failure(err);
+                                continue;
                             }
                             this.phase = KeeperStreamPhase::Streaming {
                                 consumed_offset: end.max(cur_off),
@@ -1753,21 +1779,8 @@ impl Stream for KeeperModelStream {
                                 Err(err) => eof_err = Some(err),
                             }
                             if let Some(err) = eof_err {
-                                let retryable = matches!(
-                                    &err,
-                                    ProviderError::Transport { retryable: true, .. }
-                                );
-                                if !this.has_emitted_output && retryable {
-                                    if let Err(final_err) = this.handle_retryable_failure(
-                                        err, true, None, false, None,
-                                    ) {
-                                        this.phase = KeeperStreamPhase::Done;
-                                        return Poll::Ready(Some(Err(final_err)));
-                                    }
-                                    continue;
-                                }
-                                this.phase = KeeperStreamPhase::Done;
-                                return Poll::Ready(Some(Err(err)));
+                                this.handle_stream_failure(err);
+                                continue;
                             }
                             this.phase = KeeperStreamPhase::Done;
                         }
@@ -1881,7 +1894,8 @@ pub async fn open_keeper_model_stream_with_agy_accounts(
         Arc::clone(&preserved),
         Arc::clone(&ctx.client),
     );
-    let decoder = decoder_spec.build(RetrySignal::default());
+    let retry_signal = RetrySignal::default();
+    let decoder = decoder_spec.build(retry_signal.clone());
     let cancel_fut = Box::pin(cancel.clone().cancelled_owned());
     Ok(Box::pin(KeeperModelStream {
         client: ctx.client,
@@ -1903,8 +1917,10 @@ pub async fn open_keeper_model_stream_with_agy_accounts(
         agy_rotator,
         sse: SseParser::new(),
         decoder,
+        retry_signal,
         pending_events: VecDeque::new(),
         has_emitted_output: false,
+        committed: false,
         phase: KeeperStreamPhase::AwaitingHead {
             attempt_started: tokio::time::Instant::now(),
         },
@@ -1928,7 +1944,8 @@ pub async fn resume_keeper_model_stream(
         Arc::clone(&preserved),
         Arc::clone(&ctx.client),
     );
-    let decoder = handoff.decoder.build(RetrySignal::default());
+    let retry_signal = RetrySignal::default();
+    let decoder = handoff.decoder.build(retry_signal.clone());
     let phase = if !handoff.head_received {
         KeeperStreamPhase::AwaitingHead {
             attempt_started: tokio::time::Instant::now(),
@@ -1970,8 +1987,10 @@ pub async fn resume_keeper_model_stream(
         agy_rotator: None,
         sse: SseParser::new(),
         decoder,
+        retry_signal,
         pending_events: VecDeque::new(),
         has_emitted_output: handoff.head_received && handoff.cut_offset > 0,
+        committed: handoff.head_received && handoff.cut_offset > 0,
         phase,
     }))
 }
@@ -2551,6 +2570,179 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
         let err = next_ev(&mut stream).await.unwrap().unwrap_err();
         assert!(matches!(err, ProviderError::Transport { retryable: true, .. }), "{err:?}");
         assert_eq!(attempts.load(Ordering::SeqCst), 1, "must not silently retry after emitting output");
+    }
+
+    /// 第 n 次请求依次发出第 n 组分块，超出时重复最后一组。
+    /// The nth request sends the nth list of chunks; later ones repeat the last list.
+    fn scripted_bodies(bodies: Vec<Vec<String>>) -> (Arc<AtomicU64>, Arc<dyn HttpTransport>) {
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let transport = Arc::new(ScriptedTransport {
+            on_post: Arc::new(move |_req, _cancel| {
+                let n = attempts_cb.fetch_add(1, Ordering::SeqCst) as usize;
+                let body = bodies[n.min(bodies.len() - 1)].clone();
+                Box::pin(async move {
+                    let (tx, rx) = mpsc::channel(body.len());
+                    for chunk in body {
+                        tx.send(Ok(Bytes::from(chunk))).await.unwrap();
+                    }
+                    Ok(HttpSseResponse {
+                        status: 200,
+                        stream: Box::pin(ChannelBytes(rx)),
+                    })
+                })
+            }),
+        });
+        (attempts, transport)
+    }
+
+    async fn collect_with_retries(
+        transport: Arc<dyn HttpTransport>,
+        decoder: NativeDecoderSpec,
+        max_retries: u32,
+    ) -> (Vec<Result<ModelEvent, ProviderError>>, Vec<RetryNotice>) {
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&notices);
+        let mut stream = open_keeper_model_stream(
+            NativeStreamContext {
+                session_id: "ses_overload".into(),
+                run_id: "run_overload".into(),
+                client: Arc::new(HttpStreamHub::with_transport(transport)),
+                tracker: Arc::new(NativeStreamTracker::new()),
+                agy_gen_id: None,
+            },
+            HttpRequestSpec {
+                url: "https://upstream.test/v1".into(),
+                headers: vec![],
+                body: json!({}),
+            },
+            HttpTimeoutConfig::default(),
+            Duration::from_secs(30),
+            RetryPolicy {
+                max_retries,
+                initial_backoff_ms: 5,
+                max_backoff_ms: 10,
+                ..RetryPolicy::default()
+            },
+            Duration::from_secs(420),
+            decoder,
+            Some(Arc::new(move |notice| seen.lock().unwrap().push(notice))),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = next_ev(&mut stream).await {
+            events.push(event);
+        }
+        let notices = notices.lock().unwrap().clone();
+        (events, notices)
+    }
+
+    fn sse(event: Value) -> String {
+        format!("data: {event}\n\n")
+    }
+
+    fn text_of(events: &[Result<ModelEvent, ProviderError>]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(ModelEvent::TextDelta { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// (解码器, 先到的元数据, 正文, 过载, 正常结束) / (decoder, leading metadata, text, overload, normal end)
+    fn overload_scripts() -> Vec<(NativeDecoderSpec, String, String, String, String)> {
+        vec![
+            (
+                NativeDecoderSpec::Anthropic {
+                    quota_bucket_id: "anthropic:test".into(),
+                },
+                sse(
+                    json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 7}}}),
+                ),
+                sse(
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hello"}}),
+                ),
+                sse(
+                    json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+                ),
+                sse(json!({"type": "content_block_stop", "index": 0}))
+                    + &sse(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}))
+                    + &sse(json!({"type": "message_stop"})),
+            ),
+            (
+                NativeDecoderSpec::Responses {
+                    quota_bucket_id: "openai:test".into(),
+                    read_openai_cache_writes: false,
+                },
+                sse(
+                    json!({"type": "response.created", "response": {"id": "r", "service_tier": "default"}}),
+                ),
+                sse(json!({"type": "response.output_text.delta", "delta": "hello"})),
+                sse(
+                    json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "busy"}}}),
+                ),
+                sse(
+                    json!({"type": "response.completed", "response": {"id": "r", "status": "completed"}}),
+                ),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn in_stream_overload_before_output_is_retried() {
+        for (decoder, metadata, text, overload, end) in overload_scripts() {
+            let (attempts, transport) = scripted_bodies(vec![
+                vec![metadata.clone(), overload],
+                vec![metadata, text, end],
+            ]);
+            let (events, notices) = collect_with_retries(transport, decoder, 4).await;
+            assert!(events.iter().all(Result::is_ok), "{events:?}");
+            assert_eq!(text_of(&events), "hello");
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(notices.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn in_stream_overload_after_output_is_not_replayed() {
+        for (decoder, metadata, text, overload, _) in overload_scripts() {
+            // 正文和过载可能分两批到，也可能同一批到 / Text and overload arrive in separate chunks or in the same one.
+            for body in [
+                vec![metadata.clone(), text.clone(), overload.clone()],
+                vec![format!("{metadata}{text}{overload}")],
+            ] {
+                let (attempts, transport) = scripted_bodies(vec![body]);
+                let (events, notices) = collect_with_retries(transport, decoder.clone(), 4).await;
+                assert_eq!(text_of(&events), "hello");
+                assert!(
+                    matches!(events.last(), Some(Err(ProviderError::Protocol { message })) if message.contains("busy")),
+                    "{events:?}"
+                );
+                assert_eq!(attempts.load(Ordering::SeqCst), 1);
+                assert!(notices.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_in_stream_overload_stops_at_the_retry_limit() {
+        for (decoder, metadata, _, overload, _) in overload_scripts() {
+            let (attempts, transport) = scripted_bodies(vec![vec![metadata, overload]]);
+            let (events, notices) = collect_with_retries(transport, decoder, 2).await;
+            assert!(
+                matches!(events.last(), Some(Err(ProviderError::Protocol { message })) if message.contains("busy")),
+                "{events:?}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                notices.iter().map(|n| n.attempt).collect::<Vec<_>>(),
+                [1, 2]
+            );
+        }
     }
 
     #[tokio::test]

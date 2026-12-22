@@ -1,15 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { PassThrough, Readable } from 'node:stream'
 import {
   replaceRequest,
+  cachedUpstream,
   cliModel,
   upstreamEvents,
   merge,
+  relay,
   bindAbort,
   bindIdleTimeout,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -83,6 +86,31 @@ test('disconnect aborts upstream and kills only the corresponding child',()=>{
   bindAbort(b,{child:202,abort:()=>events.push('abort B')},pid=>events.push(pid))
   a.emit('close');a.emit('close');b.writableFinished=true;b.emit('close')
   assert.deepEqual(events,['abort A',101])
+})
+
+test('an upstream that breaks off mid-body ends the relayed response instead of leaving agy waiting',async()=>{
+  const listen=async handler=>{const s=http.createServer(handler);await new Promise(ok=>s.listen(0,'127.0.0.1',ok));return s}
+  const body='{"partial":true}'
+  const upstream=await listen((req,res)=>{
+    res.writeHead(200,{'content-type':'application/json','content-length':String(req.url==='/cut'?1000:body.length)})
+    res.write(body)
+    if(req.url==='/cut')setTimeout(()=>res.socket.destroy(),20);else res.end()
+  })
+  const gateway=await listen((req,res)=>{
+    http.get({host:'127.0.0.1',port:upstream.address().port,path:req.url},r=>relay(r,res))
+  })
+  const get=path=>new Promise(ok=>{
+    http.get({host:'127.0.0.1',port:gateway.address().port,path},r=>{
+      let text=''
+      r.setEncoding('utf8').on('data',x=>{text+=x}).on('end',()=>ok({text})).on('error',e=>ok({error:e.code}))
+    }).setTimeout(1000,()=>ok('still waiting'))
+  })
+  try{
+    assert.deepEqual(await get('/whole'),{text:body})
+    assert.deepEqual(await get('/cut'),{error:'ECONNRESET'})
+  }finally{
+    for(const s of [gateway,upstream]){s.closeAllConnections();s.close()}
+  }
 })
 
 test('idle timer resets on every upstream chunk and clears on finish without timing out',async()=>{
@@ -192,6 +220,64 @@ test('isCachedBinaryFresh checks existence, non-zero size, and mtime against sou
     fs.utimesSync(mainGo,t0,t0)
     fs.utimesSync(goMod,t2,t2)
     assert.equal(isCachedBinaryFresh(bin,[mainGo,goMod]),false)
+  }finally{
+    fs.rmSync(dir,{recursive:true,force:true})
+  }
+})
+
+test('releases with the same Go sources share one build, also when they start together',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-gw-build-'))
+  try{
+    const state=path.join(dir,'state')
+    fs.mkdirSync(state)
+    const release=(name,files)=>{
+      const to=path.join(dir,name)
+      fs.mkdirSync(to)
+      for(const [file,text] of Object.entries(files))fs.writeFileSync(path.join(to,file),text)
+      return to
+    }
+    let builds=0
+    const build=async out=>{
+      builds++
+      fs.writeFileSync(out,'half')
+      await new Promise(r=>setTimeout(r,30))
+      fs.writeFileSync(out,'whole')
+    }
+    const source={'go.mod':'module forwarder\n','main.go':'package main\n'}
+    const first=await cachedUpstream(state,release('a',source),build)
+    // Every release copies the sources again, so they are newer than the binary built before.
+    const later=release('b',{...source,'main_test.go':'package main // not part of the binary\n'})
+    const soon=new Date(Date.now()+60_000)
+    for(const file of fs.readdirSync(later))fs.utimesSync(path.join(later,file),soon,soon)
+    assert.equal(await cachedUpstream(state,later,build),first)
+    assert.equal(builds,1)
+
+    const changed={...source,'main.go':'package main // changed\n'}
+    const racing=await Promise.all([1,2,3].map(n=>cachedUpstream(state,release('c'+n,changed),build)))
+    assert.equal(new Set(racing).size,1)
+    assert.notEqual(racing[0],first)
+    assert.equal(fs.readFileSync(racing[0],'utf8'),'whole')
+    assert.deepEqual(fs.readdirSync(state).sort(),[first,racing[0]].map(file=>path.basename(file)).sort())
+  }finally{
+    fs.rmSync(dir,{recursive:true,force:true})
+  }
+})
+
+test('without a usable Go the forwarder left by an earlier version still runs',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-gw-nogo-'))
+  try{
+    fs.writeFileSync(path.join(dir,'main.go'),'package main\n')
+    const noGo=async()=>{throw Error('Could not execute Go (go on PATH): spawn go ENOENT')}
+    await assert.rejects(cachedUpstream(dir,dir,noGo,'.exe'),/Could not execute Go/)
+    const legacy=path.join(dir,'upstream.exe')
+    fs.writeFileSync(legacy,'earlier')
+    const newer=new Date(Date.now()+60_000)
+    fs.utimesSync(legacy,newer,newer)
+    assert.equal(await cachedUpstream(dir,dir,noGo,'.exe'),legacy)
+    // Being newer does not prove it was built from these sources, so Go wins when it works.
+    const built=await cachedUpstream(dir,dir,async out=>fs.writeFileSync(out,'current'),'.exe')
+    assert.equal(fs.readFileSync(built,'utf8'),'current')
+    assert.equal(await cachedUpstream(dir,dir,noGo,'.exe'),built)
   }finally{
     fs.rmSync(dir,{recursive:true,force:true})
   }

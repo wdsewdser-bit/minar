@@ -14,13 +14,15 @@ import {
   cliModel,
   upstreamEvents,
   merge,
+  relay,
   bindAbort,
   bindIdleTimeout,
   parseIdleTimeoutMs,
-  isCachedBinaryFresh,
+  cachedUpstream,
   resolveDefaultAgyBin,
   resolveAccountGeminiDir,
   isAgyAuthFailureStderr,
+  freeLoopbackPort,
 } from './protocol.mjs'
 
 const env=process.env, root=import.meta.dirname
@@ -31,9 +33,10 @@ fs.mkdirSync(state,{recursive:true})
 const idleTimeoutMs=parseIdleTimeoutMs(env.AGY_GW_IDLE_TIMEOUT_MS)
 const log=(id,route,detail)=>console.log(JSON.stringify({time:new Date().toISOString(),id,route,...detail}))
 const HOST='127.0.0.1'
-const ports=[env.AGY_GW_PORT??8790,env.AGY_GW_PROXY_PORT??18877,env.AGY_GW_FORWARD_PORT??18878].map(Number)
+// The keeper outlives hot deploys: one from 8c4c4eae or earlier names the forwarder port only AGY_GW_UPSTREAM_PORT.
+const ports=[env.AGY_GW_PORT??8790,env.AGY_GW_PROXY_PORT??18877,env.AGY_GW_UPSTREAM_PORT??env.AGY_GW_FORWARD_PORT??18878].map(Number)
 if(ports.some(n=>!Number.isInteger(n)||n<1024||n>65535||[8766,18766,18767,8787,8788].includes(n))||new Set(ports).size!==3) throw Error('Invalid or reserved port configuration')
-const [port,proxyPort,forwardPort]=ports
+let [port,proxyPort,forwardPort]=ports
 let agy=resolveDefaultAgyBin(env)
 let forwarded=env.AGY_GW_FORWARD_EXE??path.join(state,process.platform==='win32'?'upstream.exe':'upstream')
 const key=fs.readFileSync(env.AGY_GW_TLS_KEY??path.join(state,'tls','leaf.key'))
@@ -83,7 +86,7 @@ const mitm=http.createServer(async(req,res)=>{
   if(!hosts.has(host)||!job||job.cancelled||job.timedOut){send(res,403,{});return}
   if(req.method!=='POST'||!req.url.startsWith(genPath)){
     job.touch?.()
-    const u=forward(req,proxyHeaders(req,host),r=>{job.touch?.();res.writeHead(r.statusCode,r.headers);r.pipe(res)})
+    const u=forward(req,proxyHeaders(req,host),r=>{job.touch?.();relay(r,res)})
     res.on('close',()=>u.destroy());u.on('error',()=>send(res,502,{}));req.pipe(u);return
   }
   // agy may retry or try a follow-on generation. Only the first gets forwarded.
@@ -278,28 +281,13 @@ function requireExe(name, setting){
   throw Error(setting+' executable not found: '+name)
 }
 
-async function ensureUpstream(){
-  const ext=process.platform==='win32'?'.exe':''
-  const cached=path.join(state,'upstream'+ext)
-  const upstreamDir=path.join(root,'upstream')
-  const sources=[path.join(upstreamDir,'main.go'),path.join(upstreamDir,'go.mod')]
-  if(isCachedBinaryFresh(cached,sources))return cached
-  const tmpBinary=path.join(state,'upstream-'+process.pid+'-'+Date.now()+'.tmp'+ext)
-  const go=track(spawn('go',['build','-o',tmpBinary,'.'],{
+const upstreamDir=path.join(root,'upstream')
+async function buildUpstream(out){
+  const go=track(spawn('go',['build','-o',out,'.'],{
     cwd:upstreamDir,env:{...env,GOTOOLCHAIN:'local'},windowsHide:true,stdio:['ignore','inherit','inherit'],
   }))
   const [code,signal]=await once(go,'close').catch(e=>{throw Error('Could not execute Go (go on PATH): '+e.message)})
-  if(code!==0){
-    try{fs.rmSync(tmpBinary,{force:true})}catch{}
-    throw Error('Go forwarder build failed ('+(signal??code)+')')
-  }
-  try{
-    fs.renameSync(tmpBinary,cached)
-    return cached
-  }catch{
-    process.once('exit',()=>{try{fs.rmSync(tmpBinary,{force:true})}catch{}})
-    return tmpBinary
-  }
+  if(code!==0)throw Error('Go forwarder build failed ('+(signal??code)+')')
 }
 const listen=(s,n)=>new Promise((ok,no)=>{s.once('error',no);s.listen(n,HOST,ok)})
 const open=()=>new Promise(resolve=>{const c=net.connect(forwardPort,HOST);c.setTimeout(200);c.once('timeout',()=>{c.destroy();resolve(false)});c.once('error',()=>resolve(false));c.once('connect',()=>{c.destroy();resolve(true)})})
@@ -312,10 +300,17 @@ try{
     process.stdin.once('error',()=>void shutdown())
     process.stdin.resume()
     agy=requireExe(agy,'AGY_GW_BIN')
-    forwarded=env.AGY_GW_FORWARD_EXE?requireExe(forwarded,'AGY_GW_FORWARD_EXE'):await ensureUpstream()
+    forwarded=env.AGY_GW_FORWARD_EXE?requireExe(forwarded,'AGY_GW_FORWARD_EXE'):await cachedUpstream(state,upstreamDir,buildUpstream)
   }else{
     // Exclusive state prevents two manual starters from replacing each other's control token.
     fs.writeFileSync(control,JSON.stringify({pid:process.pid,port,token:stopKey}),{flag:'wx',mode:0o600})
+  }
+  if(managed){
+    // Only this process uses these two ports, so a managed instance moves off a taken one instead of
+    // failing the turn that waits for it. A manual start keeps the explicit error below.
+    if(await open())forwardPort=0
+    forwardPort=await freeLoopbackPort(forwardPort,[port,proxyPort])
+    proxyPort=await freeLoopbackPort(proxyPort,[port,forwardPort])
   }
   if(await open())throw Error('Go forwarder port already in use: '+forwardPort)
   if(!stopping){
