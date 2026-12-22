@@ -1962,8 +1962,17 @@ mod tests {
             drop(held);
             assert_eq!(fs::read(&index).unwrap(), intact);
             // Readable again: the same session continues with every account.
-            assert_eq!(locked.select_account_at(20_000).unwrap().unwrap().key, key_a);
-            assert_eq!(locked.status_at(20_000)["accounts"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                locked.select_account_at(20_000).unwrap().unwrap().key,
+                key_a
+            );
+            assert_eq!(
+                locked.status_at(20_000)["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
         }
 
         let damaged = &intact[..intact.len() / 2];
@@ -1977,11 +1986,21 @@ mod tests {
         session
             .commit_staging_dir(None, &stg, Some("c@team.com".into()), 30_000)
             .unwrap();
-        assert_eq!(session.status_at(30_000)["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            session.status_at(30_000)["accounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let kept = fs::read_dir(&root)
             .unwrap()
             .flatten()
-            .find(|f| f.file_name().to_string_lossy().starts_with("index.json.damaged-"))
+            .find(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with("index.json.damaged-")
+            })
             .expect("the damaged index is kept");
         assert_eq!(fs::read(kept.path()).unwrap(), damaged);
         let _ = fs::remove_dir_all(&root);
@@ -2030,7 +2049,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let a = account(&session.status_at(20_000), &key_a);
-        assert_eq!((&a["needs_login"], &a["cooldown_until"]), (&json!(false), &json!(320_000)));
+        assert_eq!(
+            (&a["needs_login"], &a["cooldown_until"]),
+            (&json!(false), &json!(320_000))
+        );
 
         // Nobody can take over from B, so it stays usable for requests it does have access to.
         match session.handle_auth_failure_at(&key_b, &forbidden, 20_000) {
@@ -2039,7 +2061,10 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(session.select_account_at(20_000).unwrap().unwrap().key, key_b);
+        assert_eq!(
+            session.select_account_at(20_000).unwrap().unwrap().key,
+            key_b
+        );
 
         // Once its cooldown is over, A is used again without anyone touching it.
         match session.handle_auth_failure_at(&key_b, &forbidden, 330_000) {
@@ -2057,7 +2082,10 @@ mod tests {
             let a = account(&session.status_at(9_000_000), &key_a);
             assert_eq!(a["needs_login"], true, "{dead}");
             session.switch_account(&key_a).unwrap();
-            assert_eq!(session.select_account_at(340_000).unwrap().unwrap().key, key_a);
+            assert_eq!(
+                session.select_account_at(340_000).unwrap().unwrap().key,
+                key_a
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -2067,7 +2095,8 @@ mod tests {
         let (root, _, key_a, key_b) = two_accounts("lockout");
         let index = root.join("index.json");
         let mut saved: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
-        for (account, status, name) in [(0, 403, "PERMISSION_DENIED"), (1, 401, "UNAUTHENTICATED")] {
+        for (account, status, name) in [(0, 403, "PERMISSION_DENIED"), (1, 401, "UNAUTHENTICATED")]
+        {
             saved["accounts"][account]["needs_login"] = json!(true);
             saved["accounts"][account]["last_error"] = json!(rejection(status, name, "X"));
         }

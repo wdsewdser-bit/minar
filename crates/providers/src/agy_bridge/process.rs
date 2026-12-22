@@ -24,9 +24,18 @@ pub trait AgyCommandRunner: Send + Sync + 'static {
     }
     /// 查询一个账号的额度：`account_dir` 是它独立的登录目录，`None` 为本机默认登录。
     /// Quota of one account: `account_dir` is its isolated login, `None` the default login of the machine.
-    fn usage_for_account(&self, agy_bin: &Path, account_dir: Option<&Path>, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
+    fn usage_for_account(
+        &self,
+        agy_bin: &Path,
+        account_dir: Option<&Path>,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<String, ProviderError> {
         if account_dir.is_some() {
-            return Err(ProviderError::Transport { message: "account usage not supported by this runner".into(), retryable: true });
+            return Err(ProviderError::Transport {
+                message: "account usage not supported by this runner".into(),
+                retryable: true,
+            });
         }
         self.usage_controlled(agy_bin, cancel, timeout)
     }

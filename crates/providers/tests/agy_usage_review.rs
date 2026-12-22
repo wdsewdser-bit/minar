@@ -231,7 +231,10 @@ async fn each_account_reports_its_own_quota() {
     assert_eq!(left, [0.1, 0.8, 0.5]);
     bridge.query_usage().await.unwrap();
     // 每个登录只启动一次进程；关停后账号探针也不再启动 / One process per login; after shutdown no account probe starts either.
-    assert_eq!(std::fs::read_to_string(dir.0.join("calls")).unwrap(), "default acc-a acc-b ");
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("calls")).unwrap(),
+        "default acc-a acc-b "
+    );
     bridge.shutdown(Duration::from_secs(1)).await;
     let late = bridge.query_usage_for(Some(&account("acc-c", "1"))).await;
     assert!(matches!(late, Err(ProviderError::Cancelled)), "{late:?}");

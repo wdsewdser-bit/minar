@@ -94,7 +94,12 @@ impl UsageProbe {
         tokio::task::spawn_blocking(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 this.runner
-                    .usage_for_account(&this.bin, this.account_dir.as_deref(), &this.cancel, this.timeout)
+                    .usage_for_account(
+                        &this.bin,
+                        this.account_dir.as_deref(),
+                        &this.cancel,
+                        this.timeout,
+                    )
                     .and_then(|raw| parse_agy_usage_json(&raw))
             }))
             .unwrap_or_else(|_| {

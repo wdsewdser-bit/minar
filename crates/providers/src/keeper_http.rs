@@ -2660,9 +2660,15 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 NativeDecoderSpec::Anthropic {
                     quota_bucket_id: "anthropic:test".into(),
                 },
-                sse(json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 7}}})),
-                sse(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hello"}})),
-                sse(json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})),
+                sse(
+                    json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 7}}}),
+                ),
+                sse(
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hello"}}),
+                ),
+                sse(
+                    json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+                ),
                 sse(json!({"type": "content_block_stop", "index": 0}))
                     + &sse(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}))
                     + &sse(json!({"type": "message_stop"})),
@@ -2672,10 +2678,16 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                     quota_bucket_id: "openai:test".into(),
                     read_openai_cache_writes: false,
                 },
-                sse(json!({"type": "response.created", "response": {"id": "r", "service_tier": "default"}})),
+                sse(
+                    json!({"type": "response.created", "response": {"id": "r", "service_tier": "default"}}),
+                ),
                 sse(json!({"type": "response.output_text.delta", "delta": "hello"})),
-                sse(json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "busy"}}})),
-                sse(json!({"type": "response.completed", "response": {"id": "r", "status": "completed"}})),
+                sse(
+                    json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "busy"}}}),
+                ),
+                sse(
+                    json!({"type": "response.completed", "response": {"id": "r", "status": "completed"}}),
+                ),
             ),
         ]
     }
@@ -2726,7 +2738,10 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 "{events:?}"
             );
             assert_eq!(attempts.load(Ordering::SeqCst), 3);
-            assert_eq!(notices.iter().map(|n| n.attempt).collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(
+                notices.iter().map(|n| n.attempt).collect::<Vec<_>>(),
+                [1, 2]
+            );
         }
     }
 

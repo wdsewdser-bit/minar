@@ -176,14 +176,23 @@ impl AgyBridge {
     }
 
     /// 同上，但查指定账号（其登录目录）；`None` 为本机默认登录 / Same for the account logged in under `account_dir`; `None` is the default login.
-    pub fn query_usage_for(&self, account_dir: Option<&Path>) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
+    pub fn query_usage_for(
+        &self,
+        account_dir: Option<&Path>,
+    ) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
         self.usage_probe_for(account_dir).query()
     }
 
     fn usage_probe_for(&self, account_dir: Option<&Path>) -> Arc<crate::agy_usage::UsageProbe> {
-        let Some(dir) = account_dir else { return Arc::clone(&self.usage_probe); };
+        let Some(dir) = account_dir else {
+            return Arc::clone(&self.usage_probe);
+        };
         let mut probes = self.account_usage.lock().expect("account_usage");
-        Arc::clone(probes.entry(dir.to_owned()).or_insert_with(|| self.usage_probe.for_account(dir)))
+        Arc::clone(
+            probes
+                .entry(dir.to_owned())
+                .or_insert_with(|| self.usage_probe.for_account(dir)),
+        )
     }
 
     /// 只读缓存并触发单个后台刷新，不等待 CLI / Read cache and trigger one background refresh without awaiting CLI.
@@ -372,7 +381,13 @@ impl AgyBridge {
     /// Close every AGY turn and child process on service exit, bounded by `timeout`.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
         self.usage_probe.shutdown().await;
-        let account_usage: Vec<_> = self.account_usage.lock().expect("account_usage").values().cloned().collect();
+        let account_usage: Vec<_> = self
+            .account_usage
+            .lock()
+            .expect("account_usage")
+            .values()
+            .cloned()
+            .collect();
         for probe in account_usage {
             probe.shutdown().await;
         }

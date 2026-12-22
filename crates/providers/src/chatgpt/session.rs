@@ -260,7 +260,9 @@ impl ChatGptSession {
             usage_attempt: Default::default(),
             usage_refresh_in_flight: Default::default(),
             usage_refresh_notify: Arc::new(tokio::sync::Notify::new()),
-            needs_login: Default::default(), unreadable: false, credits_denied_until: Default::default(),
+            needs_login: Default::default(),
+            unreadable: false,
+            credits_denied_until: Default::default(),
         })
     }
 
@@ -269,11 +271,21 @@ impl ChatGptSession {
     fn unreadable(&self, record: AccountRecord) -> Result<Account, AuthError> {
         struct NoLogin;
         impl TokenKeyring for NoLogin {
-            fn load(&self) -> Result<Option<TokenSet>, AuthError> { Ok(None) }
-            fn store(&self, _: &TokenSet) -> Result<(), AuthError> { Err(AuthError::KeyringUnavailable) }
+            fn load(&self) -> Result<Option<TokenSet>, AuthError> {
+                Ok(None)
+            }
+            fn store(&self, _: &TokenSet) -> Result<(), AuthError> {
+                Err(AuthError::KeyringUnavailable)
+            }
         }
         let account_id = record.key.clone();
-        let auth = AuthManager::new(true, native::ISSUER.into(), account_id.clone(), Arc::new(NoLogin), self.oauth.clone())?;
+        let auth = AuthManager::new(
+            true,
+            native::ISSUER.into(),
+            account_id.clone(),
+            Arc::new(NoLogin),
+            self.oauth.clone(),
+        )?;
         Ok(Account {
             record,
             account_id,
@@ -283,7 +295,9 @@ impl ChatGptSession {
             usage_attempt: Default::default(),
             usage_refresh_in_flight: Default::default(),
             usage_refresh_notify: Arc::new(tokio::sync::Notify::new()),
-            needs_login: Arc::new(AtomicBool::new(true)), unreadable: true, credits_denied_until: Default::default(),
+            needs_login: Arc::new(AtomicBool::new(true)),
+            unreadable: true,
+            credits_denied_until: Default::default(),
         })
     }
 
@@ -333,7 +347,15 @@ impl ChatGptSession {
 
     fn load_vault_blocking(
         storage: &dyn AccountVault,
-    ) -> Result<Option<(bool, FastMode, Option<String>, Vec<(Option<TokenSet>, AccountRecord)>)>, AuthError> {
+    ) -> Result<
+        Option<(
+            bool,
+            FastMode,
+            Option<String>,
+            Vec<(Option<TokenSet>, AccountRecord)>,
+        )>,
+        AuthError,
+    > {
         if let Some(index) = storage.load_index()? {
             let mut entries = Vec::with_capacity(index.accounts.len());
             for record in index.accounts {
@@ -354,7 +376,12 @@ impl ChatGptSession {
             native::recover_identity(&mut tokens);
             let record = Self::record(&tokens, CURRENT_SLOT.into(), None);
             let active = Some(record.key.clone());
-            Ok(Some((false, FastMode::default(), active, vec![(Some(tokens), record)])))
+            Ok(Some((
+                false,
+                FastMode::default(),
+                active,
+                vec![(Some(tokens), record)],
+            )))
         } else {
             Ok(None)
         }
@@ -362,7 +389,12 @@ impl ChatGptSession {
 
     fn commit_loaded_vault(
         &self,
-        loaded_from_vault: Option<(bool, FastMode, Option<String>, Vec<(Option<TokenSet>, AccountRecord)>)>,
+        loaded_from_vault: Option<(
+            bool,
+            FastMode,
+            Option<String>,
+            Vec<(Option<TokenSet>, AccountRecord)>,
+        )>,
     ) -> Result<(), AuthError> {
         let mut accounts = Accounts::default();
         if let Some((auto_rotate, fast_mode, active, entries)) = loaded_from_vault {
@@ -840,7 +872,11 @@ impl ChatGptSession {
             let old = if add {
                 // Signing in again to an account that needs it replaces that login in place.
                 let key = Self::key(&tokens);
-                accounts.entries.iter().find(|a| a.record.key == key && a.needs_login.load(Ordering::Acquire)).cloned()
+                accounts
+                    .entries
+                    .iter()
+                    .find(|a| a.record.key == key && a.needs_login.load(Ordering::Acquire))
+                    .cloned()
             } else {
                 accounts.active().cloned()
             };
@@ -899,13 +935,31 @@ impl ChatGptSession {
 
     /// Read the login of a marked account again. It stays marked if that fails.
     async fn reread(&self, key: &str) -> Result<(), AuthError> {
-        let record = self.accounts.lock().unwrap().entries.iter()
-            .find(|a| a.unreadable && a.record.key == key).map(|a| a.record.clone());
-        let Some(record) = record else { return Ok(()); };
-        let mut tokens = self.slot_load_async(record.slot.clone()).await?.ok_or(AuthError::LoginRequired)?;
+        let record = self
+            .accounts
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|a| a.unreadable && a.record.key == key)
+            .map(|a| a.record.clone());
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let mut tokens = self
+            .slot_load_async(record.slot.clone())
+            .await?
+            .ok_or(AuthError::LoginRequired)?;
         native::recover_identity(&mut tokens);
         let account = self.account(&tokens, record)?;
-        if let Some(entry) = self.accounts.lock().unwrap().entries.iter_mut().find(|a| a.record.key == key) {
+        if let Some(entry) = self
+            .accounts
+            .lock()
+            .unwrap()
+            .entries
+            .iter_mut()
+            .find(|a| a.record.key == key)
+        {
             *entry = account;
         }
         Ok(())
