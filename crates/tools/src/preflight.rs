@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1140,7 +1141,7 @@ impl PreflightChecker for SyntaxPreflightChecker {
                     )
                 };
                 if let Some(results) = file_results {
-                    check_independent_files(&owned_files, check, &results, &worker_cancel)
+                    check_independent_files(&owned_files, check, &results, &sink, &worker_cancel)
                 } else {
                     check(&owned_files)
                 }
@@ -1721,46 +1722,66 @@ fn strip_jsonc(text: &str) -> Vec<u8> {
     out
 }
 
-// One worker, one deadline, one check of each file's final on-disk state.
+// A few workers, one deadline, one check of each file's final on-disk state.
 // Publish completed checks as we go: a later timeout cannot erase earlier
 // findings, and unvisited files remain skipped rather than inheriting a pass.
 fn check_independent_files(
     files: &[TouchedFile],
-    check: impl Fn(&[TouchedFile]) -> TierCheckResult,
+    check: impl Fn(&[TouchedFile]) -> TierCheckResult + Sync,
     results: &Mutex<HashMap<String, PreflightStatus>>,
+    found: &Mutex<Vec<PreflightDiagnostic>>,
     cancel: &CancelToken,
 ) -> TierCheckResult {
-    let mut skipped = false;
-    let mut diagnostics = Vec::new();
+    const MAX_WORKERS: usize = 4;
     let mut last = HashMap::new();
     for (index, file) in files.iter().enumerate() {
         last.insert(file.path_display.as_str(), index);
     }
-    for (index, file) in files.iter().enumerate() {
+    let next = AtomicUsize::new(0);
+    let skipped = AtomicBool::new(false);
+    let work = || loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(file) = files.get(index) else { break };
         if cancel.is_cancelled() {
-            skipped = true;
+            skipped.store(true, Ordering::Relaxed);
             break;
         }
         if last[file.path_display.as_str()] != index { continue; }
         let status = match check(std::slice::from_ref(file)) {
-            TierCheckResult::Failed { diagnostics: details } => {
-                diagnostics.extend(details);
+            TierCheckResult::Failed { .. } => {
+                // The check has added its finding to `found`, which a timeout reports as it stands.
+                // Files finish in any order, so put it back in theirs.
+                found.lock().expect("preflight diagnostics")
+                    .sort_by_key(|entry| entry.path.as_deref().and_then(|path| last.get(path).copied()));
                 PreflightStatus::Failed
             }
             TierCheckResult::Passed => PreflightStatus::Passed,
             TierCheckResult::Skipped => {
-                skipped = true;
+                skipped.store(true, Ordering::Relaxed);
                 PreflightStatus::Skipped
             }
             TierCheckResult::TimedOut => {
-                skipped = true;
+                skipped.store(true, Ordering::Relaxed);
+                next.store(files.len(), Ordering::Relaxed);
                 break;
             }
         };
         results.lock().expect("preflight files").insert(file.path_display.clone(), status);
-    }
+    };
+    let width = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(2, MAX_WORKERS)
+        .min(last.len());
+    std::thread::scope(|scope| {
+        for _ in 1..width {
+            // This thread works through the files too, so a failed spawn only costs time.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, &work);
+        }
+        work();
+    });
+    let diagnostics = found.lock().expect("preflight diagnostics").clone();
     if !diagnostics.is_empty() { TierCheckResult::Failed { diagnostics } }
-    else if skipped { TierCheckResult::Skipped }
+    else if skipped.into_inner() { TierCheckResult::Skipped }
     else { TierCheckResult::Passed }
 }
 

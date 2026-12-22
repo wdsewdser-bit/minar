@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use harness_store::{Store, StoreConfig};
@@ -3109,6 +3109,80 @@ fn mixed_preflight_persists_independent_results_without_weakening_the_gate() {
         assert_eq!(store.get_file_change_status(&entry.change_id).unwrap(),
             Some(("applied".to_owned(), status.as_str().to_owned())));
     }
+}
+
+#[derive(Default)]
+struct ChecksSeen {
+    running: usize,
+    most_at_once: usize,
+    finished: Vec<String>,
+}
+
+/// Calls every file broken. `0.rs` only finishes once `first_waits_for` has, or after two seconds.
+struct BrokenFiles {
+    first_waits_for: &'static str,
+    seen: Mutex<ChecksSeen>,
+    changed: Condvar,
+}
+
+impl SyntaxToolRunner for BrokenFiles {
+    fn check_syntax(&self, _root: &Path, _ext: &str, file: &Path) -> SyntaxToolOutcome {
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut seen = self.seen.lock().unwrap();
+        seen.running += 1;
+        seen.most_at_once = seen.most_at_once.max(seen.running);
+        // The others stay just long enough to pile up.
+        let first = name == "0.rs";
+        let limit = Duration::from_millis(if first { 2000 } else { 30 });
+        let (mut seen, _) = self.changed.wait_timeout_while(seen, limit, |seen| {
+            !first || !seen.finished.iter().any(|done| done == self.first_waits_for)
+        }).unwrap();
+        seen.running -= 1;
+        seen.finished.push(name);
+        self.changed.notify_all();
+        SyntaxToolOutcome::Failed { line: Some(1), message: "broken".to_owned() }
+    }
+}
+
+fn check_broken_files(
+    count: usize,
+    first_waits_for: &'static str,
+    tier1_timeout: Duration,
+) -> (usize, Vec<String>, Vec<PreflightStatus>, bool) {
+    let fx = TestFixture::new();
+    let runner = Arc::new(BrokenFiles { first_waits_for, seen: Default::default(), changed: Condvar::new() });
+    let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
+    let checker = SyntaxPreflightChecker::with_runner(runner.clone());
+    let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, Arc::new(checker));
+    gw.begin_batch(BatchOptions { tier1_timeout, ..Default::default() }).unwrap();
+    for index in 0..count {
+        gw.write(&format!("{index}.rs"), "pub fn f() {\n", WriteOptions::default()).unwrap();
+    }
+    let report = gw.commit_batch().unwrap();
+    let most_at_once = runner.seen.lock().unwrap().most_at_once;
+    let reported = report.diagnostics.iter().filter_map(|found| found.path.clone()).collect();
+    let statuses = gw.journal().entries().iter().map(|entry| entry.preflight_status).collect();
+    (most_at_once, reported, statuses, report.squash_allowed)
+}
+
+#[test]
+fn preflight_checks_a_few_files_at_once_and_reports_them_in_order() {
+    let (most_at_once, reported, statuses, squash_allowed) =
+        check_broken_files(8, "1.rs", Duration::from_secs(20));
+    assert!((2..=4).contains(&most_at_once), "{most_at_once} checks ran at once");
+    assert_eq!(reported, (0..8).map(|index| format!("{index}.rs")).collect::<Vec<_>>());
+    assert_eq!(statuses, [PreflightStatus::Failed; 8]);
+    assert!(!squash_allowed);
+}
+
+#[test]
+fn preflight_that_times_out_on_one_file_still_reports_the_others() {
+    let (_, reported, statuses, squash_allowed) =
+        check_broken_files(4, "nothing", Duration::from_secs(1));
+    assert_eq!(reported, ["1.rs", "2.rs", "3.rs"]);
+    let failed = PreflightStatus::Failed;
+    assert_eq!(statuses, [PreflightStatus::Skipped, failed, failed, failed]);
+    assert!(!squash_allowed);
 }
 
 #[test]
