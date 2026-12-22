@@ -17,6 +17,13 @@ pub(crate) struct NotificationTurnCommit {
     pub quota_recovery_scheduled: bool,
 }
 
+// A job writes files only once the turn that launched it has begun, so its changes are looked for
+// from there on instead of from the first row of the change log. Without a known turn, read it all.
+const ATTRIBUTE_JOB_CHANGES: &str = "UPDATE file_change SET attributed_gseq=?3 WHERE phase='applied'
+    AND prepared_gseq>=COALESCE((SELECT MIN(gseq) FROM event WHERE run_id=(SELECT parent_run_id FROM job WHERE id=?1)),0)
+    AND json_extract(metadata_json,'$.bridge_job_id')=?1
+    AND EXISTS(SELECT 1 FROM event WHERE gseq=file_change.prepared_gseq AND stream_id IN (?2,'global'))";
+
 // Both a turn seal and an in-flight step commit publish exactly the same canonical message format.
 macro_rules! append_canonical_message {
     ($tx:ident, $root:ident, $sid:ident, $run:ident, $now:ident, $seq:ident, $max:ident, $events:ident, $msg:ident) => {{
@@ -584,12 +591,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
                 let mut rows = q.query((id, sid.as_str()))?;
                 let job_id: Option<String> = rows.next()?.map(|row| row.get(0)).transpose()?;
                 if let Some(job_id) = job_id {
-                    tx.execute(
-                        "UPDATE file_change SET attributed_gseq=?3 WHERE phase='applied'
-                         AND json_extract(metadata_json,'$.bridge_job_id')=?1
-                         AND EXISTS(SELECT 1 FROM event WHERE gseq=file_change.prepared_gseq AND stream_id IN (?2,'global'))",
-                        (&job_id, sid.as_str(), max_gseq),
-                    )?;
+                    tx.execute(ATTRIBUTE_JOB_CHANGES, (&job_id, sid.as_str(), max_gseq))?;
                     tx.execute(
                         "UPDATE job SET result_json=json_set(result_json,
                          '$.attribution','assigned','$.notification_run_id',?3,'$.checkpoint_id',?4)
@@ -649,5 +651,58 @@ pub(crate) fn persist_turn_commit_with_notifications(
         checkpoint: sealed_cp,
         persisted_events,
     })
+}
+
+#[test]
+fn a_finished_job_claims_its_files_without_reading_the_whole_change_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+    store.write_with(|tx, _| {
+        tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','w','w',1);
+            INSERT INTO stream(id,kind) VALUES('s','session');
+            INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                VALUES('s','w','test','test','one','{}','{}','{}','running',1,1);
+            INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+                VALUES('origin','s',1,'med','test','one','medium','running','{}','{}',1);
+            INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
+                VALUES('known','s','origin','run_code','succeeded','{}',1,1),('no-origin','s',NULL,'run_code','succeeded','{}',1,1);")?;
+        Ok(())
+    }).unwrap();
+    let write = |job: &str, path: &str| {
+        store.record_file_change_with_origin(harness_store::RecordFileChangeRequest {
+            change_id: harness_types::ChangeId::new(path), workspace_id: WorkspaceId::new("w"), session_id: SessionId::new("s"),
+            call_id: None, source_checkpoint_id: None, path_display: path.into(), path_key: path.into(),
+            operation: "create".into(), before_bytes: None, after_bytes: Some(b"x".to_vec()), unified_diff: String::new(),
+            phase: "applied".into(), event_id: harness_types::EventId::new(format!("ev-{path}")), at_ms: 1,
+        }, Some((harness_types::JobId::new(job), RunId::new("origin")))).unwrap();
+    };
+    write("no-origin", "before.txt");
+    store.write_with(|tx, _| {
+        tx.execute_batch("UPDATE stream SET last_seq=last_seq+1 WHERE id='s';
+            INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                SELECT 'started','s',last_seq,'run.started',1,1,'origin','{}' FROM stream WHERE id='s';")?;
+        Ok(())
+    }).unwrap();
+    write("known", "own.txt");
+    write("no-origin", "after.txt");
+
+    let plan: String = store.read_with(|c| {
+        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {ATTRIBUTE_JOB_CHANGES}"))?;
+        let rows = q.query_map(("known", "s", 1), |r| r.get::<_, String>(3))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+    }).unwrap();
+    assert!(plan.contains("part_ref_file_prepared") && !plan.contains("SCAN"), "{plan}");
+
+    store.write_with(|tx, _| {
+        tx.execute(ATTRIBUTE_JOB_CHANGES, ("known", "s", 100))?;
+        tx.execute(ATTRIBUTE_JOB_CHANGES, ("no-origin", "s", 200))?;
+        Ok(())
+    }).unwrap();
+    let claimed: Vec<(String, Option<i64>)> = store.read_with(|c| {
+        let mut q = c.prepare("SELECT path_key,attributed_gseq FROM file_change ORDER BY prepared_gseq")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }).unwrap();
+    assert_eq!(claimed, [("before.txt".into(), Some(200)), ("own.txt".into(), Some(100)), ("after.txt".into(), Some(200))]);
 }
 
