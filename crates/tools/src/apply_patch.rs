@@ -12,15 +12,19 @@ use crate::files::{compute_blake3, resolve_workspace_path};
 use crate::ToolsError;
 use harness_types::RejectionCode;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Hunk {
     pub header: Option<String>,
     /// Unified diff header trailing context is advisory only (never hard-fails if missing).
     pub soft_header: bool,
     /// Optional 0-based line hint parsed from unified diff headers like @@ -145,7 +145,7 @@.
     pub hint_line: Option<usize>,
+    /// `@@ -N,0 +M @@`: the added lines go after line N of the original file.
+    pub insert_at: Option<usize>,
     pub old: Vec<String>,
     pub new: Vec<String>,
+    /// (index in `old`, index in `new`) of every context line.
+    pub context: Vec<(usize, usize)>,
     pub eof: bool,
 }
 
@@ -77,13 +81,13 @@ fn bad(msg: impl Into<String>) -> ToolsError {
 
 /// 解析 '@@ ...' 行头：
 /// - 标准 unified diff 范围头 '@@ -old[,len] +new[,len] @@ [optional ctx]'
-///   -> 返回 (trailing_ctx, soft_header=true, hint_line=Some(old.saturating_sub(1)))
+///   -> 返回 (trailing_ctx, soft_header=true, hint_line=Some(old.saturating_sub(1)), insert_at=len 为 0 时的 old)
 /// - Codex 风格 '@@ fn main'
-///   -> 返回 (Some("fn main"), soft_header=false, hint_line=None)
-fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>) {
+///   -> 返回 (Some("fn main"), soft_header=false, hint_line=None, insert_at=None)
+fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>, Option<usize>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (None, false, None);
+        return (None, false, None, None);
     }
     if let Some(after_minus) = trimmed.strip_prefix('-') {
         if let Some(close_idx) = after_minus.find("@@") {
@@ -106,12 +110,12 @@ fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>) {
                 if let (Some(old_line), true, true) = (old_start, old_len_ok, new_ok) {
                     let hint = Some(old_line.saturating_sub(1));
                     let ctx = (!trailing.is_empty()).then(|| trailing.to_owned());
-                    return (ctx, true, hint);
+                    return (ctx, true, hint, old_spec.ends_with(",0").then_some(old_line));
                 }
             }
         }
     }
-    (Some(trimmed.to_owned()), false, None)
+    (Some(trimmed.to_owned()), false, None, None)
 }
 
 pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
@@ -168,30 +172,18 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
                     break;
                 } else if l == "@@" || l.starts_with("@@ ") {
                     hunks.extend(cur.take());
-                    let (header, soft_header, hint_line) = parse_hunk_header(&l[2..]);
-                    cur = Some(Hunk {
-                        header,
-                        soft_header,
-                        hint_line,
-                        old: vec![],
-                        new: vec![],
-                        eof: false,
-                    });
+                    let (header, soft_header, hint_line, insert_at) = parse_hunk_header(&l[2..]);
+                    cur = Some(Hunk { header, soft_header, hint_line, insert_at, ..Default::default() });
                 } else {
-                    let h = cur.get_or_insert_with(|| Hunk {
-                        header: None,
-                        soft_header: false,
-                        hint_line: None,
-                        old: vec![],
-                        new: vec![],
-                        eof: false,
-                    });
+                    let h = cur.get_or_insert_with(Hunk::default);
                     match l.chars().next() {
                         None => {
+                            h.context.push((h.old.len(), h.new.len()));
                             h.old.push(String::new());
                             h.new.push(String::new());
                         }
                         Some(' ') => {
+                            h.context.push((h.old.len(), h.new.len()));
                             h.old.push(l[1..].to_owned());
                             h.new.push(l[1..].to_owned());
                         }
@@ -372,12 +364,18 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
     } else {
         norm.strip_suffix('\n').unwrap_or(&norm).split('\n').map(str::to_owned).collect()
     };
+    let total = lines.len();
     let mut cursor = 0usize;
+    // Set by a stacked "@@ class A" header: the next hunk has to lie below it.
+    let mut scope = 0usize;
+    // (position, lines removed, lines added) of every hunk applied so far.
+    let mut applied: Vec<(usize, usize, usize)> = vec![];
     for (n, h) in hunks.iter().enumerate() {
+        let floor = std::mem::take(&mut scope);
         let mut header_locked = false;
         if let Some(header) = &h.header {
             let hit = find_header_in_range(&lines, header, cursor, lines.len())
-                .or_else(|| find_header_in_range(&lines, header, 0, cursor));
+                .or_else(|| find_header_in_range(&lines, header, floor, cursor));
             match hit {
                 Some(i) => {
                     cursor = i + 1;
@@ -396,8 +394,33 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
             }
         }
         if h.old.is_empty() {
-            let at = lines.len();
-            lines.extend(h.new.iter().cloned());
+            if h.new.is_empty() {
+                if header_locked {
+                    scope = cursor;
+                }
+                continue;
+            }
+            let at = match h.insert_at {
+                _ if h.eof || lines.is_empty() => lines.len(),
+                _ if header_locked => cursor,
+                // Follow what earlier hunks moved.
+                Some(line) if line <= total => applied.iter().fold(line, |at, &(pos, removed, added)| {
+                    if at < pos { at } else { at.max(pos + removed) - removed + added }
+                }),
+                None if !h.soft_header => lines.len(),
+                _ => {
+                    return Err(ToolsError::rejected(
+                        RejectionCode::AnchorMismatch,
+                        format!(
+                            "apply_patch: hunk {} of {path}: only added lines, and the line numbers do not say where; add a context line above or below them",
+                            n + 1
+                        ),
+                        json!({ "path": path, "hunk": n + 1 }),
+                    ));
+                }
+            };
+            lines.splice(at..at, h.new.iter().cloned());
+            applied.push((at, 0, h.new.len()));
             cursor = at + h.new.len();
             continue;
         }
@@ -408,9 +431,11 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
             .find(|hits| !hits.is_empty())
             .unwrap_or_default();
         // 2) If not found at or after cursor, fall back to full-file search (handles out-of-order hunks).
-        let used_full_fallback = if found.is_empty() && cursor > 0 {
+        //    An explicit header allows no other place; its hunk may only repeat it or start above it.
+        let fallback_from = if header_locked { cursor.saturating_sub(h.old.len()) } else { floor };
+        let used_full_fallback = if found.is_empty() && cursor > fallback_from {
             found = (0..=3)
-                .map(|level| find_all(&lines, &h.old, 0, h.eof, level))
+                .map(|level| find_all(&lines, &h.old, fallback_from, h.eof, level))
                 .find(|hits| !hits.is_empty())
                 .unwrap_or_default();
             true
@@ -436,6 +461,8 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
         let pos = match found.len() {
             1 => found[0],
             0 => {
+                // The lines may well exist elsewhere: say where they were expected.
+                let below = h.header.as_ref().filter(|_| header_locked).map(|s| format!(" below {s:?}")).unwrap_or_default();
                 let (diag, mut detail) = build_mismatch_diagnostic(&lines, &h.old, h.hint_line);
                 if let Some(obj) = detail.as_object_mut() {
                     obj.insert("path".to_owned(), json!(path));
@@ -445,7 +472,7 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
                 return Err(ToolsError::rejected(
                     RejectionCode::AnchorMismatch,
                     format!(
-                        "apply_patch: hunk {} of {path}: context not found (first line {:?}){diag}",
+                        "apply_patch: hunk {} of {path}: context not found{below} (first line {:?}){diag}",
                         n + 1,
                         h.old[0]
                     ),
@@ -473,7 +500,13 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
                 ));
             }
         };
-        lines.splice(pos..pos + h.old.len(), h.new.iter().cloned());
+        // Context may have matched loosely; it stays as the file has it.
+        let mut new = h.new.clone();
+        for &(old_at, new_at) in &h.context {
+            new[new_at].clone_from(&lines[pos + old_at]);
+        }
+        lines.splice(pos..pos + h.old.len(), new);
+        applied.push((pos, h.old.len(), h.new.len()));
         cursor = pos + h.new.len();
     }
     let mut out = lines.join("\n");
@@ -713,12 +746,9 @@ mod tests {
     #[test]
     fn trailing_whitespace_fallback_and_ambiguity() {
         let h = |old: &[&str], new: &[&str]| Hunk {
-            header: None,
-            soft_header: false,
-            hint_line: None,
             old: old.iter().map(|s| s.to_string()).collect(),
             new: new.iter().map(|s| s.to_string()).collect(),
-            eof: false,
+            ..Default::default()
         };
         assert_eq!(apply_hunks("f", "a  \nb\n", &[h(&["a"], &["z"])]).unwrap(), "z\nb\n");
         let amb = apply_hunks("f", "a\nb\na\n", &[h(&["a"], &["z"])]).unwrap_err();
@@ -731,14 +761,65 @@ mod tests {
     #[test]
     fn loose_unicode_and_whitespace_fallback_matches_unique_line() {
         let h = Hunk {
-            header: None,
-            soft_header: false,
-            hint_line: None,
             old: vec!["// don't drop — ok".into()],
             new: vec!["// fixed".into()],
-            eof: false,
+            ..Default::default()
         };
         let out = apply_hunks("f", "// don\u{2019}t   drop - ok\nnext\n", &[h]).unwrap();
         assert_eq!(out, "// fixed\nnext\n");
+    }
+
+    fn patched(src: &str, body: &str) -> Result<String, ToolsError> {
+        let ops = parse(&format!("*** Begin Patch\n*** Update File: f\n{body}*** End Patch\n")).unwrap();
+        let PatchOp::Update { hunks, .. } = &ops[0] else { panic!() };
+        apply_hunks("f", src, hunks)
+    }
+
+    #[test]
+    fn an_explicit_header_keeps_its_hunk_out_of_earlier_code() {
+        let src = "fn a() {\n    x = 1;\n}\nfn b() {\n    y = 1;\n}\n";
+        let err = patched(src, "@@ fn b() {\n-    x = 1;\n+    x = 2;\n").unwrap_err();
+        assert_eq!(err.rejection_code(), Some(RejectionCode::AnchorMismatch));
+        assert!(err.to_string().contains("context not found below \"fn b() {\""), "{err}");
+        // A hunk may repeat the header line, or start above it.
+        let out = patched(src, "@@ fn b() {\n }\n fn b() {\n-    y = 1;\n+    y = 2;\n").unwrap();
+        assert_eq!(out, src.replace("y = 1", "y = 2"));
+    }
+
+    #[test]
+    fn stacked_headers_narrow_the_place_step_by_step() {
+        let src = "class A:\n    def run():\n        x = 1\nclass B:\n    def run():\n        x = 1\n";
+        let out = patched(src, "@@ class B:\n@@     def run():\n-        x = 1\n+        x = 2\n").unwrap();
+        assert_eq!(out, "class A:\n    def run():\n        x = 1\nclass B:\n    def run():\n        x = 2\n");
+        // Not in B: never reach back into A.
+        for inner in ["@@     def gone():", "@@"] {
+            let src = "class A:\n    def gone():\n        x = 1\nclass B:\n    pass\n";
+            let result = patched(src, &format!("@@ class B:\n{inner}\n-        x = 1\n+        x = 2\n"));
+            assert_eq!(result.unwrap_err().rejection_code(), Some(RejectionCode::AnchorMismatch), "{inner}");
+        }
+    }
+
+    #[test]
+    fn added_lines_go_where_the_hunk_says() {
+        let src = "a\nb\nc\n";
+        assert_eq!(patched(src, "@@ a\n+new\n").unwrap(), "a\nnew\nb\nc\n");
+        // git diff -U0 counts lines in the original file, whatever earlier hunks added.
+        assert_eq!(patched(src, "@@ -1,0 +2,2 @@\n+1\n+2\n@@ -2,0 +5 @@\n+3\n").unwrap(), "a\n1\n2\nb\n3\nc\n");
+        assert_eq!(patched(src, "@@ -0,0 +1 @@\n+top\n").unwrap(), "top\na\nb\nc\n");
+        // No place given, or the end asked for.
+        assert_eq!(patched(src, "@@\n+end\n").unwrap(), "a\nb\nc\nend\n");
+        assert_eq!(patched(src, "@@ a\n+end\n*** End of File\n").unwrap(), "a\nb\nc\nend\n");
+        // Line numbers that fit neither the hunk nor the file are no place at all.
+        for header in ["@@ -2,3 +2,4 @@", "@@ -9,0 +10 @@"] {
+            let result = patched(src, &format!("{header}\n+new\n"));
+            assert_eq!(result.unwrap_err().rejection_code(), Some(RejectionCode::AnchorMismatch), "{header}");
+        }
+    }
+
+    #[test]
+    fn loosely_matched_context_stays_as_the_file_has_it() {
+        let src = "// don\u{2019}t  touch\n\told();\n    end\n";
+        let out = patched(src, " // don't touch\n-old();\n+\tnew();\n end\n").unwrap();
+        assert_eq!(out, src.replace("old", "new"));
     }
 }
