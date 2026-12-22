@@ -424,11 +424,13 @@ pub fn floor(c: &Connection, fallback: u64) -> Result<u64> {
     Ok(c.query_row("SELECT COALESCE((SELECT CASE WHEN part_boundaries IS NULL THEN gseq ELSE CAST(json_extract(payload_json,'$.coalesced_from_gseq') AS INTEGER) END FROM event ORDER BY gseq LIMIT 1),?1)",[fallback],|r|r.get(0))?)
 }
 
+const MARK_PENDING: &str = "INSERT OR IGNORE INTO part_compaction_pending(stream_id,run_id)
+    SELECT ?1,?2 WHERE (SELECT min(gseq) FROM event INDEXED BY event_run WHERE run_id=?2 AND stream_id=?1 AND type='run.started') >
+    (SELECT CAST(value_json AS INTEGER) FROM meta WHERE key='part_compaction_start')";
+
 /// Register only once a durable part has been written, in that very transaction.
 pub fn mark_pending(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<()> {
-    tx.execute("INSERT OR IGNORE INTO part_compaction_pending(stream_id,run_id)
-        SELECT ?1,?2 WHERE (SELECT min(gseq) FROM event WHERE run_id=?2 AND stream_id=?1 AND type='run.started') >
-        (SELECT CAST(value_json AS INTEGER) FROM meta WHERE key='part_compaction_start')",(sid,run))?;
+    tx.execute(MARK_PENDING, (sid, run))?;
     Ok(())
 }
 
@@ -631,4 +633,21 @@ pub fn materialize_seq(tx: &Transaction<'_>, sid: &str, seq: u64) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marking_a_part_looks_at_its_own_run_not_at_every_run_ever_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(crate::StoreConfig::new(dir.path())).unwrap();
+        let plan: Vec<String> = store.read_with(|c| {
+            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {MARK_PENDING}"))?;
+            let rows = q.query_map(("s", "r"), |r| r.get(3))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        }).unwrap();
+        assert!(plan.iter().any(|step| step.contains("event_run (run_id=?")), "{plan:#?}");
+    }
 }
