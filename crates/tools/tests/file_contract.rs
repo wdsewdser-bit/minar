@@ -216,6 +216,7 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
                 glob: Some("src/**/*.rs".to_owned()),
                 context_lines: 1,
                 max_matches: Some(10),
+                ..Default::default()
             },
         )
         .expect("grep workspace");
@@ -241,6 +242,33 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
         .expect("grep truncated");
     assert_eq!(truncated_res.returned_count, 1);
     assert!(truncated_res.truncated);
+}
+
+/// One minified file used to put its whole line, megabytes of it, into the model's context.
+#[test]
+fn a_direct_grep_cuts_overlong_lines_around_the_hit_and_scripts_still_get_them_whole() {
+    let fx = TestFixture::new();
+    let line = format!("{}needle{}", "中".repeat(300_000), "b".repeat(900_000));
+    fx.seed_file("bundle.min.js", format!("short needle\n{line}\ntail\n").as_bytes());
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    let direct = gw.call_tool("grep", json!({ "pattern": "needle", "context_lines": 1 })).unwrap();
+    assert_eq!(direct["returned_count"], 2);
+    assert_eq!(direct["matches"][0]["text"], "short needle");
+    let hit = direct["matches"][1]["text"].as_str().unwrap();
+    assert!(hit.contains("中needleb") && hit.chars().count() < 2_100, "{}", hit.chars().count());
+    // Both notes are exact: what is left plus what was cut is the line.
+    let cut = |s: &str| s.trim_matches(|c| c == '[' || c == ']').split(' ').next().unwrap().parse::<usize>().unwrap();
+    let (left, rest) = hit.split_once(']').unwrap();
+    let (kept, right) = rest.rsplit_once('[').unwrap();
+    assert!(left.ends_with("chars cut") && right.ends_with("chars cut]"));
+    assert_eq!(cut(left) + kept.chars().count() + cut(right), line.chars().count());
+    // The same line as context of the first hit has no position to centre on; it keeps its start.
+    let context = direct["matches"][0]["after"][0]["text"].as_str().unwrap();
+    assert!(context.starts_with("中中") && context.chars().count() < 2_100);
+
+    let scripted = gw.call_tool("h.grep", json!({ "pattern": "needle" })).unwrap();
+    assert_eq!(scripted["matches"][1]["text"].as_str().unwrap().len(), line.len());
 }
 
 #[test]
@@ -2781,34 +2809,6 @@ fn large_host_read_keeps_both_ends_and_full_digest() {
     assert_eq!(value["total_lines"], 3);
 }
 
-#[test]
-fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
-    let fx = TestFixture::new();
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::balanced());
-    gw.bootstrap_session().unwrap();
-    for (i, bytes) in [b"\xd6\xd0\xce\xc4\r\n".to_vec(),
-        b"\xff\xfe\x2d\x4e\x87\x65\r\0\n\0".to_vec(), b"\xfe\xff\x4e\x2d\x65\x87\0\r\0\n".to_vec(),
-        "中文\r\n".as_bytes().to_vec()].into_iter().enumerate() {
-        let path = format!("example{i}.txt");
-        fx.seed_file(&path, &bytes);
-        let read = gw.read(&path, ReadOptions::default()).unwrap();
-        assert_eq!(read.content, "中文\r\n");
-        gw.edit(&path, vec![EditHunk { start:1, end:1, old_anchor:"中文".into(), new_text:"中文\n中文".into() }], &read.rev_short).unwrap();
-        let skip = if i == 1 || i == 2 { 2 } else { 0 };
-        assert_eq!(fx.read_disk(&path), [&bytes[..], &bytes[skip..]].concat());
-        let matches = gw.grep("中文", GrepOptions { path: Some(path.clone()), ..Default::default() }).unwrap();
-        assert_eq!(matches.returned_count, 2);
-        let rev = gw.read(&path, ReadOptions::default()).unwrap().rev_short;
-        gw.write(&path, "中文\n", WriteOptions { expected_rev: Some(rev), ..Default::default() }).unwrap();
-        assert_eq!(fx.read_disk(&path), bytes);
-    }
-}
-
-#[test]
-fn backslash_path_cjk_crlf_and_bom_round_trip() {
-    let fx = TestFixture::new();
-    let bom_crlf = "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    10\r\n}\r\n";
-    fx.seed_file("src/nested/中文.rs", bom_crlf.as_bytes());
 /// A clipped read still carries the file's real revision, so writing it back whole used to delete the middle.
 #[test]
 fn write_refuses_a_clipped_read_while_edits_and_full_reads_keep_working() {
@@ -2862,6 +2862,34 @@ fn clipped_shell_output_may_be_saved_as_a_log_but_not_over_a_file_by_revision() 
     gw.call_tool("h.write", json!({ "path": "old.log", "content": clipped, "force": true })).unwrap();
 }
 
+#[test]
+fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::balanced());
+    gw.bootstrap_session().unwrap();
+    for (i, bytes) in [b"\xd6\xd0\xce\xc4\r\n".to_vec(),
+        b"\xff\xfe\x2d\x4e\x87\x65\r\0\n\0".to_vec(), b"\xfe\xff\x4e\x2d\x65\x87\0\r\0\n".to_vec(),
+        "中文\r\n".as_bytes().to_vec()].into_iter().enumerate() {
+        let path = format!("example{i}.txt");
+        fx.seed_file(&path, &bytes);
+        let read = gw.read(&path, ReadOptions::default()).unwrap();
+        assert_eq!(read.content, "中文\r\n");
+        gw.edit(&path, vec![EditHunk { start:1, end:1, old_anchor:"中文".into(), new_text:"中文\n中文".into() }], &read.rev_short).unwrap();
+        let skip = if i == 1 || i == 2 { 2 } else { 0 };
+        assert_eq!(fx.read_disk(&path), [&bytes[..], &bytes[skip..]].concat());
+        let matches = gw.grep("中文", GrepOptions { path: Some(path.clone()), ..Default::default() }).unwrap();
+        assert_eq!(matches.returned_count, 2);
+        let rev = gw.read(&path, ReadOptions::default()).unwrap().rev_short;
+        gw.write(&path, "中文\n", WriteOptions { expected_rev: Some(rev), ..Default::default() }).unwrap();
+        assert_eq!(fx.read_disk(&path), bytes);
+    }
+}
+
+#[test]
+fn backslash_path_cjk_crlf_and_bom_round_trip() {
+    let fx = TestFixture::new();
+    let bom_crlf = "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    10\r\n}\r\n";
+    fx.seed_file("src/nested/中文.rs", bom_crlf.as_bytes());
 
     let store = fx.open_store();
     let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::balanced());

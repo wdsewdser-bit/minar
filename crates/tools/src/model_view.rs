@@ -33,11 +33,13 @@ pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a,
     ))
 }
 
+/// Most text a direct read or grep sends to the model.
+const MAX_BYTES: usize = 32 * 1024;
+
 /// Limit only text sent to the model for a direct read. The full gateway
 /// result, audit and JS helper stay lossless. A caller may explicitly request
 /// one overlong line, so even classic clients without evidence_slice can finish.
 pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Value> {
-    const MAX_BYTES: usize = 32 * 1024;
     if !matches!(tool, "read" | "h.read") {
         return None;
     }
@@ -85,6 +87,54 @@ pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Va
     Some(view)
 }
 
+/// The same limit for a direct grep: as many whole hits as fit, and a count of the rest. A hit too
+/// wide for the room left loses its context lines first. Scripts and the audit copy keep everything.
+fn classic_grep_preview(raw: &Value) -> Option<Value> {
+    let size = |v: &Value| v.to_string().len() + 1;
+    let hits = raw.get("matches")?.as_array()?;
+    if size(raw) <= MAX_BYTES { return None; }
+    let mut view: Map<String, Value> = raw.as_object()?.iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "matches" | "skipped"))
+        .map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut room = MAX_BYTES - 1024; // counts and hint
+    if let Some(files) = raw.get("skipped").and_then(Value::as_array) {
+        let mut left = 4 * 1024;
+        let shown: Vec<_> = files.iter().take_while(|f| {
+            let fits = size(f) <= left;
+            if fits { left -= size(f); }
+            fits
+        }).collect();
+        room -= 4 * 1024 - left;
+        if shown.len() < files.len() { view.insert("omitted_skipped".into(), json!(files.len() - shown.len())); }
+        view.insert("skipped".into(), json!(shown));
+    }
+    let mut shown = Vec::new();
+    let mut bare = false;
+    for hit in hits {
+        let mut hit = hit.clone();
+        if size(&hit) > room {
+            if let Some(map) = hit.as_object_mut() {
+                bare |= map.remove("before").is_some() | map.remove("after").is_some();
+                if let Some(text) = map.get_mut("text").filter(|_| shown.is_empty()) {
+                    *text = json!(crate::output_limit::clip(text.as_str().unwrap_or(""), 2_000));
+                }
+            }
+        }
+        if size(&hit) > room { break; }
+        room -= size(&hit);
+        shown.push(hit);
+    }
+    let missing = hits.len() - shown.len();
+    view.insert("returned_count".into(), json!(shown.len()));
+    view.insert("truncated".into(), json!(true));
+    view.insert("omitted_matches".into(), json!(missing));
+    view.insert("hint".into(), json!(format!(
+        "{missing} of {} matches not shown (32 KiB limit){}. Narrow path, glob or pattern, or lower context_lines.",
+        hits.len(), if bare { "; some hits lost their context lines" } else { "" })));
+    view.insert("matches".into(), Value::Array(shown));
+    Some(Value::Object(view))
+}
+
 /// Apply feature-aware projection without workspace context.
 pub fn project_tool_result_with_features<'a>(
     tool_name: &str,
@@ -126,6 +176,10 @@ pub fn project_tool_result_with_context<'a>(
         }
         Cow::Owned(value)
     } else { base };
+    let base = match tool_name {
+        "grep" | "h.grep" => classic_grep_preview(raw_value).map_or(base, Cow::Owned),
+        _ => base,
+    };
     let after_hint = strip_unreachable_evidence_hint(tool_name, features, base);
     let after_bundle = if features.trace_bundling {
         project_trace_bundle(tool_name, raw_value, after_hint, workspace_root)
@@ -406,6 +460,36 @@ mod tests {
         let outline = classic_read_preview("read", &json!({"outline_only":true}), &outline).unwrap();
         assert_eq!(outline["next_start"], 52);
         assert!(outline.get("outline").is_none());
+    }
+
+    #[test]
+    fn direct_grep_output_is_capped_and_counts_what_is_missing() {
+        let hit = |i: usize, text: &str| json!({"path":format!("src/file{i}.rs"), "line":i, "text":text, "rev_short":"abcd1234"});
+        let features = HarnessFeatures::default();
+        let raw = json!({"matches":(0..200).map(|i| hit(i, &"x".repeat(300))).collect::<Vec<_>>(), "returned_count":200, "truncated":false});
+        for tool in ["grep", "h.grep"] {
+            let view = project_tool_result_with_features(tool, &raw, &features);
+            let shown = view["matches"].as_array().unwrap().len();
+            assert!(view.to_string().len() <= 32 * 1024 && shown > 60, "{} bytes, {shown} shown", view.to_string().len());
+            assert_eq!(view["matches"][shown - 1], raw["matches"][shown - 1]);
+            assert_eq!((&view["returned_count"], &view["truncated"], &view["omitted_matches"]), (&json!(shown), &json!(true), &json!(200 - shown)));
+            assert!(view["hint"].as_str().unwrap().starts_with(&format!("{} of 200 matches", 200 - shown)), "{}", view["hint"]);
+        }
+        let small = json!({"matches":[hit(1, "a")], "returned_count":1, "truncated":false});
+        assert!(matches!(project_tool_result_with_features("grep", &small, &features), Cow::Borrowed(_)));
+
+        // Neither wide context nor a long list of skipped files may push the hit itself out.
+        let mut wide = hit(60, "needle");
+        wide["before"] = (0..50).map(|i| json!({"line":i, "text":"y".repeat(2_000)})).collect();
+        let raw = json!({"matches":[wide, hit(61, "needle")], "returned_count":2, "truncated":false,
+            "skipped":(0..5_000).map(|i| json!({"path":format!("assets/{i}.bin"), "reason":"binary file"})).collect::<Vec<_>>()});
+        let view = project_tool_result_with_features("grep", &raw, &features);
+        assert!(view.to_string().len() <= 32 * 1024);
+        assert_eq!(view["matches"], json!([hit(60, "needle"), hit(61, "needle")]));
+        assert_eq!(view["omitted_matches"], 0);
+        let listed = view["skipped"].as_array().unwrap().len();
+        assert!(listed > 20);
+        assert_eq!(view["omitted_skipped"], 5_000 - listed);
     }
 
     fn read_fixture() -> Value {

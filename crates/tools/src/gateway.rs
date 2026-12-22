@@ -1684,6 +1684,7 @@ impl ToolGateway {
                         glob: a.glob,
                         context_lines: a.context_lines,
                         max_matches: a.max_matches,
+                        max_line_chars: (name == "grep").then_some(2_000),
                     },
                     cancel.as_ref(),
                 )?;

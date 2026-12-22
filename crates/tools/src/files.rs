@@ -815,6 +815,9 @@ pub struct GrepOptions {
     pub context_lines: usize,
     #[serde(default)]
     pub max_matches: Option<usize>,
+    /// Cut longer lines around the hit. Scripts leave this unset, they may parse the whole line.
+    #[serde(default)]
+    pub max_line_chars: Option<usize>,
 }
 
 /// h.grep 上下文行 / Context line before or after a grep hit.
@@ -919,6 +922,15 @@ pub fn glob_workspace_with_cancel(
         files: matched,
         truncated,
     })
+}
+
+/// Keep `max` characters of a longer line, a quarter of them before byte `at`, and count what was cut.
+fn clip_grep_line(text: &str, at: usize, max: Option<usize>) -> String {
+    let Some(max) = max.filter(|&n| text.len() > n && text.chars().nth(n).is_some()) else { return text.to_owned(); };
+    let start = text[..at].char_indices().rev().take(max / 4).last().map_or(at, |(i, _)| i);
+    let end = text[start..].char_indices().nth(max).map_or(text.len(), |(i, _)| start + i);
+    let note = |cut: &str| if cut.is_empty() { String::new() } else { format!("[{} chars cut]", cut.chars().count()) };
+    format!("{}{}{}", note(&text[..start]), &text[start..end], note(&text[end..]))
 }
 
 /// 在工作区内按正则与 glob 过滤搜索文本行 / Search workspace files with regex and optional glob.
@@ -1030,22 +1042,23 @@ pub fn grep_workspace_with_cancel(
                     pending.pop_front();
                 }
                 for &i in &pending {
-                    found[i].after.push(GrepContextLine { line, text: text.to_owned() });
+                    found[i].after.push(GrepContextLine { line, text: clip_grep_line(text, 0, opts.max_line_chars) });
                 }
                 if !more && regex.is_match(text) {
                     if matches.len() + found.len() >= max_matches {
                         more = true;
                     } else {
                         if opts.context_lines > 0 { pending.push_back(found.len()); }
+                        let at = if opts.max_line_chars.is_some() { regex.find(text).map_or(0, |m| m.start()) } else { 0 };
                         found.push(GrepMatch {
-                            path: rel_display.clone(), line, text: text.to_owned(), rev_short: String::new(),
+                            path: rel_display.clone(), line, text: clip_grep_line(text, at, opts.max_line_chars), rev_short: String::new(),
                             before: before.iter().cloned().collect(), after: Vec::new(),
                         });
                     }
                 }
                 if !more && opts.context_lines > 0 {
                     if before.len() == opts.context_lines { before.pop_front(); }
-                    before.push_back(GrepContextLine { line, text: text.to_owned() });
+                    before.push_back(GrepContextLine { line, text: clip_grep_line(text, 0, opts.max_line_chars) });
                 }
                 raw.clear();
                 if more && pending.is_empty() {
@@ -1655,19 +1668,6 @@ pub(crate) fn prepare_write_bytes(
         (ChangeOperation::Create, None, None, None, String::new())
     };
 
-    let normalized;
-    let (content, after_bytes) = if let Some(bytes) = encoded {
-        (content, bytes)
-    } else {
-        normalized = crate::text_codec::match_eol(&before_text, content);
-        let bytes = encoding.encode(&normalized).unwrap_or_else(|_| normalized.as_bytes().to_vec());
-        (normalized.as_str(), bytes)
-    };
-    let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
-    let unified_diff = build_unified_diff(&wp.display, &before_text, content);
-
-    Ok(PreparedWrite {
-        wp,
     // A clipped read still carries the file's real revision, so the check above lets it through and
     // the middle would be deleted. Shell output is often saved as a log, hence only refused in place
     // of a file and without force. An apply_patch update is built from the file itself.
@@ -1688,6 +1688,19 @@ pub(crate) fn prepare_write_bytes(
         }
     }
 
+    let normalized;
+    let (content, after_bytes) = if let Some(bytes) = encoded {
+        (content, bytes)
+    } else {
+        normalized = crate::text_codec::match_eol(&before_text, content);
+        let bytes = encoding.encode(&normalized).unwrap_or_else(|_| normalized.as_bytes().to_vec());
+        (normalized.as_str(), bytes)
+    };
+    let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
+    let unified_diff = build_unified_diff(&wp.display, &before_text, content);
+
+    Ok(PreparedWrite {
+        wp,
         operation,
         force: opts.force,
         before_bytes,
