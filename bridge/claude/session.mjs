@@ -762,11 +762,17 @@ export class ClaudeBridgeSession {
   hotParkStream({ deploy_id }) {
     const turn = this.activeTurn;
     const gate = turn?.hotGate;
-    if (!gate || gate.id !== deploy_id || gate.resume || gate.waitBlocked || gate.streamBlocked) return { parked: false };
-    if (this.state !== SessionState.REQUESTING || turn.hotNested || turn.interrupted || turn.windowTransition ||
-        turn.hotVerdict || this.pendingTools.hasOpenTools() || turn.hostCalls?.size) {
-      return { parked: false };
-    }
+    if (!gate || gate.id !== deploy_id) return { parked: false, reason: 'not armed' };
+    if (gate.resume || gate.waitBlocked || gate.streamBlocked) return { parked: false, reason: 'already parked' };
+    // Named so a rendezvous timeout can say what refused the cut.
+    const reason = this.pendingTools.hasOpenTools() ? 'open tools'
+      : this.state !== SessionState.REQUESTING ? `state ${this.state}`
+      : turn.hotNested ? 'nested SDK work'
+      : turn.interrupted ? 'interrupted'
+      : turn.windowTransition ? 'window transition'
+      : turn.hotVerdict ? 'undelivered deploy verdict'
+      : turn.hostCalls?.size ? 'host calls in flight' : null;
+    if (reason) return { parked: false, reason };
     gate.streamBlocked = true;
     this.emit('hot_parked', { deploy_id });
     return { parked: true };
@@ -2055,7 +2061,9 @@ export class ClaudeBridgeSession {
     }
 
     if (this.activeTurn) {
-      if (msg.parent_tool_use_id || (msg.type === 'assistant' &&
+      // A tool running for 30s emits a tool_progress heartbeat whose parent is the tool itself, not
+      // an SDK child. Real children are caught by their Agent/Task call and their own messages.
+      if ((msg.parent_tool_use_id && msg.type !== 'tool_progress') || (msg.type === 'assistant' &&
           msg.message?.content?.some?.(b => b?.type === 'tool_use' && ['Agent','Task'].includes(b.name)))) {
         this.activeTurn.hotNested = true;
       }

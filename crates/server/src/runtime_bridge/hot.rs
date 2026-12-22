@@ -517,17 +517,21 @@ impl RuntimeService {
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {
                             // The hook was armed above. The SDK confirms every still-open tool
                             // is one of these *same* durable waits after the model stream ended.
-                            if mcp.freeze_hot_waits(sid).await > 0 {
-                                bridge.hot_park_wait(sid, run, id, mcp.hot_wait_ids(sid)).await.map_err(serr)?;
-                            } else if !is_parked && !stream_cut
+                            // A leftover receipt that matches no open tool must not hide the stream cut.
+                            let wait_parked = mcp.freeze_hot_waits(sid).await > 0
+                                && bridge.hot_park_wait(sid, run, id, mcp.hot_wait_ids(sid)).await.map_err(serr)?;
+                            if !wait_parked && !is_parked && !stream_cut
                                 && began.elapsed() >= STREAM_CUT_AFTER
                                 && last_cut.elapsed() >= STREAM_CUT_RETRY {
                                 // Still inside one model stream with nothing open: hand the live
                                 // stream to the new brain instead of waiting for a step boundary.
                                 last_cut = tokio::time::Instant::now();
-                                if bridge.hot_park_stream(sid, run, id).await.unwrap_or(false) {
-                                    mcp.hot_block_session(sid);
-                                    stream_cut = true;
+                                match bridge.hot_park_stream(sid, run, id).await {
+                                    Ok(()) => {
+                                        mcp.hot_block_session(sid);
+                                        stream_cut = true;
+                                    }
+                                    Err(why) => waiting = format!("park session_id={sid} run_id={run} (stream not cut: {why})"),
                                 }
                             }
                         }

@@ -292,17 +292,19 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
     }
 
     /// Match the SDK's own top-level tool_use IDs, not JSON-RPC IDs or the adapter's UUID.
-    pub async fn hot_park_wait(&self, sid: &str, run: &str, deploy: u64, tools: Vec<String>) -> Result<(),ProviderError> {
+    pub async fn hot_park_wait(&self, sid: &str, run: &str, deploy: u64, tools: Vec<String>) -> Result<bool,ProviderError> {
         let (client, _) = self.hot_turn(sid, run)?;
-        client.call_rpc("hot_park_wait",json!({"deploy_id":deploy,"tool_use_ids":tools}),self.config.rpc_timeout).await?;
-        Ok(())
-    }
-    /// Park a turn that is still inside one model stream. False means the bridge saw open tools,
-    /// nested work or host calls, or is an older bridge without the op; the caller keeps waiting.
-    pub async fn hot_park_stream(&self, sid: &str, run: &str, deploy: u64) -> Result<bool,ProviderError> {
-        let (client, _) = self.hot_turn(sid, run)?;
-        let reply = client.call_rpc("hot_park_stream",json!({"deploy_id":deploy}),self.config.rpc_timeout).await?;
+        let reply = client.call_rpc("hot_park_wait",json!({"deploy_id":deploy,"tool_use_ids":tools}),self.config.rpc_timeout).await?;
         Ok(reply["parked"] == true)
+    }
+    /// Park a turn that is still inside one model stream. Err says why it was not cut (open tools,
+    /// nested work, host calls, or an older bridge without the op); the caller keeps waiting.
+    pub async fn hot_park_stream(&self, sid: &str, run: &str, deploy: u64) -> Result<(),String> {
+        let (client, _) = self.hot_turn(sid, run).map_err(|e| e.to_string())?;
+        let reply = client.call_rpc("hot_park_stream",json!({"deploy_id":deploy}),self.config.rpc_timeout).await
+            .map_err(|e| e.to_string())?;
+        if reply["parked"] == true { return Ok(()); }
+        Err(reply["reason"].as_str().unwrap_or("bridge refused").to_owned())
     }
     fn hot_turn(&self, sid:&str, run:&str) -> Result<(Arc<BridgeProcessClient>, Arc<tokio::sync::watch::Sender<Option<u64>>>),ProviderError> {
         self.active_turns.lock().unwrap().get(sid)

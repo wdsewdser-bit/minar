@@ -250,12 +250,12 @@ test('a turn inside one model stream can be cut once, and only with nothing open
   try {
     await session.initialize();
     const turn=await session.sendTurn({turn_id:'stream-run',prompt:'Fixture',poll_quota:false});
-    assert.deepEqual(session.hotParkStream(params),{parked:false},'not armed yet');
+    assert.deepEqual(session.hotParkStream(params),{parked:false,reason:'not armed'},'not armed yet');
     assert.ok(session.hotArm(params).armed);
     armed.resolve(); await streaming.promise;
-    assert.deepEqual(session.hotParkStream({...params,deploy_id:12}),{parked:false},'another deployment');
+    assert.deepEqual(session.hotParkStream({...params,deploy_id:12}),{parked:false,reason:'not armed'},'another deployment');
     assert.deepEqual(session.hotParkStream(params),{parked:true});
-    assert.deepEqual(session.hotParkStream(params),{parked:false},'cut only once');
+    assert.deepEqual(session.hotParkStream(params),{parked:false,reason:'already parked'},'cut only once');
     assert.equal(events.filter(e=>e.event==='hot_parked').length,1);
     session.hotCanFence(params);
     await session.hotFreeze(params);
@@ -284,11 +284,41 @@ test('a stream with an open tool cannot be cut', {timeout:3000}, async () => {
     const turn=await session.sendTurn({turn_id:'open-tool-run',prompt:'Fixture',poll_quota:false});
     assert.ok(session.hotArm(params).armed);
     armed.resolve(); await opened.promise;
-    assert.deepEqual(session.hotParkStream(params),{parked:false});
+    assert.deepEqual(session.hotParkStream(params),{parked:false,reason:'open tools'});
     assert.throws(() => session.hotCanFence(params), {code:'HOT_NOT_PARKED'});
     session.hotRelease(params); release.resolve();
     await turn.completion;
   } finally {armed.resolve();release.resolve();await session.stop();}
+});
+
+test('a long tool heartbeat is not nested SDK work', {timeout:3000}, async () => {
+  for (const nested of [false, true]) {
+    const armed=Promise.withResolvers(), streaming=Promise.withResolvers(), release=Promise.withResolvers();
+    const params={deploy_id:14, turn_id:'heartbeat-run'};
+    const session=new ClaudeBridgeSession({channel:'sdk',selfCheckFn:async()=>({preferred_transport:'sdk'}),
+      emitEvent:()=>{}, sdkQuery:()=> (async function*(){
+        yield {type:'system',subtype:'init',session_id:'fixture-native'};
+        await armed.promise;
+        yield {type:'assistant',parent_tool_use_id:null,message:{id:'m1',content:[{type:'tool_use',id:'slow',name:'mcp__harness__run_code'}]}};
+        // Exact shape the real SDK sends once a top-level tool has run for 30s.
+        yield {type:'tool_progress',tool_use_id:'slow-heartbeat-0',parent_tool_use_id:'slow',tool_name:'mcp__harness__run_code',elapsed_time_seconds:30};
+        if (nested) yield {type:'assistant',parent_tool_use_id:'slow',message:{id:'child',content:[]}};
+        yield {type:'user',parent_tool_use_id:null,message:{content:[{type:'tool_result',tool_use_id:'slow',content:'ok'}]}};
+        yield {type:'stream_event', event:{type:'message_start',message:{id:'m2'}}};
+        streaming.resolve();
+        await release.promise;
+        yield {type:'result',subtype:'success',session_id:'fixture-native',is_error:false};
+      })()});
+    try {
+      await session.initialize();
+      const turn=await session.sendTurn({turn_id:'heartbeat-run',prompt:'Fixture',poll_quota:false});
+      assert.ok(session.hotArm(params).armed);
+      armed.resolve(); await streaming.promise;
+      assert.deepEqual(session.hotParkStream(params), nested ? {parked:false,reason:'nested SDK work'} : {parked:true});
+      session.hotRelease(params); release.resolve();
+      await turn.completion;
+    } finally {armed.resolve();release.resolve();await session.stop();}
+  }
 });
 
 test('hot replacement waits for the SDK result tail and background work', { timeout: 3000 }, async () => {
