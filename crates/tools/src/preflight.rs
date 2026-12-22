@@ -413,7 +413,8 @@ pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
 }
 
 /// 默认系统语法工具执行器：
-/// - js/mjs/cjs：node --check -- <safe_path>（仅 SyntaxError 判 Failed，其余判 Skipped）
+/// - js/mjs/cjs：node --check -- <safe_path>（仅 SyntaxError 判 Failed，其余判 Skipped）；
+///   最近的 package.json 没有声明 type 时，.js 经 stdin 依次按 CommonJS 和模块解析
 /// - rs：通过 stdin 喂给 rustfmt --edition <Cargo.toml edition> --emit stdout（不追踪 mod xxx;）
 /// - 进程带超时（默认 10s，超时 kill 并判 Skipped）
 /// Default host syntax tool runner with timeout, stdin rustfmt (edition-aware), and option barrier.
@@ -665,19 +666,53 @@ try {
     }
 }
 
+/// Whether the nearest package.json tells Node how to read its .js files.
+fn declares_module_type(file_path: &Path) -> bool {
+    file_path
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| std::fs::read(dir.join("package.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .is_some_and(|package| matches!(package["type"].as_str(), Some("module" | "commonjs")))
+}
+
 fn run_node_check_deadline(
     file_path: &Path,
     deadline: Instant,
     cancel: &CancelToken,
 ) -> SyntaxToolOutcome {
+    // Without a package type Node has to guess what a .js is, and --check then exits 0 at the first
+    // import or export without parsing the rest. Parse those as CommonJS, then as a module.
+    const UNTYPED_JS: &str = r#"
+const vm = require('node:vm');
+const src = require('node:fs').readFileSync(0, 'utf8');
+try {
+    try {
+        vm.compileFunction(src, ['exports', 'require', 'module', '__filename', '__dirname']);
+    } catch (e) {
+        if (!/import|export|await/.test(e.message)) throw e;
+        new vm.SourceTextModule(src);
+    }
+} catch (e) {
+    // Bundlers also take JSX, Flow types and decorators in .js. That is no proof of a broken file.
+    if (/'<'/.test(e.message) || /@flow\b|^\s*@/m.test(src)) process.exit(2);
+    throw e;
+}
+"#;
     if cancel.is_cancelled() || Instant::now() >= deadline {
         return SyntaxToolOutcome::Skipped;
     }
-    let safe_path = safe_cli_path_arg(file_path);
     let mut cmd = harness_process::command("node");
-    cmd.arg("--check").arg("--").arg(safe_path);
+    let mut source = None;
+    if file_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js")) && !declares_module_type(file_path) {
+        let Ok(bytes) = std::fs::read(file_path) else { return SyntaxToolOutcome::Skipped; };
+        cmd.args(["--no-warnings", "--experimental-vm-modules", "-e", UNTYPED_JS]);
+        source = Some(bytes);
+    } else {
+        cmd.arg("--check").arg("--").arg(safe_cli_path_arg(file_path));
+    }
 
-    match run_command_with_deadline_cancel(cmd, None, deadline, cancel) {
+    match run_command_with_deadline_cancel(cmd, source.as_deref(), deadline, cancel) {
         CommandExecOutcome::Completed { status, stderr } => {
             classify_node_output(status.success(), &stderr)
         }

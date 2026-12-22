@@ -2233,6 +2233,59 @@ fn default_preflight_accepts_jsonc_and_bom_json_without_false_failure() {
 }
 
 #[test]
+fn js_without_a_package_type_is_parsed_not_passed_unread() {
+    let fx = TestFixture::new();
+    fx.seed_file("package.json", br#"{"name":"demo"}"#);
+    let runner = SystemSyntaxToolRunner::default();
+    let check = |rel: &str, source: &str| {
+        fx.seed_file(rel, source.as_bytes());
+        runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join(rel))
+    };
+    if check("a.js", "const ok = 1;\n") == SyntaxToolOutcome::Unavailable {
+        return;
+    }
+
+    let broken = "import x from './x.js';\nexport const y = ;\n";
+    let bad = check("a.js", broken);
+    assert!(
+        matches!(&bad, SyntaxToolOutcome::Failed { line: Some(2), message } if message.contains("Unexpected token ';'")),
+        "{bad:?}"
+    );
+    for source in [
+        "export const a = 1;\n<<<<<<< HEAD\n",
+        "const x = await f();\nexport { x\n",
+        "var sloppy = 010;\nfunction f( {\n",
+    ] {
+        let got = check("a.js", source);
+        assert!(matches!(got, SyntaxToolOutcome::Failed { .. }), "{source}: {got:?}");
+    }
+    for source in [
+        "import x from './missing.js';\nexport const y = x;\n",
+        "const x = await f();\nexport { x };\n",
+        "#!/usr/bin/env node\nvar sloppy = 010;\nif (sloppy) return;\n",
+        "const s = `\nexport const y = ;\n`;\nreturn s;\n",
+    ] {
+        assert_eq!(check("a.js", source), SyntaxToolOutcome::Passed, "{source}");
+    }
+    // Bundlers take these in .js too. Node cannot check them, which does not make them broken.
+    for source in [
+        "import React from 'react';\nexport const A = () => <b>x</b>;\n",
+        "// @flow\nimport type { T } from './t';\nexport const f = (x: T) => x;\n",
+        "import { dec } from './dec';\n@dec\nexport class A {}\n",
+    ] {
+        assert_eq!(check("a.js", source), SyntaxToolOutcome::Skipped, "{source}");
+    }
+
+    // The nearest package.json decides, and a declared type leaves the file to Node.
+    fx.seed_file("package.json", br#"{"type":"module"}"#);
+    fx.seed_file("lib/package.json", br#"{"name":"lib"}"#);
+    for (rel, source) in [("a.js", broken), ("a.js", "return 1;\n"), ("lib/a.js", broken)] {
+        let got = check(rel, source);
+        assert!(matches!(got, SyntaxToolOutcome::Failed { .. }), "{rel}: {got:?}");
+    }
+}
+
+#[test]
 fn default_preflight_does_not_pass_a_batch_with_a_missing_input() {
     let fx = TestFixture::new();
     let mut gw = ToolGateway::new(
