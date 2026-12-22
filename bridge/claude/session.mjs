@@ -1781,13 +1781,22 @@ export class ClaudeBridgeSession {
     this.#activeQuery = q;
 
     let receivedResult = false;
+    let cutAtStop = false;
     try {
       // Returning from for-await would close the SDK transport before the
       // detached result sample had settled.
       const frames = q[Symbol.asyncIterator]();
       while (true) {
-        const { value: msg, done } = await frames.next();
+        const { value, done } = await frames.next().catch((error) => {
+          if (cutAtStop) return { done: true }; // The SDK throws the error result settled below once more.
+          throw error;
+        });
         if (done || this.#turnGeneration !== turnGen) break;
+        // Our hook stopped the CLI after a finished tool batch, but the connection had dropped behind
+        // that batch. The CLI flags the result as an error although every tool result is recorded.
+        cutAtStop = value?.type === 'result' && value.subtype === 'success' && value.is_error === true &&
+          value.stop_reason === 'tool_use' && value.terminal_reason === 'hook_stopped';
+        const msg = cutAtStop ? { ...value, is_error: false, result: '' } : value;
         if (!interactive) this.#observeSdkTasks(msg);
         const resultAt = msg?.type === 'result' ? Date.now() : null;
         if (interactive && resultAt !== null) {

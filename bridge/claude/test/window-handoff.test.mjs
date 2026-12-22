@@ -112,8 +112,50 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 });
 
 
+// What the real CLI sends when the connection drops behind a finished tool batch and a hook then stops it.
+const CUT = 'API Error: Connection lost mid-response. The response above may be incomplete.';
+const cutNotice = session_id => ({ type: 'assistant', uuid: 'cut', session_id, error: 'server_error',
+  message: { id: 'synthetic-1', model: '<synthetic>', usage: { input_tokens: 0, output_tokens: 0 }, content: [{ type: 'text', text: CUT }] } });
+const cutResult = session_id => ({ type: 'result', subtype: 'success', session_id, is_error: true, stop_reason: 'tool_use',
+  terminal_reason: 'hook_stopped', result: CUT, usage });
+
+for (const quota_run_id of [undefined, 'quota-run']) test('a stop behind a response cut off mid-stream still ends at the batch boundary' + (quota_run_id ? ' (quota sampled)' : ''), async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cut-batch-'));
+  const transcript_path = join(dir, 'native.jsonl');
+  writeFileSync(transcript_path, toolResultLine('only'));
+  const endpoint = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ waiting: true })); });
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+  const events = [];
+  const native = '0d6c7a0e-2f0b-4d0e-8f3b-7f6f5a3c9d21';
+  const bridge = new ClaudeBridgeSession({ selfCheckFn, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
+    yield { type: 'system', subtype: 'init', session_id: native };
+    yield { type: 'assistant', uuid: 'use', session_id: native, message: { id: 'req-1', usage, content: [{ type: 'tool_use', id: 'only', name: 'Read', input: {} }] } };
+    yield { type: 'user', session_id: native, message: { content: [{ type: 'tool_result', tool_use_id: 'only', content: 'x' }] } };
+    yield cutNotice(native);
+    assert.equal((await options.hooks.PostToolBatch[0].hooks[0]({ session_id: native, transcript_path, tool_calls: [{ tool_use_id: 'only' }] })).continue, false);
+    yield cutResult(native);
+    throw Error('Claude Code returned an error result: ' + CUT);
+  })() });
+  try {
+    await bridge.initialize({ model: 'claude-haiku-5-5' });
+    const turn = await bridge.sendTurn({ turn_id: 'only', prompt: 'p', poll_quota: Boolean(quota_run_id), quota_run_id,
+      input_boundary_endpoint: 'http://127.0.0.1:' + endpoint.address().port, mcp_servers: server('base') });
+    const summary = await turn.completion;
+    assert.equal(summary.batch_boundary_end, true);
+    assert.equal(summary.is_error, false);
+    assert.deepEqual(events.filter(e => e.event === 'error'), []);
+    const result = events.find(e => e.event === 'stream_message' && e.data.type === 'result').data;
+    assert.deepEqual([result.is_error, result.harness_batch_boundary_end], [false, true]);
+    assert.doesNotMatch(JSON.stringify(result), /API Error/, 'the notice is not the answer of the turn');
+  } finally {
+    await bridge.stop();
+    await new Promise(resolve => endpoint.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed: resumedOpt = false, safety = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, inputPrompt, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText, declined } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed: resumedOpt = false, safety = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, cutAtHandoff = false, inputPrompt, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText, declined } = {}) {
   const resumed = resumedOpt || safety;
   const calls = [], ops = [], events = [];
   const teamOps = [], candidatePrompts = [], ordinaryPrompts = [];
@@ -198,6 +240,11 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
         assert.deepEqual(decision, { hookSpecificOutput: { hookEventName: 'PostToolBatch', additionalContext: ledgerRejected || switchRejected } });
       } else if (enabled) {
         assert.equal(decision.continue, false);
+        if (cutAtHandoff) {
+          yield cutNotice(id);
+          yield cutResult(id);
+          throw Error('Claude Code returned an error result: ' + CUT);
+        }
         yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
         return;
       }
@@ -288,6 +335,17 @@ test('SDK window stops after a tool batch and continues one run in a fresh nativ
   const result = events.find(e => e.event === "stream_message" && e.data.type === "result");
   assert.equal(result.data.usage.input_tokens, 10);
   assert.deepEqual(events.filter(e => e.event === 'window_usage').map(e => e.data.usage), [usage]);
+});
+
+test('a handoff stop behind a response cut off mid-stream still opens the new window', async () => {
+  const { calls, ops, events, summary } = await exercise({ cutAtHandoff: true });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].resume, undefined);
+  assert.deepEqual(ops.map(op => op.op), ['enabled', 'observe', 'prepare', 'commit', 'observe', 'complete']);
+  assert.equal(events.filter(e => e.event === 'window_handoff').length, 1);
+  assert.deepEqual(events.filter(e => e.event === 'error'), []);
+  assert.equal(summary.session_id, 'new-native');
+  assert.equal(summary.is_error, false);
 });
 
 test('a rejected candidate is metered without exposing its tool or text frames', async () => {
