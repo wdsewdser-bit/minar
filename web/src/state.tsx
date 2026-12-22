@@ -25,6 +25,8 @@ const SESSION_KEYS: ReadonlyArray<keyof SessionView> = [
   "pendingPermissions", "ledgerNotes", "claudeInTurnHandoff", "pinnedItems", "checkpoints",
 ];
 
+const isKeyed = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
 /**
  * Fine-grained SolidJS store backed by createStore.
  * Streaming deltas/snapshots mutate ONLY sessions[sid].liveBlocks[msgId] so sidebar
@@ -50,9 +52,14 @@ export function createAppStore(initial?: AppState) {
       setStore("sessions", sid, "events", next.events);
     }
     for (const key of SESSION_KEYS) {
-      if (prev[key] !== next[key]) {
-        setStore("sessions", sid, key as any, next[key] as any);
+      const before = prev[key], after = next[key];
+      if (before === after) continue;
+      // setStore 对对象只合并、不删旧键，先清掉新值里没有的键。去重表有上万个键，多留无害，不逐个比对。
+      // setStore merges objects and never drops keys, so remove the ones the new value lost. The dedupe tables are huge and safe to over-keep.
+      if (key !== "seenGseqs" && key !== "seenEventIds" && isKeyed(before) && isKeyed(after)) {
+        for (const old of Object.keys(before)) if (!(old in after)) setStore("sessions", sid, key as any, old as any, undefined as any);
       }
+      setStore("sessions", sid, key as any, after as any);
     }
   };
 
