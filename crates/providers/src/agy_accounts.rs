@@ -268,6 +268,12 @@ impl AgyAccountSession {
                 {
                     parsed.active = parsed.accounts.first().map(|a| a.key.clone());
                 }
+                // Earlier versions asked for a new login after any 403.
+                for acc in &mut parsed.accounts {
+                    if acc.last_error.as_deref().is_some_and(is_temporary_denial) {
+                        acc.needs_login = false;
+                    }
+                }
                 guard.index = parsed;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -564,11 +570,19 @@ impl AgyAccountSession {
                     message: message.to_owned(),
                 });
             };
-            guard.index.accounts[idx].needs_login = true;
+            let temporary = is_temporary_denial(message);
+            guard.index.accounts[idx].needs_login = !temporary;
             guard.index.accounts[idx].last_error = Some(truncate_error(message));
 
             if guard.index.auto_rotate {
                 if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, idx, now) {
+                    if temporary {
+                        // Only while another account takes over: with none left, this one still
+                        // serves the requests it does have access to.
+                        let previous = guard.index.accounts[idx].cooldown.as_ref();
+                        let cooldown = AgyCooldown::from_reset(now, None, previous);
+                        guard.index.accounts[idx].cooldown = Some(cooldown);
+                    }
                     let selected = {
                         let next = &guard.index.accounts[next_idx];
                         SelectedAgyAccount {
@@ -579,6 +593,13 @@ impl AgyAccountSession {
                     };
                     guard.index.active = Some(selected.key.clone());
                     (AgyRotateOutcome::Rotated(selected), Some(guard.index.clone()))
+                } else if temporary {
+                    (
+                        AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired {
+                            message: message.to_owned(),
+                        }),
+                        Some(guard.index.clone()),
+                    )
                 } else {
                     (
                         AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&guard.index.accounts, now)),
@@ -607,7 +628,9 @@ impl AgyAccountSession {
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
                 return Err(AgyAccountError::AccountNotFound);
             };
-            // Manual switch clears cooldown so the user can explicitly retry this account.
+            // Manual switch clears cooldown and login mark so the user can explicitly retry this
+            // account. A login that is really gone is marked again by that request.
+            acc.needs_login = false;
             acc.cooldown = None;
             acc.last_error = None;
             guard.index.active = Some(key.to_owned());
@@ -1533,6 +1556,20 @@ fn find_next_eligible_index(accounts: &[AgyAccountRecord], start_idx: usize, now
     None
 }
 
+/// Whether a rejected request may work again without the user doing anything: a 403 can be about one
+/// model or a passing policy decision. A dead login (401) and the reasons listed here are not.
+fn is_temporary_denial(message: &str) -> bool {
+    let denied = ["HTTP 403", "code 403", "PERMISSION_DENIED"];
+    let lasting = [
+        "UNAUTHENTICATED",
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+        "ACCOUNT_STATE_INVALID",
+        "USER_BLOCKED_BY_ADMIN",
+        "CONSUMER_SUSPENDED",
+    ];
+    denied.iter().any(|s| message.contains(s)) && !lasting.iter().any(|s| message.contains(s))
+}
+
 fn single_account_unavailable_error(acc: &AgyAccountRecord, now: i64) -> ProviderError {
     let who = acc.email.as_deref().unwrap_or(acc.slot.as_str());
     if acc.needs_login {
@@ -1883,6 +1920,78 @@ mod tests {
         session.handle_rate_limit_at(&key_a, Some(9_000_000), "HTTP 429", 400_500);
         session.handle_rate_limit_at(&key_a, None, "HTTP 429", 401_000);
         assert_eq!(until(401_000), 9_000_000);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What the provider hands over after an upstream rejection with this status and reason.
+    fn rejection(status: u16, google_status: &str, reason: &str) -> String {
+        let body = json!({"error": {"code": status, "status": google_status, "message": "no access",
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}]}});
+        let failure = crate::stream::HttpStatusFailure {
+            status,
+            retry_after_ms: None,
+            body: body.to_string(),
+        };
+        match crate::gemini_native::classify_gemini_http_failure(failure).0 {
+            ProviderError::AuthRequired { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
+        let (root, session, key_a, key_b) = two_accounts("forbidden");
+        let forbidden = rejection(403, "PERMISSION_DENIED", "MODEL_NOT_ALLOWED");
+        match session.handle_auth_failure_at(&key_a, &forbidden, 20_000) {
+            AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_b),
+            other => panic!("{other:?}"),
+        }
+        let a = account(&session.status_at(20_000), &key_a);
+        assert_eq!((&a["needs_login"], &a["cooldown_until"]), (&json!(false), &json!(320_000)));
+
+        // Nobody can take over from B, so it stays usable for requests it does have access to.
+        match session.handle_auth_failure_at(&key_b, &forbidden, 20_000) {
+            AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message }) => {
+                assert_eq!(message, forbidden)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(session.select_account_at(20_000).unwrap().unwrap().key, key_b);
+
+        // Once its cooldown is over, A is used again without anyone touching it.
+        match session.handle_auth_failure_at(&key_b, &forbidden, 330_000) {
+            AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_a),
+            other => panic!("{other:?}"),
+        }
+
+        // A dead login or a blocked account waits for the user, who can also just switch back to it.
+        for dead in [
+            rejection(401, "UNAUTHENTICATED", "ACCESS_TOKEN_EXPIRED"),
+            rejection(403, "PERMISSION_DENIED", "ACCOUNT_STATE_INVALID"),
+        ] {
+            session.switch_account(&key_a).unwrap();
+            session.handle_auth_failure_at(&key_a, &dead, 340_000);
+            let a = account(&session.status_at(9_000_000), &key_a);
+            assert_eq!(a["needs_login"], true, "{dead}");
+            session.switch_account(&key_a).unwrap();
+            assert_eq!(session.select_account_at(340_000).unwrap().unwrap().key, key_a);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accounts_an_earlier_version_locked_out_after_a_forbidden_reply_are_usable_again() {
+        let (root, _, key_a, key_b) = two_accounts("lockout");
+        let index = root.join("index.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        for (account, status, name) in [(0, 403, "PERMISSION_DENIED"), (1, 401, "UNAUTHENTICATED")] {
+            saved["accounts"][account]["needs_login"] = json!(true);
+            saved["accounts"][account]["last_error"] = json!(rejection(status, name, "X"));
+        }
+        fs::write(&index, saved.to_string()).unwrap();
+        let status = AgyAccountSession::with_root(root.clone(), None).status_at(20_000);
+        assert_eq!(account(&status, &key_a)["needs_login"], false);
+        assert_eq!(account(&status, &key_b)["needs_login"], true);
         let _ = fs::remove_dir_all(&root);
     }
 
