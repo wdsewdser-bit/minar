@@ -7,6 +7,19 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) type BashSlot = Arc<Mutex<Slot>>;
 
+/// How long a command outlives a keeper that does not answer. The keeper runs it, enforces its
+/// deadline and buffers its output meanwhile, so asking again loses nothing.
+const KEEPER_SILENCE: Duration = Duration::from_secs(60);
+
+/// Whether a request or its answer got lost on the way, unlike one the keeper refused.
+fn unanswered(err: &io::Error) -> bool {
+    match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => false, // the keeper is gone
+        io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof => true,
+        _ => err.raw_os_error().is_some(),
+    }
+}
+
 pub(crate) struct Slot {
     bash: Option<KeeperBash>,
     paused: bool,
@@ -43,6 +56,8 @@ pub struct KeeperBash {
     #[serde(default)]
     retain_background: bool,
     exit: Option<Exit>,
+    #[serde(skip)]
+    silent_since: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -102,6 +117,22 @@ impl KeeperBash {
     }
 
     pub fn poll(
+        &mut self,
+        host: &dyn KeeperProcesses,
+        cancel: &crate::CancelToken,
+    ) -> io::Result<(bool, Option<ProcessTreeOutcome>)> {
+        let result = self.poll_once(host, cancel);
+        if result.as_ref().is_err_and(unanswered) && !cancel.is_cancelled() {
+            let since = self.silent_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() < KEEPER_SILENCE {
+                return Ok((false, None));
+            }
+        }
+        self.silent_since = None;
+        result
+    }
+
+    fn poll_once(
         &mut self,
         host: &dyn KeeperProcesses,
         cancel: &crate::CancelToken,
@@ -271,6 +302,7 @@ fn start(
         stderr: Capture::default(),
         retain_background,
         exit: None,
+        silent_since: None,
     })
 }
 
@@ -475,6 +507,79 @@ mod tests {
         }
     }
 
+    /// A finished command behind a keeper whose first answers fail in transit.
+    struct Unsteady {
+        failures: AtomicUsize,
+        failure: fn() -> io::Error,
+        forget: Option<&'static str>,
+        stopped: AtomicUsize,
+    }
+
+    impl KeeperProcesses for Unsteady {
+        fn spawn(&self, _: SpawnProcess) -> io::Result<ProcessStatus> {
+            panic!("reattachment must not spawn")
+        }
+        fn status(&self, _: &str) -> io::Result<ProcessStatus> {
+            if self.failures.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+                return Err((self.failure)());
+            }
+            Ok(ProcessStatus { pid: 42, running: false, exit_code: Some(7), timed_out: false, endpoint: None })
+        }
+        fn read(&self, _: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+            let data = if matches!(stream, OutputStream::Stdout) { &b"kept\n"[offset as usize..] } else { b"" };
+            Ok(OutputChunk { start: offset, end: offset + data.len() as u64, data: data.into(), eof: true })
+        }
+        fn stop(&self, _: &str) -> io::Result<ProcessStatus> {
+            self.stopped.fetch_add(1, Ordering::AcqRel);
+            Ok(ProcessStatus { pid: 42, running: false, exit_code: Some(7), timed_out: false, endpoint: None })
+        }
+        fn forget(&self, _: &str) -> io::Result<()> {
+            self.forget.map_or(Ok(()), |reason| Err(io::Error::other(reason)))
+        }
+    }
+
+    fn running_bash() -> KeeperBash {
+        KeeperBash {
+            id: JobId::new("job-exec-unsteady"),
+            pid: 42,
+            started_ms: crate::jobs::now_unix_ms(),
+            max_capture_bytes: 1024,
+            cleanup_ms: 2000,
+            compress: false,
+            compress_config: Default::default(),
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            retain_background: true,
+            exit: None,
+            silent_since: None,
+        }
+    }
+
+    #[test]
+    fn an_unanswered_poll_does_not_end_the_command() {
+        let host = Unsteady {
+            failures: 3.into(),
+            failure: || io::Error::from_raw_os_error(231), // all pipe instances are busy
+            forget: None,
+            stopped: 0.into(),
+        };
+        let (outcome, _) = collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+        assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(7), "kept\n"));
+        assert_eq!(host.stopped.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_keeper_that_refuses_a_poll_still_ends_it_at_once() {
+        let host = Unsteady {
+            failures: 1.into(),
+            failure: || io::Error::other("unknown keeper process"),
+            forget: None,
+            stopped: 0.into(),
+        };
+        let err = collect(&host, &running_bash().slot(), &crate::CancelToken::new()).err().unwrap();
+        assert!(err.to_string().contains("unknown keeper process"), "{err}");
+    }
+
     #[test]
     fn keeper_bash_exit_in_gap_resumes_both_byte_cursors() {
         let host = Keeper {
@@ -494,6 +599,7 @@ mod tests {
             stderr: Capture::default(),
             retain_background: false,
             exit: None,
+            silent_since: None,
         };
         assert!(old.poll(&host, &cancel).unwrap().1.is_none());
         let slot = old.slot();

@@ -801,6 +801,64 @@ async function write(stream, data) {
     }
 }
 
+/// Every poll opens its own connection, so commands that never pause for breath are what loads the
+/// real pipe hardest. None may lose its result, and none may capture without bound.
+#[cfg(all(test, windows))]
+#[test]
+fn hot_process_dense_concurrent_commands_all_keep_their_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("dense.cjs");
+    std::fs::write(
+        &script,
+        "const line = 'x'.repeat(99) + '\\n';\nfor (let i = 0; i < 50; i++) require('node:fs').writeSync(1, line.repeat(200));\nconsole.log('last line');\n",
+    )
+    .unwrap();
+    let endpoint =
+        format!(r"\\.\pipe\minar-hot-dense-{}", dir.path().file_name().unwrap().to_string_lossy());
+    let (ready, waiting) = std::sync::mpsc::sync_channel(1);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let service_endpoint = endpoint.clone();
+    let broker = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
+            ready.send(()).unwrap();
+            super::hot::serve(listener, Default::default(), Default::default(), async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let commands: Vec<_> = (0..6)
+        .map(|i| {
+            let (endpoint, root) = (endpoint.clone(), dir.path().to_owned());
+            std::thread::spawn(move || {
+                let (host, cancel) = (ProcessClient(endpoint), harness_tools::CancelToken::new());
+                let opts = harness_tools::BashOptions { max_capture_bytes: Some(64 * 1024), ..Default::default() };
+                let id = harness_types::JobId::new(format!("dense-{i}"));
+                let mut bash = harness_tools::exec::keeper::KeeperBash::start_nested(
+                    &root, "node dense.cjs", id, &opts, &Default::default(), &host, &cancel, None,
+                )
+                .unwrap();
+                loop {
+                    if let (_, Some(outcome)) = bash.poll(&host, &cancel).unwrap() {
+                        return outcome;
+                    }
+                }
+            })
+        })
+        .collect();
+    for command in commands {
+        let outcome = command.join().unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{:?}", outcome.warnings);
+        assert!(outcome.stdout_truncated && outcome.stdout.text.ends_with("last line\n"));
+        assert!(outcome.stdout.raw.len() <= 64 * 1024);
+    }
+    let _ = stop.send(());
+    broker.join().unwrap();
+}
+
 #[cfg(all(test, windows))]
 #[test]
 #[ignore = "requires a locally installed Windows Edge or Chrome"]
