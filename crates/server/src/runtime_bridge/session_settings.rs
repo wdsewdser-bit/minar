@@ -417,11 +417,11 @@ impl RuntimeService {
     }
 
     pub fn features_get(&self, params: Value) -> Result<Value> {
-        let scope = params
-            .get("scope")
-            .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "machine" | "project" | "session"))
-            .unwrap_or("machine");
+        // Switches live on the machine or on one session. Nothing reads a project layer, so it is refused instead of pretended.
+        let scope = match params.get("scope") {
+            None | Some(Value::Null) => "machine",
+            Some(v) => v.as_str().filter(|s| matches!(*s, "machine" | "session")).ok_or_else(Error::invalid)?,
+        };
         let owner_id = if scope == "machine" {
             "default"
         } else {
@@ -453,7 +453,7 @@ impl RuntimeService {
         let scope = params
             .get("scope")
             .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "machine" | "project" | "session"))
+            .filter(|s| matches!(*s, "machine" | "session"))
             .ok_or_else(Error::invalid)?
             .to_owned();
         if scope == "session" {
@@ -1323,6 +1323,18 @@ mod tests {
     use futures_util::StreamExt;
     use harness_providers::{AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyTurnOptions, SpawnedAgyTurn};
     use harness_types::{BackendEvent, ProviderError};
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switches_for_a_project_are_refused_because_nothing_reads_them() {
+        let f = Fixture::new();
+        let set = f.service.features_set(&f.admin, command("project-switch", json!({
+            "scope": "project", "id": "isolated", "patch": {"enable_browser": false}
+        }))).await;
+        assert_eq!(set.unwrap_err().code, Error::invalid().code);
+        let get = f.service.features_get(json!({"scope": "project", "id": "isolated"}));
+        assert_eq!(get.unwrap_err().code, Error::invalid().code);
+        assert!(f.service.features_get(json!({})).is_ok(), "no scope still means this machine");
+    }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn turning_on_auto_approve_needs_a_managing_device() {
