@@ -263,6 +263,10 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .unwrap_or("default")
             .to_owned();
+        // A configured automation carries its owner's Manage grant; running it only takes Send.
+        if automation_cfg.is_none() {
+            session_settings::require_policy_scope(device, Some(&policy_id))?;
+        }
 
         let mut features = self.load_features("machine", "default")?;
         // The machine kill switch is evaluated live, not copied into a new session opt-out.

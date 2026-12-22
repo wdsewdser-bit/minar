@@ -899,6 +899,7 @@ impl RuntimeService {
             .get("policy_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        require_policy_scope(device, policy_upd.as_deref())?;
         let (selector, model_write, agy_prewarm_model, selector_changed) = if !selector_patch {
             (None, None, None, false)
         } else {
@@ -1022,7 +1023,7 @@ impl RuntimeService {
                         }
                     }
                     if let Some((settings_str, selected)) = model_write {
-                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.origin',json_extract(settings_json,'$.origin'),'$.makefun_child',json_extract(settings_json,'$.makefun_child'),'$.child_override',json_extract(settings_json,'$.child_override')), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                        tx.execute("UPDATE session SET settings_json=json_patch(json_remove(settings_json,'$.tier','$.explicit_model','$.thinking','$.duration'),?1), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
                             (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
                     }
                     if let Some(ultra) = ultra_upd {
@@ -1244,6 +1245,14 @@ impl RuntimeService {
     }
 }
 
+/// Auto-approve skips every later prompt, so turning it on takes the same scope as an "always" answer.
+pub(super) fn require_policy_scope(device: &Device, policy_id: Option<&str>) -> Result<()> {
+    if policy_id == Some("auto_approve") {
+        device.require(harness_types::DeviceScope::Manage)?;
+    }
+    Ok(())
+}
+
 pub(super) fn parse_session_selector(
     value: &Value,
     tier: Tier,
@@ -1317,6 +1326,61 @@ mod tests {
     use futures_util::StreamExt;
     use harness_providers::{AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyTurnOptions, SpawnedAgyTurn};
     use harness_types::{BackendEvent, ProviderError};
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turning_on_auto_approve_needs_a_managing_device() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let mut phone = f.admin.clone();
+        phone.scopes.retain(|scope| *scope != harness_types::DeviceScope::Manage);
+        let set = |id: &str, policy: &str| command(id, json!({
+            "session_id": sid, "expected_seq": f.seq(&sid), "patch": {"policy_id": policy}
+        }));
+
+        let denied = f.service.session_update(&phone, set("raise-phone", "auto_approve")).await.unwrap_err();
+        assert_eq!(denied.code, -32002);
+        let denied = f.service.session_create(&phone, command("create-phone", json!({
+            "workspace_id": "isolated", "policy_id": "auto_approve"
+        }))).unwrap_err();
+        assert_eq!(denied.code, -32002);
+
+        f.service.session_update(&f.admin, set("raise-admin", "auto_approve")).await.unwrap();
+        // Asking for more confirmation is never an escalation.
+        f.service.session_update(&phone, set("lower-phone", "default")).await.unwrap();
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changing_the_model_keeps_settings_the_selector_does_not_own() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let target = sid.clone();
+        f.service.store.write_with(move |tx, _| {
+            tx.execute(
+                "UPDATE session SET settings_json=json_set(settings_json,'$.origin','automation','$.automation_id','nightly',
+                 '$.completion_markers',json('[\"[done]\"]'),'$.forked_from','ses_parent') WHERE id=?1",
+                [&target],
+            )?;
+            Ok(())
+        }).unwrap();
+        for (id, patch) in [
+            ("pick", json!({"explicit_model":"test/two","thinking":"high"})),
+            ("clear", json!({"explicit_model":null,"thinking":null})),
+        ] {
+            f.service.session_update(&f.admin, command(id, json!({
+                "session_id": sid, "expected_seq": f.seq(&sid), "patch": patch
+            }))).await.unwrap();
+        }
+        let settings: String = f.service.store.read_with(|c| {
+            Ok(c.query_row("SELECT settings_json FROM session WHERE id=?1", [&sid], |r| r.get(0))?)
+        }).unwrap();
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings["origin"], "automation");
+        assert_eq!(settings["automation_id"], "nightly");
+        assert_eq!(settings["completion_markers"], json!(["[done]"]));
+        assert_eq!(settings["forked_from"], "ses_parent");
+        // The selector's own keys are replaced, not merged with the earlier choice.
+        assert!(settings["explicit_model"].is_null() && settings["thinking"].is_null(), "{settings}");
+    }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ultra_role_defaults_are_five_independent_machine_settings() {
