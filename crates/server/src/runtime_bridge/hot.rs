@@ -749,31 +749,45 @@ impl RuntimeService {
         // The installed keeper already distinguishes success from recovery
         // in its verdict. Keep compatibility with that keeper's wire.
         let switched = line.is_some_and(|l| l.starts_with(&format!("[部署 {id}] 已切换到 ")));
+        let mut errors = Vec::new();
         for (sid, handle, runner) in self.hot_sessions() {
+            // One session that cannot go on must not leave the ones behind it parked for good.
+            let mut continued = Ok(false);
             if switched {
-                let parked = handle.hot_native_parked_run(id).await.map_err(serr)?;
-                if let Some(run) = parked.filter(|r| self.registry.chatgpt.is_persistent_run(r.as_str())) {
-                    let run = run.as_str();
-                    let account = self.registry.chatgpt.persistent_account_key(run).ok_or("missing Persistent account")?;
-                    let notification = format!("deploy.continue:{run}");
-                    let cue = format!("[部署 {id}] 已切换。继续刚才未完成的任务，从上一步已提交的结果接着做；不要重跑已执行的工具。");
-                    let payload = json!({"job_id":notification,"job_kind":"deploy.continue","status":"ready",
-                        "summary":cue,"source_run":run,"account":account});
-                    self.store.enqueue_job_notification(&notification, &sid, "deploy.continue",
-                        &payload.to_string(), auth::now_ms()).map_err(serr)?;
-                    if let Err(error) = handle.hot_finish_for_continue(id).await {
-                        // No committed finish means the queued cue is ineligible.
-                        handle.hot_release_with_verdict(id, line.map(str::to_owned)).await.map_err(serr)?;
-                        return Err(serr(error));
-                    }
+                continued = self.hot_continue_persistent(id, &sid, &handle).await;
+                if matches!(continued, Ok(true)) {
                     runner.jobs.wake_notifications();
                     continue;
                 }
             }
-            let verdict = line.filter(|_| deployer == Some(sid.as_str())).map(str::to_owned);
-            handle.hot_release_with_verdict(id, verdict).await.map_err(serr)?;
+            let verdict = line.filter(|_| continued.is_err() || deployer == Some(sid.as_str())).map(str::to_owned);
+            if let Err(error) = continued {
+                errors.push(format!("continue {sid}: {error}"));
+            }
+            if let Err(error) = handle.hot_release_with_verdict(id, verdict).await {
+                errors.push(format!("release {sid}: {error}"));
+            }
         }
-        Ok(())
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+
+    /// Finish a parked Persistent run and queue its continuation; `false` means a plain release is due.
+    async fn hot_continue_persistent(&self, id: u64, sid: &str, handle: &SessionActorHandle) -> Hot<bool> {
+        let parked = handle.hot_native_parked_run(id).await.map_err(serr)?;
+        let Some(run) = parked.filter(|r| self.registry.chatgpt.is_persistent_run(r.as_str())) else {
+            return Ok(false);
+        };
+        let run = run.as_str();
+        let account = self.registry.chatgpt.persistent_account_key(run).ok_or("missing Persistent account")?;
+        let notification = format!("deploy.continue:{run}");
+        let cue = format!("[部署 {id}] 已切换。继续刚才未完成的任务，从上一步已提交的结果接着做；不要重跑已执行的工具。");
+        let payload = json!({"job_id":notification,"job_kind":"deploy.continue","status":"ready",
+            "summary":cue,"source_run":run,"account":account});
+        self.store.enqueue_job_notification(&notification, sid, "deploy.continue",
+            &payload.to_string(), auth::now_ms()).map_err(serr)?;
+        // No committed finish means the queued cue is ineligible; the caller releases the run instead.
+        handle.hot_finish_for_continue(id).await.map_err(serr)?;
+        Ok(true)
     }
 
     pub fn hot_validate_manifest(manifest: &[u8]) -> Hot<()> {

@@ -911,6 +911,41 @@ async fn restricted_always_rule_is_rejected_without_resolving_or_broadening() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_cannot_resume_does_not_keep_the_others_parked() {
+    let f = Fixture::new();
+    for id in ["resume-a", "resume-b"] {
+        let sid = f.service.session_create(&f.admin, command(id, json!({
+            "workspace_id": id, "policy_id": "auto_approve",
+            "features_override": {"tool_surface_mode":"classic_tools","enable_prefetch":false,
+                "enable_rationale":false,"enable_turn_quota":false}
+        }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+        f.service.ensure_session(&sid).unwrap();
+    }
+    // Release walks this order, so break the first actor and park the one behind it.
+    let sessions = f.service.hot_sessions();
+    let ((broken_sid, broken, _), (parked_sid, parked, _)) = (&sessions[0], &sessions[1]);
+    let stream = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(stream.clone());
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ToolCall {
+        call_id: CallId::new("look"), name: "glob".into(), input: json!({"pattern":"*.none"}),
+    }]);
+    f.service.turn_send(&f.admin, command("resume-send", json!({
+        "session_id": parked_sid, "content": [{"type":"text","text":"look around"}], "skip_prefetch": true
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.model.started_requests.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        parked.hot_arm_native(71).await.unwrap();
+        stream.notify_one();
+        while !parked.hot_native_parked(71).await.unwrap() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    broken.shutdown().await.unwrap();
+
+    let error = f.service.hot_resume_native(71, None, Some("[部署 71] 已切换到 next。")).await.unwrap_err();
+    assert!(error.contains(broken_sid.as_str()), "the failing session is named: {error}");
+    f.finalized(parked_sid).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tier_update_preserves_explicit_model_and_synchronizes_idle_active_tier() {
     let f=Fixture::new();let sid=f.create();
     for (id,patch) in [("select",json!({"explicit_model":"test/two","thinking":"high"})),("tier",json!({"baseline_tier":"low"}))] {
