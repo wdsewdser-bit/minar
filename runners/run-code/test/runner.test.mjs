@@ -1452,6 +1452,20 @@ test("h.read_many sends one ordered workspace-read RPC with a shared result", as
   ]);
 });
 
+test("h.read passes force and fresh on, so a script can get a large file whole", async (t) => {
+  const runner = new RunnerHarness(async () => ({ content: "all" }));
+  t.after(() => runner.close());
+  await runner.ready();
+  const r = await runner.exec("whole", "await h.read('a', { force: true }); await h.read('a', { force_full: true, start: 2 }); await h.read('a', { fresh: true }); return (await h.read('a')).content;");
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(runner.rpcCalls.map(({ args }) => args), [
+    { path: "a", force: true },
+    { path: "a", start: 2, force: true },
+    { path: "a", fresh: true },
+    { path: "a" },
+  ]);
+});
+
 test("queueMicrotask throw is isolated and warm worker survives for subsequent execs", async (t) => {
   const runner = new RunnerHarness();
   t.after(() => runner.close());

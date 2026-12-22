@@ -1845,7 +1845,7 @@ impl ToolGateway {
                     let cap = 32 * 1024;
                     for key in ["content", "numbered_content"] {
                         if let Some(text) = value[key].as_str().filter(|s| s.len() > cap && s.chars().nth(cap).is_some()) {
-                            value[key] = json!(crate::output_limit::clip(text, cap));
+                            value[key] = json!(crate::output_limit::clip_with(text, cap, crate::output_limit::READ_MARK));
                             value["output_truncated"] = json!(true);
                         }
                     }
@@ -1853,7 +1853,7 @@ impl ToolGateway {
                         if let Some(obj) = value.as_object_mut() {
                             obj.remove("outline");
                         }
-                        value["hint"] = json!("Middle omitted. Read a smaller start/end line range; check rev_short.");
+                        value["hint"] = json!("Middle omitted, so h.write will not take this text. Read a smaller start/end line range, or the whole file with force: true; check rev_short.");
                     }
                 }
                 Ok(value)

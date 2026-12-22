@@ -1668,6 +1668,26 @@ pub(crate) fn prepare_write_bytes(
 
     Ok(PreparedWrite {
         wp,
+    // A clipped read still carries the file's real revision, so the check above lets it through and
+    // the middle would be deleted. Shell output is often saved as a log, hence only refused in place
+    // of a file and without force. An apply_patch update is built from the file itself.
+    if encoded.is_none() {
+        use crate::output_limit::{MARK, READ_MARK};
+        let hole = |mark: &str| content.contains(mark.trim()) && !before_text.contains(mark.trim());
+        if hole(READ_MARK) {
+            return Err(ToolsError::InvalidArgument(format!(
+                "refusing to write {}: the content still has \"{}\", so the missing middle would be deleted. Change just the lines you need with h.edit (the same expected_rev works), or read the whole file with h.read(path, {{force: true}}) and write that",
+                wp.display, READ_MARK.trim()
+            )));
+        }
+        if before_bytes.is_some() && !opts.force && hole(MARK) {
+            return Err(ToolsError::InvalidArgument(format!(
+                "refusing to replace {}: the content still has \"{}\", so its middle is missing. Change just the lines you need with h.edit, or pass force: true if a shortened copy is what you want",
+                wp.display, MARK.trim()
+            )));
+        }
+    }
+
         operation,
         force: opts.force,
         before_bytes,

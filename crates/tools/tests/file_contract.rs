@@ -2809,6 +2809,59 @@ fn backslash_path_cjk_crlf_and_bom_round_trip() {
     let fx = TestFixture::new();
     let bom_crlf = "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    10\r\n}\r\n";
     fx.seed_file("src/nested/中文.rs", bom_crlf.as_bytes());
+/// A clipped read still carries the file's real revision, so writing it back whole used to delete the middle.
+#[test]
+fn write_refuses_a_clipped_read_while_edits_and_full_reads_keep_working() {
+    let fx = TestFixture::new();
+    let text = (0..6000).map(|i| format!("line {i}\n")).collect::<String>();
+    fx.seed_file("big.txt", text.as_bytes());
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::balanced());
+    gw.bootstrap_session().unwrap();
+    let clipped = gw.call_tool("h.read", json!({ "path": "big.txt" })).unwrap();
+    assert_eq!(clipped["output_truncated"], true);
+    let rev = clipped["rev_short"].as_str().unwrap();
+    let body = clipped["content"].as_str().unwrap().replace("line 3\n", "changed 3\n");
+    for args in [
+        json!({ "path": "big.txt", "content": body, "expected_rev": rev }),
+        json!({ "path": "big.txt", "content": body, "force": true }),
+        json!({ "path": "big.txt", "content": body.replace('\n', "\r\n"), "expected_rev": rev }),
+        json!({ "path": "copy.txt", "content": body }),
+    ] {
+        let err = gw.call_tool("h.write", args).map(|_| ()).expect_err("a clipped read must not replace a file").to_string();
+        assert!(err.contains("h.edit") && err.contains("force: true"), "{err}");
+    }
+    assert_eq!(fx.read_disk("big.txt"), text.as_bytes());
+    assert!(!fx.workspace_root.join("copy.txt").exists());
+
+    // The same revision still anchors a local edit, and a complete read can be written back.
+    gw.call_tool("h.edit", json!({ "path": "big.txt", "expected_rev": rev,
+        "edits": [{ "start": 4, "end": 4, "old_anchor": "line 3", "new_text": "changed 3" }] })).unwrap();
+    let full = gw.call_tool("h.read", json!({ "path": "big.txt", "force": true })).unwrap();
+    let body = full["content"].as_str().unwrap().replace("line 5999\n", "last\n");
+    gw.call_tool("h.write", json!({ "path": "big.txt", "content": body, "expected_rev": full["rev_short"] })).unwrap();
+    assert_eq!(fx.read_disk("big.txt"), text.replace("line 3\n", "changed 3\n").replace("line 5999\n", "last\n").as_bytes());
+}
+
+/// Shell output uses a generic marker: fine in a log, not in place of a file read through the shell.
+#[test]
+fn clipped_shell_output_may_be_saved_as_a_log_but_not_over_a_file_by_revision() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/app.rs", b"fn a() {}\nfn b() {}\nfn c() {}\n");
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::balanced());
+    gw.bootstrap_session().unwrap();
+    let clipped = format!("fn a() {{}}{}fn c() {{}}\n", harness_tools::output_limit::MARK);
+    let rev = gw.read("src/app.rs", ReadOptions::default()).unwrap().rev_short;
+    let err = gw.call_tool("h.write", json!({ "path": "src/app.rs", "content": clipped, "expected_rev": rev })).unwrap_err();
+    assert!(err.to_string().contains("force: true"), "{err}");
+
+    // New log, overwritten log, and a log that already holds the marker all stay possible.
+    gw.call_tool("h.write", json!({ "path": "run.log", "content": clipped })).unwrap();
+    let rev = gw.read("run.log", ReadOptions::default()).unwrap().rev_short;
+    gw.call_tool("h.write", json!({ "path": "run.log", "content": format!("again\n{clipped}"), "expected_rev": rev })).unwrap();
+    fx.seed_file("old.log", b"short\n");
+    gw.call_tool("h.write", json!({ "path": "old.log", "content": clipped, "force": true })).unwrap();
+}
+
 
     let store = fx.open_store();
     let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::balanced());
