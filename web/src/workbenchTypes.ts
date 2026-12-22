@@ -1,15 +1,6 @@
 import type { InspectorTabId } from "./prefs.ts";
 import type { ThinkingLevel } from "./types.ts";
 
-export interface PinToggleResponse {
-  session_id: string;
-  target_kind: "message" | "file_slice" | "note";
-  target_id: string;
-  pinned: boolean;
-  changed?: boolean;
-  seq?: string;
-}
-
 export interface JobRecord {
   job_id: string;
   kind: string;
@@ -27,10 +18,6 @@ export interface JobRecord {
 
 export interface JobListResponse {
   jobs: JobRecord[];
-}
-
-export interface JobGetResponse {
-  job: JobRecord;
 }
 
 export interface JobCancelResponse {
@@ -73,16 +60,6 @@ export interface LedgerNoteRecord {
   is_pinned: boolean;
   created_at_ms?: number;
   updated_at_ms?: number;
-}
-
-export interface LedgerGetResponse {
-  session_id: string;
-  notes: LedgerNoteRecord[];
-  pins: {
-    messages: string[];
-    files: string[];
-    notes: string[];
-  };
 }
 
 export interface LedgerUpdateResponse {

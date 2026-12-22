@@ -1,7 +1,6 @@
 import type {
   FeaturePreset,
   HarnessFeatures,
-  ThinkingLevel,
   Tier,
   TierBindingInfo,
   TierBindingTarget,
@@ -417,8 +416,6 @@ export const TIER_LABELS: Record<Tier, { zh: string; en: string }> = {
   high: { zh: "旗舰 (high)", en: "Flagship (high)" },
   xhigh: { zh: "极限 (xhigh)", en: "Extreme (xhigh)" },
 };
-
-export const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
 
 export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeatures {
   const imageTtl =

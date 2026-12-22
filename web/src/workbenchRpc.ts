@@ -13,12 +13,9 @@ import type {
   DiffFileSummary,
   DiffLine,
   JobCancelResponse,
-  JobGetResponse,
   JobListResponse,
   JobRecord,
-  LedgerGetResponse,
   LedgerUpdateResponse,
-  PinToggleResponse,
   SessionForkResponse,
 } from "./workbenchTypes.ts";
 
@@ -31,31 +28,11 @@ export function supportsRpcMethod(
   return advertisedMethods.includes(method) && !unsupportedMethods[method];
 }
 
-export function togglePinRpc(
-  client: HarnessRpcClient,
-  params: {
-    session_id: string;
-    expected_seq?: string;
-    target_kind: "message" | "file_slice" | "note";
-    target_id: string;
-    pinned: boolean;
-  },
-): Promise<PinToggleResponse> {
-  return client.mutate<PinToggleResponse>("pin.toggle", params);
-}
-
 export function listJobsRpc(
   client: HarnessRpcClient,
   params: { session_id?: string; include_finished?: boolean; limit?: number } = {},
 ): Promise<JobListResponse> {
   return client.call<JobListResponse>("job.list", params);
-}
-
-export function getJobRpc(
-  client: HarnessRpcClient,
-  params: { job_id: string; session_id?: string },
-): Promise<JobGetResponse> {
-  return client.call<JobGetResponse>("job.get", params);
 }
 
 export function cancelJobRpc(
@@ -85,13 +62,6 @@ export function controlDaemonRpc(
   },
 ): Promise<DaemonControlResponse> {
   return client.mutate<DaemonControlResponse>("daemon.control", params);
-}
-
-export function getLedgerRpc(
-  client: HarnessRpcClient,
-  params: { session_id: string; kind?: string; task_key?: string; pinned_only?: boolean; limit?: number },
-): Promise<LedgerGetResponse> {
-  return client.call<LedgerGetResponse>("ledger.get", params);
 }
 
 export function updateLedgerRpc(

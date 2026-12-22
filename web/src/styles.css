@@ -724,7 +724,6 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .subagent-card > summary .tool-summary-copy { display: contents; }
 /* 头像和名字是一组：同一个 order，间距收紧 / The avatar and the name read as one unit. */
 .subagent-card > summary > .agent-avatar { order: 1; margin-right: -2px; }
-.ab-name .agent-avatar { margin-right: 6px; vertical-align: -3px; }
 .subagent-card > summary .sa-name { order: 1; flex: 0 1 auto; min-width: 0; max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 600; }
 .subagent-card > summary .st { order: 2; flex: none; font-size: var(--fs-xs); color: var(--mute); }
 /* 分组本身也是 .fold，会给子级状态补“·”，这里去掉 / The enclosing group's separators don't apply here. */
@@ -742,24 +741,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .sa-open { position: absolute; top: 1px; right: 0; min-height: 22px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px; color: var(--mute); font-size: var(--fs-xs); opacity: 0; transition: opacity 0.12s; }
 .subagent-wrap:hover > .sa-open, .sa-open:focus-visible, .subagent-card.is-running + .sa-open { opacity: 1; }
 .sa-open:hover { color: var(--ac-text); border-color: var(--line-strong); background: var(--surface); }
-
-/* 输入框上方的运行中子代理汇总 / Running subagents above the composer. */
-.agents-bar { margin-bottom: var(--s2); min-width: 0; border: 1px solid var(--line); border-radius: var(--r2); background: var(--panel); }
-.agents-bar-head { display: flex; align-items: center; gap: 4px; padding-right: 4px; min-width: 0; }
-.agents-bar-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--s2); min-height: 34px; padding: 4px var(--s2) 4px var(--s3); border-radius: var(--r2); text-align: left; font-size: var(--fs-sm); color: var(--sub); }
-.agents-bar-toggle:hover { background: var(--hover); }
-.agents-bar-count { flex: none; color: var(--ac-text); font-weight: 600; font-variant-numeric: tabular-nums; }
-.agents-bar-latest { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agents-bar-latest b { margin-right: 6px; color: var(--text); font-weight: 600; }
-.agents-bar-all { flex: none; }
-.agents-bar-list { list-style: none; margin: 0; padding: 2px 4px 4px; max-height: min(34vh, 300px); overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); }
-.agents-bar-list button { width: 100%; display: grid; grid-template-columns: minmax(0, 17ch) minmax(0, 1fr) auto; grid-template-areas: "name line time"; align-items: center; column-gap: var(--s3); min-height: 32px; padding: 3px var(--s2); border-radius: 6px; text-align: left; font-size: var(--fs-sm); }
-.agents-bar-list button:hover:not(:disabled) { background: var(--hover); }
-.ab-name, .ab-line, .ab-time { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ab-name { grid-area: name; color: var(--text); font-weight: 600; }
-.ab-line { grid-area: line; color: var(--sub); }
-.ab-time { grid-area: time; color: var(--mute); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
-@media (pointer: coarse) { .sa-open { top: -4px; min-height: 34px; opacity: 1; } .agents-bar-toggle { min-height: 40px; } .agents-bar-all { min-height: 40px; } }
+@media (pointer: coarse) { .sa-open { top: -4px; min-height: 34px; opacity: 1; } }
 @media (max-width: 767px) {
   /* 手机：第一行名字、状态、耗时，第二行最新进展 / Phones: name, state and time, then the progress line. */
   .fold.subagent-card > summary { flex-wrap: wrap; row-gap: 0; }
@@ -769,7 +751,6 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .fold.subagent-card > summary .chev { order: 2; }
   .subagent-card > summary .sa-latest, .fold.subagent-card > summary .s { order: 6; flex: 0 0 100%; }
   .sa-open { opacity: 1; }
-  .agents-bar-list button { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name time" "line line"; min-height: 46px; }
 }
 
 /* 输入区：上方最多一样东西（审批卡），它和输入框是同一张卡片 / Composer: at most one thing on top, the approval card. */
@@ -1048,12 +1029,6 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .ctx-ring { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 6px 0 3px; margin-left: -3px; border-radius: 6px; flex: none; cursor: default; color: var(--sub); }
 .ctx-pct { font-size: var(--fs-xs); }
 .ctx-ring:hover, .ctx-ring:focus-visible { background: var(--hover); }
-.ctx-ring circle { fill: none; stroke-width: 2.2; }
-.ctx-track { stroke: var(--line-strong); }
-.ctx-fill { stroke: var(--sub); stroke-linecap: round; }
-.ctx-unknown { stroke: var(--mute); }
-.ctx-ring.tone-warn .ctx-fill { stroke: var(--warn); }
-.ctx-ring.tone-danger .ctx-fill { stroke: var(--danger); }
 .ctx-ring::after {
   content: attr(data-tip); position: absolute; bottom: calc(100% + 8px); left: 0; width: max-content; max-width: min(280px, 80vw);
   padding: 6px 10px; border-radius: var(--r1); background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow);

@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCl
 import { ChatImageThumbs } from "./ChatImagePreview.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
-import { ToolActivity, ToolContentReader, firstLine, toolActivity } from "./ToolActivity.tsx";
+import { ToolActivity, ToolContentReader, toolActivity } from "./ToolActivity.tsx";
 import {
   buildChildSessionView,
   formatSubagentDuration,
@@ -18,7 +18,7 @@ import type { DurableEvent, SubagentItem, TeamBoard, TeamUsageBucket, TeamUsageT
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
 import { LedgerTasks } from "./Ledger.tsx";
-import { isFoldOpen, ledgerTaskActive, setFoldOpen } from "./uiCore.ts";
+import { ledgerTaskActive } from "./uiCore.ts";
 import { Icon } from "./ui.tsx";
 
 export type ChildTab = "log" | "ledger";
@@ -53,8 +53,6 @@ function StateBadge(props: { state: string; spin?: boolean }) {
   </span>;
 }
 
-const RUNNING_FOLD = "running-agents";
-
 /**
  * “结果待送达”一行：子代理已完成，结果要等主会话结束当前回合才送进去。onDeliver 是将来的送达接口；
  * 没有时按钮只解释何时送达 / Pending-delivery strip; without a delivery RPC the button explains when it will arrive.
@@ -73,48 +71,6 @@ export function DeliverNote(props: { onDeliver?: () => Promise<unknown> | void }
     </Show>
     <Show when={hint()}><span role="status">{hint()}</span></Show>
   </div>;
-}
-
-/**
- * 输入框上方的运行中子代理汇总：收起时一行最新进展，展开逐个列出，点一行进详情 /
- * Running subagents above the composer: one latest-progress line collapsed, one row each expanded.
- */
-export function RunningAgents(props: { items: SubagentItem[]; now: number; onOpen: (childId: string) => void; onShowAll: () => void }) {
-  const open = () => isFoldOpen(RUNNING_FOLD);
-  const byKey = createMemo(() => new Map(props.items.map((item) => [subagentKey(item), item])));
-  const keys = createMemo(() => props.items.map(subagentKey));
-  const name = (item: SubagentItem) => item.name || "子代理";
-  /** 最近汇报过的那个 / The child that reported most recently. */
-  const freshest = createMemo(() => props.items.reduce<SubagentItem | undefined>((best, item) =>
-    item.latest_report?.text && (!best || (item.latest_report.at_ms ?? 0) > (best.latest_report?.at_ms ?? 0)) ? item : best, undefined));
-  return <section class="agents-bar" aria-label="运行中的子代理">
-    <div class="agents-bar-head">
-      <button type="button" class="agents-bar-toggle" aria-expanded={open()} onClick={() => setFoldOpen(RUNNING_FOLD, !open())}>
-        <span class="spinner sm" aria-hidden="true" />
-        <span class="agents-bar-count">{props.items.length} 个子代理运行中</span>
-        <span class="agents-bar-latest">
-          <Show when={!open()}>
-            <Show when={freshest()} fallback={props.items.map(name).join("、")}>
-              {(item) => <><b>{name(item())}</b> {firstLine(item().latest_report?.text)}</>}
-            </Show>
-          </Show>
-        </span>
-        <Icon name={open() ? "down" : "chevron"} size={13} />
-      </button>
-      <button type="button" class="btn-ghost btn-sm agents-bar-all" onClick={() => props.onShowAll()}>全部</button>
-    </div>
-    <Show when={open()}>
-      <ul class="agents-bar-list">
-        <For each={keys()}>{(key) => <Show when={byKey().get(key)}>{(item) => <li>
-          <button type="button" disabled={!item().child_session || !item().child_id} onClick={() => props.onOpen(item().child_id)}>
-            <span class="ab-name"><AgentAvatar name={name(item())} size={16} />{name(item())}</span>
-            <span class="ab-time">{formatSubagentDuration(item(), props.now)}</span>
-            <span class="ab-line">{firstLine(item().latest_report?.text || item().task_summary) || "尚无汇报"}</span>
-          </button>
-        </li>}</Show>}</For>
-      </ul>
-    </Show>
-  </section>;
 }
 
 /** 返回列表时要恢复的位置 / Where to land when coming back to the list. */

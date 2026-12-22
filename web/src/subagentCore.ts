@@ -78,13 +78,6 @@ function getSubagentEventsIndex(events: readonly DurableEvent[]): {
   return { cards: st.cards, startedAtByCall: st.startedAtByCall };
 }
 
-export function isChildToolEvent(e: DurableEvent): boolean {
-  if (e.type !== "tool.state") return false;
-  const d = (e.data ?? {}) as Record<string, unknown>;
-  return (typeof d.parent_call_id === "string" && d.parent_call_id.length > 0)
-    || (typeof d.subagent_call_id === "string" && d.subagent_call_id.length > 0);
-}
-
 const STATE_LABELS: Record<string, string> = {
   running: "运行中",
   completed: "完成",

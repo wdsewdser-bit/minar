@@ -47,7 +47,6 @@ export type ThinkingStatus = "returned" | "not_thought" | "text_unavailable" | "
 export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
 export type ContextWindowSource = "model" | "provider" | "global";
 export interface ContextUsage {context_tokens:number|null;context_window:number|null;context_window_source?:ContextWindowSource;physical_window?:number|null;clamped?:boolean;used_percent:number|null;source:"reported_canonical"|"local_estimated"|"none";provider_id:string;model_id:string;observed_at_ms:number;settled?:boolean}
-export interface ToolResultDisplay {summary:string;body:string;kind:string}
 export type TurnQuotaReadings = Record<string, Record<string, unknown>>;
 export interface TurnQuotaUpdate { session_id: string; pending: boolean; readings: TurnQuotaReadings }
 export interface TurnUsageSummary {input_tokens:number;uncached_input_tokens:number;output_tokens:number;cache_read_tokens:number;cache_write_tokens?:number|null;cache_hit_rate:number}

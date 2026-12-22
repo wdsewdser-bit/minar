@@ -15,7 +15,6 @@ export const POLICY_OPTIONS: Array<[string, string, string]> = [
   ["auto_approve", "全部允许", "高风险：所有操作自动通过，不再审批"],
 ];
 export const policyLabel = (id: string | undefined) => POLICY_OPTIONS.find((p) => p[0] === (id ?? "default"))?.[1] ?? id ?? "每次询问";
-export const DELIVERY_LABELS = { queue: "排队", steer: "插话" } as const;
 
 /** 权限动作的人话名称；没收录的按原名显示 / Plain-language names for permission actions. */
 const ACTION_LABELS: Record<string, string> = {
@@ -197,31 +196,6 @@ export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: numb
     <span class="quota-expiry" title={`${props.expiring.bucketLabel} · ${props.expiring.windowLabel} 剩余 ${props.expiring.remainingPercent}%，将于 ${clock()} 重置`}>
       {props.expiring.bucketLabel} · {props.expiring.windowLabel}余 {props.expiring.remainingPercent}% · {clock()} 重置
     </span>
-  );
-}
-
-/** 状态行最左的上下文用量圆环，悬停/点按显示具体用量 / Context usage ring with an on-hover detail. */
-export function ContextRing(props: { usage?: ContextUsage | null; window?: SessionWindow }) {
-  const info = () => contextRingInfo(props.usage);
-  const label = () => (props.window ? windowLabel(props.window) + "。 " : "") + (info()?.label ?? "");
-  const R = 7;
-  const C = 2 * Math.PI * R;
-  return (
-    <Show when={info()}>
-      {(i) => (
-        <span class={`ctx-ring tone-${i().tone}`} tabindex="0" role="img" aria-label={label()} data-tip={label()}
-          onClick={e => e.currentTarget.focus()} onKeyDown={e => { if (e.key === "Escape") e.currentTarget.blur(); }}>
-          <Show when={props.window}>{win => <span class="ctx-pct">窗 {win().number}{win().fromStart ? "" : "+"}</span>}</Show>
-          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-            <circle cx="9" cy="9" r={R} class="ctx-track" />
-            <Show when={i().percent !== null} fallback={<circle cx="9" cy="9" r={R} class="ctx-unknown" stroke-dasharray="2 3" />}>
-              <circle cx="9" cy="9" r={R} class="ctx-fill" stroke-dasharray={`${(C * i().percent!) / 100} ${C}`} transform="rotate(-90 9 9)" />
-            </Show>
-          </svg>
-          <Show when={i().percent !== null}><span class="ctx-pct">{Math.round(i().percent!)}%</span></Show>
-        </span>
-      )}
-    </Show>
   );
 }
 
