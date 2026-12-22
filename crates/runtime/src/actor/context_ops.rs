@@ -240,7 +240,10 @@ where
 
             if !outcome.persisted_events.is_empty() {
                 if outcome.rejection.is_none() {
-                    self.last_file_change_cut = outcome.target_file_change_cut;
+                    self.last_file_change_cut = outcome
+                        .new_checkpoint
+                        .as_ref()
+                        .map_or(outcome.target_file_change_cut, |cp| cp.file_change_cut);
                 }
                 if outcome.mode != RevertMode::FilesOnly && outcome.tower_state.is_some() {
                     self.window_messages = outcome.active_messages.clone();

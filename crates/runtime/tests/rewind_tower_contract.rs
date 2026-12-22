@@ -980,6 +980,81 @@ async fn assert_three_way_revert(tmp: &TempDir) {
     handle.shutdown().await.unwrap();
 }
 
+// “仅上下文”回退把文件留在磁盘上，它的检查点就得把这些改动算作“已保留”，
+// 之后回到这个检查点（或紧接着换窗封存的检查点）时不能再撤掉它们。
+// A context-only revert leaves files on disk, so its checkpoint must count those writes as kept.
+#[tokio::test]
+async fn context_only_revert_checkpoint_keeps_the_files_it_left_on_disk() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("ctx-only-cut");
+    let wid = WorkspaceId::new("ctx-only-cut-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid.clone(), root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle =
+        SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let revert = |checkpoint, mode| ActorRevertRequest {
+        target: RevertTarget::Checkpoint(checkpoint),
+        mode,
+        context_revert_mode: ContextRevertMode::Truncate,
+        expected_seq: None,
+        operation_id: None,
+    };
+    let path = root.join("state.txt");
+    let write = |before: &[u8], after: &[u8], n| {
+        record_disk_and_store_write(
+            &store, &wid, &sid, &root, "state.txt", "replace", Some(before), Some(after), n, true,
+        )
+    };
+    fs::write(&path, b"A").unwrap();
+    handle.submit_turn(TurnRequest::new("state A")).await.unwrap();
+    let start = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+
+    // 先有一次已经撤销过的改动：新切点不能因此变成“不可达”。
+    // An already undone write must not make the new cut unreachable.
+    write(b"A", b"X", 1);
+    handle.submit_turn(TurnRequest::new("state X")).await.unwrap();
+    let undone = handle.revert(revert(start, RevertMode::Both)).await.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"A");
+    let base = undone.new_checkpoint.unwrap().checkpoint_id;
+
+    write(b"A", b"B", 2);
+    handle.submit_turn(TurnRequest::new("state B")).await.unwrap();
+    let kept = handle.revert(revert(base, RevertMode::ContextOnly)).await.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"B");
+    let kept = kept.new_checkpoint.unwrap().checkpoint_id;
+
+    // 换窗检查点沿用内存里的切点。/ A handoff checkpoint inherits the in-memory cut.
+    handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    let handoff = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    assert_ne!(handoff, kept);
+
+    for (target, n) in [(handoff, 3), (kept, 4)] {
+        write(b"B", b"C", n);
+        handle.submit_turn(TurnRequest::new("state C")).await.unwrap();
+        let out = handle.revert(revert(target, RevertMode::Both)).await.unwrap();
+        assert!(out.rejection.is_none(), "{:?}", out.rejection);
+        assert_eq!(
+            String::from_utf8(fs::read(&path).unwrap()).unwrap(),
+            "B",
+            "the context-only revert kept this content"
+        );
+    }
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn external_modification_conflict_rejects_file_revert_without_overwriting() {
     let tmp = TempDir::new().unwrap();

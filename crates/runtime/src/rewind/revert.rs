@@ -332,6 +332,13 @@ fn execute_store_revert_inner(
                 }
             }
 
+            // “仅上下文”回退没动文件：到此为止的写入都算保留，之后再回退文件不能撤掉它们。
+            // A context-only revert leaves files alone, so every write so far counts as kept.
+            let file_change_cut = if do_files {
+                file_change_cut
+            } else {
+                tx.query_row("SELECT COALESCE(MAX(gseq), 0) FROM event", [], |r| r.get::<_, i64>(0))? as u64
+            };
             let mut next_seq = current_seq;
             let mut events_out: Vec<(u64, PersistentEvent)> = Vec::new();
 
