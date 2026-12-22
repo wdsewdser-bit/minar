@@ -4373,6 +4373,29 @@ async fn machine_agy_gateway_propagates_to_existing_sessions_and_step_one_bounda
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machine_feature_change_reaches_existing_sessions_that_did_not_override_it() {
+    let f = Fixture::new();
+    let new = |id: &str| f.service.session_create(&f.admin, command(id, json!({"workspace_id":"isolated"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let (plain, own, idle) = (new("plain"), new("own-session"), new("idle"));
+    for sid in [&plain, &own] { f.service.ensure_session(sid).unwrap(); }
+    let set = |id: &str, body: Value| command(id, body);
+    f.service.features_set(&f.admin, set("own", json!({"scope":"session","id":own,"patch":{"image_ttl_turns":9}}))).await.unwrap();
+    f.service.features_set(&f.admin, set("machine", json!({"scope":"machine","patch":{
+        "image_ttl_turns":5, "enable_subagents":false, "enable_browser":false, "enable_turn_quota":false, "handoff_force_percent":80
+    }}))).await.unwrap();
+    for (sid, ttl) in [(&plain, 5), (&own, 9), (&idle, 5)] {
+        let stored = f.service.load_features("session", sid).unwrap();
+        assert_eq!((stored.image_ttl_turns, stored.enable_subagents, stored.handoff_force_percent), (ttl, false, Some(80)));
+        // 浏览器在建会话时固定；回合额度实时读机器级 / Fixed at creation; read live from the machine.
+        assert!(stored.enable_browser && stored.enable_turn_quota);
+        if sid != &idle {
+            let live = f.service.sessions.lock().unwrap()[sid.as_str()].features.lock().unwrap().clone();
+            assert_eq!(live, stored);
+        }
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_multi_step_cumulative_usage_does_not_overwrite_context_snapshot_or_trigger_false_handoff() {
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());

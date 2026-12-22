@@ -347,6 +347,28 @@ impl HarnessFeatures {
         }
     }
 
+    /// 机器级设置改动后让已有会话跟上：只动这次改过、且会话仍是旧值的项。
+    /// 浏览器在建会话时固定，回合额度实时读机器级，两项都不跟随。
+    /// Follow a saved machine-level change: only fields that changed, and only where the session still has the old value.
+    pub fn follow_machine(&mut self, old: &Self, new: &Self) {
+        let fields = |features: &Self| match serde_json::to_value(features) {
+            Ok(Value::Object(map)) => map,
+            _ => unreachable!("features serialize to an object"),
+        };
+        let (mut mine, old, new) = (fields(self), fields(old), fields(new));
+        for key in old.keys().chain(new.keys()) {
+            let fixed = matches!(key.as_str(), "enable_browser" | "enable_turn_quota");
+            if fixed || old.get(key) == new.get(key) || mine.get(key) != old.get(key) {
+                continue;
+            }
+            match new.get(key) {
+                Some(value) => mine.insert(key.clone(), value.clone()),
+                None => mine.remove(key),
+            };
+        }
+        *self = serde_json::from_value(Value::Object(mine)).expect("merged features stay valid");
+    }
+
     /// 是否显式配置了自定义上下文换窗阈值 / Whether user-configured handoff thresholds are active.
     pub fn has_custom_handoff_thresholds(&self) -> bool {
         self.handoff_soft_remind_percent.is_some() || self.handoff_force_percent.is_some()

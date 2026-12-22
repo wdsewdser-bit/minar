@@ -464,8 +464,8 @@ impl RuntimeService {
         } else {
             device.require(harness_types::DeviceScope::Manage)?;
         }
-        // Serialize session-scoped changes with session.update through commit and live application.
-        let _update_guard = if scope == "session" { Some(self.update_gate.lock().await) } else { None };
+        // Serialize with session.update through commit and live application; a machine change also rewrites session features.
+        let _update_guard = self.update_gate.lock().await;
         let cmd = parse_idempotent_command(device, "features.set", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -499,7 +499,7 @@ impl RuntimeService {
         }).transpose()?;
         let mut features = self.load_features(&scope, &owner_id)?;
         let initial_browser = features.enable_browser;
-        let initial_agy_gateway = features.agy_gateway;
+        let initial = features.clone();
         if let Some(preset_val) = params.get("preset").filter(|v| !v.is_null()) {
             let preset: FeaturePreset = serde_json::from_value(preset_val.clone())?;
             features = HarnessFeatures::from_preset(preset);
@@ -615,7 +615,8 @@ impl RuntimeService {
             let sc = scope.clone();
             let oid = owner_id.clone();
             let f_val = serde_json::to_value(&features)?;
-            let sync_agy_gateway_off = scope == "machine" && initial_agy_gateway && !features.agy_gateway;
+            let sync_agy_gateway_off = scope == "machine" && initial.agy_gateway && !features.agy_gateway;
+            let (follow, old, new) = (scope == "machine" && initial != features, initial.clone(), features.clone());
             self.store.write_with(move |tx, _| {
                 if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                     return Ok(prev);
@@ -697,6 +698,20 @@ impl RuntimeService {
                         body_json = excluded.body_json",
                     (&sc, &oid, &body_str),
                 )?;
+                if follow {
+                    // 子代理的开关由父会话派发时定下，不跟随 / Subagents keep what their parent dispatched them with.
+                    let sessions = tx.prepare("SELECT id, features_json FROM session WHERE parent_session_id IS NULL AND state<>'deleted'")?
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    for (id, stored) in sessions {
+                        let Ok(mut mine) = serde_json::from_str::<HarnessFeatures>(&stored) else { continue };
+                        let before = mine.clone();
+                        mine.follow_machine(&old, &new);
+                        if mine != before {
+                            tx.execute("UPDATE session SET features_json=?1 WHERE id=?2", (serde_json::to_string(&mine)?, id))?;
+                        }
+                    }
+                }
                 if sync_agy_gateway_off {
                     tx.execute(
                         "UPDATE session SET features_json = json_remove(features_json, '$.agy_gateway')
@@ -716,19 +731,18 @@ impl RuntimeService {
 
         if scope == "machine" {
             if makefun_changed { self.registry.makefun.wake.notify_one(); }
-            if features.agy_gateway != initial_agy_gateway {
-                let live_sessions: Vec<(SessionActorHandle, HarnessFeatures)> = {
-                    let map = self.sessions.lock().expect("sessions");
-                    map.values()
-                        .map(|st| {
-                            let mut f = st.features.lock().expect("features");
-                            f.agy_gateway = features.agy_gateway;
-                            (st.handle.clone(), f.clone())
-                        })
-                        .collect()
-                };
-                for (h, f) in live_sessions {
-                    let _ = h.update_features(f).await;
+            if features != initial {
+                let live: Vec<(String, HarnessFeatures)> = self.sessions.lock().expect("sessions").iter().map(|(id, st)| {
+                    let mut mine = st.features.lock().expect("features").clone();
+                    if st.session_tool_runner.api_child.is_none() {
+                        mine.follow_machine(&initial, &features);
+                    } else if features.agy_gateway != initial.agy_gateway {
+                        mine.agy_gateway = features.agy_gateway;
+                    }
+                    (id.clone(), mine)
+                }).collect();
+                for (id, mine) in live {
+                    self.apply_live_features(&id, mine).await;
                 }
             }
             if has_model_overrides {
@@ -736,22 +750,25 @@ impl RuntimeService {
             }
         }
         if scope == "session" {
-            self.apply_agy_resident_setting(&owner_id, &features);
-            self.registry.agy_mcp().set_subagents_enabled(&owner_id, features.enable_subagents);
-            self.registry.agy_mcp().set_skeletal_handoff_enabled(&owner_id, features.enable_skeletal_handoff);
-            let actor_opt = {
-                let map = self.sessions.lock().expect("sessions");
-                map.get(&owner_id).map(|st| {
-                    *st.features.lock().expect("features") = features.clone();
-                    st.handle.clone()
-                })
-            };
-            if let Some(h) = actor_opt {
-                let _ = h.update_features(features).await;
-            }
+            self.apply_live_features(&owner_id, features).await;
         }
 
         Ok(out)
+    }
+
+    /// 已提交的开关送到运行中的会话 / Push committed features into a live session.
+    async fn apply_live_features(&self, session_id: &str, features: HarnessFeatures) {
+        self.apply_agy_resident_setting(session_id, &features);
+        let mcp = self.registry.agy_mcp();
+        mcp.set_subagents_enabled(session_id, features.enable_subagents);
+        mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
+        let actor = self.sessions.lock().expect("sessions").get(session_id).map(|st| {
+            *st.features.lock().expect("features") = features.clone();
+            st.handle.clone()
+        });
+        if let Some(actor) = actor {
+            let _ = actor.update_features(features).await;
+        }
     }
 
     fn apply_agy_resident_setting(&self, session_id: &str, features: &HarnessFeatures) {
