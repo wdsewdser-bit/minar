@@ -224,6 +224,30 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
     let disabled=f.service.registry.catalog_list()["items"][0].clone();assert_eq!(disabled["available"],false);assert_eq!(disabled["conversation_status"],"auth_invalid");assert!(disabled["reason"].as_str().unwrap().contains("command"));assert!(disabled["reason"].as_str().unwrap().contains("重新检测"));assert!(f.events(&sid,"provider.warning").iter().any(|v|v["code"]=="PROVIDER_AUTH_INVALID"));
     let restored=f.service.registry.recheck_provider("command").await.unwrap();assert_eq!(restored["available"],true);assert_eq!(restored["connectivity"],"reachable");assert_eq!(restored["conversation_status"],"unverified");worker.join().unwrap();
 }
+// AGY 和 Claude 靠账号登录，没有密钥：一次登录失效不能写成“密钥过期”，也不能把整个供应商一直停用。
+// AGY and Claude sign in with an account: one failed sign-in is not an expired key and must not disable the provider for good.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provider() {
+    let f = super::w11_review_tests::Fixture::new();
+    let sid = f.create();
+    let login = |id: &str, kind: &str| harness_providers::catalog::ProviderConfig { id: id.into(), kind: kind.into(), ..Default::default() };
+    f.service.registry.configure_catalog(f._dir.path().join("catalog.json"), vec![login("agy", "agy"), login("claude-bridge", "claude-bridge")]);
+    let catalog = &f.service.registry.catalog;
+    for id in ["agy", "claude-bridge"] {
+        let ready = json!({"provider_id": id, "available": true, "conversation_status": "ready"});
+        catalog.set_test_state(id, ready.clone());
+        catalog.observe(id, &catalog.fingerprint(id), &Err(harness_types::ProviderError::AuthRequired { message: "please sign in again".into() }),
+            Some(&f.service.store), &f.service.dispatcher, &sid);
+        assert_eq!(catalog.state_of(id), Some(ready), "{id}");
+        let warnings = f.events(&sid, "provider.warning");
+        let warning = warnings.iter().find(|v| v["provider_id"] == id).expect("a warning");
+        assert_eq!(warning["code"], "PROVIDER_AUTH_INVALID");
+        let message = warning["message"].as_str().unwrap();
+        assert!(message.contains("please sign in again") && !message.contains("密钥"), "{message}");
+    }
+    let stuck: i64 = f.service.store.read_with(|c| Ok(c.query_row("SELECT COUNT(*) FROM meta WHERE key LIKE 'provider_auth:%'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(stuck, 0, "nothing is left behind that a new sign-in would not clear");
+}
 // 原生 HTTP 401 必须经实际发送路径反馈，不仅是状态辅助函数 / Exercise auth feedback through a real native HTTP request.
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn native_http_401_preserves_input_and_marks_provider_auth_invalid(){

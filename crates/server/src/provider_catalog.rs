@@ -76,6 +76,9 @@ fn native(p: &ProviderConfig) -> bool {
 // Only the empty environment reference is persisted for direct credentials.
 fn direct(p: &ProviderConfig) -> bool { native(p) && p.api_key_env.is_empty() }
 
+// 靠账号登录、没有密钥：登录失效由用户重新登录解决，不是换密钥 / Signed in with an account: a lapsed sign-in is not an expired key.
+fn signs_in(p: &ProviderConfig) -> bool { p.kind == "chatgpt" || (!native(p) && p.api_key_env.is_empty()) }
+
 fn keyring_error(_: harness_providers::chatgpt::AuthError) -> Error {
     Error::rpc(-32000, "本机凭据库不可用，请检查系统凭据管理器或改用环境变量")
 }
@@ -302,7 +305,7 @@ impl ProviderRegistry {
         }
         if p.kind.starts_with("claude") && self.claude_bridge().is_some_and(|bridge| bridge.channel()!=channel) { return Ok(state); }
         let fingerprint = key.as_ref().map(|k| blake3::hash(k.as_bytes()).to_hex().to_string()).unwrap_or_default();
-        let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
+        let failure=if signs_in(&p) {None} else {self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())))};
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
         let discovered:Vec<String>=serde_json::from_value(state["models"].clone()).unwrap_or_default();
         if recheck && p.kind == "agy" && state["models_error"].is_null() && !discovered.is_empty() && discovered != p.models {
@@ -466,11 +469,13 @@ impl Catalog {
             let p=self.specs.lock().unwrap().get(id).cloned();let Some(p)=p else{return;};
             // A subscription request is bound to one account, which may no
             // longer even be selected. Its failure must not disable the pool
-            // or create a sticky API-key failure with an empty fingerprint.
-            if p.kind == "chatgpt" {
+            // or create a sticky API-key failure with an empty fingerprint:
+            // no new sign-in would ever clear that one.
+            if signs_in(&p) {
+                let notice = if p.kind == "chatgpt" { "本次请求使用的 ChatGPT 账号需要重新登录，请在账号列表中检查。未切换账号重试。".to_owned() }
+                    else { format!("{} 登录已失效，请重新登录后再试：{}", p.id, message.chars().take(600).collect::<String>()) };
                 crate::runtime_bridge::append_observed_event(dispatcher, session, "provider.warning", None,
-                    json!({"code":"PROVIDER_AUTH_INVALID","provider_id":id,
-                        "message":"本次请求使用的 ChatGPT 账号需要重新登录，请在账号列表中检查。未切换账号重试。"}),
+                    json!({"code":"PROVIDER_AUTH_INVALID","provider_id":id,"message":notice}),
                     None, crate::auth::now_ms());
                 return;
             }
