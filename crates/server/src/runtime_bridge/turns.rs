@@ -1138,6 +1138,16 @@ pub(super) fn finalize_turn_outcome(
         }
     }
 
+    // 这一轮没写进库，只留在当前进程里，重启后模型会忘记，要让用户知道。
+    // The turn could not be stored and lives only in this process; the user must know a restart drops it.
+    for warning in &outcome.warnings {
+        if let harness_types::events::EphemeralNotification::ServerWarning { code, message } = warning {
+            if code == "TURN_PERSIST_SKIPPED" {
+                append_observed_event(dispatcher, sid, "provider.warning", Some(run_id_str), json!({"code":code,"message":message}), None, auth::now_ms());
+            }
+        }
+    }
+
     if outcome.status == RunStatus::Succeeded {
         if let Err(error) = super::quota_automation::recover_after_success(registry, store, sid, run_id_str) {
             eprintln!("could not lift quota cooldown after a successful turn in {sid}: {error}");

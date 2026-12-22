@@ -1035,6 +1035,10 @@ async fn failed_finalization_records_error_and_explicit_terminal() {
         f.events(&sid, "error.recorded").last().unwrap()["scope"],
         "message.finalize"
     );
+    // 这一轮只留在当前进程的内存里，重启后模型会忘记，所以要告诉用户。
+    // The turn now lives only in this process; the user has to know a restart will drop it.
+    assert!(f.events(&sid, "provider.warning").iter().any(|w| w["code"] == "TURN_PERSIST_SKIPPED"
+        && w["message"].as_str().is_some_and(|m| m.contains("injected finalization failure"))));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
