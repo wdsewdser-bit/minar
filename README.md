@@ -9,7 +9,7 @@ Minar 在本机运行；Web、TUI 和 CLI 共用会话、工作区工具与配�
 
 ## 主要功能
 
-- **Minar Studio v2 Web UI**：内置三套配色主题——曜石暗（Obsidian）、暖炭暗（Charcoal）与纸白亮（Ivory）；右侧提供 5 标签工作台检查器（**Diff** 文件变更与三向回退预览、**Context** 上下文占比与提示缓存/保活实时状态、**Jobs** 后台作业/守护进程控制与子代理团队看板、**Ledger** 记忆账本与消息 Pin 管理、**Automations** 定时自动化任务）；支持 `Ctrl+K` 全局命令面板（搜索命令、切换会话、检查器视图、Fork 分支与切主题）、会话分支派生（Session Fork），以及按分类重构并附带主机健康遥测（磁盘空间、SQLite/WAL 大小与热切就绪状态）的设置页。
+- **Minar Studio v2 Web UI**：内置三套配色主题——曜石暗（Obsidian）、暖炭暗（Charcoal）与纸白亮（Ivory）；右侧提供 6 标签工作台检查器（**Diff** 文件变更与三向回退预览、**Context** 上下文占比与提示缓存/保活实时状态、**Jobs** 后台作业与守护进程控制、**Agents** 子代理与团队看板、**Ledger** 记忆账本与消息 Pin 管理、**Automations** 定时自动化任务）；支持 `Ctrl+K` 全局命令面板（搜索命令、切换会话、检查器视图、Fork 分支与切主题）、会话分支派生（Session Fork），以及按分类重构并附带主机健康遥测（磁盘空间、SQLite/WAL 大小与热切就绪状态）的设置页。
 - **定时自动化任务**：支持通用工作流自动化，按每小时（`hourly`）、固定间隔（`interval`）、`cron` 表达式或手动（`manual`）触发；可按任务配置并发上限、工作区目录、提示词模板、完成标记，以及主会话和子代理的模型/思考强度覆盖，并在检查器与设置页统一管理或即时运行。
 - **模型通道**：原生 API 支持 Anthropic Messages、OpenAI Responses、兼容 Chat Completions 和 Gemini Native。ChatGPT/Codex 订阅走 OAuth 直连，支持设备码登录、本地导入、多账号管理和手动切换；开启自动轮换后，额度耗尽时可换到未冷却的账号。
 - **ChatGPT Fast**：设置页区分个人、Team 和未知空间。Fast 三档为关（`off`）、仅 Team（`team_only`，默认）、所有账号（`all`）。Fast 表示请求优先服务档，不保证上游采用，也不承诺固定加速倍率。
@@ -36,7 +36,7 @@ Ultra 卡片可选择严格 pytest 验收。普通 `named_test` 的 Bash 验收�
 
 - Rust（工作区使用 Rust 2021）、Node.js 与 npm。Windows 部署的忙碌探测需要 Node.js 24+ 内置 SQLite。
 - Linux 提供无头运行和 Unix 进程组管理；Windows PowerShell 部署、Job Object 与 ConPTY 不属于通用 Linux 路径。
-- 按所用通道安装官方 Claude 或 AGY CLI；仅在使用 Windows AGY ConPTY 封装时需要 Python 3。浏览器工具另需支持 CDP 的 Chromium 或 Edge。
+- 按所用通道安装官方 Claude 或 AGY CLI；仅在使用 Claude 交互 CLI 通道（Windows ConPTY 封装）时需要 Python 3。浏览器工具另需支持 CDP 的 Chromium 或 Edge。
 
 ## 安装与构建
 

@@ -1,7 +1,7 @@
 Run an async JavaScript body in a sandbox. Host helpers live on `h`; every h.* call returns a Promise, so always await it (independent reads can share Promise.all). Only console.log lines (up to 500) and the return value come back to you.
 
 Files (paths relative to the workspace):
-- h.read(path, {start?, end?, outline_only?}) -> {path, rev_short, blake3, bytes, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines; a start past EOF returns an error with the total line count. If output_truncated is true, the middle was omitted; narrow start/end and compare rev_short.
+- h.read(path, {start?, end?, outline_only?, force?}) -> {path, rev_short, blake3, bytes, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines; a start past EOF returns an error with the total line count. If output_truncated is true, the middle was omitted; narrow start/end and compare rev_short, or pass force: true for the whole file.
 - h.read_many(['a', {path:'b', start:1, end:20}]) -> ordered h.read results. Parallel regular workspace text files only (up to 64 files, 8 MiB combined source, 1 MiB results); the batch rejects on error. Use h.read for attachments or larger files.
 - h.grep(regex, {path?, glob?, context_lines?, max_matches?}) -> {matches: [{path, line, text, rev_short, before, after}], returned_count, truncated, skipped?: [{path, reason}]}. path may be a directory or one file.
 - h.glob(pattern, {path?, max_files?}) -> {files, returned_count, truncated}.

@@ -57,7 +57,13 @@ Inside `run_code`, scripts can also call `h.history` (search/inspect session his
   `output_truncated`, `next_start`, and the file revision. Continue with
   `start=next_start` without outline mode. A single oversized line can be fetched
   explicitly by setting both `start` and `end` to that line. This is a limit on
-  model text, not a cap on file hashing, raw audit capture, or JS `h.read`.
+  model text, not a cap on file hashing or raw audit capture.
+- In a script, `h.read` leaves out the middle of a file over 32,768 characters and
+  sets `output_truncated`; `force: true` returns it whole. `h.write` refuses text
+  that still has that gap.
+- A direct grep shows up to 2,000 characters of each line, around the hit, and
+  32 KiB in all; `omitted_matches` and `hint` say what is missing. In a script,
+  `h.grep` returns whole lines.
 - Short commands can use `return h.sh('git status --short')`. This calls the
   same host as `h.bash`, with the same permissions, status and stream handling.
   For a Unix Bash test pipeline, e.g. `return h.sh('pytest -q | tail -n 20',

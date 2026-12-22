@@ -29,7 +29,7 @@ flowchart TB
     subgraph Subprocesses["受控子进程 (Windows Job / harness-process)"]
         RunCode["runners/run-code/runner.mjs<br/>Node.js worker_threads 沙箱"]
         ClaudeBridge["bridge/claude/main.mjs<br/>Claude Agent SDK / CLI"]
-        AgyCli["agy CLI / bridge/agy/agy-pty.py"]
+        AgyCli["agy CLI"]
         AgyGw["sidecars/agy-gateway/server.mjs<br/>可选本地 Gemini 网关 (含空闲超时)"]
         McpProxy["bridge/mcp/harness-tools.mjs<br/>Loopback MCP 代理"]
         ExtMcp["外部 stdio MCP Servers"]
@@ -49,7 +49,7 @@ flowchart TB
     Tools -->|"stdio JSON-RPC"| RunCode
     Tools -->|"stdio JSON-RPC 2.0"| ExtMcp
     Providers -->|"stdio JSON-line"| ClaudeBridge
-    Providers -->|"stdio / ConPTY"| AgyCli
+    Providers -->|"stdio"| AgyCli
     Providers -->|"HTTP SSE (可选)"| AgyGw
     ClaudeBridge -->|"stdio MCP"| McpProxy
     AgyCli -->|"stdio MCP"| McpProxy
@@ -91,11 +91,11 @@ flowchart TB
 
 ### 2.2 非 Rust 子系统
 
-- **Web（Minar Studio v2）**（`web/src/`）：SolidJS + TypeScript 模块化前端（拆分 `hooks/`、`settings/`、`rpc/`、`state/`、`styles/studio-v2.css`、`styles/settings-v2.css` 与 `systemHealth.ts`），内置 Obsidian/Charcoal/Ivory 三主题（`ThemeSwitcher.tsx`）、5 标签工作台检查器（`WorkbenchInspector.tsx`：Diff / Context / Jobs / Ledger / Automations）、`Ctrl+K` 全局命令面板（`CommandPalette.tsx`）、Session Fork、分类重构设置页与实时主机健康遥测。构建产物由服务端提供；开发时可通过 Vite 连接本机服务。
+- **Web（Minar Studio v2）**（`web/src/`）：SolidJS + TypeScript 模块化前端（拆分 `hooks/`、`settings/`、`rpc/`、`state/`、`styles/studio-v2.css`、`styles/settings-v2.css` 与 `systemHealth.ts`），内置 Obsidian/Charcoal/Ivory 三主题（`ThemeSwitcher.tsx`）、6 标签工作台检查器（`WorkbenchInspector.tsx`：Diff / Context / Jobs / Agents / Ledger / Automations）、`Ctrl+K` 全局命令面板（`CommandPalette.tsx`）、Session Fork、分类重构设置页与实时主机健康遥测。构建产物由服务端提供；开发时可通过 Vite 连接本机服务。
 - **脚本执行器**（`runners/run-code/runner.mjs`、`sandbox_worker.mjs`、`sandbox_bootstrap.mjs`）：维护预热的 Node.js `worker_threads` 沙箱，超时或取消时立即 `worker.terminate()` 并替换新 worker；通过 JSON 行调用宿主（含 `h.history`、`h.ledger` 等回调），工作区权限和副作用控制仍由宿主负责。
 - **Claude 与 AGY**（`bridge/claude/`、`bridge/agy/`）：桥接的协议和工具能力取决于通道；Claude 详见 [私有 JSON 行协议](./bridge/claude/PROTOCOL.md)。
 - **MCP 代理**（`bridge/mcp/harness-tools.mjs`）：把桥接进程的 stdio MCP 调用转到经令牌鉴权的本机 HTTP 入口，并在 stdin EOF / stdout EPIPE 时正确中止在途调用。
-- **AGY/Gemini 本地网关**（`sidecars/agy-gateway/`）：可选本机 HTTP SSE 网关，提供可配置空闲流超时（`AGY_GW_IDLE_TIMEOUT_MS`，默认 120s），及时终止卡死上游流。
+- **AGY/Gemini 本地网关**（`sidecars/agy-gateway/`）：可选本机 HTTP SSE 网关，提供可配置空闲流超时（`AGY_GW_IDLE_TIMEOUT_MS`，默认 315s），及时终止卡死上游流。
 
 ---
 
@@ -146,8 +146,8 @@ flowchart TB
 | **Gemini Native** | `crates/providers/src/gemini_native.rs` | HTTP SSE（Gemini `generateContent` / `streamGenerateContent`） | `NativeArrayRewind` |
 | **ChatGPT/Codex** | `crates/providers/src/chatgpt/` | OAuth 设备码/PKCE 与导入；凭证存系统密钥环，直连 Codex | 多账号、额度冷却与切换 |
 | **Claude Bridge** | `crates/providers/src/claude_bridge/`（`mod`/`config`/`protocol`/`process`/`session`/`rewind`/`bridge`）、`bridge/claude/PROTOCOL.md` | stdio JSON 行；默认 SDK，另有 SDK harness 和 Windows 交互 CLI | SDK 可续接、闪回与换窗；交互 CLI 文本通道不具备 SDK 全部能力 |
-| **AGY Bridge** | `crates/providers/src/agy_bridge/`（`mod`/`config`/`protocol`/`process`/`bridge`）、`crates/providers/src/agy_resident.rs`、`bridge/agy/agy-pty.py` | 官方 CLI，常驻交互或单次模式；Windows 有 ConPTY 包装 | 换窗重建，不做窗口内闪回折叠；文件/转写轮询与进程派生均经 `spawn_blocking` 脱离异步工作线程 |
-| **AGY/Gemini Sidecar** | `crates/providers/src/agy_gateway_sidecar.rs`、`sidecars/agy-gateway/` | 可选本机 HTTP SSE 网关，`agy_gateway` 默认关闭；无锁 `/health` 快速路径 + 可配置空闲流超时（`AGY_GW_IDLE_TIMEOUT_MS`，默认 120s） | 连接本机 AGY，使用 Gemini Native 流格式，避免上游无响应时长期挂起或并发启动互相阻塞 |
+| **AGY Bridge** | `crates/providers/src/agy_bridge/`（`mod`/`config`/`protocol`/`process`/`bridge`）、`crates/providers/src/agy_resident.rs` | 官方 CLI，常驻（stdio 上的持续 NDJSON）或单次模式 | 换窗重建，不做窗口内闪回折叠；文件/转写轮询与进程派生均经 `spawn_blocking` 脱离异步工作线程 |
+| **AGY/Gemini Sidecar** | `crates/providers/src/agy_gateway_sidecar.rs`、`sidecars/agy-gateway/` | 可选本机 HTTP SSE 网关，`agy_gateway` 默认关闭；无锁 `/health` 快速路径 + 可配置空闲流超时（`AGY_GW_IDLE_TIMEOUT_MS`，默认 315s） | 连接本机 AGY，使用 Gemini Native 流格式，避免上游无响应时长期挂起或并发启动互相阻塞 |
 
 `crates/providers/src/chatgpt/session.rs` 管理账户选择与额度冷却。启用轮换时跳过冷却账户；额度失败按已知重置时间（或估计值）冷却，并在满足重试条件时换号重试。Fast 随新账户重新计算：`off` 不请求优先档，`team_only` 仅 Team 请求，`all` 全部请求。请求将 `service_tier` 设为 priority，响应档位另行记录。
 
@@ -235,7 +235,7 @@ flowchart TB
 - **工具审批与目录作用域（`crates/server/src/runtime_bridge/permissions.rs`）**：敏感操作触发 `permission.requested` 事件等待用户批复（`once` / `always` / `reject`），默认 300 秒超时自动拒绝；`permission.reply` 与 `features.set` 采用原子持久化。`always` 规则支持按**目录作用域**或**命令前缀**限定范围（持久化于 `permission_always_rule`），相对路径按工作区解析并对符号链接做规范化校验（拒绝悬空符号链接），热切时序列化并合并恢复。
 - **浏览器 CDP 全资源类型域名白名单与 SSRF 防护（`crates/tools/src/browser/cdp.rs`, `mod.rs`, `page.rs`）**：
   - CDP `Fetch.enable` 使用 `urlPattern: "*"` 拦截**全部资源类型**（`Document`、`Script`、`Image`、`XHR`、`Fetch`、`Stylesheet` 等），按每会话域名白名单放行或以 `Fetch.failRequest`（`BlockedByClient`）拒绝。
-  - 内置 SSRF 校验阻止回环地址、RFC1918 私网、链路本地、IPv4 映射 IPv6 与云元数据主机（如 `metadata.google.internal`、`metadata.goog`），仅在显式批准回环域名时放行。
+  - 内置 SSRF 校验阻止回环地址、RFC1918 私网、链路本地、IPv4 映射 IPv6 与云元数据主机（如 `metadata.google.internal`、`metadata.goog`）；域名先解析再判断，任一地址落在上述范围即拒绝（NAT64、6to4 按其中的 IPv4 判断）。本机页面按主机和端口（如 `localhost:5173`）批准后放行。
   - 按会话隔离 `file://` 根目录；排队等待感知 `CancelToken`，CDP 初始化失败时立即中止附加，并对页面截图缓冲设置 LRU 上限。
 - **设备模型与作用域（`DeviceScope`）**：`Read`、`Send`、`Approve`、`Manage`、`Exec` 五种作用域；密钥与 CSRF 校验采用常时比较。
 - **双入口隔离与配对（`crates/server/src/lib.rs`, `crates/server-core/src/auth.rs`, `crates/server-core/src/lan.rs`）**：
