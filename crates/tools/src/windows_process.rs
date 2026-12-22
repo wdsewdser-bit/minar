@@ -384,9 +384,6 @@ mod win_impl {
                 }
                 unsafe { CloseHandle(member); }
             }
-            if pinned.is_empty() && self.active_process_count()? != 0 {
-                return Err(io::Error::other("no live member could retain the background Job identity"));
-            }
             Ok(pinned)
         }
 
