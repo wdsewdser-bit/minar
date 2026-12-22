@@ -1047,7 +1047,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         .flatten()
                         .find_map(|node| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()))
                 };
-                if matches!(field("code"), Some("server_error" | "internal_server_error" | "rate_limit_exceeded" | "overloaded" | "service_unavailable" | "timeout")) {
+                if matches!(field("code"), Some("server_error" | "internal_server_error" | "rate_limit_exceeded" | "overloaded" | "server_is_overloaded" | "slow_down" | "service_unavailable" | "timeout")) {
                     self.retry_signal.reject();
                 }
                 let message = match (field("message"), field("code")) {
