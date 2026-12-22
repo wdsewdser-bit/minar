@@ -646,6 +646,17 @@ impl RunCodeRunner {
                             }
                         }
                     }
+                    Some("unreadable_line") => {
+                        // The lost line may be the result itself or an h.* request; no wait can recover it.
+                        self.force_kill_process();
+                        return Err(ToolsError::RunCode {
+                            code: "RUNNER_PROTOCOL_ERROR".to_owned(),
+                            message: format!(
+                                "run_code runner sent a line that is not valid JSON ({}); its result is lost, but writes it already made remain",
+                                msg["error"].as_str().unwrap_or("unknown error")
+                            ),
+                        });
+                    }
                     Some("exec_result") => {
                         if msg["call_id"].as_str() != Some(call_id) {
                             continue;
@@ -862,10 +873,14 @@ fn read_stdout_ndjson<R: Read>(
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if tx.send(RunnerEvent::Message(val)).is_err() {
-                return;
-            }
+        let val = match serde_json::from_str::<Value>(trimmed) {
+            Ok(val) => val,
+            Err(err) if trimmed.starts_with('{') => json!({ "type": "unreadable_line", "error": err.to_string() }),
+            // Anything else on stdout is stray output, not a protocol message.
+            Err(_) => continue,
+        };
+        if tx.send(RunnerEvent::Message(val)).is_err() {
+            return;
         }
     }
     let tail = stderr_tail

@@ -1737,3 +1737,27 @@ test("h.apply_patch accepts positional string and object overloads ({ patch, par
     ],
   );
 });
+
+test("lone surrogates leave the runner as U+FFFD instead of unparsable JSON", async (t) => {
+  const runner = new RunnerHarness(async (msg) => msg.args);
+  t.after(() => runner.close());
+  await runner.ready();
+  const rawLines = [];
+  runner.rl.on("line", (line) => rawLines.push(line));
+
+  const res = await runner.exec(
+    "surrogates",
+    String.raw`
+      const half = "ok 😀".slice(0, 4);
+      console.log(half);
+      console.log("tail " + "😀".slice(1) + " 😀 " + "\\ud83d \\\\ud83d");
+      const echoed = await h.write("a.txt", half);
+      return { [half]: half, echoed };
+    `,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.logs, ["ok \uFFFD", "tail \uFFFD 😀 \\ud83d \\\\ud83d"]);
+  assert.deepEqual(res.value, { "ok \uFFFD": "ok \uFFFD", echoed: { path: "a.txt", content: "ok \uFFFD" } });
+  // serde_json rejects a \udXXX escape that is not half of a pair, and the whole line with it.
+  for (const line of rawLines) assert.doesNotMatch(line, /(?<!\\)(?:\\\\)*\\ud[89a-f]/i);
+});

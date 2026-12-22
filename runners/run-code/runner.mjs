@@ -12,10 +12,19 @@ let workerGen = 0;
 let activeCall = null;
 let shuttingDown = false;
 
+// JSON.stringify writes half an emoji as a \udXXX escape. serde_json rejects that, and the
+// whole line (logs, return value, h.* arguments) would be lost with it.
+const LONE_SURROGATE = /(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g;
+
+function encodeLine(obj) {
+  const json = JSON.stringify(obj);
+  return json.includes("\\ud") ? json.replace(LONE_SURROGATE, "$1\uFFFD") : json;
+}
+
 function writeMsg(obj) {
   if (process.stdout.destroyed || process.stdout.writableEnded) return;
   try {
-    process.stdout.write(JSON.stringify(obj) + "\n");
+    process.stdout.write(encodeLine(obj) + "\n");
   } catch (err) {
     if (err?.code !== "EPIPE" && err?.code !== "ERR_STREAM_DESTROYED") {
       throw err;
