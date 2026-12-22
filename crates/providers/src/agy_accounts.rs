@@ -227,24 +227,35 @@ impl AgyAccountSession {
         self.root.join("index.json")
     }
 
-    fn ensure_loaded(&self) {
-        self.ensure_loaded_preserving(None);
+    fn ensure_loaded(&self) -> Result<(), AgyAccountError> {
+        self.ensure_loaded_preserving(None)
     }
 
-    fn ensure_loaded_preserving(&self, preserve: Option<&Path>) {
+    /// Only a missing index means "no accounts". One that is there but cannot be used is an error:
+    /// taken as empty, requests would run on the default login of the machine and the next save
+    /// would replace the file. Until it loads the index stays empty and nothing may save it; the
+    /// next call reads the file again.
+    fn ensure_loaded_preserving(&self, preserve: Option<&Path>) -> Result<(), AgyAccountError> {
         if self.loaded.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let mut guard = self.state.lock().unwrap();
         if self.loaded.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
-        if let Ok(raw) = fs::read_to_string(self.index_path()) {
-            if let Ok(mut parsed) = serde_json::from_str::<AgyAccountIndex>(&raw) {
+        let path = self.index_path();
+        match fs::read(&path) {
+            Ok(raw) => {
+                let mut parsed: AgyAccountIndex = serde_json::from_slice(&raw).map_err(|e| {
+                    AgyAccountError::Storage(format!(
+                        "{} is damaged; logging in again starts a new list and keeps this file: {e}",
+                        path.display()
+                    ))
+                })?;
                 // Prune records whose directory was manually deleted outside Minar.
                 parsed
                     .accounts
-                    .retain(|acc| self.root.join(&acc.slot).is_dir());
+                    .retain(|acc| self.root.join(&acc.slot).try_exists().unwrap_or(true));
                 if parsed
                     .active
                     .as_deref()
@@ -254,12 +265,34 @@ impl AgyAccountSession {
                 }
                 guard.index = parsed;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AgyAccountError::Storage(format!(
+                    "reading {}: {e}",
+                    path.display()
+                )));
+            }
         }
         // Best-effort cleanup of abandoned staging directories from previous runs.
         if guard.pending.is_none() {
             cleanup_stale_staging_dirs(&self.root, preserve);
         }
         self.loaded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Moves a damaged index aside, so that a login can start a new one. An index that cannot be
+    /// read at all may still be fine and stays where it is.
+    fn set_damaged_index_aside(&self) -> Result<(), AgyAccountError> {
+        let path = self.index_path();
+        let damaged = fs::read(&path)
+            .is_ok_and(|raw| serde_json::from_slice::<AgyAccountIndex>(&raw).is_err());
+        if damaged {
+            let kept = self.root.join(format!("index.json.damaged-{}", now_ms()));
+            fs::rename(&path, kept)
+                .map_err(|e| AgyAccountError::Storage(format!("keeping damaged index: {e}")))?;
+        }
+        Ok(())
     }
 
     fn save_index(&self, index: &AgyAccountIndex) -> Result<(), AgyAccountError> {
@@ -288,9 +321,9 @@ impl AgyAccountSession {
     }
 
     pub fn has_accounts(&self) -> bool {
-        self.ensure_loaded();
+        let unknown = self.ensure_loaded().is_err();
         let guard = self.state.lock().unwrap();
-        !guard.index.accounts.is_empty()
+        unknown || !guard.index.accounts.is_empty()
     }
 
     pub fn status(&self) -> Value {
@@ -298,7 +331,7 @@ impl AgyAccountSession {
     }
 
     pub fn status_at(&self, now: i64) -> Value {
-        self.ensure_loaded();
+        let unusable = self.ensure_loaded().err();
         let guard = self.state.lock().unwrap();
         let active_key = guard.index.active.as_deref();
         let accounts: Vec<Value> = guard
@@ -335,11 +368,17 @@ impl AgyAccountSession {
             .map(|p| p.plan_options.clone())
             .unwrap_or_default();
         let plan_max = guard.pending.as_ref().and_then(|p| p.plan_max);
+        let login_state = match unusable {
+            Some(e) if guard.pending.is_none() => {
+                format!("failed: 账号列表读取失败，原文件没有改动：{e}")
+            }
+            _ => guard.login_state.clone(),
+        };
         json!({
             "logged_in": !guard.index.accounts.is_empty(),
             "active": guard.index.active,
             "auto_rotate": guard.index.auto_rotate,
-            "login_state": guard.login_state,
+            "login_state": login_state,
             "authorization_url": authorization_url,
             "browser_opened_by_cli": browser_opened_by_cli,
             "plan_options": plan_options,
@@ -356,7 +395,10 @@ impl AgyAccountSession {
     }
 
     pub fn select_account_at(&self, now: i64) -> Result<Option<SelectedAgyAccount>, ProviderError> {
-        self.ensure_loaded();
+        self.ensure_loaded().map_err(|e| ProviderError::Transport {
+            message: e.to_string(),
+            retryable: true,
+        })?;
         let (result, to_save) = {
             let mut guard = self.state.lock().unwrap();
             if guard.index.accounts.is_empty() {
@@ -415,7 +457,7 @@ impl AgyAccountSession {
     }
 
     pub fn record_success_at(&self, key: &str, now: i64) {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let to_save = {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
@@ -456,7 +498,7 @@ impl AgyAccountSession {
         message: &str,
         now: i64,
     ) -> AgyRotateOutcome {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let (outcome, to_save) = {
             let mut guard = self.state.lock().unwrap();
             let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
@@ -509,7 +551,7 @@ impl AgyAccountSession {
         message: &str,
         now: i64,
     ) -> AgyRotateOutcome {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let (outcome, to_save) = {
             let mut guard = self.state.lock().unwrap();
             let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
@@ -554,7 +596,7 @@ impl AgyAccountSession {
     }
 
     pub fn switch_account(&self, key: &str) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        self.ensure_loaded()?;
         let index = {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
@@ -571,7 +613,7 @@ impl AgyAccountSession {
     }
 
     pub fn delete_account(&self, key: &str) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        self.ensure_loaded()?;
         let (slot_dir, index) = {
             let mut guard = self.state.lock().unwrap();
             let Some(pos) = guard.index.accounts.iter().position(|a| a.key == key) else {
@@ -589,7 +631,7 @@ impl AgyAccountSession {
     }
 
     pub fn set_auto_rotate(&self, enabled: bool) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        self.ensure_loaded()?;
         let index = {
             let mut guard = self.state.lock().unwrap();
             guard.index.auto_rotate = enabled;
@@ -600,7 +642,7 @@ impl AgyAccountSession {
     }
 
     pub fn cancel_login(&self) -> Value {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let old = {
             let mut guard = self.state.lock().unwrap();
             guard.login_state = "idle".to_owned();
@@ -626,7 +668,8 @@ impl AgyAccountSession {
         self: &Arc<Self>,
         raw_json: &str,
     ) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        // An unusable index is dealt with once there are credentials to store.
+        let _ = self.ensure_loaded();
         let parsed = parse_imported_credentials(raw_json)?;
 
         fs::create_dir_all(&self.root)
@@ -701,7 +744,7 @@ impl AgyAccountSession {
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         let trimmed = code.trim();
         if trimmed.is_empty() {
             return Err(AgyAccountError::InvalidArgument(
@@ -737,7 +780,7 @@ impl AgyAccountSession {
     }
 
     async fn begin_login(self: &Arc<Self>, kind: LoginKind) -> Result<Value, AgyAccountError> {
-        self.ensure_loaded();
+        let _ = self.ensure_loaded();
         fs::create_dir_all(&self.root)
             .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
 
@@ -1096,7 +1139,10 @@ impl AgyAccountSession {
         email: Option<String>,
         now: i64,
     ) -> Result<(), AgyAccountError> {
-        self.ensure_loaded_preserving(Some(staging_dir));
+        if self.ensure_loaded_preserving(Some(staging_dir)).is_err() {
+            self.set_damaged_index_aside()?;
+            self.ensure_loaded_preserving(Some(staging_dir))?;
+        }
         let normalized_email = email
             .map(|e| e.trim().to_owned())
             .filter(|e| !e.is_empty());
@@ -1742,6 +1788,77 @@ mod tests {
             2
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Two logged-in accounts with A active: (root, session, key of A, key of B).
+    fn two_accounts(tag: &str) -> (PathBuf, AgyAccountSession, String, String) {
+        let root = temp_root(tag);
+        let session = AgyAccountSession::with_root(root.clone(), None);
+        for (em, tok) in [("a@team.com", "tok-a"), ("b@team.com", "tok-b")] {
+            let stg = seed_staging(&root, em, tok);
+            session
+                .commit_staging_dir(None, &stg, Some(em.into()), 10_000)
+                .unwrap();
+        }
+        let key_a = account_key_for_email("a@team.com");
+        session.switch_account(&key_a).unwrap();
+        (root, session, key_a, account_key_for_email("b@team.com"))
+    }
+
+    fn account(status: &Value, key: &str) -> Value {
+        let accounts = status["accounts"].as_array().unwrap();
+        accounts.iter().find(|a| a["key"] == key).unwrap().clone()
+    }
+
+    #[test]
+    fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
+        let (root, _, key_a, _) = two_accounts("unusable");
+        let index = root.join("index.json");
+        let intact = fs::read(&index).unwrap();
+        let assert_refused = |session: &AgyAccountSession| {
+            // Ok(None) would send the request to the default login of the machine.
+            assert!(session.select_account_at(20_000).is_err());
+            let status = session.status_at(20_000);
+            let state = status["login_state"].as_str().unwrap();
+            assert!(state.starts_with("failed:"), "{state}");
+            assert!(session.set_auto_rotate(false).is_err());
+            session.record_success_at(&key_a, 20_000);
+            session.handle_rate_limit_at(&key_a, None, "HTTP 429", 20_000);
+        };
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = AgyAccountSession::with_root(root.clone(), None);
+            let mut exclusive = fs::OpenOptions::new();
+            let held = exclusive.read(true).share_mode(0).open(&index).unwrap();
+            assert_refused(&locked);
+            drop(held);
+            assert_eq!(fs::read(&index).unwrap(), intact);
+            // Readable again: the same session continues with every account.
+            assert_eq!(locked.select_account_at(20_000).unwrap().unwrap().key, key_a);
+            assert_eq!(locked.status_at(20_000)["accounts"].as_array().unwrap().len(), 2);
+        }
+
+        let damaged = &intact[..intact.len() / 2];
+        fs::write(&index, damaged).unwrap();
+        let session = AgyAccountSession::with_root(root.clone(), None);
+        assert_refused(&session);
+        assert_eq!(fs::read(&index).unwrap(), damaged);
+
+        // A new login is the way out. It starts a new list next to the damaged one.
+        let stg = seed_staging(&root, "c@team.com", "tok-c");
+        session
+            .commit_staging_dir(None, &stg, Some("c@team.com".into()), 30_000)
+            .unwrap();
+        assert_eq!(session.status_at(30_000)["accounts"].as_array().unwrap().len(), 1);
+        let kept = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with("index.json.damaged-"))
+            .expect("the damaged index is kept");
+        assert_eq!(fs::read(kept.path()).unwrap(), damaged);
         let _ = fs::remove_dir_all(&root);
     }
 
