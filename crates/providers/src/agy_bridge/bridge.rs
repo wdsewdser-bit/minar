@@ -170,7 +170,7 @@ impl AgyBridge {
         Ok(added)
     }
 
-    /// 查询 `agy --print=/usage --output-format json` 并解析双桶配额。
+    /// 查询 `agy usage --json` 并解析双桶配额。
     pub fn query_usage(&self) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
         self.query_usage_for(None)
     }
@@ -769,7 +769,7 @@ impl AgyBridge {
             let settings_json = build_turn_settings_with_tools(tools, &allow_rules);
             let stdin_payload = encode_stdin_user_message(&effective_prompt);
 
-            let mut env_vars = Vec::new();
+            let mut env_vars = Vec::from_iter(super::process::without_browser());
             let turn_tool_cancel = CancellationToken::new();
             if let Some(ref mcp) = mcp_env {
                 env_vars.push(("HARNESS_MCP_ENDPOINT".to_owned(), mcp.endpoint.clone()));

@@ -518,6 +518,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
             .env_remove("HARNESS_RUN_CODE_RUNNER")
             .env("HARNESS_BROWSER_PROFILE", &profile)
             .env("HOME", harness_process::path_for_node(&home).as_os_str())
+            // 空的用户目录里 AGY 是没登录的，别去碰真的那个 / Under an empty home AGY is signed out: keep the real one out of this.
+            .env("HARNESS_AGY_BIN", home.join("no-agy.exe"))
             .env(
                 "USERPROFILE",
                 harness_process::path_for_node(&home).as_os_str(),

@@ -63,6 +63,11 @@ pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) 
     }
 }
 
+/// AGY 在 `-p` 模式下没登录时的提示，之后它会等人登录 / What a signed-out AGY prints in `-p` mode before it waits for a sign-in.
+pub(super) fn is_signed_out(stderr: &str) -> bool {
+    stderr.contains("Authentication required. Please visit the URL")
+}
+
 pub(super) fn is_rate_limit_text(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     lower.contains("resource_exhausted")
@@ -726,6 +731,12 @@ impl AgyStreamParser {
         }
 
         if !self.saw_result {
+            if is_signed_out(stderr) {
+                out.push(Err(ProviderError::AuthRequired {
+                    message: "AGY 未登录，请在设置里登录 AGY 账号 / AGY is signed out; sign in under Settings".to_owned(),
+                }));
+                return out;
+            }
             if is_rate_limit_text(stderr) {
                 self.rate_limited_message = Some(stderr.to_owned());
             }

@@ -55,6 +55,7 @@ pub(crate) fn provider_class(kind:&str)->&'static str {
 fn unavailable_reason(error:Option<&str>)->&'static str {
     match error.map(str::to_lowercase) {
         Some(e) if e.contains("timeout")||e.contains("timed out")||e.contains("deadline")=>"额度查询超时",
+        Some(e) if e.contains("auth required")=>"AGY 未登录",
         Some(e) if e.contains("auth")||e.contains("401")||e.contains("login")=>"额度查询登录失败",
         Some(_)=>"额度查询失败",None=>"尚未取得额度数据",
     }
@@ -152,6 +153,7 @@ pub(crate) mod tests {
     fn e_usage_timeout_is_not_auth_failure() {
         assert_eq!(unavailable_reason(Some("agy usage deadline exceeded")),"额度查询超时");
         assert_eq!(unavailable_reason(Some("HTTP 401 unauthorized")),"额度查询登录失败");
+        assert_eq!(unavailable_reason(Some("provider auth required: agy usage failed: Error: Please sign in to view account usage.")),"AGY 未登录");
         assert_eq!(unavailable_reason(None),"尚未取得额度数据");
     }
     #[tokio::test]

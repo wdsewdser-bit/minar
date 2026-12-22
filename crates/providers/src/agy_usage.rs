@@ -82,7 +82,8 @@ impl UsageProbe {
         if state.stopped || self.cancel.is_cancelled() {
             return watch::channel(Some(Err(ProviderError::Cancelled))).1;
         }
-        let failed = state.result.as_ref().is_some_and(|r| r.is_err());
+        // 没登录不会自己变，等缓存到期再查 / Being signed out does not change by itself: wait for the cache to expire.
+        let failed = matches!(&state.result, Some(Err(e)) if !matches!(e, ProviderError::AuthRequired { .. }));
         let max_age = if failed { max_age.min(RECENT) } else { max_age };
         if state.attempted.is_some_and(|t| t.elapsed() < max_age) {
             return watch::channel(state.result.clone()).1;

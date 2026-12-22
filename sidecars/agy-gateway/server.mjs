@@ -48,6 +48,14 @@ const id=()=>crypto.randomBytes(18).toString('hex')
 const stopKey=id(), control=path.join(state,'control.json')
 const plainEnv={...env}
 for(const k of Object.keys(plainEnv)) if(/^(https?_proxy|all_proxy|no_proxy)$/i.test(k))delete plainEnv[k]
+if(process.platform==='win32'){
+  // Signed out, agy opens a browser by itself through the rundll32 on PATH. No one asked for a
+  // sign-in during a turn: it finds an empty one first.
+  const shim=path.join(state,'no-browser'),key=Object.keys(plainEnv).find(k=>/^path$/i.test(k))??'PATH'
+  fs.mkdirSync(shim,{recursive:true})
+  if(!fs.existsSync(path.join(shim,'rundll32.cmd')))fs.writeFileSync(path.join(shim,'rundll32.cmd'),'')
+  plainEnv[key]=shim+path.delimiter+(plainEnv[key]??'')
+}
 const MAX_BODY_BYTES=64*1024*1024
 const agent=new http.Agent({keepAlive:true,keepAliveMsecs:15_000,maxSockets:64})
 let stopping=false, shutdownTask

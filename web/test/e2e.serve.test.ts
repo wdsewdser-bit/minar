@@ -427,6 +427,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
       env: {
         ...process.env,
         HARNESS_E2E_MOCK_KEY: "e2e-mock-secret",
+        HARNESS_AGY_BIN: "no-agy.exe",
       },
       stdio: ["ignore", "ignore", "pipe"],
     },

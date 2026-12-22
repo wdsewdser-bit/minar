@@ -156,7 +156,7 @@ impl std::fmt::Debug for AgyMcpSessionEnv {
     }
 }
 
-/// `agy --print=/usage` 单个时间窗配额 / Single quota window from `agy /usage`.
+/// `agy usage --json` 单个时间窗配额 / Single quota window from `agy usage --json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub id: String,
@@ -205,7 +205,7 @@ impl AgyBucketQuota {
     }
 }
 
-/// `agy --print=/usage --output-format json` 完整快照 / Parsed AGY dual-bucket usage snapshot.
+/// `agy usage --json` 完整快照 / Parsed AGY dual-bucket usage snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgyQuotaSnapshot {
     pub gemini: AgyBucketQuota,
@@ -658,7 +658,7 @@ pub fn format_interrupted_resume_prefix(
     )
 }
 
-/// 解析 `agy --print=/usage --output-format json` 输出为 `agy:gemini` 与 `agy:argon` 双桶。
+/// 解析 `agy usage --json` 输出为 `agy:gemini` 与 `agy:argon` 双桶。
 pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError> {
     let v: Value = serde_json::from_str(raw.trim()).map_err(|e| ProviderError::Protocol {
         message: format!("failed to parse agy /usage json: {e}"),

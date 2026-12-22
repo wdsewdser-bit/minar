@@ -285,6 +285,14 @@ mod win_impl {
             Ok(job)
         }
 
+        /// 只许一个进程：成员再起别的进程，系统会拒绝 / One process only: the system refuses any other its member tries to start.
+        pub fn single_process() -> io::Result<Self> {
+            use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            let job = Self::new()?;
+            job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS)?;
+            Ok(job)
+        }
+
         pub fn retention_candidate() -> io::Result<Self> {
             let mut bytes = [0u8; 20];
             getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
@@ -407,6 +415,7 @@ mod win_impl {
         fn set_limits(&self, flags: u32) -> io::Result<()> {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
             info.BasicLimitInformation.LimitFlags = flags;
+            info.BasicLimitInformation.ActiveProcessLimit = 1; // read only with JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             let ok = unsafe {
                 SetInformationJobObject(
                     self.handle,

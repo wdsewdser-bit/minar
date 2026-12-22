@@ -1338,6 +1338,48 @@ mod tests {
         pool.shutdown(TEST_WAIT).await;
     }
 
+    /// Signed out, agy opens a browser by itself through the rundll32 on PATH; in a turn the first
+    /// one it finds must be empty. This agy only asks `where`, it never runs it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_turn_gives_agy_no_way_to_open_a_browser() {
+        let fixture = RealGateways::new("browser");
+        std::fs::write(
+            fixture.root.join("agy.rs"),
+            r#"fn main() {
+                let found = std::process::Command::new("where").arg("rundll32").output().unwrap();
+                let exe = std::env::current_exe().unwrap();
+                std::fs::write(exe.with_file_name("found"), found.stdout).unwrap();
+            }"#,
+        )
+        .unwrap();
+        let built = harness_process::command("rustc")
+            .args(["--edition=2021", "agy.rs"])
+            .current_dir(&fixture.root)
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let pool = fixture.pool(|_, _| {});
+        let gateway = pool
+            .ensure_gateway(fixture.release("new", false), Some(free_port()))
+            .await
+            .unwrap();
+        let answer = reqwest::Client::new()
+            .post(format!(
+                "{}/v1beta/models/gemini-4-hydrogen-low:generateContent",
+                url(gateway.port)
+            ))
+            .body(r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#)
+            .send()
+            .await
+            .unwrap();
+        let answer = answer.text().await.unwrap();
+        let found = std::fs::read_to_string(fixture.root.join("found")).expect(&answer);
+        let first = std::fs::read(found.lines().next().unwrap()).unwrap();
+        assert_eq!(first.len(), 0, "{found}");
+        pool.shutdown(TEST_WAIT).await;
+    }
+
     /// The keeper outlives hot deploys: one started from 8c4c4eae launches the new entry point but
     /// names the forwarder port only as AGY_GW_UPSTREAM_PORT.
     #[cfg(windows)]

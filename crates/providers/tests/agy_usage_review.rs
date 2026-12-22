@@ -202,14 +202,54 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
     assert_reaped(&child).await;
 }
 
+/// 没登录的 AGY，每次被叫起来都想打开浏览器 / A signed-out AGY that tries to open a browser whenever it is started.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_signed_out_agy_says_so_and_cannot_open_a_browser() {
+    let dir = Dir::new();
+    let agy = dir.0.join("agy.cmd");
+    // 另起一个进程写标记，代表打开浏览器 / A second process writes the mark; it stands for the browser.
+    std::fs::write(&agy, "@echo off\r\necho %*>>\"%~dp0calls\"\r\ncmd /c echo opened^>\"%~dp0browser\"\r\necho Error: Please sign in to view account usage.>&2\r\nexit /b 1\r\n").unwrap();
+    let bridge = AgyBridge::new(AgyBridgeConfig {
+        agy_bin: Some(agy),
+        ..Default::default()
+    });
+    let error = bridge.query_usage().await.unwrap_err();
+    assert!(
+        !dir.0.join("browser").exists(),
+        "the quota probe opened a browser"
+    );
+    assert!(
+        matches!(error, ProviderError::AuthRequired { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("calls")).unwrap().trim(),
+        "usage --json"
+    );
+    bridge.shutdown(Duration::from_secs(1)).await;
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn each_account_reports_its_own_quota() {
     let dir = Dir::new();
     // 按登录目录给出不同余量；账号查询必须带隔离令牌存储 / Quota depends on the login directory; an account query needs isolated token storage.
-    std::fs::write(dir.0.join("agy.cjs"),"const fs=require('fs'),path=require('path');const d=(process.argv.find(a=>a.startsWith('--gemini_dir='))||'').slice(13);fs.appendFileSync(path.join(__dirname,'calls'),(d?path.basename(d):'default')+' ');if(!!d!==(process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE==='1'))process.exit(3);const left=d?+fs.readFileSync(path.join(d,'left'),'utf8'):0.1;console.log(JSON.stringify({command:{name:'usage',data:{groups:[{name:'Gemini Models',buckets:[{id:'gemini-5h',window:'5h',remaining_fraction:left}]}]}}}));").unwrap();
+    // 纯批处理：查额度时不许再起别的进程 / Plain batch: a quota probe may not start another process.
+    let fake = r#"@echo off
+set "login="
+set "left=0.1"
+set "name=default"
+for /f "tokens=1,* delims==" %%a in ("%~1") do if "%%a"=="--gemini_dir" set "login=%%b"
+if defined login if not "%AGY_CLI_FORCE_FILE_TOKEN_STORAGE%"=="1" exit /b 3
+if not defined login if defined AGY_CLI_FORCE_FILE_TOKEN_STORAGE exit /b 3
+if defined login set /p left=<"%login%\left"
+if defined login for %%d in ("%login%") do set "name=%%~nxd"
+<nul set /p "=%name% ">>"%~dp0calls"
+echo {"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":%left%}]}]}}}
+"#;
     let agy = dir.0.join("agy.cmd");
-    std::fs::write(&agy, "@node \"%~dp0agy.cjs\" %*\r\n").unwrap();
+    std::fs::write(&agy, fake.replace('\n', "\r\n")).unwrap();
     let account = |name: &str, left: &str| {
         let login = dir.0.join(name);
         std::fs::create_dir_all(&login).unwrap();
@@ -319,7 +359,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     #[derive(Default)]
     struct Counting {
         probes: AtomicUsize,
-        fail: std::sync::atomic::AtomicBool,
+        error: std::sync::Mutex<Option<ProviderError>>,
     }
     impl AgyCommandRunner for Counting {
         fn version(&self, _: &Path) -> Result<String, ProviderError> {
@@ -327,8 +367,8 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
         }
         fn usage(&self, _: &Path) -> Result<String, ProviderError> {
             self.probes.fetch_add(1, Ordering::SeqCst);
-            if self.fail.load(Ordering::SeqCst) {
-                return Err(ProviderError::Cancelled);
+            if let Some(error) = self.error.lock().unwrap().clone() {
+                return Err(error);
             }
             Ok(serde_json::json!({"command":{"name":"usage","data":{"groups":[]}}}).to_string())
         }
@@ -366,10 +406,20 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     bridge.query_usage().await.unwrap();
     assert_eq!(probes(), 22);
     // 4 失败半分钟后就重试，不等几分钟 / A failure is retried after half a minute, not after minutes.
-    runner.fail.store(true, Ordering::SeqCst);
+    *runner.error.lock().unwrap() = Some(ProviderError::Cancelled);
     bridge.refresh_usage_for(None);
     assert!(bridge.query_usage().await.is_err());
     tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(!bridge.cached_usage().refreshing);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(bridge.cached_usage().refreshing);
+    // 5 没登录不会自己变，等缓存到期再查 / Being signed out does not change by itself: wait for the cache to expire.
+    let message = "Please sign in".to_owned();
+    *runner.error.lock().unwrap() = Some(ProviderError::AuthRequired { message });
+    let _ = bridge.query_usage().await;
+    bridge.refresh_usage_for(None);
+    assert!(bridge.query_usage().await.is_err());
+    tokio::time::advance(Duration::from_secs(179)).await;
     assert!(!bridge.cached_usage().refreshing);
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(bridge.cached_usage().refreshing);

@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::config::HARNESS_MCP_SERVER_NAME;
-use super::protocol::tail_utf8_bytes;
+use super::protocol::{is_signed_out, tail_utf8_bytes};
 use super::resident_stream::{spawn_system_resident, SpawnedAgyResident};
 /// 进程树终止 / Kill process tree（共享实现在 harness-process）。
 pub use harness_process::kill_process_tree;
@@ -68,8 +68,28 @@ pub struct SpawnedAgyTurn {
     pub kill_fn: Box<dyn Fn(u32) + Send + Sync>,
 }
 
+/// 没登录的 AGY 会自己打开浏览器，靠的是 PATH 里的 rundll32。回合里没人要它登录，让它先找到一个空的。
+/// Signed out, AGY opens a browser by itself through the rundll32 on PATH. No one asked for a sign-in during a turn: it finds an empty one first.
+pub(super) fn without_browser() -> Option<(String, String)> {
+    if !cfg!(windows) { return None; }
+    let dir = std::env::temp_dir().join("minar-no-browser");
+    let shim = dir.join("rundll32.cmd");
+    if !shim.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&shim, "").ok()?;
+    }
+    let path = std::env::var("PATH").ok()?;
+    Some(("PATH".to_owned(), format!("{};{path}", dir.display())))
+}
+
 /// 拥有 Child 直到 wait 回收；取消后先杀树再回收输出 / Own Child until reaped; kill tree before joining pipe readers.
 pub fn run_usage_command(build: impl Fn() -> Command, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
+    run_command(build, cancel, timeout, false)
+}
+
+/// `alone`：系统不许它再起别的进程 / `alone`: the system refuses any other process it tries to start.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn run_command(build: impl Fn() -> Command, cancel: &CancellationToken, timeout: Duration, alone: bool) -> Result<String, ProviderError> {
     if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
     let command=|| {
         let mut cmd=build();cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -79,7 +99,7 @@ pub fn run_usage_command(build: impl Fn() -> Command, cancel: &CancellationToken
     };
     // 独立 Job 保证父进程先退出时也能回收持有管道的后代 / A dedicated job also kills descendants after the root exits.
     #[cfg(windows)]
-    let job=harness_tools::JobObject::new().map_err(|e|ProviderError::Transport {message:format!("usage job unavailable: {e}"),retryable:true})?;
+    let job=if alone {harness_tools::JobObject::single_process()} else {harness_tools::JobObject::new()}.map_err(|e|ProviderError::Transport {message:format!("usage job unavailable: {e}"),retryable:true})?;
     #[cfg(windows)]
     let spawned=harness_tools::spawn_in_job(&mut command(),&job);
     #[cfg(not(windows))]
@@ -143,15 +163,20 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
     }
 
     fn usage_for_account(&self, agy_bin: &Path, account_dir: Option<&Path>, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
-        run_usage_command(|| {
+        // 不能用 `--print=/usage`：没登录时它会打开浏览器等人登录，`usage` 只报错；再起进程也一律不许。
+        // Not `--print=/usage`: signed out, that opens a browser and waits for a sign-in, while `usage` only reports it; nor may it start any other process.
+        run_command(|| {
             let mut cmd=harness_process::command(agy_bin);
             // 与网关为该账号起回合时的隔离方式一致 / Isolated the way the gateway runs a turn of that account.
             if let Some(dir)=account_dir {
                 cmd.arg(format!("--gemini_dir={}", dir.display())).env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
             }
-            cmd.args(["--print=/usage", "--output-format", "json"]);
+            cmd.args(["usage", "--json"]);
             cmd
-        }, cancel, timeout)
+        }, cancel, timeout, true).map_err(|error| match error {
+            ProviderError::Transport { message, .. } if message.contains("sign in") => ProviderError::AuthRequired { message },
+            error => error,
+        })
     }
 
     fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError> {
@@ -222,6 +247,8 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&chunk[..n]);
+                            // 没登录：AGY 会等 60 秒，这里没人能登录 / Signed out: AGY would wait 60 seconds for a sign-in no one can give here.
+                            if is_signed_out(&String::from_utf8_lossy(&buf)) { kill_process_tree(pid); }
                             if buf.len() > MAX_STDERR_BUF {
                                 let drop_len = buf.len() - KEEP_STDERR_TAIL;
                                 buf.drain(..drop_len);

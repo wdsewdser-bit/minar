@@ -603,6 +603,61 @@ impl AgyCommandRunner for MockRunner {
     }
 }
 
+/// 没登录的 AGY 会自己打开浏览器，靠的是 PATH 里的 rundll32；回合里它先找到的必须是一个空的。这里只用 where 查，绝不运行它。
+/// Signed out, AGY opens a browser by itself through the rundll32 on PATH; in a turn the first one it finds must be empty. This only asks `where`, it never runs it.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_turn_gives_agy_no_way_to_open_a_browser() {
+    let tmp = TempDir::new("no-browser");
+    let runner = Arc::new(MockRunner::new());
+    let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+        agents_dir: Some(tmp.path.join("agents")),
+        auto_register_mcp: false,
+        ..AgyBridgeConfig::default()
+    }, runner.clone());
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![r#"{"event":"result","result":{"conversation_id":"conv-browser","status":"SUCCESS","response":"ok"}}"#.into()],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    let mut stream = bridge.run_turn("ses-browser", "run", "gemini-4-hydrogen-low",
+        tmp.path.to_string_lossy().as_ref(), vec![], "go", None, CancellationToken::new()).await.unwrap();
+    while let Some(event) = next_item(&mut stream).await { event.unwrap(); }
+    let env = runner.recorded_calls.lock().unwrap()[0].env.clone();
+    let path = env.into_iter().find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map_or_else(|| std::env::var("PATH").unwrap(), |(_, value)| value);
+    let found = harness_process::command("where").arg("rundll32").env("PATH", path).output().unwrap();
+    let found = String::from_utf8_lossy(&found.stdout).into_owned();
+    assert_eq!(std::fs::read(found.lines().next().unwrap()).unwrap().len(), 0, "{found}");
+}
+
+/// 浏览器不弹了，没登录就要马上说清楚，不能干等 AGY 的 60 秒。
+/// With no browser opening, being signed out must be reported at once, not after the 60 seconds AGY waits.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_signed_out_agy_fails_the_turn_at_once() {
+    let tmp = TempDir::new("signed-out");
+    let agy = tmp.path.join("agy.cmd");
+    std::fs::write(&agy, "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.6.2& exit /b 0)\r\necho Authentication required. Please visit the URL to log in:>&2\r\nping -n 60 127.0.0.1 >nul\r\n").unwrap();
+    let bridge = AgyBridge::new(AgyBridgeConfig {
+        agy_bin: Some(agy),
+        agents_dir: Some(tmp.path.join("agents")),
+        auto_register_mcp: false,
+        ..AgyBridgeConfig::default()
+    });
+    let mut stream = bridge.run_turn("ses-signed-out", "run", "gemini-4-hydrogen-low",
+        tmp.path.to_string_lossy().as_ref(), vec![], "go", None, CancellationToken::new()).await.unwrap();
+    let mut last = None;
+    let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(event) = next_item(&mut stream).await { last = Some(event); }
+    }).await;
+    assert!(ended.is_ok(), "still waiting for a sign-in");
+    assert!(matches!(last, Some(Err(ProviderError::AuthRequired { .. }))), "{last:?}");
+}
+
 #[tokio::test]
 async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
     let tmp = TempDir::new("mcp-catalog");
