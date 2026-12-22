@@ -16,9 +16,12 @@ use tokio_util::sync::CancellationToken;
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
+        // 并行测试可能取到同一时刻，先结束的会删掉别人的目录 / Parallel tests can read the same clock value; the first to finish would delete the others' directory.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
-            "agy-usage-review-{}-{}",
+            "agy-usage-review-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -197,6 +200,41 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
         assert!(parse_agy_usage_json(&raw).is_err());
     }
     assert_reaped(&child).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn each_account_reports_its_own_quota() {
+    let dir = Dir::new();
+    // 按登录目录给出不同余量；账号查询必须带隔离令牌存储 / Quota depends on the login directory; an account query needs isolated token storage.
+    std::fs::write(dir.0.join("agy.cjs"),"const fs=require('fs'),path=require('path');const d=(process.argv.find(a=>a.startsWith('--gemini_dir='))||'').slice(13);fs.appendFileSync(path.join(__dirname,'calls'),(d?path.basename(d):'default')+' ');if(!!d!==(process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE==='1'))process.exit(3);const left=d?+fs.readFileSync(path.join(d,'left'),'utf8'):0.1;console.log(JSON.stringify({command:{name:'usage',data:{groups:[{name:'Gemini Models',buckets:[{id:'gemini-5h',window:'5h',remaining_fraction:left}]}]}}}));").unwrap();
+    let agy = dir.0.join("agy.cmd");
+    std::fs::write(&agy, "@node \"%~dp0agy.cjs\" %*\r\n").unwrap();
+    let account = |name: &str, left: &str| {
+        let login = dir.0.join(name);
+        std::fs::create_dir_all(&login).unwrap();
+        std::fs::write(login.join("left"), left).unwrap();
+        login
+    };
+    let (a, b) = (account("acc-a", "0.8"), account("acc-b", "0.5"));
+    let bridge = AgyBridge::new(AgyBridgeConfig {
+        agy_bin: Some(agy),
+        ..Default::default()
+    });
+    let mut left = Vec::new();
+    for login in [None, Some(a.as_path()), Some(b.as_path())] {
+        let queried = bridge.query_usage_for(login).await.unwrap();
+        let cached = bridge.cached_usage_for(login);
+        assert!(!cached.stale && cached.snapshot.as_ref() == Some(&queried));
+        left.push(queried.gemini.five_hour.unwrap().remaining_fraction);
+    }
+    assert_eq!(left, [0.1, 0.8, 0.5]);
+    bridge.query_usage().await.unwrap();
+    // 每个登录只启动一次进程；关停后账号探针也不再启动 / One process per login; after shutdown no account probe starts either.
+    assert_eq!(std::fs::read_to_string(dir.0.join("calls")).unwrap(), "default acc-a acc-b ");
+    bridge.shutdown(Duration::from_secs(1)).await;
+    let late = bridge.query_usage_for(Some(&account("acc-c", "1"))).await;
+    assert!(matches!(late, Err(ProviderError::Cancelled)), "{late:?}");
 }
 
 #[tokio::test]

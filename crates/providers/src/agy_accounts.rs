@@ -147,6 +147,24 @@ impl Default for AgyAccountIndex {
     }
 }
 
+impl AgyAccountIndex {
+    /// Position of the account the next request would use. If none can serve it, the active one.
+    fn current(&self, now: i64) -> Option<usize> {
+        if self.accounts.is_empty() {
+            return None;
+        }
+        let active = self
+            .active
+            .as_deref()
+            .and_then(|k| self.accounts.iter().position(|a| a.key == k))
+            .unwrap_or(0);
+        if self.accounts[active].eligible(now) || !self.auto_rotate {
+            return Some(active);
+        }
+        Some(find_next_eligible_index(&self.accounts, active, now).unwrap_or(active))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedAgyAccount {
     pub key: String,
@@ -335,6 +353,40 @@ impl AgyAccountSession {
         let unknown = self.ensure_loaded().is_err();
         let guard = self.state.lock().unwrap();
         unknown || !guard.index.accounts.is_empty()
+    }
+
+    /// The account the next request would use, without switching to it. Its quota is
+    /// `AgyBridge::cached_usage_for(Some(&accounts.account_dir(&account.slot)))`. `Ok(None)` means
+    /// the default login of the machine, as for `select_account`.
+    pub fn current_account(&self) -> Result<Option<SelectedAgyAccount>, AgyAccountError> {
+        self.ensure_loaded()?;
+        let guard = self.state.lock().unwrap();
+        Ok(guard.index.current(now_ms()).map(|i| {
+            let acc = &guard.index.accounts[i];
+            SelectedAgyAccount {
+                key: acc.key.clone(),
+                slot: acc.slot.clone(),
+                email: acc.email.clone(),
+            }
+        }))
+    }
+
+    /// Whether another account takes over once the current one runs out.
+    pub fn can_rotate_to_another_account(&self) -> bool {
+        if self.ensure_loaded().is_err() {
+            return false;
+        }
+        let now = now_ms();
+        let index = &self.state.lock().unwrap().index;
+        index.auto_rotate
+            && index
+                .current(now)
+                .is_some_and(|i| find_next_eligible_index(&index.accounts, i, now).is_some())
+    }
+
+    /// The isolated login directory of an account.
+    pub fn account_dir(&self, slot: &str) -> PathBuf {
+        self.root.join(slot)
     }
 
     pub fn status(&self) -> Value {
@@ -1854,6 +1906,36 @@ mod tests {
     }
 
     #[test]
+    fn the_current_account_is_the_one_the_next_request_uses() {
+        let (root, session, key_a, key_b) = two_accounts("current");
+        let current = || session.current_account().unwrap().unwrap();
+        let limit = |key: &str| {
+            session.handle_rate_limit(key, Some(now_ms() + 3_600_000), "HTTP 429");
+        };
+        assert_eq!(current().key, key_a);
+        assert!(session.account_dir(&current().slot).is_dir());
+        assert!(session.can_rotate_to_another_account());
+
+        // Without rotation nobody takes over from A.
+        session.set_auto_rotate(false).unwrap();
+        limit(&key_a);
+        assert_eq!(current().key, key_a);
+        assert!(!session.can_rotate_to_another_account());
+
+        // With it B is next. Asking does not switch, the next request does.
+        session.set_auto_rotate(true).unwrap();
+        assert_eq!(current().key, key_b);
+        assert!(!session.can_rotate_to_another_account());
+        assert_eq!(session.status()["active"], key_a);
+        assert_eq!(session.select_account().unwrap(), Some(current()));
+
+        // Nobody left: the quota of the active account is the one that explains the failure.
+        limit(&key_b);
+        assert_eq!(current().key, key_b);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
         let (root, _, key_a, _) = two_accounts("unusable");
         let index = root.join("index.json");
@@ -1861,6 +1943,7 @@ mod tests {
         let assert_refused = |session: &AgyAccountSession| {
             // Ok(None) would send the request to the default login of the machine.
             assert!(session.select_account_at(20_000).is_err());
+            assert!(session.current_account().is_err());
             let status = session.status_at(20_000);
             let state = status["login_state"].as_str().unwrap();
             assert!(state.starts_with("failed:"), "{state}");

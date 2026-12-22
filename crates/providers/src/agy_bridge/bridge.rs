@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -71,6 +71,9 @@ pub struct AgyBridge {
     config: AgyBridgeConfig,
     runner: Arc<dyn AgyCommandRunner>,
     usage_probe: Arc<crate::agy_usage::UsageProbe>,
+    /// 按账号登录目录各有一个额度探针；`usage_probe` 是本机默认登录。
+    /// One quota probe per account login directory; `usage_probe` is the default login.
+    account_usage: Mutex<HashMap<PathBuf, Arc<crate::agy_usage::UsageProbe>>>,
     agy_version: Mutex<Option<String>>,
     mcp_checked: Mutex<bool>,
     concurrency: Arc<Semaphore>,
@@ -96,6 +99,7 @@ impl AgyBridge {
             runner,
             keepalive_launches:Default::default(),
             usage_probe,
+            account_usage: Default::default(),
             agy_version: Mutex::new(None),
             mcp_checked: Mutex::new(false),
             concurrency: Arc::new(Semaphore::new(permits)),
@@ -168,12 +172,27 @@ impl AgyBridge {
 
     /// 查询 `agy --print=/usage --output-format json` 并解析双桶配额。
     pub fn query_usage(&self) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
-        self.usage_probe.query()
+        self.query_usage_for(None)
+    }
+
+    /// 同上，但查指定账号（其登录目录）；`None` 为本机默认登录 / Same for the account logged in under `account_dir`; `None` is the default login.
+    pub fn query_usage_for(&self, account_dir: Option<&Path>) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
+        self.usage_probe_for(account_dir).query()
+    }
+
+    fn usage_probe_for(&self, account_dir: Option<&Path>) -> Arc<crate::agy_usage::UsageProbe> {
+        let Some(dir) = account_dir else { return Arc::clone(&self.usage_probe); };
+        let mut probes = self.account_usage.lock().expect("account_usage");
+        Arc::clone(probes.entry(dir.to_owned()).or_insert_with(|| self.usage_probe.for_account(dir)))
     }
 
     /// 只读缓存并触发单个后台刷新，不等待 CLI / Read cache and trigger one background refresh without awaiting CLI.
     pub fn cached_usage(&self) -> crate::agy_usage::UsageSnapshot {
-        self.usage_probe.snapshot()
+        self.cached_usage_for(None)
+    }
+
+    pub fn cached_usage_for(&self, account_dir: Option<&Path>) -> crate::agy_usage::UsageSnapshot {
+        self.usage_probe_for(account_dir).snapshot()
     }
 
     /// 模型容量不能从 usage 猜测 / Do not infer model capacity from token usage.
@@ -348,6 +367,10 @@ impl AgyBridge {
     /// Close every AGY turn and child process on service exit, bounded by `timeout`.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
         self.usage_probe.shutdown().await;
+        let account_usage: Vec<_> = self.account_usage.lock().expect("account_usage").values().cloned().collect();
+        for probe in account_usage {
+            probe.shutdown().await;
+        }
         let ctrls: Vec<ActiveTurnControl> = {
             let turns = self.active_turns.lock().expect("active_turns");
             turns.values().cloned().collect()

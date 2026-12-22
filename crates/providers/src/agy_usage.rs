@@ -5,7 +5,7 @@ use crate::{
 };
 use harness_types::ProviderError;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 type ProbeResult = Result<AgyQuotaSnapshot, ProviderError>;
+#[derive(Default)]
 struct State {
     result: Option<ProbeResult>,
     last_good: Option<AgyQuotaSnapshot>,
@@ -38,6 +39,8 @@ pub(crate) struct UsageProbe {
     ttl: Duration,
     bin: PathBuf,
     runner: Arc<dyn AgyCommandRunner>,
+    /// 单个账号的登录目录；`None` 为本机默认登录 / Login directory of one account; `None` is the default login of the machine.
+    account_dir: Option<PathBuf>,
 }
 impl UsageProbe {
     pub(crate) fn new(
@@ -47,19 +50,25 @@ impl UsageProbe {
         ttl: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State {
-                result: None,
-                last_good: None,
-                observed_at_ms: None,
-                attempted: None,
-                active: None,
-                stopped: false,
-            }),
+            state: Mutex::default(),
             cancel: CancellationToken::new(),
             timeout,
             ttl,
             bin,
             runner,
+            account_dir: None,
+        })
+    }
+    /// 同一探针换成某个账号的登录，本探针关停时一并停止 / The same probe for the login of one account; shutting this one down stops it too.
+    pub(crate) fn for_account(&self, account_dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            cancel: self.cancel.child_token(),
+            timeout: self.timeout,
+            ttl: self.ttl,
+            bin: self.bin.clone(),
+            runner: Arc::clone(&self.runner),
+            account_dir: Some(account_dir.to_owned()),
         })
     }
     fn request(self: &Arc<Self>) -> watch::Receiver<Option<ProbeResult>> {
@@ -67,7 +76,7 @@ impl UsageProbe {
         if let Some(rx) = &state.active {
             return rx.clone();
         }
-        if state.stopped {
+        if state.stopped || self.cancel.is_cancelled() {
             return watch::channel(Some(Err(ProviderError::Cancelled))).1;
         }
         if state.attempted.is_some_and(|t| t.elapsed() < self.ttl) {
@@ -80,7 +89,7 @@ impl UsageProbe {
         tokio::task::spawn_blocking(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 this.runner
-                    .usage_controlled(&this.bin, &this.cancel, this.timeout)
+                    .usage_for_account(&this.bin, this.account_dir.as_deref(), &this.cancel, this.timeout)
                     .and_then(|raw| parse_agy_usage_json(&raw))
             }))
             .unwrap_or_else(|_| {
