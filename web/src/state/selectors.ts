@@ -108,10 +108,16 @@ const backendNoticesCache = createWeakAppendCache<{
   out: string[];
 }>();
 
+/** 被服务重启或会话异常退出打断的回合：状态记的是 cancelled，但不是用户自己停的 / Runs cut short by a restart or a crashed session are stored as cancelled, though nobody stopped them. */
+export function wasInterrupted(reason: unknown): boolean {
+  return reason === "宿主重启中断，可重试" || reason === "会话意外中断，可重试";
+}
+
 export function eventNoticeMessage(event: DurableEvent): string | null {
   const data = event.data ?? {};
   if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return String(data.message ?? `Context handoff: ${data.level}`);
   if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
+  if (event.type === "context.bridge_auto_handoff_skipped") return data.message ? String(data.message) : null;
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return String(data.message ?? "Claude 回合内换窗未启用");
   if (event.type === "provider.warning") {
     if (
@@ -119,9 +125,10 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
       isRewindRecoveredWarning(data) ||
       isContextPrefixRebuildWarning(data)
     ) return null;
+    if (data.code === "TURN_PERSIST_SKIPPED") return `TURN_PERSIST_SKIPPED: ${String(data.message ?? "")}`;
     return String(data.message ?? data.code ?? "Provider warning");
   }
-  if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
+  if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || wasInterrupted(data.reason))) {
     return data.status === "failed" && (blockerSummary(data.reason) || safetyBlockReason(data.reason)) ? null : String(data.reason ?? "Backend request failed");
   }
   return null;

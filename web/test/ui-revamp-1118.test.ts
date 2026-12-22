@@ -181,6 +181,11 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
   assert.match(details, /只显示缓存状态/);
   assert.match(details, /查看全部额度/);
   assert.equal(quotaWindowLabel({ id: "five_hour" } as never), "5 小时");
+  // 只有 AGY 的读数能手动刷新，别家点了也没用 / Only the AGY reading can be probed on demand.
+  const withRefresh = (provider: string, bucket: string, refreshing = false) => visible(renderToString(() => QuotaDetails({ ...base, refreshing, onRefresh() {}, current: { provider_id: provider, provider_class: provider, quota_bucket_ids: [bucket], cache_only: false, selection_status: "valid" } })));
+  assert.match(withRefresh("agy", "agy:gemini"), /刷新额度/);
+  assert.match(withRefresh("agy", "agy:gemini", true), /正在读取/);
+  assert.doesNotMatch(withRefresh("claude-bridge", "claude:weekly"), /刷新额度/);
 });
 
 test("cache panel shows the observed probe, not its legacy flag", () => {

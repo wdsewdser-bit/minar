@@ -398,6 +398,46 @@ test("useUsagePolling computes contextUsage and promptCacheState from activeSess
   );
 });
 
+test("refreshing the quota asks for a new reading once and stays busy until it arrives", async () => {
+  const { createRoot } = solidReactive;
+  const calls: Array<Record<string, unknown>> = [];
+  const replies = [{ refreshing: true }, { refreshing: false }];
+  await withStubDocument(() =>
+    createRoot(async (dispose: () => void) => {
+      try {
+        const { state, dispatch } = createAppStore();
+        const client = new HarnessRpcClient({ url: "ws://127.0.0.1:8787/rpc" });
+        (client as unknown as { call: (method: string, params: Record<string, unknown>) => Promise<unknown> }).call = async (method, params) => {
+          assert.equal(method, "usage.get");
+          calls.push(params);
+          return replies[calls.length - 1] ?? {};
+        };
+        const usage = useUsagePolling({
+          client,
+          safeRpc: createSafeRpc(dispatch),
+          state,
+          dispatch,
+          ready: () => true,
+          running: () => false,
+          activeSession: () => null,
+          activeEvents: () => [],
+          currentTarget: () => ({ provider_id: "agy", model_id: "gemini", default_thinking: "off" }),
+        });
+        const asked = usage.refreshQuota();
+        assert.equal(usage.quotaRefreshing(), true);
+        await asked;
+        assert.equal(calls[0].refresh, true);
+        assert.equal(usage.quotaRefreshing(), true, "the server is still probing");
+        await usage.fetchUsageOnce();
+        assert.equal(calls[1].refresh, undefined, "automatic polls keep using the cache");
+        assert.equal(usage.quotaRefreshing(), false);
+      } finally {
+        dispose();
+      }
+    }),
+  );
+});
+
 test("App.tsx orders useSessionCrud before useUsagePolling with no circular contextUsage opt", () => {
   const src = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const sessionCrudIdx = src.indexOf("const sessionCrud = useSessionCrud(");

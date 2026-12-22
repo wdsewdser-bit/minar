@@ -833,7 +833,8 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .approval-kind::before { content: "· "; color: var(--attn); }
 .approval-timer, .approval-count { flex: none; font-size: var(--fs-xs); color: var(--sub); }
 .approval-what { margin-top: var(--s2); font-size: var(--fs-sm); color: var(--text); min-width: 0; }
-.approval-preview { max-height: 160px; margin: var(--s2) 0 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+/* 要看清改动才好批准：预览占满审批区，按钮始终露在外面 / Reading the change comes first: the preview fills the card and the buttons stay in view. */
+.approval-preview { max-height: max(160px, calc(42vh - 140px)); margin: var(--s2) 0 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 .approval-actions { display: flex; gap: var(--s2); flex-wrap: wrap; margin-top: 10px; }
 
 /* 设备与配对 */
@@ -942,9 +943,10 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .dialog-actions .btn-primary, .dialog-actions .btn-secondary, .dialog-actions .btn-danger { min-height: 44px; }
   .approval-actions button { min-height: 44px; flex: 1; }
   .approvals { max-height: 180px; } /* 手机上最多露出一张完整审批卡，其余在审批区内滚动，保证消息区仍过半屏 */
+  .approvals:has(.approval-preview) { max-height: 40dvh; } /* 有改动要看时例外 / Taller when there is a change to read. */
   .approval { padding: var(--s2) 10px; }
   .approval-what { margin: 2px 0; }
-  .approval-preview { max-height: 64px; margin: 4px 0; padding: 6px 10px; }
+  .approval-preview { max-height: max(64px, calc(40dvh - 118px)); margin: 4px 0; padding: 6px 10px; }
   .pair-grid { flex-direction: column; }
   /* 手机上所有可输入控件至少 16px，iOS 不再放大页面 / No iOS focus zoom on phones. */
   input:not([type="checkbox"]):not([type="radio"]), select, textarea { font-size: 16px; }

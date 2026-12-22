@@ -1020,6 +1020,8 @@ export function App() {
       cacheEvents: activeEvents(),
       turnRunning: running(),
       connection: state().connection.status,
+      onRefresh: () => void usage.refreshQuota(),
+      refreshing: usage.quotaRefreshing(),
       deviceId: state().connection.device?.id,
     };
   });

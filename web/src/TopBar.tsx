@@ -29,6 +29,9 @@ export interface QuotaProps {
   chatGptFast?: boolean;
   /** usage.get 的当前供应商归属；缺省时（旧后端）按全部额度显示 / Current provider attribution from usage.get. */
   current?: CurrentProvider | null;
+  /** 马上重新读取额度；只有 AGY 需要，别家本来就跟着用量更新 / Read the quota again now. Only AGY needs it; the others update as they are used. */
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
 const CLASS_LABELS: Record<string, string> = { "claude-bridge": "Claude 订阅", gpt: "GPT 订阅", agy: "AGY", custom_api: "自定义 API" };
@@ -77,6 +80,9 @@ export function QuotaDetails(props: QuotaProps) {
             <div class="pop-h">当前供应商 · {cur().provider_id}<Show when={cur().selection_status === "provider_deleted"}> · 已失效</Show></div>
             <Show when={!cur().cache_only} fallback={<div class="kv"><small class="muted">{CLASS_LABELS[cur().provider_class] ?? "自定义 API"}不提供订阅额度，只显示缓存状态</small></div>}>
               <For each={ids() ?? []} fallback={<div class="kv"><small class="muted">尚未取得 {CLASS_LABELS[cur().provider_class] ?? cur().provider_id} 额度</small></div>}>{(id) => <BucketRows id={id} qb={props.buckets[id]} />}</For>
+            </Show>
+            <Show when={props.onRefresh && cur().provider_class === "agy"}>
+              <div class="kv"><button type="button" class="btn-link" disabled={props.refreshing} onClick={() => props.onRefresh!()}>{props.refreshing ? "正在读取…" : "刷新额度"}</button></div>
             </Show>
             <Show when={others().length > 0}>
               <details class="quota-all">

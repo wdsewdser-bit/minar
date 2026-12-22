@@ -319,7 +319,8 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       const list = st.noticesByAnchor.get(noticeAnchor);
       if (!list) st.noticesByAnchor.set(noticeAnchor, [notice]);
       else if (!list.includes(notice)) list.push(notice);
-      const bucket = e.type === "run.finished" ? st.tailNoticesByAnchor : st.leadingNoticesByAnchor;
+      const afterReply = e.type === "run.finished" || e.type === "context.bridge_auto_handoff_skipped" || d.code === "TURN_PERSIST_SKIPPED";
+      const bucket = afterReply ? st.tailNoticesByAnchor : st.leadingNoticesByAnchor;
       const bucketList = bucket.get(noticeAnchor);
       if (!bucketList) bucket.set(noticeAnchor, [notice]);
       else if (!bucketList.includes(notice)) bucketList.push(notice);

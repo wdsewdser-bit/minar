@@ -49,6 +49,8 @@ export function useUsagePolling(opts: {
   currentTarget: () => TierBindingTarget;
 }) {
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
+  /** 点了“刷新额度”，新读数还没回来 / A manual quota refresh is waiting for its new reading. */
+  const [quotaRefreshing, setQuotaRefreshing] = createSignal(false);
   const [cacheKeepalive, setCacheKeepalive] = createSignal<CacheKeepaliveStatus | null>(null);
   const [serverCacheMeta, setServerCacheMeta] = createSignal<ServerCacheMeta>(EMPTY_CACHE_META);
   const [currentProvider, setCurrentProvider] = createSignal<CurrentProvider | null>(null);
@@ -68,7 +70,8 @@ export function useUsagePolling(opts: {
     });
   };
 
-  const applyUsage = (res: Partial<UsageResult>) => {
+  const applyUsage = (res: Partial<UsageResult> & { refreshing?: boolean }) => {
+    if (!res.refreshing) setQuotaRefreshing(false);
     const ka = res.cache_keepalive ?? null;
     setCacheKeepalive(ka);
     setServerCacheMeta({
@@ -109,12 +112,12 @@ export function useUsagePolling(opts: {
     }
   };
 
-  const fetchUsageOnce = async (connection = opts.client.initResult) => {
+  const fetchUsageOnce = async (connection = opts.client.initResult, refresh = false) => {
     const usageSession = opts.state().activeSessionId;
     const res = await opts.client.call<Partial<UsageResult> & {
       quota_buckets?: QuotaBucketStatus[];
       refreshing?: boolean;
-    }>("usage.get", { session_id: usageSession ?? undefined });
+    }>("usage.get", { session_id: usageSession ?? undefined, ...(refresh ? { refresh: true } : {}) });
     if (connection !== opts.client.initResult || usageSession !== opts.state().activeSessionId) return;
     if (res?.refreshing || res?.turn_quota?.pending) setUsageRefreshPending(true);
     if (res) {
@@ -134,6 +137,13 @@ export function useUsagePolling(opts: {
         observedAtMs: Date.now(),
       });
     }
+  };
+
+  /** 额度读数平时最多缓存 3 分钟，这里要服务端马上重新读 / Quota readings are cached for up to 3 minutes; this asks for a new one now. */
+  const refreshQuota = async () => {
+    setQuotaRefreshing(true);
+    const res = await opts.safeRpc(() => fetchUsageOnce(opts.client.initResult, true));
+    if (!res.ok) setQuotaRefreshing(false);
   };
 
   const hasSystemHealth = createMemo(() =>
@@ -317,6 +327,8 @@ export function useUsagePolling(opts: {
     pollSystemHealth,
     applyUsage,
     fetchUsageOnce,
+    quotaRefreshing,
+    refreshQuota,
     noteStreamActivity,
     remainingCacheMs,
     promptCacheState,

@@ -1,3 +1,4 @@
+import { wasInterrupted } from "./state/selectors.ts";
 import type { DurableEvent } from "./types.ts";
 
 export type AwayEventKind = "completed" | "failed" | "permission";
@@ -30,7 +31,7 @@ function truncateText(text: string, maxLen: number): string {
 /**
  * 从会话事件流识别“离开模式”需要关注的结果事件：
  * - 回合完成（run.finished 且非 cancelled）
- * - 回合出错/中断（run.finished 且 status 为 failed/uncertain/error 或宿主重启中断）
+ * - 回合出错/中断（run.finished 且 status 为 failed/uncertain/error，或被服务重启、会话异常退出打断）
  * - 需要用户确认权限（permission.requested）
  */
 export function classifyAwayEvent(
@@ -42,13 +43,14 @@ export function classifyAwayEvent(
   if (event.type === "run.finished") {
     const status = String(event.data?.status ?? "");
     const reason = typeof event.data?.reason === "string" ? event.data.reason.trim() : "";
-    if (status === "cancelled") return null;
+    const interrupted = wasInterrupted(reason);
+    if (status === "cancelled" && !interrupted) return null;
 
     if (
       status === "failed" ||
       status === "uncertain" ||
       status === "error" ||
-      reason === "宿主重启中断，可重试"
+      interrupted
     ) {
       const detail =
         reason && reason !== status && reason !== "failed"
