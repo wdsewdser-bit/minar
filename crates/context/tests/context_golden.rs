@@ -1490,6 +1490,41 @@ fn regression_rewind_squash_post_boundary_tool_pairing() {
 }
 
 #[test]
+fn everything_the_user_said_during_a_task_survives_its_squash() {
+    let user = |seq, text: &str| make_user_msg(seq, vec![Block::Text { text: text.to_string() }]);
+    let assistant = |seq, text: &str| make_assistant_msg(seq, vec![Block::Text { text: text.to_string() }], true);
+    match assemble_rewind_squash(&RewindSquashInput {
+        features: HarnessFeatures::ultra_saver(),
+        capabilities: RequestCapabilities::native_api(300),
+        tx_start_checkpoint_id: Some(CheckpointId("ckpt_1".to_string())),
+        tx_start_through_seq: 1,
+        tx_start_native_ref: None,
+        from_seq: 2,
+        through_seq: 6,
+        has_applied_file_writes: true,
+        explicit_squash_requested: false,
+        preflight_status: PreflightGateStatus::NotRun,
+        rationales: vec![],
+        file_diffs: vec![],
+        window_messages: vec![
+            user(1, "修登录页"),
+            assistant(2, "先看代码"),
+            user(3, "不要动数据库"),
+            assistant(4, "改好了一半"),
+            user(5, "顺便改下标题"),
+            assistant(6, "都改好了"),
+        ],
+    }) {
+        SquashOutcome::Executed { rewound_messages, .. } => {
+            let said: Vec<u64> = rewound_messages.iter().filter(|m| m.is_real_user_input()).map(|m| m.seq).collect();
+            assert_eq!(said, [1, 3, 5]);
+            assert!(!rewound_messages.iter().any(|m| matches!(m.seq, 2 | 4)), "the steps in between are still folded");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
+#[test]
 fn regression_note_parser_stray_backtick_parity_recompute() {
     // 复审示例：note 体内含孤立反引号，闭合后必须重算后缀代码掩码，否则第二条被吞且行内代码里的假笔记被误提
     let input = concat!(

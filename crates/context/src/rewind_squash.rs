@@ -117,7 +117,7 @@ pub enum SquashOutcome {
 /// 边界与安全规则：
 /// 1. 仅折叠 `(effective_cut_seq, through_seq]` 区间，`seq > through_seq` 的消息原样保留；
 /// 2. 边界处严格校验 `ToolUse` / `ToolResult` `call_id` 配对，若被切断则自动前移边界至配对完整处；
-/// 3. 区间内 `is_pinned == true` 的消息与最后一轮 `Role::User` 输入必须保留；
+/// 3. 区间内 `is_pinned == true` 的消息、用户说过的每句话与最后一条 `Role::User` 输入必须保留；
 /// 4. 被折叠消息中的 `extracted_notes`（尤其 todo/active/blocked）完整汇入 `SystemSquash`。
 pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     if !input.features.enable_rewind_squash {
@@ -208,11 +208,11 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         !is_in_prefix(m) && !is_in_suffix(m)
     };
 
-    // 5. 确定区间内必须保留的消息（Pin 永驻消息、最后一轮用户输入、以及与保留消息配对的工具消息）
-    // 5. Preserve pinned messages, last user message in interval, and call_id pairing partners.
+    // 5. 确定区间内必须保留的消息（Pin 永驻消息、用户说过的每句话、最后一条 Role::User、以及与保留消息配对的工具消息）
+    // 5. Preserve pinned messages, everything the user said, the last user-role message, and call_id pairing partners.
     let mut keep_flags: Vec<bool> = normalized_msgs
         .iter()
-        .map(|m| is_in_prefix(m) || is_in_suffix(m) || m.is_pinned)
+        .map(|m| is_in_prefix(m) || is_in_suffix(m) || m.is_pinned || m.is_real_user_input())
         .collect();
 
     if let Some(last_user_idx) = normalized_msgs
