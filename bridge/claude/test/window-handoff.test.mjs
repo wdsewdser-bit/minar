@@ -113,7 +113,7 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 
 
 const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed: resumedOpt = false, safety = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, inputPrompt, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed: resumedOpt = false, safety = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, inputPrompt, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText, declined } = {}) {
   const resumed = resumedOpt || safety;
   const calls = [], ops = [], events = [];
   const teamOps = [], candidatePrompts = [], ordinaryPrompts = [];
@@ -144,7 +144,8 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       res.end(JSON.stringify({ error: 'stale candidate' }));
       return;
     }
-    const data = ledgerRejected && args.op === 'prepare' ? { switch: false, ledger_rejected: ledgerRejected }
+    const data = declined && ['prepare_safety', 'prepare_auto'].includes(args.op) ? declined
+      : ledgerRejected && args.op === 'prepare' ? { switch: false, ledger_rejected: ledgerRejected }
       : switchRejected && args.op === 'prepare' ? { switch: false, switch_rejected: switchRejected }
       : exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
       : args.op === 'prepare' || args.op === 'prepare_auto' || args.op === 'prepare_resume' || args.op === 'prepare_safety' ? {
@@ -222,6 +223,10 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
         endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumedOpt, safety_switch: safety, resume_input_tokens: resumeInputTokens,
       } } : {}) });
+    if (declined) {
+      const error = await turn.completion.then(() => null, err => err);
+      return { calls, ops, events, error };
+    }
     if (automatic && failCandidate) {
       await assert.rejects(turn.completion, { code: 'AUTO_HANDOFF_FAILED' });
       return { calls, ops, events };
@@ -352,6 +357,26 @@ test('a safety block switches to a fresh window before the first request and nev
   assert.deepEqual(ops.map(op => op.op), ['enabled', 'prepare_safety', 'commit', 'observe', 'complete']);
   assert.equal(ops[1].native, 'old-native');
   assert.equal(summary.session_id, 'new-native');
+});
+
+test('a declined safety or automatic switch reports why instead of a bare failure', async () => {
+  const reason = 'unsettled job(s) still active: job-bash-01a29429-4295-7000-8000-000000000429 (foreground/non-durable)';
+  for (const [mode, code] of [[{ safety: true }, 'SAFETY_HANDOFF_UNAVAILABLE'], [{ automatic: true }, 'AUTO_HANDOFF_SKIPPED']]) {
+    const { calls, events, error } = await exercise({ ...mode, declined: { switch: false, reason } });
+    assert.equal(calls.length, 0, 'the old window must not be resumed');
+    assert.equal(error.code, code);
+    const { data } = events.find(e => e.event === 'error');
+    assert.equal(data.code, code);
+    assert.equal(data.details.reason, reason);
+    assert.match(data.message, /Reason: unsettled job\(s\) still active: job-bash \(foreground\/non-durable\)\./);
+    // classify_claude_error reads any "429" as a rate limit; a job id must not park the run on a quota wait.
+    assert.doesNotMatch(data.message, /429/);
+  }
+  // Hosts older than the reason field answer only {switch:false}.
+  const { events } = await exercise({ safety: true, declined: { switch: false } });
+  const { data } = events.find(e => e.event === 'error');
+  assert.match(data.message, /Reason: not reported by the Harness\./);
+  assert.equal('reason' in data.details, false);
 });
 
 test('a failed safety-switch candidate never falls back to the safety-blocked old window', async () => {

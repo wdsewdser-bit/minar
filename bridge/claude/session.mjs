@@ -94,7 +94,7 @@ export class InvalidStateTransitionError extends Error {
 }
 
 import { teamUpdates } from "./team-updates.mjs";
-import { addUsage, handoffPrompt, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
+import { addUsage, declineReason, handoffPrompt, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
 
 export class BridgeError extends Error {
   constructor(code, message, details = {}) {
@@ -103,6 +103,14 @@ export class BridgeError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+// Rust 按错误文字分类，任何 “429” 都会被当成限额；作业 UUID 可能含 429，所以完整原因只放 details。
+// The host classifies this text and reads any "429" as a rate limit, so random job ids stay in details only.
+function declinedSwitch(code, message, plan) {
+  const reason = declineReason(plan);
+  const shown = reason?.replace(/-?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, '') ?? 'not reported by the Harness';
+  return new BridgeError(code, `${message} Reason: ${shown}.`, { reason });
 }
 
 export const LEAN_ENV = Object.freeze({
@@ -116,6 +124,9 @@ export const LEAN_ENV = Object.freeze({
   // 子代理等长调用期间没有进度通知，CLI 默认静默 30 分钟就中止；超时由 Harness 自己管理（0 = 关闭）。
   // Long calls such as subagents send no progress, so the CLI would abort after 30 silent minutes; Harness owns timeouts (0 disables).
   CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: '0',
+  // 继承来的 MCP_TOOL_TIMEOUT 是每次调用的硬上限，报进度也不会延长；固定成和 MCP 垫片的兜底时限一样。
+  // An inherited MCP_TOOL_TIMEOUT is a hard cap per call that progress never extends; pin it to the MCP adapter's backstop.
+  MCP_TOOL_TIMEOUT: '86400000',
 });
 
 export const LEAN_SDK_BASELINE = Object.freeze({
@@ -190,6 +201,10 @@ export function buildDefaultCapabilities(overrides = {}) {
     ...overrides,
   };
 }
+
+// 真实回合和恢复的保活分叉只能从这里取附加环境：少一个变量，前缀指纹就对不上，保活全部失败。
+// Real turns and restored keepalive forks take their extra env only from here; one missing name breaks the prefix fingerprint.
+const queryEnv = (base, extra, windowControl) => ({ ...base, ...extra, ...(windowControl && { DISABLE_AUTO_COMPACT: '1' }) });
 
 export function buildSdkOptions(overrides = {}) {
   const {
@@ -1069,19 +1084,19 @@ export class ClaudeBridgeSession {
     const systemPrompt = recoverSystem(shape, recipe.system_digest);
     const tools = recoverCatalog(shape, recipe.servers);
     const allowedTools = [...LEAN_SDK_BASELINE.allowedTools, ...recipe.servers.filter(s => s.name !== 'harness').map(s => 'mcp__' + s.name + '__*')];
-    const options = buildSdkOptions({ cwd: this.cwd, model: recipe.model, systemPrompt, allowedTools,
+    // The stored recipe does not say whether the turn had a window controller, so try both real-turn forms.
+    const candidates = [true, false].map(windowControl => buildSdkOptions({ cwd: this.cwd, model: recipe.model, systemPrompt, allowedTools,
       effort: recipe.effort, maxThinkingTokens: recipe.max_thinking_tokens, channel: this.channel,
       pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
-      env: { ...this.env, ...(recipe.ttl && { CLAUDE_CODE_PROMPT_CACHE_TTL: recipe.ttl }) } });
+      env: queryEnv(this.env, recipe.ttl && { CLAUDE_CODE_PROMPT_CACHE_TTL: recipe.ttl }, windowControl) }));
     if (fingerprint !== recipe.transcript_digest) {
       throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude native transcript changed');
     }
     if (recipe.servers.length && mcpScriptDigest(mcp_script) !== recipe.mcp_digest) {
       throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude MCP shim changed');
     }
-    if (cacheOptionFingerprint(options, this.channel, this.selfcheck) !== recipe.options_digest) {
-      throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude SDK configuration changed');
-    }
+    const options = candidates.find(o => cacheOptionFingerprint(o, this.channel, this.selfcheck) === recipe.options_digest);
+    if (!options) throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude SDK configuration changed');
     this.#lastSdkOptions = options;
     this.#restoredCache = { tools, servers: recipe.servers, script: mcp_script };
     return { restored: true };
@@ -1409,7 +1424,8 @@ export class ClaudeBridgeSession {
           code: err.code || 'TURN_EXECUTION_FAILED',
           message: err.message,
           fatal: true,
-          details: { turn_id: turnParams.turnId, saw_tool_use: Boolean(this.activeTurn?.sawToolUse) },
+          details: { turn_id: turnParams.turnId, saw_tool_use: Boolean(this.activeTurn?.sawToolUse),
+            ...(err.details?.reason && { reason: err.details.reason }) },
         });
         this.#rejectIdleWaiters(err);
       }
@@ -1449,7 +1465,7 @@ export class ClaudeBridgeSession {
     if (p.contextHandoff.after_turn && active()) {
       const plan = await window.call('prepare_auto');
       if (!active()) return;
-      if (!plan.switch) throw new BridgeError('AUTO_HANDOFF_SKIPPED', 'Automatic context handoff is no longer safe; the old window was not resumed.');
+      if (!plan.switch) throw declinedSwitch('AUTO_HANDOFF_SKIPPED', 'Automatic context handoff is no longer safe; the old window was not resumed.', plan);
       candidate = { ...plan, automatic: true };
       this.activeTurn.windowTransition = true;
       next = fresh(candidate);
@@ -1458,7 +1474,7 @@ export class ClaudeBridgeSession {
       // Never fall back to the old window: a failed switch must surface as an error.
       const plan = await window.call('prepare_safety', { native: p.sessionId });
       if (!active()) return;
-      if (!plan.switch) throw new BridgeError('SAFETY_HANDOFF_UNAVAILABLE', 'Could not open a new window after a safety block; the old window was not resumed.');
+      if (!plan.switch) throw declinedSwitch('SAFETY_HANDOFF_UNAVAILABLE', 'Could not open a new window after a safety block; the old window was not resumed.', plan);
       candidate = { ...plan, safety: true };
       this.activeTurn.windowTransition = true;
       next = fresh(candidate);
@@ -1732,7 +1748,7 @@ export class ClaudeBridgeSession {
       resumeDropsTurn: p.resumeDropsTurn,
       pathToClaudeCodeExecutable: resolvedCli,
       allowedTools: p.allowedTools,
-      env: { ...this.env, ...(p.env || {}), ...(control && { DISABLE_AUTO_COMPACT: "1" }) },
+      env: queryEnv(this.env, p.env, control),
       channel: this.channel,
       abortController,
       ...(!interactive ? { hooks: { ...hooks, PostToolBatch: [{ ...windowBatch, hooks: [batchHook] }] } } : {}),

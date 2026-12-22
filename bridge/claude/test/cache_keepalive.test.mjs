@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,4 +101,54 @@ test('completed SDK recipe restores across bridge instances with rotated list-on
     assert.equal((await b.cacheKeepalive()).usage.cache_read_input_tokens,2048);
     assert.equal(probes,1);
   } finally { await a.stop();await b.stop();old.close();await rm(cwd,{recursive:true,force:true}); }
+});
+
+// CacheRecipe in crates/providers/src/claude_bridge/session.rs stores only these fields;
+// anything else the bridge returns is gone before a restore.
+const RECIPE_FIELDS = ['model', 'effort', 'max_thinking_tokens', 'ttl', 'servers', 'system_digest', 'options_digest', 'mcp_digest', 'transcript_digest'];
+const PREFIX_OPTIONS = ['cwd', 'model', 'systemPrompt', 'effort', 'maxThinkingTokens', 'tools', 'skills', 'settingSources',
+  'strictMcpConfig', 'permissionMode', 'allowedTools', 'includePartialMessages', 'extraArgs', 'pathToClaudeCodeExecutable'];
+
+for (const windowControl of [true, false]) test(`a baseline captured ${windowControl ? 'with' : 'without'} window control restores to the same fingerprint and fork options`, async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'keeper-control-'));
+  const transcript_path = join(cwd, 'native.jsonl');
+  const mcp_script = fileURLToPath(new URL('../../mcp/harness-tools.mjs', import.meta.url));
+  const system_prompt = 'stable system prompt', model = 'claude-haiku-5-5';
+  const tool = { name: 'fixture', description: 'stable tool', inputSchema: { type: 'object', properties: {} } };
+  const shape = { system: [{ type: 'text', text: system_prompt }],
+    tools: [{ name: 'mcp__harness__' + tool.name, description: tool.description, input_schema: tool.inputSchema }] };
+  await writeFile(transcript_path, [{ type: 'api-request-shape', sessionId: sid, shapeHash: 'shape', shape },
+    { type: 'api-request', sessionId: sid, shapeHash: 'shape', params: { model } },
+    { type: 'assistant', sessionId: sid, uuid: 'a1' }].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const windowHost = http.createServer((req, res) => { req.resume(); res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}'); });
+  await new Promise(resolve => windowHost.listen(0, '127.0.0.1', resolve));
+  const old = await openCacheCatalog([tool], [{ name: 'harness', always_load: true }], mcp_script);
+  const calls = [];
+  const sdkQuery = ({ options }) => { calls.push(options); return (async function* () { yield* messages(); })(); };
+  const live = new ClaudeBridgeSession({ selfCheckFn: check, sdkQuery });
+  const restored = new ClaudeBridgeSession({ selfCheckFn: check, sdkQuery });
+  try {
+    await live.initialize({ cwd, model, system_prompt, mcp_servers: old.mcpServers });
+    await (await live.sendTurn({ prompt: 'real', effort: 'high', max_thinking_tokens: 1024, env: { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' },
+      ...(windowControl && { context_handoff: { endpoint: 'http://127.0.0.1:' + windowHost.address().port, nonce: 'private', catalog_id: 'sdk' } }) })).completion;
+    const baseline = await live.cacheBaseline({ transcript_path });
+    const recipe = JSON.parse(JSON.stringify(Object.fromEntries(RECIPE_FIELDS.map(key => [key, baseline[key]]))));
+    await live.stop();
+    await restored.initialize({ cwd, model, session_id: sid });
+    // A baseline from another configuration is dropped without leaving a half-restored bridge.
+    await assert.rejects(restored.restoreCacheBaseline({ transcript_path, recipe: { ...recipe, options_digest: 'other' }, mcp_script }), { code: 'KEEPALIVE_PREFIX_CHANGED' });
+    await assert.rejects(restored.cacheKeepalive(), { code: 'KEEPALIVE_NO_BASELINE' });
+    assert.deepEqual(await restored.restoreCacheBaseline({ transcript_path, recipe, mcp_script }), { restored: true });
+    assert.equal((await restored.cacheKeepalive()).usage.cache_read_input_tokens, 2048);
+    const [real, fork] = calls;
+    assert.equal(calls.length, 2);
+    assert.equal(real.env.DISABLE_AUTO_COMPACT, windowControl ? '1' : process.env.DISABLE_AUTO_COMPACT);
+    for (const key of PREFIX_OPTIONS) assert.deepEqual(fork[key], real[key], key);
+    const { CLAUDE_CODE_MAX_OUTPUT_TOKENS: _cap, ...forkEnv } = fork.env;
+    assert.deepEqual(forkEnv, real.env);
+  } finally {
+    await live.stop(); await restored.stop(); old.close();
+    windowHost.closeAllConnections(); windowHost.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
 });

@@ -51,6 +51,11 @@ function fixture(t, scenario, options={}) {
         const result={type:'user',uuid:'result',sessionId:sid,message:{role:'user',content:[{type:'tool_result',tool_use_id:'tool',content:'ran'}]}};
         const text=(s,extra)=>row('text',[{type:'text',text:s}],extra);
         append(row('thinking',[{type:'thinking',thinking:'brief'}]));
+        if (scenario==='slow-tool') {
+          append(row('tool',[tool()]));
+          setTimeout(()=>{append(result,text('DONE',{id:'request-2'}));event('stop',{text_hash:stopTextHash('DONE')});},400);
+          continue;
+        }
         let expected='OK';
         if (scenario==='late') {
           const line=JSON.stringify(text('OK'));
@@ -110,6 +115,8 @@ test('spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
   assert.equal((await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()).rate_limits.five_hour.utilization,12);
   assert.deepEqual(f.inputs,[{type:'input',text:'hello',paste:true},{type:'kill'}]);
   const {args,env,settings,mcp}=f.calls[0];
+  // The startup sweep finds a crashed bridge's token directory by this pid.
+  assert.match(path.basename(path.dirname(args[args.indexOf('--mcp-config')+1])),new RegExp('^harness-claude-pty-'+process.pid+'-'));
   for(const key of ['-p','--input-format','--output-format']) assert.ok(!args.includes(key),key);
   assert.equal(args[args.indexOf('--tools')+1],'');
   assert.equal(args[args.indexOf('--allowedTools')+1],'mcp__harness__*');
@@ -185,6 +192,14 @@ test('accepts the server extended-length cwd on Windows', { skip: process.platfo
   const frames = [];
   for await (const frame of f.query({prompt:'hello',options:{...f.options,cwd:path.toNamespacedPath(f.cwd)}})) frames.push(frame);
   assert.equal(frames.at(-1)?.subtype, 'success');
+});
+
+test('the turn watchdog pauses while a tool runs and still ends a silent turn', async t => {
+  const f=fixture(t,'slow-tool',{turnMs:100});
+  const frames=await collect(f.query({prompt:'hello',options:f.options}));
+  assert.equal(frames.at(-1).result,'DONE');
+  const silent=fixture(t,'interrupt',{turnMs:100});
+  await assert.rejects(collect(silent.query({prompt:'hello',options:silent.options})),{code:'PTY_TURN_TIMEOUT'});
 });
 
 test('passes Harness MCP servers through and relays tool frames', async t => {

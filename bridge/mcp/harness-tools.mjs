@@ -10,8 +10,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_CATALOG_TIMEOUT_MS = 3_000;
-export const DEFAULT_CALL_TIMEOUT_MS = 600_000;
+// 只是兜底：工具时限由服务端管，等子代理最长 3600 秒，同步子代理没有上限；断线、取消、关闭都会立刻中止请求。
+// Backstop only. The server owns tool limits: a child wait may take 3600 s and a synchronous child has none.
+// A lost connection, a cancel or a closed pipe still ends the request at once.
+export const DEFAULT_CALL_TIMEOUT_MS = 24 * 3_600_000;
 export const DEFAULT_HANDOFF_TIMEOUT_MS = 60_000;
+const PROGRESS_INTERVAL_MS = 30_000;
 
 function parseTimeoutMs(raw, fallback) {
   if (raw === undefined || raw === null || raw === '') return fallback;
@@ -254,7 +258,7 @@ export async function forwardToolCall(endpoint, token, payload, catalog, sdkId, 
   }
 }
 
-export function createMcpHandler(env = process.env) {
+export function createMcpHandler(env = process.env, notify = null) {
   const server = env.HARNESS_MCP_SERVER;
   const prefix = server ? `mcp__${server}__` : '';
   const catalogTimeoutMs = parseTimeoutMs(env.HARNESS_MCP_CATALOG_TIMEOUT_MS, DEFAULT_CATALOG_TIMEOUT_MS);
@@ -340,6 +344,15 @@ export function createMcpHandler(env = process.env) {
       const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
       const controller = new AbortController();
       pending.set(id, { method, controller });
+      // 长等待期间定期报进度，让客户端知道调用还活着 / Progress tells the client that a long wait is still alive.
+      const progressToken = params?._meta?.progressToken;
+      let progress = 0;
+      const beat = notify && progressToken !== undefined && progressToken !== null
+        ? setInterval(() => notify({
+          jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: ++progress },
+        }), PROGRESS_INTERVAL_MS)
+        : null;
+      beat?.unref?.();
       try {
         const result = await forwardToolCall(
           endpoint,
@@ -356,6 +369,7 @@ export function createMcpHandler(env = process.env) {
         );
         return controller.signal.aborted ? null : { jsonrpc: '2.0', id, result };
       } finally {
+        clearInterval(beat);
         pending.delete(id);
       }
     }
@@ -390,7 +404,7 @@ export function runStdioServer({
   env = process.env,
   exit = (code) => process.exit(code),
 } = {}) {
-  const handle = createMcpHandler(env);
+  const handle = createMcpHandler(env, (msg) => send(msg));
   let buf = '';
   let pending = 0;
   let ended = false;
