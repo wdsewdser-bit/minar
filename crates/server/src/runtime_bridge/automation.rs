@@ -461,6 +461,8 @@ pub(crate) fn is_due(now_ms: i64, target_ms: i64) -> bool {
 pub(crate) struct AutomationEngine {
     pub wake: Notify,
     pub archives: Mutex<Vec<(String, String)>>,
+    /// Manual runs go one at a time, so a repeated command finds the first one's receipt.
+    pub manual_run: tokio::sync::Mutex<()>,
 }
 
 impl TurnLifecycleHook for AutomationEngine {
@@ -841,6 +843,7 @@ impl RuntimeService {
         };
 
         let saved_for_sync = automation.clone();
+        let saved_at = auth::now_ms();
         let owner_id = device.id.clone();
         let cmd_clone = cmd.clone();
         let status = self.automation_status(&automation)?;
@@ -854,6 +857,14 @@ impl RuntimeService {
                 return Ok(prev);
             }
             save_automations_in_tx(tx, &list)?;
+            if matches!(saved_for_sync.schedule, ScheduleSpec::Cron { .. }) {
+                // Catch-up starts here: a slot that passed before this save was not missed.
+                tx.execute(
+                    "INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
+                     WHERE CAST(meta.value_json AS INTEGER) < CAST(excluded.value_json AS INTEGER)",
+                    (format!("automation:slot:{}", saved_for_sync.id), (saved_at / MINUTE_MS * MINUTE_MS - 1).to_string()),
+                )?;
+            }
             // Keep legacy `config_entry.auto_makefun` synchronized when saving the auto_makefun template.
             if saved_for_sync.id == AUTO_MAKEFUN_ID {
                 let legacy = auto_makefun::Settings::from_automation(&saved_for_sync);
@@ -967,6 +978,7 @@ impl RuntimeService {
     pub async fn automation_run(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Send)?;
         let cmd = parse_idempotent_command(device, "automation.run", &params)?;
+        let _one_at_a_time = self.registry.makefun.manual_run.lock().await;
         if let Some(replayed) = super::persistence::lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
@@ -1162,6 +1174,27 @@ impl RuntimeService {
         Ok(device)
     }
 
+    /// Latest matching minute since the last claim, so a stalled tick or a short restart still runs it.
+    /// Same bound as `is_due`: a slot more than an hour old is stale and stays skipped.
+    fn last_due_cron(&self, cron: &CronExpr, slot_key: &str, now_ms: i64) -> Result<Option<i64>> {
+        let last_claim: Option<i64> = self.store.read_with(|db| {
+            Ok(db
+                .query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [slot_key], |r| r.get(0))
+                .ok())
+        })?;
+        let mut slot = now_ms / MINUTE_MS * MINUTE_MS;
+        // Without a recorded claim only the current minute counts.
+        let after = last_claim.unwrap_or(slot - 1);
+        while slot > after && is_due(now_ms, slot) {
+            let (m, h, dom, mo, dow) = local_fields(&self.store, slot / 1000)?;
+            if cron.minutes[m] && cron.hours[h] && cron.dom[dom] && cron.months[mo] && cron.dow[dow] {
+                return Ok(Some(slot));
+            }
+            slot -= MINUTE_MS;
+        }
+        Ok(None)
+    }
+
     fn claim_generic_automation(
         &self,
         automation: &WorkflowAutomation,
@@ -1170,6 +1203,7 @@ impl RuntimeService {
         if !automation.enabled || matches!(automation.schedule, ScheduleSpec::Manual) {
             return Ok(false);
         }
+        let slot_key = format!("automation:slot:{}", automation.id);
         let slot = match &automation.schedule {
             ScheduleSpec::Hourly => auto_makefun::next_hour_ms(&self.store, now_ms)? - HOUR_MS,
             ScheduleSpec::Interval { minutes } => {
@@ -1180,21 +1214,13 @@ impl RuntimeService {
                 let Ok(cron) = parse_cron(expr) else {
                     return Ok(false);
                 };
-                let cur_min = now_ms / MINUTE_MS;
-                let (m, h, dom, mo, dow) = local_fields(&self.store, cur_min * 60)?;
-                if !(cron.minutes[m]
-                    && cron.hours[h]
-                    && cron.dom[dom]
-                    && cron.months[mo]
-                    && cron.dow[dow])
-                {
+                let Some(due) = self.last_due_cron(&cron, &slot_key, now_ms)? else {
                     return Ok(false);
-                }
-                cur_min * MINUTE_MS
+                };
+                due
             }
             ScheduleSpec::Manual => return Ok(false),
         };
-        let slot_key = format!("automation:slot:{}", automation.id);
         let auto_clone = automation.clone();
         let pending = self.pending_submissions.clone();
         Ok(self.store.write_with(move |tx, _| {
@@ -1411,6 +1437,64 @@ mod tests {
         assert_eq!(del["deleted"], true);
         let after = f.service.automation_list().unwrap();
         assert!(!after["automations"].as_array().unwrap().iter().any(|a| a["id"] == "nightly-audit"));
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_tick_still_runs_a_due_cron_exactly_once() {
+        use super::super::w11_review_tests::{command as cmd, Fixture};
+        let f = Fixture::new();
+        let ws = tempfile::tempdir().unwrap();
+        let now = auth::now_ms() / MINUTE_MS * MINUTE_MS + 20_000;
+        let due = now / MINUTE_MS - 5;
+        let (minute, hour, ..) = local_fields(&f.service.store, due * 60).unwrap();
+        let body = json!({
+            "id": "late", "name": "Late", "enabled": true, "prompt_template": "go",
+            "schedule": { "kind": "cron", "expr": format!("{minute} {hour} * * *") },
+            "workspace_root": ws.path().to_string_lossy(),
+        });
+        let automation: WorkflowAutomation = serde_json::from_value(body.clone()).unwrap();
+        let checked_at = |minute: i64| {
+            f.service.store.write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key,value_json) VALUES('automation:slot:late',?1)",
+                    [(minute * MINUTE_MS).to_string()],
+                )?;
+                Ok(())
+            }).unwrap();
+        };
+        let claim = |at: i64| f.service.claim_generic_automation(&automation, at).unwrap();
+
+        assert!(!claim(now), "without an earlier check nothing counts as missed");
+        checked_at(due - 10);
+        assert!(claim(now), "a tick five minutes late still runs the slot");
+        assert!(!claim(now + 30_000), "but only once");
+        checked_at(due - 10);
+        assert!(!claim(now + 2 * HOUR_MS), "a slot from hours ago stays skipped");
+        f.service.automation_save(&f.admin, cmd("late-save", json!({ "automation": body }))).unwrap();
+        assert!(!claim(now), "saving a schedule does not run a slot that passed before the save");
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_run_command_opens_one_session() {
+        use super::super::w11_review_tests::{command as cmd, Fixture};
+        let f = Fixture::new();
+        let ws = tempfile::tempdir().unwrap();
+        f.service.automation_save(&f.admin, cmd("once-save", json!({ "automation": {
+            "id": "once", "name": "Once", "enabled": false, "prompt_template": "go",
+            "workspace_root": ws.path().to_string_lossy(),
+        }}))).unwrap();
+        let run = cmd("once-run", json!({ "id": "once" }));
+        let (first, second) = tokio::join!(
+            f.service.automation_run(&f.admin, run.clone()),
+            f.service.automation_run(&f.admin, run),
+        );
+        let first = first.unwrap();
+        assert_eq!(first["session_id"], second.unwrap()["session_id"]);
+        let opened: i64 = f.service.store.read_with(|c| {
+            Ok(c.query_row("SELECT count(*) FROM session WHERE json_extract(settings_json,'$.automation_id')='once'", [], |r| r.get(0))?)
+        }).unwrap();
+        assert_eq!(opened, 1);
+        f.finalized(first["session_id"].as_str().unwrap()).await;
     }
 
     #[test]
