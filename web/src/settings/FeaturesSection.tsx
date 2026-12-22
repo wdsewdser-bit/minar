@@ -212,7 +212,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               <div class="row">
                 <div class="row-l">
                   <div>换窗软提醒阈值（%）</div>
-                  <div class="row-d">上下文用量达到该比例时在回合间隙提示准备换窗（10–95，留空使用自动默认 75%）。</div>
+                  <div class="row-d">上下文用量达到该比例时在回合间隙提示准备换窗（10–95）。留空按通道自动：Claude 75%，其他通道 65%。</div>
                 </div>
                 <div class="sv2-num-inline">
                   <input
@@ -222,7 +222,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     max="95"
                     step="1"
                     aria-label="换窗软提醒阈值（%）"
-                    placeholder="自动 75"
+                    placeholder="自动"
                     disabled={props.featuresUnavailable}
                     value={props.features.handoff_soft_remind_percent ?? ""}
                     onInput={(e) => props.onPatchFeatures({ handoff_soft_remind_percent: parseOptionalPercent(e.currentTarget.value) })}
@@ -243,7 +243,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               <div class="row">
                 <div class="row-l">
                   <div>自动换窗阈值（%）</div>
-                  <div class="row-d">上下文用量达到该比例时要求补账并触发换窗（15–99，须高于软提醒阈值，留空使用自动默认 90%）。</div>
+                  <div class="row-d">上下文用量达到该比例时要求补账并触发换窗（15–99，须高于软提醒阈值）。留空按通道自动：Claude 90%，其他通道 75%。</div>
                   <Show when={handoffError()}>
                     {(err) => <div class="inline-alert" role="alert">{err()}</div>}
                   </Show>
@@ -256,7 +256,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     max="99"
                     step="1"
                     aria-label="自动换窗阈值（%）"
-                    placeholder="自动 90"
+                    placeholder="自动"
                     disabled={props.featuresUnavailable}
                     value={props.features.handoff_force_percent ?? ""}
                     onInput={(e) => props.onPatchFeatures({ handoff_force_percent: parseOptionalPercent(e.currentTarget.value) })}

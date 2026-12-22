@@ -49,7 +49,6 @@
   --danger: #f87171; --danger-soft: rgba(248, 113, 113, 0.12);
   --ok: #34d399; --ok-soft: rgba(52, 211, 153, 0.12);
   --add: #6ee7b7; --del: #fca5a5; --add-bg: rgba(52, 211, 153, 0.11); --del-bg: rgba(248, 113, 113, 0.12);
-  --c-sys: #818cf8; --c-tower: #c084fc; --c-files: #38bdf8; --c-msgs: #2dd4bf;
   --syn-kw: #c084fc; --syn-str: #86efac; --syn-num: #fbbf24; --syn-com: #64748b; --syn-add: var(--add); --syn-del: var(--del);
   --inset-shine: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --shadow: 0 12px 36px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
@@ -67,7 +66,6 @@
   --text-user: #f7f4ee;
   --ac: #e88b5a; --ac-hover: #f2a276; --ac-text: #f2a276; --on-ac: #241005;
   --ac-soft: rgba(232, 139, 90, 0.14); --ac-border: rgba(232, 139, 90, 0.35);
-  --c-msgs: #e88b5a;
   color-scheme: dark;
 }
 
@@ -84,7 +82,6 @@
   --danger: #dc2626; --danger-soft: rgba(220, 38, 38, 0.10);
   --ok: #15803d; --ok-soft: rgba(21, 128, 61, 0.10);
   --add: #15803d; --del: #b91c1c; --add-bg: rgba(22, 163, 74, 0.10); --del-bg: rgba(220, 38, 38, 0.10);
-  --c-sys: #6366f1; --c-tower: #9333ea; --c-files: #0284c7; --c-msgs: #0d9488;
   --syn-kw: #7c3aed; --syn-str: #15803d; --syn-num: #b45309; --syn-com: #64748b; --syn-add: var(--add); --syn-del: var(--del);
   --inset-shine: inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --shadow: 0 8px 28px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);

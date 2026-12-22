@@ -5,6 +5,7 @@ import { createServer } from "vite";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
+import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { findAll, mountable, mountWith, textOf } from "./mountNodes.ts";
@@ -29,6 +30,8 @@ const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await vite.ssrLoadModule("/
 const { createInspectorData } = await vite.ssrLoadModule("/src/appInspectorData.ts");
 const { Markdown } = await vite.ssrLoadModule("/src/Markdown.tsx");
 const { ApprovalCards } = await vite.ssrLoadModule("/src/Composer.tsx");
+const { WorkbenchInspector } = await vite.ssrLoadModule("/src/WorkbenchInspector.tsx");
+const { FeaturesSection } = await vite.ssrLoadModule("/src/settings/FeaturesSection.tsx");
 const nodes = await vite.ssrLoadModule("virtual:nodes");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await vite.ssrLoadModule("/src/rpcCore.ts");
 
@@ -444,4 +447,66 @@ test("B8. holding Enter or Esc answers one approval, not the queue behind it", (
   for (let i = 0; i < 5; i++) press("Escape", true);
   assert.deepEqual(replies, ["p1:once", "p2:reject"]);
   dispose();
+});
+
+const inspector = (props: object) => {
+  const noop = () => {};
+  const mounted = mountWith(nodes, WorkbenchInspector, {
+    open: true, tab: "context", onTab: noop, onClose: noop, ready: true, session: null, diffFiles: [], contextUsage: null,
+    currentWindow: { number: 3, fromStart: true }, cacheMs: 0, turnRunning: false, handoffUrgePercent: 65, handoffForcePercent: 75,
+    revertPreviewAvailable: true, jobs: [], daemons: [], daemonLogs: null, automations: [], ledgerCount: 0, subagentCount: 0, runningSubagents: 0, busyAction: "",
+    ...props,
+  });
+  return { ...mounted, text: textOf(mounted.root) };
+};
+
+test("B9. the context tab shows the real total and counts, never an invented split", () => {
+  const session = { session_id: "s1", ledgerNotes: [{}, {}], messages: [{}, {}, {}], checkpoints: [] };
+  const known = inspector({ session, contextUsage: { context_tokens: 100_000, context_window: 200_000, used_percent: 50, source: "reported_canonical", provider_id: "p", model_id: "m", observed_at_ms: 1 } });
+  assert.match(known.text, /100k \/ 200k tokens/);
+  assert.doesNotMatch(known.text, /系统指令与工具/);
+  assert.equal(findAll(known.root, (node) => node.props.class === "ctx-stack-bar").length, 0);
+  known.dispose();
+  const unknown = inspector({ session });
+  assert.doesNotMatch(unknown.text, /256k/, "an unknown window is not shown as 256k");
+  unknown.dispose();
+});
+
+test("B10. empty handoff thresholds are described and shown per channel, as the server resolves them", () => {
+  const { applyPreset, effectiveHandoffPercent } = settingsCore;
+  assert.deepEqual(effectiveHandoffPercent(null, null, true), { urge: 75, force: 90 });
+  assert.deepEqual(effectiveHandoffPercent(null, null, false), { urge: 65, force: 75 });
+  assert.deepEqual(effectiveHandoffPercent(70, null, false), { urge: 70, force: 75 });
+  assert.deepEqual(effectiveHandoffPercent(80, null, false), { urge: 80, force: 90 });
+  assert.deepEqual(effectiveHandoffPercent(95, null, true), { urge: 95, force: 99 });
+  assert.deepEqual(effectiveHandoffPercent(null, 70, true), { urge: 60, force: 70 });
+  assert.deepEqual(effectiveHandoffPercent(null, 15, true), { urge: 10, force: 15 });
+  const { root, dispose } = mountWith(nodes, FeaturesSection, { query: "换窗阈值", features: applyPreset("balanced"), savedFeatures: applyPreset("balanced"), featuresUnavailable: false, onPatchFeatures: () => {} });
+  const text = textOf(root);
+  assert.match(text, /Claude 75%，其他通道 65%/);
+  assert.match(text, /Claude 90%，其他通道 75%/);
+  dispose();
+});
+
+test("B11. one threshold on its own is saved; only an inverted pair is refused", () => {
+  const { validateHandoffThresholds } = settingsCore;
+  assert.equal(validateHandoffThresholds(null, 70), null);
+  assert.equal(validateHandoffThresholds(92, null), null);
+  assert.ok(validateHandoffThresholds(80, 80));
+  assert.ok(validateHandoffThresholds(85, 80));
+});
+
+test("B12. the revert badge follows real checkpoints and server support", () => {
+  const session = (checkpoints: string[]) => ({ session_id: "s1", ledgerNotes: [], messages: [], checkpoints });
+  const badge = (props: object) => {
+    const { root, dispose } = inspector({ tab: "diff", ...props });
+    const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("三向回退"))[0];
+    const found = findAll(card, (node) => String(node.props.class).startsWith("micro-badge"))[0];
+    dispose();
+    return [textOf(found), String(found.props.class).includes("ok")];
+  };
+  assert.deepEqual(badge({ session: session(["cp-1"]) }), ["就绪", true]);
+  assert.deepEqual(badge({ session: session([]) }), ["还没有检查点", false]);
+  assert.deepEqual(badge({ session: null }), ["还没有检查点", false]);
+  assert.deepEqual(badge({ session: session(["cp-1"]), revertPreviewAvailable: false }), ["当前服务不支持", false]);
 });

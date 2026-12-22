@@ -25,6 +25,7 @@ export interface WorkbenchInspectorProps {
   // Tab 1: Diff & 3-way revert
   diffFiles: DiffFileSummary[];
   onOpenRevertPreview?: () => void;
+  revertPreviewAvailable: boolean;
   // Tab 2: Context & Cache
   contextUsage: ContextUsage | null;
   currentWindow: SessionWindow;
@@ -37,8 +38,8 @@ export interface WorkbenchInspectorProps {
   activeModelLabel?: string;
   /** Optional configurable handoff thresholds from machine settings. */
   handoffHintPercent?: number;
-  handoffUrgePercent?: number;
-  handoffForcePercent?: number;
+  handoffUrgePercent: number;
+  handoffForcePercent: number;
   /** Optional real host telemetry from `system.health` RPC. */
   systemHealth?: import("./systemHealth.ts").SystemHealthInfo | null;
   // Tab 3: Jobs & Daemons & Subagents
@@ -126,8 +127,11 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
     const p = ctxInfo()?.percent;
     return typeof p === "number" && Number.isFinite(p) ? Math.min(100, Math.max(0, Math.round(p))) : 0;
   });
-  const ctxTokens = createMemo(() => props.contextUsage?.context_tokens ?? null);
-  const ctxWindow = createMemo(() => props.contextUsage?.context_window ?? 256_000);
+  const ctxTotal = createMemo(() => {
+    const used = props.contextUsage?.context_tokens ?? null, limit = props.contextUsage?.context_window ?? null;
+    if (used !== null) return `${kNum(used)} / ${limit ? kNum(limit) : "未知"} tokens`;
+    return limit ? `上限 ${kNum(limit)} tokens` : "还没有用量数据";
+  });
   const lastUsageFmt = createMemo(() => props.lastRunUsage ? formatTurnUsage(props.lastRunUsage) : null);
   const cacheDisplay = createMemo(() => formatCacheDisplay({
     cacheMs: props.cacheMs,
@@ -135,11 +139,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
     cacheState: props.cacheState,
     cacheKeepalive: props.cacheKeepalive,
   }));
-  const handoffThresholdsLabel = createMemo(() => {
-    const urge = props.handoffUrgePercent ?? 75;
-    const force = props.handoffForcePercent ?? 90;
-    return `${urge}% 软提醒 · ${force}% 自动换窗`;
-  });
+  const revertState = () => !props.revertPreviewAvailable ? "当前服务不支持" : props.session?.checkpoints.length ? "就绪" : "还没有检查点";
 
   const submitNote = async (e: Event) => {
     e.preventDefault();
@@ -300,7 +300,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               <div class="panel-card">
                 <div class="sec-head">
                   <span>三向回退安全状态</span>
-                  <span class="micro-badge ok">就绪</span>
+                  <span class={`micro-badge${revertState() === "就绪" ? " ok" : ""}`}>{revertState()}</span>
                 </div>
                 <div class="kv-row">
                   <span class="k">已密封检查点</span>
@@ -322,7 +322,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
             {/* ==================== TAB 2: CONTEXT & CACHE ==================== */}
             <Show when={props.tab === "context"}>
               <div class="sec-head">
-                <span>窗口构成 · 窗 {props.currentWindow.number}{props.currentWindow.fromStart ? "" : "+"}</span>
+                <span>上下文用量 · 窗 {props.currentWindow.number}{props.currentWindow.fromStart ? "" : "+"}</span>
                 <span class="mono" style={{ color: "var(--ac-text)" }}>
                   {ctxInfo()?.percent !== null && ctxInfo()?.percent !== undefined ? `${ctxPct()}%` : "—"}
                 </span>
@@ -349,9 +349,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   </svg>
                   <div class="ctx-donut-meta">
                     <div class="ctx-donut-tok mono">
-                      {ctxTokens() !== null ? `${kNum(ctxTokens()!)} / ${kNum(ctxWindow())} tokens` : `上限 ${kNum(ctxWindow())} tokens`}
+                      {ctxTotal()}
                     </div>
-                    <div class="muted">{handoffThresholdsLabel()}</div>
+                    <div class="muted">{`${props.handoffUrgePercent}% 软提醒 · ${props.handoffForcePercent}% 自动换窗`}</div>
                     <Show when={props.lastRunUsage}>
                       {(u) => (
                         <div class="ok-text">
@@ -362,27 +362,16 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   </div>
                 </div>
 
-                <div class="ctx-stack-bar" aria-hidden="true">
-                  <span style={{ width: `${Math.min(18, Math.round(ctxPct() * 0.22))}%`, background: "var(--c-sys)" }} />
-                  <span style={{ width: `${Math.min(26, Math.round(ctxPct() * 0.24))}%`, background: "var(--c-tower)" }} />
-                  <span style={{ width: `${Math.min(20, Math.round(ctxPct() * 0.18))}%`, background: "var(--c-files)" }} />
-                  <span style={{ width: `${Math.min(36, Math.round(ctxPct() * 0.36))}%`, background: "var(--c-msgs)" }} />
-                </div>
-
                 <div class="kv-row">
-                  <span class="k"><i class="leg-dot" style={{ background: "var(--c-sys)" }} />系统指令与工具</span>
-                  <span class="v mono">{ctxTokens() ? kNum(Math.round(ctxTokens()! * 0.16)) : "—"}</span>
+                  <span class="k">账本记录</span>
+                  <span class="v mono">{props.session?.ledgerNotes.length ?? 0} 条</span>
                 </div>
                 <div class="kv-row">
-                  <span class="k"><i class="leg-dot" style={{ background: "var(--c-tower)" }} />三级章节塔 + 账本</span>
-                  <span class="v mono">{props.session?.ledgerNotes.length ?? 0} 条记录</span>
+                  <span class="k">变更文件</span>
+                  <span class="v mono">{props.diffFiles.length} 个</span>
                 </div>
                 <div class="kv-row">
-                  <span class="k"><i class="leg-dot" style={{ background: "var(--c-files)" }} />文件变更工作集</span>
-                  <span class="v mono">{props.diffFiles.length} 个文件</span>
-                </div>
-                <div class="kv-row">
-                  <span class="k"><i class="leg-dot" style={{ background: "var(--c-msgs)" }} />活跃对话消息</span>
+                  <span class="k">对话消息</span>
                   <span class="v mono">{props.session?.messages.length ?? 0} 条</span>
                 </div>
               </div>

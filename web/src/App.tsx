@@ -51,7 +51,7 @@ import { formatElapsed, idleBackgroundNote, liveThinkingProgress, runActivity } 
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
-import { buildTierSetParams } from "./settingsCore.ts";
+import { buildTierSetParams, effectiveHandoffPercent } from "./settingsCore.ts";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
 import { createDocked } from "./SidePanel.tsx";
 import {
@@ -901,6 +901,12 @@ export function App() {
     return `${tier} · ${t.model_id ? shortModel(t.model_id) : "未选模型"} · 思考：${selection().effort_auto && bootstrap.autoConfig()?.auto_tier ? "自动" : thinkingLabel(t.default_thinking)}`;
   };
 
+  const handoffPercent = createMemo(() => {
+    const provider = bootstrap.providers().find((p) => p.provider_id === sessionCrud.currentTarget().provider_id);
+    const { handoff_soft_remind_percent: soft, handoff_force_percent: force } = state().features;
+    return effectiveHandoffPercent(soft ?? null, force ?? null, provider?.kind === "claude-bridge" || provider?.kind === "claude");
+  });
+
   const openLatestRevertPreview = () => {
     const s = activeSession();
     if (!s) return;
@@ -1579,6 +1585,7 @@ export function App() {
                 session={activeSession()}
                 diffFiles={inspectorData.diffFiles()}
                 onOpenRevertPreview={activeSession()?.messages.some((m) => m.role === "user") ? openLatestRevertPreview : undefined}
+                revertPreviewAvailable={!isUnsupported("session.revert.preview")}
                 contextUsage={usage.contextUsage() ?? null}
                 currentWindow={currentWindow()}
                 lastRunUsage={lastRunUsage()}
@@ -1588,8 +1595,8 @@ export function App() {
                 cacheKeepalive={usage.cacheKeepalive()}
                 turnRunning={running()}
                 activeModelLabel={sessionCrud.currentTarget().model_id ? `${shortModel(sessionCrud.currentTarget().model_id)} · ${thinkingLabel(sessionCrud.currentTarget().default_thinking)}` : undefined}
-                handoffUrgePercent={state().features.handoff_soft_remind_percent ?? 75}
-                handoffForcePercent={state().features.handoff_force_percent ?? 90}
+                handoffUrgePercent={handoffPercent().urge}
+                handoffForcePercent={handoffPercent().force}
                 systemHealth={usage.systemHealth()}
                 jobs={inspectorData.jobs()}
                 daemons={inspectorData.daemons()}
