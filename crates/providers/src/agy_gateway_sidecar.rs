@@ -21,8 +21,12 @@ const HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_PROXY_PORT: u16 = 18877;
 const DEFAULT_UPSTREAM_PORT: u16 = 18878;
 const LOG_BYTES: usize = 8192;
+/// Launches of one gateway generation before a port conflict is reported to the caller.
+const PORT_ATTEMPTS: usize = 3;
 
 type Launcher = dyn Fn(u16) -> Result<ManagedChild, String> + Send + Sync;
+/// (gateway dir, service port, MITM proxy port, Go forwarder port)
+type PoolLauncher = dyn Fn(&Path, u16, u16, u16) -> Result<ManagedChild, String> + Send + Sync;
 
 pub struct AgyGatewaySidecar {
     client: reqwest::Client,
@@ -260,6 +264,13 @@ fn managed_port(base_url: &str) -> Option<u16> {
     .flatten()
 }
 
+/// Whether a gateway that exited early blamed a taken (or, on Windows, reserved) port.
+fn is_port_conflict(log_tail: &str) -> bool {
+    ["already in use", "listen EACCES", "bind:"]
+        .iter()
+        .any(|needle| log_tail.contains(needle))
+}
+
 fn gateway_error(message: String) -> ProviderError {
     ProviderError::Transport {
         message: format!("AGY gateway startup/readiness: {message}"),
@@ -345,6 +356,25 @@ fn launch_from_dir_with_ports(
     proxy_port: Option<u16>,
     upstream_port: Option<u16>,
 ) -> Result<ManagedChild, String> {
+    spawn_gateway(&mut gateway_command(dir, port, proxy_port, upstream_port)?)
+}
+
+fn spawn_gateway(command: &mut Command) -> Result<ManagedChild, String> {
+    ManagedChild::spawn(command).map_err(|e| {
+        let script = command.get_args().next().unwrap_or_default();
+        format!(
+            "could not start Node.js (node on PATH) for {}: {e}",
+            Path::new(script).display()
+        )
+    })
+}
+
+fn gateway_command(
+    dir: &Path,
+    port: u16,
+    proxy_port: Option<u16>,
+    upstream_port: Option<u16>,
+) -> Result<Command, String> {
     if !cfg!(windows) {
         return Err("automatic launch requires Windows; start a gateway externally".into());
     }
@@ -366,6 +396,9 @@ fn launch_from_dir_with_ports(
         command.env("AGY_GW_PROXY_PORT", p.to_string());
     }
     if let Some(p) = upstream_port {
+        // The Node entry point binds AGY_GW_FORWARD_PORT. Up to 8c4c4eae only the second name was
+        // passed and nothing read it, so every generation fought over the default 18878.
+        command.env("AGY_GW_FORWARD_PORT", p.to_string());
         command.env("AGY_GW_UPSTREAM_PORT", p.to_string());
     }
     // 部署版本各自一个目录，默认 .runtime 会随版本变化、找不到证书；未显式设置时固定到 ~/.harness/agy-gateway。
@@ -386,12 +419,7 @@ fn launch_from_dir_with_ports(
     if std::env::var_os("AGY_GW_BIN").is_none() {
         command.env("AGY_GW_BIN", crate::agy_bridge::resolve_agy_bin(None));
     }
-    ManagedChild::spawn(&mut command).map_err(|e| {
-        format!(
-            "could not start Node.js (node on PATH) for {}: {e}",
-            script.display()
-        )
-    })
+    Ok(command)
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -529,6 +557,9 @@ pub struct KeeperAgyGatewayPool {
     draining_gens: Arc<Mutex<std::collections::HashSet<String>>>,
     seq: AtomicU64,
     startup_timeout: Duration,
+    launcher: Box<PoolLauncher>,
+    /// Preferred MITM proxy and Go forwarder ports; a busy one is replaced by a free port.
+    internal_ports: (u16, u16),
 }
 
 impl Default for KeeperAgyGatewayPool {
@@ -539,6 +570,12 @@ impl Default for KeeperAgyGatewayPool {
 
 impl KeeperAgyGatewayPool {
     pub fn new() -> Self {
+        let env_port = |names: &[&str], default: u16| {
+            names
+                .iter()
+                .find_map(|name| std::env::var(name).ok()?.parse::<u16>().ok())
+                .unwrap_or(default)
+        };
         Self {
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -551,6 +588,16 @@ impl KeeperAgyGatewayPool {
             draining_gens: Arc::new(Mutex::new(std::collections::HashSet::new())),
             seq: AtomicU64::new(1),
             startup_timeout: STARTUP_TIMEOUT,
+            launcher: Box::new(|dir, port, proxy, upstream| {
+                launch_from_dir_with_ports(dir, port, Some(proxy), Some(upstream))
+            }),
+            internal_ports: (
+                env_port(&["AGY_GW_PROXY_PORT"], DEFAULT_PROXY_PORT),
+                env_port(
+                    &["AGY_GW_FORWARD_PORT", "AGY_GW_UPSTREAM_PORT"],
+                    DEFAULT_UPSTREAM_PORT,
+                ),
+            ),
         }
     }
 
@@ -602,6 +649,18 @@ impl KeeperAgyGatewayPool {
                 });
             }
         }
+    }
+
+    /// Marks a generation for `release_gen` to reap with its last stream; false if it has none.
+    /// Both sides decide under the refcount lock: a last stream ending right here is either
+    /// already gone or finds the mark, so no generation is left behind.
+    fn mark_draining_if_active(&self, gen_id: &str) -> bool {
+        let counts = self.refcounts.lock().unwrap();
+        let active = counts.get(gen_id).copied().unwrap_or(0) > 0;
+        if active {
+            self.draining_gens.lock().unwrap().insert(gen_id.to_owned());
+        }
+        active
     }
 
     async fn reap_draining_gen(&self, gen_id: &str) {
@@ -718,15 +777,11 @@ impl KeeperAgyGatewayPool {
                 // Generation failed two consecutive health probes: retire or drain it and fall
                 // through to spawn a fresh generation so new requests self-heal immediately.
                 let mut gens = self.generations.lock().await;
-                let active = self.refcounts.lock().unwrap().get(&gen_id).copied().unwrap_or(0);
-                if active == 0 {
-                    if let Some(mut g) = gens.remove(&gen_id) {
-                        self.draining_gens.lock().unwrap().remove(&gen_id);
-                        g.child.stop(Duration::from_secs(2)).await;
-                    }
-                } else if let Some(g) = gens.get_mut(&gen_id) {
-                    g.draining = true;
-                    self.draining_gens.lock().unwrap().insert(gen_id.clone());
+                if gens.contains_key(&gen_id) && self.mark_draining_if_active(&gen_id) {
+                    gens.get_mut(&gen_id).unwrap().draining = true;
+                } else if let Some(mut g) = gens.remove(&gen_id) {
+                    self.draining_gens.lock().unwrap().remove(&gen_id);
+                    g.child.stop(Duration::from_secs(2)).await;
                 }
             }
         }
@@ -774,20 +829,13 @@ impl KeeperAgyGatewayPool {
         // stop immediately if idle (0 active streams), otherwise mark draining so in-flight
         // streams finish uninterrupted.
         let mut to_stop = Vec::new();
-        let mut to_drain = Vec::new();
         for (id, g) in gens.iter_mut() {
             if !g.draining && g.gateway_dir != canonical_dir {
-                let active = self.refcounts.lock().unwrap().get(id).copied().unwrap_or(0);
-                if active == 0 {
+                g.draining = self.mark_draining_if_active(id);
+                if !g.draining {
                     to_stop.push(id.clone());
-                } else {
-                    g.draining = true;
-                    to_drain.push(id.clone());
                 }
             }
-        }
-        for id in to_drain {
-            self.draining_gens.lock().unwrap().insert(id);
         }
         for id in to_stop {
             if let Some(mut g) = gens.remove(&id) {
@@ -795,105 +843,101 @@ impl KeeperAgyGatewayPool {
             }
         }
 
-        // Pick preferred_port if free; otherwise pick a fresh free loopback port so the new
-        // generation runs alongside draining generations without port collision.
-        let preferred_busy = gens.values().any(|g| {
-            g.port == preferred || g.proxy_port == preferred || g.upstream_port == preferred
-        }) || matches!(
-            timeout(
-                PROBE_TIMEOUT,
-                tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, preferred))
-            )
-            .await,
-            Ok(Ok(_))
-        );
-        let port = if !preferred_busy {
-            preferred
-        } else {
-            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .map_err(|e| gateway_error(format!("allocating loopback port: {e}")))?;
-            let free = listener
-                .local_addr()
-                .map_err(|e| gateway_error(format!("reading loopback port: {e}")))?
-                .port();
-            drop(listener);
-            free
-        };
-
-        // Allocate distinct internal MITM proxy & Go forwarder ports so concurrent draining and
-        // active generations never collide on default ports 18877/18878.
-        let mut used_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
-        used_ports.insert(port);
-        for g in gens.values() {
-            used_ports.insert(g.port);
-            used_ports.insert(g.proxy_port);
-            used_ports.insert(g.upstream_port);
-        }
-        let pref_proxy = std::env::var("AGY_GW_PROXY_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(DEFAULT_PROXY_PORT);
-        let pref_upstream = std::env::var("AGY_GW_UPSTREAM_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(DEFAULT_UPSTREAM_PORT);
-        let (proxy_port, upstream_port) =
-            allocate_internal_ports(&used_ports, pref_proxy, pref_upstream)?;
-
-        let deadline = Instant::now() + self.startup_timeout;
-        let mut child = launch_from_dir_with_ports(
-            &canonical_dir,
-            port,
-            Some(proxy_port),
-            Some(upstream_port),
-        )
-        .map_err(gateway_error)?;
-        let pid = child.child.id();
-        let wait = async {
-            loop {
-                if let Some(status) = child.status().map_err(|e| format!("checking child: {e}"))? {
-                    return Err(format!("sidecar exited before readiness ({status})"));
-                }
-                if self.healthy(port, Some(pid)).await {
-                    return Ok(());
-                }
-                sleep(POLL_INTERVAL).await;
-            }
-        };
-        let reason = match tokio::time::timeout_at(deadline, wait).await {
-            Ok(Ok(())) => {
-                let gen_id = format!("agygw-{}", self.seq.fetch_add(1, Ordering::Relaxed));
-                gens.insert(
-                    gen_id.clone(),
-                    GatewayGeneration {
-                        gen_id: gen_id.clone(),
-                        gateway_dir: canonical_dir,
-                        port,
-                        proxy_port,
-                        upstream_port,
-                        child,
-                        draining: false,
-                        last_healthy_at: Instant::now(),
-                    },
+        // Ports of our own live generations, plus those a failed attempt found taken.
+        let mut used_ports: std::collections::HashSet<u16> = gens
+            .values()
+            .flat_map(|g| [g.port, g.proxy_port, g.upstream_port])
+            .collect();
+        let mut attempt = 1;
+        loop {
+            // Pick preferred_port if free; otherwise pick a fresh free loopback port so the new
+            // generation runs alongside draining generations without port collision.
+            let preferred_busy = used_ports.contains(&preferred)
+                || matches!(
+                    timeout(
+                        PROBE_TIMEOUT,
+                        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, preferred))
+                    )
+                    .await,
+                    Ok(Ok(_))
                 );
-                return Ok(crate::keeper_http::KeeperAgyGatewayInfo {
-                    url: format!("http://127.0.0.1:{port}"),
-                    port,
-                    gen_id,
-                });
+            let port = if !preferred_busy {
+                preferred
+            } else {
+                let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .map_err(|e| gateway_error(format!("allocating loopback port: {e}")))?;
+                let free = listener
+                    .local_addr()
+                    .map_err(|e| gateway_error(format!("reading loopback port: {e}")))?
+                    .port();
+                drop(listener);
+                free
+            };
+
+            // Allocate distinct internal MITM proxy & Go forwarder ports so concurrent draining and
+            // active generations never collide on default ports 18877/18878.
+            used_ports.insert(port);
+            let (pref_proxy, pref_upstream) = self.internal_ports;
+            let (proxy_port, upstream_port) =
+                allocate_internal_ports(&used_ports, pref_proxy, pref_upstream)?;
+
+            let deadline = Instant::now() + self.startup_timeout;
+            let mut child = (self.launcher)(&canonical_dir, port, proxy_port, upstream_port)
+                .map_err(gateway_error)?;
+            let pid = child.child.id();
+            let wait = async {
+                loop {
+                    if let Some(status) =
+                        child.status().map_err(|e| format!("checking child: {e}"))?
+                    {
+                        return Err(format!("sidecar exited before readiness ({status})"));
+                    }
+                    if self.healthy(port, Some(pid)).await {
+                        return Ok(());
+                    }
+                    sleep(POLL_INTERVAL).await;
+                }
+            };
+            let reason = match tokio::time::timeout_at(deadline, wait).await {
+                Ok(Ok(())) => {
+                    let gen_id = format!("agygw-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+                    gens.insert(
+                        gen_id.clone(),
+                        GatewayGeneration {
+                            gen_id: gen_id.clone(),
+                            gateway_dir: canonical_dir,
+                            port,
+                            proxy_port,
+                            upstream_port,
+                            child,
+                            draining: false,
+                            last_healthy_at: Instant::now(),
+                        },
+                    );
+                    return Ok(crate::keeper_http::KeeperAgyGatewayInfo {
+                        url: format!("http://127.0.0.1:{port}"),
+                        port,
+                        gen_id,
+                    });
+                }
+                Ok(Err(reason)) => reason,
+                Err(_) => format!(
+                    "timed out after {:?} waiting for /health",
+                    self.startup_timeout
+                ),
+            };
+            child.stop(Duration::from_millis(500)).await;
+            child.drain_logs().await;
+            let log = child.log_tail();
+            // Someone took a port between the check above and the bind: move to fresh ports instead
+            // of failing the turn that is waiting for this gateway.
+            if attempt < PORT_ATTEMPTS && is_port_conflict(&log) {
+                attempt += 1;
+                used_ports.extend([proxy_port, upstream_port]);
+                continue;
             }
-            Ok(Err(reason)) => reason,
-            Err(_) => format!(
-                "timed out after {:?} waiting for /health",
-                self.startup_timeout
-            ),
-        };
-        child.stop(Duration::from_millis(500)).await;
-        child.drain_logs().await;
-        Err(gateway_error(format!(
-            "{reason} on 127.0.0.1:{port}{}",
-            child.log_tail()
-        )))
+            return Err(gateway_error(format!("{reason} on 127.0.0.1:{port}{log}")));
+        }
     }
 
     pub async fn shutdown(&self, grace: Duration) {
@@ -1155,5 +1199,192 @@ mod tests {
         assert_ne!(p1, u1);
         assert!(!reserved.contains(&p1));
         assert!(!reserved.contains(&u1));
+    }
+
+    /// Real Node gateways for `KeeperAgyGatewayPool`. The command is the production one; only the
+    /// state dir, the `agy` and forwarder executables and the preferred ports are replaced, so a
+    /// test never touches ~/.harness or the default 18877/18878 of a gateway in use.
+    #[cfg(windows)]
+    struct RealGateways {
+        root: PathBuf,
+        ports: Arc<Mutex<Vec<u16>>>,
+    }
+
+    #[cfg(windows)]
+    impl RealGateways {
+        fn new(tag: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("harness-agy-pool-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("state/tls")).unwrap();
+            std::fs::create_dir_all(root.join("accounts")).unwrap();
+            // Only read at startup; a handshake would need a real pair.
+            for name in ["state/tls/leaf.key", "state/tls/leaf.crt", "agy.exe"] {
+                std::fs::write(root.join(name), "unused by these tests").unwrap();
+            }
+            std::fs::write(
+                root.join("forwarder.rs"),
+                r#"fn main() {
+                    let addr = std::env::args().nth(2).unwrap();
+                    for _ in std::net::TcpListener::bind(addr).unwrap().incoming() {}
+                }"#,
+            )
+            .unwrap();
+            let built = harness_process::command("rustc")
+                .args(["--edition=2021", "forwarder.rs"])
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(built.success());
+            Self {
+                root,
+                ports: Default::default(),
+            }
+        }
+
+        /// A release dir: `old` is the gateway of 8c4c4eae as shipped, otherwise the current one.
+        fn release(&self, name: &str, old: bool) -> PathBuf {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let from = if old {
+                manifest.join("tests/fixtures/agy-gateway-8c4c4eae")
+            } else {
+                manifest.join("../../sidecars/agy-gateway")
+            };
+            let to = self.root.join(name);
+            std::fs::create_dir_all(&to).unwrap();
+            for file in ["server.mjs", "protocol.mjs"] {
+                std::fs::copy(from.join(file), to.join(file)).unwrap();
+            }
+            to
+        }
+
+        /// `tweak` sees the finished production command and the forwarder port it was given.
+        fn pool(
+            &self,
+            tweak: impl Fn(&mut Command, u16) + Send + Sync + 'static,
+        ) -> Arc<KeeperAgyGatewayPool> {
+            let root = self.root.clone();
+            let ports = Arc::clone(&self.ports);
+            Arc::new(KeeperAgyGatewayPool {
+                launcher: Box::new(move |dir, port, proxy, upstream| {
+                    let mut command = gateway_command(dir, port, Some(proxy), Some(upstream))?;
+                    command
+                        .env("AGY_GW_STATE", root.join("state"))
+                        .env("AGY_GW_ACCOUNTS_ROOT", root.join("accounts"))
+                        .env("AGY_GW_BIN", root.join("agy.exe"))
+                        .env("AGY_GW_FORWARD_EXE", root.join("forwarder.exe"));
+                    tweak(&mut command, upstream);
+                    ports.lock().unwrap().push(upstream);
+                    spawn_gateway(&mut command)
+                }),
+                internal_ports: (free_port(), free_port()),
+                ..KeeperAgyGatewayPool::new()
+            })
+        }
+
+        fn forwarder_ports(&self) -> Vec<u16> {
+            self.ports.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for RealGateways {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(windows)]
+    fn listening(port: u16) -> bool {
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn old_and_new_gateways_run_side_by_side_across_a_hot_deploy() {
+        let fixture = RealGateways::new("deploy");
+        let (old, new) = (fixture.release("old", true), fixture.release("new", false));
+        let pool = fixture.pool(|_, _| {});
+        let preferred = free_port();
+
+        // A stream still running on the old release keeps its gateway while the new one starts.
+        let first = pool
+            .ensure_gateway(old.clone(), Some(preferred))
+            .await
+            .unwrap();
+        pool.acquire_gen(&first.gen_id);
+        let second = pool.ensure_gateway(new, Some(preferred)).await.unwrap();
+        pool.acquire_gen(&second.gen_id);
+        // Rolling back runs the old entry point next to both.
+        let third = pool.ensure_gateway(old, Some(preferred)).await.unwrap();
+
+        for gateway in [&first, &second, &third] {
+            assert!(pool.healthy(gateway.port, None).await, "{gateway:?}");
+        }
+        let forwarders = fixture.forwarder_ports();
+        assert_eq!(forwarders.len(), 3, "no launch needed a second attempt");
+        assert!(forwarders.iter().all(|port| listening(*port)));
+
+        pool.release_gen(&first.gen_id);
+        timeout(TEST_WAIT, async {
+            while listening(first.port) {
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("the drained old gateway stops with its last stream");
+        assert!(pool.healthy(second.port, None).await);
+        assert!(pool.healthy(third.port, None).await);
+        pool.shutdown(TEST_WAIT).await;
+    }
+
+    /// The keeper outlives hot deploys: one started from 8c4c4eae launches the new entry point but
+    /// names the forwarder port only as AGY_GW_UPSTREAM_PORT.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn new_gateways_run_side_by_side_under_an_old_keeper() {
+        let fixture = RealGateways::new("keeper");
+        let pool = fixture.pool(|command, _| {
+            command.env_remove("AGY_GW_FORWARD_PORT");
+        });
+        let preferred = free_port();
+        let first = pool
+            .ensure_gateway(fixture.release("a", false), Some(preferred))
+            .await
+            .unwrap();
+        pool.acquire_gen(&first.gen_id);
+        let second = pool
+            .ensure_gateway(fixture.release("b", false), Some(preferred))
+            .await
+            .unwrap();
+        assert!(pool.healthy(first.port, None).await);
+        assert!(pool.healthy(second.port, None).await);
+        let forwarders = fixture.forwarder_ports();
+        assert_eq!(forwarders.len(), 2);
+        assert!(forwarders.iter().all(|port| listening(*port)));
+        pool.shutdown(TEST_WAIT).await;
+    }
+
+    /// Another process grabs the forwarder port after it was picked and before the gateway binds.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_port_taken_during_startup_is_replaced_instead_of_failing_the_turn() {
+        for old in [false, true] {
+            let fixture = RealGateways::new(if old { "race-old" } else { "race-new" });
+            let taken: Arc<Mutex<Option<TcpListener>>> = Default::default();
+            let slot = Arc::clone(&taken);
+            let pool = fixture.pool(move |_, upstream| {
+                let mut slot = slot.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(TcpListener::bind((Ipv4Addr::LOCALHOST, upstream)).unwrap());
+                }
+            });
+            let gateway = pool
+                .ensure_gateway(fixture.release("r", old), Some(free_port()))
+                .await
+                .unwrap_or_else(|e| panic!("old={old}: {e}"));
+            assert!(pool.healthy(gateway.port, None).await);
+            pool.shutdown(TEST_WAIT).await;
+        }
     }
 }

@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import net from 'node:net'
 import path from 'node:path'
 
 export class GatewayError extends Error {
@@ -160,6 +161,21 @@ export function resolveAccountGeminiDir(accountsRoot, rawSlot, statSync = fs.sta
     throw new GatewayError('ACCOUNT_NOT_FOUND', 404, 'AGY account directory not found')
   }
   return dir
+}
+
+// `wanted` if loopback can bind it, otherwise a port the OS picks outside `avoid`.
+export async function freeLoopbackPort(wanted, avoid = []) {
+  for (const candidate of [wanted, 0, 0, 0, 0]) {
+    const got = await new Promise(resolve => {
+      const probe = net.createServer().once('error', () => resolve(null))
+      probe.listen(candidate, '127.0.0.1', () => {
+        const { port } = probe.address()
+        probe.close(() => resolve(port))
+      })
+    })
+    if (got !== null && !avoid.includes(got)) return got
+  }
+  throw Error('No free loopback port')
 }
 
 export function isAgyAuthFailureStderr(text) {
