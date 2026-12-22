@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use harness_server::{
     auth::{self, Allowlist, Device, COOKIE_NAME, TOKEN_DOMAIN},
     replay::{Cursor, LiveBlock, Subscribe},
-    rpc::{CLOSE_PROTOCOL, CLOSE_UNAUTHENTICATED},
+    rpc::{CLOSE_PROTOCOL, CLOSE_RESET, CLOSE_UNAUTHENTICATED},
     Ingress, Server,
 };
 use harness_store::{Store, StoreConfig};
@@ -2620,6 +2620,28 @@ async fn websocket_browser_cookie_logout_closes_ws() {
         StatusCode::OK
     );
     assert_eq!(closed_code(&mut ws).await, CLOSE_UNAUTHENTICATED);
+    drop(ws);
+    running.stop().await;
+}
+#[tokio::test]
+async fn websocket_failed_device_lookup_asks_for_a_reconnect() {
+    let f = Fixture::new();
+    let (_, token) = f.child(vec![DeviceScope::Read]);
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    // The device is still valid; only the lookup fails, as it can while a hot switch closes the store.
+    let rename = |from: &'static str, to: &'static str| {
+        f.server.auth.store
+            .write_with(move |tx, _| {
+                tx.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    rename("device", "device_away");
+    assert_eq!(closed_code(&mut ws).await, CLOSE_RESET);
+    rename("device_away", "device");
     drop(ws);
     running.stop().await;
 }

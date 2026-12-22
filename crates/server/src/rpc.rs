@@ -149,6 +149,8 @@ enum CloseReason {
     InitTimeout,
     SubscriptionPollError { error: Error, through: u64 },
     Unauthenticated,
+    /// The device could not be looked up; that says nothing about whether it is still paired.
+    AuthLookupFailed,
     Protocol,
 }
 impl CloseReason {
@@ -166,6 +168,7 @@ impl CloseReason {
             Self::InitTimeout => "init timeout",
             Self::SubscriptionPollError { .. } => "subscription poll error",
             Self::Unauthenticated => "unauthenticated",
+            Self::AuthLookupFailed => "device lookup failed",
             Self::Protocol => "protocol",
         }
     }
@@ -332,16 +335,20 @@ fn is_parallel_read(method: &str) -> bool {
     )
 }
 
-async fn check_current(server: &Server, device: &Device) -> Result<()> {
+/// Only a definite "not authenticated" may log the page out: 4401 also stops it from reconnecting.
+fn auth_close(error: Error) -> CloseReason {
+    if error.code == Error::unauthenticated().code { CloseReason::Unauthenticated } else { CloseReason::AuthLookupFailed }
+}
+
+async fn check_current(server: &Server, device: &Device) -> std::result::Result<(), CloseReason> {
     let auth = server.auth.clone();
     let device = device.clone();
-    crate::blocking(move || auth.current(&device, auth::now_ms())).await
+    crate::blocking(move || auth.current(&device, auth::now_ms())).await.map_err(auth_close)
 }
 
 async fn check_initial_auth(server: &Server, device: &Device, deadline: tokio::time::Instant) -> std::result::Result<(), CloseReason> {
     tokio::time::timeout_at(deadline, check_current(server, device)).await
         .map_err(|_| CloseReason::InitTimeout)?
-        .map_err(|_| CloseReason::Unauthenticated)
 }
 
 async fn dispatch_parallel_read(
@@ -359,7 +366,7 @@ async fn dispatch_parallel_read(
     let result = tokio::task::spawn_blocking(move || {
         // The job owns the slot even if the connection drops its JoinHandle.
         let _permit = permit;
-        server.auth.current(&device, auth::now_ms()).map_err(|_| CloseReason::Unauthenticated)?;
+        server.auth.current(&device, auth::now_ms()).map_err(auth_close)?;
         let started_at = Instant::now();
         let result = registry::dispatch_blocking(&server, &device, &method, params);
         log_slow_request(&method, &request_id, &device, received_at, started_at);
@@ -433,9 +440,7 @@ async fn receive_requests(
                     if initialized.load(Ordering::Acquire) {
                         if let Ok((id, method, params)) = parse(text) {
                             if method == "turn.interrupt" && stops.len() < 4 {
-                                if check_current(server, device).await.is_err() {
-                                    return Err(CloseReason::Unauthenticated);
-                                }
+                                check_current(server, device).await?;
                                 stops.push(async move {
                                     let started_at = Instant::now();
                                     let result = dispatch(server, device, &method, params).await;
@@ -511,9 +516,7 @@ async fn serve(
                 }
                 let refresh = last_auth_check.elapsed() >= Duration::from_secs(2);
                 if refresh {
-                    if check_current(server, device).await.is_err() {
-                        return Err(CloseReason::Unauthenticated);
-                    }
+                    check_current(server, device).await?;
                     last_auth_check = tokio::time::Instant::now();
                 }
                 drain = false;
@@ -573,8 +576,8 @@ async fn serve(
         };
         if !initialized {
                     check_initial_auth(server, device, deadline).await?;
-                } else if check_current(server, device).await.is_err() {
-                    return Err(CloseReason::Unauthenticated);
+                } else {
+                    check_current(server, device).await?;
                 }
                 if conn.is_revoked() { return Err(CloseReason::Unauthenticated); }
                 let started_at = Instant::now();
