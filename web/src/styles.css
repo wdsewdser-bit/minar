@@ -836,6 +836,9 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 /* 要看清改动才好批准：预览占满审批区，按钮始终露在外面 / Reading the change comes first: the preview fills the card and the buttons stay in view. */
 .approval-preview { max-height: max(160px, calc(42vh - 140px)); margin: var(--s2) 0 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 .approval-actions { display: flex; gap: var(--s2); flex-wrap: wrap; margin-top: 10px; }
+/* 规则可能是一整条命令，放不下就省略，全文在悬停说明里 / A rule can be a whole command; the tooltip has all of it. */
+.approval-rule { max-width: min(100%, 320px); }
+.approval-rule span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 设备与配对 */
 .device-panel { display: flex; flex-direction: column; }
@@ -947,6 +950,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .approval { padding: var(--s2) 10px; }
   .approval-what { margin: 2px 0; }
   .approval-preview { max-height: max(64px, calc(40dvh - 118px)); margin: 4px 0; padding: 6px 10px; }
+  .approval:has(.approval-rule) .approval-preview { max-height: max(64px, calc(40dvh - 170px)); } /* 多一行按钮 / One more row of buttons. */
   .pair-grid { flex-direction: column; }
   /* 手机上所有可输入控件至少 16px，iOS 不再放大页面 / No iOS focus zoom on phones. */
   input:not([type="checkbox"]):not([type="radio"]), select, textarea { font-size: 16px; }

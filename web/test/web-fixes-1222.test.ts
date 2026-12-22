@@ -456,6 +456,57 @@ test("B8. holding Enter or Esc answers one approval, not the queue behind it", (
   dispose();
 });
 
+test("an approval offers the narrow rule first, and lasting ones only to a device that may set them", () => {
+  const replies: unknown[] = [];
+  const card = (item: object, canManage = true) => {
+    const mounted = mountWith(nodes, ApprovalCards, {
+      items: [{ permission_id: "p1", resources: ["x"], ...item }], submitting: {}, unsupported: false, canManage,
+      onReply: (...reply: unknown[]) => { replies.push(reply); },
+    });
+    const buttons = findAll(mounted.root, (node) => node.tag === "button");
+    return { ...mounted, buttons, labels: buttons.map(textOf) };
+  };
+  const command = { action: "h.bash", suggested_rule: { command_prefix: "cargo test" } };
+  const shell = card(command);
+  assert.match(textOf(shell.root), /运行命令/);
+  assert.ok(!textOf(shell.root).includes("h.bash"), "scripts ask under the same plain name");
+  assert.deepEqual(shell.labels, ["允许一次", "总是允许 cargo test", "总是允许运行命令", "拒绝"]);
+  for (const button of shell.buttons) button.props.onClick();
+  assert.deepEqual(replies, [["p1", "once"], ["p1", "always", { command_prefix: "cargo test" }], ["p1", "always"], ["p1", "reject"]]);
+  shell.dispose();
+
+  const edit = card({ action: "h.apply_patch", suggested_rule: { directory: "D:\\work\\app\\src" } });
+  assert.deepEqual(edit.labels, ["允许一次", "总是允许改 …\\src", "总是允许修改文件", "拒绝"]);
+  assert.match(String(edit.buttons[1].props.title), /D:\\work\\app\\src/, "the full folder is one hover away");
+  edit.dispose();
+
+  const plain = card({ action: "mcp__files__write" });
+  assert.deepEqual(plain.labels, ["允许一次", "本会话总是允许", "拒绝"]);
+  plain.dispose();
+  const viewer = card(command, false);
+  assert.deepEqual(viewer.labels, ["允许一次", "拒绝"], "the server refuses a lasting rule from this device");
+  viewer.dispose();
+});
+
+test("a suggested rule travels from the request to the reply unchanged", async () => {
+  const asked = (suggested_rule: unknown) => reduceState(createInitialState(), { type: "event.received",
+    event: event(1, "permission.requested", { permission_id: "p1", call_id: "c1", action: "bash", resources: ["cargo test"], suggested_rule }),
+  }).sessions.s1.pendingPermissions[0];
+  assert.deepEqual(asked({ command_prefix: "cargo test" }).suggested_rule, { command_prefix: "cargo test" });
+  for (const nothing of [null, undefined, "cargo test", ["cargo test"]]) assert.equal(asked(nothing).suggested_rule, undefined);
+
+  await inRoot(async () => {
+    const sent: unknown[] = [];
+    const crud = sessionCrud({ client: { mutate: async (method: string, params: object) => { sent.push([method, params]); return {}; } } });
+    await crud.handlePermissionReply("p1", "always", { command_prefix: "cargo test" });
+    await crud.handlePermissionReply("p2", "always");
+    assert.deepEqual(sent, [
+      ["permission.reply", { permission_id: "p1", decision: "always", rule: { command_prefix: "cargo test" } }],
+      ["permission.reply", { permission_id: "p2", decision: "always" }],
+    ]);
+  });
+});
+
 const inspector = (props: object) => {
   const noop = () => {};
   const mounted = mountWith(nodes, WorkbenchInspector, {

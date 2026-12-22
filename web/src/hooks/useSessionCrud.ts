@@ -14,6 +14,7 @@ import { buildCreateSessionParams, type StateAction } from "../state.tsx";
 import type {
   AppState,
   PermissionDecision,
+  PermissionRule,
   SessionView,
   Tier,
   TierBindingTarget,
@@ -348,14 +349,14 @@ export function useSessionCrud(opts: {
     );
   };
 
-  const handlePermissionReply = async (permissionId: string, decision: PermissionDecision) => {
+  const handlePermissionReply = async (permissionId: string, decision: PermissionDecision, rule?: PermissionRule) => {
     let expired = false;
     setSubmittingPermissions((prev) => ({ ...prev, [permissionId]: true }));
     try {
       const reply = await opts.safeRpc(() =>
         opts.client.mutate(
           "permission.reply",
-          { permission_id: permissionId, decision },
+          { permission_id: permissionId, decision, ...(rule ? { rule } : {}) },
           { dedupeKey: `permission.reply:${permissionId}` },
         ).catch((err) => {
           if (err instanceof RpcError && err.codeName === "NOT_FOUND") {

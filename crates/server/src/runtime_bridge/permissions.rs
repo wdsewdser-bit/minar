@@ -128,6 +128,38 @@ fn scoped_rule_matches(directory: &str, prefix: &str, item: &str) -> bool {
     norm(path).starts_with(norm(dir))
 }
 
+/// The narrowest lasting rule that still covers this call, offered beside "always allow everything of this kind".
+/// `None` when no such rule would match it: chained commands, MCP tools, browser hosts, relative paths.
+fn suggested_rule(action: &str, resources: &Value) -> Option<Value> {
+    let items: Vec<&str> = resources.as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
+    let first = items.first()?.trim();
+    let rule = if canonical_permission_action(action) == "bash" {
+        json!({"command_prefix": command_rule_prefix(first)?})
+    } else if is_file_write_tool(action) {
+        // A whole drive is never "the folder this file is in".
+        let dir = std::path::Path::new(first).parent().filter(|dir| dir.parent().is_some())?;
+        json!({"directory": dir})
+    } else {
+        return None;
+    };
+    let scope = RuleScope::parse(&rule).ok()?;
+    items.iter().all(|item| scoped_rule_matches(&scope.directory, &scope.command_prefix, item)).then_some(rule)
+}
+
+/// `cargo test` of `cargo test -p x`, `npm run build` of `npm run build --watch`. An option in second place says nothing
+/// about what is touched (`rm -rf target`, `powershell -ExecutionPolicy Bypass …`), so that rule is the whole command.
+fn command_rule_prefix(command: &str) -> Option<&str> {
+    let mut end = command.len();
+    let mut at = 0;
+    for (n, word) in command.split_whitespace().enumerate() {
+        at += command[at..].find(word)? + word.len();
+        if n > 0 && word.starts_with(['-', '/']) { break; }
+        if n > 0 && word != "run" { end = at; break; }
+    }
+    let prefix = &command[..end];
+    (!prefix.is_empty() && !prefix.contains(['"', '\'', '`', '='])).then_some(prefix)
+}
+
 impl PermissionDecisionKind {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -339,6 +371,7 @@ impl PermissionManager {
             "call_id": call_id,
             "background_child_id": background_child,
             "action": action,
+            "suggested_rule": suggested_rule(action, &resources),
             "resources": resources,
             "preview": preview,
             "rule_matches": [],
@@ -831,6 +864,43 @@ mod hot_tests {
         }).unwrap();
         let ok = f.service.permission_reply(&f.admin, cmd).unwrap();
         assert_eq!(ok["status"], "applied");
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_suggests_a_rule_no_wider_than_the_call_it_is_about() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let ws = tempfile::tempdir().unwrap();
+        let src = ws.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let manager = &f.service.permissions;
+        let suggested = |action: &str, resources: Value| {
+            let (id, _rx, _) = manager.request_permission(&sid, "call", action, resources).unwrap();
+            let asked = f.events(&sid, "permission.requested").into_iter().find(|e| e["permission_id"] == json!(id)).unwrap();
+            (id, asked["suggested_rule"].clone())
+        };
+        for (command, prefix) in [
+            ("cargo test -p x", "cargo test"),
+            ("npm run build -- --watch", "npm run build"),
+            ("ls", "ls"),
+            // An option says nothing about what is touched, so the rule keeps going to the first real argument.
+            ("rm -rf target", "rm -rf target"),
+            ("cmd /c dir", "cmd /c dir"),
+        ] {
+            assert_eq!(suggested("h.bash", json!([command])).1, json!({"command_prefix": prefix}), "{command}");
+        }
+        for command in ["cargo test && rm -rf /", "FOO=1 cargo test", "\"C:/Program Files/x.exe\" run", " "] {
+            assert!(suggested("bash", json!([command])).1.is_null(), "{command}");
+        }
+        assert!(suggested("mcp__files__write", json!(["files", "write"])).1.is_null());
+        assert!(suggested("browser:example.com", json!(["example.com"])).1.is_null());
+        assert!(suggested("edit", json!(["relative.rs"])).1.is_null());
+
+        let (id, rule) = suggested("h.edit", json!([src.join("a.rs")]));
+        assert_eq!(rule, json!({"directory": src}));
+        manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&RuleScope::parse(&rule).unwrap())).unwrap();
+        assert!(manager.always_allows(&sid, &["edit"], &json!([src.join("b.rs")])));
+        assert!(!manager.always_allows(&sid, &["edit"], &json!([ws.path().join("c.rs")])));
     }
 
     #[test]

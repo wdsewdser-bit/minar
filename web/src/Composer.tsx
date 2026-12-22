@@ -6,7 +6,7 @@ import { contextRingInfo, formatTurnUsage, windowLabel, type SessionWindow } fro
 import type { DecisionSettings } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
 import type { TurnUsageSummary } from "./types.ts";
-import type { AutoTierSelection, ContextUsage, ModelPoolItem, PendingPermission, PermissionDecision, TierBindingInfo, TierBindingTarget } from "./types.ts";
+import type { AutoTierSelection, ContextUsage, ModelPoolItem, PendingPermission, PermissionDecision, PermissionRule, TierBindingInfo, TierBindingTarget } from "./types.ts";
 import { Icon, Popover, Select } from "./ui.tsx";
 
 export const POLICY_OPTIONS: Array<[string, string, string]> = [
@@ -20,13 +20,22 @@ export const policyLabel = (id: string | undefined) => POLICY_OPTIONS.find((p) =
 const ACTION_LABELS: Record<string, string> = {
   "shell.exec": "运行命令", shell: "运行命令", bash: "运行命令",
   "fs.write": "写文件", write: "写文件",
-  "fs.edit": "修改文件", edit: "修改文件",
+  "fs.edit": "修改文件", edit: "修改文件", apply_patch: "修改文件",
   "fs.read": "读取文件", read: "读取文件",
   "net.fetch": "访问网络", fetch: "访问网络",
   browser: "使用浏览器", run_code: "运行代码", subagent: "派发子代理",
 };
-export const permissionActionLabel = (action: string) =>
-  ACTION_LABELS[action] ?? (action.startsWith("mcp__") ? `调用 MCP 工具 ${action.split("__").slice(1).join(" · ")}` : action);
+export const permissionActionLabel = (action: string) => {
+  const name = action.replace(/^h\./, ""); // 脚本里的 h.bash 就是 bash / A script's h.bash is the same tool.
+  return ACTION_LABELS[name] ?? (name.startsWith("mcp__") ? `调用 MCP 工具 ${name.split("__").slice(1).join(" · ")}` : name);
+};
+
+/** 建议规则的按钮文字和说明；文件夹只写最后一级，全路径在说明里 / Button text and tooltip of a suggested rule. */
+const ruleLabel = (rule: PermissionRule, action: string) => {
+  if (rule.command_prefix) return { text: `总是允许 ${rule.command_prefix}`, title: `本会话里，以“${rule.command_prefix}”开头的命令不再询问；和别的命令连写时仍会询问` };
+  const folder = rule.directory ?? "";
+  return { text: `总是允许改 …${folder.match(/[\\/][^\\/]+(?=[\\/]*$)/)?.[0] ?? folder}`, title: `本会话里，在 ${folder} 里“${permissionActionLabel(action)}”不再询问` };
+};
 
 /**
  * 审批卡：贴在输入框上沿，和输入框是同一张卡片；一次只显示一张，处理完自动换下一张。
@@ -38,7 +47,9 @@ export function ApprovalCards(props: {
   submitting: Record<string, boolean>;
   unsupported: boolean;
   nowMs?: number;
-  onReply: (id: string, decision: PermissionDecision) => void;
+  /** 长期规则只有管理设备能设，其它设备不显示 / Only a managing device may set lasting rules. */
+  canManage: boolean;
+  onReply: (id: string, decision: PermissionDecision, rule?: PermissionRule) => void;
 }) {
   const busy = (perm: PendingPermission) => props.unsupported || !!props.submitting[perm.permission_id];
   const expiresIn = (perm: PendingPermission) => {
@@ -75,7 +86,12 @@ export function ApprovalCards(props: {
             <Show when={perm().preview}><pre class="approval-preview">{perm().preview}</pre></Show>
             <div class="approval-actions">
               <button type="button" class="btn-primary btn-sm" disabled={busy(perm())} onClick={() => props.onReply(perm().permission_id, "once")}>允许一次</button>
-              <button type="button" class="btn-secondary btn-sm" disabled={busy(perm())} title="本会话里同类操作不再询问" onClick={() => props.onReply(perm().permission_id, "always")}>本会话总是允许</button>
+              <Show when={props.canManage}>
+                <Show when={perm().suggested_rule}>
+                  {(rule) => <button type="button" class="btn-secondary btn-sm approval-rule" disabled={busy(perm())} title={ruleLabel(rule(), perm().action).title} onClick={() => props.onReply(perm().permission_id, "always", rule())}><span>{ruleLabel(rule(), perm().action).text}</span></button>}
+                </Show>
+                <button type="button" class="btn-secondary btn-sm" disabled={busy(perm())} title="本会话里同类操作不再询问" onClick={() => props.onReply(perm().permission_id, "always")}>{perm().suggested_rule ? `总是允许${permissionActionLabel(perm().action)}` : "本会话总是允许"}</button>
+              </Show>
               <button type="button" class="btn-danger-ghost btn-sm" disabled={busy(perm())} onClick={() => props.onReply(perm().permission_id, "reject")}>拒绝</button>
             </div>
           </div>

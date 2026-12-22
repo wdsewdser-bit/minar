@@ -1120,7 +1120,7 @@ export function App() {
   );
 
   const approvals = () => (
-    <ApprovalCards items={pendingPermissions()} submitting={sessionCrud.submittingPermissions()} unsupported={isUnsupported("permission.reply")} nowMs={usage.nowMs()} onReply={(id, d) => void sessionCrud.handlePermissionReply(id, d)} />
+    <ApprovalCards items={pendingPermissions()} submitting={sessionCrud.submittingPermissions()} unsupported={isUnsupported("permission.reply")} nowMs={usage.nowMs()} canManage={canManage()} onReply={(id, d, rule) => void sessionCrud.handlePermissionReply(id, d, rule)} />
   );
 
   const banners = () => (

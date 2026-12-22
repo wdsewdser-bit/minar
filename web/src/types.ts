@@ -272,12 +272,16 @@ export interface TimelineMessage {
   extracted_notes?: string[];
 }
 
+/** 比“这类操作总是允许”更窄的长期规则：一种命令，或一个文件夹 / A lasting rule narrower than the whole kind of operation: one command or one folder. */
+export interface PermissionRule { directory?: string; command_prefix?: string }
+
 export interface PendingPermission {
   permission_id: string;
   call_id: string;
   action: string;
   resources: string[];
   preview?: string;
+  suggested_rule?: PermissionRule;
   expires_at_ms: number;
 }
 
