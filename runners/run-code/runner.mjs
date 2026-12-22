@@ -101,6 +101,17 @@ function onWorkerFatal(worker, message) {
   }
 }
 
+// A script cut short by a timeout or cancel may still be looping; the next call needs a clean worker.
+function discardWorker(worker) {
+  if (warmWorker === worker) {
+    warmWorker = null;
+  }
+  if (!shuttingDown) {
+    spawnWorker();
+  }
+  void worker.terminate().catch(() => {});
+}
+
 async function forceTerminateCall(call, code, message) {
   if (call.settled) return;
   call.settled = true;
@@ -160,13 +171,15 @@ function onWorkerMessage(worker, msg) {
   }
 
   if (msg.type === "exec_result") {
+    const { abandoned, ...result } = msg;
     const call = activeCall;
     call.settled = true;
     clearCallTimers(call);
     activeCall = null;
+    if (abandoned) discardWorker(worker);
     const durationMs = Number((process.hrtime.bigint() - call.startNs) / 1_000_000n);
     writeMsg({
-      ...msg,
+      ...result,
       duration_ms: durationMs,
     });
   }

@@ -747,6 +747,7 @@ function handleExec(msg) {
     settled: false,
     finish: null,
     completeDrain: null,
+    running: false,
   };
   activeCall = state;
 
@@ -771,6 +772,8 @@ function handleExec(msg) {
     const durationMs = Number((process.hrtime.bigint() - startNs) / 1_000_000n);
     const extraDrained =
       Array.isArray(drainedRpcs) && drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {};
+    // Cut short by a timeout or cancel: the script may keep looping in this worker.
+    const extraAbandoned = state.running ? { abandoned: true } : {};
     const extraLogTruncation =
       state.droppedLogCalls > 0 || state.logsTruncated
         ? {
@@ -790,6 +793,7 @@ function handleExec(msg) {
         duration_ms: durationMs,
         revoked_late_timers: state.revokedLateTimers,
         ...extraDrained,
+        ...extraAbandoned,
         ...extraLogTruncation,
       });
     } else {
@@ -802,6 +806,7 @@ function handleExec(msg) {
         duration_ms: durationMs,
         revoked_late_timers: state.revokedLateTimers,
         ...extraDrained,
+        ...extraAbandoned,
         ...extraLogTruncation,
       });
     }
@@ -820,6 +825,7 @@ function handleExec(msg) {
   function completeDrain() {
     if (state.settled || !state.drainTarget) return;
     const { scriptOk, scriptSnapshot, scriptError, settledRpcs } = state.drainTarget;
+    state.running = false;
     const failedRpc = settledRpcs.find((r) => !r.ok);
     if (scriptOk && failedRpc) {
       emitResult(false, failedRpc.error, settledRpcs);
@@ -833,6 +839,7 @@ function handleExec(msg) {
   function onScriptSettled(scriptOk, scriptPayload) {
     if (state.settled || state.draining) return;
     if (state.pendingRpc.size === 0) {
+      state.running = false;
       finish(scriptOk, scriptPayload);
       return;
     }
@@ -876,6 +883,7 @@ function handleExec(msg) {
 
   let promise;
   try {
+    state.running = true;
     promise = script.runInContext(context, {
       timeout: timeoutMs,
       breakOnSigint: true,

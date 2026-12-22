@@ -1761,3 +1761,29 @@ test("lone surrogates leave the runner as U+FFFD instead of unparsable JSON", as
   // serde_json rejects a \udXXX escape that is not half of a pair, and the whole line with it.
   for (const line of rawLines) assert.doesNotMatch(line, /(?<!\\)(?:\\\\)*\\ud[89a-f]/i);
 });
+
+test("a script left running by a timeout or cancel cannot stall the next call", async (t) => {
+  let started;
+  const runner = new RunnerHarness(async () => {
+    started?.();
+    return await new Promise(() => {});
+  });
+  t.after(() => runner.close());
+  const ready = await runner.ready();
+  const retryLoop = "for (;;) { try { await h.bash('x'); } catch {} }";
+
+  const timedOut = await runner.exec("retry-timeout", retryLoop, 80);
+  assert.equal(timedOut.error.code, "TIMEOUT");
+  assert.equal("abandoned" in timedOut, false);
+  const afterTimeout = await runner.exec("after-timeout", "return 1;", 1000);
+  assert.equal(afterTimeout.ok, true, JSON.stringify(afterTimeout));
+
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const cancelled = runner.exec("retry-cancel", retryLoop, 5000);
+  await startedPromise;
+  runner.cancel("retry-cancel");
+  assert.equal((await cancelled).error.code, "CANCELLED");
+  const afterCancel = await runner.exec("after-cancel", "return 2;", 1000);
+  assert.equal(afterCancel.ok, true, JSON.stringify(afterCancel));
+  assert.equal(runner.child.pid, ready.pid);
+});
