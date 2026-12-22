@@ -221,19 +221,53 @@ pub(super) fn canonical_permission_action(name: &str) -> &str {
     name.strip_prefix("h.").unwrap_or(name)
 }
 
-/// 有界批准预览，不要求用户盲批 / Bounded permission preview prevents blind approval.
-pub(super) fn tool_permission_preview(input: &Value) -> Value {
-    json!(input
-        .get("content")
-        .or_else(|| input.get("patch"))
-        .or_else(|| input.get("new_string"))
-        .or_else(|| input.get("cmd"))
-        .or_else(|| input.get("command"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .chars()
-        .take(600)
-        .collect::<String>())
+/// 批准预览最多给这么多字；超出时在末尾写明，不让人以为看到了全部 / Preview cap; truncation is always stated.
+const PERMISSION_PREVIEW_CHARS: usize = 12_000;
+
+/// 有界批准预览，不要求用户盲批：改文件给真实差异，其余给命令、补丁或参数原文。
+/// Bounded permission preview prevents blind approval: a real diff for file changes, else the command, patch or arguments.
+pub(super) fn tool_permission_preview(workspace: &std::path::Path, tool: &str, input: &Value) -> Value {
+    let text = |key: &str| input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let path = text("path").unwrap_or_default();
+    let change = match canonical_permission_action(tool) {
+        "edit" => edit_preview(workspace, &path, input),
+        "write" => text("content").and_then(|content| {
+            let opts = harness_tools::files::WriteOptions { expected_rev: None, force: true };
+            harness_tools::files::prepare_write(workspace, &path, &content, opts).ok()
+                .filter(|plan| plan.before_bytes.is_some()).map(|plan| plan.unified_diff)
+        }),
+        _ => None,
+    };
+    let shown = change.filter(|diff| !diff.is_empty())
+        .or_else(|| ["content", "patch", "new_string", "cmd", "command"].into_iter().find_map(text))
+        .or_else(|| input.as_object().filter(|args| !args.is_empty()).and_then(|_| serde_json::to_string_pretty(input).ok()))
+        .unwrap_or_default();
+    let total = shown.chars().count();
+    if total <= PERMISSION_PREVIEW_CHARS {
+        return json!(shown);
+    }
+    let head: String = shown.chars().take(PERMISSION_PREVIEW_CHARS).collect();
+    json!(format!("{head}\n…（预览已截断：共 {total} 字，只显示前 {PERMISSION_PREVIEW_CHARS} 字）"))
+}
+
+/// 算不出差异（版本过期、锚点对不上）时批准后也会被拒绝，但仍把模型想改的内容列出来。
+/// A stale or mismatched edit is rejected after approval anyway; still list what the model asked for.
+fn edit_preview(workspace: &std::path::Path, path: &str, input: &Value) -> Option<String> {
+    let edits = input.get("edits")?;
+    let rev = input.get("expected_rev").and_then(Value::as_str).map(str::to_owned);
+    let plan = harness_tools::files::resolve_edit_args(workspace, path, edits.clone(), rev, true)
+        .and_then(|(hunks, rev)| harness_tools::files::prepare_edit(workspace, path, hunks, &rev));
+    if let Ok(plan) = plan {
+        return Some(plan.unified_diff);
+    }
+    let one = std::slice::from_ref(edits);
+    let lines = |sign: char, text: Option<&Value>| -> String {
+        text.and_then(Value::as_str).unwrap_or_default().lines().map(|line| format!("{sign}{line}\n")).collect()
+    };
+    Some(edits.as_array().map_or(one, Vec::as_slice).iter().map(|hunk| {
+        let at = hunk.get("start").map(|start| format!("@@ {start}-{} @@\n", hunk.get("end").unwrap_or(start))).unwrap_or_default();
+        format!("{at}{}{}", lines('-', hunk.get("old_anchor").or_else(|| hunk.get("old"))), lines('+', hunk.get("new_text").or_else(|| hunk.get("new"))))
+    }).collect())
 }
 
 /// 只采集已定义的修订/锚点拒绝与真实 Bash 非零退出，不把权限拒绝计作滑坡。/ Track defined revision/anchor rejections and real nonzero exits, never permission denial.
@@ -1181,7 +1215,7 @@ impl SessionToolRunner {
                     call_id.as_str(),
                     &name,
                     resources,
-                    tool_permission_preview(&input),
+                    tool_permission_preview(&workspace_root, &name, &input),
                 )) else {
                     return ToolExecResult {
                         images: Vec::new(),

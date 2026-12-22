@@ -590,7 +590,7 @@ impl SessionRunCodeHost {
                 };
 
                 let decision = if let Some(k) = keeper {
-                    self.tokio_handle.block_on(k.permission(self, tool, resources, tool_permission_preview(&args),
+                    self.tokio_handle.block_on(k.permission(self, tool, resources, tool_permission_preview(&ws_root, tool, &args),
                         &self.async_cancel, Some(&rpc_async_cancel)))?
                 } else {
                     let (perm_id, rx, deadline) = self
@@ -600,7 +600,7 @@ impl SessionRunCodeHost {
                             &self.call_id,
                             tool,
                             resources,
-                            tool_permission_preview(&args),
+                            tool_permission_preview(&ws_root, tool, &args),
                         )
                         .map_err(|_| {
                             ToolsError::PermissionDenied(

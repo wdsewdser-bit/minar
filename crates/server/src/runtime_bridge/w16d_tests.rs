@@ -268,9 +268,27 @@ async fn r2_file_revert_requires_exec_but_context_revert_does_not(){
     f.service.session_context_mutate(&paired,"session.revert",super::w11_review_tests::command("r2-context",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}))).await.unwrap();
 }
 
+#[test]
+fn permission_preview_shows_the_real_change_and_says_when_it_is_cut(){
+    let dir=tempfile::tempdir().unwrap();let ws=dir.path();let before="one\ntwo\nthree\n";
+    std::fs::write(ws.join("a.txt"),before).unwrap();
+    let rev=harness_tools::files::compute_blake3(before.as_bytes()).1;
+    let shown=|tool:&str,input:Value|tool_permission_preview(ws,tool,&input).as_str().unwrap().to_owned();
+    // 版本过期时算不出差异，也要看得到模型想改什么 / A stale edit still shows what was asked for.
+    for rev in [rev.as_str(),"deadbeef"] {
+        let diff=shown("h.edit",json!({"path":"a.txt","expected_rev":rev,"edits":[{"start":2,"end":2,"old_anchor":"two","new_text":"TWO"}]}));
+        assert!(diff.contains("-two\n+TWO"),"{diff}");
+    }
+    let diff=shown("write",json!({"path":"a.txt","content":"one\nthree\n"}));
+    assert!(diff.contains("-two\n")&&!diff.contains("+one"),"{diff}");
+    assert!(shown("daemon_stop",json!({"id":"dev-server"})).contains("dev-server"));
+    assert!(shown("bash",json!({"cmd":"x".repeat(20_000)})).ends_with("（预览已截断：共 20000 字，只显示前 12000 字）"));
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(),before);
+}
+
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_permission_request_includes_file_path_and_bounded_preview(){
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();let details=tool_permission_preview(&json!({"path":"preview.txt","content":"hello preview"}));
+    let f=super::w11_review_tests::Fixture::new();let sid=f.create();let details=tool_permission_preview(std::path::Path::new("."),"write",&json!({"path":"preview.txt","content":"hello preview"}));
     let (id,_rx,_deadline)=f.service.permissions.request_permission_details(&sid,"r2-call","write",json!(["preview.txt"]),details).unwrap();
     let event=&f.events(&sid,"permission.requested")[0];assert_eq!(event["resources"][0],"preview.txt");assert_eq!(event["preview"],"hello preview");
     f.service.permissions.reply(&f.admin,&id,PermissionDecisionKind::Once).unwrap();assert_eq!(f.events(&sid,"permission.resolved").len(),1);
