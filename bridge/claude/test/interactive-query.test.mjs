@@ -115,6 +115,8 @@ test('spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
   assert.equal((await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()).rate_limits.five_hour.utilization,12);
   assert.deepEqual(f.inputs,[{type:'input',text:'hello',paste:true},{type:'kill'}]);
   const {args,env,settings,mcp}=f.calls[0];
+  // The startup sweep finds a crashed bridge's token directory by this pid.
+  assert.match(path.basename(path.dirname(args[args.indexOf('--mcp-config')+1])),new RegExp('^harness-claude-pty-'+process.pid+'-'));
   for(const key of ['-p','--input-format','--output-format']) assert.ok(!args.includes(key),key);
   assert.equal(args[args.indexOf('--tools')+1],'');
   assert.equal(args[args.indexOf('--allowedTools')+1],'mcp__harness__*');

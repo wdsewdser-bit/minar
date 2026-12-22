@@ -164,7 +164,8 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
           checkTranscript(projects,resumeFile,sid);
           if (!fs.existsSync(resumeFile)) throw ptyError('PTY_RESUME_NOT_FOUND','找不到独立 CLI 配置中的旧会话。请切回原通道或新建 Harness 会话。');
         }
-        tmp=fs.mkdtempSync(path.join(os.tmpdir(),'harness-claude-pty-'));
+        // mcp.json 含会话令牌；目录名带上进程号，桥接崩溃后下次启动能认出并清掉 / mcp.json holds the session token; the pid lets the next start clean up after a crash.
+        tmp=fs.mkdtempSync(path.join(os.tmpdir(),'harness-claude-pty-'+process.pid+'-'));
         const [events,screen,settings,mcp,system,expected]=['events.jsonl','screen','settings.json','mcp.json','system.txt','prompt.txt'].map(n=>path.join(tmp,n));
         // Shell variables are expanded as one argument each, not reinterpreted as script text.
         const slash = value => value.split(String.fromCharCode(92)).join('/');

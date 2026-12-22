@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeBridgeSession } from './session.mjs';
+import { sweepTokenFiles } from './temp-files.mjs';
 
 const protocol = JSON.parse(readFileSync(new URL('./protocol.json', import.meta.url), 'utf8'));
 export const PROTOCOL_VERSION = protocol.version;
@@ -356,6 +357,13 @@ if (isMain) {
       }
     },
   });
+
+  // 服务端拉起时才有这个变量，跑测试或手动启动不清理 / Only the Harness host sets this, so tests and manual runs never sweep.
+  if (process.env.HARNESS_CLAUDE_CHANNEL) {
+    void sweepTokenFiles().then(({ length }) => {
+      if (length) process.stderr.write(`[claude-bridge] removed ${length} stale token file(s)\n`);
+    });
+  }
 
   process.stdin.on('end', () => {
     if (exitScheduled) return;
