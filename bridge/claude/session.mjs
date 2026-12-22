@@ -191,6 +191,10 @@ export function buildDefaultCapabilities(overrides = {}) {
   };
 }
 
+// 真实回合和恢复的保活分叉只能从这里取附加环境：少一个变量，前缀指纹就对不上，保活全部失败。
+// Real turns and restored keepalive forks take their extra env only from here; one missing name breaks the prefix fingerprint.
+const queryEnv = (base, extra, windowControl) => ({ ...base, ...extra, ...(windowControl && { DISABLE_AUTO_COMPACT: '1' }) });
+
 export function buildSdkOptions(overrides = {}) {
   const {
     cwd,
@@ -1069,19 +1073,19 @@ export class ClaudeBridgeSession {
     const systemPrompt = recoverSystem(shape, recipe.system_digest);
     const tools = recoverCatalog(shape, recipe.servers);
     const allowedTools = [...LEAN_SDK_BASELINE.allowedTools, ...recipe.servers.filter(s => s.name !== 'harness').map(s => 'mcp__' + s.name + '__*')];
-    const options = buildSdkOptions({ cwd: this.cwd, model: recipe.model, systemPrompt, allowedTools,
+    // The stored recipe does not say whether the turn had a window controller, so try both real-turn forms.
+    const candidates = [true, false].map(windowControl => buildSdkOptions({ cwd: this.cwd, model: recipe.model, systemPrompt, allowedTools,
       effort: recipe.effort, maxThinkingTokens: recipe.max_thinking_tokens, channel: this.channel,
       pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
-      env: { ...this.env, ...(recipe.ttl && { CLAUDE_CODE_PROMPT_CACHE_TTL: recipe.ttl }) } });
+      env: queryEnv(this.env, recipe.ttl && { CLAUDE_CODE_PROMPT_CACHE_TTL: recipe.ttl }, windowControl) }));
     if (fingerprint !== recipe.transcript_digest) {
       throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude native transcript changed');
     }
     if (recipe.servers.length && mcpScriptDigest(mcp_script) !== recipe.mcp_digest) {
       throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude MCP shim changed');
     }
-    if (cacheOptionFingerprint(options, this.channel, this.selfcheck) !== recipe.options_digest) {
-      throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude SDK configuration changed');
-    }
+    const options = candidates.find(o => cacheOptionFingerprint(o, this.channel, this.selfcheck) === recipe.options_digest);
+    if (!options) throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude SDK configuration changed');
     this.#lastSdkOptions = options;
     this.#restoredCache = { tools, servers: recipe.servers, script: mcp_script };
     return { restored: true };
@@ -1732,7 +1736,7 @@ export class ClaudeBridgeSession {
       resumeDropsTurn: p.resumeDropsTurn,
       pathToClaudeCodeExecutable: resolvedCli,
       allowedTools: p.allowedTools,
-      env: { ...this.env, ...(p.env || {}), ...(control && { DISABLE_AUTO_COMPACT: "1" }) },
+      env: queryEnv(this.env, p.env, control),
       channel: this.channel,
       abortController,
       ...(!interactive ? { hooks: { ...hooks, PostToolBatch: [{ ...windowBatch, hooks: [batchHook] }] } } : {}),
