@@ -28,6 +28,7 @@ import { useSubagentSync } from "./hooks/useSubagentSync.ts";
 import { useUsagePolling } from "./hooks/useUsagePolling.ts";
 import { canWithdrawInput, withdrawInput, type InputWithdrawal } from "./inputCancelCore.ts";
 import { SessionRevisions } from "./interactionCore.ts";
+import { LazyPage, createLazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
 import { MessageList, revealMessage } from "./Messages.tsx";
 import { withoutModalMarker } from "./modalHistory.ts";
@@ -50,7 +51,7 @@ import { receiptAvailable } from "./runReceiptCore.ts";
 import { formatElapsed, idleBackgroundNote, liveThinkingProgress, runActivity } from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { constraintPatch } from "./sessionConstraintCore.ts";
-import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
+import { SettingsNav, type SettingsSection } from "./settings/SettingsNav.tsx";
 import { buildTierSetParams, effectiveHandoffPercent } from "./settingsCore.ts";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
 import { createDocked } from "./SidePanel.tsx";
@@ -104,6 +105,7 @@ export function App() {
 
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
+  const settingsPage = createLazyPage(() => import("./Settings.tsx"));
   const [settingsDirty, setSettingsDirty] = createSignal(false);
   const [cmdOpen, setCmdOpen] = createSignal(false);
   const [composerFocused, setComposerFocused] = createSignal(false);
@@ -1334,6 +1336,7 @@ export function App() {
           <Show
             when={view() === "chat"}
             fallback={
+              <LazyPage name="设置" page={settingsPage}>{({ Settings }) =>
               <fieldset class="auth-controls" disabled={!ready()} data-region="settings" title={!ready() ? "连接已断开，等待重新连接" : ""}>
                 <Settings
                   section={settingsSection()}
@@ -1441,7 +1444,8 @@ export function App() {
                   localDrafts={ready() ? { enabled: composerDrafts.localEnabled(), set: (enabled) => composerDrafts.enableLocal(enabled) } : undefined}
                   logout={authSession() ? <LogoutButton ready={ready()} onLogout={logoutFromSettings} /> : undefined}
                 />
-              </fieldset>
+              </fieldset>}
+              </LazyPage>
             }
           >
             <div class="chat-area">

@@ -702,3 +702,46 @@ test("C19. an event reaches only the tool card it belongs to, and that card stil
     for (const key of ["document", "window"]) Reflect.deleteProperty(globalThis, key);
   }
 });
+
+test("C20. the first download leaves the settings page out", async () => {
+  const eager = new Set<string>();
+  const visit = async (url: string) => {
+    if (eager.has(url)) return;
+    eager.add(url);
+    const { deps } = (await vite.transformRequest(url, { ssr: true }))!;
+    for (const dep of deps!) if (dep.startsWith("/src/")) await visit(dep);
+  };
+  await visit("/src/App.tsx");
+  assert.ok(eager.has("/src/Sidebar.tsx") && eager.has("/src/turnCore.ts"), "the walk follows static imports");
+  assert.deepEqual([...eager].filter((url) => /Settings\.tsx$/.test(url)), []);
+});
+
+test("C20. a page fetched on first use says it is loading, explains a failure, retries, and opens at once afterwards", async () => {
+  const { LazyPage, createLazyPage } = await vite.ssrLoadModule("/src/LazyPage.tsx");
+  const fetches: Array<{ arrive: (module: { body: string }) => void; fail: (reason: Error) => void }> = [];
+  const page = createLazyPage(() => new Promise((arrive, fail) => { fetches.push({ arrive, fail }); }));
+  const open = () => mountWith(nodes, LazyPage, { name: "设置", page, children: (module: { body: string }) => module.body });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  const left = open();
+  assert.equal(textOf(left.root), "正在加载设置…");
+  left.dispose();
+  const { root, dispose } = open();
+  assert.equal(fetches.length, 1, "coming back while it is on its way does not fetch it twice");
+  fetches[0].fail(new Error("Failed to fetch dynamically imported module"));
+  await settle();
+  const button = (label: string) => findAll(root, (node) => node.tag === "button" && textOf(node) === label)[0];
+  assert.match(textOf(root), /^设置没有加载出来.*Failed to fetch dynamically imported module/);
+  assert.ok(button("刷新页面"), "after a release the old file is gone and only a reload helps");
+  button("重试").props.onClick();
+  assert.equal(textOf(root), "正在加载设置…");
+  fetches[1].arrive({ body: "设置内容" });
+  await settle();
+  assert.equal(textOf(root), "设置内容");
+  dispose();
+
+  const again = open();
+  assert.equal(textOf(again.root), "设置内容", "no flash of the loading hint");
+  assert.equal(fetches.length, 2);
+  again.dispose();
+});

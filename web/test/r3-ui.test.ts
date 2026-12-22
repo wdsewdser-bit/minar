@@ -26,7 +26,7 @@ const vite = await createServer({
 test.after(async () => { await vite.close(); });
 const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
 const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
-const { SETTINGS_SECTIONS, isAdvancedSection } = await vite.ssrLoadModule("/src/Settings.tsx");
+const { SETTINGS_SECTIONS, isAdvancedSection } = await vite.ssrLoadModule("/src/settings/SettingsNav.tsx");
 
 const session = (events: DurableEvent[], messages: unknown[] = [{ message_id: "u1", role: "user", text: "检查", created_at_ms: 1 }]) =>
   ({ id: "s1", session_id: "s1", title: "t", created_at_ms: 1, updated_at_ms: 2, running: false, liveBlocks: {}, events, messages }) as unknown as SessionView;

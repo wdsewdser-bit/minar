@@ -13,7 +13,7 @@ import {
   pairConsume,
   type HarnessRpcClient,
 } from "../rpc.tsx";
-import type { SettingsSection } from "../Settings.tsx";
+import type { SettingsSection } from "../settings/SettingsNav.tsx";
 import type { AuthSessionInfo } from "../types.ts";
 
 export function useAuth(opts: {
