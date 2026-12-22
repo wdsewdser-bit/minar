@@ -1,6 +1,6 @@
 import {For, Show, createEffect, createMemo, createSignal, onCleanup} from "solid-js";
 import { registerModal } from "./modalStack.ts";
-import {render} from "solid-js/web";
+import {Portal, render} from "solid-js/web";
 import {toolPreviews, type ToolPreview} from "./toolImageCore.ts";
 import "./chat-image-preview.css";
 
@@ -123,14 +123,16 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
           {(h) => (
             <Show when={sessionImages().find((x) => x.key === h().key)}>
               {(it) => (
-                <div
-                  class="chat-img-hover"
-                  role="tooltip"
-                  style={{left: Math.max(8, Math.min(h().x, window.innerWidth - 340)) + "px", top: Math.max(8, Math.min(h().y, window.innerHeight - 280)) + "px"}}
-                >
-                  <img src={it().preview.url} alt="" />
-                  <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
-                </div>
+                <Portal>
+                  <div
+                    class="chat-img-hover"
+                    role="tooltip"
+                    style={{left: Math.max(8, Math.min(h().x, window.innerWidth - 340)) + "px", top: Math.max(8, Math.min(h().y, window.innerHeight - 280)) + "px"}}
+                  >
+                    <img src={it().preview.url} alt="" />
+                    <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
+                  </div>
+                </Portal>
               )}
             </Show>
           )}
