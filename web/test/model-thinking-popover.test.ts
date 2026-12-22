@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { computePopoverStyle, listHighlight, popoverInteractions } from "../src/uiCore.ts";
 
 function setup(explicitDismissal: boolean) {
-  const trigger = new EventTarget(), panel = new EventTarget(), other = new EventTarget();
+  const trigger = new EventTarget(), panel = new EventTarget(), other = new EventTarget(), page = new EventTarget();
   let open = false, moves = 0;
   const focusRestored: boolean[] = [];
   const actions = popoverInteractions({
@@ -13,10 +13,11 @@ function setup(explicitDismissal: boolean) {
     close: (restore) => { open = false; focusRestored.push(restore); },
     contains: (target) => target === panel || target === trigger,
     isInPanel: (target) => target === panel,
+    movesTrigger: (target) => target === page,
     reposition: () => { moves++; },
     explicitDismissal: () => explicitDismissal,
   });
-  return { trigger, panel, other, actions, focusRestored, open: () => open, moves: () => moves };
+  return { trigger, panel, other, page, actions, focusRestored, open: () => open, moves: () => moves };
 }
 
 test("model capsule toggles on click; inside clicks and viewport changes do not dismiss it", () => {
@@ -47,10 +48,12 @@ test("model capsule closes on outside click or Esc, restoring focus only for Esc
   assert.deepEqual(p.focusRestored, [false, true]);
 });
 
-test("shared popovers still dismiss on viewport changes unless opted in", () => {
+test("shared popovers close only when a viewport change moves their trigger", () => {
   const p = setup(false);
   p.actions.toggle();
-  p.actions.viewport(p.other);
+  p.actions.viewport(p.other); // streaming output scrolls the chat behind a composer menu
+  assert.equal(p.open(), true);
+  p.actions.viewport(p.page); // window resize, or a scroller that holds the trigger
   assert.equal(p.open(), false);
   assert.equal(p.moves(), 0);
 });

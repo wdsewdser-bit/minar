@@ -12,6 +12,7 @@ export function CommandPalette(props: {
   const [cursor, setCursor] = createSignal(0);
   let dialogEl!: HTMLDivElement;
   let inputEl!: HTMLInputElement;
+  let listEl!: HTMLDivElement;
 
   const filtered = createMemo(() => {
     const q = query().trim().toLowerCase();
@@ -46,18 +47,24 @@ export function CommandPalette(props: {
     item.onSelect();
   };
 
+  const move = (step: number) => {
+    const len = filtered().length;
+    if (!len) return;
+    setCursor((c) => (c + step + len) % len);
+    listEl.children[cursor()]?.scrollIntoView({ block: "nearest" });
+  };
+
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.isComposing) return;
-    const list = filtered();
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      if (list.length) setCursor((c) => (c + 1) % list.length);
+      move(1);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      if (list.length) setCursor((c) => (c - 1 + list.length) % list.length);
+      move(-1);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      runItem(list[cursor()]);
+      runItem(filtered()[cursor()]);
     } else if (e.key === "Escape") {
       e.preventDefault();
       props.onClose();
@@ -90,7 +97,7 @@ export function CommandPalette(props: {
             />
             <span class="kbd mono">ESC</span>
           </div>
-          <div class="cmd-list" role="listbox" aria-label="命令列表">
+          <div ref={listEl} class="cmd-list" role="listbox" aria-label="命令列表">
             <For
               each={filtered()}
               fallback={<div class="cmd-empty">没有匹配的命令或会话</div>}
@@ -101,7 +108,7 @@ export function CommandPalette(props: {
                   role="option"
                   aria-selected={cursor() === idx()}
                   class={`cmd-item${cursor() === idx() ? " active" : ""}`}
-                  onMouseEnter={() => setCursor(idx())}
+                  onMouseMove={() => setCursor(idx())}
                   onClick={() => runItem(item)}
                 >
                   <span class="cmd-item-main">

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { renderToString } from "solid-js/web";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { FirstSession } from "../src/firstSessionCore.ts";
@@ -173,7 +173,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           refreshSessionDirectory: async () => true,
           purgeSessionCaches: () => {},
           setSessionFilter,
-          setView,
+          leaveSettings: () => { setView("chat"); return true; },
           setSheet,
           setUsageRefreshPending: (pending: boolean) => {
             if (!initialized) setUsageRefreshCallsDuringInit += 1;
@@ -192,6 +192,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           ready,
           running,
           activeSession,
+          activeEvents,
           currentTarget: sessionCrud.currentTarget,
         });
         initialized = true;
@@ -365,7 +366,7 @@ test("useUsagePolling computes contextUsage and promptCacheState from activeSess
           refreshSessionDirectory: async () => true,
           purgeSessionCaches: () => {},
           setSessionFilter: () => {},
-          setView: () => {},
+          leaveSettings: () => true,
           setSheet: () => {},
           setUsageRefreshPending: () => {},
           setActionFeedback: () => {},
@@ -379,6 +380,7 @@ test("useUsagePolling computes contextUsage and promptCacheState from activeSess
           ready: () => true,
           running: () => false,
           activeSession: () => active,
+          activeEvents: () => active.events,
           currentTarget: sessionCrud.currentTarget,
         });
 

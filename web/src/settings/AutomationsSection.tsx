@@ -9,6 +9,7 @@ import type { AutomationInput, AutomationRecord } from "../workbenchTypes.ts";
 export interface AutomationsSectionProps {
   automations: AutomationRecord[];
   loading: boolean;
+  loadError?: string;
   canSave: boolean;
   canDelete: boolean;
   canRun: boolean;
@@ -380,7 +381,7 @@ export function AutomationsSection(props: AutomationsSectionProps) {
           when={props.automations.length > 0}
           fallback={
             <div class="sv2-empty-hint">
-              {props.loading ? "正在读取自动化任务列表…" : "暂无定时自动化任务，点右上角「新建任务」即可创建。"}
+              {props.loading ? "正在读取自动化任务列表…" : props.loadError ? `自动化任务读取失败：${props.loadError}` : "暂无定时自动化任务，点右上角「新建任务」即可创建。"}
             </div>
           }
         >
@@ -402,7 +403,7 @@ export function AutomationsSection(props: AutomationsSectionProps) {
                       label={`启用 ${title()}`}
                       checked={auto.enabled}
                       disabled={!props.canSave || props.busyAction === `auto:save:${auto.id}`}
-                      onChange={(enabled) => void props.onSave({ ...auto, enabled })}
+                      onChange={(enabled) => props.onSave({ ...auto, enabled })}
                     />
                   </div>
 

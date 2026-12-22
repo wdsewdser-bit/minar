@@ -1,5 +1,4 @@
-import {For,Index,createEffect,createMemo,createSignal,onCleanup} from "solid-js";
-import {isServer} from "solid-js/web";
+import {For,Index,Show,createEffect,createMemo,createSignal,onCleanup} from "solid-js";
 import type {JSX} from "solid-js";
 import {fenceLanguage,highlight} from "./highlightCore.ts";
 import {copyText} from "./clipboard.ts";
@@ -92,28 +91,22 @@ function CodeBlock(props:{block:Block;streaming?:boolean}){
  const [copied,setCopied]=createSignal<""|"ok"|"failed">("");let timer:ReturnType<typeof setTimeout>|undefined;
  onCleanup(()=>clearTimeout(timer));
  const copy=async()=>{const ok=await copyText(props.block.text??"");setCopied(ok?"ok":"failed");clearTimeout(timer);timer=setTimeout(()=>setCopied(""),1600);};
- // Throttle syntax highlighting while actively streaming a code block so high-frequency deltas stay smooth.
- const [highlightedText,setHighlightedText]=createSignal<string>(props.block.text??"");
+ // 流式输出时最多每 100ms 重新着色一次；新到的文字先按原色接在后面，已着色的部分不重建。
+ // While streaming, recolour at most every 100ms: new text follows uncoloured and the coloured part is not rebuilt.
+ const source=()=>props.block.text??"";
+ const lang=createMemo(()=>props.block.lang);
+ const [settled,setSettled]=createSignal(source());
  let hlTimer:ReturnType<typeof setTimeout>|undefined;
  onCleanup(()=>clearTimeout(hlTimer));
  createEffect(()=>{
-  const text=props.block.text??"";
-  if(isServer||!props.streaming){
-   clearTimeout(hlTimer);
-   setHighlightedText(text);
-   return;
-  }
-  clearTimeout(hlTimer);
-  hlTimer=setTimeout(()=>setHighlightedText(text),100);
+  const text=source();
+  if(props.streaming){hlTimer??=setTimeout(()=>{hlTimer=undefined;setSettled(source());},100);return;}
+  clearTimeout(hlTimer);hlTimer=undefined;
+  setSettled(text);
  });
- const tokens=createMemo(()=>{
-  const text=props.block.text??"";
-  if(!isServer&&props.streaming&&highlightedText()!==text){
-   return [{kind:"",text}];
-  }
-  return highlight(text,props.block.lang);
- });
- return <div class="md-code"><div class="md-code-head"><span class="md-code-lang">{props.block.lang||"代码"}</span><button type="button" class="md-code-copy" aria-live="polite" onClick={()=>void copy()}>{copied()==="ok"?"已复制":copied()==="failed"?"复制失败":"复制"}</button></div><pre><code>{tokens().map(token=>token.kind?<span class={`tk-${token.kind}`}>{token.text}</span>:token.text)}</code></pre></div>;
+ const coloured=createMemo(()=>source().startsWith(settled())?settled():"");
+ const tokens=createMemo(()=>highlight(coloured(),lang()));
+ return <div class="md-code"><div class="md-code-head"><span class="md-code-lang">{props.block.lang||"代码"}</span><button type="button" class="md-code-copy" aria-live="polite" onClick={()=>void copy()}>{copied()==="ok"?"已复制":copied()==="failed"?"复制失败":"复制"}</button></div><pre><code>{tokens().map(token=>token.kind?<span class={`tk-${token.kind}`}>{token.text}</span>:token.text)}{source().slice(coloured().length)}</code></pre></div>;
 }
 type ListNode={text:string;ordered:boolean;children:ListNode[]};
 /** 把扁平条目按 depths 还原成树；depths 每次最多加深一层 / Rebuild the tree from flat items; depths deepen one level at a time. */
@@ -129,9 +122,8 @@ function nestedList(nodes:ListNode[],ordered:boolean,start?:number):JSX.Element{
  const body=()=><For each={nodes}>{node=><li>{inline(node.text)}{node.children.length?nestedList(node.children,node.children[0].ordered):null}</li>}</For>;
  return ordered?<ol start={start}>{body()}</ol>:<ul>{body()}</ul>;
 }
-function render(block:Block,streaming?:boolean):JSX.Element{
+function render(block:Block):JSX.Element{
  switch(block.kind){
-  case "code":return <CodeBlock block={block} streaming={streaming}/>;
   case "ul":return block.depths?nestedList(listTree(block),false):<ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>;
   case "ol":return block.depths?nestedList(listTree(block),true,block.start):<ol start={block.start}><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
   case "heading":return <div class={`md-h md-h${block.level}`} role="heading" aria-level={block.level}>{inline(block.text??"")}</div>;
@@ -183,5 +175,7 @@ export function createBlockParser(){
 export function Markdown(props:{text:string;streaming?:boolean}){
  const parse=createBlockParser();
  const list=createMemo(()=>parse(props.text));
- return <div class="markdown-body"><Index each={list()}>{(block,idx)=><>{render(block(),props.streaming&&idx===list().length-1)}</>}</Index></div>;
+ // 每块只跟踪自己的内容；在这里直接读 list() 会让每个增量重建全部块。
+ // Each block tracks only its own content; reading list() here would rebuild every block on each delta.
+ return <div class="markdown-body"><Index each={list()}>{(block,idx)=><Show when={block().kind==="code"} fallback={<>{render(block())}</>}><CodeBlock block={block()} streaming={props.streaming&&idx===list().length-1}/></Show>}</Index></div>;
 }

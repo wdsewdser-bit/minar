@@ -1,7 +1,6 @@
 import type {
   FeaturePreset,
   HarnessFeatures,
-  ThinkingLevel,
   Tier,
   TierBindingInfo,
   TierBindingTarget,
@@ -418,8 +417,6 @@ export const TIER_LABELS: Record<Tier, { zh: string; en: string }> = {
   xhigh: { zh: "极限 (xhigh)", en: "Extreme (xhigh)" },
 };
 
-export const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
-
 export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeatures {
   const imageTtl =
     typeof raw.image_ttl_turns === "number" && Number.isFinite(raw.image_ttl_turns) && raw.image_ttl_turns >= 0
@@ -484,6 +481,18 @@ export function detectPreset(features: HarnessFeatures): FeaturePreset | null {
   return null;
 }
 
+/**
+ * 实际生效的换窗阈值，规则同服务端 HarnessFeatures::apply_handoff_thresholds：留空时 Claude 通道 75/90，
+ * 其他通道 65/75；只填一个而和另一个冲突时，让开的是没填的那个。
+ * Thresholds in effect, by the server's own rule: defaults differ per channel, and when only one
+ * value is set the unset one moves out of the way.
+ */
+export function effectiveHandoffPercent(softRemind: number | null, forcePercent: number | null, claude: boolean) {
+  const urge = softRemind ?? (claude ? 75 : 65), force = forcePercent ?? (claude ? 90 : 75);
+  if (urge < force) return { urge, force };
+  return forcePercent === null ? { urge, force: Math.min(urge + 10, 99) } : { urge: Math.max(force - 10, 10), force };
+}
+
 export function validateHandoffThresholds(
   softRemind: number | null,
   forcePercent: number | null,
@@ -494,10 +503,9 @@ export function validateHandoffThresholds(
   if (forcePercent !== null && (!Number.isInteger(forcePercent) || forcePercent < 15 || forcePercent > 99)) {
     return "自动换窗阈值需为 15–99 的整数百分比（留空使用自动默认）";
   }
-  const effectiveSoft = softRemind ?? 75;
-  const effectiveForce = forcePercent ?? 90;
-  if (effectiveSoft >= effectiveForce) {
-    return `软提醒阈值（${effectiveSoft}%）必须小于自动换窗阈值（${effectiveForce}%）`;
+  // 只填一个时服务端会自动让开另一个，两个都填且颠倒才算错 / Only an explicit inverted pair is an error.
+  if (softRemind !== null && forcePercent !== null && softRemind >= forcePercent) {
+    return `软提醒阈值（${softRemind}%）必须小于自动换窗阈值（${forcePercent}%）`;
   }
   return null;
 }

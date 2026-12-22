@@ -37,6 +37,7 @@ const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [["time", "按�
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
 
+const PILL_EMPTY = { all: "还没有会话，点上方“新建会话”开始", running: "没有运行中的会话", attn: "没有等你批准的会话", auto: "没有自动化创建的会话" };
 const META_ATTN = "等你批准";
 const META_RUN = "运行中";
 const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
@@ -66,7 +67,7 @@ export function SessionPanel(props: SessionPanelProps) {
   const ids = createMemo(() => list().map((s) => s.session_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
   const groupOf = (id: string) => sessionGroupPref() === "project" ? projectOf(byId().get(id)) : activityGroup(sessionSortAtMs(byId().get(id)), props.nowMs);
   const emptyText = () =>
-    query().trim() ? `没有匹配“${query().trim()}”的会话` : archivedView() ? "没有已归档的会话" : "还没有会话，点上方“新建会话”开始";
+    query().trim() ? `没有匹配“${query().trim()}”的会话` : archivedView() ? "没有已归档的会话" : PILL_EMPTY[pillFilter()];
 
   const menuFor = (s: SessionView): MenuItem[] => {
     const items: MenuItem[] = [

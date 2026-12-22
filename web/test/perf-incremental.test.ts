@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solidPlugin from "vite-plugin-solid";
 import type { DurableEvent } from "../src/types.ts";
 

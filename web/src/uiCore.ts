@@ -135,6 +135,8 @@ export function popoverInteractions(options: {
   close: (restoreFocus: boolean) => void;
   contains: (target: EventTarget | null) => boolean;
   isInPanel: (target: EventTarget | null) => boolean;
+  /** 这次滚动或缩放会不会让触发按钮挪位置 / Whether this scroll or resize moves the trigger. */
+  movesTrigger: (target: EventTarget | null) => boolean;
   reposition: () => void;
   explicitDismissal: () => boolean;
 }) {
@@ -154,7 +156,7 @@ export function popoverInteractions(options: {
     viewport(target: EventTarget | null) {
       if (!options.isOpen() || options.isInPanel(target)) return;
       if (options.explicitDismissal()) options.reposition();
-      else options.close(false);
+      else if (options.movesTrigger(target)) options.close(false);
     },
   };
 }

@@ -4,7 +4,7 @@ import { setThemePref, themePref, type ThemePref } from "./prefs.ts";
 const STUDIO_THEMES: ReadonlyArray<{ id: ThemePref; label: string; bg: string; dot: string }> = [
   { id: "dark", label: "曜石暗 (Obsidian)", bg: "#0f1117", dot: "#2dd4bf" },
   { id: "charcoal", label: "暖炭暗 (Charcoal)", bg: "#1c1b19", dot: "#e88b5a" },
-  { id: "light", label: "纸白亮 (Ivory)", bg: "#f5f5f4", dot: "#0d9488" },
+  { id: "light", label: "纸白亮 (Ivory)", bg: "#f5f5f4", dot: "#0f766e" },
 ];
 
 export function ThemeSwitcher() {

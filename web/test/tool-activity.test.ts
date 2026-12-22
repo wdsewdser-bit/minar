@@ -1,4 +1,4 @@
-import test,{after} from "node:test";import assert from "node:assert/strict";import {createServer} from "vite";import solid from "vite-plugin-solid";import {renderToString} from "solid-js/web";
+import test,{after} from "node:test";import assert from "node:assert/strict";import {createServer} from "./viteServer.ts";import solid from "vite-plugin-solid";import {renderToString} from "solid-js/web";
 import {toolEventsForMessage} from "../src/toolTimeline.ts";
 import type {DurableEvent} from "../src/types.ts";
 /** 去掉标签后的可见文本，断言不依赖具体 DOM 结构 / Visible text without tags. */

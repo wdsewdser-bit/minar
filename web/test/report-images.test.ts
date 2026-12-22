@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { createComponent, renderToString } from "solid-js/web";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
 import { turnFlow } from "../src/turnCore.ts";
 import { buildChildSessionView, latestChildReport, mergeSubagentItems } from "../src/subagentCore.ts";

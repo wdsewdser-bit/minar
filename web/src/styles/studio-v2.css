@@ -533,7 +533,8 @@
   background: var(--ac-soft);
   color: var(--ac-text);
 }
-.insp-close { margin-left: 2px; }
+/* 标签放不下时关闭按钮仍贴在右侧 / The close button stays in view when the tabs overflow. */
+.insp-close { position: sticky; right: 0; margin-left: 2px; background: var(--inspector, var(--side)); }
 
 .insp-body {
   flex: 1;
@@ -690,27 +691,6 @@
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
-}
-.ctx-stack-bar {
-  height: 7px;
-  border-radius: 99px;
-  background: var(--sunken);
-  overflow: hidden;
-  display: flex;
-  gap: 1px;
-}
-.ctx-stack-bar > span {
-  display: block;
-  height: 100%;
-  min-width: 2px;
-  transition: width 0.25s ease;
-}
-.leg-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 2px;
-  display: inline-block;
-  flex: none;
 }
 
 /* Jobs, Daemons & Subagents host */

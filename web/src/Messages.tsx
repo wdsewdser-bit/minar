@@ -1,4 +1,4 @@
-import { createLogMemo } from "./state.tsx";
+import { createLogMemo, createQuiet } from "./state.tsx";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { turnClock } from "./visibility.ts";
 import { isServer } from "solid-js/web";
@@ -704,6 +704,14 @@ const settledTool = (tool: Record<string, unknown>, idle: boolean, inBackground 
   return idle && tool.background !== true ? { ...tool, state: "interrupted" } : tool;
 };
 
+/** 正文之间单独的一步 / A single step between two texts. */
+function ToolStep(props: { events: DurableEvent[] | undefined; settled: boolean; inBackground: boolean; now: number }) {
+  const events = createQuiet(() => props.events), settled = createQuiet(() => props.settled), inBackground = createQuiet(() => props.inBackground);
+  const latest = createMemo(() => toolActivity(events() ?? [])[0]);
+  const tool = createMemo(() => latest() && settledTool(latest(), settled(), inBackground()));
+  return <Show when={tool()}>{(t) => <div class="flow-tool"><ToolCard tool={t()} now={props.now} /></div>}</Show>;
+}
+
 function WindowSwitchCard(props: { detail: string }) {
   const [open, setOpen] = createSignal(false);
   return (
@@ -777,6 +785,7 @@ function ToolGroup(props: {
     const t = toolActivity(props.callData.get(callId) ?? [])[0];
     return t ? settledTool(t, settled(callId), !!props.inBackground?.(callId)) : undefined;
   };
+  const step = (callId: string) => <ToolStep events={props.callData.get(callId)} settled={settled(callId)} inBackground={!!props.inBackground?.(callId)} now={props.now} />;
   const tools = createMemo(() =>
     props.items
       .filter((item): item is Extract<GroupChildSegment, { kind: "tool" }> => item.kind === "tool")
@@ -834,9 +843,7 @@ function ToolGroup(props: {
                     />
                   }
                 >
-                  <Show when={toolFor((item as Extract<GroupChildSegment, { kind: "tool" }>).callId)}>
-                    {(t) => <div class="flow-tool"><ToolCard tool={t()} now={props.now} /></div>}
-                  </Show>
+                  {step((item as Extract<GroupChildSegment, { kind: "tool" }>).callId)}
                 </Show>
               )}
             </For>
@@ -869,6 +876,7 @@ function TurnBody(props: { leadingNotices?: string[]; notices?: string[]; trunca
     if (stop) onCleanup(stop);
   });
   const events = createLogMemo(() => props.events);
+  const running = createQuiet(() => props.running);
   const pending = createMemo(() => props.pending);
   const scanTurnAux = createTurnAuxScanner(PRE_TYPES);
   const turnAux = createMemo(() => scanTurnAux(events()));
@@ -897,7 +905,7 @@ function TurnBody(props: { leadingNotices?: string[]; notices?: string[]; trunca
       if (isFoldOpen(fid)) pinnedOutside.add(fid);
     }
     const evs = events();
-    const base = turnFlow(evs, { liveTail: props.running, pending: pending() });
+    const base = turnFlow(evs, { liveTail: running(), pending: pending() });
     const allKeys = new Set<string>();
     for (const seg of base) {
       if (seg.kind === "group") {
@@ -912,7 +920,7 @@ function TurnBody(props: { leadingNotices?: string[]; notices?: string[]; trunca
       }
     }
     const segments = pinnedOutside.size === 0 ? base : turnFlow(evs, {
-      liveTail: props.running, pending: pending(),
+      liveTail: running(), pending: pending(),
       isPinnedOutside: (seg) => pinnedOutside.has(childFoldId(seg, allKeys)),
     });
     return new Map(segments.map((seg) => {
@@ -968,9 +976,9 @@ function TurnBody(props: { leadingNotices?: string[]; notices?: string[]; trunca
             {(id) => {
               const seg = createMemo(() => flow().get(id));
               return <Show when={seg()}>{(s) => (
-                <Switch fallback={<div class="msg-body" data-flow-part={s().key}><Markdown text={(s() as { text: string }).text} streaming={props.running && id === flowKeys().at(-1)} /></div>}>
+                <Switch fallback={<div class="msg-body" data-flow-part={s().key}><Markdown text={(s() as { text: string }).text} streaming={running() && id === flowKeys().at(-1)} /></div>}>
                   <Match when={s().kind === "tool"}>
-                    <Show when={toolActivity(callData().get((s() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle || !!props.runEnded?.((s() as { callId: string }).callId), !!props.inBackground?.((s() as { callId: string }).callId))} now={now()} /></div>}</Show>
+                    <ToolStep events={callData().get((s() as { callId: string }).callId)} settled={!!props.idle || !!props.runEnded?.((s() as { callId: string }).callId)} inBackground={!!props.inBackground?.((s() as { callId: string }).callId)} now={now()} />
                   </Match>
                   <Match when={s().kind === "report"}>
                     <ReportLine text={(s() as { text: string }).text} images={(s() as { images?: unknown[] }).images} />
@@ -984,7 +992,7 @@ function TurnBody(props: { leadingNotices?: string[]; notices?: string[]; trunca
                       runEnded={props.runEnded}
                       inBackground={props.inBackground}
                       now={now()}
-                      running={props.running}
+                      running={running()}
                       isLast={id === flowKeys().at(-1)}
                       thinkingScroll={props.thinkingScroll}
                       layoutOrder={flowKeys()}
@@ -1004,7 +1012,7 @@ function TurnBody(props: { leadingNotices?: string[]; notices?: string[]; trunca
                     <WindowSwitchCard detail={(s() as { detail: string }).detail} />
                   </Match>
                   <Match when={s().kind === "reasoning"}>
-                    <Thinking reasoning={(s() as { text: string }).text} live={props.running && id === flowKeys().at(-1)} foldId={id} scrollPositions={props.thinkingScroll} layoutOrder={flowKeys()} />
+                    <Thinking reasoning={(s() as { text: string }).text} live={running() && id === flowKeys().at(-1)} foldId={id} scrollPositions={props.thinkingScroll} layoutOrder={flowKeys()} />
                   </Match>
                 </Switch>
               )}</Show>;

@@ -1,6 +1,6 @@
 import {For, Show, createEffect, createMemo, createSignal, onCleanup} from "solid-js";
 import { registerModal } from "./modalStack.ts";
-import {render} from "solid-js/web";
+import {Portal, render} from "solid-js/web";
 import {toolPreviews, type ToolPreview} from "./toolImageCore.ts";
 import "./chat-image-preview.css";
 
@@ -60,7 +60,12 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
   const [hover, setHover] = createSignal<{key: string; x: number; y: number} | null>(null);
   createEffect(() => {
     const items = previews().map((p, i) => ({key: keyOf(i), preview: p, name: baseName(p.path) || props.name()}));
-    setOwners((o) => (o.some((x) => x.id === id) ? o.map((x) => (x.id === id ? {id, items} : x)) : [...o, {id, items}]));
+    // 多数工具卡没有图片，不登记，免得每来一条事件就把所有卡片走一遍 / Most cards have no image; registering them would make every event walk all cards.
+    setOwners((o) => {
+      const rest = o.filter((x) => x.id !== id);
+      if (items.length === 0) return rest.length === o.length ? o : rest;
+      return [...rest, {id, items}].sort((a, b) => Number(a.id) - Number(b.id));
+    });
   });
   // 流式渲染可能替换缩略图按钮，旧按钮收不到 mouseleave；滚动也不会触发它。
   // 预览显示期间改用全局指针/滚动判定，指针不在缩略图上就关闭 /
@@ -123,14 +128,16 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
           {(h) => (
             <Show when={sessionImages().find((x) => x.key === h().key)}>
               {(it) => (
-                <div
-                  class="chat-img-hover"
-                  role="tooltip"
-                  style={{left: Math.max(8, Math.min(h().x, window.innerWidth - 340)) + "px", top: Math.max(8, Math.min(h().y, window.innerHeight - 280)) + "px"}}
-                >
-                  <img src={it().preview.url} alt="" />
-                  <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
-                </div>
+                <Portal>
+                  <div
+                    class="chat-img-hover"
+                    role="tooltip"
+                    style={{left: Math.max(8, Math.min(h().x, window.innerWidth - 340)) + "px", top: Math.max(8, Math.min(h().y, window.innerHeight - 280)) + "px"}}
+                  >
+                    <img src={it().preview.url} alt="" />
+                    <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
+                  </div>
+                </Portal>
               )}
             </Show>
           )}

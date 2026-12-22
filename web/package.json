@@ -11,7 +11,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test --test-timeout=120000 --import ./test/watchdog.ts test/*.test.ts"
   },
   "dependencies": {
     "solid-js": "^1.9.5"

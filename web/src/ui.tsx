@@ -110,6 +110,7 @@ export function Popover(props: {
     close,
     contains: (target) => isInPanel(target) || (target instanceof Node && !!trigger?.contains(target)),
     isInPanel,
+    movesTrigger: (target) => !(target instanceof Node) || !!trigger && target.contains(trigger),
     reposition: place,
     explicitDismissal: () => props.explicitDismissal === true,
     open: () => {
@@ -380,11 +381,13 @@ export function Select(props: {
   );
 }
 
-/** 开关：原生 checkbox 保证键盘和读屏可用 / Switch built on a native checkbox for keyboard and screen readers. */
-export function Toggle(props: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
+/** 开关：原生 checkbox 保证键盘和读屏可用；onChange 得到 false 表示没保存成，拨回原位 /
+ * Switch built on a native checkbox for keyboard and screen readers; an onChange that yields false saved nothing, so it moves back. */
+export function Toggle(props: { checked: boolean; onChange: (v: boolean) => unknown; label: string; disabled?: boolean }) {
+  const change = async (el: HTMLInputElement) => { if ((await props.onChange(el.checked)) === false) el.checked = props.checked; };
   return (
     <label class="switch" title={props.label}>
-      <input type="checkbox" role="switch" aria-label={props.label} checked={props.checked} disabled={props.disabled} onChange={(e) => props.onChange(e.currentTarget.checked)} />
+      <input type="checkbox" role="switch" aria-label={props.label} checked={props.checked} disabled={props.disabled} onChange={(e) => void change(e.currentTarget)} />
       <span class="switch-track" aria-hidden="true" />
     </label>
   );

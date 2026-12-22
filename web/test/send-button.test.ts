@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solidPlugin from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
 

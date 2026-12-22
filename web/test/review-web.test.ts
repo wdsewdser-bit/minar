@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createServer, loadConfigFromFile } from "vite";
+import { loadConfigFromFile } from "vite";
+import { createServer } from "./viteServer.ts";
 import { createSettingsDraft } from "../src/settingsDraft.ts";
 
 test("saving a settings snapshot advances the baseline without losing newer edits", async () => {

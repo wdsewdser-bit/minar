@@ -19,16 +19,3 @@ export interface AgyAccount {
   cooldown_estimated: boolean;
   last_error: string | null;
 }
-
-export interface AgyStatusResponse {
-  logged_in: boolean;
-  active: string | null;
-  auto_rotate: boolean;
-  login_state: string;
-  authorization_url: string | null;
-  browser_opened_by_cli: boolean;
-  plan_options?: string[];
-  plan_max?: number | null;
-  accounts_root?: string;
-  accounts: AgyAccount[];
-}

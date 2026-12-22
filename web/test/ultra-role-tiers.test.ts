@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { renderToString } from "solid-js/web";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
 import { PRESET_FEATURES, setUltraRoleTier, TIER_ORDER } from "../src/settingsCore.ts";
 import { buildCreateSessionParams } from "../src/stateCore.ts";

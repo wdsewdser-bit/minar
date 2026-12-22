@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
 import { boardChanged, subagentPanelPoll, SubagentRefreshGate } from "../src/subagentCore.ts";
 import type { TeamBoard } from "../src/types.ts";

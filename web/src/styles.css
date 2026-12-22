@@ -46,10 +46,9 @@
   --ac: #2dd4bf; --ac-hover: #5eead4; --ac-text: #2dd4bf; --on-ac: #042f2e;
   --ac-soft: rgba(45, 212, 191, 0.12); --ac-border: rgba(45, 212, 191, 0.30);
   --attn: #fbbf24; --attn-soft: rgba(251, 191, 36, 0.11); --attn-line: rgba(251, 191, 36, 0.34);
-  --danger: #f87171; --danger-soft: rgba(248, 113, 113, 0.12);
+  --danger: #f87171; --danger-soft: rgba(248, 113, 113, 0.12); --on-danger: #450a0a;
   --ok: #34d399; --ok-soft: rgba(52, 211, 153, 0.12);
   --add: #6ee7b7; --del: #fca5a5; --add-bg: rgba(52, 211, 153, 0.11); --del-bg: rgba(248, 113, 113, 0.12);
-  --c-sys: #818cf8; --c-tower: #c084fc; --c-files: #38bdf8; --c-msgs: #2dd4bf;
   --syn-kw: #c084fc; --syn-str: #86efac; --syn-num: #fbbf24; --syn-com: #64748b; --syn-add: var(--add); --syn-del: var(--del);
   --inset-shine: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --shadow: 0 12px 36px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
@@ -67,7 +66,6 @@
   --text-user: #f7f4ee;
   --ac: #e88b5a; --ac-hover: #f2a276; --ac-text: #f2a276; --on-ac: #241005;
   --ac-soft: rgba(232, 139, 90, 0.14); --ac-border: rgba(232, 139, 90, 0.35);
-  --c-msgs: #e88b5a;
   color-scheme: dark;
 }
 
@@ -78,13 +76,12 @@
   --panel: var(--sunken); --raised: #ffffff;
   --line: #e4e4e0; --line-strong: #d1d1cc; --text: #16181d; --sub: #4b5260; --mute: #5d6472;
   --text-user: #102a27;
-  --ac: #0d9488; --ac-hover: #0f766e; --ac-text: #0f766e; --on-ac: #ffffff;
+  --ac: #0f766e; --ac-hover: #115e59; --ac-text: #0f766e; --on-ac: #ffffff;
   --ac-soft: rgba(13, 148, 136, 0.10); --ac-border: rgba(13, 148, 136, 0.28);
   --attn: #b45309; --attn-soft: rgba(180, 83, 9, 0.10); --attn-line: rgba(180, 83, 9, 0.28);
-  --danger: #dc2626; --danger-soft: rgba(220, 38, 38, 0.10);
+  --danger: #dc2626; --danger-soft: rgba(220, 38, 38, 0.10); --on-danger: #ffffff;
   --ok: #15803d; --ok-soft: rgba(21, 128, 61, 0.10);
   --add: #15803d; --del: #b91c1c; --add-bg: rgba(22, 163, 74, 0.10); --del-bg: rgba(220, 38, 38, 0.10);
-  --c-sys: #6366f1; --c-tower: #9333ea; --c-files: #0284c7; --c-msgs: #0d9488;
   --syn-kw: #7c3aed; --syn-str: #15803d; --syn-num: #b45309; --syn-com: #64748b; --syn-add: var(--add); --syn-del: var(--del);
   --inset-shine: inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --shadow: 0 8px 28px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
@@ -178,8 +175,8 @@ textarea { resize: vertical; }
 .btn-secondary:hover:not(:disabled) { background: var(--hover); }
 .btn-ghost { color: var(--sub); }
 .btn-ghost:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-.btn-danger { background: var(--danger); color: #fff; }
-.btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
+.btn-danger { background: var(--danger); color: var(--on-danger); }
+.btn-danger:hover:not(:disabled) { filter: brightness(0.92); }
 .btn-danger-ghost { color: var(--danger); border-color: transparent; }
 .btn-danger-ghost:hover:not(:disabled) { background: var(--danger-soft); }
 .btn-link { color: var(--ac-text); display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); padding: 2px 0; }
@@ -301,6 +298,8 @@ fieldset.auth-controls { border: 0; margin: 0; padding: 0; min-width: 0; min-hei
 fieldset[data-region="settings"] { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 fieldset[data-region="sidebar"] { display: flex; min-height: 0; }
 fieldset[data-region="main"] { display: flex; flex-direction: column; min-height: 0; position: relative; background: var(--bg); }
+/* 整页占位撑满，手机底栏才不会跟着上移 / A full-page placeholder fills the column, so the bottom bar on phones stays put. */
+fieldset[data-region="main"] > .empty-state { flex: 1; min-height: 0; overflow-y: auto; }
 
 /* 侧栏 */
 .sidebar { display: flex; flex-direction: column; width: 100%; min-height: 0; background: var(--side); border-right: 1px solid var(--line); }
@@ -430,7 +429,8 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .chat-area { flex: 1; min-height: 0; display: flex; }
 .chat-col { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 /* position: relative 让 .sr-only 等绝对定位后代留在滚动区内 / Keep absolutely positioned descendants inside the scroller. */
-.messages-scroll { position: relative; flex: 1; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; min-height: 0; }
+/* contain: size 让正文变长只重排自己，不牵动旁边的检查器 / Growing text lays out only this box, not the inspector beside it. */
+.messages-scroll { contain: size; position: relative; flex: 1; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; min-height: 0; }
 .col { width: 100%; max-width: var(--col-w); margin: 0 auto; padding-left: var(--s6); padding-right: var(--s6); }
 .timeline-content { padding-top: var(--s6); padding-bottom: var(--s4); }
 .empty-state {
@@ -445,7 +445,7 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .home-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-top: var(--s2); }
 @media (min-width: 768px) {
   .chat-col.is-home { justify-content: center; padding-bottom: 12vh; }
-  .chat-col.is-home .messages-scroll { flex: 0 1 auto; }
+  .chat-col.is-home .messages-scroll { flex: 0 1 auto; contain: none; }
   .chat-col.is-home .timeline-content { padding-bottom: 0; }
   .chat-col.is-home .home { padding: 0 0 var(--s3); }
 }
@@ -724,7 +724,6 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .subagent-card > summary .tool-summary-copy { display: contents; }
 /* 头像和名字是一组：同一个 order，间距收紧 / The avatar and the name read as one unit. */
 .subagent-card > summary > .agent-avatar { order: 1; margin-right: -2px; }
-.ab-name .agent-avatar { margin-right: 6px; vertical-align: -3px; }
 .subagent-card > summary .sa-name { order: 1; flex: 0 1 auto; min-width: 0; max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 600; }
 .subagent-card > summary .st { order: 2; flex: none; font-size: var(--fs-xs); color: var(--mute); }
 /* 分组本身也是 .fold，会给子级状态补“·”，这里去掉 / The enclosing group's separators don't apply here. */
@@ -742,24 +741,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .sa-open { position: absolute; top: 1px; right: 0; min-height: 22px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px; color: var(--mute); font-size: var(--fs-xs); opacity: 0; transition: opacity 0.12s; }
 .subagent-wrap:hover > .sa-open, .sa-open:focus-visible, .subagent-card.is-running + .sa-open { opacity: 1; }
 .sa-open:hover { color: var(--ac-text); border-color: var(--line-strong); background: var(--surface); }
-
-/* 输入框上方的运行中子代理汇总 / Running subagents above the composer. */
-.agents-bar { margin-bottom: var(--s2); min-width: 0; border: 1px solid var(--line); border-radius: var(--r2); background: var(--panel); }
-.agents-bar-head { display: flex; align-items: center; gap: 4px; padding-right: 4px; min-width: 0; }
-.agents-bar-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--s2); min-height: 34px; padding: 4px var(--s2) 4px var(--s3); border-radius: var(--r2); text-align: left; font-size: var(--fs-sm); color: var(--sub); }
-.agents-bar-toggle:hover { background: var(--hover); }
-.agents-bar-count { flex: none; color: var(--ac-text); font-weight: 600; font-variant-numeric: tabular-nums; }
-.agents-bar-latest { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agents-bar-latest b { margin-right: 6px; color: var(--text); font-weight: 600; }
-.agents-bar-all { flex: none; }
-.agents-bar-list { list-style: none; margin: 0; padding: 2px 4px 4px; max-height: min(34vh, 300px); overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); }
-.agents-bar-list button { width: 100%; display: grid; grid-template-columns: minmax(0, 17ch) minmax(0, 1fr) auto; grid-template-areas: "name line time"; align-items: center; column-gap: var(--s3); min-height: 32px; padding: 3px var(--s2); border-radius: 6px; text-align: left; font-size: var(--fs-sm); }
-.agents-bar-list button:hover:not(:disabled) { background: var(--hover); }
-.ab-name, .ab-line, .ab-time { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ab-name { grid-area: name; color: var(--text); font-weight: 600; }
-.ab-line { grid-area: line; color: var(--sub); }
-.ab-time { grid-area: time; color: var(--mute); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
-@media (pointer: coarse) { .sa-open { top: -4px; min-height: 34px; opacity: 1; } .agents-bar-toggle { min-height: 40px; } .agents-bar-all { min-height: 40px; } }
+@media (pointer: coarse) { .sa-open { top: -4px; min-height: 34px; opacity: 1; } }
 @media (max-width: 767px) {
   /* 手机：第一行名字、状态、耗时，第二行最新进展 / Phones: name, state and time, then the progress line. */
   .fold.subagent-card > summary { flex-wrap: wrap; row-gap: 0; }
@@ -769,7 +751,6 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .fold.subagent-card > summary .chev { order: 2; }
   .subagent-card > summary .sa-latest, .fold.subagent-card > summary .s { order: 6; flex: 0 0 100%; }
   .sa-open { opacity: 1; }
-  .agents-bar-list button { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name time" "line line"; min-height: 46px; }
 }
 
 /* 输入区：上方最多一样东西（审批卡），它和输入框是同一张卡片 / Composer: at most one thing on top, the approval card. */
@@ -1048,12 +1029,6 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .ctx-ring { position: relative; display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 6px 0 3px; margin-left: -3px; border-radius: 6px; flex: none; cursor: default; color: var(--sub); }
 .ctx-pct { font-size: var(--fs-xs); }
 .ctx-ring:hover, .ctx-ring:focus-visible { background: var(--hover); }
-.ctx-ring circle { fill: none; stroke-width: 2.2; }
-.ctx-track { stroke: var(--line-strong); }
-.ctx-fill { stroke: var(--sub); stroke-linecap: round; }
-.ctx-unknown { stroke: var(--mute); }
-.ctx-ring.tone-warn .ctx-fill { stroke: var(--warn); }
-.ctx-ring.tone-danger .ctx-fill { stroke: var(--danger); }
 .ctx-ring::after {
   content: attr(data-tip); position: absolute; bottom: calc(100% + 8px); left: 0; width: max-content; max-width: min(280px, 80vw);
   padding: 6px 10px; border-radius: var(--r1); background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow);

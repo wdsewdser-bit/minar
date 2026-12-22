@@ -1,6 +1,7 @@
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
-import type { HarnessRpcClient } from "./rpcCore.ts";
+import { explainError } from "./providerCore.ts";
+import { RpcError, type HarnessRpcClient } from "./rpcCore.ts";
 import type { AutoMakefunSettings, DurableEvent, SessionView } from "./types.ts";
 import {
   cancelJobRpc,
@@ -25,6 +26,10 @@ import type {
   WorkbenchTab,
 } from "./workbenchTypes.ts";
 
+/** 读取失败的说明；服务端没有这个方法不算失败 / Why a read failed; a missing method is not a failure. */
+const readError = (err: unknown) =>
+  err instanceof RpcError && err.isCapabilityUnsupported ? "" : explainError(err instanceof Error ? err.message : String(err));
+
 export function createInspectorData(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
@@ -43,8 +48,10 @@ export function createInspectorData(opts: {
   const [daemons, setDaemons] = createSignal<DaemonRecord[]>([]);
   const [daemonLogs, setDaemonLogs] = createSignal<{ id: string; lines: string[] } | null>(null);
   const [jobsLoading, setJobsLoading] = createSignal(false);
+  const [jobsError, setJobsError] = createSignal("");
   const [serverAutomations, setServerAutomations] = createSignal<AutomationRecord[] | null>(null);
   const [autoLoading, setAutoLoading] = createSignal(false);
+  const [autoError, setAutoError] = createSignal("");
   const [busyAction, setBusyAction] = createSignal("");
 
   const hasJobList = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "job.list"));
@@ -84,14 +91,17 @@ export function createInspectorData(opts: {
     if (!opts.ready()) return;
     const sid = opts.activeSession()?.session_id;
     const wsId = opts.activeSession()?.workspaceId;
+    // 切走后才回来的结果不要 / An answer that arrives after switching sessions is dropped.
+    const current = () => opts.activeSession()?.session_id === sid;
+    let error = "";
     setJobsLoading(true);
     try {
       const tasks: Promise<unknown>[] = [];
       if (hasJobList()) {
         tasks.push(
           listJobsRpc(opts.client, { session_id: sid, include_finished: true, limit: 50 })
-            .then((res) => setServerJobs(Array.isArray(res?.jobs) ? res.jobs : []))
-            .catch(() => setServerJobs(null)),
+            .then((res) => { if (current()) setServerJobs(Array.isArray(res?.jobs) ? res.jobs : []); })
+            .catch((err) => { error ||= readError(err); }),
         );
       } else {
         setServerJobs(null);
@@ -99,13 +109,14 @@ export function createInspectorData(opts: {
       if (hasDaemonList()) {
         tasks.push(
           listDaemonsRpc(opts.client, { session_id: sid, workspace_id: wsId })
-            .then((res) => setDaemons(Array.isArray(res?.daemons) ? res.daemons : []))
-            .catch(() => setDaemons([])),
+            .then((res) => { if (current()) setDaemons(Array.isArray(res?.daemons) ? res.daemons : []); })
+            .catch((err) => { error ||= readError(err); }),
         );
       } else {
         setDaemons([]);
       }
       await Promise.all(tasks);
+      if (current()) setJobsError(error);
     } finally {
       setJobsLoading(false);
     }
@@ -114,18 +125,27 @@ export function createInspectorData(opts: {
   const refreshAutomations = async () => {
     if (!opts.ready() || !hasAutomationList()) {
       setServerAutomations(null);
+      setAutoError("");
       return;
     }
     setAutoLoading(true);
     try {
       const res = await listAutomationsRpc(opts.client);
       setServerAutomations(Array.isArray(res?.automations) ? res.automations : []);
-    } catch {
-      setServerAutomations(null);
+      setAutoError("");
+    } catch (err) {
+      setAutoError(readError(err));
     } finally {
       setAutoLoading(false);
     }
   };
+
+  createEffect(on(() => opts.activeSession()?.session_id, () => {
+    setServerJobs(null);
+    setDaemons([]);
+    setDaemonLogs(null);
+    setJobsError("");
+  }, { defer: true }));
 
   createEffect(() => {
     if (!opts.ready() || !opts.inspectorOpen()) return;
@@ -156,6 +176,7 @@ export function createInspectorData(opts: {
 
   const controlDaemon = async (daemon: DaemonRecord, action: "start" | "stop" | "restart" | "logs") => {
     if (!hasDaemonControl() || busyAction()) return;
+    const sid = opts.activeSession()?.session_id;
     setBusyAction(`daemon:${daemon.daemon_id}:${action}`);
     try {
       const res = await opts.safeRpc(() => controlDaemonRpc(opts.client, {
@@ -167,7 +188,7 @@ export function createInspectorData(opts: {
       }));
       if (res.ok) {
         if (action === "logs") {
-          setDaemonLogs({ id: daemon.daemon_id, lines: res.value.lines ?? [] });
+          if (opts.activeSession()?.session_id === sid) setDaemonLogs({ id: daemon.daemon_id, lines: res.value.lines ?? [] });
         } else {
           opts.setActionFeedback(`守护进程 ${daemon.daemon_id} 已执行 ${action}`);
           void refreshJobsAndDaemons();
@@ -235,6 +256,12 @@ export function createInspectorData(opts: {
     }
   };
 
+  const ledgerNoteActions = () => hasLedgerUpdate() ? {
+    disabled: busyAction() !== "",
+    onUpdateStatus: (id: string, status: string) => void updateLedgerNoteStatus(id, status),
+    onDelete: (id: string) => void deleteLedgerNote(id),
+  } : undefined;
+
   const saveAutomation = async (input: AutomationInput) => {
     if (!hasAutomationSave() || busyAction()) return false;
     setBusyAction(`auto:save:${input.id ?? "new"}`);
@@ -288,8 +315,10 @@ export function createInspectorData(opts: {
     daemonLogs,
     setDaemonLogs,
     jobsLoading,
+    jobsError,
     automations,
     autoLoading,
+    autoError,
     busyAction,
     capabilities: {
       jobList: hasJobList,
@@ -307,8 +336,7 @@ export function createInspectorData(opts: {
     cancelJob,
     controlDaemon,
     addLedgerNote,
-    updateLedgerNoteStatus,
-    deleteLedgerNote,
+    ledgerNoteActions,
     saveAutomation,
     deleteAutomation,
     runAutomation,

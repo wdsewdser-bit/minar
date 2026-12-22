@@ -2,11 +2,9 @@ import { For, Show, createEffect, createSignal, createUniqueId, onCleanup, onMou
 import { Icon } from "./ui.tsx";
 import { hasActiveModal, registerModal } from "./modalStack.ts";
 import type { PanelTab } from "./panelNav.ts";
+import { PANEL_DOCK_QUERY } from "./prefs.ts";
 
 const tabLabels: Record<PanelTab, string> = { agents: "子代理", team: "团队", ledger: "账本" };
-
-/** 宽屏并排停靠；窄一些是右侧抽屉，手机是整屏 / Docked beside the timeline when wide, a drawer or full screen below. */
-export const PANEL_DOCK_QUERY = "(min-width: 1180px)";
 
 export function createDocked() {
   const query = typeof matchMedia === "function" ? matchMedia(PANEL_DOCK_QUERY) : undefined;

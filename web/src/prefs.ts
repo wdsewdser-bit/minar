@@ -40,6 +40,11 @@ function readBoolPref(key: string, fallback: boolean): boolean {
   }
 }
 
+/** 宽屏并排停靠；窄一些是右侧抽屉，手机是整屏 / Docked beside the timeline when wide, a drawer or full screen below. */
+export const PANEL_DOCK_QUERY = "(min-width: 1180px)";
+// 抽屉和整屏会盖住对话，没存过选择时只在能停靠的宽度展开 / A drawer covers the chat, so only a dockable width starts open.
+const canDock = () => typeof matchMedia !== "function" || matchMedia(PANEL_DOCK_QUERY).matches;
+
 const [themePref, setThemeSignal] = createSignal<ThemePref>(readPref(THEME_KEY, ["dark", "light", "charcoal", "system"] as const, "dark"));
 const [langPref, setLangSignal] = createSignal<LangPref>(readPref(LANG_KEY, ["zh", "en"] as const, "zh"));
 const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
@@ -47,7 +52,7 @@ const [showTimePref, setShowTimeSignal] = createSignal<boolean>(readBoolPref(TIM
 const [accentPref, setAccentSignal] = createSignal<AccentPref>(readPref(ACCENT_KEY, ["teal", "indigo", "terra", "graphite"] as const, "teal"));
 const [sidebarCollapsed, setSidebarSignal] = createSignal<boolean>(readBoolPref(SIDEBAR_KEY, false));
 const [sessionGroupPref, setGroupSignal] = createSignal<SessionGroupPref>(readPref(GROUP_KEY, ["time", "project"] as const, "time"));
-const [inspectorOpenPref, setInspectorOpenSignal] = createSignal<boolean>(readBoolPref(INSPECTOR_OPEN_KEY, true));
+const [inspectorOpenPref, setInspectorOpenSignal] = createSignal<boolean>(readBoolPref(INSPECTOR_OPEN_KEY, canDock()));
 export type InspectorTabId = "diff" | "context" | "jobs" | "agents" | "ledger" | "auto";
 const [inspectorTabPref, setInspectorTabSignal] = createSignal<InspectorTabId>(readPref(INSPECTOR_TAB_KEY, ["diff", "context", "jobs", "agents", "ledger", "auto"] as const, "diff"));
 export { themePref, langPref, notifyPref, showTimePref, accentPref, sidebarCollapsed, sessionGroupPref, inspectorOpenPref, inspectorTabPref };

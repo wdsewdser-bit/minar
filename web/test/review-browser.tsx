@@ -1,6 +1,7 @@
 import { createSignal, Show } from "solid-js";
 import { render } from "solid-js/web";
-import { Settings, type SettingsSection } from "../src/Settings.tsx";
+import { Settings } from "../src/Settings.tsx";
+import type { SettingsSection } from "../src/settings/SettingsNav.tsx";
 import { buildTierSetParams, normalizeFeatures } from "../src/settingsCore.ts";
 import { Dialog, Sheet } from "../src/ui.tsx";
 import { Thinking } from "../src/Thinking.tsx";

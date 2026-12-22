@@ -79,7 +79,7 @@ test("rapid changes, close and session disposal discard stale responses", async 
 });
 
 test("the rendered main ledger advertises evidence on demand only; older servers keep plain references", async () => {
-  const { createServer } = await import("vite");
+  const { createServer } = await import("./viteServer.ts");
   const { default: solid } = await import("vite-plugin-solid");
   const { renderToString } = await import("solid-js/web");
   const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })],

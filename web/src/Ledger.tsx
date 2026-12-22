@@ -116,7 +116,7 @@ function NoteActionButtons(props: { record: LedgerRecord; actions?: NoteActions 
       type="button"
       class="btn-ghost btn-sm lg-pin lg-del"
       disabled={props.actions!.disabled}
-      onClick={() => props.actions!.onDelete(props.record.noteId!)}
+      onClick={() => { if (window.confirm("删除这条账本记录？删除后无法恢复。")) props.actions!.onDelete(props.record.noteId!); }}
     >
       删除
     </button>

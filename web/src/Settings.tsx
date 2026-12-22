@@ -73,25 +73,7 @@ import { AppearanceSection, type AppearanceState } from "./settings/AppearanceSe
 import { DevicesSection } from "./settings/DevicesSection.tsx";
 import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection.tsx";
 import { McpSettingsSection } from "./settings/McpSettingsSection.tsx";
-
-export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
-
-/**
- * 两层：基础层放预设、模型、供应商、设备和外观；其余进“高级”。分区 id 保持稳定以兼容所有深链 /
- * Two tiers: basic holds presets, models, providers, devices and appearance; advanced holds features, automations and MCP.
- */
-export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
-  ["features", "预设"],
-  ["tiers", "模型与档位"],
-  ["providers", "供应商与账户"],
-  ["devices", "设备与配对"],
-  ["appearance", "外观与通用"],
-  ["advanced", "功能与上下文"],
-  ["decision", "自动化"],
-  ["mcp", "MCP 服务器"],
-];
-export const ADVANCED_SECTIONS: ReadonlySet<SettingsSection> = new Set<SettingsSection>(["advanced", "decision", "mcp"]);
-export const isAdvancedSection = (section: SettingsSection) => ADVANCED_SECTIONS.has(section);
+import { SETTINGS_SECTIONS, SettingsNav, isAdvancedSection, type SettingsSection } from "./settings/SettingsNav.tsx";
 
 const SECTION_DESC: Record<SettingsSection, string> = {
   features: "一键选择工作模式预设，并实时查看磁盘、数据库与热更新健康状态。",
@@ -114,44 +96,6 @@ const QUICK_SEARCH_INDEX: ReadonlyArray<{ section: SettingsSection; label: strin
   { section: "decision", label: "定时自动化任务、额度收尾唤醒与自动选档", keywords: "automation schedule cron interval quota decision 定时 自动化 额度 续跑 选档" },
   { section: "mcp", label: "外部 MCP 服务器与重连", keywords: "mcp server tools 服务器 工具" },
 ];
-
-export function SettingsNav(props: { section: SettingsSection; onSection: (section: SettingsSection) => void; mobile?: boolean }) {
-  return (
-    <nav
-      class={props.mobile ? "settings-nav settings-nav-mobile" : "settings-nav"}
-      aria-label="设置分区"
-      ref={(el) => {
-        if (!props.mobile) return;
-        createEffect(() => {
-          const current = el.querySelector<HTMLElement>(`[data-section="${props.section}"]`);
-          if (!current || !el.clientWidth) return;
-          const { left, right } = current.getBoundingClientRect();
-          const bounds = el.getBoundingClientRect();
-          if (left < bounds.left) el.scrollLeft += left - bounds.left - 8;
-          else if (right > bounds.right) el.scrollLeft += right - bounds.right + 8;
-        });
-      }}
-    >
-      <For each={SETTINGS_SECTIONS}>
-        {([id, label]) => (
-          <>
-            <Show when={id === "advanced"}><span class="nav-group-label" role="presentation">高级</span></Show>
-            <button
-              type="button"
-              data-section={id}
-              data-nav-tier={isAdvancedSection(id) ? "advanced" : "basic"}
-              class={props.section === id ? "nav-item on" : "nav-item"}
-              aria-current={props.section === id ? "page" : undefined}
-              onClick={() => props.onSection(id)}
-            >
-              {label}
-            </button>
-          </>
-        )}
-      </For>
-    </nav>
-  );
-}
 
 const DECISION_LABELS: Partial<Record<keyof ReturnType<typeof decisionPatch>, string>> = {
   auto_tier: "自动决策",
@@ -201,6 +145,7 @@ export interface SettingsProps {
   /** Unified workflow automation engine bindings (`automation.*` RPC). */
   automations?: AutomationRecord[];
   automationsLoading?: boolean;
+  automationsError?: string;
   canSaveAutomation?: boolean;
   canDeleteAutomation?: boolean;
   canRunAutomation?: boolean;
@@ -916,6 +861,7 @@ export function Settings(props: SettingsProps) {
                 <AutomationsSection
                   automations={effectiveAutomations()}
                   loading={Boolean(props.automationsLoading)}
+                  loadError={props.automationsError}
                   canSave={Boolean(props.canSaveAutomation && props.onSaveAutomation)}
                   canDelete={Boolean(props.canDeleteAutomation && props.onDeleteAutomation)}
                   canRun={Boolean(props.canRunAutomation && props.onRunAutomation)}

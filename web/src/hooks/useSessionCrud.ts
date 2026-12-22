@@ -18,6 +18,7 @@ import type {
   Tier,
   TierBindingTarget,
 } from "../types.ts";
+import { randomUuid } from "../uuid.ts";
 import { forkSessionRpc, supportsRpcMethod } from "../workbenchRpc.ts";
 
 export function useSessionCrud(opts: {
@@ -39,7 +40,7 @@ export function useSessionCrud(opts: {
   refreshSessionDirectory: () => Promise<boolean>;
   purgeSessionCaches: (sid: string) => void;
   setSessionFilter: (f: "active" | "archived" | "all") => void;
-  setView: (v: "chat" | "settings") => void;
+  leaveSettings: () => boolean;
   setSheet: (sheet: null | "sessions" | "controls" | "quota") => void;
   setUsageRefreshPending: (pending: boolean) => void;
   setActionFeedback: (msg: string) => void;
@@ -130,7 +131,11 @@ export function useSessionCrud(opts: {
     }
   };
 
+  // 回执丢失时留着原请求，再点一次用同一个命令号确认，不会多建一个 / A lost receipt keeps its request: the next click confirms the same session.
+  let pendingCreate: { form: string; params: Record<string, unknown>; commandId: string } | undefined;
+
   const openCreateModal = () => {
+    pendingCreate = undefined;
     setCreateUltra(false);
     setCreateTitle("");
     setCreateError("");
@@ -164,25 +169,32 @@ export function useSessionCrud(opts: {
       setCreateError(built.error);
       return;
     }
+    const form = JSON.stringify([createWsMode(), createWsSelected(), createWsCustom(), createTitle(), createUltra()]);
+    const attempt = pendingCreate?.form === form
+      ? pendingCreate
+      : { form, params: { ...built.params, inherit_auto_selection: true }, commandId: randomUuid() };
+    pendingCreate = attempt;
     setCreating(true);
     setCreateError("");
     try {
-      const created = await opts.client.mutate<{ session_id?: string }>("session.create", { ...built.params, inherit_auto_selection: true });
+      const created = await opts.client.mutate<{ session_id?: string }>("session.create", attempt.params, { commandId: attempt.commandId });
       const sid = created?.session_id;
       if (typeof sid !== "string" || !sid.trim()) {
         setCreateError("服务端未确认创建会话，请刷新会话列表后重试");
         return;
       }
-      const createdTitle = String(built.params.title ?? "");
+      pendingCreate = undefined;
+      const createdTitle = String(attempt.params.title ?? "");
       if (!opts.draftSession()) opts.composerDrafts.moveUnassigned(sid);
       setCreateModalOpen(false);
       opts.setSessionFilter("active");
       opts.dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
-      opts.setView("chat");
+      opts.leaveSettings();
       opts.setSheet(null);
       await opts.refreshSessionDirectory();
       opts.setActionFeedback("已创建并进入新会话");
     } catch (err) {
+      if (err instanceof RpcError) pendingCreate = undefined;
       const raw = err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err);
       setCreateError(explainError(raw));
     } finally {
@@ -391,7 +403,7 @@ export function useSessionCrud(opts: {
         const newId = res.value.session_id;
         opts.setSessionFilter("active");
         opts.dispatch({ type: "session.select", sessionId: newId, title: res.value.title ?? title });
-        opts.setView("chat");
+        opts.leaveSettings();
         void opts.refreshSessionDirectory();
         opts.setActionFeedback(`已创建独立分支「${res.value.title ?? title}」（共享 KV-Cache 前缀）`);
       }

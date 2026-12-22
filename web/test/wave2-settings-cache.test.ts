@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { renderToString } from "solid-js/web";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
 import {
   PRESET_FEATURES,
@@ -281,8 +281,6 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render ç¼“å
     ledgerCount: 0,
     canUpdateLedger: false,
     onAddLedgerNote: async () => false,
-    onUpdateLedgerNoteStatus: () => {},
-    onDeleteLedgerNote: () => {},
     ledgerView: null,
     automations: [],
     autoLoading: false,
