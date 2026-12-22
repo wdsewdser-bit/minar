@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import { pipeline } from 'node:stream'
 
 export class GatewayError extends Error {
   constructor(code, status, message) { super(message); Object.assign(this, {code,status}) }
@@ -60,6 +61,13 @@ export function merge(out, event) {
     if(n===-1)out.candidates.push(next);else out.candidates[n]=next
   }
 }
+// Unlike pipe(), an upstream that breaks off mid-body also resets the client, which would
+// otherwise wait for the rest until the job's idle timeout.
+export function relay(upstream, res) {
+  res.writeHead(upstream.statusCode, upstream.headers)
+  pipeline(upstream, res, () => {})
+}
+
 export function bindAbort(response, job, kill) {
   response.once('close', () => {
     if (response.writableFinished || job.cancelled || job.timedOut) return

@@ -14,6 +14,7 @@ import {
   cliModel,
   upstreamEvents,
   merge,
+  relay,
   bindAbort,
   bindIdleTimeout,
   parseIdleTimeoutMs,
@@ -85,7 +86,7 @@ const mitm=http.createServer(async(req,res)=>{
   if(!hosts.has(host)||!job||job.cancelled||job.timedOut){send(res,403,{});return}
   if(req.method!=='POST'||!req.url.startsWith(genPath)){
     job.touch?.()
-    const u=forward(req,proxyHeaders(req,host),r=>{job.touch?.();res.writeHead(r.statusCode,r.headers);r.pipe(res)})
+    const u=forward(req,proxyHeaders(req,host),r=>{job.touch?.();relay(r,res)})
     res.on('close',()=>u.destroy());u.on('error',()=>send(res,502,{}));req.pipe(u);return
   }
   // agy may retry or try a follow-on generation. Only the first gets forwarded.

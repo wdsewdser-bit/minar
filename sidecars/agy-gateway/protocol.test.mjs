@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -11,6 +12,7 @@ import {
   cliModel,
   upstreamEvents,
   merge,
+  relay,
   bindAbort,
   bindIdleTimeout,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -84,6 +86,31 @@ test('disconnect aborts upstream and kills only the corresponding child',()=>{
   bindAbort(b,{child:202,abort:()=>events.push('abort B')},pid=>events.push(pid))
   a.emit('close');a.emit('close');b.writableFinished=true;b.emit('close')
   assert.deepEqual(events,['abort A',101])
+})
+
+test('an upstream that breaks off mid-body ends the relayed response instead of leaving agy waiting',async()=>{
+  const listen=async handler=>{const s=http.createServer(handler);await new Promise(ok=>s.listen(0,'127.0.0.1',ok));return s}
+  const body='{"partial":true}'
+  const upstream=await listen((req,res)=>{
+    res.writeHead(200,{'content-type':'application/json','content-length':String(req.url==='/cut'?1000:body.length)})
+    res.write(body)
+    if(req.url==='/cut')setTimeout(()=>res.socket.destroy(),20);else res.end()
+  })
+  const gateway=await listen((req,res)=>{
+    http.get({host:'127.0.0.1',port:upstream.address().port,path:req.url},r=>relay(r,res))
+  })
+  const get=path=>new Promise(ok=>{
+    http.get({host:'127.0.0.1',port:gateway.address().port,path},r=>{
+      let text=''
+      r.setEncoding('utf8').on('data',x=>{text+=x}).on('end',()=>ok({text})).on('error',e=>ok({error:e.code}))
+    }).setTimeout(1000,()=>ok('still waiting'))
+  })
+  try{
+    assert.deepEqual(await get('/whole'),{text:body})
+    assert.deepEqual(await get('/cut'),{error:'ECONNRESET'})
+  }finally{
+    for(const s of [gateway,upstream]){s.closeAllConnections();s.close()}
+  }
 })
 
 test('idle timer resets on every upstream chunk and clears on finish without timing out',async()=>{
