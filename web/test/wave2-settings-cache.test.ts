@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { renderToString } from "solid-js/web";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
 import {
   PRESET_FEATURES,

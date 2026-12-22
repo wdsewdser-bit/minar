@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { after, test } from "node:test";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";

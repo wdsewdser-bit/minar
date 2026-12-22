@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createServer } from "vite";
+import { createServer } from "./viteServer.ts";
 import solidPlugin from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
 import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
