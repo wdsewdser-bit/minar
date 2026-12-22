@@ -1325,6 +1325,12 @@ fn split_tier3_user_prefix(line: &str) -> (&str, &str) {
     }
 }
 
+/// 消息抽骨后是否还剩内容；工具原始输出、思考和预取切片没有骨架，进不了塔。
+/// Whether a message leaves anything in the tower: raw tool output, thinking and prefetch do not.
+pub fn has_skeleton(msg: &Message) -> bool {
+    skeletonize_message(msg).is_some()
+}
+
 fn skeletonize_message(msg: &Message) -> Option<String> {
     let role_label = match msg.role {
         Role::User if is_job_notice(msg) => "NOTICE",

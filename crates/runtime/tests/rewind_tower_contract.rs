@@ -3722,6 +3722,36 @@ async fn handoff_keeps_real_user_input_alongside_later_job_notification() {
     store.shutdown().unwrap();
 }
 
+/// 工具结果抽骨后是空的，进不了塔也不会被淘汰；留在历史里只会让每回合的快照都多存一份原文。
+/// Raw tool output has no skeleton, so nothing evicts it: every later snapshot stored it again.
+#[tokio::test]
+async fn handoff_drops_raw_tool_output_from_the_skeletal_history() {
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "LOOKING_AT_IT".into() },
+            ModelEvent::ToolCall { call_id: CallId::new("raw-output"), name: "read".into(), input: json!({"path":"a"}) },
+            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+        ] },
+    ]));
+    let (_tmp, store, _, handle) = context_retention_fixture("raw-tool-output", backend, false);
+    handle.submit_turn(TurnRequest::new("KEEP_THE_REQUEST")).await.unwrap();
+    let window = handle.context_snapshot().await.unwrap().window_messages;
+    assert!(serde_json::to_string(&window).unwrap().contains("TOOL_EVIDENCE"));
+    skeletal_switch(&handle).await;
+    let state = handle.context_snapshot().await.unwrap().tower_state;
+    let history = serde_json::to_string(&state.recent_skeletal_history).unwrap();
+    assert!(history.contains("KEEP_THE_REQUEST") && history.contains("LOOKING_AT_IT"));
+    assert!(!history.contains("TOOL_EVIDENCE"), "{history}");
+    // 旧版本存下的快照加载时也要瘦身。
+    let mut old = state.clone();
+    old.recent_skeletal_history = window;
+    let loaded = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), old);
+    let loaded = serde_json::to_string(&loaded.state().recent_skeletal_history).unwrap();
+    assert!(loaded.contains("KEEP_THE_REQUEST") && !loaded.contains("TOOL_EVIDENCE"), "{loaded}");
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn message_pin_projects_once_before_budget_and_cannot_displace_latest_input() {
     for pin_size in [7_550, 20_000] {

@@ -8,7 +8,7 @@ use harness_context::{
     HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
     SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
-use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, evaluate_handoff_at_limit};
+use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, evaluate_handoff_at_limit, has_skeleton};
 use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
 use harness_types::{
     BlobRef, EpochId, HarnessFeatures, Message, MessageId, Provenance, RequestCapabilities, Role,
@@ -225,6 +225,13 @@ fn is_job_notification_message(msg: &Message) -> bool {
             .any(|item| item.backend == "harness" && item.kind == "job_notification")
 }
 
+/// 骨架历史只留能渲染进塔的消息。工具原始输出没有骨架，永远不会被淘汰，却会让之后每回合的快照都再存一份。
+/// Keep only what the tower can render: raw tool output has no skeleton, so nothing would ever
+/// evict it and every later snapshot would store it again.
+fn stays_in_skeletal_history(msg: &Message) -> bool {
+    msg.is_pinned || has_skeleton(msg)
+}
+
 fn is_active_turn_trigger(msg: &Message) -> bool {
     msg.is_real_user_input()
         || is_job_notification_message(msg)
@@ -439,7 +446,10 @@ impl TowerEngine {
         }
     }
 
-    pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
+    pub fn from_snapshot(config: ContextAssemblyConfig, mut state: TowerStateSnapshot) -> Self {
+        // 旧版本存下的快照里还带着工具原始输出。
+        // Snapshots written by earlier versions still carry raw tool output.
+        state.recent_skeletal_history.retain(stays_in_skeletal_history);
         let routed_base_thresholds = config.limits.thresholds.clone();
         Self {
             base_config: config.clone(),
@@ -1046,6 +1056,7 @@ impl TowerEngine {
             final_tower = build_skeletal_tower_with_live_pins(&next_input, features, &live_pins);
         }
 
+        tier3_retained.retain(stays_in_skeletal_history);
         self.state.recent_skeletal_history = tier3_retained;
 
         let new_epoch_no = previous_epoch_no + 1;
