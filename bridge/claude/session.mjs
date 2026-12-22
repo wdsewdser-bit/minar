@@ -94,7 +94,7 @@ export class InvalidStateTransitionError extends Error {
 }
 
 import { teamUpdates } from "./team-updates.mjs";
-import { addUsage, handoffPrompt, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
+import { addUsage, declineReason, handoffPrompt, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
 
 export class BridgeError extends Error {
   constructor(code, message, details = {}) {
@@ -103,6 +103,14 @@ export class BridgeError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+// Rust 按错误文字分类，任何 “429” 都会被当成限额；作业 UUID 可能含 429，所以完整原因只放 details。
+// The host classifies this text and reads any "429" as a rate limit, so random job ids stay in details only.
+function declinedSwitch(code, message, plan) {
+  const reason = declineReason(plan);
+  const shown = reason?.replace(/-?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, '') ?? 'not reported by the Harness';
+  return new BridgeError(code, `${message} Reason: ${shown}.`, { reason });
 }
 
 export const LEAN_ENV = Object.freeze({
@@ -1413,7 +1421,8 @@ export class ClaudeBridgeSession {
           code: err.code || 'TURN_EXECUTION_FAILED',
           message: err.message,
           fatal: true,
-          details: { turn_id: turnParams.turnId, saw_tool_use: Boolean(this.activeTurn?.sawToolUse) },
+          details: { turn_id: turnParams.turnId, saw_tool_use: Boolean(this.activeTurn?.sawToolUse),
+            ...(err.details?.reason && { reason: err.details.reason }) },
         });
         this.#rejectIdleWaiters(err);
       }
@@ -1453,7 +1462,7 @@ export class ClaudeBridgeSession {
     if (p.contextHandoff.after_turn && active()) {
       const plan = await window.call('prepare_auto');
       if (!active()) return;
-      if (!plan.switch) throw new BridgeError('AUTO_HANDOFF_SKIPPED', 'Automatic context handoff is no longer safe; the old window was not resumed.');
+      if (!plan.switch) throw declinedSwitch('AUTO_HANDOFF_SKIPPED', 'Automatic context handoff is no longer safe; the old window was not resumed.', plan);
       candidate = { ...plan, automatic: true };
       this.activeTurn.windowTransition = true;
       next = fresh(candidate);
@@ -1462,7 +1471,7 @@ export class ClaudeBridgeSession {
       // Never fall back to the old window: a failed switch must surface as an error.
       const plan = await window.call('prepare_safety', { native: p.sessionId });
       if (!active()) return;
-      if (!plan.switch) throw new BridgeError('SAFETY_HANDOFF_UNAVAILABLE', 'Could not open a new window after a safety block; the old window was not resumed.');
+      if (!plan.switch) throw declinedSwitch('SAFETY_HANDOFF_UNAVAILABLE', 'Could not open a new window after a safety block; the old window was not resumed.', plan);
       candidate = { ...plan, safety: true };
       this.activeTurn.windowTransition = true;
       next = fresh(candidate);

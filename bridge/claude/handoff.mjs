@@ -77,6 +77,12 @@ export function windowClient(config, mcp, hostCall = work => work()) {
 
 export class WindowRejected extends Error {}
 
+/** Why the Harness declined a switch; null when an older host answers only {switch:false}. */
+export function declineReason(plan) {
+  return [plan.reason, plan.switch_rejected, plan.ledger_rejected].find(text => typeof text === 'string' && text.trim()) ??
+    ['budget_exhausted', 'need_ledger'].find(flag => plan[flag] === true) ?? null;
+}
+
 /** Last native request's input size when the host has no stored usage. */
 export async function transcriptTokens(sessionId, env, cwd = process.cwd(), transcriptPath) {
   if (!/^[\w-]+$/.test(sessionId)) return 0;
