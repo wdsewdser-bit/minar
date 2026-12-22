@@ -79,7 +79,7 @@ const r=JSON.parse(line),p=r.params??{};
 if(r.op==='initialize'){native=p.session_id??native;emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},rewind_available:true,preferred_transport:'sdk',warnings:[]}}});return;}
 emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
 if(r.op==='send_turn'||r.op==='rewind'){
- if(p.prompt.includes('HANG_W16D'))return;
+ if(p.prompt.split('[Current request]').pop().includes('HANG_W16D'))return;
  const rewindOk=r.op==='rewind'&&p.resume_session_at==='anchor-1'&&p.session_id===native&&Boolean(p.transcript_path);
  if(rewindOk)history.push('seed context');
  history.push(p.prompt);const anchor='anchor-'+(++n);emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:native,uuid:anchor,message:{content:[{type:'text',text:history.some(x=>x.includes('seed context'))?'CONTEXT_OK':'LOST_CONTEXT'}]}}});

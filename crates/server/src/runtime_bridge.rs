@@ -723,6 +723,8 @@ mod model_pool_tests;
 #[cfg(test)]
 mod native_tool_tests;
 #[cfg(test)]
+mod provider_switch_tests;
+#[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
 mod prefetch_next_tests;

@@ -3089,6 +3089,70 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
 }
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn agy_native_gets_the_turns_another_backend_answered() {
+ let f = Fixture::new();
+ let mock = Arc::new(AgyMock::new());
+ let bridge = Arc::new(AgyBridge::with_runner(
+  AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+  mock.clone(),
+ ));
+ f.service.registry.set_agy_bridge(bridge.clone());
+ f.service.registry.register(ProviderEntry {
+  id: "agy".into(),
+  kind: "agy".into(),
+  base_url: "cli://fixture".into(),
+  models: vec!["gemini-4-hydrogen-low".into()],
+  has_key: true,
+  provider: None,
+ });
+ let sid = f.create();
+ let mut prompts = Vec::new();
+ for (n, (model, text, answer)) in [
+  ("test/one", "the codeword is PINEAPPLE", "API_ANSWER_1"),
+  ("agy/gemini-4-hydrogen-low", "first question for agy", "AGY_ANSWER_1"),
+  ("test/one", "the codeword is now MANGO", "API_ANSWER_2"),
+  ("agy/gemini-4-hydrogen-low", "second question for agy", "AGY_ANSWER_2"),
+ ].into_iter().enumerate() {
+  f.service
+   .session_update(&f.admin, command(&format!("agy-use-{n}"), json!({"session_id": sid, "expected_seq": f.seq(&sid),
+    "patch": {"explicit_model": model, "thinking": "low"}})))
+   .await
+   .unwrap();
+  let native = model.starts_with("agy/");
+  if native {
+   mock.push(vec![agy_init_line("conv-switch"), agy_result_line("conv-switch", answer)], Duration::ZERO);
+  } else {
+   f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: answer.into() }]);
+  }
+  f.service
+   .turn_send(&f.admin, command(&format!("agy-send-{n}"), json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": text}]})))
+   .await
+   .unwrap();
+  tokio::time::timeout(Duration::from_secs(10), async {
+   while f.events(&sid, "run.finished").len() <= n {
+    tokio::time::sleep(Duration::from_millis(10)).await;
+   }
+  })
+  .await
+  .unwrap();
+  assert_eq!(f.events(&sid, "run.finished")[n]["status"], "succeeded");
+  if native {
+   let raw = mock.stdin.lock().unwrap().last().cloned().unwrap_or_default();
+   let stdin: Value = serde_json::from_str(raw.trim()).expect("valid agy stdin json");
+   prompts.push(stdin["message"]["content"].as_str().unwrap_or_default().to_owned());
+  }
+ }
+ // A new conversation gets the whole history; a resumed one only what it missed.
+ assert!(prompts[0].contains("User: the codeword is PINEAPPLE") && prompts[0].contains("Assistant: API_ANSWER_1"), "{prompts:?}");
+ assert!(prompts[0].ends_with("first question for agy"), "{prompts:?}");
+ assert!(mock.last_argv().contains("conv-switch"), "the native conversation is kept: {}", mock.last_argv());
+ assert!(prompts[1].contains("User: the codeword is now MANGO") && prompts[1].contains("Assistant: API_ANSWER_2"), "{prompts:?}");
+ assert!(!prompts[1].contains("PINEAPPLE"), "{prompts:?}");
+ assert!(prompts[1].ends_with("second question for agy"), "{prompts:?}");
+ bridge.shutdown(Duration::from_secs(1)).await;
+}
+
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn agy_gateway_prefetch_uses_parent_session_flag_with_isolated_classifier_id() {
  use harness_runtime::prefetch::{HotFile, PrefetchDecision, PrefetchPrompt};
  use harness_runtime::tier_router::ResolvedModelTarget;
