@@ -747,6 +747,12 @@ impl WindowTurn {
         })
     }
 
+    /// 设置里配了换窗阈值就以它为准，没配才用默认值或环境变量 / Configured thresholds win over the default and the env override.
+    pub(crate) fn with_features(mut self, features: &harness_types::HarnessFeatures) -> Self {
+        self.thresholds = features.apply_handoff_thresholds(self.thresholds);
+        self
+    }
+
     pub(crate) fn with_mistake_trial(mut self, enabled: bool) -> Self {
         self.mistake_trial = enabled;
         self

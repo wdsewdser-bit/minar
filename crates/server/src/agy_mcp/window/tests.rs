@@ -33,6 +33,14 @@ fn fixture() -> (tempfile::TempDir, WindowTurn) {
     (dir, turn)
 }
 
+#[test]
+fn configured_handoff_percentages_move_the_claude_window_levels() {
+    let (_dir, turn) = fixture();
+    assert_eq!([74, 75, 89, 90].map(|tokens| turn.level(tokens)), [1, 2, 2, 3]);
+    let turn = turn.with_features(&HarnessFeatures { handoff_soft_remind_percent: Some(60), handoff_force_percent: Some(80), ..HarnessFeatures::default() });
+    assert_eq!([59, 60, 79, 80].map(|tokens| turn.level(tokens)), [1, 2, 2, 3]);
+}
+
 #[tokio::test]
 async fn dedup_high_context_hint_only_within_the_same_native_response() {
     let (_dir, turn) = fixture();
