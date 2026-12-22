@@ -62,8 +62,6 @@ export interface WorkbenchInspectorProps {
   ledgerCount: number;
   canUpdateLedger: boolean;
   onAddLedgerNote: (kind: string, content: string, isPinned?: boolean) => Promise<boolean>;
-  onUpdateLedgerNoteStatus: (noteId: string, status: string) => void;
-  onDeleteLedgerNote: (noteId: string) => void;
   ledgerView: JSX.Element;
   // Tab 5: Workflow Automations
   automations: AutomationRecord[];

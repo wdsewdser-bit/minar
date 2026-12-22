@@ -171,6 +171,7 @@ export function App() {
     setInspectorOpenPref(true);
     if (tab !== "agents" && panelView()?.kind === "agent") panelNav.close();
   };
+  const showInspectorTab = (tab: WorkbenchTab) => { if (leaveSettings()) openInspectorTab(tab); };
   const ledgerOpen = () => panelView()?.kind === "ledger" || (inspectorOpenPref() && inspectorTabPref() === "ledger");
   const subagentListOpen = () => panelView()?.kind === "agents" || (inspectorOpenPref() && inspectorTabPref() === "agents" && panelView()?.kind !== "agent");
   const teamBoardOpen = () => view() === "chat" && (panelTab(panelView()) === "team" || (inspectorOpenPref() && inspectorTabPref() === "agents"));
@@ -470,7 +471,7 @@ export function App() {
     refreshSessionDirectory: () => refreshSessionDirectory(false),
     purgeSessionCaches,
     setSessionFilter,
-    setView,
+    leaveSettings,
     setSheet,
     setUsageRefreshPending: (pending) => usage.setUsageRefreshPending(pending),
     setActionFeedback,
@@ -1033,16 +1034,16 @@ export function App() {
   const commandItems = createMemo<CommandPaletteItem[]>(() => {
     const items: CommandPaletteItem[] = [
       { id: "new-session", category: "操作", label: "新建会话", hint: "Ctrl+Shift+O", keywords: "new create session", onSelect: () => { if (view() === "settings" && !leaveSettings()) return; sessionCrud.openCreateModal(); } },
-      { id: "fork-session", category: "操作", label: "从当前节点 Fork 新分支", hint: "保留 KV-Cache", keywords: "fork branch session", onSelect: () => void sessionCrud.handleForkSession(undefined, "当前节点") },
+      { id: "fork-session", category: "操作", label: "从当前节点 Fork 新分支", hint: "保留 KV-Cache", keywords: "fork branch session", onSelect: () => { if (leaveSettings()) void sessionCrud.handleForkSession(undefined, "当前节点"); } },
       { id: "toggle-sidebar", category: "操作", label: sidebarCollapsed() ? "展开左侧会话栏" : "收起左侧会话栏", hint: "Ctrl+B", keywords: "sidebar left", onSelect: () => setSidebarCollapsed(!sidebarCollapsed()) },
       { id: "toggle-inspector", category: "操作", label: inspectorOpenPref() ? "收起右侧检查器" : "展开右侧工作台检查器", hint: "Ctrl+J", keywords: "inspector panel right", onSelect: () => setInspectorOpenPref(!inspectorOpenPref()) },
       { id: "open-settings", category: "操作", label: view() === "settings" ? "返回对话工作台" : "打开设置中心", hint: "模型/供应商/自动化/MCP", keywords: "settings config", onSelect: () => (view() === "settings" ? void leaveSettings() : openSettings()) },
-      { id: "tab-diff", category: "检查器", label: "文件变更 & 三向回退预览", hint: "Inspector · Diff", keywords: "diff revert blake3", onSelect: () => { setView("chat"); openInspectorTab("diff"); } },
-      { id: "tab-context", category: "检查器", label: "上下文构成 & 缓存守卫", hint: "Inspector · Context", keywords: "context cache window health", onSelect: () => { setView("chat"); openInspectorTab("context"); } },
-      { id: "tab-jobs", category: "检查器", label: "后台作业 & 守护进程", hint: "Inspector · Jobs", keywords: "jobs daemon", onSelect: () => { setView("chat"); openInspectorTab("jobs"); } },
-    { id: "tab-agents", category: "检查器", label: "子代理与团队树", hint: "Inspector · Agents", keywords: "subagent team agents", onSelect: () => { setView("chat"); openInspectorTab("agents"); } },
-      { id: "tab-ledger", category: "检查器", label: "记忆账本 & Pin 约束", hint: "Inspector · Ledger", keywords: "ledger pin note tower", onSelect: () => { setView("chat"); openInspectorTab("ledger"); } },
-      { id: "tab-auto", category: "检查器", label: "定时自动化任务", hint: "Inspector · Auto", keywords: "automation schedule cron interval", onSelect: () => { setView("chat"); openInspectorTab("auto"); } },
+      { id: "tab-diff", category: "检查器", label: "文件变更 & 三向回退预览", hint: "Inspector · Diff", keywords: "diff revert blake3", onSelect: () => showInspectorTab("diff") },
+      { id: "tab-context", category: "检查器", label: "上下文构成 & 缓存守卫", hint: "Inspector · Context", keywords: "context cache window health", onSelect: () => showInspectorTab("context") },
+      { id: "tab-jobs", category: "检查器", label: "后台作业 & 守护进程", hint: "Inspector · Jobs", keywords: "jobs daemon", onSelect: () => showInspectorTab("jobs") },
+    { id: "tab-agents", category: "检查器", label: "子代理与团队树", hint: "Inspector · Agents", keywords: "subagent team agents", onSelect: () => showInspectorTab("agents") },
+      { id: "tab-ledger", category: "检查器", label: "记忆账本 & Pin 约束", hint: "Inspector · Ledger", keywords: "ledger pin note tower", onSelect: () => showInspectorTab("ledger") },
+      { id: "tab-auto", category: "检查器", label: "定时自动化任务", hint: "Inspector · Auto", keywords: "automation schedule cron interval", onSelect: () => showInspectorTab("auto") },
       { id: "theme-obsidian", category: "主题", label: "切换主题：曜石暗 (Obsidian Dark)", hint: "默认", keywords: "theme obsidian dark", onSelect: () => setThemePref("dark") },
       { id: "theme-charcoal", category: "主题", label: "切换主题：暖炭暗 (Charcoal Dark)", hint: "暖炭", keywords: "theme charcoal warm", onSelect: () => setThemePref("charcoal") },
       { id: "theme-ivory", category: "主题", label: "切换主题：纸白亮 (Ivory Light)", hint: "浅色", keywords: "theme ivory light", onSelect: () => setThemePref("light") },
@@ -1076,8 +1077,8 @@ export function App() {
       deleting={sessionCrud.deletingSession()}
       filter={sessionFilter()}
       onFilter={setSessionFilter}
-      onCreate={sessionCrud.openCreateModal}
-      onSelect={(s) => void selectSession(s)}
+      onCreate={() => { if (leaveSettings()) sessionCrud.openCreateModal(); }}
+      onSelect={(s) => { if (leaveSettings()) selectSession(s); }}
       onArchive={(s, archive) => void sessionCrud.handleArchiveToggle(s, archive)}
       onRename={sessionCrud.requestRename}
       onDelete={sessionCrud.requestDeleteSession}
@@ -1087,7 +1088,7 @@ export function App() {
   const globalActions = () => (
     <GlobalActions
       health={usage.systemHealth()}
-      onOpenHealth={() => { setView("chat"); openInspectorTab("context"); }}
+      onOpenHealth={() => showInspectorTab("context")}
       quota={<QuotaIndicator {...quotaProps()} />}
       settingsActive={view() === "settings"}
       onSettings={() => (view() === "settings" ? void leaveSettings() : openSettings())}
@@ -1164,11 +1165,7 @@ export function App() {
         readEvidence={ready() && state().connection.advertisedMethods.includes("ledger.evidence")
           && !isUnsupported("ledger.evidence") && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("read")
           ? (address) => client.call("ledger.evidence", address) : undefined}
-        noteActions={inspectorData.capabilities.ledgerUpdate() ? {
-          disabled: inspectorData.busyAction() !== null,
-          onUpdateStatus: (id, st) => void inspectorData.updateLedgerNoteStatus(id, st),
-          onDelete: (id) => void inspectorData.deleteLedgerNote(id),
-        } : undefined}
+        noteActions={inspectorData.ledgerNoteActions()}
         onRefreshTower={() => void refreshTower()}
         onTogglePin={(kind, id, pinned) => void sessionCrud.handleTogglePin(kind, id, pinned)}
       />
@@ -1660,8 +1657,6 @@ export function App() {
                 ledgerCount={ledgerCount()}
                 canUpdateLedger={inspectorData.capabilities.ledgerUpdate()}
                 onAddLedgerNote={(kind, content, pin) => inspectorData.addLedgerNote(kind, content, pin)}
-                onUpdateLedgerNoteStatus={(id, st) => void inspectorData.updateLedgerNoteStatus(id, st)}
-                onDeleteLedgerNote={(id) => void inspectorData.deleteLedgerNote(id)}
                 ledgerView={ledgerPanel()}
                 automations={inspectorData.automations()}
                 autoLoading={inspectorData.autoLoading()}

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import { after, test } from "node:test";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
+import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
@@ -21,6 +23,8 @@ const solidReactive = await vite.ssrLoadModule("solid-js");
 const { createAppStore } = await vite.ssrLoadModule("/src/state.tsx");
 const { createSafeRpc } = await vite.ssrLoadModule("/src/appRpc.ts");
 const { useSubagentSync } = await vite.ssrLoadModule("/src/hooks/useSubagentSync.ts");
+const { useSessionCrud } = await vite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
+const { createInspectorData } = await vite.ssrLoadModule("/src/appInspectorData.ts");
 const { RpcError: PageRpcError } = await vite.ssrLoadModule("/src/rpcCore.ts");
 
 class MockWebSocket {
@@ -160,4 +164,80 @@ test("B5. finished live blocks leave the store, so switching back never shows an
   dispatch({ type: "stream.snapshot", block: live("m2", "第 2 轮的回答") });
   dispatch(baseline([event(9, "session.changed", {})]));
   assert.deepEqual(ids(), []);
+});
+
+test("A2. the inspector starts closed where it would cover the chat, and a stored choice still wins", async () => {
+  const saved = ["localStorage", "matchMedia"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  const openOnLoad = async (name: string, wide: boolean, stored: string | null) => {
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => (/inspector.*open/i.test(key) ? stored : null) } });
+    Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: wide }) });
+    return (await import(`../src/prefs.ts?${name}`)).inspectorOpenPref();
+  };
+  try {
+    assert.equal(await openOnLoad("phone", false, null), false);
+    assert.equal(await openOnLoad("desktop", true, null), true);
+    assert.equal(await openOnLoad("phone-opened", false, "true"), true);
+    assert.equal(await openOnLoad("desktop-closed", true, "false"), false);
+  } finally {
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** Inspector data with every method advertised; a test overrides only what it observes. */
+const inspectorData = (client: unknown, overrides: Record<string, unknown> = {}) => createInspectorData({
+  client, safeRpc: createSafeRpc(() => {}), ready: () => true, inspectorOpen: () => false, inspectorTab: () => "ledger",
+  activeSession: () => ({ session_id: "s1" }), activeEvents: () => [],
+  advertisedMethods: () => ["ledger.update", "job.list", "daemon.list", "automation.list"], unsupportedMethods: () => ({}),
+  autoMakefun: () => undefined, setActionFeedback: () => {}, refreshSessionDirectory: async () => true, ...overrides,
+});
+
+test("A3. ledger note buttons work while idle and pause only during an action", async () => {
+  await solidReactive.createRoot(async (dispose: () => void) => {
+    let finish = () => {};
+    const sent: unknown[] = [];
+    const data = inspectorData({ mutate: (_method: string, params: unknown) => { sent.push(params); return new Promise<void>((resolve) => { finish = resolve; }); } });
+    assert.equal(data.ledgerNoteActions().disabled, false);
+    data.ledgerNoteActions().onUpdateStatus("n1", "done");
+    assert.equal(data.ledgerNoteActions().disabled, true);
+    finish();
+    await settled();
+    assert.equal(data.ledgerNoteActions().disabled, false);
+    assert.deepEqual(sent, [{ session_id: "s1", action: "upsert", note_id: "n1", status: "done" }]);
+    assert.equal(inspectorData({}, { advertisedMethods: () => [] }).ledgerNoteActions(), undefined);
+    dispose();
+  });
+});
+
+/** Session actions against a stub server; a test overrides only what it observes. */
+const sessionCrud = (overrides: Record<string, unknown>) => {
+  const state = createInitialState();
+  state.connection.advertisedMethods = ["session.fork"];
+  return useSessionCrud({
+    client: {}, safeRpc: createSafeRpc(() => {}), state: () => state, dispatch: () => {}, ready: () => true, canManage: () => true,
+    activeSession: () => ({ session_id: "s1", title: "原会话" }), activeSessions: () => [], draftSession: () => "s1",
+    composerDrafts: {}, firstSession: {}, sessionRevisions: new SessionRevisions(),
+    tierReady: () => true, providerReady: () => true, providerUnavailable: () => false,
+    refreshSessionDirectory: async () => true, purgeSessionCaches: () => {}, setSessionFilter: () => {},
+    leaveSettings: () => true, setSheet: () => {}, setUsageRefreshPending: () => {}, setActionFeedback: () => {}, ...overrides,
+  });
+};
+
+test("A4. every way out of settings asks about unsaved edits", async () => {
+  const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+  const leaves = (text: string) => text.match(/setView\("chat"\)/g)?.length ?? 0;
+  assert.equal(leaves(read("App.tsx")), 1, "only leaveSettings() may switch back to the chat");
+  for (const file of readdirSync(new URL("../src/hooks/", import.meta.url))) assert.equal(leaves(read(`hooks/${file}`)), 0, file);
+
+  await solidReactive.createRoot(async (dispose: () => void) => {
+    let asked = 0;
+    const crud = sessionCrud({ client: { mutate: async () => ({ session_id: "s2" }) }, leaveSettings: () => { asked += 1; return false; } });
+    await crud.handleForkSession();
+    assert.equal(asked, 1);
+    dispose();
+  });
 });

@@ -235,6 +235,12 @@ export function createInspectorData(opts: {
     }
   };
 
+  const ledgerNoteActions = () => hasLedgerUpdate() ? {
+    disabled: busyAction() !== "",
+    onUpdateStatus: (id: string, status: string) => void updateLedgerNoteStatus(id, status),
+    onDelete: (id: string) => void deleteLedgerNote(id),
+  } : undefined;
+
   const saveAutomation = async (input: AutomationInput) => {
     if (!hasAutomationSave() || busyAction()) return false;
     setBusyAction(`auto:save:${input.id ?? "new"}`);
@@ -307,8 +313,7 @@ export function createInspectorData(opts: {
     cancelJob,
     controlDaemon,
     addLedgerNote,
-    updateLedgerNoteStatus,
-    deleteLedgerNote,
+    ledgerNoteActions,
     saveAutomation,
     deleteAutomation,
     runAutomation,

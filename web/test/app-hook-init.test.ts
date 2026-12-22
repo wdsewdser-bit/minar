@@ -173,7 +173,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           refreshSessionDirectory: async () => true,
           purgeSessionCaches: () => {},
           setSessionFilter,
-          setView,
+          leaveSettings: () => { setView("chat"); return true; },
           setSheet,
           setUsageRefreshPending: (pending: boolean) => {
             if (!initialized) setUsageRefreshCallsDuringInit += 1;
@@ -365,7 +365,7 @@ test("useUsagePolling computes contextUsage and promptCacheState from activeSess
           refreshSessionDirectory: async () => true,
           purgeSessionCaches: () => {},
           setSessionFilter: () => {},
-          setView: () => {},
+          leaveSettings: () => true,
           setSheet: () => {},
           setUsageRefreshPending: () => {},
           setActionFeedback: () => {},

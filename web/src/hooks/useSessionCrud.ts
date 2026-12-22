@@ -39,7 +39,7 @@ export function useSessionCrud(opts: {
   refreshSessionDirectory: () => Promise<boolean>;
   purgeSessionCaches: (sid: string) => void;
   setSessionFilter: (f: "active" | "archived" | "all") => void;
-  setView: (v: "chat" | "settings") => void;
+  leaveSettings: () => boolean;
   setSheet: (sheet: null | "sessions" | "controls" | "quota") => void;
   setUsageRefreshPending: (pending: boolean) => void;
   setActionFeedback: (msg: string) => void;
@@ -178,7 +178,7 @@ export function useSessionCrud(opts: {
       setCreateModalOpen(false);
       opts.setSessionFilter("active");
       opts.dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
-      opts.setView("chat");
+      opts.leaveSettings();
       opts.setSheet(null);
       await opts.refreshSessionDirectory();
       opts.setActionFeedback("已创建并进入新会话");
@@ -391,7 +391,7 @@ export function useSessionCrud(opts: {
         const newId = res.value.session_id;
         opts.setSessionFilter("active");
         opts.dispatch({ type: "session.select", sessionId: newId, title: res.value.title ?? title });
-        opts.setView("chat");
+        opts.leaveSettings();
         void opts.refreshSessionDirectory();
         opts.setActionFeedback(`已创建独立分支「${res.value.title ?? title}」（共享 KV-Cache 前缀）`);
       }

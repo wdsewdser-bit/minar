@@ -281,8 +281,6 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render ç¼“å
     ledgerCount: 0,
     canUpdateLedger: false,
     onAddLedgerNote: async () => false,
-    onUpdateLedgerNoteStatus: () => {},
-    onDeleteLedgerNote: () => {},
     ledgerView: null,
     automations: [],
     autoLoading: false,

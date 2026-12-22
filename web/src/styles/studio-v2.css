@@ -533,7 +533,8 @@
   background: var(--ac-soft);
   color: var(--ac-text);
 }
-.insp-close { margin-left: 2px; }
+/* 标签放不下时关闭按钮仍贴在右侧 / The close button stays in view when the tabs overflow. */
+.insp-close { position: sticky; right: 0; margin-left: 2px; background: var(--inspector, var(--side)); }
 
 .insp-body {
   flex: 1;
