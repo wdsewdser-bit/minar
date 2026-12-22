@@ -71,6 +71,22 @@ test('jsonl_strip_disabled_by_default_per_handoff_architecture_decision_1', asyn
   await session.stop();
 });
 
+test('the host switch in initialize decides whether a strip runs', async (t) => {
+  for (const enabled of [false, true]) {
+    const dir = makeTempDir(t);
+    const file = path.join(dir, 'host-switch.jsonl');
+    writeJsonl(file, makeTwoTurnTranscript());
+    const before = fs.readFileSync(file, 'utf8');
+    const session = new ClaudeBridgeSession({ cwd: dir, transcriptPath: file, selfCheckFn: OK_SELFCHECK });
+    t.after(() => session.stop());
+    const { capabilities } = await session.initialize({ enable_thinking_tail_strip: enabled });
+    assert.equal(capabilities.can_tail_strip_thinking, enabled);
+    if (enabled) assert.equal((await session.stripTail()).changed, true);
+    else await assert.rejects(() => session.stripTail(), { code: 'TAIL_STRIP_DISABLED' });
+    assert.equal(fs.readFileSync(file, 'utf8') !== before, enabled);
+  }
+});
+
 test('jsonl_strip_normal_removes_only_tail_thinking_and_relinks_parentUuid', (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, 'sess.jsonl');
