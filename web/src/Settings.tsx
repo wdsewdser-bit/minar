@@ -201,6 +201,7 @@ export interface SettingsProps {
   /** Unified workflow automation engine bindings (`automation.*` RPC). */
   automations?: AutomationRecord[];
   automationsLoading?: boolean;
+  automationsError?: string;
   canSaveAutomation?: boolean;
   canDeleteAutomation?: boolean;
   canRunAutomation?: boolean;
@@ -916,6 +917,7 @@ export function Settings(props: SettingsProps) {
                 <AutomationsSection
                   automations={effectiveAutomations()}
                   loading={Boolean(props.automationsLoading)}
+                  loadError={props.automationsError}
                   canSave={Boolean(props.canSaveAutomation && props.onSaveAutomation)}
                   canDelete={Boolean(props.canDeleteAutomation && props.onDeleteAutomation)}
                   canRun={Boolean(props.canRunAutomation && props.onRunAutomation)}

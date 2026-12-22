@@ -47,6 +47,7 @@ export interface WorkbenchInspectorProps {
   daemonLogs: { id: string; lines: string[] } | null;
   onCloseDaemonLogs: () => void;
   jobsLoading: boolean;
+  jobsError?: string;
   onRefreshJobs: () => void;
   canCancelJob: boolean;
   onCancelJob: (jobId: string) => void;
@@ -66,6 +67,7 @@ export interface WorkbenchInspectorProps {
   // Tab 5: Workflow Automations
   automations: AutomationRecord[];
   autoLoading: boolean;
+  autoError?: string;
   canSaveAutomation: boolean;
   canDeleteAutomation: boolean;
   canRunAutomation: boolean;
@@ -474,12 +476,15 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                 </button>
               </div>
 
+              <Show when={props.jobsError}><p class="inline-note" role="alert">作业列表读取失败：{props.jobsError}</p></Show>
               <Show
                 when={props.jobs.length > 0 || props.daemons.length > 0}
                 fallback={
-                  <div class="panel-card">
-                    <div class="muted" style={{ "font-size": "12px" }}>当前没有运行中或托管的后台作业与守护进程。</div>
-                  </div>
+                  <Show when={!props.jobsError}>
+                    <div class="panel-card">
+                      <div class="muted" style={{ "font-size": "12px" }}>当前没有运行中或托管的后台作业与守护进程。</div>
+                    </div>
+                  </Show>
                 }
               >
                 <For each={props.jobs}>
@@ -697,14 +702,17 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                 </form>
               </Show>
 
+              <Show when={props.autoError}><p class="inline-note" role="alert">自动化任务读取失败：{props.autoError}</p></Show>
               <Show
                 when={props.automations.length > 0}
                 fallback={
-                  <div class="panel-card">
-                    <div class="muted" style={{ "font-size": "12px" }}>
-                      {props.autoLoading ? "正在加载自动化任务…" : "暂无自动化工作流模板。"}
+                  <Show when={!props.autoError}>
+                    <div class="panel-card">
+                      <div class="muted" style={{ "font-size": "12px" }}>
+                        {props.autoLoading ? "正在加载自动化任务…" : "暂无自动化工作流模板。"}
+                      </div>
                     </div>
-                  </div>
+                  </Show>
                 }
               >
                 <For each={props.automations}>

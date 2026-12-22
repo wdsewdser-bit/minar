@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { after, test } from "node:test";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
+import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
@@ -25,7 +26,10 @@ const { createSafeRpc } = await vite.ssrLoadModule("/src/appRpc.ts");
 const { useSubagentSync } = await vite.ssrLoadModule("/src/hooks/useSubagentSync.ts");
 const { useSessionCrud } = await vite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
 const { createInspectorData } = await vite.ssrLoadModule("/src/appInspectorData.ts");
-const { RpcError: PageRpcError } = await vite.ssrLoadModule("/src/rpcCore.ts");
+const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await vite.ssrLoadModule("/src/rpcCore.ts");
+
+/** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
+const inRoot = (run: () => Promise<void>) => solidReactive.createRoot(async (dispose: () => void) => { try { await run(); } finally { dispose(); } });
 
 class MockWebSocket {
   static instances: MockWebSocket[] = [];
@@ -95,7 +99,7 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
   await safeRpc(fail(-32601, "METHOD_NOT_FOUND"));
   assert.deepEqual(notices, ["tier.set: PERSISTENT_IS_SESSION_ONLY"]);
 
-  await solidReactive.createRoot(async (dispose: () => void) => {
+  await inRoot(async () => {
     let error = new PageRpcError(-32007, "SESSION_NOT_READY", "session.subagents", "SESSION_NOT_READY");
     const sync = useSubagentSync({
       client: { call: () => Promise.reject(error) }, state: () => createInitialState(), ready: () => false,
@@ -106,7 +110,6 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
     error = new PageRpcError(-32007, "CAPABILITY_UNSUPPORTED", "session.subagents", "CAPABILITY_UNSUPPORTED");
     await sync.refreshSubagents("s2");
     assert.equal(sync.subagentListErrors().s2, undefined);
-    dispose();
   });
 });
 
@@ -197,7 +200,7 @@ const inspectorData = (client: unknown, overrides: Record<string, unknown> = {})
 });
 
 test("A3. ledger note buttons work while idle and pause only during an action", async () => {
-  await solidReactive.createRoot(async (dispose: () => void) => {
+  await inRoot(async () => {
     let finish = () => {};
     const sent: unknown[] = [];
     const data = inspectorData({ mutate: (_method: string, params: unknown) => { sent.push(params); return new Promise<void>((resolve) => { finish = resolve; }); } });
@@ -209,13 +212,11 @@ test("A3. ledger note buttons work while idle and pause only during an action", 
     assert.equal(data.ledgerNoteActions().disabled, false);
     assert.deepEqual(sent, [{ session_id: "s1", action: "upsert", note_id: "n1", status: "done" }]);
     assert.equal(inspectorData({}, { advertisedMethods: () => [] }).ledgerNoteActions(), undefined);
-    dispose();
   });
 });
 
 /** Session actions against a stub server; a test overrides only what it observes. */
-const sessionCrud = (overrides: Record<string, unknown>) => {
-  const state = createInitialState();
+const sessionCrud = (overrides: Record<string, unknown>, state = createInitialState()) => {
   state.connection.advertisedMethods = ["session.fork"];
   return useSessionCrud({
     client: {}, safeRpc: createSafeRpc(() => {}), state: () => state, dispatch: () => {}, ready: () => true, canManage: () => true,
@@ -233,11 +234,107 @@ test("A4. every way out of settings asks about unsaved edits", async () => {
   assert.equal(leaves(read("App.tsx")), 1, "only leaveSettings() may switch back to the chat");
   for (const file of readdirSync(new URL("../src/hooks/", import.meta.url))) assert.equal(leaves(read(`hooks/${file}`)), 0, file);
 
-  await solidReactive.createRoot(async (dispose: () => void) => {
+  await inRoot(async () => {
     let asked = 0;
     const crud = sessionCrud({ client: { mutate: async () => ({ session_id: "s2" }) }, leaveSettings: () => { asked += 1; return false; } });
     await crud.handleForkSession();
     assert.equal(asked, 1);
-    dispose();
+  });
+});
+
+test("B13. a second click after a lost create receipt confirms the same session instead of creating another", async () => {
+  await inRoot(async () => {
+    const calls: Array<{ params: Record<string, unknown>; commandId?: string }> = [];
+    let answer: () => unknown = () => { throw new PageUnconfirmedError("session.create", "连接已断开"); };
+    const state = createInitialState();
+    const crud = sessionCrud({
+      client: { mutate: async (_method: string, params: Record<string, unknown>, options?: { commandId?: string }) => { calls.push({ params, commandId: options?.commandId }); return answer(); } },
+    }, state);
+    const submit = () => crud.handleConfirmCreateSession({ preventDefault() {} } as Event);
+    crud.openCreateModal();
+    await submit();
+    assert.ok(crud.createError(), "the dialog explains the lost receipt");
+    // The directory caught up meanwhile, so a fresh request would carry another default title.
+    state.sessions.s9 = { session_id: "s9" } as never;
+    await submit();
+    assert.ok(calls[0].commandId);
+    assert.deepEqual(calls[1], calls[0]);
+
+    crud.setCreateTitle("换个标题");
+    await submit();
+    assert.notEqual(calls[2].commandId, calls[0].commandId, "an edited form is a new request");
+    answer = () => { throw new PageRpcError(-32602, "INVALID_PARAMS", "session.create", "INVALID_PARAMS"); };
+    await submit();
+    answer = () => ({ session_id: "s2" });
+    await submit();
+    assert.notEqual(calls[4].commandId, calls[3].commandId, "a definite refusal ends the old request");
+    assert.equal(crud.createModalOpen(), false);
+  });
+});
+
+test("B14. text that a reload would lose is reported, text kept in local drafts is not", () => {
+  const rows = new Map<string, string>();
+  const storage = { getItem: (key: string) => rows.get(key) ?? null, setItem: (key: string, value: string) => void rows.set(key, value), removeItem: (key: string) => void rows.delete(key) };
+  const drafts = new ComposerDrafts();
+  drafts.bind(storage as unknown as Storage, "epoch", "dev", () => {});
+  assert.equal(drafts.unsaved(), false);
+  drafts.set("s1", " \n");
+  assert.equal(drafts.unsaved(), false, "blank text is not worth a prompt");
+  drafts.set("s1", "没发出的长文字");
+  assert.equal(drafts.unsaved(), true);
+  drafts.enableLocal(true);
+  assert.equal(drafts.unsaved(), false);
+  drafts.set(undefined, "首页还没归到会话的文字");
+  assert.equal(drafts.unsaved(), true, "home text has no session to be stored under");
+  drafts.set(undefined, "");
+  drafts.set("s1", "长".repeat(32_001));
+  assert.equal(drafts.unsaved(), true, "over the local limit nothing is stored");
+  assert.match(readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8"), /beforeUnload = .*settingsDirty\(\).*composerDrafts\.unsaved\(\).*attachmentDrafts\.hasDraft\(\)/);
+});
+
+test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async () => {
+  await inRoot(async () => {
+    const [session, setSession] = solidReactive.createSignal({ session_id: "a" });
+    const pending: Record<string, { resolve: (value: unknown) => void; reject: (err: unknown) => void }> = {};
+    const data = inspectorData({
+      call: (method: string, params: { session_id: string }) => method === "job.list"
+        ? new Promise((resolve, reject) => { pending[params.session_id] = { resolve, reject }; })
+        : Promise.resolve({ daemons: [{ daemon_id: `d-${params.session_id}` }] }),
+    }, { activeSession: session, inspectorOpen: () => true, inspectorTab: () => "jobs" });
+    const seen = () => [...data.jobs().map((job: { job_id: string }) => job.job_id), ...data.daemons().map((dm: { daemon_id: string }) => dm.daemon_id)];
+    const jobs = (id: string) => ({ jobs: [{ job_id: id, kind: "bash", state: "running" }] });
+    await settled();
+    pending.a.resolve(jobs("job-a"));
+    await settled();
+    assert.deepEqual(seen(), ["job-a", "d-a"]);
+
+    void data.refreshJobsAndDaemons();
+    const late = pending.a;
+    setSession({ session_id: "b" });
+    assert.deepEqual(seen(), [], "the old session's rows leave at once");
+    await settled();
+    pending.b.resolve(jobs("job-b"));
+    await settled();
+    late.resolve(jobs("job-a"));
+    await settled();
+    assert.deepEqual(seen(), ["job-b", "d-b"], "a late answer for the old session is dropped");
+
+    void data.refreshJobsAndDaemons();
+    pending.b.reject(new PageRpcError(-32000, "STORE_BUSY", "job.list", "STORE_BUSY"));
+    await settled();
+    assert.match(data.jobsError(), /STORE_BUSY/);
+    assert.deepEqual(seen(), ["job-b", "d-b"], "a failed read keeps the last known rows");
+  });
+});
+
+test("B17. a failed automation read is reported instead of looking empty", async () => {
+  await inRoot(async () => {
+    let fail = true;
+    const data = inspectorData({ call: async () => { if (fail) throw new PageRpcError(-32000, "STORE_BUSY", "automation.list", "STORE_BUSY"); return { automations: [] }; } });
+    await data.refreshAutomations();
+    assert.match(data.autoError(), /STORE_BUSY/);
+    fail = false;
+    await data.refreshAutomations();
+    assert.equal(data.autoError(), "");
   });
 });

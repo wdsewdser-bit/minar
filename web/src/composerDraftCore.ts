@@ -91,6 +91,17 @@ export class ComposerDrafts {
     return false;
   }
 
+  /** 刷新后找不回来的文字：只有写进本机草稿的才能恢复 / Text a reload would lose: only what local drafts hold comes back. */
+  unsaved(): boolean {
+    for (const [sid, row] of this.rows[0]()) {
+      if (!row.text.trim()) continue;
+      let kept: string | undefined;
+      if (sid && this.localEnabled()) this.withStore(db => { kept = db.read(sid); });
+      if (kept !== row.text) return true;
+    }
+    return false;
+  }
+
   set(session: string | undefined, text: string): void {
     const previous = this.get(session);
     const row = { text, version: ++this.version };

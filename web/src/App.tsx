@@ -681,7 +681,7 @@ export function App() {
     const media = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: light)") : null;
     const onScheme = () => applyTheme();
     media?.addEventListener("change", onScheme);
-    const beforeUnload = (e: BeforeUnloadEvent) => { if (settingsDirty()) { e.preventDefault(); e.returnValue = ""; } };
+    const beforeUnload = (e: BeforeUnloadEvent) => { if (settingsDirty() || composerDrafts.unsaved() || composer.attachmentDrafts.hasDraft()) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", beforeUnload);
 
     const onShortcut = (e: KeyboardEvent) => {
@@ -1350,6 +1350,7 @@ export function App() {
                   autoMakefun={bootstrap.autoMakefun()}
                   automations={inspectorData.automations()}
                   automationsLoading={inspectorData.autoLoading()}
+                  automationsError={inspectorData.autoError()}
                   canSaveAutomation={inspectorData.capabilities.automationSave()}
                   canDeleteAutomation={inspectorData.capabilities.automationDelete()}
                   canRunAutomation={inspectorData.capabilities.automationRun()}
@@ -1595,6 +1596,7 @@ export function App() {
                 daemonLogs={inspectorData.daemonLogs()}
                 onCloseDaemonLogs={() => inspectorData.setDaemonLogs(null)}
                 jobsLoading={inspectorData.jobsLoading()}
+                jobsError={inspectorData.jobsError()}
                 onRefreshJobs={() => { void inspectorData.refreshJobsAndDaemons(); void subagents.loadSubagentList(); }}
                 canCancelJob={inspectorData.capabilities.jobCancel()}
                 onCancelJob={(id) => void inspectorData.cancelJob(id)}
@@ -1660,6 +1662,7 @@ export function App() {
                 ledgerView={ledgerPanel()}
                 automations={inspectorData.automations()}
                 autoLoading={inspectorData.autoLoading()}
+                autoError={inspectorData.autoError()}
                 canSaveAutomation={inspectorData.capabilities.automationSave()}
                 canDeleteAutomation={inspectorData.capabilities.automationDelete()}
                 canRunAutomation={inspectorData.capabilities.automationRun()}
