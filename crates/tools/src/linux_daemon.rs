@@ -148,7 +148,7 @@ impl BackgroundOwner {
     ) -> Result<DaemonStatus, ToolsError> {
         let mut command = supervised(shell, seconds)?;
         let mut registry = Registry::open(&self.root)?;
-        registry.prune(now_unix_ms(), true)?;
+        registry.prune_dead(now_unix_ms());
         if !registry.discard_stopped(self, id)? {
             return Err(ToolsError::DaemonAlreadyRunning { id: id.into() });
         }

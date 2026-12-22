@@ -197,7 +197,17 @@ impl KeeperBash {
         if !drained && ((!keeping && progress) || now.saturating_sub(exit.at_ms) < wait_ms as i64) {
             return Ok((progress, None));
         }
-        host.forget(id)?;
+        let mut warnings = vec![];
+        if !drained {
+            warnings.push("keeper output drain did not finish before cleanup deadline".into());
+        }
+        match host.forget(id) {
+            // The command itself is over and its output is here; only what it left behind is lost.
+            Err(err) if self.retain_background && !unanswered(&err) => {
+                warnings.push(format!("background group could not be retained: {err}"));
+            }
+            released => released?,
+        }
         Ok((
             false,
             Some(ProcessTreeOutcome {
@@ -216,11 +226,7 @@ impl KeeperBash {
                 stdout_truncated: self.stdout.truncated,
                 stderr_truncated: self.stderr.truncated,
                 cleanup_incomplete: !drained,
-                warnings: if drained {
-                    vec![]
-                } else {
-                    vec!["keeper output drain did not finish before cleanup deadline".into()]
-                },
+                warnings,
                 duration_ms: now.saturating_sub(self.started_ms).max(0) as u64,
                 root_pid: self.pid,
             }),
@@ -578,6 +584,19 @@ mod tests {
         };
         let err = collect(&host, &running_bash().slot(), &crate::CancelToken::new()).err().unwrap();
         assert!(err.to_string().contains("unknown keeper process"), "{err}");
+    }
+
+    #[test]
+    fn a_background_group_the_keeper_cannot_register_keeps_the_command_result() {
+        let host = Unsteady {
+            failures: 0.into(),
+            failure: || unreachable!(),
+            forget: Some("retained background group limit reached (64)"),
+            stopped: 0.into(),
+        };
+        let (outcome, _) = collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+        assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(7), "kept\n"));
+        assert_eq!(outcome.warnings, ["background group could not be retained: retained background group limit reached (64)"]);
     }
 
     #[test]

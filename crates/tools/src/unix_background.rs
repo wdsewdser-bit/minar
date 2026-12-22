@@ -161,6 +161,14 @@ impl Registry {
         }
         first_error.map_or(Ok(()), Err)
     }
+
+    /// Make room for a new record. One that cannot be checked waits for the regular sweep;
+    /// it says nothing about the group being added.
+    fn prune_dead(&mut self, now: i64) {
+        if let Err(error) = self.prune(now, true) {
+            eprintln!("[background] skipped a group that could not be checked: {error}");
+        }
+    }
 }
 
 pub fn reap_background(root: &Path) -> io::Result<()> {
@@ -183,7 +191,7 @@ impl BackgroundOwner {
         }
         let mut registry = Registry::open(&self.root)?;
         let now = now_unix_ms();
-        registry.prune(now, true)?;
+        registry.prune_dead(now);
         if registry.records.len() >= MAX_GROUPS {
             return Err(io::Error::other("retained background group limit reached (64)"));
         }
@@ -329,6 +337,22 @@ mod tests {
         }
         reap_background(root.path()).unwrap();
         assert!(a.stopped() && b.live() && unregistered.live());
+    }
+
+    #[test]
+    fn background_record_that_cannot_be_checked_does_not_block_other_registrations() {
+        let root = tempfile::tempdir().unwrap();
+        let a = Group::new();
+        let b = Group::new();
+        a.retain(&owner(root.path(), "first", Default::default()));
+        {
+            let mut registry = Registry::open(root.path()).unwrap();
+            registry.records[0].members.clear();
+            registry.save().unwrap();
+        }
+        b.retain(&owner(root.path(), "second", Default::default()));
+        assert_eq!(Registry::open(root.path()).unwrap().records.len(), 2);
+        assert!(a.live() && b.live());
     }
 
     #[test]

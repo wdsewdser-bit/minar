@@ -143,18 +143,45 @@ mod windows {
             if changed { self.save()?; }
             first_error.map_or(Ok(()), Err)
         }
+
+        /// Make room for a new record. One that cannot be checked waits for the regular sweep;
+        /// it says nothing about the group being added.
+        fn prune_dead(&mut self) {
+            if let Err(error) = self.prune(crate::jobs::now_unix_ms(), true) {
+                eprintln!("[background] skipped a group that could not be checked: {error}");
+            }
+        }
+
+        /// Members come and go. Follow them while a known one can still vouch for the rest, or a
+        /// group that outlives everyone present at registration could never be stopped again.
+        fn refresh_members(&mut self) -> io::Result<()> {
+            let mut changed = false;
+            for record in &mut self.records {
+                let Ok(Some(job)) = record.open() else { continue };
+                let Ok(members) = job.pin_to_members(&record.members) else { continue };
+                if members.is_empty() || members == record.members { continue; }
+                // An exited PID can come back as an unrelated process that nobody may inspect.
+                if !members.contains(&(record.pid, record.created)) { (record.pid, record.created) = members[0]; }
+                record.members = members;
+                changed = true;
+            }
+            if changed { self.save()?; }
+            Ok(())
+        }
     }
 
     pub fn reap_background(root: &Path) -> io::Result<()> {
         if !root.join("background-jobs").is_dir() { return Ok(()); }
-        Registry::open(root)?.prune(crate::jobs::now_unix_ms(), false)
+        let mut registry = Registry::open(root)?;
+        let refreshed = registry.refresh_members();
+        registry.prune(crate::jobs::now_unix_ms(), false).and(refreshed)
     }
 
     impl BackgroundOwner {
         pub(crate) fn retain(&self, job: &JobObject, pid: u32, created: u64) -> io::Result<()> {
             if job.active_process_count()? == 0 { return Ok(()); }
             let mut registry = Registry::open(&self.root)?;
-            registry.prune(crate::jobs::now_unix_ms(), true)?;
+            registry.prune_dead();
             self.register(&mut registry, job, pid, created, None)
         }
 
@@ -170,7 +197,7 @@ mod windows {
             }
             let name = job.retention_name()?.to_owned();
             let result = (|| {
-                let members = job.pin_to_members()?;
+                let members = job.pin_to_members(&[])?;
                 registry.records.push(Record {
                     name, session: self.session.clone(), pid, created, members,
                     expires: crate::jobs::now_unix_ms().saturating_add(TTL_MS), daemon,
@@ -218,7 +245,7 @@ mod windows {
             mut command: std::process::Command) -> Result<DaemonStatus, crate::ToolsError> {
             use std::{os::windows::io::AsRawHandle, process::Stdio};
             let mut registry = Registry::open(&self.root)?;
-            registry.prune(crate::jobs::now_unix_ms(), true)?;
+            registry.prune_dead();
             if !self.discard_stopped(&mut registry, id)? {
                 return Err(crate::ToolsError::DaemonAlreadyRunning { id: id.into() });
             }
@@ -447,6 +474,49 @@ mod windows {
             drop(registry);
             reap_background(data.0.path()).unwrap();
             assert_exits(&mut wrong_start);
+        }
+
+        #[test]
+        fn a_record_that_cannot_be_checked_does_not_block_other_registrations() {
+            let data = TestRoot::new();
+            let owner = data.owner(BackgroundOnSessionEnd::Keep);
+            let mut unverifiable = group(&owner);
+            {
+                let mut registry = Registry::open(data.0.path()).unwrap();
+                registry.records[0].created += 1;
+                registry.save().unwrap();
+            }
+            let other = BackgroundOwner { session: "other".into(), ..owner };
+            let mut child = group(&other);
+            other.start_daemon("service", "ping", &Default::default(), ping()).unwrap();
+            assert_eq!(Registry::open(data.0.path()).unwrap().records.len(), 3);
+            assert!(unverifiable.try_wait().unwrap().is_none() && child.try_wait().unwrap().is_none());
+        }
+
+        #[test]
+        fn a_child_started_after_registration_still_ends_with_its_group() {
+            let data = TestRoot::new();
+            let owner = data.owner(BackgroundOnSessionEnd::Keep);
+            let job = JobObject::retention_candidate().unwrap();
+            let mut first = crate::spawn_in_job(&mut ping(), &job).unwrap();
+            owner.retain_child(&job, &first).unwrap();
+            let mut later = crate::spawn_in_job(&mut ping(), &job).unwrap();
+            drop(job);
+            reap_background(data.0.path()).unwrap();
+            first.kill().unwrap();
+            first.wait().unwrap();
+            reap_background(data.0.path()).unwrap();
+            {
+                let mut registry = Registry::open(data.0.path()).unwrap();
+                let record = &mut registry.records[0];
+                assert!(record.members.contains(&(record.pid, record.created)) && record.pid != first.id(), "still relies on the exited member");
+                record.expires = 0;
+                registry.save().unwrap();
+            }
+            reap_background(data.0.path()).unwrap();
+            let ended = crate::windows_process::bounded_wait_child(&mut later, std::time::Instant::now() + Duration::from_secs(3)).is_some();
+            let _ = later.kill();
+            assert!(ended, "the group outlived its registration");
         }
 
         #[test]
