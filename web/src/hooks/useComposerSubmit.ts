@@ -159,6 +159,13 @@ export function useComposerSubmit(opts: {
     }
   };
 
+  /** 送达未确认：留下原命令，等事件回执或用户重试 / Delivery unknown: keep the command until an event confirms it or the user retries. */
+  const keepUnconfirmed = (sid: string, attempt: PendingSend) => {
+    setUnconfirmedSends((old) => new Map(old).set(sid, attempt));
+    reconcileUnconfirmedSends(opts.state().sessions[sid]?.events ?? []);
+    if (unconfirmedSends().has(sid)) opts.setActionFeedback(UNCONFIRMED_SEND_HINT);
+  };
+
   const restoreWithdrawnDraft = (message: TimelineMessage) => {
     const sid = message.session_id;
     if (
@@ -296,11 +303,10 @@ export function useComposerSubmit(opts: {
           delivery: submittedDelivery,
         },
       };
-      const remember = (pending: boolean) =>
+      const forget = () =>
         setUnconfirmedSends((old) => {
           const next = new Map(old);
-          if (pending) next.set(sid, attempt);
-          else next.delete(sid);
+          next.delete(sid);
           return next;
         });
       opts.setActionFeedback("");
@@ -321,7 +327,7 @@ export function useComposerSubmit(opts: {
           },
         );
         if (sendOwner !== opts.getDraftOwner()) return;
-        remember(false);
+        forget();
         opts.setActionFeedback((prev) => (prev === SLOW_SEND_HINT || prev === blockedSendMessage("sending") ? "" : prev));
       } catch (err) {
         if (sendOwner !== opts.getDraftOwner()) return;
@@ -331,11 +337,9 @@ export function useComposerSubmit(opts: {
           return n;
         });
         if (err instanceof RpcUnconfirmedError || isTransientDisconnectError(err) || (retry && !(err instanceof RpcError))) {
-          remember(true);
-          reconcileUnconfirmedSends(opts.state().sessions[sid]?.events ?? []);
-          if (unconfirmedSends().has(sid)) opts.setActionFeedback(UNCONFIRMED_SEND_HINT);
+          keepUnconfirmed(sid, attempt);
         } else {
-          remember(false);
+          forget();
           composerDrafts.notSent(draft);
           if (!(err instanceof RpcError && err.isCapabilityUnsupported)) {
             opts.dispatch({
@@ -384,23 +388,28 @@ export function useComposerSubmit(opts: {
       return;
     }
     const sid = s.session_id;
+    const sendOwner = opts.getDraftOwner();
+    const attempt: PendingSend = {
+      // 版本 0 不属于任何草稿，确认后不会清掉用户正在写的内容 / Version 0 matches no draft, so confirming never clears what the user is typing.
+      draft: { session: sid, text: CONTINUE_TEXT, version: 0, attachmentKeys: [] },
+      deviceId: opts.client.initResult?.device.id ?? "",
+      commandId: randomUuid(),
+      params: {
+        session_id: sid,
+        expected_seq: s.lastSeq ?? opts.sessionRevisions.next(sid, "0"),
+        text: CONTINUE_TEXT,
+        attachments: [],
+        delivery: "queue",
+      },
+    };
     setContinuing(true);
     setSendingSessions((v) => acquireSendSlot(v, sid));
     try {
-      await sendComposerDraft(
-        opts.client,
-        {
-          session_id: sid,
-          expected_seq: s.lastSeq ?? opts.sessionRevisions.next(sid, "0"),
-          text: CONTINUE_TEXT,
-          attachments: [],
-          delivery: "queue",
-        },
-        () => {},
-        randomUuid(),
-      );
+      await sendComposerDraft(opts.client, attempt.params, () => {}, attempt.commandId);
     } catch (err) {
-      opts.setActionFeedback("“继续”未发出：" + explainError(err instanceof Error ? err.message : String(err)));
+      if (sendOwner !== opts.getDraftOwner()) return;
+      if (err instanceof RpcUnconfirmedError || isTransientDisconnectError(err)) keepUnconfirmed(sid, attempt);
+      else opts.setActionFeedback("“继续”未发出：" + explainError(err instanceof Error ? err.message : String(err)));
     } finally {
       setSendingSessions((v) => releaseSendSlot(v, sid));
       setContinuing(false);

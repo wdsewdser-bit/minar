@@ -25,6 +25,7 @@ const { createAppStore } = await vite.ssrLoadModule("/src/state.tsx");
 const { createSafeRpc } = await vite.ssrLoadModule("/src/appRpc.ts");
 const { useSubagentSync } = await vite.ssrLoadModule("/src/hooks/useSubagentSync.ts");
 const { useSessionCrud } = await vite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
+const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await vite.ssrLoadModule("/src/hooks/useComposerSubmit.ts");
 const { createInspectorData } = await vite.ssrLoadModule("/src/appInspectorData.ts");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await vite.ssrLoadModule("/src/rpcCore.ts");
 
@@ -336,5 +337,49 @@ test("B17. a failed automation read is reported instead of looking empty", async
     fail = false;
     await data.refreshAutomations();
     assert.equal(data.autoError(), "");
+  });
+});
+
+test("B16. an unconfirmed “继续” keeps its command for a retry instead of claiming it was not sent", async (t) => {
+  await inRoot(async () => {
+    const [state, setState] = solidReactive.createSignal(createInitialState());
+    state().connection.device = { id: "dev", scopes: ["send"] } as never;
+    state().sessions.s1 = { session_id: "s1", lastSeq: "4", events: [] } as never;
+    state().activeSessionId = "s1";
+    setState({ ...state() });
+    const sent: Array<{ params: { text: string }; commandId?: string }> = [];
+    let answer: () => unknown = () => { throw new PageUnconfirmedError("turn.send", "连接已断开"); };
+    let feedback = "";
+    // Every answer comes three minutes later, past the two-minute retry limit.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const drafts = new ComposerDrafts();
+    const composer = useComposerSubmit({
+      client: {
+        initResult: { device: { id: "dev" } }, isConnected: true,
+        mutate: async (_method: string, params: { text: string }, options?: { commandId?: string }) => { sent.push({ params, commandId: options?.commandId }); t.mock.timers.setTime(Date.now() + 180_000); return answer(); },
+      },
+      safeRpc: createSafeRpc(() => {}), state, dispatch: () => {}, ready: () => true, running: () => false, view: () => "chat",
+      authSession: () => ({ device_id: "dev" }), activeSession: () => state().sessions.s1, activeSessionId: () => "s1", activeArchived: () => false,
+      creating: () => false, providers: () => [], catalogState: () => "unknown", checkWaitExpired: () => true, providerStatus: () => undefined,
+      currentTarget: () => ({ provider_id: "", model_id: "" }), isUnsupported: () => false, firstSession: {}, composerDrafts: drafts,
+      sessionRevisions: new SessionRevisions(), homeWorkspace: () => "", createDefaultSession: async () => undefined, refreshSessionDirectory: async () => true,
+      setSessionFilter: () => {}, setSheet: () => {}, actionFeedback: () => feedback,
+      setActionFeedback: (msg: string | ((prev: string) => string)) => { feedback = typeof msg === "function" ? msg(feedback) : msg; }, getDraftOwner: () => "dev",
+    });
+    await composer.sendContinue();
+    assert.equal(feedback, UNCONFIRMED_SEND_HINT);
+    assert.equal(composer.currentUnconfirmedSend()?.commandId, sent[0].commandId);
+
+    composer.setComposerText("正在写的下一条");
+    answer = () => ({ seq: "5", message_id: "m1" });
+    await composer.handleSendTurn({ preventDefault() {} } as Event);
+    assert.deepEqual(sent[1], sent[0], "the retry confirms the same command");
+    assert.equal(composer.currentUnconfirmedSend(), undefined);
+    assert.equal(composer.composerText(), "正在写的下一条", "the user's own draft is untouched");
+
+    answer = () => { throw new PageRpcError(-32000, "SESSION_BUSY", "turn.send", "SESSION_BUSY"); };
+    await composer.sendContinue();
+    assert.match(feedback, /“继续”未发出/, "a definite refusal still says it was not sent");
+    assert.equal(composer.currentUnconfirmedSend(), undefined);
   });
 });
