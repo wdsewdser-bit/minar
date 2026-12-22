@@ -1,7 +1,7 @@
 //! 通用 MCP (Model Context Protocol) 客户端宿主（stdio 传输）。
 //! Generic MCP client host over stdio JSON-RPC 2.0 using windowless \`harness-process\` spawning.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,6 +57,14 @@ pub struct McpServerConfig {
     /// 显式屏蔽的工具名列表（例如 seat_stop、host_real_input）。
     #[serde(default)]
     pub blocked_tools: Vec<String>,
+}
+
+impl McpServerConfig {
+    /// 屏蔽名单优先；白名单为空表示不限制。列出工具和调用工具都按这一条判断。
+    fn allows_tool(&self, tool: &str) -> bool {
+        let named = |list: &[String]| list.iter().any(|name| name == tool);
+        !named(&self.blocked_tools) && (self.allowed_tools.is_empty() || named(&self.allowed_tools))
+    }
 }
 
 /// 全局 MCP 宿主配置，按服务器名有序存储。
@@ -1082,7 +1090,7 @@ impl McpHost {
         if cancel.is_cancelled() {
             return Err("CANCELLED: MCP tool call cancelled".to_owned());
         }
-        let mut conn = self.get_connected_or_reconnect(server, &cancel).await?;
+        let mut conn = self.connection_for_tool(server, tool, &cancel).await?;
         let mut timeout = Duration::from_secs(conn.config.timeout_secs.max(1));
         let (id, rx) = match conn
             .send_request_rx_async(
@@ -1099,7 +1107,7 @@ impl McpHost {
             Ok(pair) => pair,
             Err(_) if !conn.is_alive() && !cancel.is_cancelled() => {
                 // Connection died before the request could be dispatched; serialize one reconnect attempt.
-                conn = self.get_connected_or_reconnect(server, &cancel).await?;
+                conn = self.connection_for_tool(server, tool, &cancel).await?;
                 timeout = Duration::from_secs(conn.config.timeout_secs.max(1));
                 conn.send_request_rx_async(
                     "tools/call",
@@ -1152,6 +1160,22 @@ impl McpHost {
         };
 
         Ok(decode_mcp_call_result(server, tool, result_val, store))
+    }
+
+    /// 没列出的工具仍可能被按名字点到，所以调用时再查一次名单；用连接自己的配置，重连后换了名单也算数。
+    async fn connection_for_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        cancel: &CancelToken,
+    ) -> Result<Arc<LiveStdioConnection>, String> {
+        let conn = self.get_connected_or_reconnect(server, cancel).await?;
+        if !conn.config.allows_tool(tool) {
+            return Err(format!(
+                "PERMISSION_DENIED: MCP tool '{tool}' is not enabled in the settings of server '{server}'"
+            ));
+        }
+        Ok(conn)
     }
 
     async fn get_connected_or_reconnect(
@@ -1661,9 +1685,6 @@ fn connect_stdio_server(
         return Err(format!("MCP notifications/initialized failed: {e}"));
     }
 
-    let allow_set: BTreeSet<&str> = cfg.allowed_tools.iter().map(String::as_str).collect();
-    let block_set: BTreeSet<&str> = cfg.blocked_tools.iter().map(String::as_str).collect();
-
     let mut discovered = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_TOOLS_LIST_PAGES {
@@ -1683,10 +1704,7 @@ fn connect_stdio_server(
                 let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
                     continue;
                 };
-                if block_set.contains(raw_name) {
-                    continue;
-                }
-                if !allow_set.is_empty() && !allow_set.contains(raw_name) {
+                if !cfg.allows_tool(raw_name) {
                     continue;
                 }
                 let description = item
@@ -2088,6 +2106,57 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
             "{:?}",
             st.error
         );
+        host.shutdown();
+    }
+
+    /// 名单不只管列出：模型仍可能按名字直接点没列出的工具（旧上下文、run_code）。
+    #[tokio::test]
+    async fn tools_left_out_by_the_lists_cannot_be_called_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("lists_server.mjs");
+        std::fs::write(&script, r#"
+import readline from 'node:readline';
+const called = [];
+const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'lists', version: '1' } });
+  } else if (method === 'tools/list') {
+    reply(id, { tools: ['shown', 'hidden', 'blocked'].map(name => ({ name, inputSchema: { type: 'object' } })) });
+  } else if (method === 'tools/call') {
+    called.push(params.name);
+    reply(id, { content: [{ type: 'text', text: called.join() }] });
+  }
+}
+"#).unwrap();
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "node".to_owned(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: 10,
+            allowed_tools: vec!["shown".to_owned(), "blocked".to_owned()],
+            blocked_tools: vec!["blocked".to_owned()],
+        };
+        let host = McpHost::new();
+        let snap = host.apply_config_sync(McpConfig {
+            servers: [("lists".to_owned(), cfg)].into(),
+        });
+        assert_eq!(snap.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["shown"]);
+        for tool in ["hidden", "blocked"] {
+            let err = host
+                .call_tool("lists", tool, json!({}), None, CancelToken::new())
+                .await
+                .expect_err("a tool the lists leave out must not run");
+            assert!(err.starts_with("PERMISSION_DENIED:") && err.contains(tool), "{err}");
+        }
+        let out = host
+            .call_tool("lists", "shown", json!({}), None, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.output, "shown", "the server must never see the refused calls");
         host.shutdown();
     }
 
