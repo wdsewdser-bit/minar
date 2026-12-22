@@ -1432,7 +1432,7 @@ impl RuntimeService {
                 )?)
             })?;
             if !exists { return Err(Error::not_found()); }
-            Ok(service.sessions.lock().expect("sessions").get(&sid).map(|s| s.handle.clone()))
+            Ok(service.live_handle(&sid))
         }).await?;
         let (actor_cancelled, provider_signalled) = if resident_fast_stop {
             (false, false)
@@ -1518,7 +1518,7 @@ impl RuntimeService {
                 let service = self.clone();
                 let guard = update_guard.take();
                 update_guard = crate::blocking(move || {
-                    service.recover_interrupted(Some(&session_id))?;
+                    service.recover_interrupted(Some(&session_id), "用户停止")?;
                     Ok(guard)
                 }).await?;
             }

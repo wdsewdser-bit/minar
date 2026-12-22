@@ -95,7 +95,7 @@ async fn cold_start_compensates_an_uncommitted_file_rewind() {
     assert!(err.to_string().contains("process disappeared before compensation"));
     assert!(!root.join("lost.txt").exists());
     // Scoped in-process recovery must not touch intents belonging to live rewind attempts.
-    f.service.recover_interrupted(Some(&sid)).unwrap();
+    f.service.recover_interrupted(Some(&sid), "用户停止").unwrap();
     assert!(!root.join("lost.txt").exists());
     f.service.shutdown().await;
     for _ in 0..2 {
@@ -438,7 +438,7 @@ async fn pending_input_restore_seeks_the_stream_index() {
     let f = Fixture::new();
     let plan = f.service.store.read_with(|c| {
         let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {PENDING_INPUTS_SQL}"))?;
-        let steps = q.query_map([], |row| row.get::<_, String>(3))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let steps = q.query_map([None::<&str>], |row| row.get::<_, String>(3))?.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(steps)
     }).unwrap();
     let event_steps: Vec<_> = plan.iter()

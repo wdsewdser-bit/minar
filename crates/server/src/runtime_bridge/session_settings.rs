@@ -869,7 +869,7 @@ impl RuntimeService {
         let handle = if selector_patch {
             Some(self.ensure_session(&session_id)?)
         } else {
-            self.sessions.lock().expect("sessions").get(&session_id).map(|st| st.handle.clone())
+            self.live_handle(&session_id)
         };
         let now = auth::now_ms();
 

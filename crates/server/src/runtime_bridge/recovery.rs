@@ -52,7 +52,7 @@ pub(super) const SESSION_OPEN_INPUTS_SQL: &str = "WITH terminal AS MATERIALIZED 
 // the switch ended with no serving brain.
 pub(super) const PENDING_INPUTS_SQL: &str = "SELECT e.stream_id,e.payload_json
     FROM session s CROSS JOIN event e INDEXED BY event_stream_type_seq
-    WHERE e.stream_id=s.id AND s.state<>'deleted' AND e.type='input.enqueued'
+    WHERE e.stream_id=s.id AND (?1 IS NULL OR s.id=?1) AND s.state<>'deleted' AND e.type='input.enqueued'
       AND json_extract(e.payload_json,'$.admission_version')=1
       AND NOT EXISTS (SELECT 1 FROM event d INDEXED BY event_stream_type_seq
         WHERE d.stream_id=e.stream_id AND d.seq>e.seq
@@ -81,11 +81,20 @@ impl RuntimeService {
 
     /// Restore only previously accepted inputs for which no run or dispatch was started.
     pub(super) fn resume_pending_inputs(&self) -> Result<()> {
-        let pending = self.store.read_with(|db| {
+        self.schedule_pending_inputs(self.pending_inputs(None)?);
+        Ok(())
+    }
+
+    /// 已接收但还没开始执行的输入，不给会话就查全部 / Accepted inputs that never started, for one session or all.
+    pub(super) fn pending_inputs(&self, session: Option<&str>) -> Result<Vec<(String, String)>> {
+        Ok(self.store.read_with(|db| {
             let mut q = db.prepare(PENDING_INPUTS_SQL)?;
-            let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+            let rows = q.query_map([session], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
-        })?;
+        })?)
+    }
+
+    pub(super) fn schedule_pending_inputs(&self, pending: Vec<(String, String)>) {
         for (sid, body) in pending {
             let body = match serde_json::from_str::<Value>(&body) {
                 Ok(value) => value,
@@ -115,12 +124,11 @@ impl RuntimeService {
                     json!({"input_id":id,"reason":format!("restart admission: {error}")}), None, auth::now_ms());
             }
         }
-        Ok(())
     }
 
     /// Atomically retire abandoned runs/approvals. Re-running emits no duplicate events.
     /// Only call for the whole store at startup, or a session known to have no live work.
-    pub(super) fn recover_interrupted(&self, session: Option<&str>) -> Result<()> {
+    pub(super) fn recover_interrupted(&self, session: Option<&str>, reason: &'static str) -> Result<()> {
         if session.is_none() {
             harness_runtime::rewind::recover_interrupted_reverts(&self.store)?;
         }
@@ -129,7 +137,6 @@ impl RuntimeService {
         let memory_session = session.clone();
         self.dispatcher.commit(move |store| store.write_with(move |tx, _| {
             let now = auth::now_ms();
-            let reason = if scoped { "用户停止" } else { "宿主重启中断，可重试" };
             let mut events: Vec<(String, String, Option<String>, Value, String)> = Vec::new();
             {
                 let mut q = tx.prepare(if scoped { SESSION_OPEN_PERMISSIONS_SQL } else { ALL_OPEN_PERMISSIONS_SQL })?;

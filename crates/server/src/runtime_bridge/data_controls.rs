@@ -195,7 +195,7 @@ impl RuntimeService {
         let id=params["provider_id"].as_str().ok_or_else(Error::invalid)?.to_owned();
         if id=="chatgpt" { return Err(Error::rpc(-32019,"BUILTIN_CHATGPT_PROVIDER_USE_CHATGPT_LOGOUT")); }
         // Running/pending actors are checked under the same gate as turn.send, even for force.
-        let handles:Vec<_>=self.sessions.lock().unwrap().values().map(|s|s.handle.clone()).collect();
+        let handles:Vec<_>=self.sessions.lock().unwrap().values().map(|s|s.handle.clone()).filter(|h|!h.is_closed()).collect();
         for handle in handles {let snap=handle.snapshot().await.map_err(runtime_rpc_error)?; if snap.state!=harness_runtime::SessionActorState::Idle || snap.pending_turns>0 {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}}
         if self.pending_submissions.lock().unwrap().values().any(|n|*n>0) {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}
         if self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE state='running')",[],|r|r.get::<_,bool>(0))?))? {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}

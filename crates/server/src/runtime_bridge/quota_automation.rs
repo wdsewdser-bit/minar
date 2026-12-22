@@ -939,6 +939,9 @@ impl RuntimeService {
             }
         }
         for sid in sessions {
+            // 自动唤醒不重建执行体已退出的会话：原因没消除时会反复开回合、反复退出。等用户操作时再重建。
+            // An automatic wake must not rebuild an exited actor, or a lasting fault would start turn after turn.
+            if self.actor_exited(&sid) { continue; }
             if let Err(error) = self.ensure_session(&sid) {
                 eprintln!("could not wake quota notification for {sid}: {error}");
                 continue;

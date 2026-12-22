@@ -126,17 +126,59 @@ impl RuntimeService {
         }
     }
 
+    /// 执行体还在运行时才返回句柄 / The session's handle, only while its actor is running.
+    pub(super) fn live_handle(&self, session_id: &str) -> Option<SessionActorHandle> {
+        self.sessions.lock().expect("sessions").get(session_id)
+            .map(|s| s.handle.clone()).filter(|handle| !handle.is_closed())
+    }
+
+    /// 执行体因写库失败等原因自己退出，会话还留在表里 / The actor ended by itself while its session is still listed.
+    pub(super) fn actor_exited(&self, session_id: &str) -> bool {
+        self.sessions.lock().expect("sessions").get(session_id).is_some_and(|s| s.handle.is_closed())
+    }
+
     pub(super) fn ensure_session(&self, session_id: &str) -> Result<SessionActorHandle> {
-        if let Some(s) = self.sessions.lock().expect("sessions").get(session_id) {
-            return Ok(s.handle.clone());
+        if let Some(handle) = self.live_handle(session_id) {
+            return Ok(handle);
         }
         // Initialisation (history replay, sequence recovery, spawn) is serialised per session only;
         // the global map lock is held just to look up and publish.
         let init_lock = Arc::clone(self.session_init_locks.lock().expect("init locks").entry(session_id.to_owned()).or_default());
-        let _init = init_lock.lock().expect("session init");
-        if let Some(s) = self.sessions.lock().expect("sessions").get(session_id) {
-            return Ok(s.handle.clone());
+        let init = init_lock.lock().expect("session init");
+        if let Some(handle) = self.live_handle(session_id) {
+            return Ok(handle);
         }
+        // 执行体自己退出过：先给它没写完的回合补上结束记录，再按库里的内容重建，并接上当时排队的输入。
+        // The actor ended by itself: close the run it left open, rebuild from the store, then requeue its inputs.
+        let mut queued = Vec::new();
+        if self.actor_exited(session_id) {
+            // 上一回合的收尾可能还在写库，现在补记录会写出两份 / Its supervisor may still be writing the same terminal event.
+            if self.pending_submissions.lock().expect("pending").contains_key(session_id) {
+                return Err(Error::rpc(-32006, "SESSION_BUSY"));
+            }
+            self.recover_interrupted(Some(session_id), "会话意外中断，可重试")?;
+            queued = self.pending_inputs(Some(session_id))?;
+        }
+        let handle = self.start_session(session_id)?;
+        // 接回输入时会再次进入本函数 / Requeueing an input enters this function again.
+        drop(init);
+        self.schedule_pending_inputs(queued);
+        Ok(handle)
+    }
+
+    /// 重建所有执行体已退出的会话 / Rebuild every session whose actor ended by itself.
+    pub(super) fn rebuild_exited_sessions(&self) {
+        let exited: Vec<String> = self.sessions.lock().expect("sessions").iter()
+            .filter(|(_, s)| s.handle.is_closed()).map(|(id, _)| id.clone()).collect();
+        for sid in exited {
+            if let Err(error) = self.ensure_session(&sid) {
+                eprintln!("could not rebuild session {sid} after its actor exited: {error}");
+            }
+        }
+    }
+
+    /// 只由 ensure_session 在持有该会话的初始化锁时调用 / Only ensure_session calls this, holding the session's init lock.
+    fn start_session(&self, session_id: &str) -> Result<SessionActorHandle> {
         let row = self.store.read_with(|c| {
             let mut q = c.prepare(
                 "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json, s.parent_session_id, s.settings_json
@@ -298,7 +340,7 @@ impl RuntimeService {
         let job_notifications = job_notifications::NotificationWorker::spawn(
             self, session_id.to_owned(), handle.clone(), session_tool_runner.jobs.clone(), Arc::clone(&features_arc), idle_wake_rx, busy_wake_rx,
         );
-        self.sessions.lock().expect("sessions").insert(
+        let replaced = self.sessions.lock().expect("sessions").insert(
             session_id.to_owned(),
             ActiveSessionState {
                 handle: handle.clone(),
@@ -312,6 +354,7 @@ impl RuntimeService {
                 _job_notifications: job_notifications,
             },
         );
+        drop(replaced); // 放开会话表的锁之后再释放 / Released after the map lock.
         if self
             .store
             .list_undelivered_job_notifications(Some(session_id))

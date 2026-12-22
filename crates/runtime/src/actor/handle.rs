@@ -25,6 +25,11 @@ impl SessionActorHandle {
         WeakSessionActorHandle { tx: self.tx.downgrade(), shutdown_status: self.shutdown_status.clone() }
     }
 
+    /// 执行体已经退出，之后的命令都只会得到 ActorClosed / The actor has ended; every later command fails with ActorClosed.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// 启动新的会话 Actor 任务并返回句柄 / Spawn a new `SessionActor` task and return its handle.
     pub fn spawn<B, T>(
         config: SessionActorConfig,

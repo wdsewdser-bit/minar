@@ -446,6 +446,9 @@ impl RuntimeService {
             .registry
             .claude_bridge()
             .ok_or("Claude SDK unavailable")?;
+        // 执行体已退出的会话不会再回应，留着会让每次热部署都失败 / An exited actor never answers and would fail every switch.
+        let service = self.clone();
+        crate::blocking(move || { service.rebuild_exited_sessions(); Ok(()) }).await.map_err(serr)?;
         {
             let _gate = self.update_gate.lock().await;
             self.hot_drain.store(true, Ordering::Release);

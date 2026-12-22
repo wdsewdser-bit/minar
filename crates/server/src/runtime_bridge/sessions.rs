@@ -772,10 +772,7 @@ impl RuntimeService {
         }
 
         self.reject_while_rewinding(&session_id)?;
-        let live_handle = {
-            let map = self.sessions.lock().expect("sessions");
-            map.get(&session_id).map(|st| st.handle.clone())
-        };
+        let live_handle = self.live_handle(&session_id);
         if let Some(handle) = &live_handle {
             let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
             if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
