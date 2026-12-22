@@ -74,6 +74,19 @@ fn half_an_emoji_in_logs_value_or_arguments_does_not_lose_the_result() {
 }
 
 #[test]
+fn code_left_waiting_when_a_script_returns_is_reported_to_the_model() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    fs::write(ws.join("a.txt"), "original").unwrap();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    let code = r#"["a.txt"].forEach(async (f) => { await h.read(f); await h.write(f, "changed", { force: true }); }); return "done";"#;
+    let res = runner.exec("not-awaited", code, Some(20_000), None, &mut gw).unwrap();
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "original");
+    assert_eq!(res.logs.len(), 1, "{:?}", res.logs);
+    assert!(res.logs[0].starts_with("[warning] 1 h.* call(s) were still running"), "{:?}", res.logs);
+}
+
+#[test]
 fn an_unreadable_runner_line_fails_the_call_at_once_not_at_the_deadline() {
     let (dir, _ws, mut gw) = new_gateway_harness();
     let script = dir.path().join("runner.mjs");

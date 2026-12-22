@@ -926,7 +926,7 @@ pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, 
             detail: err_obj.get("detail").cloned().filter(|v| !v.is_null()),
         })
     };
-    let logs = msg["logs"]
+    let mut logs: Vec<String> = msg["logs"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -934,6 +934,8 @@ pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, 
                 .collect()
         })
         .unwrap_or_default();
+    // Calls the script never awaited. Logs are the only part of the result every surface shows the model.
+    logs.extend(msg["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("[warning] {w}")));
     let logs_truncated = msg.get("logs_truncated").and_then(Value::as_bool);
     let dropped_log_calls = msg.get("dropped_log_calls").and_then(Value::as_u64);
     let dropped_error_calls = msg.get("dropped_error_calls").and_then(Value::as_u64);

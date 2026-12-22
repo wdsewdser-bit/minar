@@ -1787,3 +1787,62 @@ test("a script left running by a timeout or cancel cannot stall the next call", 
   assert.equal(afterCancel.ok, true, JSON.stringify(afterCancel));
   assert.equal(runner.child.pid, ready.pid);
 });
+
+test("a failed or never issued h.* call is reported even when the script did not await it", async (t) => {
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.edit") {
+      throw Object.assign(new Error("anchor not found"), { code: "ANCHOR_MISMATCH", detail: { path: msg.args.path } });
+    }
+    return { path: msg.args.path, content: "x" };
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  // The edit fails while the script is busy with something else.
+  const failed = await runner.exec("lost-failure", `h.edit("a.txt", [], "r1"); await h.read("b.txt"); return "done";`);
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.error.code, "ANCHOR_MISMATCH");
+  assert.match(failed.error.message, /anchor not found[\s\S]*await/);
+  assert.equal(failed.error.detail.path, "a.txt");
+
+  // The edit is attempted only after the script has returned.
+  const issued = runner.rpcCalls.length;
+  const never = await runner.exec(
+    "never-issued",
+    `["a.txt"].forEach(async (f) => { for (let i = 0; i < 9; i++) await null; await h.edit(f, [], "r1"); }); return "done";`,
+  );
+  assert.equal(never.ok, false, JSON.stringify(never));
+  assert.equal(never.error.code, "CALL_NOT_AWAITED");
+  assert.match(never.error.message, /h\.edit/);
+  assert.equal(runner.rpcCalls.length, issued);
+
+  // The reads land, but the code waiting for them never resumes.
+  const dropped = await runner.exec(
+    "dropped-continuation",
+    `["a.txt", "b.txt"].forEach(async (f) => { await h.read(f); await h.write(f, "y"); }); return "done";`,
+  );
+  assert.equal(dropped.ok, true, JSON.stringify(dropped));
+  assert.equal(dropped.value, "done");
+  assert.equal(dropped.warnings?.length, 1);
+  assert.match(dropped.warnings[0], /2 h\.\* call.*h\.read x2.*await/);
+
+  // Handling the failure later, or on purpose, stays a success without noise.
+  const handled = await runner.exec(
+    "handled-late",
+    `
+      const p = h.edit("a.txt", [], "r1");
+      await h.read("b.txt");
+      const code = await p.catch((e) => e.code);
+      h.edit("a.txt", [], "r1").catch(() => {});
+      await h.read("c.txt");
+      return code;
+    `,
+  );
+  assert.equal(handled.ok, true, JSON.stringify(handled));
+  assert.equal(handled.value, "ANCHOR_MISMATCH");
+  assert.equal("warnings" in handled, false);
+
+  // Leftovers of one call never leak into the next one.
+  const next = await runner.exec("next", "return 1;");
+  assert.equal(next.ok, true, JSON.stringify(next));
+});
