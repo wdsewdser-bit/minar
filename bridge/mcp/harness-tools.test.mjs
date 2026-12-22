@@ -388,7 +388,7 @@ test('stdin end aborts all pending in-flight requests cleanly and exits 0', { ti
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += String(d); });
 
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow_a' } }) + '\n');
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow_a', _meta: { progressToken: 1 } } }) + '\n');
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'slow_b' } }) + '\n');
 
   await bothReceived;
@@ -522,4 +522,47 @@ test('bounded timeouts abort hung tool calls and stuck waitForHandoff loops', { 
   );
   assert.equal(fwd.isError, true);
   assert.match(fwd.content[0].text, /HOT_HANDOFF_TIMEOUT/);
+});
+
+test('a tool call outlasts the longest server wait and reports progress only while it is open', { timeout: 5000 }, async (t) => {
+  const { createMcpHandler } = await import('./harness-tools.mjs');
+  const open = [];
+  let allReceived;
+  const received = new Promise((r) => { allReceived = r; });
+  const server = http.createServer((req, res) => {
+    req.resume();
+    open.push(res);
+    if (open.length === 3) allReceived();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const beats = [];
+  const handle = createMcpHandler({
+    HARNESS_MCP_ENDPOINT: `http://127.0.0.1:${server.address().port}/mcp/tool`,
+    HARNESS_MCP_TOKEN: 'tok',
+  }, (msg) => beats.push(msg));
+  const call = (id, _meta) => handle({ id, method: 'tools/call', params: { name: 'subagent', ..._meta && { _meta } } });
+  const waiting = call(1, { progressToken: 7 });
+  const silent = call(2);
+  const cancelled = call(3, { progressToken: 9 });
+  await received;
+  await handle({ method: 'notifications/cancelled', params: { requestId: 3 } });
+  assert.equal(await cancelled, null);
+
+  // The server allows a 3600 s child wait and sets no limit at all on a synchronous child.
+  t.mock.timers.tick(3 * 3_600_000);
+  assert.ok(beats.length > 0);
+  assert.ok(beats.every((m) => m.jsonrpc === '2.0' && m.id === undefined && m.method === 'notifications/progress' && m.params.progressToken === 7),
+    'only the open call that asked for progress gets it');
+  assert.ok(beats.every((m, i) => i === 0 || m.params.progress > beats[i - 1].params.progress), 'progress must increase');
+
+  for (const res of open) res.end(JSON.stringify({ ok: true, output: 'child done' }));
+  for (const reply of await Promise.all([waiting, silent])) {
+    assert.deepEqual(reply.result, { content: [{ type: 'text', text: 'child done' }], isError: false });
+  }
+  const sent = beats.length;
+  t.mock.timers.tick(3_600_000);
+  assert.equal(beats.length, sent, 'nothing is reported after the reply');
 });

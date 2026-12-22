@@ -124,6 +124,9 @@ export const LEAN_ENV = Object.freeze({
   // 子代理等长调用期间没有进度通知，CLI 默认静默 30 分钟就中止；超时由 Harness 自己管理（0 = 关闭）。
   // Long calls such as subagents send no progress, so the CLI would abort after 30 silent minutes; Harness owns timeouts (0 disables).
   CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: '0',
+  // 继承来的 MCP_TOOL_TIMEOUT 是每次调用的硬上限，报进度也不会延长；固定成和 MCP 垫片的兜底时限一样。
+  // An inherited MCP_TOOL_TIMEOUT is a hard cap per call that progress never extends; pin it to the MCP adapter's backstop.
+  MCP_TOOL_TIMEOUT: '86400000',
 });
 
 export const LEAN_SDK_BASELINE = Object.freeze({

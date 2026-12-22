@@ -20,6 +20,15 @@ import {
   resolveClaudeExecutable,
   runSelfCheck,
 } from '../selfcheck.mjs';
+import { DEFAULT_CALL_TIMEOUT_MS } from '../../mcp/harness-tools.mjs';
+
+test('an inherited MCP_TOOL_TIMEOUT cannot cut a Harness tool call short', t => {
+  const inherited = process.env.MCP_TOOL_TIMEOUT;
+  t.after(() => { if (inherited === undefined) delete process.env.MCP_TOOL_TIMEOUT; else process.env.MCP_TOOL_TIMEOUT = inherited; });
+  process.env.MCP_TOOL_TIMEOUT = '60000';
+  // The CLI treats it as a hard cap per call that progress does not extend.
+  assert.ok(Number(buildSdkOptions({ cwd: '/tmp/fake-work' }).env.MCP_TOOL_TIMEOUT) >= DEFAULT_CALL_TIMEOUT_MS);
+});
 
 test('baseline_constants_match_spec_6_1_for_sdk_and_cli', () => {
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_CLAUDE_MDS, '1');

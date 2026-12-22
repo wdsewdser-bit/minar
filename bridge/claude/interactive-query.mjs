@@ -298,7 +298,8 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
           if (!submittedAt && now>=bootUntil) throw ptyError('PTY_START_TIMEOUT','Claude CLI did not reach a trusted, authenticated prompt before the startup watchdog');
           if (submittedAt && !confirmed && now-submittedAt>=promptMs) throw ptyError('PTY_PROMPT_TIMEOUT','Claude CLI did not confirm the submitted prompt');
           if (stopped && now-stopped.at>=settleMs) throw ptyError('PTY_TRANSCRIPT_INCOMPLETE','Claude CLI stopped without a complete assistant transcript');
-          if (!stopped && submittedAt && now-(activeAt??submittedAt)>=turnMs) throw ptyError('PTY_TURN_TIMEOUT','Claude CLI did not report a completed turn before the watchdog');
+          // 工具执行期间没有新记录，不算静默 / A running tool writes nothing, so its time is not silence.
+          if (!stopped && submittedAt && !openTools.size && now-(activeAt??submittedAt)>=turnMs) throw ptyError('PTY_TURN_TIMEOUT','Claude CLI did not report a completed turn before the watchdog');
           try {await delay(pollMs,undefined,{signal:stop.signal});} catch (e) { if (!stop.signal.aborted) throw e; }
         }
         if (!interrupted && !signal?.aborted) throw ptyError('PTY_QUERY_CLOSED','The interactive query was closed before completion');
