@@ -325,6 +325,47 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     assert_eq!(physical, (2, 0));
 }
 
+/// 长回合要分多次短写压缩，别的写入才不会等上几十秒 / A long turn is folded in several short writes, so other writes never wait for all of it.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_turn_is_folded_in_several_short_writes() {
+    use harness_store::part_compaction as parts;
+    let f = Fixture::new();
+    let sid = f.create();
+    let store = &f.service.store;
+    let dispatcher = &f.service.dispatcher;
+    let seed = |run: &'static str| {
+        append_internal_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms()).unwrap();
+        let sid = sid.clone();
+        store.write_with(move |tx, _| {
+            tx.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+                INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                SELECT ?2||'-'||i,?1,(SELECT last_seq FROM stream WHERE id=?1)+i,'message.part',1,i,?2,json_object('message_id',?2,'text','字') FROM n", (&sid, run))?;
+            tx.execute("UPDATE stream SET last_seq=last_seq+3000 WHERE id=?1", [&sid])?;
+            parts::mark_pending(tx, &sid, run)
+        }).unwrap();
+    };
+    let rows = |run: &str| store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM event WHERE run_id=?1 AND type='message.part'", [run], |r| r.get::<_,usize>(0))?)).unwrap();
+    for run in ["stopped", "committed"] {
+        seed(run);
+        if run == "committed" {
+            append_internal_event(dispatcher, &sid, "run.finished", Some(run), json!({"run_id":run,"status":"succeeded"}), None, auth::now_ms()).unwrap();
+        }
+        let before = store.list_events(&sid, 0, u32::MAX).unwrap();
+        let writes = store.write_generation();
+        if run == "committed" {
+            persistence::compact_turn_parts(dispatcher, &sid, run).unwrap();
+        } else {
+            persistence::append_finished_event(dispatcher, &sid, run, json!({"run_id":run,"status":"cancelled"}), auth::now_ms()).unwrap();
+        }
+        let writes = store.write_generation() - writes;
+        assert!(writes >= 3, "{run}: 3000 parts were folded in {writes} write(s)");
+        assert_eq!(rows(run), 3);
+        let after = store.list_events(&sid, 0, u32::MAX).unwrap();
+        assert_eq!(&after[..before.len()], &before);
+    }
+    assert!(store.read_with(parts::pending_runs).unwrap().is_empty());
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     use crate::replay::{HISTORY_PAGE_ROWS, PAGE_BYTES};

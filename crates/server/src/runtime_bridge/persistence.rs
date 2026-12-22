@@ -144,7 +144,7 @@ pub(crate) fn append_internal_event(
     event_id: Option<String>,
     at_ms: i64,
 ) -> Result<u64> {
-    append_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms, false, None)
+    append_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms, None)
 }
 
 // The stream can be dropped while the blocking job is queued. Check inside the
@@ -153,7 +153,7 @@ pub(super) fn append_stream_event(
     dispatcher: &Dispatcher, sid: &str, kind: &str, run: &str, payload: Value, at_ms: i64,
     stream_open: &Arc<AtomicBool>,
 ) -> bool {
-    match append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, false, Some(stream_open)) {
+    match append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, Some(stream_open)) {
         Ok(seq) => seq != 0,
         Err(error) => {
             record_runtime_error(dispatcher, sid, Some(run), kind, &error.to_string());
@@ -242,74 +242,42 @@ pub(super) fn queue_message_part(
 #[allow(clippy::too_many_arguments)]
 fn append_event(
     dispatcher: &Dispatcher, stream_id: &str, event_type: &str, run_id: Option<&str>,
-    payload: Value, event_id: Option<String>, at_ms: i64, compact_finished: bool,
-    stream_open: Option<&Arc<AtomicBool>>,
+    payload: Value, event_id: Option<String>, at_ms: i64, stream_open: Option<&Arc<AtomicBool>>,
 ) -> Result<u64> {
     let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
-    dispatcher.commit(move |store| {
-        let write = |event: PreparedEvent, compaction_rolled_back: Option<Arc<AtomicBool>>| {
-            let stream_open = stream_open.cloned();
-            store.write_with(move |tx, _| {
-                if stream_open.as_ref().is_some_and(|open| !open.load(Ordering::Acquire)) {
-                    return Ok(0);
-                }
-                let next_seq = event.insert(tx)?;
-                let PreparedEvent { sid, etype, rid, payload_str, .. } = event;
-                if etype == "run.started" {
-                    tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
-                } else if etype == "run.finished" {
-                    tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
-                }
-
-                if let (Some(rolled_back), Some(run)) = (compaction_rolled_back.as_ref(), rid.as_deref()) {
-                    // Publish the ordinary terminal only after compaction has settled.
-                    let compaction = (|| -> std::result::Result<(), harness_store::StoreError> {
-                        tx.execute_batch("SAVEPOINT compact_finished_parts")?;
-                        if let Err(error) = harness_store::part_compaction::compact_pending(tx, &sid, run) {
-                            if tx.is_autocommit() { return Err(error); }
-                            tx.execute_batch("ROLLBACK TO compact_finished_parts")?;
-                            eprintln!("part compaction failed for {sid}/{run}; will retry at startup: {error}");
-                        }
-                        tx.execute_batch("RELEASE compact_finished_parts")?;
-                        Ok(())
-                    })();
-                    if let Err(error) = compaction {
-                        if tx.is_autocommit() {
-                            // SQLite rolled back the terminal and savepoint together.
-                            rolled_back.store(true, Ordering::Release);
-                            eprintln!("part compaction rolled back {sid}/{run}; persisting terminal without compaction: {error}");
-                        }
-                        return Err(error);
-                    }
-                }
-                Ok(next_seq as u64)
-            })
-            .map_err(Error::from)
-        };
-        if !compact_finished {
-            return write(event, None);
-        }
-        let rolled_back = Arc::new(AtomicBool::new(false));
-        let result = write(event.clone(), Some(Arc::clone(&rolled_back)));
-        if rolled_back.load(Ordering::Acquire) {
-            // Wait for the first writer command to finish, then open a fresh
-            // transaction. The pending mark predates both.
-            write(event, None)
-        } else {
-            result
-        }
+    let stream_open = stream_open.cloned();
+    dispatcher.commit(|store| {
+        store.write_with(move |tx, _| {
+            if stream_open.as_ref().is_some_and(|open| !open.load(Ordering::Acquire)) {
+                return Ok(0);
+            }
+            let next_seq = event.insert(tx)?;
+            let PreparedEvent { sid, etype, payload_str, .. } = event;
+            if etype == "run.started" {
+                tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
+            } else if etype == "run.finished" {
+                tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
+            }
+            Ok(next_seq as u64)
+        })
+        .map_err(Error::from)
     })
 }
 
+/// One write per page, so other sessions' writes go in between instead of waiting for a whole long turn.
 pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) -> Result<()> {
-    let (sid,run) = (sid.to_owned(),run.to_owned());
     dispatcher.commit(|store| {
-        store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx,&sid,&run))?;
+        let mut after = Some(0);
+        while let Some(from) = after {
+            let (sid, run) = (sid.to_owned(), run.to_owned());
+            after = store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx, &sid, &run, from))?;
+        }
         Ok(())
     })
 }
 
 /// Persist an ordinary run terminal event. Notification turns commit in the actor.
+/// The terminal goes first: folding can take a while, and a failure there only leaves the retry mark.
 pub(super) fn append_finished_event(
     dispatcher: &Dispatcher,
     sid: &str,
@@ -317,7 +285,10 @@ pub(super) fn append_finished_event(
     payload: Value,
     at_ms: i64,
 ) -> Result<()> {
-    append_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms, true, None)?;
+    append_internal_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms)?;
+    if let Err(error) = compact_turn_parts(dispatcher, sid, run) {
+        eprintln!("part compaction failed for {sid}/{run}; will retry at startup: {error}");
+    }
     Ok(())
 }
 
@@ -331,8 +302,7 @@ pub(super) fn persist_terminal(
         return Ok(());
     };
     let payload = serde_json::to_value(event)?["data"].take();
-    append_event(dispatcher, sid, "run.finished", Some(run), payload, None, auth::now_ms(), true, None)?;
-    Ok(())
+    append_finished_event(dispatcher, sid, run, payload, auth::now_ms())
 }
 
 pub(super) fn commit_persistent_event(

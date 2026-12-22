@@ -49,7 +49,7 @@ fn migration_watermark_does_not_sweep_old_or_straddling_turns() {
     parts::mark_pending(&tx, "s", "old").unwrap();
     append(&tx, 4, "run.finished", "old", "");
     assert!(parts::pending_runs(&tx).unwrap().is_empty());
-    assert_eq!(parts::compact_pending(&tx, "s", "old").unwrap(), 0);
+    assert_eq!(parts::compact_pending(&tx, "s", "old", 0).unwrap(), None);
     assert_eq!(
         parts::historical_runs(&tx).unwrap(),
         vec![("s".into(), "old".into())]
@@ -144,6 +144,59 @@ fn utf8_limit_reference_barrier_and_logical_event_ranges() {
     }
     assert_eq!(queries::list_events(&tx, "s", 0, 100).unwrap(), before);
     tx.commit().unwrap();
+}
+
+#[test]
+fn folding_page_by_page_ends_with_the_same_rows_as_one_pass() {
+    let fixture = || {
+        let mut c = Connection::open_in_memory().unwrap();
+        apply_migrations(&mut c).unwrap();
+        c.execute("INSERT INTO stream(id,kind) VALUES('s','session')", [])
+            .unwrap();
+        append(&c, 1, "run.started", "run", "");
+        for seq in 2..=6000 {
+            // Tool calls end some groups early; the stretch after 2800 fills whole pages.
+            let tool = seq < 2800 && seq % 700 == 0;
+            append(&c, seq, if tool { "tool.state" } else { "message.part" }, "run", "字");
+        }
+        append(&c, 6001, "run.finished", "run", "");
+        c.execute("INSERT INTO meta(key,value_json) VALUES('context_ack:logical:s','1500')", [])
+            .unwrap();
+        c
+    };
+    let rows = |c: &Connection| -> Vec<(u64, String, Option<Vec<u8>>)> {
+        c.prepare("SELECT gseq,payload_json,part_boundaries FROM event ORDER BY gseq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let mut once = fixture();
+    let tx = once.transaction().unwrap();
+    assert!(compact(&tx, "run") > 5900);
+    tx.commit().unwrap();
+
+    let mut paged = fixture();
+    let tx = paged.transaction().unwrap();
+    parts::mark_pending(&tx, "s", "run").unwrap();
+    tx.commit().unwrap();
+    let (mut after, mut pages) = (Some(0), 0);
+    while let Some(from) = after {
+        assert_eq!(parts::pending_runs(&paged).unwrap().len(), 1);
+        let before = rows(&paged).len();
+        let tx = paged.transaction().unwrap();
+        after = parts::compact_pending(&tx, "s", "run", from).unwrap();
+        tx.commit().unwrap();
+        assert!(before - rows(&paged).len() < 1024);
+        pages += 1;
+        if pages == 3 {
+            after = Some(0); // A restart in the middle starts over.
+        }
+    }
+    assert!(pages > 6);
+    assert_eq!(rows(&paged), rows(&once));
+    assert!(parts::pending_runs(&paged).unwrap().is_empty());
 }
 
 #[test]

@@ -434,25 +434,30 @@ pub fn mark_pending(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn compact_pending(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<usize> {
+/// Fold one page of a finished turn. Commit, then call again from the returned position until it is
+/// `None`: a long turn has tens of thousands of rows, and every other write waits for the transaction.
+/// The mark goes with the last page, so a restart in between starts over and skips what is folded.
+pub fn compact_pending(tx: &Transaction<'_>, sid: &str, run: &str, after: u64) -> Result<Option<u64>> {
     let pending: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM part_compaction_pending WHERE stream_id=?1 AND run_id=?2)",
         (sid, run),
         |r| r.get(0),
     )?;
     if !pending {
-        return Ok(0);
+        return Ok(None);
     }
     let terminal:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished')",(sid,run),|r|r.get(0))?;
     if !terminal {
-        return Ok(0);
+        return Ok(None);
     }
-    let removed = compact_run(tx, sid, run)?;
-    tx.execute(
-        "DELETE FROM part_compaction_pending WHERE stream_id=?1 AND run_id=?2",
-        (sid, run),
-    )?;
-    Ok(removed)
+    let (_, next) = compact_page(tx, sid, run, after)?;
+    if next.is_none() {
+        tx.execute(
+            "DELETE FROM part_compaction_pending WHERE stream_id=?1 AND run_id=?2",
+            (sid, run),
+        )?;
+    }
+    Ok(next)
 }
 
 pub fn pending_runs(c: &Connection) -> Result<Vec<(String, String)>> {
@@ -508,68 +513,86 @@ const PROTECTED: &str = "
    OR EXISTS(SELECT 1 FROM meta m WHERE m.key GLOB 'context_ack:*' AND CAST(m.value_json AS INTEGER)=e.gseq)
    OR EXISTS(SELECT 1 FROM stream s WHERE s.id=e.stream_id AND s.last_seq=e.seq)";
 
+// The index is named: left to choose, SQLite walks every part ever streamed, in every session.
+fn page_sql() -> String {
+    format!("SELECT {EVENT_COLS},({PROTECTED}) FROM event e INDEXED BY event_run WHERE stream_id=?1 AND run_id=?2 AND gseq>?3 AND gseq<?4 AND type='message.part' ORDER BY gseq LIMIT {GROUP_ROWS}")
+}
+
+/// Fold a whole finished run in one transaction (offline copies). Live turns use `compact_pending`.
 pub fn compact_run(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<usize> {
+    let (mut removed, mut after) = (0, Some(0));
+    while let Some(from) = after {
+        let (count, next) = compact_page(tx, sid, run, from)?;
+        removed += count;
+        after = next;
+    }
+    Ok(removed)
+}
+
+/// Fold up to one page of rows after `after`; returns where the next page starts, or `None` at the end.
+/// A group the page cuts short is left to the next one, so pages end with the same rows as a single pass.
+fn compact_page(tx: &Transaction<'_>, sid: &str, run: &str, mut after: u64) -> Result<(usize, Option<u64>)> {
     let terminal: Option<u64> = tx.query_row(
         "SELECT min(gseq) FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished'",
         (sid, run),
         |r| r.get(0),
     )?;
     let Some(terminal) = terminal else {
-        return Ok(0);
+        return Ok((0, None));
     };
-    let sql = format!("SELECT {},({PROTECTED}) FROM event e WHERE stream_id=?1 AND run_id=?2 AND gseq>?3 AND gseq<?4 AND type='message.part' ORDER BY gseq LIMIT 1024",EVENT_COLS);
-    let mut stmt = tx.prepare(&sql)?;
+    let mut stmt = tx.prepare_cached(&page_sql())?;
+    let mut rows = stmt.query((sid, run, after, terminal))?;
+    let mut page = Vec::new();
+    while let Some(r) = rows.next()? {
+        page.push((read_event(r)?, r.get::<_, bool>(11)?));
+    }
+    drop(rows);
+    let more = page.len() == GROUP_ROWS;
     let mut removed = 0;
-    let mut after = 0;
     let mut group: Option<(Value, Vec<Boundary>)> = None;
-    loop {
-        let mut rows = stmt.query((sid, run, after, terminal))?;
-        let mut batch = Vec::new();
-        while let Some(r) = rows.next()? {
-            batch.push((read_event(r)?, r.get::<_, bool>(11)?));
+    for ((event, meta), protected) in page {
+        let gseq = number(&event, "gseq").ok_or_else(corrupt)?;
+        after = gseq;
+        // Existing groups are barriers, so re-running is a no-op even at size boundaries.
+        let text = event["data"]["text"].as_str();
+        if meta.is_some() || text.is_none() || event["data"].get(FROM).is_some() {
+            removed += flush(tx, group.take())?;
+            continue;
         }
-        if batch.is_empty() {
-            break;
-        }
-        for ((event, meta), protected) in batch {
-            let gseq = number(&event, "gseq").ok_or_else(corrupt)?;
-            after = gseq;
-            // Existing groups are barriers, so re-running is a no-op even at size boundaries.
-            let text = event["data"]["text"].as_str();
-            if meta.is_some() || text.is_none() || event["data"].get(FROM).is_some() {
-                removed += flush(tx, group.take())?;
-                continue;
-            }
-            let len = text.unwrap_or_default().len();
-            let mut boundary = Boundary {
-                gseq,
-                seq: number(&event, "seq").ok_or_else(corrupt)?,
-                end: len,
-                at_ms: event["at_ms"].as_i64().ok_or_else(corrupt)?,
-                id: event["event_id"].as_str().ok_or_else(corrupt)?.to_owned(),
-            };
-            if let Some((previous, parts)) = group.as_mut() {
-                let tail = parts.last().expect("nonempty group");
-                if tail.gseq.checked_add(1) == Some(gseq)
-                    && parts.len() < GROUP_ROWS
-                    && fits_storage_wire_budget(previous, &event)?
-                    && coalesce_part(previous, &event)
-                {
-                    boundary.end += tail.end;
-                    parts.push(boundary);
-                } else {
-                    removed += flush(tx, group.take())?;
-                    group = Some((event, vec![boundary]));
-                }
+        let len = text.unwrap_or_default().len();
+        let mut boundary = Boundary {
+            gseq,
+            seq: number(&event, "seq").ok_or_else(corrupt)?,
+            end: len,
+            at_ms: event["at_ms"].as_i64().ok_or_else(corrupt)?,
+            id: event["event_id"].as_str().ok_or_else(corrupt)?.to_owned(),
+        };
+        if let Some((previous, parts)) = group.as_mut() {
+            let tail = parts.last().expect("nonempty group");
+            if tail.gseq.checked_add(1) == Some(gseq)
+                && parts.len() < GROUP_ROWS
+                && fits_storage_wire_budget(previous, &event)?
+                && coalesce_part(previous, &event)
+            {
+                boundary.end += tail.end;
+                parts.push(boundary);
             } else {
+                removed += flush(tx, group.take())?;
                 group = Some((event, vec![boundary]));
             }
-            if protected {
-                removed += flush(tx, group.take())?;
-            }
+        } else {
+            group = Some((event, vec![boundary]));
+        }
+        if protected {
+            removed += flush(tx, group.take())?;
         }
     }
-    Ok(removed + flush(tx, group)?)
+    match &group {
+        // Only a full group can fill a page, so an open one always starts past the page's first row.
+        Some((_, parts)) if more && parts.len() < GROUP_ROWS => after = parts[0].gseq - 1,
+        _ => removed += flush(tx, group)?,
+    }
+    Ok((removed, more.then_some(after)))
 }
 
 fn flush(tx: &Transaction<'_>, group: Option<(Value, Vec<Boundary>)>) -> Result<usize> {
@@ -649,5 +672,17 @@ mod tests {
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         }).unwrap();
         assert!(plan.iter().any(|step| step.contains("event_run (run_id=?")), "{plan:#?}");
+    }
+
+    #[test]
+    fn folding_a_turn_reads_its_own_parts_not_every_part_ever_streamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(crate::StoreConfig::new(dir.path())).unwrap();
+        let plan: Vec<String> = store.read_with(|c| {
+            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", page_sql()))?;
+            let rows = q.query_map(("s", "r", 0, 9), |r| r.get(3))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        }).unwrap();
+        assert!(plan[0].contains("event_run (run_id=?"), "{plan:#?}");
     }
 }
