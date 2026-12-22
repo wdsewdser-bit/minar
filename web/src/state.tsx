@@ -1,5 +1,5 @@
 import { batch, createMemo } from "solid-js";
-import { createStore, unwrap } from "solid-js/store";
+import { $RAW, createStore, unwrap } from "solid-js/store";
 import { compareDecimal, createEmptySession, createInitialState, reduceState, type StateAction } from "./stateCore.ts";
 import type { AppState, SessionLiveBlock, SessionView } from "./types.ts";
 
@@ -10,7 +10,7 @@ export * from "./stateCore.ts";
 export function createLogMemo<T extends readonly unknown[]>(read: () => T) {
   const snapshot = createMemo(() => {
     const list = read();
-    return { list, length: list.length };
+    return { list: ((list as { [$RAW]?: T })[$RAW] ?? list) as T, length: list.length };
   }, undefined, { equals: (a, b) => a?.list === b.list && a.length === b.length });
   return () => snapshot().list;
 }

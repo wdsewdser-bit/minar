@@ -192,6 +192,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           ready,
           running,
           activeSession,
+          activeEvents,
           currentTarget: sessionCrud.currentTarget,
         });
         initialized = true;
@@ -379,6 +380,7 @@ test("useUsagePolling computes contextUsage and promptCacheState from activeSess
           ready: () => true,
           running: () => false,
           activeSession: () => active,
+          activeEvents: () => active.events,
           currentTarget: sessionCrud.currentTarget,
         });
 

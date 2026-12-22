@@ -8,6 +8,7 @@ import type {
   AppState,
   ContextUsage,
   CurrentProvider,
+  DurableEvent,
   QuotaBucketStatus,
   SessionView,
   TierBindingTarget,
@@ -44,6 +45,7 @@ export function useUsagePolling(opts: {
   ready: () => boolean;
   running: () => boolean;
   activeSession: () => SessionView | null;
+  activeEvents: () => DurableEvent[];
   currentTarget: () => TierBindingTarget;
 }) {
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
@@ -275,7 +277,7 @@ export function useUsagePolling(opts: {
       serverExpiresAtMs: meta.expiresAtMs,
       cacheKeepalive: cacheKeepalive(),
       observedAtMs: opts.state().cacheTtlObservedAtMs,
-      events: s?.events,
+      events: opts.activeEvents(),
       activeRunId: s?.activeRunId,
       contextUsageObservedAtMs: ctx?.observed_at_ms ?? null,
       activeStreamLastDeltaAtMs: s ? (lastStreamActivityBySession()[s.session_id] ?? null) : null,

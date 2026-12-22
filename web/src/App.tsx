@@ -485,6 +485,7 @@ export function App() {
     ready,
     running,
     activeSession,
+    activeEvents,
     currentTarget: sessionCrud.currentTarget,
   });
 
@@ -1009,12 +1010,12 @@ export function App() {
     return {
       current: running() || usage.currentProvider()?.provider_id === sessionCrud.currentTarget().provider_id ? usage.currentProvider() : null,
       order: quotaOrder,
-      chatGptFast: latestChatGptFast(activeSession()?.events ?? []),
+      chatGptFast: latestChatGptFast(activeEvents()),
       buckets: state().quotaBuckets,
       cacheMs: cacheState.remainingMs,
       cacheState,
       cacheKeepalive: usage.cacheKeepalive(),
-      cacheEvents: activeSession()?.events,
+      cacheEvents: activeEvents(),
       turnRunning: running(),
       connection: state().connection.status,
       deviceId: state().connection.device?.id,

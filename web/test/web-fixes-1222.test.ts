@@ -8,6 +8,7 @@ import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { extractDiffFilesFromEvents } from "../src/workbenchRpc.ts";
 import { findAll, mountable, mountWith, textOf } from "./mountNodes.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
@@ -22,7 +23,8 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const solidReactive = await vite.ssrLoadModule("solid-js");
-const { createAppStore } = await vite.ssrLoadModule("/src/state.tsx");
+const { unwrap } = await vite.ssrLoadModule("solid-js/store");
+const { createAppStore, createLogMemo } = await vite.ssrLoadModule("/src/state.tsx");
 const { createSafeRpc } = await vite.ssrLoadModule("/src/appRpc.ts");
 const { useSubagentSync } = await vite.ssrLoadModule("/src/hooks/useSubagentSync.ts");
 const { useSessionCrud } = await vite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
@@ -35,6 +37,7 @@ const { FeaturesSection } = await vite.ssrLoadModule("/src/settings/FeaturesSect
 const { AutomationsSection } = await vite.ssrLoadModule("/src/settings/AutomationsSection.tsx");
 const { CommandPalette } = await vite.ssrLoadModule("/src/CommandPalette.tsx");
 const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
+const { ChatImageThumbs, sessionImages } = await vite.ssrLoadModule("/src/ChatImagePreview.tsx");
 const nodes = await vite.ssrLoadModule("virtual:nodes");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await vite.ssrLoadModule("/src/rpcCore.ts");
 
@@ -611,4 +614,58 @@ test("C18. image layers opened from a tool card are placed against the page, not
     const before = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8").split(`class="${layer}"`)[0];
     assert.ok(before.lastIndexOf("<Portal>") > before.lastIndexOf("</Portal>"), `${layer} is mounted on the page`);
   }
+});
+
+test("C19. a log memo hands out the plain list and wakes its readers only when the log changes", () => {
+  const { state, dispatch } = createAppStore();
+  const start = event(1, "session.created", { session_id: "s1", title: "t" });
+  dispatch(baseline([start]));
+  const sizes: number[] = [];
+  const { log, dispose } = solidReactive.createRoot((dispose: () => void) => {
+    const log = createLogMemo(() => state().sessions.s1.events);
+    solidReactive.createMemo(() => { sizes.push(log().length); });
+    return { log, dispose };
+  });
+  assert.ok(log() === unwrap(state().sessions.s1.events), "a scan of thousands of events must not go through the store proxy");
+  dispatch({ type: "stream.snapshot", block: live("m1", "正在输出") });
+  assert.deepEqual(sizes, [1], "streamed text is not a log change");
+  dispatch({ type: "event.received", event: event(2, "session.changed", {}) });
+  dispatch(baseline([start, event(2, "session.changed", {}), event(3, "session.changed", {})]));
+  assert.deepEqual(sizes, [1, 2, 3], "an append and a replacement each wake the readers once");
+  dispose();
+});
+
+test("C19. the changed-files list is kept across unrelated events and extended by new changes", () => {
+  const change = (seq: number, path: string, diff: string) => event(seq, "file.change", { phase: "applied", path, change_id: `c${seq}`, diff });
+  const read = (seq: number) => event(seq, "tool.state", { call_id: `t${seq}`, name: "read", state: "completed" });
+  const counts = (list: readonly DurableEvent[]) => extractDiffFilesFromEvents(list).map((file) => [file.path, file.add, file.del]);
+  const log = [change(1, "a.ts", "+一"), read(2)];
+  const first = extractDiffFilesFromEvents(log);
+  log.push(read(3));
+  assert.ok(extractDiffFilesFromEvents(log) === first, "an event without file changes must not rebuild the list");
+  log.push(change(4, "b.ts", "+二\n+三"), change(5, "a.ts", "-一"));
+  assert.deepEqual(counts(log), [["a.ts", 1, 1], ["b.ts", 2, 0]]);
+  assert.deepEqual(first.map((file) => [file.path, file.add, file.del]), [["a.ts", 1, 0]], "a list already on screen does not change underneath");
+  // Deferred content replaces an event in the middle: nothing may be counted twice.
+  assert.deepEqual(counts([...log.slice(0, 3), change(4, "b.ts", "+二\n+三\n+补全"), log[4]]), [["a.ts", 1, 1], ["b.ts", 3, 0]]);
+});
+
+test("C19. a tool card without images leaves the gallery alone, and images keep the card order", () => {
+  const image = (digit: string) => ({ url: `/api/sessions/s1/attachments/att_tool_${digit.repeat(64)}`, width: 1, height: 1 });
+  const gallery = () => sessionImages().map((item: { name: string }) => item.name);
+  let updates = -1;
+  const stop = solidReactive.createRoot((dispose: () => void) => { solidReactive.createMemo(() => { sessionImages(); updates++; }); return dispose; });
+  const [images, setImages] = solidReactive.createSignal(undefined);
+  const first = mountWith(nodes, ChatImageThumbs, { name: () => "甲", get images() { return images(); } });
+  assert.equal(updates, 0, "every such card would make each new event walk all cards");
+  const second = mountWith(nodes, ChatImageThumbs, { name: () => "乙", images: [image("b")] });
+  assert.deepEqual(gallery(), ["乙"]);
+  setImages([image("a")]);
+  assert.deepEqual(gallery(), ["甲", "乙"], "an earlier card whose image arrives late keeps its place");
+  setImages([]);
+  assert.deepEqual(gallery(), ["乙"]);
+  first.dispose();
+  second.dispose();
+  assert.deepEqual(gallery(), []);
+  stop();
 });
