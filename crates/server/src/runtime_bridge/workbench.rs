@@ -1735,12 +1735,18 @@ impl RuntimeService {
                 None
             };
 
+            // Bridge ledger rows are append-only revisions: carry the latest one per task at the cut.
+            let cut = cp_seq.or(from_seq_param).unwrap_or(row.12);
             let mut nq = c.prepare(
-                "SELECT id, kind, task_key, status, content, evidence_seq, is_pinned, created_at_ms, updated_at_ms
-                 FROM ledger_note WHERE session_id = ?1",
+                "SELECT n.id, n.kind, n.task_key, n.status, n.content, n.evidence_seq, n.is_pinned, n.created_at_ms, n.updated_at_ms
+                 FROM ledger_note n JOIN event e ON e.event_id = n.source_event_id
+                 WHERE n.session_id = ?1 AND (n.id NOT LIKE 'bridge-ledger-%' OR (e.seq <= ?2 AND NOT EXISTS (
+                     SELECT 1 FROM ledger_note later JOIN event f ON f.event_id = later.source_event_id
+                     WHERE later.session_id = n.session_id AND later.task_key = n.task_key
+                       AND later.id LIKE 'bridge-ledger-%' AND f.seq > e.seq AND f.seq <= ?2)))",
             )?;
             let notes: Vec<(String, String, Option<String>, Option<String>, String, Option<i64>, i64, i64, i64)> = nq
-                .query_map([&src_q], |r| {
+                .query_map((&src_q, cut), |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -1945,10 +1951,14 @@ impl RuntimeService {
                             harness_types::Role::Tool => "tool",
                             harness_types::Role::System => "system_squash",
                         };
+                        // Replay decodes the full event; a missing field drops the message from the model window.
                         let payload = json!({
                             "message_id": forked_msg_id,
-                            "role": role_str,
+                            "role": msg.role,
                             "content_ref": blob_ref,
+                            "extracted_notes": [],
+                            "finish": if msg.complete { "stop" } else { "partial" },
+                            "complete": msg.complete,
                             "is_pinned": msg.is_pinned,
                         });
                         let payload_str = serde_json::to_string(&payload)?;
@@ -1957,7 +1967,17 @@ impl RuntimeService {
                              VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, ?5)",
                             (&ev_id, &new_sid_tx, seq, now, &payload_str),
                         )?;
-                        harness_store::link_event_blobs_in_tx(tx, &ev_id, &payload)?;
+                        // The branch owns images and tool artifacts too, so they outlive the parent session.
+                        for block in &msg.blocks {
+                            let (images, blob): (&[harness_types::ToolImage], _) = match block {
+                                harness_types::Block::Image { blob, .. } => (&[], Some(blob)),
+                                harness_types::Block::ToolResult { images, artifact_ref, .. } => (images, artifact_ref.as_ref()),
+                                _ => continue,
+                            };
+                            for blob in images.iter().map(|image| &image.blob).chain(blob) {
+                                harness_store::link_event_blob_in_tx(tx, &ev_id, &blob.blake3, "output")?;
+                            }
+                        }
                         tx.execute(
                             "INSERT INTO message (
                                 id, session_id, role, finalized_seq, body_hash, skeletal_summary,
@@ -2000,7 +2020,9 @@ impl RuntimeService {
                         if ev_seq.is_some_and(|s| s > target_seq as i64) {
                             continue;
                         }
-                        let forked_note_id = format!("fork_{}_{}_{}", &new_sid_tx[..new_sid_tx.len().min(12)], idx, nid);
+                        // Every ledger reader recognises bridge entries by this prefix.
+                        let prefix = if nid.starts_with("bridge-ledger-") { "bridge-ledger-" } else { "" };
+                        let forked_note_id = format!("{prefix}fork_{fork_tag}_{idx}_{nid}");
                         tx.execute(
                             "INSERT OR IGNORE INTO ledger_note (
                                 id, session_id, kind, task_key, status, content,
@@ -2246,6 +2268,106 @@ mod tests {
         assert_eq!(del["deleted"], true);
         let after = f.service.ledger_get(json!({ "session_id": sid })).unwrap();
         assert!(after["notes"].as_array().unwrap().is_empty());
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forked_session_gives_the_model_the_parent_window_images_and_ledger() {
+        use harness_types::{Block, Message, MessageId, PersistentEvent, Provenance, Role};
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service
+            .turn_send(
+                &f.admin,
+                cmd(
+                    "fork-src-turn",
+                    json!({
+                        "session_id": sid,
+                        "skip_prefetch": true,
+                        "content": [{ "type": "text", "text": "alpha needle" }]
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        f.finalized(&sid).await;
+
+        // One image message in the parent window and two revisions of one ledger task.
+        let store = &f.service.store;
+        let image = store.put_blob(b"fork image bytes", "image/png").unwrap();
+        let message = Message {
+            id: MessageId("with-image".into()),
+            seq: 0,
+            role: Role::User,
+            blocks: vec![Block::Image { blob: image.clone(), alt_text: None }],
+            extracted_notes: Vec::new(),
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::CoreSynthetic,
+            is_pinned: false,
+            complete: true,
+            native_items: Vec::new(),
+        };
+        let content_ref = store.put_blob(&serde_json::to_vec(&message).unwrap(), "application/json").unwrap();
+        let event = serde_json::to_value(PersistentEvent::MessageFinalized {
+            message_id: message.id,
+            role: message.role,
+            content_ref,
+            extracted_notes: Vec::new(),
+            finish: "stop".into(),
+            complete: true,
+        })
+        .unwrap();
+        crate::runtime_bridge::persistence::append_internal_event(
+            &f.service.dispatcher,
+            &sid,
+            "message.finalized",
+            None,
+            event["data"].clone(),
+            Some("evt-with-image".into()),
+            auth::now_ms(),
+        )
+        .unwrap();
+        store.link_event_blob("evt-with-image", &image.blake3, "output").unwrap();
+        for text in ["old", "new"] {
+            harness_runtime::rewind::execute_store_record_note(
+                store,
+                &SessionId::new(&sid),
+                &LedgerNoteEntry {
+                    id: format!("bridge-ledger-{text}"),
+                    kind: "progress".into(),
+                    task_key: Some("task".into()),
+                    status: Some("active".into()),
+                    content: json!({ "task_id": "task", "status": "in_progress", "text": text }).to_string(),
+                    evidence_seq: None,
+                    is_pinned: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let window = |id: &str| {
+            harness_runtime::rewind::reconstruct_session_context_from_events(store, &SessionId::new(id))
+                .unwrap()
+                .window_messages
+        };
+        let parent: Vec<_> = window(&sid).into_iter().map(|m| (m.role, m.blocks)).collect();
+        let fork = f
+            .service
+            .session_fork(&f.admin, cmd("fork-src", json!({ "session_id": sid })))
+            .await
+            .unwrap();
+        let forked = fork["session_id"].as_str().unwrap().to_owned();
+        assert!(parent.len() >= 3);
+        assert_eq!(window(&forked).into_iter().map(|m| (m.role, m.blocks)).collect::<Vec<_>>(), parent);
+        let ledger = store.read_with(|c| harness_store::queries::latest_bridge_ledger(c, &forked, None)).unwrap();
+        assert_eq!(ledger.iter().map(|e| e["text"].as_str().unwrap()).collect::<Vec<_>>(), ["new"]);
+
+        // The branch still owns the image after its parent is gone.
+        f.service
+            .session_delete(&f.admin, cmd("fork-src-del", json!({ "session_id": sid, "expected_seq": f.seq(&sid) })))
+            .await
+            .unwrap();
+        assert!(store.get_blob(&image.blake3).unwrap().is_some());
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
