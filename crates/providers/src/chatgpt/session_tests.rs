@@ -125,6 +125,17 @@ mod rotation {
     }
 
     #[tokio::test]
+    async fn requests_skip_an_account_whose_login_cannot_be_read() {
+        let vault = saved(&["alice", "bob"]).await;
+        vault.fail_reads(CURRENT_SLOT, usize::MAX);
+        let http = Arc::new(Upstream::default());
+        let s = Arc::new(ChatGptSession { storage: vault.clone(), transport: Some(http.clone()), ..Default::default() });
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
+        assert_eq!(vault.load_index().unwrap().unwrap().accounts.len(), 2);
+    }
+
+    #[tokio::test]
     async fn auto_rotation_skips_rejected_login() {
         let (s, http) = fixture(vec![]).await;
         let rejected = s.active().unwrap();
@@ -697,13 +708,17 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     ));
 }
 #[derive(Default)]
-struct Memory(Mutex<Option<TokenSet>>);
+struct Memory(Mutex<Option<TokenSet>>, std::sync::atomic::AtomicUsize);
 impl TokenKeyring for Memory {
     fn load(&self) -> Result<Option<TokenSet>, AuthError> {
+        if self.1.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
+            return Err(AuthError::KeyringUnavailable);
+        }
         Ok(self.0.lock().unwrap().clone())
     }
     fn store(&self, t: &TokenSet) -> Result<(), AuthError> {
         *self.0.lock().unwrap() = Some(t.clone());
+        self.1.store(0, Ordering::SeqCst);
         Ok(())
     }
     fn delete(&self) -> Result<(), AuthError> {
@@ -721,6 +736,10 @@ impl MemoryVault {
         let vault = Arc::new(Self::default());
         vault.slot(CURRENT_SLOT).unwrap().store(&tokens).unwrap();
         vault
+    }
+    /// The next `reads` of this slot fail, until a new login is stored in it.
+    fn fail_reads(&self, slot: &str, reads: usize) {
+        self.slots.lock().unwrap().entry(slot.into()).or_default().1.store(reads, Ordering::SeqCst);
     }
 }
 impl AccountVault for MemoryVault {
@@ -859,6 +878,99 @@ async fn multi_account_slots_dedup_switch_and_delete() {
     s.delete_account(&alice_key).await.unwrap();
     assert!(s.auth().is_err());
     assert!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().is_none());
+}
+/// A vault with these accounts; the first is active and in the original slot.
+async fn saved(names: &[&str]) -> Arc<MemoryVault> {
+    let vault = Arc::new(MemoryVault::default());
+    let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
+    for name in names {
+        s.install(tokens(name), true).await.unwrap();
+    }
+    vault
+}
+/// A restart over the same vault, without usage requests.
+async fn reopen(vault: &Arc<MemoryVault>) -> ChatGptSession {
+    let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
+    s.load().await.expect("one unreadable login must not block the others");
+    for a in &s.accounts.lock().unwrap().entries {
+        a.usage_attempt.store(auth::unix_now(), Ordering::Release);
+    }
+    s
+}
+async fn needs_login(s: &ChatGptSession) -> Vec<bool> {
+    let status = s.status().await.unwrap();
+    status["accounts"].as_array().unwrap().iter().map(|a| a["needs_login"] == true).collect()
+}
+#[tokio::test]
+async fn an_unreadable_login_is_marked_and_the_others_stay_usable() {
+    let vault = saved(&["alice", "bob"]).await;
+    vault.fail_reads(CURRENT_SLOT, usize::MAX);
+    let s = reopen(&vault).await;
+    assert_eq!(needs_login(&s).await, [true, false]);
+    assert!(s.local_account_ready().await);
+    // Discovery starts on the active account and must move on to the readable one.
+    let bob = s.accounts.lock().unwrap().entries[1].clone();
+    bob.auth.invalidate().await; // ends the attempt before any network access
+    assert_eq!(s.discover().await, Err(AuthError::LoginRequired));
+    assert_eq!(s.current_account_id().as_deref(), Some("bob"));
+    // The index was just rewritten. Nothing of the marked account is lost.
+    assert_eq!(vault.load_index().unwrap().unwrap().accounts.len(), 2);
+    vault.fail_reads(CURRENT_SLOT, 0);
+    assert_eq!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().unwrap().account_id, "alice");
+    assert_eq!(needs_login(&reopen(&vault).await).await, [false, false]);
+}
+#[tokio::test]
+async fn a_login_replaced_while_it_is_read_is_not_marked() {
+    let vault = saved(&["alice", "bob"]).await;
+    vault.fail_reads(CURRENT_SLOT, 1);
+    let s = reopen(&vault).await;
+    assert_eq!(needs_login(&s).await, [false, false]);
+    assert_eq!(s.auth().unwrap().account_id(), "alice");
+}
+#[tokio::test]
+async fn a_marked_account_recovers_when_chosen_or_signed_in_again() {
+    let vault = saved(&["alice", "bob"]).await;
+    let key = ChatGptSession::key(&tokens("bob"));
+    let slot = format!("acct-{key}");
+    vault.fail_reads(&slot, usize::MAX);
+    let s = reopen(&vault).await;
+    // Still unreadable: refuse, and keep the working account active.
+    assert_eq!(s.switch_account(&key).await, Err(AuthError::KeyringUnavailable));
+    assert_eq!(s.current_account_id().as_deref(), Some("alice"));
+    vault.fail_reads(&slot, 0);
+    s.switch_account(&key).await.unwrap();
+    assert_eq!(needs_login(&s).await, [false, false]);
+    assert_eq!(s.auth().unwrap().access_token(auth::unix_now()).await.unwrap(), "synthetic-access");
+
+    vault.fail_reads(&slot, usize::MAX);
+    let s = reopen(&vault).await;
+    let mut again = tokens("bob");
+    again.access_token = "new-access".into();
+    assert_eq!(s.install(again, true).await, Ok(()));
+    assert_eq!(needs_login(&s).await, [false, false]);
+    assert_eq!(s.auth().unwrap().access_token(auth::unix_now()).await.unwrap(), "new-access");
+    assert_eq!(s.install(tokens("bob"), true).await, Err(AuthError::DuplicateAccount));
+    // A login the backend rejected is replaced the same way.
+    s.active().unwrap().needs_login.store(true, Ordering::Release);
+    assert_eq!(s.install(tokens("bob"), true).await, Ok(()));
+    assert_eq!(needs_login(&s).await, [false, false]);
+
+    vault.fail_reads(&slot, usize::MAX);
+    let s = reopen(&vault).await;
+    s.delete_account(&key).await.unwrap();
+    assert_eq!(needs_login(&s).await, [false]);
+}
+#[tokio::test]
+async fn a_hot_candidate_refuses_a_persistent_run_it_cannot_sign_in_for() {
+    let vault = saved(&["alice", "bob"]).await;
+    let state = || serde_json::from_value(json!({
+        "account": ChatGptSession::key(&tokens("alice")), "started_at_ms": quota_now_ms(),
+        "policy": {"budget_seconds": 3600, "refresh_seconds": null}
+    })).unwrap();
+    vault.fail_reads(CURRENT_SLOT, usize::MAX);
+    assert!(!reopen(&vault).await.restore_hot_persistent("run", state()).await);
+    vault.fail_reads(CURRENT_SLOT, 0);
+    assert!(reopen(&vault).await.restore_hot_persistent("run", state()).await);
 }
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
