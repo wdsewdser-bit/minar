@@ -12,10 +12,19 @@ let workerGen = 0;
 let activeCall = null;
 let shuttingDown = false;
 
+// JSON.stringify writes half an emoji as a \udXXX escape. serde_json rejects that, and the
+// whole line (logs, return value, h.* arguments) would be lost with it.
+const LONE_SURROGATE = /(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g;
+
+function encodeLine(obj) {
+  const json = JSON.stringify(obj);
+  return json.includes("\\ud") ? json.replace(LONE_SURROGATE, "$1\uFFFD") : json;
+}
+
 function writeMsg(obj) {
   if (process.stdout.destroyed || process.stdout.writableEnded) return;
   try {
-    process.stdout.write(JSON.stringify(obj) + "\n");
+    process.stdout.write(encodeLine(obj) + "\n");
   } catch (err) {
     if (err?.code !== "EPIPE" && err?.code !== "ERR_STREAM_DESTROYED") {
       throw err;
@@ -92,6 +101,17 @@ function onWorkerFatal(worker, message) {
   }
 }
 
+// A script cut short by a timeout or cancel may still be looping; the next call needs a clean worker.
+function discardWorker(worker) {
+  if (warmWorker === worker) {
+    warmWorker = null;
+  }
+  if (!shuttingDown) {
+    spawnWorker();
+  }
+  void worker.terminate().catch(() => {});
+}
+
 async function forceTerminateCall(call, code, message) {
   if (call.settled) return;
   call.settled = true;
@@ -151,13 +171,15 @@ function onWorkerMessage(worker, msg) {
   }
 
   if (msg.type === "exec_result") {
+    const { abandoned, ...result } = msg;
     const call = activeCall;
     call.settled = true;
     clearCallTimers(call);
     activeCall = null;
+    if (abandoned) discardWorker(worker);
     const durationMs = Number((process.hrtime.bigint() - call.startNs) / 1_000_000n);
     writeMsg({
-      ...msg,
+      ...result,
       duration_ms: durationMs,
     });
   }

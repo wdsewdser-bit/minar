@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -413,7 +414,8 @@ pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
 }
 
 /// 默认系统语法工具执行器：
-/// - js/mjs/cjs：node --check -- <safe_path>（仅 SyntaxError 判 Failed，其余判 Skipped）
+/// - js/mjs/cjs：node --check -- <safe_path>（仅 SyntaxError 判 Failed，其余判 Skipped）；
+///   最近的 package.json 没有声明 type 时，.js 经 stdin 依次按 CommonJS 和模块解析
 /// - rs：通过 stdin 喂给 rustfmt --edition <Cargo.toml edition> --emit stdout（不追踪 mod xxx;）
 /// - 进程带超时（默认 10s，超时 kill 并判 Skipped）
 /// Default host syntax tool runner with timeout, stdin rustfmt (edition-aware), and option barrier.
@@ -665,19 +667,66 @@ try {
     }
 }
 
+/// Whether the nearest package.json tells Node how to read its .js files.
+fn declares_module_type(file_path: &Path) -> bool {
+    file_path
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| std::fs::read(dir.join("package.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .is_some_and(|package| matches!(package["type"].as_str(), Some("module" | "commonjs")))
+}
+
 fn run_node_check_deadline(
     file_path: &Path,
     deadline: Instant,
     cancel: &CancelToken,
 ) -> SyntaxToolOutcome {
+    // Without a package type Node has to guess what a .js is, and --check then exits 0 at the first
+    // import or export without parsing the rest. Parse those as CommonJS, then as a module.
+    const UNTYPED_JS: &str = r#"
+const vm = require('node:vm');
+const src = require('node:fs').readFileSync(0, 'utf8');
+try {
+    try {
+        vm.compileFunction(src, ['exports', 'require', 'module', '__filename', '__dirname']);
+    } catch (e) {
+        if (!/import|export|await/.test(e.message)) throw e;
+        new vm.SourceTextModule(src);
+    }
+} catch (e) {
+    // Bundlers also take JSX, Flow types and decorators in .js. That is no proof of a broken file.
+    if (/'<'/.test(e.message) || /@flow\b|^\s*@/m.test(src)) process.exit(2);
+    throw e;
+}
+"#;
     if cancel.is_cancelled() || Instant::now() >= deadline {
         return SyntaxToolOutcome::Skipped;
     }
-    let safe_path = safe_cli_path_arg(file_path);
     let mut cmd = harness_process::command("node");
-    cmd.arg("--check").arg("--").arg(safe_path);
+    let mut source = None;
+    if file_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+        && !declares_module_type(file_path)
+    {
+        let Ok(bytes) = std::fs::read(file_path) else {
+            return SyntaxToolOutcome::Skipped;
+        };
+        cmd.args([
+            "--no-warnings",
+            "--experimental-vm-modules",
+            "-e",
+            UNTYPED_JS,
+        ]);
+        source = Some(bytes);
+    } else {
+        cmd.arg("--check")
+            .arg("--")
+            .arg(safe_cli_path_arg(file_path));
+    }
 
-    match run_command_with_deadline_cancel(cmd, None, deadline, cancel) {
+    match run_command_with_deadline_cancel(cmd, source.as_deref(), deadline, cancel) {
         CommandExecOutcome::Completed { status, stderr } => {
             classify_node_output(status.success(), &stderr)
         }
@@ -1105,7 +1154,7 @@ impl PreflightChecker for SyntaxPreflightChecker {
                     )
                 };
                 if let Some(results) = file_results {
-                    check_independent_files(&owned_files, check, &results, &worker_cancel)
+                    check_independent_files(&owned_files, check, &results, &sink, &worker_cancel)
                 } else {
                     check(&owned_files)
                 }
@@ -1686,47 +1735,78 @@ fn strip_jsonc(text: &str) -> Vec<u8> {
     out
 }
 
-// One worker, one deadline, one check of each file's final on-disk state.
+// A few workers, one deadline, one check of each file's final on-disk state.
 // Publish completed checks as we go: a later timeout cannot erase earlier
 // findings, and unvisited files remain skipped rather than inheriting a pass.
 fn check_independent_files(
     files: &[TouchedFile],
-    check: impl Fn(&[TouchedFile]) -> TierCheckResult,
+    check: impl Fn(&[TouchedFile]) -> TierCheckResult + Sync,
     results: &Mutex<HashMap<String, PreflightStatus>>,
+    found: &Mutex<Vec<PreflightDiagnostic>>,
     cancel: &CancelToken,
 ) -> TierCheckResult {
-    let mut skipped = false;
-    let mut diagnostics = Vec::new();
+    const MAX_WORKERS: usize = 4;
     let mut last = HashMap::new();
     for (index, file) in files.iter().enumerate() {
         last.insert(file.path_display.as_str(), index);
     }
-    for (index, file) in files.iter().enumerate() {
+    let next = AtomicUsize::new(0);
+    let skipped = AtomicBool::new(false);
+    let work = || loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(file) = files.get(index) else { break };
         if cancel.is_cancelled() {
-            skipped = true;
+            skipped.store(true, Ordering::Relaxed);
             break;
         }
         if last[file.path_display.as_str()] != index { continue; }
         let status = match check(std::slice::from_ref(file)) {
-            TierCheckResult::Failed { diagnostics: details } => {
-                diagnostics.extend(details);
+            TierCheckResult::Failed { .. } => {
+                // The check has added its finding to `found`, which a timeout reports as it stands.
+                // Files finish in any order, so put it back in theirs.
+                found
+                    .lock()
+                    .expect("preflight diagnostics")
+                    .sort_by_key(|entry| {
+                        entry
+                            .path
+                            .as_deref()
+                            .and_then(|path| last.get(path).copied())
+                    });
                 PreflightStatus::Failed
             }
             TierCheckResult::Passed => PreflightStatus::Passed,
             TierCheckResult::Skipped => {
-                skipped = true;
+                skipped.store(true, Ordering::Relaxed);
                 PreflightStatus::Skipped
             }
             TierCheckResult::TimedOut => {
-                skipped = true;
+                skipped.store(true, Ordering::Relaxed);
+                next.store(files.len(), Ordering::Relaxed);
                 break;
             }
         };
         results.lock().expect("preflight files").insert(file.path_display.clone(), status);
+    };
+    let width = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(2, MAX_WORKERS)
+        .min(last.len());
+    std::thread::scope(|scope| {
+        for _ in 1..width {
+            // This thread works through the files too, so a failed spawn only costs time.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    let diagnostics = found.lock().expect("preflight diagnostics").clone();
+    if !diagnostics.is_empty() {
+        TierCheckResult::Failed { diagnostics }
+    } else if skipped.into_inner() {
+        TierCheckResult::Skipped
+    } else {
+        TierCheckResult::Passed
     }
-    if !diagnostics.is_empty() { TierCheckResult::Failed { diagnostics } }
-    else if skipped { TierCheckResult::Skipped }
-    else { TierCheckResult::Passed }
 }
 
 fn run_tier1_files_until_deadline(

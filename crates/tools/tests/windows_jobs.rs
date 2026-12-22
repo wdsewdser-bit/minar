@@ -333,12 +333,15 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
         ..BatchOptions::default()
     })
     .expect("begin batch");
-    gw.write("src/a.rs", "pub fn a() {}\n", Default::default())
-        .expect("write a");
-    gw.write("src/b.rs", "pub fn b() {}\n", Default::default())
-        .expect("write b");
-    gw.write("src/c.rs", "pub fn c() {}\n", Default::default())
-        .expect("write c");
+    // Up to four files are checked at once, so it takes a fifth to run past the budget.
+    for name in ["a", "b", "c", "d", "e"] {
+        gw.write(
+            &format!("src/{name}.rs"),
+            "pub fn ok() {}\n",
+            Default::default(),
+        )
+        .expect("write file");
+    }
 
     let report = gw.commit_batch().expect("commit batch");
     let pf = report.preflight.expect("preflight present");

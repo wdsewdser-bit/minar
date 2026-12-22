@@ -161,7 +161,7 @@ fn reference(v: &Value, needle: &str) -> String {
 fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     let f = Fixture::new();
     let service = f.service();
-    let s = service.session(true).with_allowed_local_origin(&f.url);
+    let s = service.session(true);
     let opened = call(&s, json!([{"action":"open","url":f.url}]));
     ok(&opened);
     assert_eq!(
@@ -279,7 +279,7 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     let traffic = quiet(&s, json!([{"action":"network"}]));
     ok(&traffic);
     assert!(traffic.to_string().contains("/docs"));
-    let second = service.session(true).with_allowed_local_origin(&f.url);
+    let second = service.session(true);
     let second_open = quiet(
         &second,
         json!([{"action":"open","url":format!("{}/docs",f.url)}]),
@@ -392,7 +392,7 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     drop(service);
     // A new owner can acquire the profile: no Edge process retained its singleton lock.
     let service = f.service();
-    let s = service.session(true).with_allowed_local_origin(&f.url);
+    let s = service.session(true);
     ok(&call(&s, json!([{"action":"open","url":f.url}])));
     drop(s);
     drop(service);

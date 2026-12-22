@@ -29,6 +29,14 @@ function safeJsonClone(val) {
   }
 }
 
+const AWAIT_HINT = "Add `await`; for loops use Promise.all or for...of instead of forEach(async ...).";
+
+function countTools(tools) {
+  const counts = new Map();
+  for (const tool of tools) counts.set(tool, (counts.get(tool) ?? 0) + 1);
+  return [...counts].map(([tool, n]) => (n > 1 ? `${tool} x${n}` : tool)).join(", ");
+}
+
 function clearTimers(state) {
   for (const entry of state.timers.values()) {
     if (entry.kind === "timeout") {
@@ -151,6 +159,7 @@ function buildSandbox(state) {
       case "rpc": {
         if (!isCallMutable(state)) {
           state.revokedLateIpc += 1;
+          if (state.draining && typeof a === "string") state.lateCalls.push(a);
           return false;
         }
         const tool = typeof a === "string" ? a : "";
@@ -629,6 +638,7 @@ function buildSandbox(state) {
     enumerable: false,
     writable: true,
   });
+  state.promiseProto = vm.runInContext("Promise.prototype", context);
   SANDBOX_BOOTSTRAP_SCRIPT.runInContext(context);
   return context;
 }
@@ -745,8 +755,14 @@ function handleExec(msg) {
     guestAbortCb: null,
     drainTarget: null,
     settled: false,
-    finish: null,
+    fail: null,
     completeDrain: null,
+    running: false,
+    flushed: false,
+    promiseProto: null,
+    unhandled: new Map(),
+    lateCalls: [],
+    warnings: [],
   };
   activeCall = state;
 
@@ -771,6 +787,9 @@ function handleExec(msg) {
     const durationMs = Number((process.hrtime.bigint() - startNs) / 1_000_000n);
     const extraDrained =
       Array.isArray(drainedRpcs) && drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {};
+    // Cut short by a timeout or cancel: the script may keep looping in this worker.
+    const extraAbandoned = state.running ? { abandoned: true } : {};
+    const extraWarnings = state.warnings.length > 0 ? { warnings: state.warnings } : {};
     const extraLogTruncation =
       state.droppedLogCalls > 0 || state.logsTruncated
         ? {
@@ -790,6 +809,8 @@ function handleExec(msg) {
         duration_ms: durationMs,
         revoked_late_timers: state.revokedLateTimers,
         ...extraDrained,
+        ...extraAbandoned,
+        ...extraWarnings,
         ...extraLogTruncation,
       });
     } else {
@@ -802,28 +823,46 @@ function handleExec(msg) {
         duration_ms: durationMs,
         revoked_late_timers: state.revokedLateTimers,
         ...extraDrained,
+        ...extraAbandoned,
         ...extraLogTruncation,
       });
     }
   }
 
-  function finish(ok, payload, drainedRpcs = null) {
-    if (state.settled) return;
-    if (ok) {
-      const snap = serializeReturnValue(state, payload);
-      emitResult(snap.ok, snap.ok ? snap.value : snap.error, drainedRpcs);
-    } else {
-      emitResult(false, payload, drainedRpcs);
+  function fail(error) {
+    emitResult(false, error);
+  }
+
+  // What the script never awaited, once its value is known. A lost failure or a call that never
+  // ran must not read as success; a call that finished but had code waiting for it is a warning.
+  function notAwaitedError() {
+    for (const error of state.unhandled.values()) {
+      if (error.code === "CALL_REVOKED") continue; // reported below with the tool names
+      return { ...error, message: `${error.message}\nNothing awaited this, so the script went on without it. ${AWAIT_HINT}` };
     }
+    if (state.lateCalls.length === 0) return null;
+    return {
+      code: "CALL_NOT_AWAITED",
+      message: `${countTools(state.lateCalls)} was called after the script had returned, so it did not run. ${AWAIT_HINT}`,
+    };
   }
 
   function completeDrain() {
-    if (state.settled || !state.drainTarget) return;
+    if (state.settled || !state.drainTarget || !state.flushed || state.pendingRpc.size > 0) return;
     const { scriptOk, scriptSnapshot, scriptError, settledRpcs } = state.drainTarget;
+    state.running = false;
     const failedRpc = settledRpcs.find((r) => !r.ok);
+    const notAwaited = scriptOk && !failedRpc ? notAwaitedError() : null;
     if (scriptOk && failedRpc) {
       emitResult(false, failedRpc.error, settledRpcs);
+    } else if (notAwaited) {
+      emitResult(false, notAwaited, settledRpcs);
     } else if (scriptOk) {
+      if (settledRpcs.length > 0) {
+        state.warnings.push(
+          `${settledRpcs.length} h.* call(s) were still running when the script returned (${countTools(settledRpcs.map((r) => r.tool))}). They finished, but code waiting for them never ran. ${AWAIT_HINT}`,
+        );
+      }
       emitResult(scriptSnapshot.ok, scriptSnapshot.ok ? scriptSnapshot.value : scriptSnapshot.error, settledRpcs);
     } else {
       emitResult(false, scriptError, settledRpcs);
@@ -832,10 +871,6 @@ function handleExec(msg) {
 
   function onScriptSettled(scriptOk, scriptPayload) {
     if (state.settled || state.draining) return;
-    if (state.pendingRpc.size === 0) {
-      finish(scriptOk, scriptPayload);
-      return;
-    }
     // Drain all already-issued in-flight RPCs (bounded by overallTimer / cancel)
     // while blocking any new timers, logs, host mutations, or new h.* RPCs.
     state.draining = true;
@@ -847,9 +882,14 @@ function handleExec(msg) {
       scriptError: scriptOk ? null : scriptPayload,
       settledRpcs: [],
     };
+    // One macrotask later the microtask queue is empty: late calls and unhandled rejections have surfaced.
+    setImmediate(() => {
+      state.flushed = true;
+      completeDrain();
+    });
   }
 
-  state.finish = finish;
+  state.fail = fail;
   state.completeDrain = completeDrain;
 
   overallTimer = setTimeout(() => {
@@ -876,6 +916,7 @@ function handleExec(msg) {
 
   let promise;
   try {
+    state.running = true;
     promise = script.runInContext(context, {
       timeout: timeoutMs,
       breakOnSigint: true,
@@ -982,14 +1023,22 @@ function handleCancel(msg) {
   if (msg.call_id && msg.call_id !== activeCall.callId) return;
   const code = typeof msg.code === "string" && msg.code ? msg.code : "CANCELLED";
   const reason = typeof msg.reason === "string" ? msg.reason : "cancelled by host";
-  activeCall.finish?.(false, {
+  activeCall.fail?.({
     code,
     message: reason,
   });
 }
 
-process.on("unhandledRejection", () => {
-  // Prevent dangling unawaited promises inside user scripts from crashing the warm worker.
+process.on("unhandledRejection", (reason, promise) => {
+  // Never let a dangling promise crash the warm worker; completeDrain reports those of the running script.
+  const call = activeCall;
+  if (call && !call.settled && Object.getPrototypeOf(promise) === call.promiseProto) {
+    call.unhandled.set(promise, serializeError(reason));
+  }
+});
+
+process.on("rejectionHandled", (promise) => {
+  activeCall?.unhandled.delete(promise);
 });
 
 parentPort?.on("message", (msg) => {

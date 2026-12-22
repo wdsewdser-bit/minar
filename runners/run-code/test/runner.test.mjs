@@ -1452,6 +1452,20 @@ test("h.read_many sends one ordered workspace-read RPC with a shared result", as
   ]);
 });
 
+test("h.read passes force and fresh on, so a script can get a large file whole", async (t) => {
+  const runner = new RunnerHarness(async () => ({ content: "all" }));
+  t.after(() => runner.close());
+  await runner.ready();
+  const r = await runner.exec("whole", "await h.read('a', { force: true }); await h.read('a', { force_full: true, start: 2 }); await h.read('a', { fresh: true }); return (await h.read('a')).content;");
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(runner.rpcCalls.map(({ args }) => args), [
+    { path: "a", force: true },
+    { path: "a", start: 2, force: true },
+    { path: "a", fresh: true },
+    { path: "a" },
+  ]);
+});
+
 test("queueMicrotask throw is isolated and warm worker survives for subsequent execs", async (t) => {
   const runner = new RunnerHarness();
   t.after(() => runner.close());
@@ -1736,4 +1750,113 @@ test("h.apply_patch accepts positional string and object overloads ({ patch, par
       ["h.apply_patch", { patch: "*** Begin Patch\n*** End Patch", partial: false }],
     ],
   );
+});
+
+test("lone surrogates leave the runner as U+FFFD instead of unparsable JSON", async (t) => {
+  const runner = new RunnerHarness(async (msg) => msg.args);
+  t.after(() => runner.close());
+  await runner.ready();
+  const rawLines = [];
+  runner.rl.on("line", (line) => rawLines.push(line));
+
+  const res = await runner.exec(
+    "surrogates",
+    String.raw`
+      const half = "ok 😀".slice(0, 4);
+      console.log(half);
+      console.log("tail " + "😀".slice(1) + " 😀 " + "\\ud83d \\\\ud83d");
+      const echoed = await h.write("a.txt", half);
+      return { [half]: half, echoed };
+    `,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.logs, ["ok \uFFFD", "tail \uFFFD 😀 \\ud83d \\\\ud83d"]);
+  assert.deepEqual(res.value, { "ok \uFFFD": "ok \uFFFD", echoed: { path: "a.txt", content: "ok \uFFFD" } });
+  // serde_json rejects a \udXXX escape that is not half of a pair, and the whole line with it.
+  for (const line of rawLines) assert.doesNotMatch(line, /(?<!\\)(?:\\\\)*\\ud[89a-f]/i);
+});
+
+test("a script left running by a timeout or cancel cannot stall the next call", async (t) => {
+  let started;
+  const runner = new RunnerHarness(async () => {
+    started?.();
+    return await new Promise(() => {});
+  });
+  t.after(() => runner.close());
+  const ready = await runner.ready();
+  const retryLoop = "for (;;) { try { await h.bash('x'); } catch {} }";
+
+  const timedOut = await runner.exec("retry-timeout", retryLoop, 80);
+  assert.equal(timedOut.error.code, "TIMEOUT");
+  assert.equal("abandoned" in timedOut, false);
+  const afterTimeout = await runner.exec("after-timeout", "return 1;", 1000);
+  assert.equal(afterTimeout.ok, true, JSON.stringify(afterTimeout));
+
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const cancelled = runner.exec("retry-cancel", retryLoop, 5000);
+  await startedPromise;
+  runner.cancel("retry-cancel");
+  assert.equal((await cancelled).error.code, "CANCELLED");
+  const afterCancel = await runner.exec("after-cancel", "return 2;", 1000);
+  assert.equal(afterCancel.ok, true, JSON.stringify(afterCancel));
+  assert.equal(runner.child.pid, ready.pid);
+});
+
+test("a failed or never issued h.* call is reported even when the script did not await it", async (t) => {
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.edit") {
+      throw Object.assign(new Error("anchor not found"), { code: "ANCHOR_MISMATCH", detail: { path: msg.args.path } });
+    }
+    return { path: msg.args.path, content: "x" };
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  // The edit fails while the script is busy with something else.
+  const failed = await runner.exec("lost-failure", `h.edit("a.txt", [], "r1"); await h.read("b.txt"); return "done";`);
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.error.code, "ANCHOR_MISMATCH");
+  assert.match(failed.error.message, /anchor not found[\s\S]*await/);
+  assert.equal(failed.error.detail.path, "a.txt");
+
+  // The edit is attempted only after the script has returned.
+  const issued = runner.rpcCalls.length;
+  const never = await runner.exec(
+    "never-issued",
+    `["a.txt"].forEach(async (f) => { for (let i = 0; i < 9; i++) await null; await h.edit(f, [], "r1"); }); return "done";`,
+  );
+  assert.equal(never.ok, false, JSON.stringify(never));
+  assert.equal(never.error.code, "CALL_NOT_AWAITED");
+  assert.match(never.error.message, /h\.edit/);
+  assert.equal(runner.rpcCalls.length, issued);
+
+  // The reads land, but the code waiting for them never resumes.
+  const dropped = await runner.exec(
+    "dropped-continuation",
+    `["a.txt", "b.txt"].forEach(async (f) => { await h.read(f); await h.write(f, "y"); }); return "done";`,
+  );
+  assert.equal(dropped.ok, true, JSON.stringify(dropped));
+  assert.equal(dropped.value, "done");
+  assert.equal(dropped.warnings?.length, 1);
+  assert.match(dropped.warnings[0], /2 h\.\* call.*h\.read x2.*await/);
+
+  // Handling the failure later, or on purpose, stays a success without noise.
+  const handled = await runner.exec(
+    "handled-late",
+    `
+      const p = h.edit("a.txt", [], "r1");
+      await h.read("b.txt");
+      const code = await p.catch((e) => e.code);
+      h.edit("a.txt", [], "r1").catch(() => {});
+      await h.read("c.txt");
+      return code;
+    `,
+  );
+  assert.equal(handled.ok, true, JSON.stringify(handled));
+  assert.equal(handled.value, "ANCHOR_MISMATCH");
+  assert.equal("warnings" in handled, false);
+
+  // Leftovers of one call never leak into the next one.
+  const next = await runner.exec("next", "return 1;");
+  assert.equal(next.ok, true, JSON.stringify(next));
 });

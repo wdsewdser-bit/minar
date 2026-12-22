@@ -167,10 +167,9 @@ async fn reattach(
         if let Some(&owner) = known.get(id) {
             let allowed = domains.remove(id).unwrap_or_default();
             let root = tabs.roots.get(id).map(|p| p.as_path());
-            let empty_local = HashSet::new();
             tokio::time::timeout(
                 Duration::from_secs(5),
-                b.attach(owner, id.to_owned(), &allowed, root, &empty_local),
+                b.attach(owner, id.to_owned(), &allowed, root),
             )
             .await
             .map_err(|_| format!("CDP did not attach retained tab {id}"))??;
@@ -339,7 +338,7 @@ mod tests {
         let old = service();
         let session = old.session_for("main", true);
         let owner = session.lease.id;
-        session.approve(&["approved.test".into()]);
+        session.approve(&["approved.test".into(), "localhost:5173".into()]);
         let handoff = old.detach_for_hot().unwrap();
         drop(session);
         let new = service();
@@ -351,11 +350,14 @@ mod tests {
             .unwrap();
         let resumed = new.session_for("main", true);
         let other = new.session_for("unrelated", true);
-        let args = json!({"steps":[{"action":"open","url":"https://approved.test"}]});
+        let args = json!({"steps":[{"action":"open","url":"https://approved.test"},{"action":"open","url":"http://localhost:5173"}]});
         assert_eq!(owner, resumed.lease.id);
         assert_ne!(owner, other.lease.id);
         assert!(resumed.unapproved(&args).unwrap().is_empty());
-        assert_eq!(other.unapproved(&args).unwrap(), ["approved.test"]);
+        assert_eq!(
+            other.unapproved(&args).unwrap(),
+            ["approved.test", "localhost:5173"]
+        );
         assert_eq!(new.shutdown()["cleanup_complete"], true);
     }
 }

@@ -57,6 +57,82 @@ impl<'a> RunCodeHost for RecordingHost<'a> {
 }
 
 #[test]
+fn half_an_emoji_in_logs_value_or_arguments_does_not_lose_the_result() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    let code = r#"
+        const half = "ok 😀".slice(0, 4);
+        console.log(half);
+        await h.write("half.txt", half);
+        return { [half]: half };
+    "#;
+    let res = runner
+        .exec("half-emoji", code, Some(20_000), None, &mut gw)
+        .unwrap();
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(res.logs, ["ok \u{FFFD}"]);
+    assert_eq!(
+        res.value,
+        serde_json::json!({ "ok \u{FFFD}": "ok \u{FFFD}" })
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("half.txt")).unwrap(),
+        "ok \u{FFFD}"
+    );
+}
+
+#[test]
+fn code_left_waiting_when_a_script_returns_is_reported_to_the_model() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    fs::write(ws.join("a.txt"), "original").unwrap();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    let code = r#"["a.txt"].forEach(async (f) => { await h.read(f); await h.write(f, "changed", { force: true }); }); return "done";"#;
+    let res = runner
+        .exec("not-awaited", code, Some(20_000), None, &mut gw)
+        .unwrap();
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "original");
+    assert_eq!(res.logs.len(), 1, "{:?}", res.logs);
+    assert!(
+        res.logs[0].starts_with("[warning] 1 h.* call(s) were still running"),
+        "{:?}",
+        res.logs
+    );
+}
+
+#[test]
+fn an_unreadable_runner_line_fails_the_call_at_once_not_at_the_deadline() {
+    let (dir, _ws, mut gw) = new_gateway_harness();
+    let script = dir.path().join("runner.mjs");
+    fs::write(
+        &script,
+        r#"
+        import readline from "node:readline";
+        console.log("stray output is ignored");
+        console.log(JSON.stringify({ type: "ready" }));
+        readline.createInterface({ input: process.stdin }).on("line", () =>
+            console.log('{"type":"exec_result","call_id":"bad-line","ok":true,"value":"\\ud83d"}'));
+    "#,
+    )
+    .unwrap();
+    let mut runner = RunCodeRunner::new(RunCodeConfig {
+        runner_script: Some(script),
+        ..RunCodeConfig::default()
+    });
+    let started = std::time::Instant::now();
+    let err = runner
+        .exec("bad-line", "return 1;", Some(20_000), None, &mut gw)
+        .unwrap_err();
+    assert!(err.to_string().contains("not valid JSON"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!runner.is_running());
+}
+
+#[test]
 fn lazy_start_warm_reuse_and_wakeup_latency() {
     let (_dir, _ws, mut gw) = new_gateway_harness();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());

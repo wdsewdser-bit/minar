@@ -360,7 +360,11 @@ mod win_impl {
 
         /// A temporary Windows object loses its name when the last handle closes.
         /// Give only verified members query-only handles so a later serve can reopen it.
-        pub(crate) fn pin_to_members(&self) -> io::Result<Vec<(u32, u64)>> {
+        /// Those in `pinned_before` already hold one.
+        pub(crate) fn pin_to_members(
+            &self,
+            pinned_before: &[(u32, u64)],
+        ) -> io::Result<Vec<(u32, u64)>> {
             use windows_sys::Win32::Foundation::DuplicateHandle;
             use windows_sys::Win32::System::{JobObjects::IsProcessInJob, Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE}};
             let mut buf = [0usize; 128];
@@ -383,15 +387,24 @@ mod win_impl {
                     if let Ok(created) = process_creation_time(member as usize) {
                         let mut remote = ptr::null_mut();
                         // The Job does not permit breakaway: ordinary inheritance stays in this Job.
-                        if unsafe { DuplicateHandle(GetCurrentProcess(), self.handle, member, &mut remote, 0x0004, TRUE, 0) } != 0 {
+                        if pinned_before.contains(&(pid, created))
+                            || unsafe {
+                                DuplicateHandle(
+                                    GetCurrentProcess(),
+                                    self.handle,
+                                    member,
+                                    &mut remote,
+                                    0x0004,
+                                    TRUE,
+                                    0,
+                                )
+                            } != 0
+                        {
                             pinned.push((pid, created));
                         }
                     }
                 }
                 unsafe { CloseHandle(member); }
-            }
-            if pinned.is_empty() && self.active_process_count()? != 0 {
-                return Err(io::Error::other("no live member could retain the background Job identity"));
             }
             Ok(pinned)
         }
@@ -428,6 +441,8 @@ mod win_impl {
         }
 
         /// Assign a process handle into this Job Object (all descendants inherit membership).
+        // The kernel checks the handle; it is never dereferenced here.
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub fn assign_process(&self, process_handle: HANDLE) -> io::Result<()> {
             let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
             if ok == 0 {

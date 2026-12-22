@@ -8,6 +8,9 @@ fn schemes_credentials_and_domains() {
         "https://example.test/",
         "http://1.1.1.1/",
         "https://[2606:4700:4700::1111]/",
+        // NAT64 (DNS64 networks) and 6to4 around a public IPv4 address
+        "https://[64:ff9b::101:101]/",
+        "https://[2002:101:101::1]/",
         "about:blank",
     ] {
         assert!(valid_url(u).is_ok(), "{u}");
@@ -49,6 +52,9 @@ fn schemes_credentials_and_domains() {
         "http://[::ffff:127.0.0.1]/",
         "http://[::ffff:169.254.169.254]/",
         "http://[::ffff:10.0.0.1]/",
+        // NAT64 and 6to4 around a loopback or private IPv4 address
+        "http://[64:ff9b::7f00:1]/",
+        "http://[2002:a00:1::1]/",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://metadata.google.internal./",
     ] {
@@ -116,34 +122,41 @@ fn file_urls_are_confined_to_workspace() {
 }
 
 #[test]
-fn explicit_local_origin_opt_in_is_scoped_and_never_allows_private_or_metadata() {
+fn a_page_on_this_machine_is_approved_by_host_and_port_only() {
     let temp = tempfile::tempdir().unwrap();
     let service = BrowserService::new(temp.path().join("profile"), Duration::from_secs(1));
-    let session = service
-        .session(true)
-        .with_allowed_local_origin("http://127.0.0.1:43210")
-        .with_allowed_local_origin("http://169.254.169.254")
-        .with_allowed_local_origin("http://10.0.0.1:80");
+    let session = service.session(true);
+    let unapproved =
+        |url: &str| session.unapproved(&json!({"steps":[{"action":"open","url":url}]}));
 
-    // Exact configured loopback origin is accepted by session domain check.
+    for (url, entry) in [
+        ("http://localhost:5173/app", "localhost:5173"),
+        ("http://127.0.0.1:43210/ok", "127.0.0.1:43210"),
+        ("http://[::1]:8080/", "[::1]:8080"),
+        ("https://app.localhost/", "app.localhost:443"),
+    ] {
+        assert_eq!(unapproved(url).unwrap(), [entry]);
+        session.approve(&[entry.to_owned()]);
+        assert!(unapproved(url).unwrap().is_empty(), "{url}");
+    }
+    // Neither another port nor another name for this machine is covered.
     assert_eq!(
-        session
-            .unapproved(&json!({"steps":[{"action":"open","url":"http://127.0.0.1:43210/ok"}]}))
-            .unwrap(),
-        vec!["127.0.0.1"]
+        unapproved("http://localhost:5174/").unwrap(),
+        ["localhost:5174"]
     );
-    // Different loopback port, localhost, RFC1918, and cloud metadata remain blocked.
+    assert_eq!(
+        unapproved("http://localhost:43210/").unwrap(),
+        ["localhost:43210"]
+    );
+    // RFC1918, link-local and cloud metadata are not even offered for approval.
     for blocked in [
-        "http://127.0.0.1:43211/",
-        "http://localhost:43210/",
         "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.1/",
+        "http://0.0.0.0:5173/",
         "http://metadata.google.internal/",
     ] {
         assert!(
-            session
-                .unapproved(&json!({"steps":[{"action":"open","url":blocked}]}))
-                .is_err(),
+            unapproved(blocked).is_err(),
             "{blocked} must remain blocked"
         );
     }

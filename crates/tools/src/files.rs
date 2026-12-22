@@ -815,6 +815,9 @@ pub struct GrepOptions {
     pub context_lines: usize,
     #[serde(default)]
     pub max_matches: Option<usize>,
+    /// Cut longer lines around the hit. Scripts leave this unset, they may parse the whole line.
+    #[serde(default)]
+    pub max_line_chars: Option<usize>,
 }
 
 /// h.grep 上下文行 / Context line before or after a grep hit.
@@ -885,7 +888,7 @@ pub fn glob_workspace_with_cancel(
     cancel: Option<&CancelToken>,
 ) -> Result<GlobResult, ToolsError> {
     check_cancelled(cancel, "glob cancelled before execution")?;
-    let glob_pat = parse_glob_pattern(pattern)?;
+    let glob_pat = parse_glob_pattern(workspace_root, pattern)?;
     let max_files = opts.max_files.unwrap_or(500).max(1);
     let search_base = match &opts.path {
         Some(p) => resolve_workspace_path(workspace_root, p)?,
@@ -921,6 +924,36 @@ pub fn glob_workspace_with_cancel(
     })
 }
 
+/// Keep `max` characters of a longer line, a quarter of them before byte `at`, and count what was cut.
+fn clip_grep_line(text: &str, at: usize, max: Option<usize>) -> String {
+    let Some(max) = max.filter(|&n| text.len() > n && text.chars().nth(n).is_some()) else {
+        return text.to_owned();
+    };
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .take(max / 4)
+        .last()
+        .map_or(at, |(i, _)| i);
+    let end = text[start..]
+        .char_indices()
+        .nth(max)
+        .map_or(text.len(), |(i, _)| start + i);
+    let note = |cut: &str| {
+        if cut.is_empty() {
+            String::new()
+        } else {
+            format!("[{} chars cut]", cut.chars().count())
+        }
+    };
+    format!(
+        "{}{}{}",
+        note(&text[..start]),
+        &text[start..end],
+        note(&text[end..])
+    )
+}
+
 /// 在工作区内按正则与 glob 过滤搜索文本行 / Search workspace files with regex and optional glob.
 pub fn grep_workspace(
     workspace_root: &Path,
@@ -946,7 +979,11 @@ pub fn grep_workspace_with_cancel(
     let regex = Regex::new(pattern).map_err(|e| {
         ToolsError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}"))
     })?;
-    let glob_pat = opts.glob.as_deref().map(parse_glob_pattern).transpose()?;
+    let glob_pat = opts
+        .glob
+        .as_deref()
+        .map(|g| parse_glob_pattern(workspace_root, g))
+        .transpose()?;
     let max_matches = opts.max_matches.unwrap_or(200).max(1);
 
     let search_base = match &opts.path {
@@ -1030,22 +1067,41 @@ pub fn grep_workspace_with_cancel(
                     pending.pop_front();
                 }
                 for &i in &pending {
-                    found[i].after.push(GrepContextLine { line, text: text.to_owned() });
+                    found[i].after.push(GrepContextLine {
+                        line,
+                        text: clip_grep_line(text, 0, opts.max_line_chars),
+                    });
                 }
                 if !more && regex.is_match(text) {
                     if matches.len() + found.len() >= max_matches {
                         more = true;
                     } else {
-                        if opts.context_lines > 0 { pending.push_back(found.len()); }
+                        if opts.context_lines > 0 {
+                            pending.push_back(found.len());
+                        }
+                        let at = if opts.max_line_chars.is_some() {
+                            regex.find(text).map_or(0, |m| m.start())
+                        } else {
+                            0
+                        };
                         found.push(GrepMatch {
-                            path: rel_display.clone(), line, text: text.to_owned(), rev_short: String::new(),
-                            before: before.iter().cloned().collect(), after: Vec::new(),
+                            path: rel_display.clone(),
+                            line,
+                            text: clip_grep_line(text, at, opts.max_line_chars),
+                            rev_short: String::new(),
+                            before: before.iter().cloned().collect(),
+                            after: Vec::new(),
                         });
                     }
                 }
                 if !more && opts.context_lines > 0 {
-                    if before.len() == opts.context_lines { before.pop_front(); }
-                    before.push_back(GrepContextLine { line, text: text.to_owned() });
+                    if before.len() == opts.context_lines {
+                        before.pop_front();
+                    }
+                    before.push_back(GrepContextLine {
+                        line,
+                        text: clip_grep_line(text, 0, opts.max_line_chars),
+                    });
                 }
                 raw.clear();
                 if more && pending.is_empty() {
@@ -1655,6 +1711,26 @@ pub(crate) fn prepare_write_bytes(
         (ChangeOperation::Create, None, None, None, String::new())
     };
 
+    // A clipped read still carries the file's real revision, so the check above lets it through and
+    // the middle would be deleted. Shell output is often saved as a log, hence only refused in place
+    // of a file and without force. An apply_patch update is built from the file itself.
+    if encoded.is_none() {
+        use crate::output_limit::{MARK, READ_MARK};
+        let hole = |mark: &str| content.contains(mark.trim()) && !before_text.contains(mark.trim());
+        if hole(READ_MARK) {
+            return Err(ToolsError::InvalidArgument(format!(
+                "refusing to write {}: the content still has \"{}\", so the missing middle would be deleted. Change just the lines you need with h.edit (the same expected_rev works), or read the whole file with h.read(path, {{force: true}}) and write that",
+                wp.display, READ_MARK.trim()
+            )));
+        }
+        if before_bytes.is_some() && !opts.force && hole(MARK) {
+            return Err(ToolsError::InvalidArgument(format!(
+                "refusing to replace {}: the content still has \"{}\", so its middle is missing. Change just the lines you need with h.edit, or pass force: true if a shortened copy is what you want",
+                wp.display, MARK.trim()
+            )));
+        }
+    }
+
     let normalized;
     let (content, after_bytes) = if let Some(bytes) = encoded {
         (content, bytes)
@@ -2238,7 +2314,28 @@ fn format_numbered_slice(lines: &[&str], start_1: usize, end_1: usize) -> String
 // --- 精确 Glob 路径过滤（正则已交由线性时间 regex crate 执行）---
 // --- Exact Glob path filter (regex matching delegated to linear-time regex crate) ---
 
-fn parse_glob_pattern(glob: &str) -> Result<Vec<String>, ToolsError> {
+/// Matching is against paths relative to the workspace root, so a pattern written from the root ("./x" or an
+/// absolute path) is rewritten to "./x". The mark stays because a bare "*.rs" matches names in any directory.
+fn anchor_glob(workspace_root: &Path, pat: String) -> Result<String, ToolsError> {
+    let path = Path::new(&pat);
+    let rel = match path.components().next() {
+        Some(Component::Prefix(_) | Component::RootDir) => {
+            let (canon, lexical) = cached_workspace_roots(workspace_root)?;
+            strip_prefix_case_aware(path, &canon)
+                .or_else(|()| strip_prefix_case_aware(path, &lexical))
+        }
+        Some(Component::CurDir) => strip_prefix_case_aware(path, Path::new("")),
+        _ if path.components().any(|c| c == Component::ParentDir) => Err(()),
+        _ => return Ok(pat),
+    };
+    rel.map(|parts| format!("./{}", parts.join("/")))
+        .map_err(|()| ToolsError::PathEscape {
+            path: pat,
+            root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
+        })
+}
+
+fn parse_glob_pattern(workspace_root: &Path, glob: &str) -> Result<Vec<String>, ToolsError> {
     if glob.is_empty() {
         return Err(ToolsError::InvalidArgument(
             "glob pattern must be non-empty".to_owned(),
@@ -2261,7 +2358,7 @@ fn parse_glob_pattern(glob: &str) -> Result<Vec<String>, ToolsError> {
                 work.push(format!("{prefix}{alt}{suffix}"));
             }
         } else {
-            expanded.push(pat);
+            expanded.push(anchor_glob(workspace_root, pat)?);
         }
     }
     Ok(expanded)
@@ -2288,7 +2385,10 @@ fn glob_matches(patterns: &[String], path: &str) -> bool {
             let file_name = path.rsplit('/').next().unwrap_or(path);
             wildcard_match(p.as_bytes(), file_name.as_bytes())
         } else {
-            wildcard_match(p.as_bytes(), path.as_bytes())
+            wildcard_match(
+                p.strip_prefix("./").unwrap_or(p).as_bytes(),
+                path.as_bytes(),
+            )
         }
     })
 }

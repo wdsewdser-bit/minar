@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use harness_store::{Store, StoreConfig};
@@ -216,6 +216,7 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
                 glob: Some("src/**/*.rs".to_owned()),
                 context_lines: 1,
                 max_matches: Some(10),
+                ..Default::default()
             },
         )
         .expect("grep workspace");
@@ -241,6 +242,61 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
         .expect("grep truncated");
     assert_eq!(truncated_res.returned_count, 1);
     assert!(truncated_res.truncated);
+}
+
+/// One minified file used to put its whole line, megabytes of it, into the model's context.
+#[test]
+fn a_direct_grep_cuts_overlong_lines_around_the_hit_and_scripts_still_get_them_whole() {
+    let fx = TestFixture::new();
+    let line = format!("{}needle{}", "中".repeat(300_000), "b".repeat(900_000));
+    fx.seed_file(
+        "bundle.min.js",
+        format!("short needle\n{line}\ntail\n").as_bytes(),
+    );
+    let mut gw = ToolGateway::new(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures::default(),
+    );
+
+    let direct = gw
+        .call_tool("grep", json!({ "pattern": "needle", "context_lines": 1 }))
+        .unwrap();
+    assert_eq!(direct["returned_count"], 2);
+    assert_eq!(direct["matches"][0]["text"], "short needle");
+    let hit = direct["matches"][1]["text"].as_str().unwrap();
+    assert!(
+        hit.contains("中needleb") && hit.chars().count() < 2_100,
+        "{}",
+        hit.chars().count()
+    );
+    // Both notes are exact: what is left plus what was cut is the line.
+    let cut = |s: &str| {
+        s.trim_matches(|c| c == '[' || c == ']')
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let (left, rest) = hit.split_once(']').unwrap();
+    let (kept, right) = rest.rsplit_once('[').unwrap();
+    assert!(left.ends_with("chars cut") && right.ends_with("chars cut]"));
+    assert_eq!(
+        cut(left) + kept.chars().count() + cut(right),
+        line.chars().count()
+    );
+    // The same line as context of the first hit has no position to centre on; it keeps its start.
+    let context = direct["matches"][0]["after"][0]["text"].as_str().unwrap();
+    assert!(context.starts_with("中中") && context.chars().count() < 2_100);
+
+    let scripted = gw
+        .call_tool("h.grep", json!({ "pattern": "needle" }))
+        .unwrap();
+    assert_eq!(
+        scripted["matches"][1]["text"].as_str().unwrap().len(),
+        line.len()
+    );
 }
 
 #[test]
@@ -1452,6 +1508,77 @@ fn glob_star_respects_directory_boundaries_and_expands_multiple_braces() {
 }
 
 #[test]
+fn glob_patterns_may_start_with_dot_slash_or_the_workspace_path() {
+    let fx = TestFixture::new();
+    for rel in ["top.rs", "src/a.rs", "src/nested/b.rs", "tests/c.rs"] {
+        fx.seed_file(rel, b"pub fn ghit() {}\n");
+    }
+    let gw = ToolGateway::new(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures::default(),
+    );
+    let glob = |pat: &str| gw.glob(pat, GlobOptions::default()).map(|r| r.files);
+    let root = fx.workspace_root.display().to_string();
+
+    assert_eq!(
+        glob("./src/**/*.rs").unwrap(),
+        ["src/a.rs", "src/nested/b.rs"]
+    );
+    assert_eq!(glob(r".\src\*.rs").unwrap(), ["src/a.rs"]);
+    assert_eq!(glob(&format!("{root}/src/*.rs")).unwrap(), ["src/a.rs"]);
+    assert_eq!(
+        glob(&format!("{{{root}/src,./tests}}/*.rs")).unwrap(),
+        ["src/a.rs", "tests/c.rs"]
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        glob(&format!(r"{}\src\*.rs", root.to_ascii_uppercase())).unwrap(),
+        ["src/a.rs"]
+    );
+
+    // A bare name still matches in every directory; written from the root it means the root only.
+    assert_eq!(glob("*.rs").unwrap().len(), 4);
+    assert_eq!(glob("./*.rs").unwrap(), ["top.rs"]);
+    assert_eq!(glob(&format!("{root}/*.rs")).unwrap(), ["top.rs"]);
+
+    let hits = gw
+        .grep(
+            "ghit",
+            GrepOptions {
+                glob: Some("./src/*.rs".to_owned()),
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        hits.matches
+            .iter()
+            .map(|m| m.path.as_str())
+            .collect::<Vec<_>>(),
+        ["src/a.rs"]
+    );
+
+    // Patterns that can never match say so instead of reporting no files.
+    let outside = fx
+        .workspace_root
+        .with_file_name("elsewhere")
+        .display()
+        .to_string();
+    for pat in [
+        format!("{outside}/*.rs"),
+        "../elsewhere/*.rs".to_owned(),
+        "/src/*.rs".to_owned(),
+    ] {
+        let got = glob(&pat);
+        assert!(
+            matches!(got, Err(ToolsError::PathEscape { .. })),
+            "{pat}: {got:?}"
+        );
+    }
+}
+
+#[test]
 fn rollback_aggregates_multi_edits_per_file_and_survives_external_dir_replacement() {
     let fx = TestFixture::new();
     let v0 = b"pub fn ver() -> i32 { 0 }\n";
@@ -2170,6 +2297,73 @@ fn default_preflight_accepts_jsonc_and_bom_json_without_false_failure() {
 }
 
 #[test]
+fn js_without_a_package_type_is_parsed_not_passed_unread() {
+    let fx = TestFixture::new();
+    fx.seed_file("package.json", br#"{"name":"demo"}"#);
+    let runner = SystemSyntaxToolRunner::default();
+    let check = |rel: &str, source: &str| {
+        fx.seed_file(rel, source.as_bytes());
+        runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join(rel))
+    };
+    if check("a.js", "const ok = 1;\n") == SyntaxToolOutcome::Unavailable {
+        return;
+    }
+
+    let broken = "import x from './x.js';\nexport const y = ;\n";
+    let bad = check("a.js", broken);
+    assert!(
+        matches!(&bad, SyntaxToolOutcome::Failed { line: Some(2), message } if message.contains("Unexpected token ';'")),
+        "{bad:?}"
+    );
+    for source in [
+        "export const a = 1;\n<<<<<<< HEAD\n",
+        "const x = await f();\nexport { x\n",
+        "var sloppy = 010;\nfunction f( {\n",
+    ] {
+        let got = check("a.js", source);
+        assert!(
+            matches!(got, SyntaxToolOutcome::Failed { .. }),
+            "{source}: {got:?}"
+        );
+    }
+    for source in [
+        "import x from './missing.js';\nexport const y = x;\n",
+        "const x = await f();\nexport { x };\n",
+        "#!/usr/bin/env node\nvar sloppy = 010;\nif (sloppy) return;\n",
+        "const s = `\nexport const y = ;\n`;\nreturn s;\n",
+    ] {
+        assert_eq!(check("a.js", source), SyntaxToolOutcome::Passed, "{source}");
+    }
+    // Bundlers take these in .js too. Node cannot check them, which does not make them broken.
+    for source in [
+        "import React from 'react';\nexport const A = () => <b>x</b>;\n",
+        "// @flow\nimport type { T } from './t';\nexport const f = (x: T) => x;\n",
+        "import { dec } from './dec';\n@dec\nexport class A {}\n",
+    ] {
+        assert_eq!(
+            check("a.js", source),
+            SyntaxToolOutcome::Skipped,
+            "{source}"
+        );
+    }
+
+    // The nearest package.json decides, and a declared type leaves the file to Node.
+    fx.seed_file("package.json", br#"{"type":"module"}"#);
+    fx.seed_file("lib/package.json", br#"{"name":"lib"}"#);
+    for (rel, source) in [
+        ("a.js", broken),
+        ("a.js", "return 1;\n"),
+        ("lib/a.js", broken),
+    ] {
+        let got = check(rel, source);
+        assert!(
+            matches!(got, SyntaxToolOutcome::Failed { .. }),
+            "{rel}: {got:?}"
+        );
+    }
+}
+
+#[test]
 fn default_preflight_does_not_pass_a_batch_with_a_missing_input() {
     let fx = TestFixture::new();
     let mut gw = ToolGateway::new(
@@ -2781,6 +2975,120 @@ fn large_host_read_keeps_both_ends_and_full_digest() {
     assert_eq!(value["total_lines"], 3);
 }
 
+/// A clipped read still carries the file's real revision, so writing it back whole used to delete the middle.
+#[test]
+fn write_refuses_a_clipped_read_while_edits_and_full_reads_keep_working() {
+    let fx = TestFixture::new();
+    let text = (0..6000).map(|i| format!("line {i}\n")).collect::<String>();
+    fx.seed_file("big.txt", text.as_bytes());
+    let mut gw = ToolGateway::new(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures::balanced(),
+    );
+    gw.bootstrap_session().unwrap();
+    let clipped = gw
+        .call_tool("h.read", json!({ "path": "big.txt" }))
+        .unwrap();
+    assert_eq!(clipped["output_truncated"], true);
+    let rev = clipped["rev_short"].as_str().unwrap();
+    let body = clipped["content"]
+        .as_str()
+        .unwrap()
+        .replace("line 3\n", "changed 3\n");
+    for args in [
+        json!({ "path": "big.txt", "content": body, "expected_rev": rev }),
+        json!({ "path": "big.txt", "content": body, "force": true }),
+        json!({ "path": "big.txt", "content": body.replace('\n', "\r\n"), "expected_rev": rev }),
+        json!({ "path": "copy.txt", "content": body }),
+    ] {
+        let err = gw
+            .call_tool("h.write", args)
+            .map(|_| ())
+            .expect_err("a clipped read must not replace a file")
+            .to_string();
+        assert!(
+            err.contains("h.edit") && err.contains("force: true"),
+            "{err}"
+        );
+    }
+    assert_eq!(fx.read_disk("big.txt"), text.as_bytes());
+    assert!(!fx.workspace_root.join("copy.txt").exists());
+
+    // The same revision still anchors a local edit, and a complete read can be written back.
+    gw.call_tool(
+        "h.edit",
+        json!({ "path": "big.txt", "expected_rev": rev,
+        "edits": [{ "start": 4, "end": 4, "old_anchor": "line 3", "new_text": "changed 3" }] }),
+    )
+    .unwrap();
+    let full = gw
+        .call_tool("h.read", json!({ "path": "big.txt", "force": true }))
+        .unwrap();
+    let body = full["content"]
+        .as_str()
+        .unwrap()
+        .replace("line 5999\n", "last\n");
+    gw.call_tool(
+        "h.write",
+        json!({ "path": "big.txt", "content": body, "expected_rev": full["rev_short"] }),
+    )
+    .unwrap();
+    assert_eq!(
+        fx.read_disk("big.txt"),
+        text.replace("line 3\n", "changed 3\n")
+            .replace("line 5999\n", "last\n")
+            .as_bytes()
+    );
+}
+
+/// Shell output uses a generic marker: fine in a log, not in place of a file read through the shell.
+#[test]
+fn clipped_shell_output_may_be_saved_as_a_log_but_not_over_a_file_by_revision() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/app.rs", b"fn a() {}\nfn b() {}\nfn c() {}\n");
+    let mut gw = ToolGateway::new(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures::balanced(),
+    );
+    gw.bootstrap_session().unwrap();
+    let clipped = format!(
+        "fn a() {{}}{}fn c() {{}}\n",
+        harness_tools::output_limit::MARK
+    );
+    let rev = gw
+        .read("src/app.rs", ReadOptions::default())
+        .unwrap()
+        .rev_short;
+    let err = gw
+        .call_tool(
+            "h.write",
+            json!({ "path": "src/app.rs", "content": clipped, "expected_rev": rev }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("force: true"), "{err}");
+
+    // New log, overwritten log, and a log that already holds the marker all stay possible.
+    gw.call_tool("h.write", json!({ "path": "run.log", "content": clipped }))
+        .unwrap();
+    let rev = gw
+        .read("run.log", ReadOptions::default())
+        .unwrap()
+        .rev_short;
+    gw.call_tool(
+        "h.write",
+        json!({ "path": "run.log", "content": format!("again\n{clipped}"), "expected_rev": rev }),
+    )
+    .unwrap();
+    fx.seed_file("old.log", b"short\n");
+    gw.call_tool(
+        "h.write",
+        json!({ "path": "old.log", "content": clipped, "force": true }),
+    )
+    .unwrap();
+}
+
 #[test]
 fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
     let fx = TestFixture::new();
@@ -2940,6 +3248,128 @@ fn mixed_preflight_persists_independent_results_without_weakening_the_gate() {
         assert_eq!(store.get_file_change_status(&entry.change_id).unwrap(),
             Some(("applied".to_owned(), status.as_str().to_owned())));
     }
+}
+
+#[derive(Default)]
+struct ChecksSeen {
+    running: usize,
+    most_at_once: usize,
+    finished: Vec<String>,
+}
+
+/// Calls every file broken. `0.rs` only finishes once `first_waits_for` has, or after two seconds.
+struct BrokenFiles {
+    first_waits_for: &'static str,
+    seen: Mutex<ChecksSeen>,
+    changed: Condvar,
+}
+
+impl SyntaxToolRunner for BrokenFiles {
+    fn check_syntax(&self, _root: &Path, _ext: &str, file: &Path) -> SyntaxToolOutcome {
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut seen = self.seen.lock().unwrap();
+        seen.running += 1;
+        seen.most_at_once = seen.most_at_once.max(seen.running);
+        // The others stay just long enough to pile up.
+        let first = name == "0.rs";
+        let limit = Duration::from_millis(if first { 2000 } else { 30 });
+        let (mut seen, _) = self
+            .changed
+            .wait_timeout_while(seen, limit, |seen| {
+                !first
+                    || !seen
+                        .finished
+                        .iter()
+                        .any(|done| done == self.first_waits_for)
+            })
+            .unwrap();
+        seen.running -= 1;
+        seen.finished.push(name);
+        self.changed.notify_all();
+        SyntaxToolOutcome::Failed {
+            line: Some(1),
+            message: "broken".to_owned(),
+        }
+    }
+}
+
+fn check_broken_files(
+    count: usize,
+    first_waits_for: &'static str,
+    tier1_timeout: Duration,
+) -> (usize, Vec<String>, Vec<PreflightStatus>, bool) {
+    let fx = TestFixture::new();
+    let runner = Arc::new(BrokenFiles {
+        first_waits_for,
+        seen: Default::default(),
+        changed: Condvar::new(),
+    });
+    let features = HarnessFeatures {
+        enable_silent_preflight: true,
+        ..Default::default()
+    };
+    let checker = SyntaxPreflightChecker::with_runner(runner.clone());
+    let mut gw = ToolGateway::with_checker(
+        &fx.workspace_root,
+        fx.open_store(),
+        features,
+        Arc::new(checker),
+    );
+    gw.begin_batch(BatchOptions {
+        tier1_timeout,
+        ..Default::default()
+    })
+    .unwrap();
+    for index in 0..count {
+        gw.write(
+            &format!("{index}.rs"),
+            "pub fn f() {\n",
+            WriteOptions::default(),
+        )
+        .unwrap();
+    }
+    let report = gw.commit_batch().unwrap();
+    let most_at_once = runner.seen.lock().unwrap().most_at_once;
+    let reported = report
+        .diagnostics
+        .iter()
+        .filter_map(|found| found.path.clone())
+        .collect();
+    let statuses = gw
+        .journal()
+        .entries()
+        .iter()
+        .map(|entry| entry.preflight_status)
+        .collect();
+    (most_at_once, reported, statuses, report.squash_allowed)
+}
+
+#[test]
+fn preflight_checks_a_few_files_at_once_and_reports_them_in_order() {
+    let (most_at_once, reported, statuses, squash_allowed) =
+        check_broken_files(8, "1.rs", Duration::from_secs(20));
+    assert!(
+        (2..=4).contains(&most_at_once),
+        "{most_at_once} checks ran at once"
+    );
+    assert_eq!(
+        reported,
+        (0..8)
+            .map(|index| format!("{index}.rs"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(statuses, [PreflightStatus::Failed; 8]);
+    assert!(!squash_allowed);
+}
+
+#[test]
+fn preflight_that_times_out_on_one_file_still_reports_the_others() {
+    let (_, reported, statuses, squash_allowed) =
+        check_broken_files(4, "nothing", Duration::from_secs(1));
+    assert_eq!(reported, ["1.rs", "2.rs", "3.rs"]);
+    let failed = PreflightStatus::Failed;
+    assert_eq!(statuses, [PreflightStatus::Skipped, failed, failed, failed]);
+    assert!(!squash_allowed);
 }
 
 #[test]

@@ -2,6 +2,8 @@
 use std::collections::VecDeque;
 
 pub const MARK: &str = "\n[output truncated: middle omitted]\n";
+/// Only a clipped h.read leaves this one, so h.write can tell a file with a hole from shortened shell output.
+pub const READ_MARK: &str = "\n[h.read omitted the middle of this file]\n";
 pub const MODEL_CHARS: usize = 16_000;
 
 pub fn bounds(text: &str, cap: usize) -> (usize, usize) {
@@ -12,9 +14,13 @@ pub fn bounds(text: &str, cap: usize) -> (usize, usize) {
 }
 
 pub fn clip(text: &str, cap: usize) -> String {
+    clip_with(text, cap, MARK)
+}
+
+pub fn clip_with(text: &str, cap: usize, mark: &str) -> String {
     if text.len() <= cap || text.chars().nth(cap).is_none() { return text.to_owned(); }
-    let (left, right) = bounds(text, cap.saturating_sub(MARK.len()));
-    format!("{}{MARK}{}", &text[..left], &text[right..])
+    let (left, right) = bounds(text, cap.saturating_sub(mark.len()));
+    format!("{}{mark}{}", &text[..left], &text[right..])
 }
 
 /// Limit a serialized response without breaking JSON, preserving the status and
