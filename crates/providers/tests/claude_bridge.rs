@@ -1238,6 +1238,40 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
     }
 }
 
+#[tokio::test]
+async fn an_api_error_reported_by_the_cli_is_a_warning_and_not_part_of_the_answer() {
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
+        if req["op"] == "initialize" {
+            regression_init(req, emit);
+        } else if req["op"] == "send_turn" {
+            regression_ack(req, emit);
+            emit(json!({"type":"event","event":"stream_message","data":{
+                "type":"assistant","uuid":"cut","parent_tool_use_id":null,"error":"server_error",
+                "message":{"id":"cut","model":"<synthetic>","content":[
+                    {"type":"text","text":"API Error: Connection closed mid-response."}]}
+            }}));
+            regression_complete(emit, "after-cut");
+        }
+    })));
+    let bridge = ClaudeBridge::with_runner(regression_config(), runner);
+    let stream = bridge.run_turn_with_options(
+        "synthetic-error", "run", "haiku", ".", vec![], "go",
+        ClaudeTurnOptions::default(), CancellationToken::new(),
+    ).await.unwrap();
+    let items = regression_drain(stream).await;
+    let answer: String = items.iter().filter_map(|item| match item {
+        Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(answer, "done");
+    let warnings: Vec<_> = items.iter().filter_map(|item| match item {
+        Ok(BackendEvent::Warning { message }) => Some(message.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(warnings, ["[CLAUDE_API_ERROR] API Error: Connection closed mid-response."]);
+    assert!(items.iter().all(Result::is_ok), "a recovered request must not fail the turn");
+}
+
 #[test]
 fn window_metering_replaces_snapshots_and_preserves_rejected_candidate() {
     use harness_providers::ClaudeStreamParser;

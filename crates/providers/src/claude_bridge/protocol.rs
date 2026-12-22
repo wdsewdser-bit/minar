@@ -524,6 +524,11 @@ impl ClaudeStreamParser {
                                     if snapshots.get(&index).is_some_and(|prior|prior==text){continue;}
                                     let previous=snapshots.insert(index,text.to_owned());
                                     if previous.as_deref().is_some_and(|prior|prior.starts_with(text)){continue;}
+                                    // CLI 代写的接口报错不是模型的回答，只当提示发出 / An API error the CLI writes in the model's place is a notice, not part of the answer.
+                                    if message["model"] == "<synthetic>" && v["error"].is_string() {
+                                        out.push(Ok(BackendEvent::Warning { message: format!("[CLAUDE_API_ERROR] {text}") }));
+                                        continue;
+                                    }
                                     let streamed=self.streamed_text.get(&native_id).or_else(||if message["id"].is_null(){self.streamed_text.get(&self.stream_message_id)}else{None});
                                     let emitted=streamed.into_iter().flat_map(|blocks|blocks.values()).map(String::as_str).chain(previous.as_deref()).filter(|prior|text.starts_with(*prior)).map(str::len).max().unwrap_or(0);
                                     let text=&text[emitted..];
