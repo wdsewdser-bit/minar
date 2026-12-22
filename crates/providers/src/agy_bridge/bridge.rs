@@ -883,6 +883,7 @@ impl AgyBridge {
                     kill_and_remove_resident(&resident_sessions, &session_id);
                 }
 
+                #[allow(clippy::while_immutable_condition)] // a guard; the body leaves with break
                 while run_print_loop {
                     let args = match build_turn_argv(
                         &model_id,
