@@ -266,7 +266,7 @@ pub async fn validate_model(
         });
     if !supports {
         return Err(Error::rpc(
-            -32007,
+            -32019,
             "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED",
         ));
     }

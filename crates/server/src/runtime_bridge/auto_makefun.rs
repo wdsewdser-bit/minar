@@ -363,7 +363,7 @@ impl RuntimeService {
         };
         resolve().map_err(|reason| {
             self.makefun_failure(&reason);
-            Error::rpc(-32007, "MAKEFUN_UNSUPPORTED_ROUTE")
+            Error::rpc(-32019, "MAKEFUN_UNSUPPORTED_ROUTE")
         })
     }
 

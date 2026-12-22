@@ -266,7 +266,7 @@ impl Companion {
             return Err(Error::rpc(-32006, "COMPANION_BUSY"));
         }
         if state.fresh_capability(&config) != Some(true) {
-            return Err(Error::rpc(-32007, "VERIFY_COMPANION_FIRST"));
+            return Err(Error::rpc(-32019, "VERIFY_COMPANION_FIRST"));
         }
         let cancel = CancellationToken::new();
         state.run = Some(Run {

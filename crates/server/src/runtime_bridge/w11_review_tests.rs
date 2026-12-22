@@ -897,7 +897,7 @@ async fn restricted_always_rule_is_rejected_without_resolving_or_broadening() {
                 ),
             )
             .unwrap_err();
-        assert_eq!(err.code, -32007);
+        assert_eq!(err.code, -32019);
         assert!(!f.service.permissions.has_always_rule(&sid, "write"));
         assert!(matches!(
             rx.try_recv(),

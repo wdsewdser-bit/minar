@@ -1749,7 +1749,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
         }),
     )
     .await;
-    assert_eq!(upd_unsup["error"]["code"], json!(-32007));
+    assert_eq!(upd_unsup["error"]["code"], json!(-32019));
 
     let (upd_ok, _) = rpc_call(
         &mut ws,

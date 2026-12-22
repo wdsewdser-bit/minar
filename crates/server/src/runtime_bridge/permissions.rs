@@ -16,7 +16,7 @@ impl RuleScope {
         let obj = rule.as_object().ok_or_else(Error::invalid)?;
         // Other restriction kinds (resources, expiry, ...) stay unsupported: never silently broaden them.
         if obj.keys().any(|k| k != "directory" && k != "command_prefix") {
-            return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED: restricted permission rules other than directory / command_prefix"));
+            return Err(Error::rpc(-32019, "PERMISSION_RULE_UNSUPPORTED: only directory / command_prefix can restrict a rule"));
         }
         let get = |key: &str| match obj.get(key) {
             None | Some(Value::Null) => Ok(String::new()),

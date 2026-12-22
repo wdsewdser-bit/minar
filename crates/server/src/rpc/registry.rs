@@ -231,3 +231,34 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
         None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn misuses(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                misuses(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, call) in text.match_indices("rpc(") {
+                    let Some(message) = text[at + call.len()..].trim_start().strip_prefix("-32007,") else { continue };
+                    if !message.trim_start().starts_with("\"CAPABILITY_UNSUPPORTED\")") {
+                        found.push(format!("{}: {}", path.display(), message.trim_start().lines().next().unwrap_or_default()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 客户端收到 -32007 会把整个方法标成不支持，所以只有没装配的方法能用它；业务错误用 -32019。
+    // Clients disable the whole method on -32007: only an unwired method may return it.
+    #[test]
+    fn business_errors_never_reuse_the_unsupported_code() {
+        let mut found = Vec::new();
+        misuses(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        assert!(found.is_empty(), "use -32019 for business errors: {found:#?}");
+    }
+}

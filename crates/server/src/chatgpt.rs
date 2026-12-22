@@ -136,16 +136,16 @@ impl RuntimeService {
         }
         .map_err(|e| match e {
             harness_providers::chatgpt::AuthError::KeyringUnavailable => {
-                Error::rpc(-32007, "CHATGPT_KEYRING_UNAVAILABLE")
+                Error::rpc(-32019, "CHATGPT_KEYRING_UNAVAILABLE")
             }
             harness_providers::chatgpt::AuthError::InvalidConfig => {
                 Error::rpc(-32602, "CHATGPT_CALLBACK_PORT_BUSY_USE_DEVICE_LOGIN")
             }
             harness_providers::chatgpt::AuthError::InvalidTokens => {
-                Error::rpc(-32007, "CHATGPT_INVALID_CREDENTIALS")
+                Error::rpc(-32019, "CHATGPT_INVALID_CREDENTIALS")
             }
             harness_providers::chatgpt::AuthError::AccountNotFound => Error::rpc(-32602, "CHATGPT_ACCOUNT_NOT_FOUND"),
-            _ => Error::rpc(-32007, "CHATGPT_LOGIN_FAILED"),
+            _ => Error::rpc(-32019, "CHATGPT_LOGIN_FAILED"),
         })?;
         if method == "chatgpt.import"
             || method == "chatgpt.logout"

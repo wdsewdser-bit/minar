@@ -63,8 +63,8 @@ impl RuntimeService {
             AgyAccountError::AccountNotFound => Error::rpc(-32602, "AGY_ACCOUNT_NOT_FOUND"),
             AgyAccountError::InvalidArgument(_) => Error::rpc(-32602, "INVALID_PARAMS"),
             AgyAccountError::NoPendingManualLogin => Error::rpc(-32602, "AGY_NO_PENDING_MANUAL_LOGIN"),
-            AgyAccountError::LoginFailed(_) => Error::rpc(-32007, "AGY_LOGIN_FAILED"),
-            AgyAccountError::Storage(_) => Error::rpc(-32007, "AGY_STORAGE_ERROR"),
+            AgyAccountError::LoginFailed(_) => Error::rpc(-32019, "AGY_LOGIN_FAILED"),
+            AgyAccountError::Storage(_) => Error::rpc(-32019, "AGY_STORAGE_ERROR"),
         })
     }
 }

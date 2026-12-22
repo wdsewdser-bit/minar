@@ -556,7 +556,7 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .unwrap_or("summary");
         if include != "summary" && include != "timeline" && include != "tower" {
-            return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
+            return Err(Error::invalid());
         }
         let limit = params
             .get("limit")

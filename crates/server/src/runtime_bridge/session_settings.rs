@@ -320,7 +320,7 @@ impl RuntimeService {
 
         for target in std::iter::once(&primary).chain(fallback.iter()) {
             if target.default_thinking == ThinkingLevel::Persistent {
-                return Err(Error::rpc(-32007, "PERSISTENT_IS_SESSION_ONLY"));
+                return Err(Error::rpc(-32019, "PERSISTENT_IS_SESSION_ONLY"));
             }
             if self.registry.provider_deleted(target.provider_id.as_str()) {
                 return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
@@ -829,8 +829,8 @@ impl RuntimeService {
         };
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
 
-        // 检查未装配字段：凡不支持的字段直接返回 -32007，不伪造 session.changed
-        // Reject unimplemented patch keys with -32007 instead of emitting a fake session.changed event.
+        // 检查未装配字段：凡不支持的字段直接拒绝，不伪造 session.changed；-32007 只留给没有装配的方法
+        // Reject unimplemented patch keys instead of emitting a fake session.changed event; -32007 is only for unwired methods.
         for key in patch_obj.keys() {
             if !matches!(
                 key.as_str(),
@@ -845,7 +845,7 @@ impl RuntimeService {
                     | "ultra"
                     | session_constraint::KEY
             ) {
-                return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
+                return Err(Error::rpc(-32019, "PATCH_FIELD_UNSUPPORTED"));
             }
         }
 
