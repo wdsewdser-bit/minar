@@ -233,6 +233,7 @@ export class HarnessRpcClient {
           .then((res) => {
             if(this.ws!==ws)return;
             this.initResult = res;
+            this.unsupportedMethods.clear();
             this.reconnectAttempts = 0;
             this.opts.onStatusChange?.("connected");
             this.opts.onInitialized?.(res);

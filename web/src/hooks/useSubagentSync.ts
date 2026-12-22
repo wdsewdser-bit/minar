@@ -57,7 +57,7 @@ export function useSubagentSync(opts: {
         return next;
       });
     } catch (error) {
-      if (error instanceof RpcError && (error.code === -32601 || error.code === -32007)) return;
+      if (error instanceof RpcError && error.isCapabilityUnsupported) return;
       setSubagentListErrors((prev) => ({
         ...prev,
         [sessionId]: error instanceof Error ? error.message : String(error),

@@ -690,6 +690,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           logEpoch: action.logEpoch,
           device: action.device,
           advertisedMethods: action.advertisedMethods,
+          // 重连后服务端可能已换版本，之前的“不支持”标记作废 / The server may have changed, so drop earlier marks.
+          unsupportedMethods: {},
           lastError: null,
         },
       };
