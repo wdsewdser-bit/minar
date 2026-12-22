@@ -14,7 +14,6 @@ impl Browser {
         &self,
         owner: u64,
         root: Option<&Path>,
-        allowed_local: &HashSet<(String, u16)>,
     ) {
         let mut e = self.cdp.events.lock().unwrap();
         for p in self.pages.values().filter(|p| p.owner == owner) {
@@ -22,11 +21,6 @@ impl Browser {
                 e.roots.insert(p.sid.clone(), root.to_path_buf());
             } else {
                 e.roots.remove(&p.sid);
-            }
-            if !allowed_local.is_empty() {
-                e.local_allowed.insert(p.sid.clone(), allowed_local.clone());
-            } else {
-                e.local_allowed.remove(&p.sid);
             }
         }
     }
@@ -58,7 +52,6 @@ impl Browser {
         id: String,
         allowed: &HashSet<String>,
         root: Option<&Path>,
-        allowed_local: &HashSet<(String, u16)>,
     ) -> Result<()> {
         let sid = loop {
             let notified = self.cdp.notify.notified();
@@ -88,11 +81,6 @@ impl Browser {
             } else {
                 e.roots.remove(&sid);
             }
-            if !allowed_local.is_empty() {
-                e.local_allowed.insert(sid.clone(), allowed_local.clone());
-            } else {
-                e.local_allowed.remove(&sid);
-            }
         }
         self.pages.insert(
             id,
@@ -111,7 +99,6 @@ impl Browser {
         owner: u64,
         allowed: &HashSet<String>,
         root: Option<&Path>,
-        allowed_local: &HashSet<(String, u16)>,
     ) -> Result<Vec<String>> {
         let targets = self.cdp.call(None, "Target.getTargets", json!({})).await?;
         let mut found = Vec::new();
@@ -125,7 +112,7 @@ impl Browser {
                 && self.pages.get(opener).is_some_and(|p| p.owner == owner)
             {
                 // New targets are attached and tracked; navigation to a new domain requires open().
-                self.attach(owner, id.into(), allowed, root, allowed_local).await?;
+                self.attach(owner, id.into(), allowed, root).await?;
                 found.push(id.to_owned());
             }
         }
@@ -389,7 +376,6 @@ impl Browser {
         s: &Value,
         allowed: &HashSet<String>,
         root: Option<&Path>,
-        allowed_local: &HashSet<(String, u16)>,
         store: Option<&Store>,
         images: &std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>,
     ) -> Result<Value> {
@@ -411,7 +397,7 @@ impl Browser {
                             .is_some_and(|id| self.pages.contains_key(id))
                     })
                     .filter_map(|t| t["url"].as_str().map(str::to_owned))
-                    .filter(|u| valid_url_with_policy(u, root, Some(allowed_local)).is_ok())
+                    .filter(|u| valid_url_with_policy(u, root, true).is_ok())
                     .collect();
                 self.shutdown().await;
                 if !self.process.terminate() {
@@ -438,7 +424,7 @@ impl Browser {
                         .to_owned();
                     tokio::time::timeout(
                         Duration::from_secs(2),
-                        self.attach(owner, id.clone(), allowed, root, allowed_local),
+                        self.attach(owner, id.clone(), allowed, root),
                     )
                     .await
                     .map_err(|_| "show_window attach phase timed out")??;
@@ -463,7 +449,7 @@ impl Browser {
                 .call(None, "Target.createTarget", json!({"url":"about:blank"}))
                 .await?;
             let id = t["targetId"].as_str().ok_or("No target id")?.to_owned();
-            self.attach(owner, id.clone(), allowed, root, allowed_local).await?;
+            self.attach(owner, id.clone(), allowed, root).await?;
             self.active.insert(owner, id.clone());
             id
         } else if let Some(id) = s["tab"].as_str() {
@@ -492,16 +478,11 @@ impl Browser {
             } else {
                 e.roots.remove(&sid);
             }
-            if !allowed_local.is_empty() {
-                e.local_allowed.insert(sid.clone(), allowed_local.clone());
-            } else {
-                e.local_allowed.remove(&sid);
-            }
         }
         let result = match action {
             "open" => {
                 let url = str_arg(s, "url")?;
-                valid_url_with_policy(url, root, Some(allowed_local))?;
+                valid_url_with_policy(url, root, true)?;
                 if super::domain(url).is_some_and(|d| !allowed.contains(&d)) {
                     return Err("Domain not approved".into());
                 }
@@ -637,7 +618,7 @@ impl Browser {
             }
             _ => return Err(format!("Unknown browser action: {action}")),
         };
-        let popups = self.popups(owner, allowed, root, allowed_local).await?;
+        let popups = self.popups(owner, allowed, root).await?;
         Ok(json!({"tab":id,"data":result,"new_tabs":popups}))
     }
     async fn screenshot(&self, id: &str, s: &Value, store: Option<&Store>, images:&std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>) -> Result<Value> {
@@ -820,9 +801,8 @@ mod tests {
 
         let inside_url = url::Url::from_file_path(&inside_file).unwrap().to_string();
         let outside_url = url::Url::from_file_path(&outside_file).unwrap().to_string();
-        let empty = HashSet::new();
-        assert!(valid_url_with_policy(&inside_url, Some(ws.path()), Some(&empty)).is_ok());
-        assert!(valid_url_with_policy(&outside_url, Some(ws.path()), Some(&empty)).is_err());
-        assert!(valid_url_with_policy(&inside_url, None, Some(&empty)).is_err());
+        assert!(valid_url_with_policy(&inside_url, Some(ws.path()), true).is_ok());
+        assert!(valid_url_with_policy(&outside_url, Some(ws.path()), true).is_err());
+        assert!(valid_url_with_policy(&inside_url, None, true).is_err());
     }
 }

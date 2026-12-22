@@ -53,12 +53,14 @@ pub fn valid_url(url: &str) -> Result<()> {
 /// Blocks loopback, RFC1918 private, link-local, unique-local, unspecified, IPv4-mapped IPv6,
 /// and cloud metadata SSRF targets.
 pub fn valid_url_in(url: &str, root: Option<&std::path::Path>) -> Result<()> {
-    valid_url_with_policy(url, root, None)
+    valid_url_with_policy(url, root, false)
 }
+/// With `loopback`, pages on this machine pass as well. The caller must then check that the user
+/// approved their `domain()`, which includes the port.
 pub(super) fn valid_url_with_policy(
     url: &str,
     root: Option<&std::path::Path>,
-    allowed_local: Option<&HashSet<(String, u16)>>,
+    loopback: bool,
 ) -> Result<()> {
     if url == "about:blank" {
         return Ok(());
@@ -77,18 +79,19 @@ pub(super) fn valid_url_with_policy(
         );
     }
     let host = u.host().expect("checked host above");
-    if is_ssrf_host(&host) {
+    if is_ssrf_host(&host) && !(loopback && is_loopback_host(&host)) {
         let host_str = u.host_str().unwrap_or("").to_ascii_lowercase();
-        let port = u.port_or_known_default().unwrap_or(0);
-        let explicitly_allowed = is_loopback_host(&host)
-            && allowed_local.is_some_and(|set| set.contains(&(host_str.clone(), port)));
-        if !explicitly_allowed {
-            return Err(format!(
-                "Blocked private, loopback, or metadata URL host: {host_str}"
-            ));
-        }
+        return Err(format!(
+            "Blocked private, loopback, or metadata URL host: {host_str}"
+        ));
     }
     Ok(())
+}
+fn is_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_ssrf_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_ssrf_ipv6(v6),
+    }
 }
 fn is_ssrf_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
@@ -103,6 +106,13 @@ fn is_ssrf_ipv4(ip: std::net::Ipv4Addr) -> bool {
 }
 fn is_ssrf_ipv6(ip: std::net::Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
+    // NAT64 and 6to4 addresses contain the IPv4 address they lead to.
+    let inner = match ip.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => {
+            Some(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
+        _ => None,
+    };
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -110,6 +120,7 @@ fn is_ssrf_ipv6(ip: std::net::Ipv6Addr) -> bool {
         || (seg0 & 0xfe00) == 0xfc00
         || ip.to_ipv4_mapped().is_some()
         || ip.to_ipv4().is_some_and(is_ssrf_ipv4)
+        || inner.is_some_and(is_ssrf_ipv4)
 }
 fn is_loopback_host(host: &url::Host<&str>) -> bool {
     match host {
@@ -141,10 +152,7 @@ fn is_ssrf_host(host: &url::Host<&str>) -> bool {
                 return true;
             }
             if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-                return match ip {
-                    std::net::IpAddr::V4(v4) => is_ssrf_ipv4(v4),
-                    std::net::IpAddr::V6(v6) => is_ssrf_ipv6(v6),
-                };
+                return is_ssrf_ip(ip);
             }
             false
         }
@@ -165,23 +173,29 @@ fn check_file_url(u: &url::Url, root: Option<&std::path::Path>) -> Result<()> {
     }
     Ok(())
 }
+/// What the user approves for `url`: its host, and on this machine also the port, as in
+/// `localhost:5173`. One dev server says nothing about the other services running here.
 pub fn domain(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
     if u.scheme() == "file" {
         return None;
     }
-    u.host_str().map(|s| s.to_ascii_lowercase())
+    let host = u.host_str()?.to_ascii_lowercase();
+    if u.host().is_some_and(|h| is_loopback_host(&h)) {
+        return Some(format!("{host}:{}", u.port_or_known_default().unwrap_or(0)));
+    }
+    Some(host)
 }
 pub fn requested_domains(args: &Value) -> Result<Vec<String>> {
     requested_domains_in(args, None)
 }
 pub fn requested_domains_in(args: &Value, root: Option<&std::path::Path>) -> Result<Vec<String>> {
-    requested_domains_with_policy(args, root, None)
+    requested_domains_with_policy(args, root, false)
 }
 fn requested_domains_with_policy(
     args: &Value,
     root: Option<&std::path::Path>,
-    allowed_local: Option<&HashSet<(String, u16)>>,
+    loopback: bool,
 ) -> Result<Vec<String>> {
     let steps = args["steps"]
         .as_array()
@@ -193,7 +207,7 @@ fn requested_domains_with_policy(
     for s in steps {
         if s["action"] == "open" {
             let u = s["url"].as_str().ok_or("open requires url")?;
-            valid_url_with_policy(u, root, allowed_local)?;
+            valid_url_with_policy(u, root, loopback)?;
             if let Some(d) = domain(u) {
                 if !domains.contains(&d) {
                     domains.push(d);
@@ -244,7 +258,6 @@ struct Request {
     session: u64,
     steps: Vec<Value>,
     allowed: HashSet<String>,
-    allowed_local: HashSet<(String, u16)>,
     store: Option<Store>,
     deadline: Instant,
     cancel: CancelToken,
@@ -270,7 +283,6 @@ impl Drop for Lease {
             session: self.id,
             steps: vec![],
             allowed: HashSet::new(),
-            allowed_local: HashSet::new(),
             store: None,
             deadline: Instant::now() + BATCH_BUDGET,
             cancel: CancelToken::new(),
@@ -286,7 +298,6 @@ pub struct BrowserSession {
     lease: Arc<Lease>,
     enabled: bool,
     approved: Arc<std::sync::Mutex<HashSet<String>>>,
-    allowed_local: Arc<std::sync::Mutex<HashSet<(String, u16)>>>,
     root: Option<PathBuf>,
 }
 impl BrowserService {
@@ -393,7 +404,7 @@ impl BrowserService {
                         continue;
                     }
                     if let Some(b) = browser.as_mut() {
-                        b.set_session_context(r.session, r.root.as_deref(), &r.allowed_local);
+                        b.set_session_context(r.session, r.root.as_deref());
                         for (index,step) in r.steps.iter().enumerate() {
                             if r.cancel.is_cancelled() {
                                 if completed.is_empty() {
@@ -408,7 +419,7 @@ impl BrowserService {
                             let ms = step["timeout_ms"].as_u64().unwrap_or(cap).clamp(1,cap);
                             let budget = remaining.min(Duration::from_millis(ms));
                             if budget.is_zero() { error=Some("Batch timeout; completed steps retained".into()); break; }
-                            let action = b.step(r.session,step,&r.allowed,r.root.as_deref(),&r.allowed_local,r.store.as_ref(),&r.images);
+                            let action = b.step(r.session,step,&r.allowed,r.root.as_deref(),r.store.as_ref(),&r.images);
                             let cancelled = async {
                                 let notified = cancel_notify.notified();
                                 tokio::pin!(notified);
@@ -460,7 +471,6 @@ impl BrowserService {
                 session: 0,
                 steps: vec![],
                 allowed: HashSet::new(),
-                allowed_local: HashSet::new(),
                 store: None,
                 deadline: Instant::now() + BATCH_BUDGET,
                 cancel: CancelToken::new(),
@@ -499,7 +509,7 @@ impl BrowserService {
             owner.lease = Arc::downgrade(&lease);
             lease
         });
-        BrowserSession {lease, enabled, approved:owner.approved.clone(), allowed_local: Default::default(), root:None}
+        BrowserSession {lease, enabled, approved:owner.approved.clone(), root:None}
     }
     /// Call after closing browser tool admission. Queued work settles before the snapshot.
     pub fn detach_for_hot(&self) -> Result<BrowserHandoff> {
@@ -527,7 +537,6 @@ impl BrowserService {
             }),
             enabled,
             approved: Default::default(),
-            allowed_local: Default::default(),
             root: None,
         }
     }
@@ -541,30 +550,12 @@ impl BrowserSession {
         self.root = root.and_then(|r| std::fs::canonicalize(r).ok());
         self
     }
-    /// Explicitly allow a specific loopback test fixture origin (e.g. `http://127.0.0.1:PORT`).
-    /// Never permits RFC1918 private networks or cloud metadata targets.
-    pub fn with_allowed_local_origin(self, origin_url: &str) -> Self {
-        if let Ok(u) = url::Url::parse(origin_url) {
-            if matches!(u.scheme(), "http" | "https")
-                && u.host().is_some_and(|h| is_loopback_host(&h))
-            {
-                if let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) {
-                    self.allowed_local
-                        .lock()
-                        .unwrap()
-                        .insert((host.to_ascii_lowercase(), port));
-                }
-            }
-        }
-        self
-    }
     pub fn enabled(&self) -> bool {
         self.enabled
     }
     pub fn unapproved(&self, args: &Value) -> Result<Vec<String>> {
         let approved = self.approved.lock().unwrap();
-        let local = self.allowed_local.lock().unwrap();
-        Ok(requested_domains_with_policy(args, self.root.as_deref(), Some(&local))?
+        Ok(requested_domains_with_policy(args, self.root.as_deref(), true)?
             .into_iter()
             .filter(|d| !approved.contains(d))
             .collect())
@@ -591,8 +582,7 @@ impl BrowserSession {
                 "browser disabled for this session".into(),
             ));
         }
-        let local_allowed = self.allowed_local.lock().unwrap().clone();
-        requested_domains_with_policy(&args, self.root.as_deref(), Some(&local_allowed))
+        requested_domains_with_policy(&args, self.root.as_deref(), true)
             .map_err(ToolsError::InvalidArgument)?;
         let cancel = cancel.unwrap_or_default();
         if cancel.is_cancelled() {
@@ -613,7 +603,6 @@ impl BrowserSession {
                 session: self.lease.id,
                 steps: args["steps"].as_array().unwrap().clone(),
                 allowed: self.approved.lock().unwrap().clone(),
-                allowed_local: local_allowed,
                 store,
                 deadline: Instant::now() + BATCH_BUDGET,
                 cancel: cancel.clone(),
@@ -739,7 +728,6 @@ impl Browser {
             if let Some(page) = self.pages.remove(&id) {
                 let mut e = self.cdp.events.lock().unwrap();
                 e.roots.remove(&page.sid);
-                e.local_allowed.remove(&page.sid);
             }
             let _ = self
                 .cdp

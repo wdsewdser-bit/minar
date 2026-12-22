@@ -1,9 +1,10 @@
 //! Bounded CDP transport. One reader task handles unsolicited events even while idle.
-use super::{domain, valid_url_with_policy, Result};
+use super::{domain, is_loopback_host, is_ssrf_ip, valid_url_with_policy, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -23,7 +24,6 @@ pub struct Events {
     pub attached: HashMap<String, (String, String, AttachState)>, // target -> (session, opener, state)
     pub allowed: HashMap<String, HashSet<String>>,
     pub roots: HashMap<String, PathBuf>,
-    pub local_allowed: HashMap<String, HashSet<(String, u16)>>,
     pub closed: bool,
     pub notices: VecDeque<Value>,
     pub console: HashMap<String, VecDeque<Value>>,
@@ -51,6 +51,41 @@ fn push(q: &mut VecDeque<Value>, v: Value) {
         q.pop_front();
     }
     q.push_back(v);
+}
+fn proceed(request: &Value) -> (&'static str, Value) {
+    ("Fetch.continueRequest", json!({"requestId":request}))
+}
+fn block(e: &mut Events, sid: &str, url: &str, request: &Value, reason: &str) -> (&'static str, Value) {
+    push(&mut e.notices, json!({"session":sid,"blocked_url":url,"reason":reason}));
+    ("Fetch.failRequest", json!({"requestId":request,"errorReason":"BlockedByClient"}))
+}
+/// The host of `url`, if it is a name whose address is not known yet.
+fn lookup_name(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host()?;
+    match &host {
+        url::Host::Domain(name) if !is_loopback_host(&host) => Some((*name).to_owned()),
+        _ => None,
+    }
+}
+/// An address behind `name` that a URL could not use directly. Asked again for every request,
+/// because a name can move to a private address after its page has loaded (DNS rebinding). The
+/// browser still does its own lookup, so a DNS server that answers the two differently gets
+/// through. No answer is no objection: the browser may use a proxy, and otherwise cannot
+/// connect either.
+async fn private_address(name: &str) -> Option<IpAddr> {
+    let found = tokio::time::timeout(Duration::from_secs(1), lookup(name)).await.ok()?.ok()?;
+    found.into_iter().find(|ip| is_ssrf_ip(*ip))
+}
+#[cfg(not(test))]
+async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
+    Ok(tokio::net::lookup_host((name, 0)).await?.map(|a| a.ip()).collect())
+}
+/// Unit tests stay off the network.
+#[cfg(test)]
+async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
+    let public = [93, 184, 215, 14].into();
+    Ok(if name == "private.test" { vec![public, [10, 0, 0, 5].into()] } else { vec![public] })
 }
 impl Cdp {
     pub async fn connect(
@@ -126,14 +161,6 @@ impl Cdp {
                                 if let Some(root) = inherited_root {
                                     e.roots.insert(session.clone(), root);
                                 }
-                                let inherited_local = e
-                                    .attached
-                                    .get(&opener)
-                                    .and_then(|(s, _, _)| e.local_allowed.get(s))
-                                    .cloned();
-                                if let Some(local) = inherited_local {
-                                    e.local_allowed.insert(session.clone(), local);
-                                }
                                 e.attached.insert(target.clone(),(session.clone(),opener,AttachState::Pending));
                             }
                             let tx=callback_tx.clone();
@@ -174,7 +201,6 @@ impl Cdp {
                                     if let Some(s)=p["sessionId"].as_str(){
                                         e.allowed.remove(s);
                                         e.roots.remove(s);
-                                        e.local_allowed.remove(s);
                                         e.epochs.remove(s);
                                         e.console.remove(s);
                                         e.network.remove(s);
@@ -191,12 +217,27 @@ impl Cdp {
                                 "Fetch.requestPaused" => {
                                     let u = p["request"]["url"].as_str().unwrap_or("");
                                     let session_root = e.roots.get(&sid).map(|r| r.as_path());
-                                    let session_local = e.local_allowed.get(&sid);
                                     // Enforce URL validity (SSRF/scheme/workspace-file confinement) and domain allowlist on ALL resource types.
-                                    let allowed = valid_url_with_policy(u, session_root, session_local).is_ok()
+                                    let allowed = valid_url_with_policy(u, session_root, true).is_ok()
                                         && domain(u).is_none_or(|d| e.allowed.get(&sid).is_some_and(|a| a.contains(&d)));
-                                    automatic = Some(if allowed { ("Fetch.continueRequest",json!({"requestId":p["requestId"]})) }
-                                        else { push(&mut e.notices,json!({"session":sid,"blocked_url":u,"reason":"Open this domain explicitly for approval; only http(s)/about:blank allowed"})); ("Fetch.failRequest",json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"})) });
+                                    let request = p["requestId"].clone();
+                                    if !allowed {
+                                        automatic = Some(block(&mut e, &sid, u, &request, "Open this domain explicitly for approval; only http(s)/about:blank allowed"));
+                                    } else if let Some(name) = lookup_name(u) {
+                                        // Other events must not wait for the lookup.
+                                        let (tx, state, sid, url) = (callback_tx.clone(), shared.clone(), sid.clone(), u.to_owned());
+                                        tokio::spawn(async move {
+                                            let (method, params) = match private_address(&name).await {
+                                                Some(ip) => block(&mut state.lock().unwrap(), &sid, &url, &request,
+                                                    &format!("{name} resolves to {ip}; loopback and private addresses are blocked. Open a page on this machine as http://localhost:PORT")),
+                                                None => proceed(&request),
+                                            };
+                                            let (reply, rx) = oneshot::channel();
+                                            if tx.send((method.into(), params, Some(sid), reply)).is_ok() { let _ = rx.await; }
+                                        });
+                                    } else {
+                                        automatic = Some(proceed(&request));
+                                    }
                                 }
                                 "Runtime.consoleAPICalled" => { if let Some(q) = e.console.get_mut(&sid) { push(q,p.clone()); } }
                                 "Network.responseReceived" | "Network.loadingFailed" => { if let Some(q) = e.network.get_mut(&sid) { push(q,p.clone()); } }
@@ -256,6 +297,9 @@ mod tests {
                 ("req-xhr-ssrf", "XHR", "http://169.254.169.254/latest/meta-data/"),
                 ("req-script-ok", "Script", "https://allowed.test/app.js"),
                 ("req-style-local", "Stylesheet", "http://127.0.0.1:8080/a.css"),
+                ("req-dev-ok", "Document", "http://localhost:5173/"),
+                ("req-dev-other-port", "Fetch", "http://localhost:8787/api"),
+                ("req-name-private", "Document", "http://private.test/"),
             ];
             let mut decisions = HashMap::new();
             for (req_id, res_type, url) in cases {
@@ -288,7 +332,10 @@ mod tests {
             .lock()
             .unwrap()
             .allowed
-            .insert("sid-1".into(), ["allowed.test".into()].into());
+            .insert(
+                "sid-1".into(),
+                ["allowed.test", "private.test", "localhost:5173"].map(str::to_owned).into(),
+            );
 
         let decisions = tokio::time::timeout(Duration::from_secs(5), peer)
             .await
@@ -300,6 +347,12 @@ mod tests {
         assert_eq!(decisions["req-fetch-evil"], "Fetch.failRequest");
         assert_eq!(decisions["req-xhr-ssrf"], "Fetch.failRequest");
         assert_eq!(decisions["req-style-local"], "Fetch.failRequest");
+        // This machine is approved by port, and a name is judged by where it leads.
+        assert_eq!(decisions["req-dev-ok"], "Fetch.continueRequest");
+        assert_eq!(decisions["req-dev-other-port"], "Fetch.failRequest");
+        assert_eq!(decisions["req-name-private"], "Fetch.failRequest");
+        let notices = json!(cdp.events.lock().unwrap().notices).to_string();
+        assert!(notices.contains("private.test resolves to 10.0.0.5"), "{notices}");
         drop(cdp);
     }
 
