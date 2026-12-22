@@ -64,6 +64,75 @@ pub fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option<String
     None
 }
 
+/// 一个 Minar 会话先后用过的全部 Claude SDK session uuid（旧 -> 新）。每次换窗 SDK 都会新开一个 jsonl，
+/// provider_resume 只留最新的一个；旧的记在 context.* 事件里。
+/// Every Claude SDK session uuid a Minar session has used, oldest first: each window switch opens a new jsonl.
+pub fn claude_uuids(db: &rusqlite::Connection, session_id: &str) -> Vec<String> {
+    let recorded = || -> rusqlite::Result<Vec<Option<String>>> {
+        let mut q = db.prepare(
+            "SELECT json_extract(payload_json,'$.old_native_session'), json_extract(payload_json,'$.native'), json_extract(payload_json,'$.new_native_session')
+             FROM event WHERE stream_id=?1 AND type IN ('context.bridge_handoff','context.bridge_handoff_cancelled','context.bridge_ledger','context.handoff_advised') ORDER BY seq",
+        )?;
+        let rows = q.query_map([session_id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().flatten().collect())
+    };
+    let mut out: Vec<String> = Vec::new();
+    for u in recorded().unwrap_or_default().into_iter().flatten() {
+        if !u.is_empty() && u.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    if let Some(u) = claude_uuid(db, session_id) {
+        out.retain(|x| *x != u);
+        out.push(u);
+    }
+    out
+}
+
+/// 没留下 context.* 事件的窗口：用 Minar 封存的检查点锚点（该会话自己的 assistant 行 uuid）在同一项目目录里认出它的 jsonl。
+/// Windows that left no context.* event: find their jsonl by the assistant line uuids Minar sealed for this very session.
+fn files_by_sealed_anchor(db: &rusqlite::Connection, session_id: &str, known: &[PathBuf]) -> Vec<PathBuf> {
+    let anchors = || -> rusqlite::Result<Vec<String>> {
+        let mut q = db.prepare(
+            "SELECT DISTINCT json_extract(e.payload_json,'$.backend_checkpoint_ref') FROM event e JOIN run r ON r.id=e.run_id
+             WHERE e.stream_id=?1 AND e.type='checkpoint.sealed' AND r.backend_id LIKE 'claude%' AND json_extract(e.payload_json,'$.backend_checkpoint_ref') IS NOT NULL",
+        )?;
+        let rows = q.query_map([session_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    let mut missing = anchors().unwrap_or_default();
+    // 锚点必须是某一行自己的 uuid；正文里引用到同一串字符不算。
+    let mut owns_any = |file: &Path| {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let before = missing.len();
+        missing.retain(|a| {
+            !text.lines().any(|l| l.contains(a.as_str()) && serde_json::from_str::<Value>(l).is_ok_and(|v| v["uuid"] == a.as_str()))
+        });
+        (before != missing.len(), missing.is_empty())
+    };
+    for f in known {
+        if owns_any(f).1 {
+            return Vec::new();
+        }
+    }
+    let Some(dir) = known.last().and_then(|f| f.parent()) else { return Vec::new() };
+    let mut found = Vec::new();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        if f.extension().is_none_or(|x| x != "jsonl") || known.contains(&f) {
+            continue;
+        }
+        let (hit, done) = owns_any(&f);
+        if hit {
+            found.push(f);
+        }
+        if done {
+            break;
+        }
+    }
+    found.sort_by_key(|f| f.metadata().and_then(|m| m.modified()).ok());
+    found
+}
+
 /// ~/.claude/projects/*/<uuid>.jsonl：只看文件是否存在。
 pub fn locate_session_file(projects: &Path, uuid: &str) -> Option<PathBuf> {
     let name = format!("{uuid}.jsonl");
@@ -197,26 +266,43 @@ pub fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &st
                 changes.retain(|c| norm_path(&c.path).starts_with(prefix.as_str()));
             }
         };
-        if let (Some(u), Some(p)) = (claude_uuid(db, &id), &projects) {
-            match locate_session_file(p, &u) {
-                Some(file) => {
-                    // Claude 通道的回合：解析 jsonl（只用代码，不输出内容），把 Minar 的文件改动挂到发起它的 run_code 调用上。
-                    let (parent, cwd): (Option<String>, String) = db
-                        .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .unwrap_or((None, String::new()));
-                    let windows = crate::makefun_atif::claude_windows(db, &id).unwrap_or_default();
-                    let mut changes = crate::makefun_atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
-                    keep_repo(&mut changes);
-                    match crate::makefun_claude::build_claude_atif(&file, &id, parent.as_deref(), &cwd, &changes) {
-                        Some((doc, stats)) => {
-                            plan.atif.push((format!("minar-{id}.claude.atif.json"), doc.to_string()));
-                            plan.family_notes.push(format!("{id}: Claude 会话导出为 ATIF（assistant {} 条，用户输入 {} 条，派生写入 {}，丢弃归属不唯一的改动 {}）", stats.assistant, stats.user, stats.derived, stats.dropped_changes));
-                            included = true;
-                        }
-                        None => plan.skipped.push(format!("{id}: Claude 会话文件无可导出的回合")),
-                    }
+        if let Some(p) = &projects {
+            let mut files: Vec<PathBuf> = Vec::new();
+            for u in claude_uuids(db, &id) {
+                match locate_session_file(p, &u) {
+                    Some(f) => files.push(f),
+                    None => plan.skipped.push(format!("{id}: Claude 会话文件未找到（{u}）")),
                 }
-                None => plan.skipped.push(format!("{id}: Claude 会话文件未找到")),
+            }
+            let mut extra = files_by_sealed_anchor(db, &id, &files);
+            extra.append(&mut files);
+            let files = extra;
+            if !files.is_empty() {
+                // Claude 通道的回合：解析 jsonl（只用代码，不输出内容），把 Minar 的文件改动挂到发起它的 run_code 调用上。
+                let (parent, cwd): (Option<String>, String) = db
+                    .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap_or((None, String::new()));
+                let windows = crate::makefun_atif::claude_windows(db, &id).unwrap_or_default();
+                let mut changes = crate::makefun_atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
+                keep_repo(&mut changes);
+                let mut seen = std::collections::HashSet::new();
+                let (mut assistant, mut user, mut derived, mut exported) = (0, 0, 0, 0);
+                for (n, file) in files.iter().enumerate() {
+                    let Some((doc, stats)) = crate::makefun_claude::build_claude_atif(file, &id, parent.as_deref(), &cwd, &changes, &mut seen) else { continue };
+                    // 最新窗口沿用原文件名，更早的窗口按先后编号。
+                    let name = if n + 1 == files.len() { format!("minar-{id}.claude.atif.json") } else { format!("minar-{id}.w{}.claude.atif.json", n + 1) };
+                    plan.atif.push((name, doc.to_string()));
+                    assistant += stats.assistant;
+                    user += stats.user;
+                    derived += stats.derived;
+                    exported += 1;
+                }
+                if exported > 0 {
+                    plan.family_notes.push(format!("{id}: Claude 会话导出为 ATIF（{exported} 个窗口，assistant {assistant} 条，用户输入 {user} 条，派生写入 {derived}，丢弃归属不唯一的改动 {}）", changes.len().saturating_sub(derived)));
+                    included = true;
+                } else {
+                    plan.skipped.push(format!("{id}: Claude 会话文件无可导出的回合"));
+                }
             }
         }
         let atif = crate::makefun_atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
@@ -1237,6 +1323,50 @@ if (a[0] === 'init') {
     }
 
     #[test]
+    fn every_claude_window_of_a_session_is_exported_once() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE session(id TEXT, parent_session_id TEXT, current_thinking TEXT);
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value_json TEXT);
+             CREATE TABLE run(id TEXT, session_id TEXT, backend_id TEXT, started_at_ms INTEGER, ended_at_ms INTEGER);
+             CREATE TABLE event(gseq INTEGER PRIMARY KEY AUTOINCREMENT, stream_id TEXT, seq INTEGER, type TEXT, run_id TEXT, payload_json TEXT);
+             INSERT INTO session VALUES('s',NULL,'high'),('t',NULL,'high');
+             INSERT INTO run VALUES('r1','s','claude-bridge',1,2);
+             INSERT INTO meta VALUES('provider_resume:claude-bridge:s','{"native_ref":"cccc-3"}');
+             INSERT INTO event(stream_id,seq,type,run_id,payload_json) VALUES
+               ('s',1,'checkpoint.sealed','r1','{"backend_checkpoint_ref":"line-0"}'),
+               ('s',2,'context.bridge_ledger','r1','{"native":"aaaa-1"}'),
+               ('s',3,'context.bridge_handoff','r1','{"old_native_session":"bbbb-2","new_native_session":"cccc-3"}'),
+               ('t',1,'context.bridge_ledger','r9','{"native":"dddd-4"}');"#,
+        )
+        .unwrap();
+        assert_eq!(claude_uuids(&db, "s"), vec!["aaaa-1", "bbbb-2", "cccc-3"]);
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("projects/p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let turn = |n: &str, min: u32| VALID_JSONL.replace(r#""uuid":"a""#, &format!(r#""uuid":"line-{n}""#)).replace(r#""id":"m""#, &format!(r#""id":"m{n}""#)).replace("T05:00", &format!("T05:{min:02}"));
+        std::fs::write(proj.join("eeee-0.jsonl"), turn("0", 0)).unwrap(); // 只有封存锚点记录过它
+        std::fs::write(proj.join("aaaa-1.jsonl"), turn("1", 1)).unwrap();
+        std::fs::write(proj.join("bbbb-2.jsonl"), turn("2", 2)).unwrap();
+        std::fs::write(proj.join("cccc-3.jsonl"), turn("2", 2) + &turn("3", 3)).unwrap(); // 分叉：抄了上一窗口的历史
+        std::fs::write(proj.join("dddd-4.jsonl"), turn("4", 4).replace("hi", "quotes line-0")).unwrap(); // 别的会话，正文提到锚点
+        let plan = plan_sessions(&db, dir.path(), "s", Some(dir.path()), None);
+        let ids: Vec<Vec<String>> = plan.atif.iter().map(|(_, d)| {
+            let v: Value = serde_json::from_str(d).unwrap();
+            v["steps"].as_array().unwrap().iter().filter(|s| s["source"] == "agent").map(|s| s["extra"]["message_id"].as_str().unwrap().to_owned()).collect()
+        }).collect();
+        assert_eq!(ids, vec![vec!["m0"], vec!["m1"], vec!["m2"], vec!["m3"]]);
+        let names: std::collections::HashSet<&String> = plan.atif.iter().map(|(n, _)| n).collect();
+        assert_eq!(names.len(), 4);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        // 旧窗口的文件丢了要如实记下，不静默漏掉。
+        std::fs::remove_file(proj.join("aaaa-1.jsonl")).unwrap();
+        let plan = plan_sessions(&db, dir.path(), "s", Some(dir.path()), None);
+        assert_eq!(plan.atif.len(), 3);
+        assert!(plan.skipped.iter().any(|s| s.contains("aaaa-1")));
+    }
+
+    #[test]
     fn instruction_args_follow_what_the_workspace_really_holds() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(instruction_args(dir.path()), vec!["--instructions", "none"]);
@@ -1530,6 +1660,10 @@ if (a[0] === 'init') {
     fn real_kit_check() {
         let Ok(repo) = std::env::var("MAKEFUN_REAL_REPO") else { return };
         let slug = std::env::var("MAKEFUN_REAL_SLUG").unwrap();
+        // 测试进程没有注入构建版本；给出线上正在跑的那个提交，否则 kit 会拒绝 "unknown"。
+        if let Ok(commit) = std::env::var("MAKEFUN_REAL_COMMIT") {
+            harness_server_core::error::set_backend_build_commit(Box::leak(commit.into_boxed_str()));
+        }
         let mut cfg = DeliverConfig::production(Path::new(&repo), Vec::new());
         if let Ok(db) = std::env::var("MAKEFUN_REAL_DB") {
             // 以真实 Minar 会话身份：MAKEFUN_REAL_DB=<harness sqlite>，MAKEFUN_REAL_SESSION=<session id>
@@ -1539,7 +1673,8 @@ if (a[0] === 'init') {
             let sid = std::env::var("MAKEFUN_REAL_SESSION").unwrap();
             let dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
             let root = std::path::PathBuf::from(std::env::var("MAKEFUN_REAL_DATA").unwrap());
-            let mut plan = plan_sessions(&conn, &root, &sid, dir.as_deref(), Some(Path::new(&repo)));
+            let mut plan = plan_sessions(&conn, &root, &sid, dir.as_deref(), Some(Path::new(&std::env::var("MAKEFUN_REAL_PLAN_REPO").unwrap_or_else(|_| repo.clone()))));
+            for n in plan.family_notes.iter().chain(&plan.skipped) { println!("NOTE {n}"); }
             plan.mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|s| {
                 let node_bin = harness_providers::claude_bridge::resolve_node_bin(None);
                 let node = harness_process::path_for_node(&node_bin);

@@ -3,7 +3,7 @@
 //! Claude-channel session -> ATIF: the jsonl is parsed by code only (never printed or logged), copied as-is,
 //! and Minar's applied file.change events are attached to the single run_code call that owns them.
 //! 不新增也不删除任何回合：每个 assistant 消息（按 message.id 合并流式分块）一个 step，每条真实用户输入一个 step。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
 
@@ -329,10 +329,21 @@ pub fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, pare
 }
 
 /// 读 jsonl 文件并转换；解析失败的行直接跳过。
-pub fn build_claude_atif(jsonl: &Path, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow]) -> Option<(Value, ClaudeStats)> {
+/// `seen` 是同一 Minar 会话里已导出过的 assistant message.id：SDK 分叉会把旧历史抄进新文件，抄来的前缀不再导出第二遍。
+/// `seen` holds assistant message ids already exported for this Minar session; a forked file's copied prefix is skipped.
+pub fn build_claude_atif(jsonl: &Path, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow], seen: &mut HashSet<String>) -> Option<(Value, ClaudeStats)> {
     let file = std::fs::File::open(jsonl).ok()?;
-    let lines = std::io::BufReader::new(file).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok());
-    parse_lines(lines, minar_session, parent, cwd, changes)
+    let mut lines: Vec<Value> = std::io::BufReader::new(file).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok()).collect();
+    let id_of = |l: &Value| (l["type"] == "assistant").then(|| l["message"]["id"].as_str().map(str::to_owned)).flatten();
+    if let Some(last) = lines.iter().rposition(|l| id_of(l).is_some_and(|id| seen.contains(&id))) {
+        let mut at = 0;
+        lines.retain(|l| {
+            at += 1;
+            at - 1 > last || (l["type"] != "assistant" && l["type"] != "user")
+        });
+    }
+    seen.extend(lines.iter().filter_map(id_of));
+    parse_lines(lines.into_iter(), minar_session, parent, cwd, changes)
 }
 
 #[cfg(test)]
