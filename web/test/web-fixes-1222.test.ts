@@ -597,3 +597,11 @@ test("B17. button text reaches 4.5:1 in every theme and accent", () => {
   }
   assert.deepEqual([...new Set(low)], []);
 });
+
+test("C18. text growing in the chat lays out only the chat", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const contain = (selector: string) => css.split("\n").find((line) => line.trimStart().startsWith(`${selector} {`))?.match(/contain: ([^;]+);/)?.[1];
+  assert.equal(contain(".messages-scroll"), "size");
+  assert.equal(contain(".chat-col.is-home .messages-scroll"), "none", "the home column takes its height from its content");
+});
+
