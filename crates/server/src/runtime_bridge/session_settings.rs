@@ -391,21 +391,18 @@ impl RuntimeService {
         };
         for (sid, ws_id, handle) in targets {
             if let Ok(snap) = handle.snapshot().await {
-                if let Ok(cfg) = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws_id)) {
+                if let Ok(mut cfg) = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws_id)) {
                     // 刷新绑定后按会话持久选择（explicit_model/thinking）重新解析，避免被档位默认值覆盖。
                     // Re-apply the session's persisted selector after refreshing bindings so explicit
                     // model/thinking survive an unrelated tier rebinding.
-                    let applied = match handle
-                        .refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool)
-                        .await
-                    {
-                        Ok(()) => match self.session_selector(&sid, snap.baseline.tier, None) {
-                            Ok(selector) => handle
-                                .update_baseline(selector)
-                                .await
-                                .map_err(|e| e.to_string()),
-                            Err(e) => Err(e.to_string()),
-                        },
+                    let applied = match self.session_selector(&sid, snap.baseline.tier, None) {
+                        Ok(selector) => {
+                            self.keep_selected_model(&selector, &mut cfg.enabled_pool);
+                            match handle.refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool).await {
+                                Ok(()) => handle.update_baseline(selector).await.map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
                         Err(e) => Err(e.to_string()),
                     };
                     if let Err(e) = applied {

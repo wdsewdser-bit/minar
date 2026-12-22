@@ -106,6 +106,26 @@ impl RuntimeService {
         Ok(max_seq + 1)
     }
 
+    /// 会话选过的模型即使后来被隐藏或删除，也留在它自己的模型池里。
+    /// Keep an existing explicit selection usable even if hidden/deleted. This private actor-only
+    /// placeholder is never advertised; validation rejects a deleted provider before sending.
+    pub(super) fn keep_selected_model(&self, selector: &harness_types::ModelSelector, pool: &mut Vec<ModelPoolItem>) {
+        let Some((provider, model)) = selector.explicit_model.as_deref().and_then(|m| m.split_once('/')) else { return };
+        if !pool.iter().any(|m| m.provider_id.as_str() == provider && m.model_id == model)
+            && (self.registry.provider_deleted(provider) || !self.registry.model_enabled(provider, model))
+        {
+            pool.push(ModelPoolItem {
+                provider_id: ProviderId::new(provider),
+                model_id: model.into(),
+                alias: format!("{provider}/{model}"),
+                default_thinking: selector.thinking.unwrap_or(ThinkingLevel::Medium),
+                supports_vision: false,
+                context_window: 0,
+                max_output_tokens: 0,
+            });
+        }
+    }
+
     pub(super) fn ensure_session(&self, session_id: &str) -> Result<SessionActorHandle> {
         if let Some(s) = self.sessions.lock().expect("sessions").get(session_id) {
             return Ok(s.handle.clone());
@@ -167,31 +187,7 @@ impl RuntimeService {
         let mut router_config =
             self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
         let initial_selector = self.session_selector(session_id, baseline_tier, None)?;
-        // Restore an existing explicit selection even if hidden/deleted. This private actor-only
-        // placeholder is never advertised; validation rejects a deleted provider before sending.
-        if let Some((provider, model)) = initial_selector
-            .explicit_model
-            .as_deref()
-            .and_then(|m| m.split_once('/'))
-        {
-            if !router_config
-                .enabled_pool
-                .iter()
-                .any(|m| m.provider_id.as_str() == provider && m.model_id == model)
-                && (self.registry.provider_deleted(provider)
-                    || !self.registry.model_enabled(provider, model))
-            {
-                router_config.enabled_pool.push(ModelPoolItem {
-                    provider_id: ProviderId::new(provider),
-                    model_id: model.into(),
-                    alias: format!("{provider}/{model}"),
-                    default_thinking: initial_selector.thinking.unwrap_or(ThinkingLevel::Medium),
-                    supports_vision: false,
-                    context_window: 0,
-                    max_output_tokens: 0,
-                });
-            }
-        }
+        self.keep_selected_model(&initial_selector, &mut router_config.enabled_pool);
         let initial_run_seq = self.next_run_seq_for_session(session_id)?;
         let job_wake = Arc::new(tokio::sync::Notify::new());
         let (idle_wake_tx, idle_wake_rx) = tokio::sync::mpsc::channel(1);

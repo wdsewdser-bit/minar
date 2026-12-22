@@ -402,6 +402,25 @@ async fn ui2_models_default_enabled_filter_persist_and_protect_tier() {
     assert!(!registry.model_enabled("test","two"));assert!(registry.model_enabled("test","new-model"));
     assert_eq!(f.service.tier_list().unwrap()["available_models"].as_array().unwrap().len(),1);
 }
+/// A session keeps a model that was hidden after the user chose it; an unrelated rebinding must not stop it.
+#[harness_fixture_test::test]
+async fn hiding_a_chosen_model_does_not_stop_its_session() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.session_update(&f.admin, ui2_command("choose-two", json!({"session_id":sid,"expected_seq":f.seq(&sid),
+        "patch":{"explicit_model":"test/two"}}))).await.unwrap();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    f.service.model_set_enabled(&f.admin, json!({"provider_id":"test","model_id":"two","enabled":false})).await.unwrap();
+    let selector = f.service.session_selector(&sid, Tier::Med, None).unwrap();
+    assert_eq!(selector.explicit_model.as_deref(), Some("test/two"));
+    handle.update_baseline(selector).await.expect("the catalog refresh keeps the chosen model");
+    f.service.tier_set(&f.admin, ui2_command("rebind-low", json!({
+        "scope":"machine","tier":"low","primary":{"provider_id":"test","model_id":"one","default_thinking":"low"},"fallback":null
+    }))).await.unwrap();
+    assert_eq!(f.events(&sid, "error.recorded"), Vec::<Value>::new());
+    assert_eq!(handle.snapshot().await.expect("still running").baseline.model_id, "two");
+    f.shutdown().await;
+}
 #[harness_fixture_test::test]
 async fn deleted_project_tier_binding_does_not_block_model_disable() {
     let f = Fixture::new();

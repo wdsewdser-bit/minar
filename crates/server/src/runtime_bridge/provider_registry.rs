@@ -754,8 +754,10 @@ impl RuntimeService {
             .map(|(sid, s)| (sid.clone(), s.workspace_id.clone(), s.handle.clone()))
             .collect();
         for (sid, ws, handle) in sessions {
-            let snap = handle.snapshot().await.map_err(|_| Error::internal())?;
-            let cfg = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws))?;
+            // An actor that has ended reads the new catalog when its session is opened again.
+            let Ok(snap) = handle.snapshot().await else { continue };
+            let mut cfg = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws))?;
+            self.keep_selected_model(&self.session_selector(&sid, snap.baseline.tier, None)?, &mut cfg.enabled_pool);
             handle
                 .refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool)
                 .await
