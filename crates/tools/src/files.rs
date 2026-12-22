@@ -926,11 +926,32 @@ pub fn glob_workspace_with_cancel(
 
 /// Keep `max` characters of a longer line, a quarter of them before byte `at`, and count what was cut.
 fn clip_grep_line(text: &str, at: usize, max: Option<usize>) -> String {
-    let Some(max) = max.filter(|&n| text.len() > n && text.chars().nth(n).is_some()) else { return text.to_owned(); };
-    let start = text[..at].char_indices().rev().take(max / 4).last().map_or(at, |(i, _)| i);
-    let end = text[start..].char_indices().nth(max).map_or(text.len(), |(i, _)| start + i);
-    let note = |cut: &str| if cut.is_empty() { String::new() } else { format!("[{} chars cut]", cut.chars().count()) };
-    format!("{}{}{}", note(&text[..start]), &text[start..end], note(&text[end..]))
+    let Some(max) = max.filter(|&n| text.len() > n && text.chars().nth(n).is_some()) else {
+        return text.to_owned();
+    };
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .take(max / 4)
+        .last()
+        .map_or(at, |(i, _)| i);
+    let end = text[start..]
+        .char_indices()
+        .nth(max)
+        .map_or(text.len(), |(i, _)| start + i);
+    let note = |cut: &str| {
+        if cut.is_empty() {
+            String::new()
+        } else {
+            format!("[{} chars cut]", cut.chars().count())
+        }
+    };
+    format!(
+        "{}{}{}",
+        note(&text[..start]),
+        &text[start..end],
+        note(&text[end..])
+    )
 }
 
 /// 在工作区内按正则与 glob 过滤搜索文本行 / Search workspace files with regex and optional glob.
@@ -958,7 +979,11 @@ pub fn grep_workspace_with_cancel(
     let regex = Regex::new(pattern).map_err(|e| {
         ToolsError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}"))
     })?;
-    let glob_pat = opts.glob.as_deref().map(|g| parse_glob_pattern(workspace_root, g)).transpose()?;
+    let glob_pat = opts
+        .glob
+        .as_deref()
+        .map(|g| parse_glob_pattern(workspace_root, g))
+        .transpose()?;
     let max_matches = opts.max_matches.unwrap_or(200).max(1);
 
     let search_base = match &opts.path {
@@ -1042,23 +1067,41 @@ pub fn grep_workspace_with_cancel(
                     pending.pop_front();
                 }
                 for &i in &pending {
-                    found[i].after.push(GrepContextLine { line, text: clip_grep_line(text, 0, opts.max_line_chars) });
+                    found[i].after.push(GrepContextLine {
+                        line,
+                        text: clip_grep_line(text, 0, opts.max_line_chars),
+                    });
                 }
                 if !more && regex.is_match(text) {
                     if matches.len() + found.len() >= max_matches {
                         more = true;
                     } else {
-                        if opts.context_lines > 0 { pending.push_back(found.len()); }
-                        let at = if opts.max_line_chars.is_some() { regex.find(text).map_or(0, |m| m.start()) } else { 0 };
+                        if opts.context_lines > 0 {
+                            pending.push_back(found.len());
+                        }
+                        let at = if opts.max_line_chars.is_some() {
+                            regex.find(text).map_or(0, |m| m.start())
+                        } else {
+                            0
+                        };
                         found.push(GrepMatch {
-                            path: rel_display.clone(), line, text: clip_grep_line(text, at, opts.max_line_chars), rev_short: String::new(),
-                            before: before.iter().cloned().collect(), after: Vec::new(),
+                            path: rel_display.clone(),
+                            line,
+                            text: clip_grep_line(text, at, opts.max_line_chars),
+                            rev_short: String::new(),
+                            before: before.iter().cloned().collect(),
+                            after: Vec::new(),
                         });
                     }
                 }
                 if !more && opts.context_lines > 0 {
-                    if before.len() == opts.context_lines { before.pop_front(); }
-                    before.push_back(GrepContextLine { line, text: clip_grep_line(text, 0, opts.max_line_chars) });
+                    if before.len() == opts.context_lines {
+                        before.pop_front();
+                    }
+                    before.push_back(GrepContextLine {
+                        line,
+                        text: clip_grep_line(text, 0, opts.max_line_chars),
+                    });
                 }
                 raw.clear();
                 if more && pending.is_empty() {
@@ -2278,16 +2321,18 @@ fn anchor_glob(workspace_root: &Path, pat: String) -> Result<String, ToolsError>
     let rel = match path.components().next() {
         Some(Component::Prefix(_) | Component::RootDir) => {
             let (canon, lexical) = cached_workspace_roots(workspace_root)?;
-            strip_prefix_case_aware(path, &canon).or_else(|()| strip_prefix_case_aware(path, &lexical))
+            strip_prefix_case_aware(path, &canon)
+                .or_else(|()| strip_prefix_case_aware(path, &lexical))
         }
         Some(Component::CurDir) => strip_prefix_case_aware(path, Path::new("")),
         _ if path.components().any(|c| c == Component::ParentDir) => Err(()),
         _ => return Ok(pat),
     };
-    rel.map(|parts| format!("./{}", parts.join("/"))).map_err(|()| ToolsError::PathEscape {
-        path: pat,
-        root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
-    })
+    rel.map(|parts| format!("./{}", parts.join("/")))
+        .map_err(|()| ToolsError::PathEscape {
+            path: pat,
+            root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
+        })
 }
 
 fn parse_glob_pattern(workspace_root: &Path, glob: &str) -> Result<Vec<String>, ToolsError> {
@@ -2340,7 +2385,10 @@ fn glob_matches(patterns: &[String], path: &str) -> bool {
             let file_name = path.rsplit('/').next().unwrap_or(path);
             wildcard_match(p.as_bytes(), file_name.as_bytes())
         } else {
-            wildcard_match(p.strip_prefix("./").unwrap_or(p).as_bytes(), path.as_bytes())
+            wildcard_match(
+                p.strip_prefix("./").unwrap_or(p).as_bytes(),
+                path.as_bytes(),
+            )
         }
     })
 }

@@ -228,7 +228,9 @@ mod windows {
         // One command polls status, stdout and stderr over separate connections, and several run at once.
         let clients: Vec<_> = (0..6)
             .map(|i| {
-                ClientOptions::new().open(&endpoint).unwrap_or_else(|e| panic!("client {i}: {e}"))
+                ClientOptions::new()
+                    .open(&endpoint)
+                    .unwrap_or_else(|e| panic!("client {i}: {e}"))
             })
             .collect();
         for _ in &clients {

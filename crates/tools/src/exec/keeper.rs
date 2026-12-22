@@ -123,7 +123,9 @@ impl KeeperBash {
     ) -> io::Result<(bool, Option<ProcessTreeOutcome>)> {
         let result = self.poll_once(host, cancel);
         if result.as_ref().is_err_and(unanswered) && !cancel.is_cancelled() {
-            let since = self.silent_since.get_or_insert_with(std::time::Instant::now);
+            let since = self
+                .silent_since
+                .get_or_insert_with(std::time::Instant::now);
             if since.elapsed() < KEEPER_SILENCE {
                 return Ok((false, None));
             }
@@ -526,21 +528,47 @@ mod tests {
             panic!("reattachment must not spawn")
         }
         fn status(&self, _: &str) -> io::Result<ProcessStatus> {
-            if self.failures.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+            if self
+                .failures
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
                 return Err((self.failure)());
             }
-            Ok(ProcessStatus { pid: 42, running: false, exit_code: Some(7), timed_out: false, endpoint: None })
+            Ok(ProcessStatus {
+                pid: 42,
+                running: false,
+                exit_code: Some(7),
+                timed_out: false,
+                endpoint: None,
+            })
         }
         fn read(&self, _: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
-            let data = if matches!(stream, OutputStream::Stdout) { &b"kept\n"[offset as usize..] } else { b"" };
-            Ok(OutputChunk { start: offset, end: offset + data.len() as u64, data: data.into(), eof: true })
+            let data = if matches!(stream, OutputStream::Stdout) {
+                &b"kept\n"[offset as usize..]
+            } else {
+                b""
+            };
+            Ok(OutputChunk {
+                start: offset,
+                end: offset + data.len() as u64,
+                data: data.into(),
+                eof: true,
+            })
         }
         fn stop(&self, _: &str) -> io::Result<ProcessStatus> {
             self.stopped.fetch_add(1, Ordering::AcqRel);
-            Ok(ProcessStatus { pid: 42, running: false, exit_code: Some(7), timed_out: false, endpoint: None })
+            Ok(ProcessStatus {
+                pid: 42,
+                running: false,
+                exit_code: Some(7),
+                timed_out: false,
+                endpoint: None,
+            })
         }
         fn forget(&self, _: &str) -> io::Result<()> {
-            self.forget.map_or(Ok(()), |reason| Err(io::Error::other(reason)))
+            self.forget
+                .map_or(Ok(()), |reason| Err(io::Error::other(reason)))
         }
     }
 
@@ -569,8 +597,12 @@ mod tests {
             forget: None,
             stopped: 0.into(),
         };
-        let (outcome, _) = collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
-        assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(7), "kept\n"));
+        let (outcome, _) =
+            collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+        assert_eq!(
+            (outcome.exit_code, outcome.stdout.text.as_str()),
+            (Some(7), "kept\n")
+        );
         assert_eq!(host.stopped.load(Ordering::Acquire), 0);
     }
 
@@ -582,7 +614,9 @@ mod tests {
             forget: None,
             stopped: 0.into(),
         };
-        let err = collect(&host, &running_bash().slot(), &crate::CancelToken::new()).err().unwrap();
+        let err = collect(&host, &running_bash().slot(), &crate::CancelToken::new())
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("unknown keeper process"), "{err}");
     }
 
@@ -594,8 +628,12 @@ mod tests {
             forget: Some("retained background group limit reached (64)"),
             stopped: 0.into(),
         };
-        let (outcome, _) = collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
-        assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(7), "kept\n"));
+        let (outcome, _) =
+            collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+        assert_eq!(
+            (outcome.exit_code, outcome.stdout.text.as_str()),
+            (Some(7), "kept\n")
+        );
         assert_eq!(outcome.warnings, ["background group could not be retained: retained background group limit reached (64)"]);
     }
 

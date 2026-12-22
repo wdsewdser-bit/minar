@@ -55,9 +55,21 @@ fn push(q: &mut VecDeque<Value>, v: Value) {
 fn proceed(request: &Value) -> (&'static str, Value) {
     ("Fetch.continueRequest", json!({"requestId":request}))
 }
-fn block(e: &mut Events, sid: &str, url: &str, request: &Value, reason: &str) -> (&'static str, Value) {
-    push(&mut e.notices, json!({"session":sid,"blocked_url":url,"reason":reason}));
-    ("Fetch.failRequest", json!({"requestId":request,"errorReason":"BlockedByClient"}))
+fn block(
+    e: &mut Events,
+    sid: &str,
+    url: &str,
+    request: &Value,
+    reason: &str,
+) -> (&'static str, Value) {
+    push(
+        &mut e.notices,
+        json!({"session":sid,"blocked_url":url,"reason":reason}),
+    );
+    (
+        "Fetch.failRequest",
+        json!({"requestId":request,"errorReason":"BlockedByClient"}),
+    )
 }
 /// The host of `url`, if it is a name whose address is not known yet.
 fn lookup_name(url: &str) -> Option<String> {
@@ -74,18 +86,28 @@ fn lookup_name(url: &str) -> Option<String> {
 /// through. No answer is no objection: the browser may use a proxy, and otherwise cannot
 /// connect either.
 async fn private_address(name: &str) -> Option<IpAddr> {
-    let found = tokio::time::timeout(Duration::from_secs(1), lookup(name)).await.ok()?.ok()?;
+    let found = tokio::time::timeout(Duration::from_secs(1), lookup(name))
+        .await
+        .ok()?
+        .ok()?;
     found.into_iter().find(|ip| is_ssrf_ip(*ip))
 }
 #[cfg(not(test))]
 async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
-    Ok(tokio::net::lookup_host((name, 0)).await?.map(|a| a.ip()).collect())
+    Ok(tokio::net::lookup_host((name, 0))
+        .await?
+        .map(|a| a.ip())
+        .collect())
 }
 /// Unit tests stay off the network.
 #[cfg(test)]
 async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
     let public = [93, 184, 215, 14].into();
-    Ok(if name == "private.test" { vec![public, [10, 0, 0, 5].into()] } else { vec![public] })
+    Ok(if name == "private.test" {
+        vec![public, [10, 0, 0, 5].into()]
+    } else {
+        vec![public]
+    })
 }
 impl Cdp {
     pub async fn connect(
@@ -328,14 +350,12 @@ mod tests {
             Default::default(),
             Default::default(),
         );
-        cdp.events
-            .lock()
-            .unwrap()
-            .allowed
-            .insert(
-                "sid-1".into(),
-                ["allowed.test", "private.test", "localhost:5173"].map(str::to_owned).into(),
-            );
+        cdp.events.lock().unwrap().allowed.insert(
+            "sid-1".into(),
+            ["allowed.test", "private.test", "localhost:5173"]
+                .map(str::to_owned)
+                .into(),
+        );
 
         let decisions = tokio::time::timeout(Duration::from_secs(5), peer)
             .await
@@ -352,7 +372,10 @@ mod tests {
         assert_eq!(decisions["req-dev-other-port"], "Fetch.failRequest");
         assert_eq!(decisions["req-name-private"], "Fetch.failRequest");
         let notices = json!(cdp.events.lock().unwrap().notices).to_string();
-        assert!(notices.contains("private.test resolves to 10.0.0.5"), "{notices}");
+        assert!(
+            notices.contains("private.test resolves to 10.0.0.5"),
+            "{notices}"
+        );
         drop(cdp);
     }
 

@@ -335,8 +335,12 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
     .expect("begin batch");
     // Up to four files are checked at once, so it takes a fifth to run past the budget.
     for name in ["a", "b", "c", "d", "e"] {
-        gw.write(&format!("src/{name}.rs"), "pub fn ok() {}\n", Default::default())
-            .expect("write file");
+        gw.write(
+            &format!("src/{name}.rs"),
+            "pub fn ok() {}\n",
+            Default::default(),
+        )
+        .expect("write file");
     }
 
     let report = gw.commit_batch().expect("commit batch");

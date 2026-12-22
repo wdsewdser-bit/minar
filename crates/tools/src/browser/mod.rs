@@ -108,9 +108,9 @@ fn is_ssrf_ipv6(ip: std::net::Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
     // NAT64 and 6to4 addresses contain the IPv4 address they lead to.
     let inner = match ip.segments() {
-        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => {
-            Some(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
-        }
+        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => Some(
+            std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)),
+        ),
         _ => None,
     };
     ip.is_loopback()
@@ -509,7 +509,12 @@ impl BrowserService {
             owner.lease = Arc::downgrade(&lease);
             lease
         });
-        BrowserSession {lease, enabled, approved:owner.approved.clone(), root:None}
+        BrowserSession {
+            lease,
+            enabled,
+            approved: owner.approved.clone(),
+            root: None,
+        }
     }
     /// Call after closing browser tool admission. Queued work settles before the snapshot.
     pub fn detach_for_hot(&self) -> Result<BrowserHandoff> {
@@ -555,10 +560,12 @@ impl BrowserSession {
     }
     pub fn unapproved(&self, args: &Value) -> Result<Vec<String>> {
         let approved = self.approved.lock().unwrap();
-        Ok(requested_domains_with_policy(args, self.root.as_deref(), true)?
-            .into_iter()
-            .filter(|d| !approved.contains(d))
-            .collect())
+        Ok(
+            requested_domains_with_policy(args, self.root.as_deref(), true)?
+                .into_iter()
+                .filter(|d| !approved.contains(d))
+                .collect(),
+        )
     }
     pub fn approve(&self, domains: &[String]) {
         self.approved

@@ -705,12 +705,25 @@ try {
     }
     let mut cmd = harness_process::command("node");
     let mut source = None;
-    if file_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js")) && !declares_module_type(file_path) {
-        let Ok(bytes) = std::fs::read(file_path) else { return SyntaxToolOutcome::Skipped; };
-        cmd.args(["--no-warnings", "--experimental-vm-modules", "-e", UNTYPED_JS]);
+    if file_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+        && !declares_module_type(file_path)
+    {
+        let Ok(bytes) = std::fs::read(file_path) else {
+            return SyntaxToolOutcome::Skipped;
+        };
+        cmd.args([
+            "--no-warnings",
+            "--experimental-vm-modules",
+            "-e",
+            UNTYPED_JS,
+        ]);
         source = Some(bytes);
     } else {
-        cmd.arg("--check").arg("--").arg(safe_cli_path_arg(file_path));
+        cmd.arg("--check")
+            .arg("--")
+            .arg(safe_cli_path_arg(file_path));
     }
 
     match run_command_with_deadline_cancel(cmd, source.as_deref(), deadline, cancel) {
@@ -1751,8 +1764,15 @@ fn check_independent_files(
             TierCheckResult::Failed { .. } => {
                 // The check has added its finding to `found`, which a timeout reports as it stands.
                 // Files finish in any order, so put it back in theirs.
-                found.lock().expect("preflight diagnostics")
-                    .sort_by_key(|entry| entry.path.as_deref().and_then(|path| last.get(path).copied()));
+                found
+                    .lock()
+                    .expect("preflight diagnostics")
+                    .sort_by_key(|entry| {
+                        entry
+                            .path
+                            .as_deref()
+                            .and_then(|path| last.get(path).copied())
+                    });
                 PreflightStatus::Failed
             }
             TierCheckResult::Passed => PreflightStatus::Passed,
@@ -1780,9 +1800,13 @@ fn check_independent_files(
         work();
     });
     let diagnostics = found.lock().expect("preflight diagnostics").clone();
-    if !diagnostics.is_empty() { TierCheckResult::Failed { diagnostics } }
-    else if skipped.into_inner() { TierCheckResult::Skipped }
-    else { TierCheckResult::Passed }
+    if !diagnostics.is_empty() {
+        TierCheckResult::Failed { diagnostics }
+    } else if skipped.into_inner() {
+        TierCheckResult::Skipped
+    } else {
+        TierCheckResult::Passed
+    }
 }
 
 fn run_tier1_files_until_deadline(

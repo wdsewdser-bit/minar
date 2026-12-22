@@ -353,7 +353,10 @@ mod win_impl {
         /// A temporary Windows object loses its name when the last handle closes.
         /// Give only verified members query-only handles so a later serve can reopen it.
         /// Those in `pinned_before` already hold one.
-        pub(crate) fn pin_to_members(&self, pinned_before: &[(u32, u64)]) -> io::Result<Vec<(u32, u64)>> {
+        pub(crate) fn pin_to_members(
+            &self,
+            pinned_before: &[(u32, u64)],
+        ) -> io::Result<Vec<(u32, u64)>> {
             use windows_sys::Win32::Foundation::DuplicateHandle;
             use windows_sys::Win32::System::{JobObjects::IsProcessInJob, Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE}};
             let mut buf = [0usize; 128];
@@ -377,7 +380,18 @@ mod win_impl {
                         let mut remote = ptr::null_mut();
                         // The Job does not permit breakaway: ordinary inheritance stays in this Job.
                         if pinned_before.contains(&(pid, created))
-                            || unsafe { DuplicateHandle(GetCurrentProcess(), self.handle, member, &mut remote, 0x0004, TRUE, 0) } != 0 {
+                            || unsafe {
+                                DuplicateHandle(
+                                    GetCurrentProcess(),
+                                    self.handle,
+                                    member,
+                                    &mut remote,
+                                    0x0004,
+                                    TRUE,
+                                    0,
+                                )
+                            } != 0
+                        {
                             pinned.push((pid, created));
                         }
                     }

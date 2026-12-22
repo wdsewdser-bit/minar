@@ -67,7 +67,11 @@ pub fn resolve_program<'a>(program: &'a str, path: Option<&OsStr>) -> Cow<'a, Os
         };
         let find = |extensions: &[&str]| {
             dirs.iter()
-                .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{program}{ext}"))))
+                .flat_map(|dir| {
+                    extensions
+                        .iter()
+                        .map(move |ext| dir.join(format!("{program}{ext}")))
+                })
                 // Not `is_file`: it cannot see app execution aliases such as python.exe.
                 .find(|file| file.symlink_metadata().is_ok_and(|meta| !meta.is_dir()))
         };
@@ -166,7 +170,8 @@ mod tests {
         let resolve = |name: &str| resolve_program(name, Some(&path)).into_owned();
         let by_path = shims.join("tool").into_os_string().into_string().unwrap();
         let (bare, full) = (resolve("tool"), resolve(&by_path));
-        let unchanged = ["both", "harness-no-such-tool", "tool.cmd", "tool.js", ""].map(|n| (n, resolve(n)));
+        let unchanged =
+            ["both", "harness-no-such-tool", "tool.cmd", "tool.js", ""].map(|n| (n, resolve(n)));
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(bare, shims.join("tool.cmd").into_os_string());

@@ -13,7 +13,9 @@ pub fn bounds(text: &str, cap: usize) -> (usize, usize) {
     (left, right)
 }
 
-pub fn clip(text: &str, cap: usize) -> String { clip_with(text, cap, MARK) }
+pub fn clip(text: &str, cap: usize) -> String {
+    clip_with(text, cap, MARK)
+}
 
 pub fn clip_with(text: &str, cap: usize, mark: &str) -> String {
     if text.len() <= cap || text.chars().nth(cap).is_none() { return text.to_owned(); }

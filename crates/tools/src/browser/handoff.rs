@@ -354,7 +354,10 @@ mod tests {
         assert_eq!(owner, resumed.lease.id);
         assert_ne!(owner, other.lease.id);
         assert!(resumed.unapproved(&args).unwrap().is_empty());
-        assert_eq!(other.unapproved(&args).unwrap(), ["approved.test", "localhost:5173"]);
+        assert_eq!(
+            other.unapproved(&args).unwrap(),
+            ["approved.test", "localhost:5173"]
+        );
         assert_eq!(new.shutdown()["cleanup_complete"], true);
     }
 }

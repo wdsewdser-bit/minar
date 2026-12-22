@@ -92,20 +92,32 @@ pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Va
 fn classic_grep_preview(raw: &Value) -> Option<Value> {
     let size = |v: &Value| v.to_string().len() + 1;
     let hits = raw.get("matches")?.as_array()?;
-    if size(raw) <= MAX_BYTES { return None; }
-    let mut view: Map<String, Value> = raw.as_object()?.iter()
+    if size(raw) <= MAX_BYTES {
+        return None;
+    }
+    let mut view: Map<String, Value> = raw
+        .as_object()?
+        .iter()
         .filter(|(k, _)| !matches!(k.as_str(), "matches" | "skipped"))
-        .map(|(k, v)| (k.clone(), v.clone())).collect();
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let mut room = MAX_BYTES - 1024; // counts and hint
     if let Some(files) = raw.get("skipped").and_then(Value::as_array) {
         let mut left = 4 * 1024;
-        let shown: Vec<_> = files.iter().take_while(|f| {
-            let fits = size(f) <= left;
-            if fits { left -= size(f); }
-            fits
-        }).collect();
+        let shown: Vec<_> = files
+            .iter()
+            .take_while(|f| {
+                let fits = size(f) <= left;
+                if fits {
+                    left -= size(f);
+                }
+                fits
+            })
+            .collect();
         room -= 4 * 1024 - left;
-        if shown.len() < files.len() { view.insert("omitted_skipped".into(), json!(files.len() - shown.len())); }
+        if shown.len() < files.len() {
+            view.insert("omitted_skipped".into(), json!(files.len() - shown.len()));
+        }
         view.insert("skipped".into(), json!(shown));
     }
     let mut shown = Vec::new();
@@ -116,11 +128,16 @@ fn classic_grep_preview(raw: &Value) -> Option<Value> {
             if let Some(map) = hit.as_object_mut() {
                 bare |= map.remove("before").is_some() | map.remove("after").is_some();
                 if let Some(text) = map.get_mut("text").filter(|_| shown.is_empty()) {
-                    *text = json!(crate::output_limit::clip(text.as_str().unwrap_or(""), 2_000));
+                    *text = json!(crate::output_limit::clip(
+                        text.as_str().unwrap_or(""),
+                        2_000
+                    ));
                 }
             }
         }
-        if size(&hit) > room { break; }
+        if size(&hit) > room {
+            break;
+        }
         room -= size(&hit);
         shown.push(hit);
     }
@@ -470,22 +487,48 @@ mod tests {
         for tool in ["grep", "h.grep"] {
             let view = project_tool_result_with_features(tool, &raw, &features);
             let shown = view["matches"].as_array().unwrap().len();
-            assert!(view.to_string().len() <= 32 * 1024 && shown > 60, "{} bytes, {shown} shown", view.to_string().len());
+            assert!(
+                view.to_string().len() <= 32 * 1024 && shown > 60,
+                "{} bytes, {shown} shown",
+                view.to_string().len()
+            );
             assert_eq!(view["matches"][shown - 1], raw["matches"][shown - 1]);
-            assert_eq!((&view["returned_count"], &view["truncated"], &view["omitted_matches"]), (&json!(shown), &json!(true), &json!(200 - shown)));
-            assert!(view["hint"].as_str().unwrap().starts_with(&format!("{} of 200 matches", 200 - shown)), "{}", view["hint"]);
+            assert_eq!(
+                (
+                    &view["returned_count"],
+                    &view["truncated"],
+                    &view["omitted_matches"]
+                ),
+                (&json!(shown), &json!(true), &json!(200 - shown))
+            );
+            assert!(
+                view["hint"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{} of 200 matches", 200 - shown)),
+                "{}",
+                view["hint"]
+            );
         }
         let small = json!({"matches":[hit(1, "a")], "returned_count":1, "truncated":false});
-        assert!(matches!(project_tool_result_with_features("grep", &small, &features), Cow::Borrowed(_)));
+        assert!(matches!(
+            project_tool_result_with_features("grep", &small, &features),
+            Cow::Borrowed(_)
+        ));
 
         // Neither wide context nor a long list of skipped files may push the hit itself out.
         let mut wide = hit(60, "needle");
-        wide["before"] = (0..50).map(|i| json!({"line":i, "text":"y".repeat(2_000)})).collect();
+        wide["before"] = (0..50)
+            .map(|i| json!({"line":i, "text":"y".repeat(2_000)}))
+            .collect();
         let raw = json!({"matches":[wide, hit(61, "needle")], "returned_count":2, "truncated":false,
             "skipped":(0..5_000).map(|i| json!({"path":format!("assets/{i}.bin"), "reason":"binary file"})).collect::<Vec<_>>()});
         let view = project_tool_result_with_features("grep", &raw, &features);
         assert!(view.to_string().len() <= 32 * 1024);
-        assert_eq!(view["matches"], json!([hit(60, "needle"), hit(61, "needle")]));
+        assert_eq!(
+            view["matches"],
+            json!([hit(60, "needle"), hit(61, "needle")])
+        );
         assert_eq!(view["omitted_matches"], 0);
         let listed = view["skipped"].as_array().unwrap().len();
         assert!(listed > 20);

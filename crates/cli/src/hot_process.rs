@@ -813,21 +813,27 @@ fn hot_process_dense_concurrent_commands_all_keep_their_results() {
         "const line = 'x'.repeat(99) + '\\n';\nfor (let i = 0; i < 50; i++) require('node:fs').writeSync(1, line.repeat(200));\nconsole.log('last line');\n",
     )
     .unwrap();
-    let endpoint =
-        format!(r"\\.\pipe\minar-hot-dense-{}", dir.path().file_name().unwrap().to_string_lossy());
+    let endpoint = format!(
+        r"\\.\pipe\minar-hot-dense-{}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    );
     let (ready, waiting) = std::sync::mpsc::sync_channel(1);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let service_endpoint = endpoint.clone();
     let broker = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
-            ready.send(()).unwrap();
-            super::hot::serve(listener, Default::default(), Default::default(), async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-        });
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
+                ready.send(()).unwrap();
+                super::hot::serve(listener, Default::default(), Default::default(), async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+            });
     });
     waiting.recv_timeout(Duration::from_secs(5)).unwrap();
     let commands: Vec<_> = (0..6)
@@ -835,10 +841,20 @@ fn hot_process_dense_concurrent_commands_all_keep_their_results() {
             let (endpoint, root) = (endpoint.clone(), dir.path().to_owned());
             std::thread::spawn(move || {
                 let (host, cancel) = (ProcessClient(endpoint), harness_tools::CancelToken::new());
-                let opts = harness_tools::BashOptions { max_capture_bytes: Some(64 * 1024), ..Default::default() };
+                let opts = harness_tools::BashOptions {
+                    max_capture_bytes: Some(64 * 1024),
+                    ..Default::default()
+                };
                 let id = harness_types::JobId::new(format!("dense-{i}"));
                 let mut bash = harness_tools::exec::keeper::KeeperBash::start_nested(
-                    &root, "node dense.cjs", id, &opts, &Default::default(), &host, &cancel, None,
+                    &root,
+                    "node dense.cjs",
+                    id,
+                    &opts,
+                    &Default::default(),
+                    &host,
+                    &cancel,
+                    None,
                 )
                 .unwrap();
                 loop {

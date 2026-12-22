@@ -1436,7 +1436,10 @@ fn connect_stdio_server(
     cancelled: &impl Fn() -> bool,
 ) -> Result<LiveStdioConnection, String> {
     // Later keys win in `envs`, and Windows ignores their case.
-    let path = cfg.env.iter().rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"));
+    let path = cfg
+        .env
+        .iter()
+        .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"));
     let path = path.map(|(_, dirs)| std::ffi::OsStr::new(dirs));
     let program = harness_process::resolve_program(cfg.command.trim(), path);
     let mut cmd = harness_process::command(program);
@@ -2144,19 +2147,31 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         let snap = host.apply_config_sync(McpConfig {
             servers: [("lists".to_owned(), cfg)].into(),
         });
-        assert_eq!(snap.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["shown"]);
+        assert_eq!(
+            snap.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["shown"]
+        );
         for tool in ["hidden", "blocked"] {
             let err = host
                 .call_tool("lists", tool, json!({}), None, CancelToken::new())
                 .await
                 .expect_err("a tool the lists leave out must not run");
-            assert!(err.starts_with("PERMISSION_DENIED:") && err.contains(tool), "{err}");
+            assert!(
+                err.starts_with("PERMISSION_DENIED:") && err.contains(tool),
+                "{err}"
+            );
         }
         let out = host
             .call_tool("lists", "shown", json!({}), None, CancelToken::new())
             .await
             .unwrap();
-        assert_eq!(out.output, "shown", "the server must never see the refused calls");
+        assert_eq!(
+            out.output, "shown",
+            "the server must never see the refused calls"
+        );
         host.shutdown();
     }
 
