@@ -348,6 +348,28 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
     f.shutdown().await;
 }
 
+/// 以前作业页的“停止”只改了库：子代理照常运行，跑完的结果反而送不到父会话。
+/// Stop on the jobs page used to change only the row: the child kept running and its result was then dropped.
+#[harness_fixture_test::test]
+async fn stopping_a_subagent_job_stops_the_child_and_reports_to_the_parent() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(Arc::new(tokio::sync::Notify::new()), vec![]));
+    provider.push_low(tool_call_events("bg-stop", "subagent", json!({"task":"endless", "context":"fresh"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_CONTINUED".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_WOKE".into() }]);
+    send(&f, &sid, "bg-stop-turn").await;
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_CONTINUED");
+    let jobs = f.service.job_list(json!({"session_id":sid})).unwrap();
+    let job = jobs["jobs"].as_array().unwrap().iter().find(|j| j["kind"] == "subagent").unwrap()["job_id"].clone();
+    let reply = f.service.job_cancel(&f.admin, w11_review_tests::command("stop-child-job", json!({"job_id":job,"session_id":sid}))).unwrap();
+    assert_eq!(reply["cancelled"], true);
+    wait_for(|| f.service.registry.subagent_runs.lock().unwrap().is_empty().then_some(())).await;
+    let ended = wait_for(|| f.events(&sid, "subagent.failed").into_iter().next()).await;
+    assert_eq!(ended["state"], "cancelled");
+    wait_for(|| notice(&f, &sid, "interrupted")).await;
+    f.shutdown().await;
+}
+
 #[harness_fixture_test::test]
 async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;

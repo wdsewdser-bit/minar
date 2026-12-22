@@ -2451,6 +2451,36 @@ mod tests {
         f.shutdown().await;
     }
 
+    /// 从界面停止作业时抢先改库，会让作业自己的结算落空：输出和完成通知都丢，模型不知道作业停了。
+    /// Writing the row first on a UI stop made the job's own settlement a no-op, losing its output and notice.
+    #[harness_fixture_test::test]
+    async fn stopping_a_live_job_leaves_its_output_and_notice_to_its_settlement() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        let (jobs, _) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "stopped-job-origin");
+        script_reply(&f);
+        let cancel = CancelToken::new();
+        let job = jobs.register_bridge_job(JobKind::Exec, "long build".into(), cancel.clone(), "stopped-job-origin");
+        assert!(jobs.promote(&job).unwrap());
+        let reply = f.service.job_cancel(&f.admin, w11_review_tests::command("stop-live-job", json!({"job_id":job,"session_id":sid}))).unwrap();
+        assert_eq!(reply["cancelled"], true);
+        assert!(cancel.is_cancelled());
+        jobs.finish_job_with_result(&job, JobState::Cancelled, None, vec![], None, Some("partial build output".into()), 0);
+        let id = job.to_string();
+        let (state, result): (String, Option<String>) = f.service.store.read_with(move |c| {
+            Ok(c.query_row("SELECT state,result_json FROM job WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        }).unwrap();
+        assert_eq!(state, "cancelled");
+        assert!(result.unwrap_or_default().contains("partial build output"));
+        assert!(f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().is_some());
+        let ended: Vec<_> = f.events(&sid, "job.changed").into_iter().filter(|e| e["job_id"] == job.as_str() && e["state"] == "cancelled").collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0]["output_summary"], "partial build output");
+        f.shutdown().await;
+    }
+
     #[harness_fixture_test::test]
     async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
         let f = Fixture::new();

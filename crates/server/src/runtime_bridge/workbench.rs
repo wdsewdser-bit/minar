@@ -1050,24 +1050,38 @@ impl RuntimeService {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
 
-        let runners: Vec<(String, harness_tools::JobRegistry)> = {
+        let runners: Vec<harness_tools::JobRegistry> = {
             let map = self.sessions.lock().expect("sessions");
             map.iter()
                 .filter(|(sid, _)| session_filter.as_deref().is_none_or(|f| f == sid.as_str()))
-                .map(|(sid, st)| (sid.clone(), st.session_tool_runner.jobs.clone()))
+                .map(|(_, st)| st.session_tool_runner.jobs.clone())
                 .collect()
         };
+        // 还在运行的作业只发停止请求，状态、输出和完成通知由它自己的结算写库；抢先改库会让结算落空。
+        // A running job is only asked to stop: its own settlement stores the state, output and notice,
+        // and finds nothing to settle if this call has already rewritten the row.
         let target_id = JobId::new(&job_id);
-        let mut live_found = false;
-        let mut live_cancelled = false;
-        let mut live_state: Option<String> = None;
-        for (_, registry) in runners {
-            if registry.get(&target_id).is_some() {
-                live_found = true;
-                live_cancelled = registry.cancel(&target_id);
-                live_state = registry.get(&target_id).map(|r| r.state.as_str().to_owned());
-                break;
+        let registry = runners.iter().find(|registry| registry.get(&target_id).is_some());
+        let mut live = registry.filter(|registry| !registry.is_settled(&target_id)).map(|registry| registry.cancel(&target_id));
+        let mut live_state = registry.and_then(|registry| registry.get(&target_id)).map(|r| r.state.as_str().to_owned());
+        if registry.is_none() {
+            let (jid, sf) = (job_id.clone(), session_filter.clone());
+            let child: Option<(String, String)> = self.store.read_with(move |c| {
+                let mut q = c.prepare("SELECT session_id, json_extract(spec_json,'$.child_id') FROM job
+                    WHERE id=?1 AND kind='subagent' AND state='running' AND json_extract(spec_json,'$.child_id') IS NOT NULL
+                      AND (?2 IS NULL OR session_id=?2)")?;
+                let mut rows = q.query((&jid, sf.as_deref()))?;
+                Ok(match rows.next()? { Some(r) => Some((r.get(0)?, r.get(1)?)), None => None })
+            })?;
+            if let Some((parent, child)) = child {
+                let reply = self.session_stop_subagent(json!({ "session_id": parent, "subagent_id": child }))?;
+                if reply["status"] == "requested" {
+                    (live, live_state) = (Some(true), Some("running".to_owned()));
+                }
             }
+        }
+        if let Some(cancelled) = live {
+            return self.finish_job_cancel(cmd, job_id, cancelled, live_state);
         }
 
         let jid_db = job_id.clone();
@@ -1122,13 +1136,14 @@ impl RuntimeService {
                 .map_err(Error::from)
         })?;
 
-        if !live_found && !db_found {
+        if !db_found && live_state.is_none() {
             return Err(Error::not_found());
         }
-        let cancelled = live_cancelled || db_cancelled;
-        let state = live_state
-            .or(db_state)
-            .unwrap_or_else(|| if cancelled { "cancelled".into() } else { "unknown".into() });
+        self.finish_job_cancel(cmd, job_id, db_cancelled, db_state.or(live_state))
+    }
+
+    fn finish_job_cancel(&self, cmd: Option<IdempotentCommand>, job_id: String, cancelled: bool, state: Option<String>) -> Result<Value> {
+        let state = state.unwrap_or_else(|| if cancelled { "cancelled".into() } else { "unknown".into() });
         let acceptance = json!({
             "job_id": job_id,
             "cancelled": cancelled,
