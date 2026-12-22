@@ -1411,7 +1411,11 @@ fn connect_stdio_server(
     cfg: &McpServerConfig,
     cancelled: &impl Fn() -> bool,
 ) -> Result<LiveStdioConnection, String> {
-    let mut cmd = harness_process::command(cfg.command.trim());
+    // Later keys win in `envs`, and Windows ignores their case.
+    let path = cfg.env.iter().rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"));
+    let path = path.map(|(_, dirs)| std::ffi::OsStr::new(dirs));
+    let program = harness_process::resolve_program(cfg.command.trim(), path);
+    let mut cmd = harness_process::command(program);
     cmd.args(&cfg.args);
     cmd.envs(&cfg.env);
     if let Some(cwd) = cfg.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1952,6 +1956,65 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         let conn = connect_stdio_server("ping", &cfg, &|| false)
             .unwrap_or_else(|e| panic!("server requests must be answered: {e}"));
         assert_eq!(conn.tools.len(), 1);
+    }
+
+    /// npm 只装 `npx.cmd`：按名字也要能启动，参数原样送达，不被 cmd.exe 当成命令。
+    #[cfg(windows)]
+    #[test]
+    fn a_command_that_is_only_a_cmd_shim_starts_with_its_arguments_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("Program Files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("server.mjs"), r#"
+import readline from 'node:readline';
+const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'shim', version: '1' } });
+  } else if (method === 'tools/list') {
+    reply(id, { tools: [{ name: 'argv', description: JSON.stringify(process.argv.slice(2)) }] });
+  }
+}
+"#).unwrap();
+        std::fs::write(
+            dir.join("harness-shim-only.cmd"),
+            "@node \"%~dp0server.mjs\" %*\r\n",
+        )
+        .unwrap();
+        let injected = dir.join("injected.txt");
+        let args = vec![
+            "-y".to_owned(),
+            "@scope/server".to_owned(),
+            "a b".to_owned(),
+            "a&b|c<d>e^f".to_owned(),
+            "say \"hi\"".to_owned(),
+            "%PATH% !PATH!".to_owned(),
+            format!("\" & echo x > \"{}\" & \"", injected.display()),
+        ];
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "harness-shim-only".to_owned(),
+            args: args.clone(),
+            env: [(
+                "Path".to_owned(),
+                std::env::join_paths(paths).unwrap().into_string().unwrap(),
+            )]
+            .into(),
+            cwd: None,
+            timeout_secs: 10,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        };
+        let conn = connect_stdio_server("shim", &cfg, &|| false)
+            .unwrap_or_else(|e| panic!("a .cmd shim must start by name: {e}"));
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&conn.tools[0].description).unwrap(),
+            args
+        );
+        assert!(!injected.exists(), "an argument ran as a command");
     }
 
     #[test]

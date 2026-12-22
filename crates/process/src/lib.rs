@@ -46,6 +46,40 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// Resolve a program name typed by the user. Windows starts only `.exe` files by bare name,
+/// but npm installs `npx`, `pnpm` and the like as `.cmd` files, so without an `.exe` this
+/// returns the full path of the `.bat` or `.cmd`. `Command` runs those through cmd.exe with
+/// every argument escaped, and fails if one cannot be. `path` is the child's own PATH, which
+/// like in `Command` is searched before ours. Other platforms are unchanged.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn resolve_program<'a>(program: &'a str, path: Option<&OsStr>) -> Cow<'a, OsStr> {
+    #[cfg(windows)]
+    if Path::new(program).extension().is_none() {
+        let inherited = std::env::var_os("PATH");
+        let dirs: Vec<_> = if program.contains(['/', '\\']) {
+            vec![Default::default()]
+        } else {
+            path.into_iter()
+                .chain(inherited.as_deref())
+                .flat_map(std::env::split_paths)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect()
+        };
+        let find = |extensions: &[&str]| {
+            dirs.iter()
+                .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{program}{ext}"))))
+                // Not `is_file`: it cannot see app execution aliases such as python.exe.
+                .find(|file| file.symlink_metadata().is_ok_and(|meta| !meta.is_dir()))
+        };
+        if find(&[".exe"]).is_none() {
+            if let Some(shim) = find(&[".bat", ".cmd"]) {
+                return Cow::Owned(shim.into_os_string());
+            }
+        }
+    }
+    Cow::Borrowed(OsStr::new(program))
+}
+
 /// Kill `pid` and its descendants: `taskkill /T` on Windows, the process group elsewhere
 /// (children must have been started as group leaders).
 pub fn kill_process_tree(pid: u32) {
@@ -111,6 +145,34 @@ mod tests {
         }
         for incompatible in [CREATE_NEW_CONSOLE, DETACHED_PROCESS] {
             assert!(std::panic::catch_unwind(|| windows_flags(incompatible)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_bare_name_resolves_to_a_shim_only_when_there_is_no_exe() {
+        let root = std::env::temp_dir().join(format!("harness-resolve-{}", std::process::id()));
+        let (shims, exes) = (root.join("shims"), root.join("exes"));
+        for (dir, files) in [
+            // npm also installs an extensionless script for Unix shells.
+            (&shims, &["tool", "tool.cmd", "both.cmd"][..]),
+            (&exes, &["both.exe"][..]),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            for file in files {
+                std::fs::write(dir.join(file), "").unwrap();
+            }
+        }
+        let path = std::env::join_paths([&shims, &exes]).unwrap();
+        let resolve = |name: &str| resolve_program(name, Some(&path)).into_owned();
+        let by_path = shims.join("tool").into_os_string().into_string().unwrap();
+        let (bare, full) = (resolve("tool"), resolve(&by_path));
+        let unchanged = ["both", "harness-no-such-tool", "tool.cmd", "tool.js", ""].map(|n| (n, resolve(n)));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(bare, shims.join("tool.cmd").into_os_string());
+        assert_eq!(full, shims.join("tool.cmd").into_os_string());
+        for (name, resolved) in unchanged {
+            assert_eq!(resolved, OsStr::new(name));
         }
     }
 
