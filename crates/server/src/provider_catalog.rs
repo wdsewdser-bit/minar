@@ -155,8 +155,14 @@ impl ProviderRegistry {
     pub(crate) fn set_test_availability(&self,id:&str,available:bool){self.catalog.states.lock().unwrap().insert(id.into(),json!({"available":available}));}
 
     pub(crate) fn thinking_capability(&self,provider:&str,model:&str)->Option<Value> {self.catalog.states.lock().ok()?.get(provider)?.get("thinking_capabilities")?.get(model).cloned()}
-    /// True only for a confirmed outage; an inconclusive (transient) check is not one.
-    pub fn catalog_definitely_unavailable(&self,id:&str)->bool{self.catalog.states.lock().unwrap().get(id).is_some_and(|v|v["available"]==false&&v["transient"]!=true)}
+    /// Whether this id is configured at all, working or not.
+    pub(crate) fn provider_exists(&self,id:&str)->bool{self.catalog.specs.lock().unwrap().contains_key(id)||self.get_provider(id).is_some()}
+    /// True only for a confirmed outage; an inconclusive (transient) check is not one. A provider
+    /// nobody configured never answers either: a tier may still name one that was deleted.
+    pub fn catalog_definitely_unavailable(&self,id:&str)->bool{
+        let verdict=self.catalog.states.lock().unwrap().get(id).map(|v|v["available"]==false&&v["transient"]!=true);
+        verdict.unwrap_or_else(||!self.provider_exists(id))
+    }
     pub fn catalog_available(&self,id:&str)->Option<bool>{self.catalog.states.lock().unwrap().get(id).and_then(|v|v["available"].as_bool())}
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
@@ -533,6 +539,17 @@ mod tests {
         assert!(registry.catalog_definitely_unavailable("agy"));
         registry.catalog.set_test_state("agy", json!({"available":true}));
         assert!(!registry.catalog_definitely_unavailable("agy"));
+    }
+
+    #[test]
+    fn a_provider_nobody_configured_is_a_definite_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let registry = ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap());
+        let configured = ProviderConfig { id: "configured".into(), kind: "chat_completions".into(), ..Default::default() };
+        registry.configure_catalog(dir.path().join("config.json"), vec![configured]);
+        assert!(registry.catalog_definitely_unavailable("deleted"));
+        assert!(!registry.catalog_definitely_unavailable("configured"), "nobody has checked it yet");
     }
 
     #[tokio::test]

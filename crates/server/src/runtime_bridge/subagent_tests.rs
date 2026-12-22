@@ -1133,6 +1133,41 @@ async fn subagent_follows_user_config_med_over_stale_db_binding() {
     assert_eq!(machine_model(&f, "med"), "model-high");
 }
 
+#[harness_fixture_test::test]
+async fn startup_can_name_the_tiers_whose_provider_is_gone() {
+    let (f, _provider, _sid) = setup_tiered_fixture("auto_approve").await;
+    assert!(f.service.tiers_without_provider().unwrap().is_empty());
+    f.service
+        .store
+        .write_with(|tx, _| Ok(tx.execute("UPDATE tier_binding SET primary_provider_id='gone' WHERE scope='machine' AND tier='high'", [])?))
+        .unwrap();
+    assert_eq!(f.service.tiers_without_provider().unwrap(), [(Tier::High, "gone".to_owned())]);
+}
+
+/// Shipping a new default is not a config edit, so a tier set in the UI stays. Writing the old
+/// default back into the config is one.
+#[harness_fixture_test::test]
+async fn a_new_shipped_default_is_not_a_config_edit() {
+    let (f, _provider, _sid) = setup_tiered_fixture("auto_approve").await;
+    let retired = tiered_bindings("model-low", "model-med");
+    let current = tiered_bindings("model-high", "model-med");
+    let shipped: Vec<_> = retired[..1].iter().chain(&current).cloned().collect();
+    let sync = |config: &[harness_types::TierBindingInfo]| {
+        *f.service.default_bindings.lock().unwrap() = config.to_vec();
+        f.service.sync_config_tiers(&shipped).unwrap()
+    };
+    f.service
+        .tier_set(&f.admin, command("ui-low", json!({"scope":"machine","tier":"low","primary":{"provider_id":"tiered","model_id":"model-ui-low","default_thinking":"off"}})))
+        .await
+        .unwrap();
+    for config in [&retired, &current] {
+        assert!(sync(config).is_empty());
+        assert_eq!(machine_model(&f, "low"), "model-ui-low");
+    }
+    assert_eq!(sync(&retired), vec![Tier::Low]);
+    assert_eq!(machine_model(&f, "low"), "model-low");
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_images_but_cannot_nest() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;

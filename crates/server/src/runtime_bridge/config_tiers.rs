@@ -3,10 +3,10 @@
 //!
 //! DB 的 tier_binding 表只在首次启动时由 config 播种，之后 config.json 的改动会被 DB 缓存盖住
 //! （8787 实测：config med=haiku，DB 仍是 sonnet，防滑坡子代理用了 sonnet）。
-//! 规则：按档位比较“本次 config”与“上次已应用的 config”（没有记录时以内置默认值为基线），
-//! 只有变了的档位才覆盖 DB；界面 tier.set 改过、config 没变的档位保留。即“最后一次修改生效”。
+//! 规则：按档位比较“本次 config”与“上次已应用的 config”（没有记录时以内置默认值为基线，
+//! 出厂默认值换代不算改动），只有变了的档位才覆盖 DB；界面 tier.set 改过、config 没变的档位保留。即“最后一次修改生效”。
 //! The DB was only seeded once, so later config.json edits were masked. Per tier, compare the
-//! current config with the last applied config (builtin defaults when unknown) and overwrite only
+//! current config with the last applied config (builtin defaults when unknown; a newer builtin default is no edit) and overwrite only
 //! tiers that changed; tiers edited via tier.set with an unchanged config are kept.
 
 use super::*;
@@ -16,10 +16,11 @@ const BACKUP_KEY: &str = "config_tiers_sync_backup";
 
 impl RuntimeService {
     /// 返回被 config 覆盖的档位 / Returns tiers overwritten from config.
-    pub fn sync_config_tiers(&self, builtin: &[TierBindingInfo]) -> Result<Vec<Tier>> {
+    /// `shipped` lists every default ever shipped, older ones first.
+    pub fn sync_config_tiers(&self, shipped: &[TierBindingInfo]) -> Result<Vec<Tier>> {
         let config = self.default_bindings.lock().expect("tiers").clone();
         let config_json = serde_json::to_string(&config)?;
-        let builtin = builtin.to_vec();
+        let shipped = shipped.to_vec();
         let now = auth::now_ms();
         let changed = self.store.write_with(move |tx, _| {
             let prev_json: String = tx.query_row(
@@ -27,12 +28,16 @@ impl RuntimeService {
                 [APPLIED_KEY],
                 |r| r.get(0),
             )?;
-            let prev: Vec<TierBindingInfo> = serde_json::from_str(&prev_json).unwrap_or(builtin);
-            let prev: BTreeMap<Tier, TierBindingInfo> = prev.into_iter().map(|b| (b.tier, b)).collect();
+            let prev: Vec<TierBindingInfo> = serde_json::from_str(&prev_json).unwrap_or_default();
+            let release = |b: &TierBindingInfo| shipped.iter().position(|s| s == b);
             let mut changed = Vec::new();
             let mut backups = Vec::new();
             for b in &config {
-                if prev.get(&b.tier) == Some(b) {
+                let applied = prev.iter().find(|p| p.tier == b.tier);
+                let upgraded = release(b).is_some_and(|new| {
+                    applied.is_none_or(|a| release(a).is_some_and(|old| old < new))
+                });
+                if applied == Some(b) || upgraded {
                     continue;
                 }
                 let old: String = tx.query_row(
@@ -82,5 +87,15 @@ impl RuntimeService {
             Ok(changed)
         })?;
         Ok(changed)
+    }
+
+    /// Machine tiers that name a provider nobody configured, for example one deleted since.
+    pub fn tiers_without_provider(&self) -> Result<Vec<(Tier, String)>> {
+        let tiers = self.load_tier_config("startup", Tier::Low, None)?.tier_bindings;
+        let targets = tiers.into_iter().flat_map(|b| {
+            let tier = b.tier;
+            std::iter::once(b.primary).chain(b.fallback).map(move |t| (tier, t.provider_id.to_string()))
+        });
+        Ok(targets.filter(|(_, id)| !self.registry.provider_exists(id)).collect())
     }
 }

@@ -239,6 +239,9 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
         let r=Arc::new(RuntimeService::new(store.clone(),server.dispatcher.clone(),registry,cfg.to_tier_bindings())?);
         let synced=r.sync_config_tiers(&AppConfig::builtin_tier_bindings())?;
         if !synced.is_empty(){eprintln!("config.json tier bindings applied: {synced:?}");}
+        for (tier,provider) in r.tiers_without_provider().unwrap_or_default() {
+            eprintln!("Warning: tier {tier:?} uses provider {provider}, which is not configured; choose another one in Settings / 档位 {tier:?} 指向没有配置的供应商 {provider}，请在设置里重新选择");
+        }
         r
     };
     let runtime_for_shutdown = Arc::clone(&runtime);

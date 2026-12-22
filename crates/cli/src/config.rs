@@ -187,7 +187,7 @@ impl Default for AppConfig {
             model_overrides: std::collections::BTreeMap::new(),
             decision_api: Default::default(),
             providers,
-            tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"claude-sonnet-5-5","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
+            tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"claude-bridge","model_id":"claude-haiku-5-5","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"claude-sonnet-5-5","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
             web_dist: None,
             lan: LanConfig::default(),
             background_on_session_end: Default::default(),
@@ -195,10 +195,18 @@ impl Default for AppConfig {
     }
 }
 
+/// The low tier shipped before, and what the schema 18 migration installs. Few people run its bridge.
+fn retired_low_tier() -> serde_json::Value {
+    serde_json::json!({"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null})
+}
+
 impl AppConfig {
-    /// 内置默认档位，作为 config 档位同步的基线 / Builtin tier defaults, baseline for config tier sync.
+    /// 出过厂的默认档位（旧的在前），作为 config 档位同步的基线 / Every tier default ever shipped, older ones first: the baseline for config tier sync.
     pub fn builtin_tier_bindings() -> Vec<harness_types::TierBindingInfo> {
-        Self::default().to_tier_bindings()
+        let retired = serde_json::from_value(retired_low_tier()).expect("retired tier");
+        let mut shipped = vec![to_binding(Tier::Low, &retired)];
+        shipped.extend(Self::default().to_tier_bindings());
+        shipped
     }
 
     /// 显式保存监听地址，保留其他配置与未知字段 / Explicitly save listeners, preserving other and unknown fields.
@@ -248,7 +256,7 @@ impl AppConfig {
             }
             let low=&value["tiers"]["low"]["primary"];
             if low==&serde_json::json!({"provider_id":"command","model_id":"deepseek/deepseek-v4.1-flash","default_thinking":"off"}) && value["tiers"]["low"]["fallback"].is_null() {
-                value["tiers"]["low"]=defaults["tiers"]["low"].clone();
+                value["tiers"]["low"]=retired_low_tier();
             }
             value["schema_version"]=serde_json::json!(18);
             std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
@@ -425,7 +433,11 @@ mod tests {
     #[test]
     fn defaults_use_registered_personal_backends_and_saved_models_survive() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.tiers.low.primary.model_id, "deepseek-v4.1-flash");
+        assert_eq!((&*cfg.tiers.low.primary.provider_id, &*cfg.tiers.low.primary.model_id), ("claude-bridge", "claude-haiku-5-5"));
+        // The default it replaced is still known, so that an upgrade does not read as a config edit.
+        let shipped = AppConfig::builtin_tier_bindings();
+        assert_eq!((shipped[0].tier, shipped[0].primary.provider_id.as_str()), (Tier::Low, "workbuddy"));
+        assert_eq!(shipped[1..], cfg.to_tier_bindings());
         assert_eq!(cfg.tiers.med.primary.provider_id, "claude-bridge");
         assert_eq!(cfg.tiers.high.primary.model_id, "claude-opus-5-5");
         assert_eq!(cfg.tiers.xhigh.primary.default_thinking, ThinkingLevel::XHigh);
@@ -474,7 +486,7 @@ mod tests {
         v["tiers"]["low"]["primary"]["model_id"]=serde_json::json!("gpt-5");
         let old=serde_json::to_string(&v).unwrap();std::fs::write(&path,&old).unwrap();
         let cfg=AppConfig::load(Some(&path),dir.path()).unwrap();
-        assert_eq!(cfg.tiers.low.primary.provider_id,"workbuddy");assert_eq!(cfg.tiers.med.fallback.unwrap().default_thinking,ThinkingLevel::High);
+        assert_eq!(cfg.tiers.low.primary.provider_id,"claude-bridge");assert_eq!(cfg.tiers.med.fallback.unwrap().default_thinking,ThinkingLevel::High);
         assert_eq!(std::fs::read_to_string(dir.path().join("config.json.bak-w16d")).unwrap(),old);
         let saved:serde_json::Value=serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();assert_eq!(saved["other"],v["other"]);assert_eq!(saved["lan"],v["lan"]);
         AppConfig::load(Some(&path),dir.path()).unwrap();assert_eq!(std::fs::read_to_string(dir.path().join("config.json.bak-w16d")).unwrap(),old);
