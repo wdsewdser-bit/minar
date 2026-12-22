@@ -80,6 +80,11 @@ pub struct AgyCooldown {
 
 impl AgyCooldown {
     pub fn from_reset(now: i64, reset: Option<i64>, previous: Option<&Self>) -> Self {
+        // Requests that were already running when the account hit its limit report it once more.
+        // That is still the same round: keep the cooldown, or the reset time, that it started with.
+        if let (None, Some(current)) = (reset, previous.filter(|c| c.until > now)) {
+            return current.clone();
+        }
         let attempts = if reset.is_some() {
             0
         } else {
@@ -1859,6 +1864,25 @@ mod tests {
             .find(|f| f.file_name().to_string_lossy().starts_with("index.json.damaged-"))
             .expect("the damaged index is kept");
         assert_eq!(fs::read(kept.path()).unwrap(), damaged);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_rate_limits_of_one_account_count_as_one_round() {
+        let (root, session, key_a, _) = two_accounts("concurrent");
+        let until = |now| account(&session.status_at(now), &key_a)["cooldown_until"].clone();
+        // Three requests were already running when the account hit its limit.
+        for now in [20_000, 20_100, 21_000] {
+            session.handle_rate_limit_at(&key_a, None, "HTTP 429", now);
+        }
+        assert_eq!(until(21_000), 20_000 + 300_000);
+        // Limited again after the cooldown: that is the second round.
+        session.handle_rate_limit_at(&key_a, None, "HTTP 429", 400_000);
+        assert_eq!(until(400_000), 400_000 + 600_000);
+        // A reset time from the upstream wins, and a late reply without one does not shorten it.
+        session.handle_rate_limit_at(&key_a, Some(9_000_000), "HTTP 429", 400_500);
+        session.handle_rate_limit_at(&key_a, None, "HTTP 429", 401_000);
+        assert_eq!(until(401_000), 9_000_000);
         let _ = fs::remove_dir_all(&root);
     }
 
