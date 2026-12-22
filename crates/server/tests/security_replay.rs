@@ -1322,7 +1322,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
     impl AgyCommandRunner for Slow {
         fn version(&self,_:&Path)->Result<String,ProviderError>{Ok("fake".into())}
         fn usage(&self,_:&Path)->Result<String,ProviderError>{unreachable!()}
-        fn usage_controlled(&self,_:&Path,cancel:&CancellationToken,_:Duration)->Result<String,ProviderError>{
+        fn usage_for_account(&self,_:&Path,_:Option<&Path>,cancel:&CancellationToken,_:Duration)->Result<String,ProviderError>{
             self.0.fetch_add(1,Ordering::SeqCst);
             while !cancel.is_cancelled(){std::thread::sleep(Duration::from_millis(5));}
             Err(ProviderError::Cancelled)

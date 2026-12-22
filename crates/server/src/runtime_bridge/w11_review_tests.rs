@@ -740,7 +740,7 @@ async fn tier_set_on_other_tier_keeps_session_explicit_selection() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actor_apply_failure_is_reported_and_next_access_recovers_settings() {
+async fn updating_a_session_whose_actor_ended_applies_the_settings() {
     let f = Fixture::new();
     let sid = f.create();
     f.service
@@ -749,8 +749,7 @@ async fn actor_apply_failure_is_reported_and_next_access_recovers_settings() {
         .shutdown()
         .await
         .unwrap();
-    let result = f
-        .service
+    f.service
         .session_update(
             &f.admin,
             command(
@@ -759,12 +758,8 @@ async fn actor_apply_failure_is_reported_and_next_access_recovers_settings() {
         "expected_seq":f.seq(&sid), "patch":{"explicit_model":"test/two", "thinking":"high"}}),
             ),
         )
-        .await;
-    assert!(result.is_err());
-    assert_eq!(
-        f.events(&sid, "error.recorded").last().unwrap()["scope"],
-        "session.update.apply"
-    );
+        .await
+        .unwrap();
     f.service
         .ensure_session(&sid)
         .unwrap()

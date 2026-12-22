@@ -663,7 +663,7 @@ mod tests {
         let audits=Arc::new(Mutex::new(Vec::new()));let sink=audits.clone();
         backend.set_audit_sink(Arc::new(move|a|sink.lock().unwrap().push(a)));
         let res=backend.decide_turn("s1".into(),"inspect".into(),[("file_3".into(),"f3".into())].into(),[("anchor_0".into(),"a0".into())].into()).await;
-        let _=task.await;
+        task.abort();
         let DecisionResult::Available(td)=res else {panic!("expected available");};
         assert!((td.file_scores["file_3"]-0.9845).abs()<1e-12);
         assert!((0.0..=1.0).contains(&td.file_scores["file_3"]));
@@ -679,7 +679,7 @@ mod tests {
         let (ep2,task2)=serve_once(bad_payload).await;
         backend.configure(DecisionConfig{endpoint:ep2,api_key_env:"HARNESS_DECISION_UNIT_TEST_KEY".into(),prefetch_backend:"gemini".into(),timeout_ms:1500,..Default::default()});
         let bad=backend.decide_turn("s1".into(),"inspect".into(),[("file_3".into(),"f3".into())].into(),BTreeMap::new()).await;
-        let _=task2.await;
+        task2.abort();
         assert!(matches!(bad,DecisionResult::Unavailable(_)));
     }
 
