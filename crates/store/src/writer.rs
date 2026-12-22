@@ -318,6 +318,20 @@ fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// TRUNCATE keeps the write lock from start to finish, so on its own it makes every write wait for the
+/// whole copy and its fsync: seconds on a busy disk. PASSIVE does the same copy without that lock.
+fn checkpoint_in_background(conn: &Connection) -> Result<(), StoreError> {
+    let mut seen = None;
+    for _ in 0..3 {
+        let frames: i64 = conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| r.get(1))?;
+        // Nothing was written since the last pass: what is left for TRUNCATE is cutting the file.
+        if seen.replace(frames) == Some(frames) {
+            break;
+        }
+    }
+    checkpoint_truncate(conn)
+}
+
 /// Wait for a quiet period before using the separate connection for best-effort truncation.
 fn run_periodic_checkpoint(
     conn: Connection,
@@ -354,7 +368,7 @@ fn run_periodic_checkpoint(
                 let result = conn
                     .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
                     .map_err(StoreError::from)
-                    .and_then(|_| checkpoint_truncate(&conn));
+                    .and_then(|_| checkpoint_in_background(&conn));
                 match result {
                     Ok(()) => {
                         backoff = None;
@@ -2699,6 +2713,36 @@ mod slow_log_tests {
         assert!(lines.iter().any(|l| l.starts_with("Store write slow: total_ms=") && l.ends_with(&here(write_line))), "{lines:#?}");
         assert_eq!(lines.iter().filter(|l| l.contains(file!())).count(), 2, "fast reads stay silent: {lines:#?}");
         store.shutdown().unwrap();
+    }
+
+    #[test]
+fn a_background_checkpoint_does_not_hold_up_writers_while_it_copies_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL; CREATE TABLE t(v BLOB);").unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        // How much of one checkpoint of a 32 MB WAL a writer spends locked out; None if the probe got in its way.
+        let locked_out = || {
+            writer.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000) INSERT INTO t SELECT randomblob(16000) FROM n;").unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            let started = Instant::now();
+            let checkpoint = thread::spawn(move || checkpoint_in_background(&conn));
+            let mut blocked = Duration::ZERO;
+            while !checkpoint.is_finished() {
+                let asked = Instant::now();
+                let refused = writer.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_err();
+                thread::sleep(Duration::from_millis(1));
+                if refused { blocked += asked.elapsed(); }
+            }
+            let total = started.elapsed();
+            checkpoint.join().unwrap().ok().map(|()| blocked.as_secs_f64() / total.as_secs_f64())
+        };
+        // Best of a few rounds, because a loaded machine can stall any one of them.
+        let shares: Vec<f64> = (0..6).filter_map(|_| locked_out()).take(3).collect();
+        assert!(shares.iter().any(|share| *share < 0.5), "share of the checkpoint in which writes were refused: {shares:?}");
+        assert_eq!(std::fs::metadata(dir.path().join("database.sqlite-wal")).unwrap().len(), 0, "the WAL is still truncated");
     }
 
     #[test]
