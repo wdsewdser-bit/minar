@@ -31,6 +31,7 @@ pub(super) struct NotificationWorker {
     busy_task: tokio::task::JoinHandle<()>,
     urgent_task: tokio::task::JoinHandle<()>,
     urgent: mpsc::Sender<()>,
+    inflight: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(test)]
     pub(super) rounds: tokio::sync::watch::Receiver<u64>,
 }
@@ -40,6 +41,36 @@ impl Drop for NotificationWorker {
         self.task.abort();
         self.busy_task.abort();
         self.urgent_task.abort();
+    }
+}
+
+type Reply = tokio::sync::oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>;
+
+/// Notices carried by a run adopted in a hot switch, held in flight until that run ends.
+#[derive(Default)]
+pub(super) struct CarriedNotices {
+    inflight: Arc<Mutex<BTreeSet<String>>>,
+    ids: Vec<String>,
+}
+
+impl CarriedNotices {
+    /// Release the notices once the adopted run has replied.
+    pub(super) fn until(self, reply: Reply) -> Reply {
+        if self.ids.is_empty() { return reply; }
+        let (tx, settled) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let outcome = reply.await;
+            drop(self);
+            if let Ok(outcome) = outcome { let _ = tx.send(outcome); }
+        });
+        settled
+    }
+}
+
+impl Drop for CarriedNotices {
+    fn drop(&mut self) {
+        let mut inflight = self.inflight.lock().unwrap();
+        for id in &self.ids { inflight.remove(id); }
     }
 }
 
@@ -56,8 +87,8 @@ struct Drain {
     handle: SessionActorHandle,
     jobs: harness_tools::JobRegistry,
     features: Arc<Mutex<HarnessFeatures>>,
-    /// Notification IDs admitted by either loop and not yet settled.
-    inflight: Mutex<BTreeSet<String>>,
+    /// Notification IDs admitted by either loop, or carried by an adopted run, and not yet settled.
+    inflight: Arc<Mutex<BTreeSet<String>>>,
     /// A delayed re-wake for a skipped resume cue is pending (at most one per session).
     retry_armed: Arc<AtomicBool>,
     retry_attempt: AtomicU32,
@@ -333,6 +364,13 @@ impl NotificationWorker {
         let _ = (&mut self.urgent_task).await;
     }
 
+    /// A run adopted in a hot switch already carries these notices, and they stay undelivered until
+    /// it ends. Queued again, they would end that run early and then start no turn of their own.
+    pub(super) fn carry(&self, ids: &[String]) -> CarriedNotices {
+        self.inflight.lock().unwrap().extend(ids.iter().cloned());
+        CarriedNotices { inflight: Arc::clone(&self.inflight), ids: ids.to_vec() }
+    }
+
     /// Deliver steer-policy notices (quota.wrap) now, even while a long turn is running.
     pub(super) fn wake_urgent(&self) {
         let _ = self.urgent.try_send(());
@@ -347,6 +385,7 @@ impl NotificationWorker {
         mut wake: mpsc::Receiver<()>,
         mut busy_wake: mpsc::Receiver<()>,
     ) -> Self {
+        let inflight = Arc::new(Mutex::new(BTreeSet::new()));
         let drain = Arc::new(Drain {
             hot_drain: svc.hot_drain.clone(),
             store: svc.store.clone(),
@@ -359,7 +398,7 @@ impl NotificationWorker {
             handle,
             jobs,
             features,
-            inflight: Mutex::new(BTreeSet::new()),
+            inflight: Arc::clone(&inflight),
             retry_armed: Arc::new(AtomicBool::new(false)),
             retry_attempt: AtomicU32::new(0),
         });
@@ -405,7 +444,7 @@ impl NotificationWorker {
                 }
             }
         });
-        Self { task, busy_task, urgent_task, urgent, #[cfg(test)] rounds }
+        Self { task, busy_task, urgent_task, urgent, inflight, #[cfg(test)] rounds }
     }
 }
 

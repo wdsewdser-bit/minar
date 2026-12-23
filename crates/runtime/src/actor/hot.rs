@@ -167,6 +167,10 @@ impl ActorHandoff {
     pub fn input_id(&self) -> Option<&str> {
         self.progress.request.input_id.as_deref()
     }
+    /// The job notices this run was started for; empty for a user's own turn.
+    pub fn notification_ids(&self) -> &[String] {
+        &self.notification_ids
+    }
     pub fn step_id(&self) -> &StepId {
         match &self.step {
             HandoffStep::Claude(step) => &step.identity.step_id,

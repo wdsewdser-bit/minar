@@ -1040,6 +1040,12 @@ impl RuntimeService {
         Ok(())
     }
 
+    /// Call before the actor adopts the run, while no worker of this session can deliver yet.
+    fn carry_notices(&self, actor: &ActorHandoff) -> job_notifications::CarriedNotices {
+        self.sessions.lock().expect("sessions").get(actor.session_id.as_str())
+            .map(|session| session._job_notifications.carry(actor.notification_ids())).unwrap_or_default()
+    }
+
     async fn attach_native(&self, deploy: u64, turn: NativePrepared) -> Hot<()> {
         let NativePrepared { actor, live, handle, user, child } = turn;
         let sid = actor.session_id.0.clone();
@@ -1133,10 +1139,12 @@ impl RuntimeService {
             };
             let pending =
                 turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
+            let carried = self.carry_notices(&actor);
             let reply = handle
                 .hot_attach(actor, stream, cancel, input)
                 .await
                 .map_err(serr)?;
+            let reply = carried.until(reply);
             match (user, child) {
                 (_, Some(child)) => self.hot_finish_child(child, pending, reply),
                 (Some(user), None) => {
@@ -1160,7 +1168,9 @@ impl RuntimeService {
             run, Arc::new(Mutex::new(live)),
         );
         let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
+        let carried = self.carry_notices(&actor);
         let reply = handle.hot_attach_native(deploy, actor, cancel, input).await.map_err(serr)?;
+        let reply = carried.until(reply);
         match (user, child) {
             (_, Some(child)) => self.hot_finish_child(child, pending, reply),
             (Some(user), None) => {
@@ -1265,10 +1275,12 @@ impl RuntimeService {
             PreparedSupervisor::Child(child) => child.wrap_stream(stream, self.registry.clone()),
         };
         let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
+        let carried = self.carry_notices(&actor);
         let reply = handle
             .hot_attach(actor, stream, cancel, input)
             .await
             .map_err(serr)?;
+        let reply = carried.until(reply);
         let svc = self.clone();
         match supervisor {
             PreparedSupervisor::User(user) => {

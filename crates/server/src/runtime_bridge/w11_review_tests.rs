@@ -4133,6 +4133,82 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
 }
 
 
+/// A hot switch adopts a run that a job notice started. The new worker must not queue that same
+/// notice again: the run would end early for it, and nothing would start the next one.
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn hot_adopted_notification_turn_is_not_queued_again() {
+    let f = Fixture::new();
+    let test_provider = || ProviderEntry {
+        id: "test".into(), kind: "chatgpt".into(), base_url: String::new(),
+        models: vec!["one".into()], has_key: true, provider: Some(f.model.clone()),
+    };
+    let old = &f.service;
+    old.registry.register(test_provider());
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let armed = Arc::new(AtomicBool::new(false));
+    let (weak, armed_tool) = (Arc::downgrade(old), armed.clone());
+    old.registry.agy_mcp().set_hot_deployer(move |sid, _| {
+        let (weak, armed) = (weak.clone(), armed_tool.clone());
+        Box::pin(async move {
+            weak.upgrade().unwrap().hot_arm_session(&sid, 47).await?;
+            armed.store(true, Ordering::Release);
+            Ok(json!({"ok":true,"status":"queued","deploy_id":47}))
+        })
+    });
+    let workspace = f._dir.path().join("notice-hot-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let sid = old.session_create(&f.admin, command("notice-create", json!({
+        "workspace_path":workspace, "policy_id":"auto_approve", "baseline_tier":"low",
+        "features_override":{"tool_surface_mode":"classic_tools","enable_rationale":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("deploy-once"), name: "deploy_hot".into(),
+            input: json!({"release_dir": f._dir.path()}) }],
+        vec![ModelEvent::ToolCall { call_id: CallId::new("write-after"), name: "write".into(),
+            input: json!({"path":"after.txt", "content":"after cutover"}) }],
+        vec![ModelEvent::TextDelta { text: "finished the work".into() }],
+    ]);
+    let payload = json!({"job_id":"hit","job_kind":"daemon","status":"succeeded","summary":"hit finished"}).to_string();
+    old.store.enqueue_job_notification("notif-daemon-hit", &sid, "daemon", &payload, auth::now_ms()).unwrap();
+    let runner = old.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+    runner.jobs.wake_notifications();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !armed.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("the notice did not start a run");
+    let manifest = old.hot_fence_manifest(47, &crate::HotWriteGate::default()).await.unwrap();
+    old.hot_commit_detach(47, &manifest).await.unwrap();
+
+    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+    registry.register(test_provider());
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher,
+        registry, old.default_bindings.lock().unwrap().clone()));
+    f.restarts.lock().unwrap().push(new.clone());
+    new.hot_bind_manifest(&manifest).await.unwrap();
+    new.hot_attach_after_go(&manifest).await.unwrap();
+    // Let the new worker look at the undelivered notice while the adopted run is still parked.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    new.hot_resume_native(47, Some(&sid), Some("switched")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "run.finished").is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("the adopted run did not finish");
+    let finished = f.events(&sid, "run.finished");
+    assert_ne!(finished[0]["reason"], "batch_boundary", "{finished:?}");
+    assert_eq!(finished[0]["pending_input_ids"], json!([]));
+    assert_eq!(f.model.requests.lock().unwrap().len(), 3, "the adopted run stopped before its work was done");
+    assert!(old.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+
+    // The receipt is released with the run: a later notice still gets its turn.
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "saw the next one".into() }]);
+    new.store.enqueue_job_notification("notif-daemon-next", &sid, "daemon", &payload, auth::now_ms()).unwrap();
+    let runner = new.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+    runner.jobs.wake_notifications();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "run.finished").len() < 2 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("a later notice did not start a run");
+}
+
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn hot_persistent_success_queues_exactly_one_fresh_turn() {
     exercise_persistent_hot_verdict(true).await;
