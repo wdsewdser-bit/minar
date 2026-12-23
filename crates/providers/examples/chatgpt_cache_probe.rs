@@ -13,12 +13,12 @@ fn item_id(kind: &str, v: &Value) -> String {
     format!("{kind}_{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 struct Tok { access_token: String, account_id: String }
-async fn step(client: &reqwest::Client, tok: &Tok, body: &Value, persistent: bool, affinity: Option<&str>) -> Result<(Vec<Value>, u64, u64), String> {
+async fn step(client: &reqwest::Client, tok: &Tok, body: &Value, persistent: bool, affinity: Option<(&str, &str)>) -> Result<(Vec<Value>, u64, u64), String> {
     let mut rb = client.post(native::RESPONSES_URL).bearer_auth(&tok.access_token)
         .header("chatgpt-account-id", &tok.account_id).header("originator", "harness")
         .header("accept", "text/event-stream").json(body);
     if persistent { rb = rb.header("x-openai-internal-codex-responses-lite", "true"); }
-    if let Some(k) = affinity { rb = rb.header("session_id", k).header("conversation_id", k); }
+    if let Some((s, c)) = affinity { rb = rb.header("session_id", s).header("conversation_id", c); }
     let mut resp = rb.send().await.map_err(|e| format!("send {e}"))?;
     if !resp.status().is_success() { let st = resp.status(); let t = resp.text().await.unwrap_or_default(); return Err(format!("http {st} {}", &t[..t.len().min(300)])); }
     let mut buf = String::new();
@@ -36,6 +36,42 @@ async fn step(client: &reqwest::Client, tok: &Tok, body: &Value, persistent: boo
     }
     Ok((items, input, cached))
 }
+fn user(text: &str) -> Value { json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]}) }
+/// `switch-*`: does a mid-session effort change keep the prefix, set at the top level or as an input item?
+/// `fork-*`: does a child reusing the parent's prefix hit, with its own identity, the root's, or the root's
+/// session under its own conversation?
+async fn variants(client: &reqwest::Client, tok: &Tok, mode: &str, key: &str, sys: &str, tools: &Value) {
+    let child = format!("{key}-subagent-1");
+    let mut input = vec![json!({"type":"message","role":"developer","content":[{"type":"input_text","text":sys}]})];
+    let plan: &[&str] = if mode.starts_with("switch-") { &["high", "high", "low", "low", "high", "high"] } else { &["high", "high", "high", "high"] };
+    let mut current = plan[0];
+    for (n, effort) in plan.iter().enumerate() {
+        if mode == "switch-update" && *effort != current { input.push(json!({"type":"configuration_update","reasoning":{"effort":effort}})); }
+        current = effort;
+        input.push(user(&format!("Step {}: what is {} * {}? Reply with the number only.", n + 1, 137 + n * 11, 291 + n * 7)));
+        let top = if mode == "switch-update" { plan[0] } else { *effort };
+        // The first two fork steps are the parent; the rest are its child.
+        let (cache_key, session, conversation) = match mode {
+            "fork-child" if n >= 2 => (child.as_str(), child.as_str(), child.as_str()),
+            "fork-split" if n >= 2 => (key, key, child.as_str()),
+            _ => (key, key, key),
+        };
+        let body = json!({"model":"gpt-6.3-astra","instructions":"","input":input,"tools":tools,"reasoning":{"effort":top,"summary":"auto"},"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"store":false,"stream":true,"prompt_cache_key":cache_key});
+        match step(client, tok, &body, false, Some((session, conversation))).await {
+            Ok((items, total, cached)) => {
+                println!("{mode} step{} effort={effort} input={total} cached={cached}", n + 1);
+                for i in items {
+                    match i["type"].as_str() {
+                        Some("reasoning") => input.push(i),
+                        Some("message") => { let t: String = i["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect(); input.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":t}]})); }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => { println!("{mode} step{} ERROR {e}", n + 1); return; }
+        }
+    }
+}
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap();
@@ -47,12 +83,13 @@ async fn main() {
     assert!(claims["exp"].as_u64().unwrap() > auth::unix_now() + 60, "token expired");
     let client = native::client();
     let args: Vec<String> = std::env::args().collect();
-    let mode = args[1].as_str(); // persistent | max
+    let mode = args[1].as_str(); // persistent | max | switch-top | switch-update | fork-child | fork-root | fork-split
     let affinity = args.get(2).map(|s| s == "aff").unwrap_or(false);
     let salt = format!("{mode}-{}-{}", affinity, auth::unix_now());
     let key = format!("probe-{salt}");
     let tools = json!([{"type":"function","name":"lookup","description":"lookup","parameters":{"type":"object","properties":{}}}]);
     let sys = long_prefix(&salt);
+    if mode.starts_with("switch-") || mode.starts_with("fork-") { variants(&client, &tok, mode, &key, &sys, &tools).await; return; }
     let mut hist: Vec<Value> = vec![];
     for n in 1..=6 {
         hist.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":format!("Step {n}: reply with the word ok.")}]}));
@@ -74,7 +111,7 @@ async fn main() {
             json!({"model":"gpt-6.3-astra","instructions":"","input":input,"tools":tools,"reasoning":{"effort":"max","summary":"auto"},"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"store":false,"stream":true,"prompt_cache_key":key})
         }
         };
-        match step(&client, &tok, &body, mode == "persistent", affinity.then_some(key.as_str())).await {
+        match step(&client, &tok, &body, mode == "persistent", affinity.then_some((key.as_str(), key.as_str()))).await {
             Ok((items, input, cached)) => {
                 println!("{mode} aff={affinity} step{n} input={input} cached={cached} out_items={:?}", items.iter().map(|i| i["type"].as_str().unwrap_or("?")).collect::<Vec<_>>());
                 for i in items {

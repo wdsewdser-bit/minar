@@ -343,7 +343,7 @@ pub fn build_chat_completions_payload_with_options(
             .is_some_and(|entry| matches!(entry.thinking_mode, ProviderThinkingMode::OpenAi(_)))
     {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(req.session_id.as_str().as_bytes());
+        hasher.update(crate::cache_cohort(req.session_id.as_str()).as_bytes());
         hasher.update(b":");
         hasher.update(req.provider_id.as_str().as_bytes());
         hasher.update(b":");

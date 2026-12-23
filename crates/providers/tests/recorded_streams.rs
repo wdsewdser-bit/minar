@@ -259,6 +259,10 @@ fn responses_payload_carries_stable_hashed_session_prompt_cache_key() {
     let mut b = base_prepared_request("2438", "gpt-6.3-astra");
     b.session_id = SessionId::new("sess_other");
     assert_ne!(p.build_payload(&b).unwrap()["prompt_cache_key"], k1.as_str());
+    // A subagent reads the prefix its parent wrote.
+    let mut child = a.clone();
+    child.session_id = format!("{}-subagent-abc", a.session_id).into();
+    assert_eq!(p.build_payload(&child).unwrap()["prompt_cache_key"], k1.as_str());
     let c = base_prepared_request("chatgpt", "gpt-6.3-astra");
     assert!(p.build_payload(&c).unwrap().get("prompt_cache_key").is_none());
 }

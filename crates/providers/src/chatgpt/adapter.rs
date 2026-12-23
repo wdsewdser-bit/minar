@@ -105,7 +105,7 @@ impl RequestProvider for ChatGptProvider {
         }
         // Route every request of a session to the same cache shard, as Codex does;
         // without it most requests land on a cold machine and miss the prefix cache.
-        let cache_key = request.session_id.to_string();
+        let cache_key = crate::cache_cohort(request.session_id.as_str()).to_owned();
         let mut wire = self.codec.prepare_with_capability_table(request, table)?;
         let payload = wire
             .payload

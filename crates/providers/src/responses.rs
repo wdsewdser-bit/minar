@@ -431,7 +431,7 @@ fn build_responses_payload_inner(
             Some(t) if !matches!(t, ProviderThinkingMode::OpenAi(_))
         );
     if openai_semantics {
-        let digest = blake3::hash(format!("minar-prompt-cache:{}", req.session_id).as_bytes());
+        let digest = blake3::hash(format!("minar-prompt-cache:{}", crate::cache_cohort(req.session_id.as_str())).as_bytes());
         payload.insert(
             "prompt_cache_key".to_owned(),
             json!(format!("minar-{}", &digest.to_hex()[..32])),

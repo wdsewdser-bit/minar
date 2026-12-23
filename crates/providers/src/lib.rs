@@ -39,6 +39,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+/// The session a prompt cache belongs to. A subagent's id is its parent's plus `-subagent-…`; the whole
+/// tree shares its root's cohort, so a fork reads the prefix its parent wrote instead of missing it all.
+pub(crate) fn cache_cohort(session_id: &str) -> &str {
+    session_id.split_once("-subagent-").map_or(session_id, |(root, _)| root)
+}
+
 pub use agy_bridge::{
     AgyBridge, AgyBridgeConfig, AgyBucketQuota, AgyCommandRunner, AgyMcpSessionEnv,
     AgyQuotaSnapshot, AgyStreamParser, AgyTurnOptions, QuotaWindow, SpawnedAgyResident,
