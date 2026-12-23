@@ -258,8 +258,13 @@ pub(super) fn request_end_sample(
     let sid = sid.to_owned();
     let run = run.to_owned();
     let started_at = start["boundary_at_ms"].as_i64();
-    let at = auth::now_ms();
     let sampled = tokio::spawn(async move {
+        // Stopping a run finishes it here before the bridge has handled the interrupt.
+        // Sampling earlier would miss the run's result frame or predate its boundary.
+        if let Some(b) = &bridge {
+            b.turn_settled(&sid, &run).await;
+        }
+        let at = auth::now_ms();
         let raw = match bridge {
             Some(b) => b.sample_turn_quota(&sid, &run).await.unwrap_or_default(),
             None => Value::Null,
@@ -531,7 +536,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     return;
   }
   reply({accepted:true});
-  if (req.op === 'interrupt') return finish(true);
+  // Like the SDK, acknowledge the interrupt well before the final result frame.
+  if (req.op === 'interrupt') return setTimeout(finish, 300, true);
   if (req.op !== 'send_turn') return;
   phase++;
   run = p.quota_run_id;
@@ -610,7 +616,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
             })
         };
         let quota = wait_quota(first_run).await.unwrap();
-        assert_eq!(quota["windows"][0]["delta_percent"], 3.0);
+        assert_eq!(quota["windows"][0]["delta_percent"], 3.0, "{quota}");
         assert_eq!(
             recent(&f.service.store, &sid).unwrap()["readings"][first_run],
             quota
@@ -636,10 +642,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
             "cancelled"
         );
         let cancelled_run = starts[1]["run_id"].as_str().unwrap();
-        assert_eq!(
-            wait_quota(cancelled_run).await.unwrap()["windows"][0]["end"]["used_percent"],
-            16.0
-        );
+        let cancelled = wait_quota(cancelled_run).await.unwrap();
+        assert_eq!(cancelled["windows"][0]["end"]["used_percent"], 16.0, "{cancelled}");
         f.service
             .turn_send(&f.admin, send("quota-failure"))
             .await
