@@ -929,14 +929,27 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .any(|e| e["params"]["type"] == "preflight.checked"),
                             enabled
                         );
-                        let result: Value = serde_json::from_str(
-                            tool_outputs(requests.last().unwrap()).last().unwrap(),
-                        )
-                        .unwrap();
+                        let output = tool_outputs(requests.last().unwrap()).pop().unwrap();
+                        let notice = |prefix: &str| output.lines().find_map(|l| l.strip_prefix(prefix));
                         if enabled {
-                            assert_eq!(result["preflight"]["status"], "failed");
+                            let note = |prefix: &str| -> Value {
+                                let text = notice(prefix)
+                                    .unwrap_or_else(|| panic!("missing {prefix}: {output}"));
+                                serde_json::from_str(text).unwrap()
+                            };
+                            assert_eq!(note("[run_code] preflight: ")["status"], "failed");
+                            let diagnostics = note("[run_code] diagnostics: ");
+                            assert_eq!(diagnostics[0]["path"], "broken.json", "{output}");
+                            assert!(
+                                diagnostics[0]["message"]
+                                    .as_str()
+                                    .is_some_and(|m| m.contains("invalid JSON")),
+                                "{output}"
+                            );
                         } else {
-                            assert!(result["preflight"].is_null());
+                            assert!(notice("[run_code] preflight: ").is_none(), "{output}");
+                            assert!(notice("[run_code] diagnostics: ").is_none(), "{output}");
+                            assert!(!output.contains("invalid JSON"), "{output}");
                         }
                         assert_eq!(
                             std::fs::read_to_string(work.join("broken.json")).unwrap(),
