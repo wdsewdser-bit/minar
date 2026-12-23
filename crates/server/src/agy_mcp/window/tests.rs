@@ -162,7 +162,7 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
         ("/text", "/text", 1800),
         ("/next_step", "/next_step", 1200),
         ("/work_style", "/work_style", NEXT_STEP_MAX_BYTES),
-        ("/standing", "/standing", NEXT_STEP_MAX_BYTES),
+        ("/standing", "/standing", STANDING_MAX_BYTES),
         ("/anchors/items/properties/path", "/anchors/0/path", 350),
         ("/anchors/items/properties/text", "/anchors/0/text", 600),
     ] {

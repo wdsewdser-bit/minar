@@ -28,6 +28,7 @@ const TASK_ID_MAX_BYTES: usize = 100;
 const TITLE_MAX_BYTES: usize = 240;
 const TEXT_MAX_BYTES: usize = 1_800;
 const NEXT_STEP_MAX_BYTES: usize = 1_200;
+const STANDING_MAX_BYTES: usize = 3_000;
 const ANCHOR_PATH_MAX_BYTES: usize = 350;
 const ANCHOR_TEXT_MAX_BYTES: usize = 600;
 const LEDGER_BATCH_FAILED: &str = "A ledger_append failed in this tool batch. Fix the ledger error, record the update, then retry context(action:new).";
@@ -66,7 +67,7 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         def(
             "ledger_append",
-            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Hard requirements go in standing, not only in work_style.",
+            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Rules that later work must keep go in standing, not only in work_style: before a switch, check that it holds every lasting rule you read in this window.",
             json!({
                 "task_id": byte_string(TASK_ID_MAX_BYTES),
                 "title": byte_string(TITLE_MAX_BYTES),
@@ -75,7 +76,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
                 "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. It is honored only when context is already high at call time; otherwise the reply says continue_after_turn_not_armed and no wake will follow, so keep working on next_step in this same turn and do not stop early. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
                 "work_style": {"type":"string","description":format!("Optional notes for the next window, which will not remember this one: reusable experience it would otherwise relearn. Include the working method that worked (what can be batched or run in parallel, what needs ordered execution or its own result) and the observations behind it, such as typical output sizes, pitfalls hit and checks that proved reliable. Record facts and reasons, not a fixed batch size. Also note what upcoming work needs from code and documents already read (key signatures, data shapes, where they are, the gist of finished documents): a new window starts blank and pays for every reread. Keep it brief, without large code excerpts. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
-                "standing": {"type":"string","description":format!("Optional. In your own words, record the hard requirements that must hold for the whole task and the self-check commands to run at every step (for example, which file holds the constraint list, or the lint/test command to run before each commit). Write only what stays valid across windows, never progress. For a long task, write it the first time you record progress. It is carried forward unchanged when you omit it, and shown to you verbatim at the start of every fresh window; writing a new value replaces the old one, so keep every item that still applies. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
+                "standing": {"type":"string","description":format!("Optional. In your own words, record the rules that later work must keep and that a fresh window would not know, plus the self-check commands to run at every step. The user's request is carried into fresh windows by itself, so do not copy its rules here. What gets lost is what you learn on the way: conventions and decisions stated in documents, discussions, tickets, code comments or tool output. Whenever you read one that also binds later work, add it, even if the current step does not touch it: one line each, the concrete rule and its source path. Never write progress. For a long task, start it the first time you record progress. It is carried forward unchanged when you omit it, and shown to you verbatim at the start of every fresh window; writing a new value replaces the old one, so keep every item that still applies and drop what was revoked. Maximum {STANDING_MAX_BYTES} UTF-8 bytes.")},
                 "anchors": {"type":"array","items":{"type":"object","properties":{
                     "path": byte_string(ANCHOR_PATH_MAX_BYTES),
                     "text": byte_string(ANCHOR_TEXT_MAX_BYTES),
@@ -2112,7 +2113,7 @@ impl Entry {
             }
         }
         check_bytes("work_style", &self.work_style, NEXT_STEP_MAX_BYTES)?;
-        check_bytes("standing", &self.standing, NEXT_STEP_MAX_BYTES)?;
+        check_bytes("standing", &self.standing, STANDING_MAX_BYTES)?;
         if !matches!(
             self.status.as_str(),
             "in_progress" | "done" | "blocked" | "superseded"
