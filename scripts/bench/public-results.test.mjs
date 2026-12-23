@@ -99,13 +99,38 @@ function validateOpus56(raw) {
   return rows;
 }
 
-test("public benchmark directory has only the index and three exact result matrices", () => {
+const kilnGroups = { "cc": "Claude Code 2.1.357", "minar": "Minar" };
+const kilnParts = { feature: 0.3, bugfix: 0.3, noreg: 0.15, memory: 0.25 };
+const kilnScores = ["score", "score_adjusted", ...Object.keys(kilnParts), ...Object.keys(kilnParts).map(p => p + "_adjusted")];
+const kilnFields = [...opus56Fields.slice(0, 4), ...kilnScores, ...opus56Fields.slice(5)];
+
+function validateKiln(raw) {
+  const rows = JSON.parse(raw);
+  assert.ok(Array.isArray(rows) && JSON.stringify(rows, null, 2) + "\n" === raw, "noncanonical results");
+  assert.deepEqual(rows.map(r => r.variant), Object.keys(kilnGroups).flatMap(g => [1, 2, 3].map(n => g + "-r" + n)));
+  for (const row of rows) {
+    assert.deepEqual(Object.keys(row), kilnFields, "unexpected public fields");
+    assert.ok(row.suite === "kiln" && row.task === "kiln-77" && row.model === "claude-opus-5-6", "unexpected trial");
+    assert.ok(kilnScores.every(f => Number.isFinite(row[f]) && row[f] >= 0 && row[f] <= 1), "invalid score");
+    for (const suffix of ["", "_adjusted"]) {
+      const total = Object.entries(kilnParts).reduce((n, [part, weight]) => n + row[part + suffix] * weight, 0);
+      assert.ok(Math.abs(total - row["score" + suffix]) < 2e-4, "score does not match its parts");
+    }
+    assert.ok(opus56Fields.slice(6).every(field => countOk(row[field])), "invalid count");
+    const cost = Object.entries(opus56Prices).reduce((n, [field, price]) => n + row[field] * price, 0) / 1e6;
+    assert.ok(Math.abs(cost - row.estimated_cost_usd) < 1e-6, "cost does not match tokens");
+  }
+  return rows;
+}
+
+test("public benchmark directory has only the index and four exact result matrices", () => {
   const files = readdirSync(dir);
-  assert.ok(files.length === 4 && files.every(name => ["README.md", "short-results.json", "long-results.json", "long-results-opus56.json"].includes(name)
+  assert.ok(files.length === 5 && files.every(name => ["README.md", "short-results.json", "long-results.json", "long-results-opus56.json", "kiln-results-opus56.json"].includes(name)
     && lstatSync(new URL(name, dir)).isFile()), "unexpected public file or link");
   assert.equal(validate(read("short-results.json"), false).length, 270);
   assert.equal(validate(read("long-results.json"), true).length, 7);
   assert.equal(validateOpus56(read("long-results-opus56.json")).length, 12);
+  assert.equal(validateKiln(read("kiln-results-opus56.json")).length, 6);
 });
 
 test("reject extra fields, paths, hidden duplicate keys, invalid scores and accidental duplicate trials", () => {
@@ -171,5 +196,27 @@ test("the Opus 5.6 tables reconcile against the published trials", () => {
     const [cc, minar] = ["cc", "minar-all-three"].map(id => mean(id, field) * opus56Prices[field] / 1e6);
     const delta = (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2);
     assert.ok(lines.includes("| " + [label, cc.toFixed(2), minar.toFixed(2), delta].join(" | ") + " |"), "breakdown out of date: " + field);
+  }
+});
+
+test("the second long-task tables reconcile against the published trials", () => {
+  const lines = read("README.md").split("\n");
+  const rows = validateKiln(read("kiln-results-opus56.json"));
+  const group = id => rows.filter(r => r.variant.startsWith(id + "-"));
+  const mean = (id, field) => group(id).reduce((n, r) => n + r[field], 0) / 3;
+  const has = (cells, what) => assert.ok(lines.includes("| " + cells.join(" | ") + " |"), what + " out of date");
+  for (const [id, name] of Object.entries(kilnGroups)) {
+    has([name, ...["score", "score_adjusted"].flatMap(f => [group(id).map(r => r[f].toFixed(3)).join(" / "), "**" + mean(id, f).toFixed(3) + "**"]),
+      group(id).map(r => r.estimated_cost_usd.toFixed(2)).join(" / "), "**" + mean(id, "estimated_cost_usd").toFixed(2) + "**",
+      Math.round(mean(id, "model_responses")), Math.round(mean(id, "agent_seconds"))], "summary");
+  }
+  const parts = { bugfix: "修 bug（含事故）", feature: "功能", noreg: "改需求后不破坏旧功能", memory: "记住长期约定" };
+  for (const [field, label] of Object.entries(parts)) {
+    has([label, kilnParts[field].toFixed(2), ...["", "_adjusted"].flatMap(s => ["cc", "minar"].map(id => mean(id, field + s).toFixed(3)))], field);
+  }
+  const labels = { cache_read_tokens: "缓存读取", output_tokens: "输出", uncached_input_tokens: "未缓存输入", cache_write_tokens: "缓存写入" };
+  for (const [field, label] of Object.entries(labels)) {
+    const [cc, minar] = ["cc", "minar"].map(id => mean(id, field) * opus56Prices[field] / 1e6);
+    has([label, cc.toFixed(2), minar.toFixed(2), (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2)], field);
   }
 });
