@@ -177,6 +177,7 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
         *value.pointer_mut(field).unwrap() = json!(at_limit);
         let err = serde_json::from_value::<Entry>(value).unwrap().validate().unwrap_err();
         assert!(err.contains(&format!("{} UTF-8 bytes; maximum is {limit} bytes", limit + 1)));
+        assert_eq!(err.contains(STANDING_FULL_HINT), property == "/standing");
     }
 }
 
