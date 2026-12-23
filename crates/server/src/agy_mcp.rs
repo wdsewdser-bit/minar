@@ -978,6 +978,12 @@ async fn execute_mcp_tool(
     if let (Some(window), Some(batch)) = (window, hint_batch.as_ref()) {
         window.dedup_high_context_hint(batch, &exec_res, &mut content).await;
     }
+    // Only the model's copy changes; `output`, history and replay keep the JSON.
+    if req.tool == "run_code" {
+        if let Some(text) = content.first().and_then(|block| block["text"].as_str()).and_then(harness_tools::run_code_model_text) {
+            content[0]["text"] = json!(text);
+        }
+    }
     if let (Some(window),Some(input))=(window,history_input) {
         for line in window.finish_tool(&req.tool,input,&exec_res,was_special && window_tool.is_none() && !team_tool).await {
             content.push(json!({"type":"text","text":line}));

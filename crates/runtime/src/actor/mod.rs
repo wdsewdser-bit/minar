@@ -82,6 +82,14 @@ mod stream_runner;
 mod hot;
 mod tool_images;
 
+/// What the transcript carries to the model for a finished tool call.
+fn model_tool_text(name: &str, output: String) -> String {
+    match name {
+        "run_code" => harness_tools::run_code_model_text(&output).unwrap_or(output),
+        _ => output,
+    }
+}
+
 pub use contracts::{
     AcceptedInputChannels, ActorCompactRequest, ActorRevertRequest, BoxFuture, CompactOutcome,
     ContextStateSnapshot, InputBoundary, InputDisposition, InputPolicy, ModelStream,

@@ -150,7 +150,7 @@ line 3
     assert_eq!(out_off, out_off_2, "soft_gate=false output must be byte-for-byte identical");
     assert!(!out_off.contains("_harness_hint"));
     assert!(!out_off.contains("[harness_hint:"));
-    assert!(out_def.contains("_harness_hint"), "default soft_gate=true must attach hint: {out_def}");
+    assert!(out_def.contains("[harness_hint:"), "default soft_gate=true must attach hint: {out_def}");
 
     // Still not constructed when soft_gate=false, but constructed when default (soft_gate=true)
     let sessions = f.service.sessions.lock().unwrap();
@@ -227,11 +227,9 @@ delta
     for cid in ["mc-1", "mc-2", "mc-3"] {
         // 1. model_view contains valid JSON with _harness_hint and MicroHintOnly
         let model_out = find_tool_result_content(&req, cid);
-        let parsed: Value = serde_json::from_str(&model_out).expect("model_view must remain valid JSON");
-        assert_eq!(parsed["ok"], true);
-        assert_eq!(parsed["value"]["has_hint_key"], false, "run_code JS object must never see _harness_hint");
-        assert_eq!(parsed["_harness_hint"]["rule"], "micro_hint_only", "missing hint on {cid}: {model_out}");
-        assert!(parsed["_harness_hint"]["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(model_out.starts_with("[run_code] return: "), "a clean run is not wrapped in JSON: {model_out}");
+        assert!(model_out.contains(r#""has_hint_key":false"#), "run_code JS object must never see _harness_hint");
+        assert!(model_out.contains("\n[harness_hint: "), "missing hint on {cid}: {model_out}");
 
         // 2. tool.state raw output must NOT contain _harness_hint
         let completed = tool_states
@@ -341,16 +339,11 @@ async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
     let reqs = backend.recorded_requests();
     let last_req = reqs.last().unwrap();
 
-    let out7: Value = serde_json::from_str(&find_tool_result_content(last_req, "s-7")).unwrap();
-    assert_eq!(out7["ok"], true);
-    assert_eq!(out7["_harness_hint"]["rule"], "high_context_stall");
-    assert_eq!(out7["_harness_hint"]["phase"], "warned");
-
-    let out8: Value = serde_json::from_str(&find_tool_result_content(last_req, "s-8-execute")).unwrap();
-    assert_eq!(out8["ok"], true);
-    assert_eq!(out8["value"]["ran"], true);
-    assert_eq!(out8["_harness_hint"]["rule"], "high_context_stall");
-    assert_eq!(out8["_harness_hint"]["phase"], "grace");
+    let marker = format!("[harness_hint: {}]", crate::runtime_bridge::HIGH_CONTEXT_STALL_MESSAGE);
+    let out7 = find_tool_result_content(last_req, "s-7");
+    assert!(out7.contains(&marker), "{out7}");
+    let out8 = find_tool_result_content(last_req, "s-8-execute");
+    assert!(out8.contains(r#"[run_code] return: {"ran":true}"#) && out8.contains(&marker), "{out8}");
 
     actor.shutdown().await.unwrap();
 }
@@ -621,19 +614,11 @@ line3
     for i in 1..=10 {
         let cid = format!("cap-{i}");
         let model_out = find_tool_result_content(&req1, &cid);
-        let parsed: Value = serde_json::from_str(&model_out).expect("model_view must remain valid JSON");
-        assert_eq!(parsed["ok"], true);
-        if i <= harness_runtime::MICRO_HINT_MAX_PER_SESSION {
-            assert_eq!(
-                parsed["_harness_hint"]["rule"], "micro_hint_only",
-                "expected micro_hint_only on call {i}: {model_out}"
-            );
-        } else {
-            assert!(
-                parsed.get("_harness_hint").is_none(),
-                "expected no _harness_hint after cap on call {i}: {model_out}"
-            );
-        }
+        assert_eq!(
+            model_out.contains("[harness_hint: "),
+            i <= harness_runtime::MICRO_HINT_MAX_PER_SESSION,
+            "micro_hint_only only up to the cap, call {i}: {model_out}"
+        );
     }
 
     // Phase 2: The micro-hint cap must not suppress a separate HighContextStall advisory.

@@ -73,7 +73,7 @@ pub use model_view::{
     logs_truncated_hint, object_object_log_hint, project_file_mutation_ack,
     project_run_code_logs_for_model, project_tool_result,
     project_tool_result_js_additive, project_tool_result_with_context,
-    project_tool_result_with_features,
+    project_tool_result_with_features, run_code_model_text,
 };
 pub use proof_carrying_patch::{
     create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof, CreatePatchProofOptions, FileVersionStamp,

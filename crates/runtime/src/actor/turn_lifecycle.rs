@@ -1657,8 +1657,8 @@ where
                         .into_iter()
                         .filter(|(_, res)| res.output != "__DEFER_EFFORT_TO_ACTOR__")
                         .map(|(tc, res)| Block::ToolResult {
+                            content: super::model_tool_text(&tc.name, res.output),
                             call_id: tc.call_id,
-                            content: res.output,
                             is_error: res.is_error,
                             images: res.images,
                             artifact_ref: None,
@@ -1737,8 +1737,8 @@ where
                         slump_escalation: escalation_record,
                     });
                     tool_result_blocks.push(Block::ToolResult {
+                        content: super::model_tool_text(&tc.name, res.output),
                         call_id: tc.call_id,
-                        content: res.output,
                         is_error: res.is_error,
                         images: res.images,
                         artifact_ref: None,
