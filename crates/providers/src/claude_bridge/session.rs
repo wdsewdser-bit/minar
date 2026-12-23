@@ -243,6 +243,8 @@ pub(super) struct ActiveClaudeTurnControl {
     pub(super) run_id: String,
     pub(super) cancel_tx: mpsc::UnboundedSender<()>,
     pub(super) cancel_started: Arc<AtomicBool>,
+    /// Closes when the turn task exits, after the result frame or process cleanup.
+    pub(super) settled: tokio::sync::watch::Receiver<()>,
     pub(super) done: Arc<Notify>,
     pub(super) finished: Arc<AtomicBool>,
     pub(super) process: Option<Arc<BridgeProcessClient>>,

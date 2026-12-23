@@ -69,6 +69,19 @@ impl ClaudeBridge {
     pub fn cached_usage(&self)->Value {self.channel_quota(self.channel()).lock().expect("quota").reading.clone()}
     /// A single uncached account sample, using only an existing session's bridge.
     /// This off-path sampler never holds session state while querying the bridge.
+    /// Wait (bounded) until this run no longer owns the session's bridge turn.
+    /// A cancelled run finishes in the runtime at once, while its interrupt and final
+    /// result frame are still in flight; a run without a live bridge turn returns immediately.
+    pub async fn turn_settled(&self, session_id: &str, run_id: &str) {
+        let settled = self.active_turns.lock().expect("active_turns").get(session_id)
+            .filter(|turn| turn.run_id == run_id).map(|turn| turn.settled.clone());
+        if let Some(mut settled) = settled {
+            // The turn task owns the sender, so its exit (even by panic) closes the channel.
+            let _ = tokio::time::timeout(self.config.shutdown_timeout + Duration::from_secs(2),
+                async { while settled.changed().await.is_ok() {} }).await;
+        }
+    }
+
     pub async fn sample_turn_quota(&self, session_id: &str, run_id: &str) -> Option<Value> {
         let entry = self.sessions.lock().expect("sessions").get(session_id)?.clone();
         let channel = self.channel();
@@ -982,6 +995,7 @@ impl ClaudeBridge {
             let cancel_started_flag = Arc::new(AtomicBool::new(false));
             let done_notify = Arc::new(Notify::new());
             let finished_flag = Arc::new(AtomicBool::new(false));
+            let (settled_tx, settled) = tokio::sync::watch::channel(());
             {
                 active_turns.lock().expect("active_turns").insert(
                     session_id.clone(),
@@ -992,6 +1006,7 @@ impl ClaudeBridge {
                         cancel_started: Arc::clone(&cancel_started_flag),
                         done: Arc::clone(&done_notify),
                         finished: Arc::clone(&finished_flag),
+                        settled,
                         process: Some(Arc::clone(&client)),
                         tool_cancel: turn_tool_cancel.clone(),
                     },
@@ -1006,6 +1021,7 @@ impl ClaudeBridge {
 
             tokio::spawn(async move {
                 let _turn_tool_guard = turn_tool_guard;
+                let _settled = settled_tx;
                 let mut reached_idle = false;
                 let mut terminal_fault = false;
                 let mut parser = initial_parser;
