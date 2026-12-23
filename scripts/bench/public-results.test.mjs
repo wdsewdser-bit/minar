@@ -81,12 +81,31 @@ function validate(raw, long) {
   return rows;
 }
 
-test("public benchmark directory has only the index and two exact result matrices", () => {
+const opus56Groups = { "cc": "Claude Code 2.1.357", "minar-base": "Minar 改动前", "minar-text-output": "Minar 只改返回格式", "minar-all-three": "Minar 三项全改" };
+const opus56Prices = { uncached_input_tokens: 4, cache_write_tokens: 5, cache_read_tokens: 0.2, output_tokens: 20 };
+const opus56Fields = ["suite", "task", "model", "variant", "score", "estimated_cost_usd", "model_responses", "context_switches", "agent_seconds", ...Object.keys(opus56Prices)];
+
+function validateOpus56(raw) {
+  const rows = JSON.parse(raw);
+  assert.ok(Array.isArray(rows) && JSON.stringify(rows, null, 2) + "\n" === raw, "noncanonical results");
+  assert.deepEqual(rows.map(r => r.variant), Object.keys(opus56Groups).flatMap(g => [1, 2, 3].map(n => g + "-r" + n)));
+  for (const row of rows) {
+    assert.deepEqual(Object.keys(row), opus56Fields, "unexpected public fields");
+    assert.ok(row.suite === "tinyledger" && row.task === "tinyledger-v6s" && row.model === "claude-opus-5-6" && row.score === 1, "unexpected trial");
+    assert.ok(opus56Fields.slice(6).every(field => countOk(row[field])), "invalid count");
+    const cost = Object.entries(opus56Prices).reduce((n, [field, price]) => n + row[field] * price, 0) / 1e6;
+    assert.ok(Math.abs(cost - row.estimated_cost_usd) < 1e-6, "cost does not match tokens");
+  }
+  return rows;
+}
+
+test("public benchmark directory has only the index and three exact result matrices", () => {
   const files = readdirSync(dir);
-  assert.ok(files.length === 3 && files.every(name => ["README.md", "short-results.json", "long-results.json"].includes(name)
+  assert.ok(files.length === 4 && files.every(name => ["README.md", "short-results.json", "long-results.json", "long-results-opus56.json"].includes(name)
     && lstatSync(new URL(name, dir)).isFile()), "unexpected public file or link");
   assert.equal(validate(read("short-results.json"), false).length, 270);
   assert.equal(validate(read("long-results.json"), true).length, 7);
+  assert.equal(validateOpus56(read("long-results-opus56.json")).length, 12);
 });
 
 test("reject extra fields, paths, hidden duplicate keys, invalid scores and accidental duplicate trials", () => {
@@ -133,4 +152,24 @@ test("published call totals match the independently reconciled cohorts", () => {
   });
   assert.deepEqual(observedTotals, [320, 250, 311, 282, 242, 332, 271, null, null]);
   assert.deepEqual(longVariants.map(v => long.find(r => r.variant === v).model_responses), [550, 384, 378, 267, 386, 297, 644]);
+});
+
+test("the Opus 5.6 tables reconcile against the published trials", () => {
+  const lines = read("README.md").split("\n");
+  const rows = validateOpus56(read("long-results-opus56.json"));
+  const group = id => rows.filter(r => r.variant.replace(/-r\d$/, "") === id);
+  const mean = (id, field) => group(id).reduce((n, r) => n + r[field], 0) / 3;
+  const million = (id, field, digits = 2) => (mean(id, field) / 1e6).toFixed(digits);
+  for (const [id, name] of Object.entries(opus56Groups)) {
+    const cells = [name, group(id).map(r => r.estimated_cost_usd.toFixed(2)).join(" / "), "**" + mean(id, "estimated_cost_usd").toFixed(2) + "**",
+      Math.round(mean(id, "model_responses")), million(id, "cache_write_tokens"), million(id, "cache_read_tokens"),
+      million(id, "output_tokens", 3), Math.round(mean(id, "agent_seconds"))];
+    assert.ok(lines.includes("| " + cells.join(" | ") + " |"), "summary out of date: " + id);
+  }
+  const labels = { cache_read_tokens: "缓存读取", output_tokens: "输出", uncached_input_tokens: "未缓存输入", cache_write_tokens: "缓存写入" };
+  for (const [field, label] of Object.entries(labels)) {
+    const [cc, minar] = ["cc", "minar-all-three"].map(id => mean(id, field) * opus56Prices[field] / 1e6);
+    const delta = (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2);
+    assert.ok(lines.includes("| " + [label, cc.toFixed(2), minar.toFixed(2), delta].join(" | ") + " |"), "breakdown out of date: " + field);
+  }
 });

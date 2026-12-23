@@ -70,6 +70,10 @@ Inside `run_code`, scripts can also call `h.history` (search/inspect session his
   {pipefail:true})`, check the returned status, not text in the log. Leave
   pipefail off for intentional early consumer exits (such as `head`); do not
   request it with Windows shells. Unix daemon lifetime is session-only.
+- A successful `run_code` reaches the model as its log text. The return value and
+  anything it must act on (a command that did not succeed, writes, preflight,
+  truncation, hints) follow in `[run_code]` lines. Failed runs keep the JSON form.
+  Events, the UI and saved history always keep the full JSON.
 - In `run_code`, `ok` and the event state describe the JavaScript program, not
   its commands. The optional `receipt` (also in `tool.state.h_summary.receipt`)
   records up to eight `bash` / `verify_targets` steps in host call order, including

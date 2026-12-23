@@ -198,7 +198,18 @@ harness backup verify --snapshot-db "<快照目录>/data/database.sqlite" --sess
 
 ## 评测结果
 
-[查看逐题得分、结果和折算费用](./docs/benchmarks/README.md)。短任务选取 Terminal-Bench 2.0 和 SWE-bench Verified 共 30 题，长任务单列 TinyLedger V6s。表中费用不是账单，未完成项不按失败计。
+**长任务**（TinyLedger V6s，Claude Opus 5.6，每组 3 轮，全部满分）：
+
+| | 平均折算费用 | 三轮范围 |
+| --- | ---: | ---: |
+| Claude Code | $16.38 | $15.36–17.08 |
+| Minar | **$14.23** | $14.14–14.38 |
+
+Minar 低约 13%，主要因为换窗不用再请模型写总结，几步操作能合成一次，重复读取的旧上下文也更少。
+
+**短任务**（Terminal-Bench 2.0 和 SWE-bench Verified 共 30 题）：通过数接近，看不出稳定更省。
+
+费用按统一单价折算，不是账单。长任务目前只有一套自建题，不能推广到所有任务。[题库介绍、测试方法、逐轮数据和省钱原理](./docs/benchmarks/README.md)。
 
 ## 测试命令
 
