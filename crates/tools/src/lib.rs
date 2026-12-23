@@ -101,7 +101,7 @@ pub use output_summary::{
     SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
 };
 pub use preflight::{
-    classify_node_output, classify_rustfmt_output, detect_rust_edition,
+    broken_json_since, classify_node_output, classify_rustfmt_output, detect_rust_edition,
     parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_with_deadline,
     run_command_with_deadline_cancel, run_command_with_timeout, run_command_with_timeout_clock,
     run_preflight_gate, run_preflight_gate_arc, run_preflight_gate_arc_with_cancel,

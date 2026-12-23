@@ -1018,6 +1018,32 @@ async fn standing_is_sticky_replaced_only_by_the_model_and_flags_dropped_items()
 }
 
 #[tokio::test]
+async fn checkpoint_can_add_lines_and_omitted_notes_are_kept() {
+    let (_dir, turn, reg, finish) = active_window_fixture().await;
+    let base = json!({"task_id":"task", "title":"Work", "status":"in_progress", "next_step":"Verify"});
+    let entry = |extra: Value| {
+        let mut v = base.clone();
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let latest = || turn.entries(Some("task")).unwrap()[0].clone();
+    turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"A done", "work_style":"batch reads", "standing":"- run lint"}))).await.unwrap();
+    let added = turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"A done\nB done", "standing":"- run tests", "add":true}))).await.unwrap();
+    assert!(added.get("standing_removed").is_none());
+    assert_eq!(added["stored_bytes"]["text"], format!("13/{TEXT_MAX_BYTES}"));
+    let now = latest();
+    assert_eq!((&now["text"], &now["work_style"], &now["standing"]), (&json!("A done\nB done"), &json!("batch reads"), &json!("- run lint\n- run tests")));
+    assert!(now.get("add").is_none());
+    let err = turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"x".repeat(TEXT_MAX_BYTES), "add":true}))).await.unwrap_err();
+    assert!(err.contains("Nothing was saved") && err.contains("without add"), "{err}");
+    turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"Decision: use B", "add":true}))).await.unwrap();
+    assert_eq!(latest()["text"], "Decision: use B");
+    turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"All condensed"}))).await.unwrap();
+    assert_eq!((&latest()["text"], &latest()["work_style"]), (&json!("All condensed"), &json!("batch reads")));
+    finish.await;
+}
+
+#[tokio::test]
 async fn handoff_shows_standing_verbatim_before_next_step_and_omits_it_when_absent() {
     ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     for with in [true, false] {

@@ -2,6 +2,7 @@
 //! ToolGateway unified entrypoint: dispatches h.read/h.grep/h.edit/h.write and batch two-tier preflight gate (W04).
 
 use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -165,7 +166,20 @@ pub struct ToolGateway {
     last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
     evidence_max_handle_bytes: Option<usize>,
     evidence_max_session_bytes: Option<usize>,
+    kept_writes: Arc<Mutex<VecDeque<KeptWrite>>>,
 }
+
+/// 覆盖被拒时留下的内容，模型确认后按句柄写入，不必整份重发；只在内存里，换进程即失效。
+/// Content of a refused overwrite, so the model can write it by handle instead of resending it. Memory only.
+struct KeptWrite {
+    id: String,
+    path: String,
+    content: String,
+}
+
+/// 更短的内容重发一遍更省事 / Shorter content is cheaper to resend.
+const KEPT_WRITE_MIN_BYTES: usize = 1_000;
+const KEPT_WRITES_MAX: usize = 8;
 
 /// An immutable per-check snapshot. Slow filesystem and process work must
 /// not borrow ToolGateway (reads, logs and cancellation share its mutex).
@@ -286,7 +300,25 @@ impl ToolGateway {
             last_verify_result: None,
             evidence_max_handle_bytes: None,
             evidence_max_session_bytes: None,
+            kept_writes: Default::default(),
         }
+    }
+
+    /// Keep refused content and return its handle; None when it is short enough to resend.
+    pub fn keep_refused_write(&self, path: &str, content: &str) -> Option<String> {
+        if content.len() < KEPT_WRITE_MIN_BYTES { return None; }
+        let id = crate::files::compute_blake3(content.as_bytes()).1;
+        let mut kept = self.kept_writes.lock().expect("kept writes");
+        kept.retain(|w| w.id != id || w.path != path);
+        if kept.len() == KEPT_WRITES_MAX { kept.pop_front(); }
+        kept.push_back(KeptWrite { id: id.clone(), path: path.to_owned(), content: content.to_owned() });
+        Some(id)
+    }
+
+    /// Content kept for exactly this path. It stays until pushed out, so a refused retry can use it again.
+    pub fn kept_write(&self, path: &str, id: &str) -> Option<String> {
+        self.kept_writes.lock().expect("kept writes").iter()
+            .find(|w| w.id == id && w.path == path).map(|w| w.content.clone())
     }
 
     /// A keeper owns its Node exchange and batch, including journal indices. Keep
@@ -310,6 +342,7 @@ impl ToolGateway {
             last_verify_result: self.last_verify_result.clone(),
             evidence_max_handle_bytes: self.evidence_max_handle_bytes,
             evidence_max_session_bytes: self.evidence_max_session_bytes,
+            kept_writes: self.kept_writes.clone(),
         }
     }
 

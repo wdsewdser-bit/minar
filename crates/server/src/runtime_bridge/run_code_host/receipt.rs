@@ -240,6 +240,34 @@ mod tests {
         assert_eq!(v["rejection_code"], "PREFLIGHT_FAILED_NO_SQUASH");
         assert_eq!(std::fs::read_to_string(root.join("bad.json")).unwrap(), "{");
 
+        std::fs::remove_file(root.join("bad.json")).unwrap();
+        // A shell command bypasses batch preflight; broken JSON is still pointed out.
+        let shell = run("shell-json", "await h.write('ok.json', '{}'); await h.bash('echo {broken > made.json && echo {} > fine.json');").await;
+        let v = check("shell-json", shell, false);
+        let found = v["diagnostics"].as_array().unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["path"], "made.json");
+        std::fs::remove_file(root.join("made.json")).unwrap();
+
+        // A refused overwrite keeps long content; the retry sends only the handle.
+        std::fs::write(root.join("kept.txt"), "old").unwrap();
+        let refused = run("refused", "try { await h.write('kept.txt', 'n'.repeat(3000)); } catch (e) { return { id: e.detail.kept, rev: e.detail.actual_rev_short, msg: e.message }; }").await;
+        let v = check("refused", refused, false);
+        let (id, rev) = (v["value"]["id"].as_str().unwrap(), v["value"]["rev"].as_str().unwrap());
+        assert!(v["value"]["msg"].as_str().unwrap().contains(&format!("{{kept: \"{id}\", expected_rev: \"{rev}\"}}")));
+        std::fs::write(root.join("kept.txt"), "changed meanwhile").unwrap();
+        let stale = run("kept-stale", &format!("await h.write('kept.txt', null, {{kept:'{id}', expected_rev:'{rev}'}});")).await;
+        assert!(stale.is_error && stale.output.contains("STALE_REVISION"), "{}", stale.output);
+        assert_eq!(std::fs::read_to_string(root.join("kept.txt")).unwrap(), "changed meanwhile");
+        let other = run("kept-other-path", &format!("await h.write('other.txt', null, {{kept:'{id}'}});")).await;
+        assert!(other.is_error && other.output.contains("Send the full content again"), "{}", other.output);
+        std::fs::write(root.join("kept.txt"), "old").unwrap();
+        let retry = run("kept-retry", &format!("await h.write('kept.txt', null, {{kept:'{id}', expected_rev:'{rev}'}});")).await;
+        check("kept-retry", retry, false);
+        assert_eq!(std::fs::read_to_string(root.join("kept.txt")).unwrap(), "n".repeat(3000));
+        let short = run("refused-short", "try { await h.write('kept.txt', 'n'); } catch (e) { return e.detail.kept ?? null; }").await;
+        assert!(check("refused-short", short, false)["value"].is_null());
+
         let thrown = run(
             "throw",
             r#"

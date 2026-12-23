@@ -127,6 +127,8 @@ pub(super) struct HSummaryTracker {
     receipt_job: Option<team_receipts::ReceiptJob>,
     #[serde(default)]
     pub(super) child_changes: usize,
+    #[serde(default)]
+    shell_json_since_ms: Option<i64>,
     summary: HSummary,
     /// (normalized_path, rev) -> [(start_line, end_line)].
     #[serde(with = "ranges")]
@@ -370,6 +372,25 @@ impl HSummaryTracker {
         }
     }
 
+    /// Remember when this program first ran a shell command that mentions JSON.
+    fn note_shell_json(&mut self, args: &Value) {
+        let cmd = args["cmd"].as_str().or_else(|| args["command"].as_str()).unwrap_or_default();
+        if self.shell_json_since_ms.is_none() && cmd.to_ascii_lowercase().contains("json") {
+            self.shell_json_since_ms = Some(crate::auth::now_ms());
+        }
+    }
+
+    /// h.write 的 JSON 已有预检；shell 写出的在这里补查，只提醒，不影响结果。
+    /// Batch preflight covers h.write; check JSON written by shell commands here. A reminder only.
+    pub(super) fn add_shell_json_diagnostics(&self, root: &std::path::Path, report: &mut BatchReport) {
+        let Some(since) = self.shell_json_since_ms.and_then(|ms| u64::try_from(ms).ok()) else { return };
+        // Coarse file clocks may lag slightly behind the wall clock.
+        let since = std::time::UNIX_EPOCH + std::time::Duration::from_millis(since.saturating_sub(50));
+        for found in harness_tools::broken_json_since(root, since) {
+            if !report.diagnostics.iter().any(|d| d.path == found.path) { report.diagnostics.push(found); }
+        }
+    }
+
     pub(super) fn record_batch(&mut self, report: &BatchReport) {
         self.summary.receipt.commit(report);
     }
@@ -425,9 +446,45 @@ impl SessionRunCodeHost {
             self.h_summary.record_call(canonical, &meta, batch.as_ref());
             return batch;
         }
-        let res = self.call_tool_inner(tool, args, cancel, keeper);
+        if canonical == "bash" { self.h_summary.note_shell_json(&args); }
+        let written = if canonical == "write" {
+            // Resolve the handle first: approval, journal and audit must all see the real content.
+            if let Err(err) = self.resolve_kept_write(&mut args) {
+                self.h_summary.record_call(canonical, &meta, Err(&err));
+                return Err(err);
+            }
+            args["path"].as_str().zip(args["content"].as_str()).map(|(p, c)| (p.to_owned(), c.to_owned()))
+        } else { None };
+        let mut res = self.call_tool_inner(tool, args, cancel, keeper);
+        if let (Some((path, content)), Err(ToolsError::Rejection(rejection))) = (written, &mut res) {
+            if rejection.code == harness_types::RejectionCode::StaleRevision {
+                self.offer_kept_write(rejection, &path, &content);
+            }
+        }
         self.h_summary.record_call(canonical, &meta, res.as_ref());
         res
+    }
+
+    fn resolve_kept_write(&self, args: &mut Value) -> std::result::Result<(), ToolsError> {
+        let Some(kept) = args.as_object_mut().and_then(|o| o.remove("kept")).filter(|v| !v.is_null()) else { return Ok(()) };
+        let path = args["path"].as_str().unwrap_or_default();
+        let content = kept.as_str()
+            .and_then(|id| self.gateway.lock().expect("gateway").kept_write(path, id))
+            .ok_or_else(|| ToolsError::InvalidArgument(format!(
+                "no kept content {kept} for {path}: it was replaced by newer ones or the service restarted. Send the full content again")))?;
+        args["content"] = json!(content);
+        Ok(())
+    }
+
+    /// 覆盖检查不放松：只省去重发内容，写入时仍要对上当前版本。
+    /// The overwrite check stays: this only saves resending; the write must still match the current revision.
+    fn offer_kept_write(&self, rejection: &mut harness_types::RejectionError, path: &str, content: &str) {
+        let Some(id) = self.gateway.lock().expect("gateway").keep_refused_write(path, content) else { return };
+        let rev = rejection.detail.as_ref().and_then(|d| d["actual_rev_short"].as_str())
+            .map(|rev| format!(", expected_rev: \"{rev}\"")).unwrap_or_default();
+        rejection.message.push_str(&format!(
+            ". Your content is kept: if replacing the current file is right, do not resend it, call h.write({}, null, {{kept: \"{id}\"{rev}}})", json!(path)));
+        if let Some(detail) = rejection.detail.as_mut() { detail["kept"] = json!(id); }
     }
 }
 

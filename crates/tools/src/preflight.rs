@@ -1678,6 +1678,39 @@ fn jsonc_config(path: &Path) -> bool {
             && matches!(name.as_str(), "settings.json" | "launch.json" | "tasks.json" | "extensions.json"))
 }
 
+/// JSON files modified since `since` that do not parse even with comments and trailing commas allowed.
+/// Bounded in time, file size and count, and honors .gitignore: a cheap reminder, not a full check.
+pub fn broken_json_since(root: &Path, since: std::time::SystemTime) -> Vec<PreflightDiagnostic> {
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_FOUND: usize = 5;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let walk = ignore::WalkBuilder::new(root)
+        .follow_links(false).hidden(false).require_git(false).git_global(false)
+        .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "target" | "node_modules" | ".venv")))
+        .build();
+    let mut found = Vec::new();
+    for entry in walk {
+        if found.len() == MAX_FOUND || Instant::now() >= deadline { break; }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file())
+            || !entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { continue; }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > MAX_BYTES || !meta.modified().is_ok_and(|t| t >= since) { continue; }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        if let Err(err) = serde_json::from_slice::<serde_json::Value>(&strip_jsonc(text)) {
+            let path = entry.path().strip_prefix(root).unwrap_or(entry.path());
+            found.push(PreflightDiagnostic {
+                tier: 1,
+                path: Some(path.to_string_lossy().replace('\\', "/")),
+                line: Some(err.line()),
+                message: format!("invalid JSON (changed while a shell command ran): {err}"),
+            });
+        }
+    }
+    found
+}
+
 /// Blank comments and trailing commas without joining adjacent tokens,
 /// modifying quoted text, or moving diagnostic byte offsets/line numbers.
 fn strip_jsonc(text: &str) -> Vec<u8> {

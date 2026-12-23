@@ -550,7 +550,7 @@ impl SessionToolRunner {
             if matches!(self.keeper_run_code.states.lock().unwrap().get(id), Some(Program::Detached)) {
                 return Err(ToolsError::Cancelled("collector transferred".into()));
             }
-            let report = {
+            let mut report = {
                 let mut gw = host.gateway.lock().unwrap();
                 match gw.commit_batch() {
                     Ok(report) => report,
@@ -564,6 +564,8 @@ impl SessionToolRunner {
                 let gw = host.gateway.lock().unwrap();
                 self.gateway.lock().unwrap().accept_foreground_verification(&gw);
             }
+            let root = host.gateway.lock().unwrap().workspace_root().to_owned();
+            host.h_summary.add_shell_json_diagnostics(&root, &mut report);
             let mut hot_files = host.h_summary.take_hot_files();
             for change in &report.changes {
                 if !change.is_unchanged() {

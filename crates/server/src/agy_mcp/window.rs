@@ -69,12 +69,13 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         def(
             "ledger_append",
-            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Rules that later work must keep go in standing, not only in work_style: before a switch, check that it holds every lasting rule you read in this window.",
+            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. For a checkpoint in the middle of a window, set add: true and send only what is new. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Rules that later work must keep go in standing, not only in work_style: before a switch, check that it holds every lasting rule you read in this window.",
             json!({
                 "task_id": byte_string(TASK_ID_MAX_BYTES),
                 "title": byte_string(TITLE_MAX_BYTES),
                 "status": {"enum":["in_progress","done","blocked","superseded"]},
                 "text": byte_string(TEXT_MAX_BYTES),
+                "add": {"type":"boolean","description":"true: text, work_style and standing hold only new lines, which are added below what this task already has; do not repeat it. Omit it to replace those fields, for example to condense them or drop outdated lines. Omitted work_style and standing are always kept."},
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
                 "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. It is honored only when context is already high at call time; otherwise the reply says continue_after_turn_not_armed and no wake will follow, so keep working on next_step in this same turn and do not stop early. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
                 "work_style": {"type":"string","description":format!("Optional notes for the next window, which will not remember this one: reusable experience it would otherwise relearn. Include the working method that worked (what can be batched or run in parallel, what needs ordered execution or its own result) and the observations behind it, such as typical output sizes, pitfalls hit and checks that proved reliable. Record facts and reasons, not a fixed batch size. Also note what upcoming work needs from code and documents already read (key signatures, data shapes, where they are, the gist of finished documents): a new window starts blank and pays for every reread. Keep it brief, without large code excerpts. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
@@ -273,6 +274,17 @@ fn removed_standing(old: &str, new: &str) -> Vec<String> {
     standing_items(old).into_iter()
         .filter(|item| !new_items.iter().any(|n| n == item || n.contains(item.as_str())))
         .collect()
+}
+
+/// Append the model's new lines below the stored ones, skipping any it repeated.
+fn add_lines(old: &str, new: &str) -> String {
+    let fresh: Vec<&str> = new.lines()
+        .filter(|l| !l.trim().is_empty() && !old.lines().any(|o| o.trim() == l.trim())).collect();
+    match (old.trim().is_empty(), fresh.is_empty()) {
+        (true, _) => new.to_owned(),
+        (_, true) => old.to_owned(),
+        _ => format!("{}\n{}", old.trim_end(), fresh.join("\n")),
+    }
 }
 
 /// Latest standing of each open task, verbatim; empty when none was written.
@@ -1346,12 +1358,35 @@ impl WindowTurn {
                         Some(value) => value.as_bool().ok_or("continue_after_turn must be a boolean")?,
                         None => false,
                     };
+                    let add = match input.as_object_mut().and_then(|m| m.remove("add")) {
+                        Some(value) => value.as_bool().ok_or("add must be a boolean")?,
+                        None => false,
+                    };
                     let mut entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
+                    // Checked before adding, so that a missing new text is not hidden by the stored one.
+                    entry.validate()?;
+                    let previous = self.entries(Some(&entry.task_id))?;
+                    let prior = |field: &str| previous.iter()
+                        .find_map(|e| e[field].as_str().filter(|s| !s.trim().is_empty()))
+                        .unwrap_or_default().to_owned();
+                    // Sticky, model-written only: omitted keeps the stored value, add appends the
+                    // model's new lines, anything else replaces it.
+                    let prior_standing = prior("standing");
+                    if add {
+                        let old = previous.first().and_then(|e| e["text"].as_str()).unwrap_or_default();
+                        // A decision is classified by its prefix, so it stays an entry of its own.
+                        if ![old, entry.text.as_str()].iter().any(|t| t.trim_start().starts_with("Decision:")) {
+                            entry.text = add_lines(old, &entry.text);
+                        }
+                        entry.standing = add_lines(&prior_standing, &entry.standing);
+                        entry.work_style = add_lines(&prior("work_style"), &entry.work_style);
+                        entry.validate().map_err(|e| format!("With the stored lines, {e}. Nothing was saved. Send that field condensed in full, without add"))?;
+                    }
+                    if entry.work_style.trim().is_empty() { entry.work_style = prior("work_style"); }
                     if armed && self.is_automatic() { return Err("continue_after_turn requires Claude SDK".into()); }
                     if armed && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
                         return Err("continue_after_turn requires a main-session in_progress entry".into());
                     }
-                    entry.validate()?;
                     if let Some(seq) = entry.progress_seq {
                         if entry.status != "in_progress" || self.progress_snapshot(&self.run, seq)?.is_none() {
                             return Err("progress_seq must refer to a current, successful, non-mutating progress check in this run for an in_progress task".into());
@@ -1365,11 +1400,7 @@ impl WindowTurn {
                         }
                     }
 
-                    // Sticky, model-written only: omitted keeps the stored value; a new
-                    // value replaces it. Old and new are compared just to flag dropped items.
-                    let prior_standing = self.entries(Some(&entry.task_id))?.iter()
-                        .find_map(|e| e["standing"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned))
-                        .unwrap_or_default();
+                    // Old and new are compared just to flag dropped items.
                     let mut standing_removed = Vec::new();
                     if entry.standing.trim().is_empty() {
                         entry.standing = prior_standing;
@@ -1430,6 +1461,13 @@ impl WindowTurn {
                         self.persist(&state.window)?;
                     }
                     let mut result = json!({"recorded":true,"seq":seq,"note_id":id});
+                    if add {
+                        result["stored_bytes"] = json!({
+                            "text": format!("{}/{TEXT_MAX_BYTES}", entry.text.len()),
+                            "work_style": format!("{}/{NEXT_STEP_MAX_BYTES}", entry.work_style.len()),
+                            "standing": format!("{}/{STANDING_MAX_BYTES}", entry.standing.len()),
+                        });
+                    }
                     if !standing_removed.is_empty() {
                         result["standing_removed"] = json!(standing_removed);
                         result["standing_note"] = json!("Items from your previous standing are missing from the new value. If this was not intentional, rewrite standing with them restored.");

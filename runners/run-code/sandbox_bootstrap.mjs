@@ -406,6 +406,7 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
       if (opts && typeof opts === "object") {
         if (opts.expected_rev !== undefined) payload.expected_rev = opts.expected_rev;
         if (opts.force !== undefined) payload.force = _Boolean(opts.force);
+        if (opts.kept !== undefined) payload.kept = opts.kept;
       }
       return invokeHost("h.write", payload);
     },

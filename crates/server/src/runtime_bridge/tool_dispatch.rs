@@ -1005,7 +1005,7 @@ impl SessionToolRunner {
                         let mut gw = gateway_clone.lock().expect("gateway");
                         gw.commit_batch()
                     };
-                    let report = match batch_res {
+                    let mut report = match batch_res {
                         Ok(r) => r,
                         Err(e) => {
                             let mut gw = gateway_clone.lock().expect("gateway");
@@ -1013,6 +1013,8 @@ impl SessionToolRunner {
                             return Err(e);
                         }
                     };
+                    let root = gateway_clone.lock().expect("gateway").workspace_root().to_owned();
+                    host.h_summary.add_shell_json_diagnostics(&root, &mut report);
                     let mut hot_files = host.h_summary.take_hot_files();
                     for change in &report.changes {
                         if !change.is_unchanged() {
