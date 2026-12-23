@@ -29,6 +29,8 @@ const TITLE_MAX_BYTES: usize = 240;
 const TEXT_MAX_BYTES: usize = 1_800;
 const NEXT_STEP_MAX_BYTES: usize = 1_200;
 const STANDING_MAX_BYTES: usize = 3_000;
+/// Shown in the field description and again when a write is refused as too long.
+const STANDING_FULL_HINT: &str = "near the limit, do not drop any: merge rules that matter only for one kind of work and have a source into one line saying what to read before that work ('before editing X, read A and B'), with a file path or history [#N] as the source. Keep rules for every step, and rules without a source, in full.";
 const ANCHOR_PATH_MAX_BYTES: usize = 350;
 const ANCHOR_TEXT_MAX_BYTES: usize = 600;
 const LEDGER_BATCH_FAILED: &str = "A ledger_append failed in this tool batch. Fix the ledger error, record the update, then retry context(action:new).";
@@ -76,7 +78,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
                 "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. It is honored only when context is already high at call time; otherwise the reply says continue_after_turn_not_armed and no wake will follow, so keep working on next_step in this same turn and do not stop early. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
                 "work_style": {"type":"string","description":format!("Optional notes for the next window, which will not remember this one: reusable experience it would otherwise relearn. Include the working method that worked (what can be batched or run in parallel, what needs ordered execution or its own result) and the observations behind it, such as typical output sizes, pitfalls hit and checks that proved reliable. Record facts and reasons, not a fixed batch size. Also note what upcoming work needs from code and documents already read (key signatures, data shapes, where they are, the gist of finished documents): a new window starts blank and pays for every reread. Keep it brief, without large code excerpts. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
-                "standing": {"type":"string","description":format!("Optional. In your own words, record the rules that later work must keep and that a fresh window would not know, plus the self-check commands to run at every step. The user's request is carried into fresh windows by itself, so do not copy its rules here. What gets lost is what you learn on the way: conventions and decisions stated in documents, discussions, tickets, code comments or tool output. Whenever you read one that also binds later work, add it, even if the current step does not touch it: one line each, the concrete rule and its source path. Never write progress. For a long task, start it the first time you record progress. It is carried forward unchanged when you omit it, and shown to you verbatim at the start of every fresh window; writing a new value replaces the old one, so keep every item that still applies and drop what was revoked. Maximum {STANDING_MAX_BYTES} UTF-8 bytes.")},
+                "standing": {"type":"string","description":format!("Optional. In your own words, record the rules that later work must keep and that a fresh window would not know, plus the self-check commands to run at every step. The user's request is carried into fresh windows by itself (whole up to 8 KB), so do not copy its rules here unless it is longer. What gets lost is what you learn on the way: conventions and decisions stated in documents, discussions, tickets, code comments or tool output. Whenever you read one that also binds later work, add it, even if the current step does not touch it: one line each, the concrete rule and its source path. Never write progress. For a long task, start it the first time you record progress. It is carried forward unchanged when you omit it, and shown to you verbatim at the start of every fresh window; writing a new value replaces the old one, so keep every item that still applies and drop what was revoked. Write rules out in full while they fit; {STANDING_FULL_HINT} Maximum {STANDING_MAX_BYTES} UTF-8 bytes.")},
                 "anchors": {"type":"array","items":{"type":"object","properties":{
                     "path": byte_string(ANCHOR_PATH_MAX_BYTES),
                     "text": byte_string(ANCHOR_TEXT_MAX_BYTES),
@@ -2113,7 +2115,8 @@ impl Entry {
             }
         }
         check_bytes("work_style", &self.work_style, NEXT_STEP_MAX_BYTES)?;
-        check_bytes("standing", &self.standing, STANDING_MAX_BYTES)?;
+        check_bytes("standing", &self.standing, STANDING_MAX_BYTES)
+            .map_err(|e| format!("{e}. Nothing was saved. Rewrite it: {STANDING_FULL_HINT}"))?;
         if !matches!(
             self.status.as_str(),
             "in_progress" | "done" | "blocked" | "superseded"
