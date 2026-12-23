@@ -1615,6 +1615,40 @@ async fn cache_guard_downgrades_on_60_percent_drop_warns_and_routes_next_switch_
     actor.shutdown().await.expect("shutdown");
 }
 
+/// A native turn's usage sums its requests; only the first request after a switch tells whether the prefix survived.
+#[tokio::test]
+async fn cache_guard_compares_single_requests_of_a_native_turn() {
+    let native_turn = |reads: &[u64]| {
+        let mut script = FakeStepScript::text_with_cache_read("native turn", reads.iter().sum());
+        let requests = reads.iter().map(|read| {
+            Ok(harness_types::ModelEvent::RequestCacheUsage { cache_read_tokens: *read, cache_write_tokens: 500 })
+        });
+        script.events.splice(0..0, requests);
+        script
+    };
+    for (after_switch, downgrades) in [(vec![50_000], 0), (vec![5_000, 52_000], 1)] {
+        let (backend, cfg) = lossless_backend_with_opus_baseline();
+        backend.push_scripts([native_turn(&[40_000, 45_000, 50_000]), native_turn(&after_switch)]);
+        let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
+        actor.submit_turn(TurnRequest::new("t1")).await.expect("t1");
+        let t2 = actor
+            .submit_turn(TurnRequest::new("t2").with_override(ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::XHigh),
+                duration: OverrideDuration::Turn,
+            }))
+            .await
+            .expect("t2");
+        assert_eq!(t2.override_outcomes[0].routing_mode, RoutingMode::InPlace);
+        assert_eq!(t2.cache_downgrades.len(), downgrades, "{after_switch:?}");
+        if let Some(alert) = t2.cache_downgrades.first() {
+            assert_eq!((alert.expected_cache_read, alert.actual_cache_read), (50_000, 5_000));
+        }
+        actor.shutdown().await.expect("shutdown");
+    }
+}
+
 #[tokio::test]
 async fn cache_guard_does_not_downgrade_on_40_percent_drop() {
     let (backend, cfg) = lossless_backend_with_opus_baseline();

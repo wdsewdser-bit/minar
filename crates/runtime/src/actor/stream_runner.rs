@@ -148,7 +148,7 @@ pub(super) async fn collect_step(
 ) -> Result<StepModelOutput, StepFailure> {
 
     let StepModelOutput { mut text, mut final_window_text_start, mut reasoning_text, mut native_items,
-        mut tool_calls, mut last_usage, mut observed_request_usage, mut finished_normally,
+        mut tool_calls, mut last_usage, mut observed_request_usage, mut request_cache_reads, mut finished_normally,
         mut batch_boundary_end, mut truncated, mut safety_blocked } = initial;
 
     loop {
@@ -174,7 +174,7 @@ pub(super) async fn collect_step(
                         output: StepModelOutput { text: text.clone(), final_window_text_start,
                             reasoning_text: reasoning_text.clone(), native_items: native_items.clone(),
                             tool_calls: tool_calls.clone(), last_usage: last_usage.clone(),
-                            observed_request_usage, finished_normally, batch_boundary_end, truncated: truncated.clone(), safety_blocked },
+                            observed_request_usage, request_cache_reads, finished_normally, batch_boundary_end, truncated: truncated.clone(), safety_blocked },
                         meter_usage: meter.usage.clone(), partial: meter.usage_is_partial,
                         actual_model: meter.actual_model.clone(), has_usage_checkpoints };
                     let wake = fence.park(deploy_id, snapshot);
@@ -291,6 +291,7 @@ pub(super) async fn collect_step(
                     native_items.iter().find(|item| item.kind == "request_backend").cloned()
                 };
                 observed_request_usage = true;
+                request_cache_reads = Some((request_cache_reads.map_or(cache_read_tokens, |(first, _)| first), cache_read_tokens));
                 let sample = context_sample.load(std::sync::atomic::Ordering::Relaxed);
                 let observation = CacheRequestObservation {
                     at,
@@ -357,6 +358,7 @@ pub(super) async fn collect_step(
         tool_calls,
         last_usage,
         observed_request_usage,
+        request_cache_reads,
         finished_normally,
         batch_boundary_end,
         truncated,

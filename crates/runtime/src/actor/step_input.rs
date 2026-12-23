@@ -67,7 +67,7 @@ where
     /// accounting for any queued `pending_once_override`, `shadowed_target`, and `next_step_routing_mode`.
     pub(super) fn live_next_step_route(&self, turn: &ActiveTurn) -> (ResolvedModelTarget, RoutingMode) {
         if let Some(pending_once) = &self.pending_once_override {
-            let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+            let caps = self.switch_capabilities(pending_once);
             if let Ok(preview) = self
                 .tier_router
                 .preview_override(pending_once, &caps, self.estimated_window_tokens)

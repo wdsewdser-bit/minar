@@ -34,6 +34,9 @@ pub(super) struct StepModelOutput {
     pub(super) tool_calls: Vec<CollectedToolCall>,
     pub(super) last_usage: Option<TokenUsage>,
     pub(super) observed_request_usage: bool,
+    /// Cache reads of the first and the latest request, when the provider reports each request.
+    #[serde(default)]
+    pub(super) request_cache_reads: Option<(u64, u64)>,
     pub(super) finished_normally: bool,
     pub(super) batch_boundary_end: bool,
     /// Set when the provider stopped because it hit an output limit (max_tokens / length).

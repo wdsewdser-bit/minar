@@ -279,7 +279,7 @@ where
                 self.include_discovered_model(&selector);
                 self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
-                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+                let caps = self.switch_capabilities(&selector);
                 if self.active_turn.is_some() {
                     match selector.duration {
                         // 排队中有待执行回合时，Turn 绑定到下一回合（队首）而非队尾，已有请求级越级则显式报冲突。
@@ -724,7 +724,7 @@ where
             }
         });
         // Decide after earlier queued turns finish, never on a stale server snapshot.
-        use harness_types::auto_tier::{AutoTierMode,tier_switch_breaks_cache};
+        use harness_types::auto_tier::AutoTierMode;
         let advice=queued.request.tier_advice.clone().filter(|a|a.shadow||self.backend.auto_selection_still_enabled(&self.session_id,a.mode));
         let user_explicit=effective_selector.is_some();
         let protected=self.pending_slump||self.auto_slump_protection>0;
@@ -751,9 +751,7 @@ where
                 AutoTierMode::Effort=>ModelSelector{tier:None,explicit_model:None,thinking:Some(mapped.unwrap_or(advice.baseline_effort)),duration:OverrideDuration::Pinned},
             };
             let preview=self.tier_router.preview_override(&selector,&caps,self.estimated_window_tokens).ok();
-            let cost=preview.as_ref().is_none_or(|p|self.tier_router.cache_guard().is_downgraded(&previous.provider_id,&previous.model_id)||tier_switch_breaks_cache(&self.backend.tier_cache_provider_kind(&previous.provider_id),
-                &harness_types::TierBindingTarget{provider_id:previous.provider_id.clone(),model_id:previous.model_id.clone(),default_thinking:previous.thinking},
-                &harness_types::TierBindingTarget{provider_id:p.active.provider_id.clone(),model_id:p.active.model_id.clone(),default_thinking:p.active.thinking}));
+            let cost=preview.as_ref().is_none_or(|p|self.tier_router.cache_guard().is_downgraded(&previous.provider_id,&previous.model_id)||self.switch_breaks_cache(previous,&p.active));
             let shadow=advice.shadow;
             let mut shadow_history=harness_types::auto_tier::TierHistory::default();
             let history=if shadow {&mut shadow_history} else {&mut self.tier_history};
@@ -782,6 +780,7 @@ where
         if self.pending_slump {
             self.set_pending_slump(false);
             if !user_explicit && !self.tier_router.has_explicit_model() && self.features.enable_anti_slump && self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Borrow && self.tier_router.active_override_duration().is_none() {
+                let caps=self.switch_capabilities(&ModelSelector{tier:Some(Tier::Med),explicit_model:None,thinking:None,duration:OverrideDuration::Turn});
                 if let Some(outcome) = self.tier_router.escalate_from_slump(&caps, self.estimated_window_tokens) {
                     // Preserve ShadowConsultAndInject on large windows instead of forcing InPlace.
                     self.next_step_routing_mode = outcome.routing_mode;
@@ -800,7 +799,10 @@ where
             }
             let result=if let Some(d)=tier_decision.as_ref().filter(|d|!d.advice.shadow&&d.reason!="explicit_selection") {
                 self.tier_router.apply_auto_selection(selector,&caps,self.estimated_window_tokens,d.switch_breaks_cache)
-            } else {self.tier_router.apply_override(selector,&caps,self.estimated_window_tokens)};
+            } else {
+                let caps=self.switch_capabilities(&selector);
+                self.tier_router.apply_override(selector,&caps,self.estimated_window_tokens)
+            };
             match result {
                 Ok(outcome) => {
                     self.next_step_routing_mode = outcome.routing_mode;
@@ -1044,9 +1046,32 @@ where
         self.launch_next_step(turn);
     }
 
+    /// Whether moving between these targets rewrites the prefix the provider has cached.
+    fn switch_breaks_cache(&self, from: &ResolvedModelTarget, to: &ResolvedModelTarget) -> bool {
+        let binding = |target: &ResolvedModelTarget| harness_types::TierBindingTarget {
+            provider_id: target.provider_id.clone(),
+            model_id: target.model_id.clone(),
+            default_thinking: target.thinking,
+        };
+        harness_types::auto_tier::tier_switch_breaks_cache(
+            &self.backend.tier_cache_provider_kind(&from.provider_id), &binding(from), &binding(to),
+        )
+    }
+
+    /// Capabilities for routing `selector`. A provider declares one value for all its models, so an
+    /// effort change that keeps the prefix has to be recognised from the two targets; otherwise a
+    /// large window sends it to a shadow consult and the main line never changes level.
+    pub(super) fn switch_capabilities(&self, selector: &ModelSelector) -> RequestCapabilities {
+        let mut caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+        if let Ok(preview) = self.tier_router.preview_override(selector, &caps, self.estimated_window_tokens) {
+            caps.lossless_thinking_switch |= !self.switch_breaks_cache(&preview.previous, &preview.active);
+        }
+        caps
+    }
+
     pub(super) fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
         if let Some(pending_once) = self.pending_once_override.take() {
-            let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+            let caps = self.switch_capabilities(&pending_once);
             match self
                 .tier_router
                 .apply_override(pending_once, &caps, self.estimated_window_tokens)
@@ -1337,13 +1362,24 @@ where
         };
 
         let policy = self.backend.cache_keepalive_policy(&req);
+        let ttl_secs = policy.as_ref().map_or_else(
+            || self.backend.capabilities_for(&req.provider_id).cache_ttl_secs, |p| p.ttl_secs);
+        if ttl_secs > 0 && self.last_cache_activity_ms.is_some_and(|last|
+            self.clock.now_ms().saturating_sub(last) as u64 >= ttl_secs.saturating_mul(1_000))
+        {
+            // The prefix has expired, so a miss on this request says nothing about the effort change.
+            self.tier_router.cache_guard_mut().clear_pending();
+        }
         let cache_rebuild = native_api && route_kind == "chatgpt" && step_num == 1 && (
             self.last_cache_activity_ms.is_none()
             || policy.as_ref().zip(self.last_cache_activity_ms).is_some_and(|(p, last)| {
                 self.clock.now_ms().saturating_sub(last) as u64 >= p.ttl_secs.saturating_mul(1_000)
             })
             || self.cache_request.as_ref().is_some_and(|(prior, _)| {
-                prior.provider_id != req.provider_id || prior.model_id != req.model_id || prior.thinking != req.thinking
+                let binding = |r: &PreparedRequest| harness_types::TierBindingTarget {
+                    provider_id: r.provider_id.clone(), model_id: r.model_id.clone(), default_thinking: r.thinking,
+                };
+                harness_types::auto_tier::tier_switch_breaks_cache(&route_kind, &binding(prior), &binding(&req))
             })
         );
         // Defer invalidating/replacing the live cache baseline until this step actually produces
@@ -1579,12 +1615,19 @@ where
                         }
                         self.publish_cache_status(true);
                         turn.last_usage = output.last_usage.clone().or(turn.last_usage.take());
-                        if let Some(ref usage) = output.last_usage {
-                            if let Some(alert) = self.tier_router.observe_usage(
-                                &turn.step_provider_id,
-                                &turn.step_model_id,
-                                usage.cache_read_tokens,
-                            ) {
+                        // A native turn's usage sums its requests, so compare its first one with the
+                        // previous turn's last.
+                        let reads = if output.observed_request_usage {
+                            output.request_cache_reads
+                        } else {
+                            output.last_usage.as_ref().map(|usage| (usage.cache_read_tokens, usage.cache_read_tokens))
+                        };
+                        if let Some((first, last)) = reads {
+                            let alert = self.tier_router.observe_usage(&turn.step_provider_id, &turn.step_model_id, first);
+                            if last != first {
+                                self.tier_router.observe_usage(&turn.step_provider_id, &turn.step_model_id, last);
+                            }
+                            if let Some(alert) = alert {
                                 if let Some(warning) = &alert.persist_warning {
                                     turn.warnings.push(warning.clone());
                                 }
@@ -2570,7 +2613,7 @@ where
         match parse_effort_selector(input) {
             Ok(selector) => {
                 self.include_discovered_model(&selector);
-                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+                let caps = self.switch_capabilities(&selector);
                 match self
                     .tier_router
                     .apply_override(selector, &caps, self.estimated_window_tokens)

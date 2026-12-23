@@ -5086,3 +5086,29 @@ async fn forced_turn_start_handoff_records_trigger_on_context_activated() {
     assert_eq!(v["trigger"]["usage_source"], "local_estimated", "{payload}");
     assert!(v["trigger"]["effective_limit"].as_u64().unwrap() > 0, "{payload}");
 }
+
+/// The provider declares no lossless switch, so the route kind has to tell that the prefix survives.
+#[tokio::test]
+async fn effort_change_on_a_subscription_route_runs_on_the_main_line() {
+    use harness_runtime::RoutingMode;
+    use harness_types::{ModelSelector, OverrideDuration, ThinkingLevel};
+    for (kind, expected) in [("chatgpt", RoutingMode::InPlace), ("responses", RoutingMode::ShadowConsultAndInject)] {
+        let backend = Arc::new(BoundaryKindBackend(
+            RecordingBackend::new(RequestCapabilities::native_api(100_000), vec![]), kind, harness_runtime::InputBoundary::Api,
+        ));
+        let sid = SessionId::new("subscription-effort");
+        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_estimated_window_tokens(12_000);
+        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+        let out = handle.submit_turn(TurnRequest::new("go").with_override(ModelSelector {
+            tier: None, explicit_model: None, thinking: Some(ThinkingLevel::Low), duration: OverrideDuration::Turn,
+        })).await.unwrap();
+        assert_eq!(out.override_outcomes[0].routing_mode, expected, "{kind}");
+        if expected == RoutingMode::InPlace {
+            let requests = backend.0.requests();
+            assert_eq!(requests.len(), 1, "no side request");
+            assert_eq!(requests[0].thinking, ThinkingLevel::Low);
+        }
+        handle.shutdown().await.unwrap();
+    }
+}
