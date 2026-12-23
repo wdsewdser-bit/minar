@@ -728,6 +728,14 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
         false,
     ));
 
+    // 默认：不清除也不剥离，历史思维原样保留
+    let provider = AnthropicProvider::new(anthropic_test_config());
+    let p_default = provider.build_payload(&req).unwrap();
+    assert!(p_default.get("context_management").is_none());
+    assert!(p_default["messages"][1]["content"].as_array().unwrap().iter()
+        .any(|b| b["type"] == "thinking" && b["signature"] == "sig_hist"));
+    assert!(!provider.capabilities().can_strip_thinking_in_window);
+
     // 模式 1：启用服务端 clear_thinking_20251015 -> 不在客户端改写历史前缀
     let mut cfg_server = anthropic_test_config();
     cfg_server.strip_historical_thinking = true;
@@ -832,6 +840,7 @@ fn anthropic_a3_redacted_thinking_replay_and_no_unsigned_forgery() {
 #[test]
 fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
     let mut cfg = anthropic_test_config();
+    cfg.strip_historical_thinking = true;
     cfg.beta_headers = vec![
         "interleaved-thinking-2025-05-14".to_owned(),
         format!("  {} , interleaved-thinking-2025-05-14 ", ANTHROPIC_CONTEXT_MANAGEMENT_BETA),
@@ -907,10 +916,10 @@ fn anthropic_a5_cache_breakpoints_never_placed_on_thinking_blocks() {
 }
 
 #[test]
-fn anthropic_a6_stable_breakpoints_and_byte_identical_prefix_across_two_rounds() {
+fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
     let provider = AnthropicProvider::new(anthropic_test_config());
 
-    // 第一轮：[U1, A1, U2]（倒数第二条用户消息为 U1，最新尾部为 U2）
+    // 第一轮：[U1, A1, U2]
     let mut r1 = base_prepared_request("anthropic", "claude-sonnet-5-5");
     r1.messages = vec![
         sample_message("u1", 1, Role::User, vec![Block::Text { text: "turn1 user".into() }], true, false),
@@ -922,8 +931,8 @@ fn anthropic_a6_stable_breakpoints_and_byte_identical_prefix_across_two_rounds()
     assert!(p1["tools"].as_array().unwrap().last().unwrap().get("cache_control").is_some());
     assert!(p1["system"][0].get("cache_control").is_some());
     assert!(p1["system"].as_array().unwrap().last().unwrap().get("cache_control").is_some());
-    assert!(p1["messages"][0]["content"][0].get("cache_control").is_some(), "breakpoint sits after penultimate user u1");
-    assert!(p1["messages"][2]["content"][0].get("cache_control").is_none(), "latest tail u2 must NOT carry cache_control");
+    assert!(p1["messages"][2]["content"][0].get("cache_control").is_some(), "the last breakpoint follows the tail");
+    assert!(p1["messages"][0]["content"][0].get("cache_control").is_none());
 
     // 第二轮：在第一轮基础上追加一轮工具对话 [A2(tool_use), T2(tool_result)]
     let mut r2 = r1.clone();
@@ -957,32 +966,31 @@ fn anthropic_a6_stable_breakpoints_and_byte_identical_prefix_across_two_rounds()
     let p2 = provider.build_payload(&r2).unwrap();
     assert!(count_cache_breakpoints(&p2) <= 4);
 
-    let prefix_to_last_bp = |payload: &Value| -> Vec<u8> {
-        let prefix_root = json!({
-            "a_tools": payload.get("tools").cloned().unwrap_or(Value::Null),
-            "b_system": payload.get("system").cloned().unwrap_or(Value::Null),
-            "c_messages": payload["messages"],
-        });
-        let s = serde_json::to_string(&prefix_root).unwrap();
-        let marker = "\"cache_control\":{\"type\":\"ephemeral\"}";
-        let end = s.rfind(marker).expect("payload must contain cache_control") + marker.len();
-        s.into_bytes()[..end].to_vec()
-    };
-    assert_eq!(
-        prefix_to_last_bp(&p2),
-        prefix_to_last_bp(&p1),
-        "serialized prefix up to and including the last breakpoint in round 2 must match round 1 byte-for-byte"
-    );
+    assert!(p2["messages"][4]["content"][0].get("cache_control").is_some(), "a tool result carries it inside the loop");
 
-    // 再追加新用户消息 U3 后，最后一个断点应落在倒数第二条用户消息 U2 上，绝不跟随最新尾部 U3
+    // 前一步写入缓存的内容，在后一步里必须逐字节不变（断点标记不属于内容）。
+    let without_markers = |payload: &Value| {
+        let mut payload = payload.clone();
+        for key in ["tools", "system"] {
+            for block in payload[key].as_array_mut().unwrap() { block.as_object_mut().unwrap().remove("cache_control"); }
+        }
+        for message in payload["messages"].as_array_mut().unwrap() {
+            for block in message["content"].as_array_mut().unwrap() { block.as_object_mut().unwrap().remove("cache_control"); }
+        }
+        payload
+    };
+    let (c1, c2) = (without_markers(&p1), without_markers(&p2));
+    assert_eq!((&c1["tools"], &c1["system"]), (&c2["tools"], &c2["system"]));
+    assert_eq!(c1["messages"].as_array().unwrap()[..], c2["messages"].as_array().unwrap()[..3]);
+
+    // 再追加新用户消息 U3 后，最后一个断点仍跟随尾部
     let mut r3 = r1;
     r3.messages.push(sample_message("a2", 4, Role::Assistant, vec![Block::Text { text: "reply2".into() }], true, false));
     r3.messages.push(sample_message("u3", 5, Role::User, vec![Block::Text { text: "turn3 user".into() }], false, false));
     let p3 = provider.build_payload(&r3).unwrap();
     assert!(count_cache_breakpoints(&p3) <= 4);
-    assert!(p3["messages"][0]["content"][0].get("cache_control").is_none());
-    assert!(p3["messages"][2]["content"][0].get("cache_control").is_some(), "penultimate user u2 holds the last breakpoint");
-    assert!(p3["messages"][4]["content"][0].get("cache_control").is_none(), "tail u3 must not carry cache_control");
+    assert!(p3["messages"][2]["content"][0].get("cache_control").is_none());
+    assert!(p3["messages"][4]["content"][0].get("cache_control").is_some());
 }
 
 #[test]
@@ -1831,7 +1839,8 @@ fn capability_table_models_and_channel_cache_ttl() {
         let entry = table.get("anthropic", model_id).unwrap();
         assert_eq!(entry.capabilities.cache_ttl_secs, 300);
         assert!(entry.capabilities.supports_explicit_cache_breakpoints);
-        assert!(entry.capabilities.can_strip_thinking_in_window);
+        assert!(!entry.capabilities.can_strip_thinking_in_window);
+        assert!(entry.capabilities.thinking_counts_in_later_input);
     }
     assert!(!table.get("anthropic", "claude-fable-5-2").unwrap().capabilities.lossless_thinking_switch);
     assert!(!table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.lossless_thinking_switch);
@@ -1940,7 +1949,8 @@ fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
         expected_1h
     );
     assert_eq!(p_1h["system"][0]["cache_control"], expected_1h);
-    assert_eq!(p_1h["messages"][0]["content"][0]["cache_control"], expected_1h);
+    let tail = p_1h["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().last().unwrap();
+    assert_eq!(tail["cache_control"], expected_1h);
 }
 
 #[tokio::test]

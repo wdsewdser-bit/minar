@@ -487,6 +487,8 @@ impl CapabilityTable {
             let model_aliases = model.aliases.clone();
             let mut caps = RequestCapabilities::native_api(ttl.anthropic_cache_ttl_secs);
             caps.lossless_thinking_switch = false;
+            caps.can_strip_thinking_in_window = false;
+            caps.thinking_counts_in_later_input = true;
             let mode = ProviderThinkingMode::Anthropic(thinking_mode);
             let supported = levels_from_thinking_mode(mode);
             let default_thinking = default_thinking_for(&supported, ThinkingLevel::Medium);

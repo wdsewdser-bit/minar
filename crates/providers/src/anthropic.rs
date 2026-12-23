@@ -2,10 +2,10 @@
 //!
 //! 支持特性 / Supported features:
 //! - 官方 Adaptive Thinking（`thinking: {type: adaptive}` + `output_config.effort`）与 Budgeted 兼容，拒绝不支持档位（A1）
-//! - 回合与工具循环思维保留，优先使用服务端 `clear_thinking_20251015` 保持缓存前缀（A2）
+//! - 默认保留全部历史思维：清除思考块会让缓存从该块起失效；显式开启剥离时才发 `clear_thinking_20251015`（A2）
 //! - 完整捕获 `signature_delta` 与 `redacted_thinking`，通过 `NativeItemCaptured` 原样重放，严禁伪造无签名 thinking（A3）
 //! - 存在 `context_management` 时自动注入并去重 `context-management-2025-06-27` Beta 头（A4）
-//! - `cache_control` 断点绝不落在 `thinking`/`redacted_thinking` 上（A5），且仅落在稳定层与倒数第二条用户消息后（A6），总数 <= 4
+//! - `cache_control` 断点绝不落在 `thinking`/`redacted_thinking` 上（A5），落在稳定层边界与请求尾部（A6），总数 <= 4
 //! - 流式提前 EOF 检测、`quota_bucket_id` 与 5m/1h 缓存写分项保留、真实 Base64 图像解析（S2/U1/U3/O1/SEC1/SEC2）
 
 use std::collections::{BTreeMap, HashSet};
@@ -136,7 +136,9 @@ impl Default for AnthropicConfig {
             anthropic_version: "2023-06-01".to_owned(),
             beta_headers: Vec::new(),
             cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
-            strip_historical_thinking: true,
+            // Clearing a thinking block misses the cache from that block on, and current models keep
+            // earlier thinking by default, so stripping is opt-in.
+            strip_historical_thinking: false,
             emit_clear_thinking_edit: true,
             max_cache_breakpoints: MAX_ANTHROPIC_CACHE_BREAKPOINTS,
             default_quota_bucket_id: QuotaBucketId::new("anthropic:api"),
@@ -246,6 +248,8 @@ impl RequestProvider for AnthropicProvider {
     fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
         caps.lossless_thinking_switch = false;
+        caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
+        caps.thinking_counts_in_later_input = !self.config.strip_historical_thinking;
         caps
     }
 
@@ -361,7 +365,7 @@ pub fn build_anthropic_payload_with_options(
     // A1: 按模型能力映射 thinking / output_config，拒绝不支持档位。
     apply_anthropic_thinking_config(&mut payload, req, config, table)?;
 
-    // A2: 优先使用服务端 clear_thinking_20251015（不破坏客户端缓存前缀）；仅在思维实际开启时启用该 Edit，
+    // A2: 仅在显式开启剥离时使用服务端 clear_thinking_20251015（缓存从被清除的块起失效）；仅在思维实际开启时启用该 Edit，
     // 思维关闭或被夹紧关闭时改走客户端历史剥离，避免向 Anthropic 发送无效的 context_management 编辑。
     let thinking_active = matches!(
         payload
@@ -414,18 +418,16 @@ pub fn build_anthropic_payload_with_options(
         })
         .collect();
 
-    // 消息转换：追踪真实用户消息对应的 wire 消息下标，以便 A6 将最后断点落在倒数第二条用户消息之后。
     let active_turn_start = active_turn_start_index(&req.messages);
-    let (mut wire_messages, real_user_wire_indices) =
+    let mut wire_messages =
         convert_anthropic_messages(&req.messages, active_turn_start, strip_client_before_active, image_resolver)?;
 
-    // A5 + A6 + N2: 在稳定层边界注入 cache_control（<= 4 个断点，绝不落在 thinking 块，最后一个断点在倒数第二条用户消息之后，3600s 带 ttl:"1h"）。
+    // A5 + A6 + N2: 在稳定层边界注入 cache_control（<= 4 个断点，绝不落在 thinking 块，最后一个断点在请求尾部，3600s 带 ttl:"1h"）。
     inject_anthropic_cache_breakpoints(
         &mut tools_arr,
         &mut system_blocks,
         stable_system_len,
         &mut wire_messages,
-        &real_user_wire_indices,
         config.max_cache_breakpoints,
         config.cache_ttl_secs,
     );
@@ -582,9 +584,8 @@ fn convert_anthropic_messages(
     active_turn_start: usize,
     strip_client_before_active: bool,
     image_resolver: Option<&dyn ImageResolver>,
-) -> Result<(Vec<Value>, Vec<usize>), ProviderError> {
+) -> Result<Vec<Value>, ProviderError> {
     let mut wire: Vec<Value> = Vec::new();
-    let mut real_user_wire_indices: Vec<usize> = Vec::new();
 
     for (msg_idx, msg) in messages.iter().enumerate() {
         let wire_role = match msg.role {
@@ -708,7 +709,7 @@ fn convert_anthropic_messages(
             continue;
         }
 
-        // 合并连续同角色消息（如相邻 ToolResult），但真实用户消息各自独立以便稳定锚定 A6 断点。
+        // 合并连续同角色消息（如相邻 ToolResult），但真实用户消息各自独立。
         let can_merge = wire
             .last()
             .and_then(|prev| prev.get("role").and_then(Value::as_str))
@@ -725,24 +726,22 @@ fn convert_anthropic_messages(
             }
         }
 
-        let idx = wire.len();
         wire.push(json!({
             "role": wire_role,
             "content": blocks_out,
         }));
-        if is_real_user {
-            real_user_wire_indices.push(idx);
-        }
     }
 
-    Ok((wire, real_user_wire_indices))
+    Ok(wire)
 }
 
 fn is_cacheable_anthropic_block(block: &Value) -> bool {
-    !matches!(
-        block.get("type").and_then(Value::as_str),
-        Some("thinking") | Some("redacted_thinking")
-    )
+    match block.get("type").and_then(Value::as_str) {
+        Some("thinking" | "redacted_thinking") => false,
+        // The API rejects a breakpoint on an empty text block.
+        Some("text") => block["text"].as_str().is_some_and(|text| !text.trim().is_empty()),
+        _ => true,
+    }
 }
 
 fn attach_ephemeral_cache(obj: &mut Map<String, Value>, cache_ttl_secs: u64) {
@@ -775,15 +774,16 @@ pub fn count_cache_breakpoints(payload: &Value) -> usize {
     count
 }
 
-/// A5 + A6 断点注入：
-/// - 仅落在稳定层边界：工具定义、系统提示（及交接底座层）、倒数第二条真实用户消息（不跟随最新尾部）；
-/// - 绝不打在 `thinking` / `redacted_thinking` 块上（A5）；总断点数严格 <= 4。
+/// A5 + A6 断点注入：工具定义、稳定系统层，以及请求尾部。
+/// Content after the last breakpoint is billed at the full input price on every request, so the last
+/// one follows the tail: each tool-loop step then reads what the previous step wrote and pays only for
+/// what it adds. The window is append-only, so the earlier tail stays a valid prefix.
+/// Thinking blocks never carry a breakpoint; at most four are used.
 fn inject_anthropic_cache_breakpoints(
     tools: &mut [Value],
     system: &mut [Value],
     stable_system_len: usize,
     messages: &mut [Value],
-    real_user_wire_indices: &[usize],
     max_breakpoints: usize,
     cache_ttl_secs: u64,
 ) {
@@ -830,26 +830,16 @@ fn inject_anthropic_cache_breakpoints(
         }
     }
 
-    // 4. 倒数第二条真实用户消息的最后一个可缓存块（绝不跟随最新尾部）。
-    if used < budget && real_user_wire_indices.len() >= 2 {
-        let penultimate_idx = real_user_wire_indices[real_user_wire_indices.len() - 2];
-        // 若该消息没有任何可缓存块（例如仅含 thinking 块），向更早消息回退。
-        for candidate_idx in (0..=penultimate_idx).rev() {
-            if let Some(arr) = messages
-                .get_mut(candidate_idx)
-                .and_then(|m| m.get_mut("content"))
-                .and_then(Value::as_array_mut)
-            {
-                if let Some(target_block) = arr
-                    .iter_mut()
-                    .rev()
-                    .find(|b| is_cacheable_anthropic_block(b))
-                    .and_then(Value::as_object_mut)
-                {
-                    attach_ephemeral_cache(target_block, cache_ttl_secs);
-                    break;
-                }
-            }
+    // 4. 请求尾部最后一个可缓存块 / The last cacheable block of the request.
+    if used < budget {
+        if let Some(tail) = messages
+            .iter_mut()
+            .rev()
+            .filter_map(|message| message.get_mut("content").and_then(Value::as_array_mut))
+            .find_map(|blocks| blocks.iter_mut().rev().find(|block| is_cacheable_anthropic_block(block)))
+            .and_then(Value::as_object_mut)
+        {
+            attach_ephemeral_cache(tail, cache_ttl_secs);
         }
     }
 }

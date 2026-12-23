@@ -140,7 +140,7 @@ flowchart TB
 
 | 通道 | 实现路径 | 协议与机制 | 能力特征 |
 | :--- | :--- | :--- | :--- |
-| **Anthropic 原生 API** | `crates/providers/src/anthropic.rs` | HTTP SSE（Messages API），支持显式缓存断点与思考块 | `NativeArrayRewind`，支持窗口内历史思考剥离 |
+| **Anthropic 原生 API** | `crates/providers/src/anthropic.rs` | HTTP SSE（Messages API），支持显式缓存断点与思考块 | `NativeArrayRewind`；断点跟随请求尾部，默认保留历史思考（清除会让缓存从该处起失效） |
 | **OpenAI Responses** | `crates/providers/src/responses.rs` | HTTP SSE（Responses API），支持 `reasoning.effort` | `NativeArrayRewind` |
 | **Chat Completions** | `crates/providers/src/chat_completions.rs` | HTTP SSE（兼容 OpenAI / DeepSeek / WorkBuddy 等方言） | `NativeArrayRewind` |
 | **Gemini Native** | `crates/providers/src/gemini_native.rs` | HTTP SSE（Gemini `generateContent` / `streamGenerateContent`） | `NativeArrayRewind` |
