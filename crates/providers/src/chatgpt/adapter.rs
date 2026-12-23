@@ -274,7 +274,7 @@ impl HttpTransport for StatusTransport {
         })
     }
 }
-fn redacted_status_body(status: &crate::HttpStatusFailure) -> String {
+pub(super) fn redacted_status_body(status: &crate::HttpStatusFailure) -> String {
     const REDACTED: &str = "ChatGPT upstream request rejected (body redacted)";
     if status.status != 429 { return REDACTED.into(); }
     let parsed = serde_json::from_str::<serde_json::Value>(&status.body).unwrap_or_default();

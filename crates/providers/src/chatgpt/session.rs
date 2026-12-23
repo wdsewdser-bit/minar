@@ -2,6 +2,9 @@
 #[path = "persistent_handoff.rs"]
 mod handoff;
 pub use handoff::{HotPersistentState, PersistentHandoff};
+#[path = "images.rs"]
+mod images;
+pub use images::{GeneratedImage, ImageRequest, MAX_REFERENCES};
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
@@ -203,6 +206,8 @@ pub struct ChatGptSession {
     #[cfg(feature = "test-support")]
     test_quota: Arc<Mutex<QuotaSnapshot>>,
     stream_client: OnceLock<reqwest::Client>,
+    /// Account key -> when its image quota is back. Images are metered separately from chat.
+    image_cooldowns: Mutex<std::collections::HashMap<String, i64>>,
     oauth: Arc<NativeOAuth>,
     #[cfg(test)]
     transport: Option<Arc<dyn crate::HttpTransport>>,
@@ -230,6 +235,7 @@ impl Default for ChatGptSession {
             #[cfg(feature = "test-support")]
             test_quota: Default::default(),
             stream_client: OnceLock::new(),
+            image_cooldowns: Default::default(),
             oauth: Arc::new(NativeOAuth::default()),
             #[cfg(test)]
             transport: None,
@@ -1312,20 +1318,20 @@ impl ChatGptSession {
             prepared: self.prepared.clone(),
         })
     }
+    fn stream_client(&self) -> Result<&reqwest::Client, AuthError> {
+        if let Some(client) = self.stream_client.get() { return Ok(client); }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| AuthError::Temporary)?;
+        Ok(self.stream_client.get_or_init(|| client))
+    }
     fn adapter_for(&self, account: &Account, resolver: Option<Arc<dyn ImageResolver>>) -> Result<ChatGptProvider, AuthError> {
         let quota = account.quota.clone();
         // Share sockets/TLS only. Observers, credentials and prepared replay
         // bindings stay scoped to the account that actually sent the request.
-        let client = if let Some(client) = self.stream_client.get() {
-            client
-        } else {
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|_| AuthError::Temporary)?;
-            self.stream_client.get_or_init(|| client)
-        };
+        let client = self.stream_client()?;
         let transport = crate::ReqwestTransport::with_client(client.clone())
             .with_header_observer(Arc::new(move |headers| {
                 quota.lock().unwrap().observe(headers, quota_now_ms());

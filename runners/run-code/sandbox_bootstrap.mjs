@@ -438,6 +438,9 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.apply_patch", payload);
     },
+    image_gen: function image_gen(opts) {
+      return invokeHost("h.image_gen", opts && typeof opts === "object" ? opts : {});
+    },
     makefun_deliver: function makefun_deliver(opts) {
       return invokeHost("h.makefun_deliver", opts && typeof opts === "object" ? opts : {});
     },

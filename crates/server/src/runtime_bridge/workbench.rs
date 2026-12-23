@@ -2500,6 +2500,48 @@ mod tests {
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn image_gen_is_gated_by_permissions_under_deny_unapproved() {
+        let f = Fixture::new();
+        let sid = f
+            .service
+            .session_create(
+                &f.admin,
+                cmd(
+                    "create-image-deny",
+                    json!({
+                        "workspace_id": "isolated",
+                        "policy_id": "deny_unapproved",
+                        "features_override": { "enable_rationale": false }
+                    }),
+                ),
+            )
+            .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = f.service.ensure_session(&sid).unwrap();
+        let runner = f.service.sessions.lock().unwrap()[&sid]
+            .session_tool_runner
+            .clone();
+        let res = runner
+            .execute(
+                harness_types::CallId::new("call-image-deny"),
+                "run_code".into(),
+                json!({
+                    "code": "return h.image_gen({ prompt: 'fox', path: 'fox.png' });"
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(res.is_error, "h.image_gen must be denied under deny_unapproved: {}", res.output);
+        assert!(
+            res.output.contains("PERMISSION_DENIED"),
+            "expected PERMISSION_DENIED from permission gate, got: {}",
+            res.output
+        );
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn makefun_deliver_is_gated_by_permissions_under_deny_unapproved() {
         let f = Fixture::new();
         let sid = f

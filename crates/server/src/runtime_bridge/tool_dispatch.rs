@@ -140,6 +140,10 @@ impl SessionToolRunner {
         self.touched_files.lock().expect("touched_files").clone()
     }
 
+    pub(super) fn chatgpt_accounts(&self) -> Option<Arc<harness_providers::chatgpt::session::ChatGptSession>> {
+        Some(self.subagent_registry.as_ref()?.upgrade()?.chatgpt.clone())
+    }
+
     pub(super) fn tool_event_session_id(&self) -> &str {
         self.child_event_session_id.as_deref().unwrap_or(&self.session_id)
     }
@@ -173,6 +177,8 @@ pub(super) fn is_supported_gateway_tool(name: &str) -> bool {
             | "h.evidence_slice"
             | "makefun_deliver"
             | "h.makefun_deliver"
+            | "image_gen"
+            | "h.image_gen"
             | "verify_targets"
             | "h.verify_targets"
             | "patch_proof"
@@ -200,6 +206,8 @@ pub(super) fn is_mutating_tool(name: &str) -> bool {
             | "h.verify_targets"
             | "makefun_deliver"
             | "h.makefun_deliver"
+            | "image_gen"
+            | "h.image_gen"
     )
 }
 
@@ -942,6 +950,7 @@ impl SessionToolRunner {
                 let worker_browser = self_subagent.browser.clone();
                 let worker_store = self_subagent.store.clone();
                 let child_runner = self_subagent.child_wait_runner(features.enable_subagents);
+                let chatgpt = self_subagent.chatgpt_accounts();
                 let receipt_job = self_subagent.receipt_job();
                 let mut worker = tokio::task::spawn_blocking(move || {
                     // Serialize the entire batch, not just the Node exchange. Never
@@ -956,6 +965,7 @@ impl SessionToolRunner {
                     }
                     let mut host = SessionRunCodeHost {
                         child_runner,
+                        chatgpt,
                         readonly_tool_access,
                         managed_timeout_ms,
                         images: Vec::new(),

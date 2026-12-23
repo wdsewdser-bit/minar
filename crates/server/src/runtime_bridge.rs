@@ -112,6 +112,7 @@ use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
 use tool_dispatch::tool_permission_preview;
 mod run_code_host;
+mod image_gen;
 use harness_server_export::{makefun_atif, makefun_deliver};
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
@@ -422,6 +423,8 @@ pub struct SessionToolRunner {
 
 struct SessionRunCodeHost {
     child_runner: Option<SessionToolRunner>,
+    /// Accounts for h.image_gen.
+    chatgpt: Option<Arc<harness_providers::chatgpt::session::ChatGptSession>>,
     job_execution: Option<harness_tools::jobs::JobExecution>,
     pinned_policy: Option<String>,
     readonly_tool_access: Option<bool>,

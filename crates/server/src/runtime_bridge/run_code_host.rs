@@ -637,6 +637,18 @@ impl SessionRunCodeHost {
         }
 
         if name == "bash" { steer_fence = None; }
+        if name == "image_gen" {
+            let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
+            let wait = self.async_cancel.child_token();
+            let hook_id = cancel.as_ref().and_then(|c| {
+                let wait = wait.clone();
+                c.register_abort_hook(move || wait.cancel())
+            });
+            let _guard = RpcCancelHookGuard { cancel, hook_id };
+            let result = self.tokio_handle.block_on(super::image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
+            if let Some(job) = &self.h_summary.receipt_job { job.record_write()?; }
+            return Ok(result);
+        }
         if name == "makefun_deliver" {
             // Now gated by standard permission checks above (no P0 bypass).
             let repo = super::makefun_deliver::repo_arg(&args)?;
