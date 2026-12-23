@@ -227,13 +227,11 @@ fn budgeted_ledger(entries: Vec<Value>) -> String {
     serde_json::to_string(&keep).unwrap()
 }
 
-fn continuation_request(original: &str, input_seq: Option<u64>, need_full: bool) -> String {
-    if need_full && original.len() <= 8192 { return original.to_owned(); }
+/// The request itself says when the task is finished. A bare history reference
+/// let a new window finish the ledger's current step and stop with work left.
+fn continuation_request(original: &str, input_seq: Option<u64>) -> String {
+    if original.len() <= 8192 { return original.to_owned(); }
     let reference = input_seq.map_or_else(|| "history search".to_owned(), |seq| format!("history(action:read, seq:{seq})"));
-    if !need_full && input_seq.is_some() && original.len() <= 2048 {
-        return format!("Continue the authorized task in the ledger. Original user request: {reference}.");
-    }
-    if original.len() <= 2048 { return original.to_owned(); }
     let head = original.floor_char_boundary(1024);
     let tail = original.ceil_char_boundary(original.len() - 1024);
     format!("{}\n[… original request: {reference}; consult before acting if details matter …]\n{}",
@@ -1889,7 +1887,7 @@ impl WindowTurn {
                  WHERE r.stream_id=?1 AND r.run_id=?2 AND r.type='run.started'",
                 (&self.session,run), |r| r.get::<_,Option<u64>>(0))?)).map_err(|e| e.to_string())?
         };
-        let request = continuation_request(original, input_seq, resume || automatic || entries.is_empty());
+        let request = continuation_request(original, input_seq);
         let include_images = resume || (!automatic && (entries.is_empty() || entries.iter().any(|e| {
             let step = e["next_step"].as_str().unwrap_or_default().to_lowercase();
             matches!(e["status"].as_str(), Some("in_progress" | "blocked")) && ["image", "screenshot", "photo", "图片", "截图", "图像", "附图", "看图"].iter().any(|word| step.contains(word))

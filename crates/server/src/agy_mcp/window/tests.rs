@@ -797,8 +797,10 @@ fn handoff_budget_protects_open_tasks_and_decisions() {
     let saved: Vec<Value> = serde_json::from_str(&ledger).unwrap();
     assert!(saved.contains(&active) && saved.contains(&decision));
     let large = "中文".repeat(5000);
-    assert!(continuation_request(&large, Some(42), false).len() < 2300);
-    assert!(continuation_request("short", Some(42), false).contains("seq:42"));
+    let cut = continuation_request(&large, Some(42));
+    assert!(cut.len() < 2300 && cut.contains("seq:42"));
+    let whole = "Do every ticket until none is left. ".repeat(60);
+    assert_eq!(continuation_request(&whole, Some(42)), whole);
     assert!(cheaper_to_rebuild(100_000, "short"));
     assert!(!cheaper_to_rebuild(100_000, &large));
 }
