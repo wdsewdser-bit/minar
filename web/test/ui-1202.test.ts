@@ -44,6 +44,20 @@ test("run activity reads tool events without run_id after run.started", () => {
   assert.equal(idleBackgroundNote(true, 9), null);
 });
 
+test("keepalive and usage bookkeeping do not refresh the last output time", () => {
+  n = 0;
+  const events = [
+    ev("run.started", { input_ids: [] }, "r-wait", 100),
+    ev("message.part", { message_id: "m", kind: "text", text: "等到点" }, "r-wait", 200),
+    ev("cache.keepalive", { child_session_id: "s-subagent-1" }, undefined, 900),
+    ev("usage.recorded", {}, undefined, 950),
+    ev("context.usage", {}, "r-wait", 960),
+  ];
+  assert.equal(runActivity(events, "r-wait").lastOutputAtMs, 200);
+  const next = ev("tool.state", { call_id: "c1", name: "run_code", state: "running" }, undefined, 1000);
+  assert.equal(runActivity([...events, next], "r-wait").lastOutputAtMs, 1000);
+});
+
 test("subagent badge and list share one source", () => {
   const items = [{ state: "running" }, { state: "completed" }, { state: "running" }, { state: "interrupted" }] as SubagentItem[];
   const g = splitSubagents(items);

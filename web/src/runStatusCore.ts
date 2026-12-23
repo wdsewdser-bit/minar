@@ -14,7 +14,7 @@ export function formatElapsed(seconds: number): string {
 export interface RunActivity {
   /** 当前在做什么 / What the run is doing now. */
   activity: string;
-  /** 本回合最近一条事件的时间 / at_ms of the newest event in this run. */
+  /** 本回合最近一条输出的时间，不含后台记账 / at_ms of the newest output in this run, bookkeeping excluded. */
   lastOutputAtMs: number | null;
 }
 
@@ -39,9 +39,12 @@ interface RunActivityState {
 
 const runActivityCaches = new Map<string, AppendCacheEntry<RunActivityState>[]>();
 
+/** 后台记账事件，不算回合输出 / Bookkeeping that keeps arriving while a run only waits; not run output. */
+const BOOKKEEPING_EVENTS = new Set(["cache.keepalive", "usage.recorded", "context.usage"]);
+
 function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
   if (st.startSeq === null || compareDecimal(e.seq ?? "0", st.startSeq) <= 0) return;
-  if (typeof e.at_ms === "number" && !(e.type === "provider.warning" && e.data?.code === "PROVIDER_RETRYING")) {
+  if (typeof e.at_ms === "number" && !BOOKKEEPING_EVENTS.has(e.type) && !(e.type === "provider.warning" && e.data?.code === "PROVIDER_RETRYING")) {
     st.lastAt = Math.max(st.lastAt ?? 0, e.at_ms);
   }
   const d = (e.data ?? {}) as Record<string, unknown>;
