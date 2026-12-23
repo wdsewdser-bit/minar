@@ -67,8 +67,6 @@ impl ClaudeBridge {
         if channel == ClaudeChannel::InteractiveCli { &self.interactive_quota } else { &self.quota }
     }
     pub fn cached_usage(&self)->Value {self.channel_quota(self.channel()).lock().expect("quota").reading.clone()}
-    /// A single uncached account sample, using only an existing session's bridge.
-    /// This off-path sampler never holds session state while querying the bridge.
     /// Wait (bounded) until this run no longer owns the session's bridge turn.
     /// A cancelled run finishes in the runtime at once, while its interrupt and final
     /// result frame are still in flight; a run without a live bridge turn returns immediately.
@@ -82,6 +80,8 @@ impl ClaudeBridge {
         }
     }
 
+    /// A single uncached account sample, using only an existing session's bridge.
+    /// This off-path sampler never holds session state while querying the bridge.
     pub async fn sample_turn_quota(&self, session_id: &str, run_id: &str) -> Option<Value> {
         let entry = self.sessions.lock().expect("sessions").get(session_id)?.clone();
         let channel = self.channel();
