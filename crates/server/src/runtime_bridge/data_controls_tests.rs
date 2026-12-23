@@ -114,13 +114,16 @@ async fn replay_stream_batch_complete_when_turn_finishes() {
         "session_id":sid, "content":[{"type":"text","text":"test"}], "skip_prefetch":true,
     }))).await.unwrap();
     ui2_wait(&f, &sid).await;
-    let parts = f.events(&sid, "message.part");
-    let body: String = parts.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    // Parts are folded only after run.finished, so stored rows may change here; the events read back must not.
+    let read_parts = || f.service.store.list_events(&sid, 0, 1000).unwrap().into_iter()
+        .filter(|e| e.event_type == "message.part").collect::<Vec<_>>();
+    let parts = read_parts();
+    let body: String = parts.iter().map(|e| e.payload_json["text"].as_str().unwrap()).collect();
     assert_eq!(body, fragments.concat());
     assert_eq!(f.finalized(&sid).await["text"], body);
     f.service.shutdown().await;
     let restarted = f.restart();
-    assert_eq!(f.events(&sid, "message.part"), parts);
+    assert_eq!(read_parts(), parts);
     restarted.shutdown().await;
 }
 

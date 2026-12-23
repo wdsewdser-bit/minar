@@ -585,18 +585,28 @@ mod windows {
             reap_background(data.0.path()).unwrap();
             first.kill().unwrap();
             first.wait().unwrap();
-            reap_background(data.0.path()).unwrap();
-            {
-                let mut registry = Registry::open(data.0.path()).unwrap();
-                let record = &mut registry.records[0];
+            // Windows reports the exit a moment before the Job stops listing the process, so the
+            // sweep that lets go of it may be a later one.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut registry = loop {
+                reap_background(data.0.path()).unwrap();
+                let registry = Registry::open(data.0.path()).unwrap();
+                let record = &registry.records[0];
+                if record.members.contains(&(record.pid, record.created))
+                    && record.pid != first.id()
+                {
+                    break registry;
+                }
                 assert!(
-                    record.members.contains(&(record.pid, record.created))
-                        && record.pid != first.id(),
+                    std::time::Instant::now() < deadline,
                     "still relies on the exited member"
                 );
-                record.expires = 0;
-                registry.save().unwrap();
-            }
+                drop(registry);
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            registry.records[0].expires = 0;
+            registry.save().unwrap();
+            drop(registry);
             reap_background(data.0.path()).unwrap();
             let ended = crate::windows_process::bounded_wait_child(
                 &mut later,
