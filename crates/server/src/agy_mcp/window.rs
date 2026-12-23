@@ -60,7 +60,7 @@ pub(super) fn definitions() -> Vec<Value> {
     vec![
         def(
             "context",
-            "Inspect the current native context window or request a fresh one. For new, first record current progress in ledger_append. The switch is decided after all tools in this batch finish, and is rejected if any ledger_append in the batch fails (except at the hard limit).",
+            "Inspect the current native context window or request a fresh one. For new, record current progress in ledger_append; both calls can go in one reply, decided after all of that reply's tools finish, and rejected if any ledger_append in it fails (except at the hard limit). At a phase boundary where the next step will not fit, do not spend separate replies deciding, recording and switching: send both with the window's last work calls if those only finish or check something with short output (their full output is not read before the switch, so next_step says what to verify). Results you still need to read come first. If usage can be estimated, skip the status call.",
             json!({"action":{"enum":["status","new"]}}),
             json!(["action"]),
         ),
