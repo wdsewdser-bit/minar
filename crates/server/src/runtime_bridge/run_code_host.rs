@@ -1132,6 +1132,57 @@ mod tests {
     use super::*;
     use crate::runtime_bridge::w11_review_tests::Fixture;
 
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_run_code_results_read_as_text_and_keep_problems() {
+        use crate::runtime_bridge::{tool_images::mcp_content, *};
+        let f = Fixture::new();
+        let sid = f.create();
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        let runner = SessionToolRunner::new(
+            sid.clone(), "isolated".into(), root, f.service.store.clone(),
+            Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
+            Arc::new(Mutex::new("auto_approve".into())),
+            f.service.dispatcher.clone(), f.service.permissions.clone(),
+        );
+        let run = async |id: &str, code: &str| {
+            runner.execute(CallId::new(id), "run_code".into(), json!({
+                "code": code, "rationale": "Exercise the model view of a finished script."
+            }), CancellationToken::new()).await
+        };
+        let text = |res: &ToolExecResult| harness_tools::run_code_model_text(&res.output);
+
+        let res = run("plain", "console.log('a \"b\"'); console.log('c');").await;
+        assert_eq!(text(&res).unwrap(), "a \"b\"\nc");
+        assert!(serde_json::from_str::<Value>(&res.output).is_ok(), "stored result keeps the envelope");
+
+        let code = if cfg!(windows) {
+            "await h.bash('exit 3', {shell:'power_shell'}); console.log('after');"
+        } else {
+            "await h.bash('exit 3', {shell:'sh'}); console.log('after');"
+        };
+        let view = text(&run("exit", code).await).unwrap();
+        assert!(view.starts_with("after\n[run_code] WARNING:") && view.contains("\"exit_code\":3"), "{view}");
+
+        let res = run("throw", "console.log('before'); throw new Error('boom');").await;
+        assert!(res.is_error && text(&res).is_none() && res.output.contains("boom"), "{}", res.output);
+
+        let res = run("big", "console.log('x\\n'.repeat(9000));").await;
+        let view = text(&res).unwrap();
+        assert!(view.contains("[output truncated:") && view.ends_with("[run_code] output_truncated: true"), "{view}");
+
+        let mut res = run("image", "console.log('shot');").await;
+        res.images.push(harness_types::ToolImage {
+            blob: f.service.store.put_blob(b"png", "image/png").unwrap(),
+            path: "a.png".into(),
+            width: 1,
+            height: 1,
+        });
+        let content = mcp_content(Some(&f.service.store), &res, false).unwrap();
+        let view = harness_tools::run_code_model_text(content[0]["text"].as_str().unwrap()).unwrap();
+        assert!(view.starts_with("shot\n") && view.contains("a.png"), "{view}");
+        f.shutdown().await;
+    }
+
     #[test]
     fn h_summary_tracker_counts_errors_flags_overlaps_and_bytes() {
         let mut tracker = HSummaryTracker::default();

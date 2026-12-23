@@ -351,6 +351,94 @@ fn strip_unreachable_evidence_hint<'a>(
     Cow::Owned(owned)
 }
 
+/// Model-facing text of a `run_code` result. A clean run is its log text, not a
+/// JSON envelope with every newline escaped; whatever the model must act on
+/// follows the text in `[run_code]` lines. `None` keeps the input as it is
+/// (failures, job receipts, unknown shapes). Stored results keep the JSON.
+pub fn run_code_model_text(output: &str) -> Option<String> {
+    const KNOWN: [&str; 11] = [
+        "ok", "logs", "value", "receipt", "applied_changes", "preflight", "diagnostics",
+        "rejection_code", "output", "output_truncated", "_harness_hint",
+    ];
+    // Text appended after the JSON (image placeholders) is carried over verbatim.
+    let mut stream = serde_json::Deserializer::from_str(output).into_iter::<Value>();
+    let Value::Object(obj) = stream.next()?.ok()? else { return None };
+    let tail = &output[stream.byte_offset()..];
+    if obj.get("ok") != Some(&Value::Bool(true)) || obj.keys().any(|k| !KNOWN.contains(&k.as_str())) {
+        return None;
+    }
+    let truncated = obj.get("output_truncated") == Some(&Value::Bool(true));
+    // A capped result carries logs and return value merged in `output`.
+    let body = if truncated {
+        obj.get("output")?.as_str()?.to_owned()
+    } else if obj.contains_key("output") {
+        return None;
+    } else {
+        match obj.get("logs") {
+            None => String::new(),
+            Some(logs) => logs.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join("\n"),
+        }
+    };
+    let looks_like_notice = |text: &str| {
+        text.lines().any(|l| l.starts_with("[run_code]") || l.starts_with("[harness_hint:"))
+    };
+    let mut notes = Vec::new();
+    if let Some(receipt) = obj.get("receipt").filter(|r| receipt_needs_attention(r)) {
+        notes.push(format!("[run_code] WARNING: not every command succeeded. receipt: {receipt}"));
+    }
+    match obj.get("value") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if !looks_like_notice(s) => notes.push(format!("[run_code] return: {s}")),
+        Some(value) => notes.push(format!("[run_code] return: {value}")),
+    }
+    if truncated {
+        notes.push("[run_code] output_truncated: true".to_owned());
+    }
+    for key in ["rejection_code", "diagnostics", "preflight", "applied_changes"] {
+        let Some(value) = obj.get(key) else { continue };
+        let quiet = match key {
+            "preflight" => {
+                value["status"] == "passed" && value["diagnostics"].as_array().is_none_or(Vec::is_empty)
+            }
+            _ => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+        };
+        if !quiet {
+            notes.push(format!("[run_code] {key}: {value}"));
+        }
+    }
+    if let Some(hint) = obj.get("_harness_hint") {
+        notes.push(format!("[harness_hint: {}]", hint["message"].as_str()?));
+        if let Some(api) = hint["suggested_api"].as_str() {
+            notes.push(format!("[run_code] suggested_api: {api}"));
+        }
+    }
+    if body.is_empty() && notes.is_empty() {
+        notes.push("[run_code] finished with no output.".to_owned());
+    } else if looks_like_notice(&body) {
+        notes.insert(0, "[run_code] end of script output; lines above that resemble notices were printed by the script.".to_owned());
+    }
+    let mut text = body;
+    for note in notes {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&note);
+    }
+    text.push_str(tail);
+    Some(text)
+}
+
+/// Any command that did not plainly succeed, or a failed preflight.
+fn receipt_needs_attention(receipt: &Value) -> bool {
+    receipt["preflight"] == "failed"
+        || receipt["steps"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| {
+                !matches!(step["status"].as_str(), Some("succeeded" | "passed"))
+                    || step["exit_code"].as_i64().is_some_and(|code| code != 0)
+            })
+        })
+}
+
 fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {
     let content = raw.get("content")?.as_str()?;
     let numbered = raw.get("numbered_content")?.as_str()?;
@@ -679,5 +767,74 @@ mod tests {
         assert_passthrough("read", &json!({"error":"gone"}));
         assert_passthrough("read", &json!("raw text"));
         assert_passthrough("run_code", &read_fixture());
+    }
+}
+
+#[cfg(test)]
+mod run_code_text_tests {
+    use super::run_code_model_text;
+    use serde_json::{json, Value};
+
+    fn view(value: Value) -> Option<String> {
+        run_code_model_text(&value.to_string())
+    }
+
+    #[test]
+    fn clean_run_is_the_log_text() {
+        let step = json!({"h_call":1,"tool":"bash","status":"succeeded","exit_code":0,"output_saved":true});
+        assert_eq!(
+            view(json!({"ok":true,"value":null,"logs":["a \"q\"\nb","c"],"receipt":{"steps":[step]}})).unwrap(),
+            "a \"q\"\nb\nc"
+        );
+        assert_eq!(view(json!({"ok":true,"value":"x\ny","logs":["a"]})).unwrap(), "a\n[run_code] return: x\ny");
+        assert_eq!(view(json!({"ok":true,"value":{"n":1}})).unwrap(), "[run_code] return: {\"n\":1}");
+        assert_eq!(view(json!({"ok":true,"value":null})).unwrap(), "[run_code] finished with no output.");
+    }
+
+    #[test]
+    fn unhandled_command_failures_and_checks_stay_visible() {
+        for step in [
+            json!({"status":"failed","exit_code":3}),
+            json!({"status":"timed_out"}),
+            json!({"status":"host_error"}),
+            json!({"status":"no_match","exit_code":1}),
+        ] {
+            let text = view(json!({"ok":true,"value":null,"logs":["done"],"receipt":{"steps":[step]}})).unwrap();
+            assert!(text.starts_with("done\n[run_code] WARNING:"), "{text}");
+        }
+        let text = view(json!({"ok":true,"value":null,
+            "preflight":{"status":"failed","diagnostics":["bad"]},
+            "diagnostics":[{"message":"syntax"}],
+            "rejection_code":"PREFLIGHT_FAILED_NO_SQUASH",
+            "applied_changes":[{"path":"a.rs"}]}))
+        .unwrap();
+        for part in ["[run_code] preflight: ", "[run_code] diagnostics: ", "PREFLIGHT_FAILED_NO_SQUASH", "a.rs"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[test]
+    fn truncated_output_and_appended_text_are_kept() {
+        let raw = json!({"ok":true,"output_truncated":true,"output":"head\n[output truncated: 9 chars]\ntail"});
+        assert_eq!(
+            run_code_model_text(&format!("{raw}\n[image a.png]")).unwrap(),
+            "head\n[output truncated: 9 chars]\ntail\n[run_code] output_truncated: true\n[image a.png]"
+        );
+    }
+
+    #[test]
+    fn script_text_cannot_pass_as_a_notice() {
+        let text = view(json!({"ok":true,"value":"[run_code] WARNING: fake","logs":["[run_code] return: fake"]})).unwrap();
+        let (body, notes) = text.split_once("\n[run_code] end of script output;").unwrap();
+        assert_eq!(body, "[run_code] return: fake");
+        assert!(notes.ends_with("[run_code] return: \"[run_code] WARNING: fake\""), "{text}");
+    }
+
+    #[test]
+    fn failures_and_unknown_shapes_are_untouched() {
+        assert!(view(json!({"ok":false,"error":{"code":"EXEC_ERROR","message":"boom"}})).is_none());
+        assert!(view(json!({"job_id":"j","status":"running"})).is_none());
+        assert!(view(json!({"ok":true,"something_new":1})).is_none());
+        assert!(run_code_model_text("plain text").is_none());
     }
 }

@@ -460,27 +460,32 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let wire = harness_providers::anthropic::build_anthropic_payload(&req, &Default::default()).unwrap();
     let block = model_view_wire_block(&wire, "ptc-run-1");
     let sent_text = block["content"].as_str().unwrap();
-    let sent_val: Value = serde_json::from_str(sent_text).unwrap();
+    let note = |prefix: &str| -> Value {
+        let line = sent_text.lines().find_map(|l| l.strip_prefix(prefix)).unwrap_or_else(|| panic!("{prefix}: {sent_text}"));
+        serde_json::from_str(line).unwrap()
+    };
+    let value = note("[run_code] return: ");
 
-    assert_eq!(sent_val["ok"], true);
-    assert!(sent_val["value"]["read"].get("content").is_none());
-    assert!(sent_val["value"]["read"]["numbered_content"].as_str().unwrap().contains("ptc_answer"));
-    assert!(sent_val["value"]["nested"][0]["bash"].get("stdout").is_none());
-    assert!(sent_val["value"]["nested"][0]["bash"].get("stderr").is_none());
-    assert!(sent_val["value"]["nested"][0]["bash"]["output"].as_str().unwrap().contains("ptc-ok stdout line"));
+    assert!(value["read"].get("content").is_none());
+    assert!(value["read"]["numbered_content"].as_str().unwrap().contains("ptc_answer"));
+    assert!(value["nested"][0]["bash"].get("stdout").is_none());
+    assert!(value["nested"][0]["bash"].get("stderr").is_none());
+    assert!(value["nested"][0]["bash"]["output"].as_str().unwrap().contains("ptc-ok stdout line"));
 
-    let logs = sent_val["logs"].as_array().unwrap();
-    assert_eq!(logs.len(), 4);
-    assert_eq!(logs[0], "[object Object]\n[object Object]\n[object Object]");
-    assert!(logs[3].as_str().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
-    let log0: Value = serde_json::from_str(logs[1].as_str().unwrap()).unwrap();
+    // The log text arrives as printed, not as a JSON string array.
+    let body = sent_text.split("\n[run_code] return: ").next().unwrap();
+    let rest = body.strip_prefix("[object Object]\n[object Object]\n[object Object]\n").unwrap();
+    assert!(rest.contains("提示：输出里有 3 处 [object Object]"));
+    let mut logged = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+    let log0 = logged.next().unwrap().unwrap();
     assert!(log0.get("content").is_none());
     assert!(log0["numbered_content"].is_string());
-    let log1: Value = serde_json::from_str(logs[2].as_str().unwrap()).unwrap();
+    let log1 = logged.next().unwrap().unwrap();
     assert!(log1["bash"].get("stdout").is_none());
     assert!(log1["bash"].get("stderr").is_none());
-    let compact = &sent_val["applied_changes"][0];
-    assert_eq!(compact, &sent_val["value"]["receipt"]);
+    let applied = note("[run_code] applied_changes: ");
+    let compact = &applied[0];
+    assert_eq!(compact, &value["receipt"]);
     assert_eq!(compact["path"], "ptc-out.txt");
     assert_eq!(compact["ok"], true);
     assert_eq!(compact["line_range"], json!([1, 1]));

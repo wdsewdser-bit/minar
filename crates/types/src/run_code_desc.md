@@ -1,4 +1,4 @@
-Run an async JavaScript body in a sandbox. Host helpers live on `h`; every h.* call returns a Promise, so always await it (independent reads can share Promise.all). Only console.log lines (up to 500) and the return value come back to you.
+Run an async JavaScript body in a sandbox. Host helpers live on `h`; every h.* call returns a Promise, so always await it (independent reads can share Promise.all). Only console.log lines (up to 500) and the return value come back to you. A successful run reads as the log text itself, then any `[run_code]` lines from the harness (return value, failed commands, writes, preflight): check them. A failed run is JSON with ok:false.
 
 Files (paths relative to the workspace):
 - h.read(path, {start?, end?, outline_only?, force?}) -> {path, rev_short, blake3, bytes, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines; a start past EOF returns an error with the total line count. If output_truncated is true, the middle was omitted; narrow start/end and compare rev_short, or pass force: true for the whole file.
