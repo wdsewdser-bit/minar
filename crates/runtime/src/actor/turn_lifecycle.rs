@@ -228,6 +228,7 @@ where
                     // Signal waiting/steer on input_control for all boundaries so native bridges
                     // (including AGY CLI) can yield cleanly at tool boundaries and promote running tools on steer.
                     let open_tool_calls = turn.input_control.enqueue(steer);
+                    if request.job_notification_meta.is_none() { turn.input_control.mark_user_waiting(); }
                     // A steer does not wait for the model. A native run is interrupted only while it has
                     // no tool call open: open calls are detached by the fence and then end the run.
                     // A steer-policy notice (quota wrap-up) still waits for the native run's own boundary.
@@ -993,6 +994,9 @@ where
             && self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::NextTurn
         {
             turn.input_control.enqueue(false);
+            if self.pending_turns.iter().any(|queued| queued.request.job_notification_meta.is_none()) {
+                turn.input_control.mark_user_waiting();
+            }
         }
         if let Err(error) = self.backend.on_turn_start(
             &self.session_id, &turn.run_id, &turn.events, turn.request.job_notification_meta.is_none(),

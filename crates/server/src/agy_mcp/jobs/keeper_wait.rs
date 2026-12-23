@@ -115,19 +115,11 @@ async fn observe(
     // A top-level callback becomes transferable only *after* the original session-owned
     // launch has been located and its watch subscribed. Dropping this wait never stops it.
     let _watch = call.map(|call| jobs.track_keeper_wait(call, wait, &changes));
-    let mut inputs = input.map(|i| i.subscribe());
-    let steer = async {
-        if let Some(rx) = inputs.as_mut() {
-            loop {
-                if rx.borrow_and_update().steer {
-                    return;
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
+    let user_input = async {
+        match input {
+            Some(control) => control.user_input_arrived().await,
+            None => std::future::pending().await,
         }
-        std::future::pending().await
     };
     let deadline = async {
         match at {
@@ -135,7 +127,7 @@ async fn observe(
             None => std::future::pending().await,
         }
     };
-    tokio::pin!(steer, deadline);
+    tokio::pin!(user_input, deadline);
     let flag = tokio::select! {
         biased;
         _ = cancel.cancelled() => return failure("Turn cancelled"),
@@ -146,7 +138,7 @@ async fn observe(
             };
         },
         _ = jobs.hot_drain_started() => "hot_update",
-        _ = &mut steer => "wait_interrupted",
+        _ = &mut user_input => "wait_interrupted",
         _ = &mut deadline => "wait_timed_out",
     };
     let s = changes.borrow();

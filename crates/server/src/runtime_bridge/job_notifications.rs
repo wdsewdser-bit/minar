@@ -1848,7 +1848,7 @@ mod tests {
     }
 
     #[harness_fixture_test::test]
-    async fn a_job_wait_ends_when_the_user_steers_and_marks_a_result_it_returns_as_read() {
+    async fn a_job_wait_ends_when_the_user_sends_a_message_and_marks_a_result_it_returns_as_read() {
         let f = Fixture::new();
         let sid = f.create();
         seed_origin(&f, &sid, "wait-origin");
@@ -1861,15 +1861,15 @@ mod tests {
         let control = harness_runtime::TurnInputControl::default();
         let wait = crate::agy_mcp::jobs::control_in_turn(Some(store), &sid, &jobs, &args, CancellationToken::new(), Some(&control));
         tokio::pin!(wait);
-        // A queued input leaves the wait alone; a steer ends it and the job keeps running.
+        // A background notice leaves the wait alone; a queued user message ends it and the job keeps running.
         control.enqueue(false);
         tokio::select! {
             biased;
-            _ = &mut wait => panic!("a queued input must not end the wait"),
+            _ = &mut wait => panic!("a background notice must not end the wait"),
             _ = tokio::time::sleep(Duration::from_millis(50)) => {},
         }
-        control.enqueue(true);
-        let result = tokio::time::timeout(Duration::from_secs(2), &mut wait).await.expect("the steer ends the wait");
+        control.mark_user_waiting();
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut wait).await.expect("the message ends the wait");
         let data: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(data["wait_interrupted"], true, "{data}");
         assert!(!jobs.get(&id).unwrap().state.is_terminal());
@@ -1893,6 +1893,30 @@ mod tests {
         f.shutdown().await;
     }
 
+    #[harness_fixture_test::test]
+    async fn a_main_session_waits_a_minute_at_most_and_is_told_to_end_the_turn() {
+        let f = Fixture::new();
+        let sid = f.create();
+        seed_origin(&f, &sid, "wait-origin");
+        let store = &f.service.store;
+        let jobs = JobRegistry::new(Some(store.clone()));
+        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        let id = jobs.register_bridge_job(JobKind::Exec, "long build".into(), CancelToken::new(), "wait-origin");
+        assert!(jobs.promote(&id).unwrap());
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs,
+            &json!({"job_id":id,"action":"wait","wait_ms":600000}), CancellationToken::new()).await;
+        let waited = started.elapsed();
+        tokio::time::resume();
+        assert!(waited >= Duration::from_secs(60) && waited < Duration::from_secs(70), "{waited:?}");
+        let data: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(data["wait_timed_out"], true);
+        assert!(data["next"].as_str().unwrap().contains("end the turn"), "{data}");
+        assert!(!jobs.get(&id).unwrap().state.is_terminal(), "the job keeps running");
+        assert!(!crate::agy_mcp::jobs::woken_when_done(&format!("{sid}-subagent-1-run-2")), "a child is not woken, so it may wait longer");
+        f.shutdown().await;
+    }
     #[harness_fixture_test::test]
     async fn bridge_job_cache_evicts_lru_and_wait_reads_persisted_blob() {
         let f = Fixture::new();

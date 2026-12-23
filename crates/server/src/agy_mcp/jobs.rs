@@ -11,6 +11,13 @@ const FRONT_RUN_CODE_MS: u64 = 600_000;
 const MAX_FOREGROUND_WAIT_MS: u64 = 600_000;
 const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
 const MAX_JOB_WAIT_MS: u64 = 600_000;
+/// A finished job wakes a main session, so a longer wait would only hold its turn open. A child
+/// session gives its report when its turn ends and cannot be woken; it keeps the full budget.
+const MAX_WOKEN_SESSION_WAIT_MS: u64 = 60_000;
+const END_TURN_NEXT: &str = "The job is still running. Do not wait for it again: do other work, or end the turn now. The session is woken with the result as soon as the job finishes.";
+
+/// Takes a session or run ID; a run ID starts with its session ID.
+pub(crate) fn woken_when_done(id: &str) -> bool { !id.contains("-subagent-") }
 pub(super) const HOT_UPDATE_REASON: &str = "The wait ended early because the service is hot-updating. The job is still running and was not cancelled; call wait again to keep waiting.";
 const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
@@ -97,7 +104,7 @@ pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
     for schema in tools.iter_mut().filter(|t| matches!(t["name"].as_str(), Some("bash" | "run_code"))) {
         let is_code = schema["name"] == "run_code";
         let props = &mut schema[parameters_key]["properties"];
-        props["background"] = json!({"type":"boolean","description":"true: return a durable job ID without waiting for execution. false: stay foreground until completion or hard timeout. Omit: allow promotion after the foreground wait budget. Cannot combine with foreground_wait_ms."});
+        props["background"] = json!({"type":"boolean","description":"true: return a durable job ID without waiting for execution; when it finishes, the session is woken with the result, so end the turn instead of waiting if nothing else is left to do. false: stay foreground until completion or hard timeout. Omit: allow promotion after the foreground wait budget. Cannot combine with foreground_wait_ms."});
         props["foreground_wait_ms"] = json!({"type":"integer","minimum":1,"maximum":MAX_FOREGROUND_WAIT_MS,"description":"Soft foreground wait in milliseconds from admission, including queue/permission time (default: server automatic threshold, normally 300000). On expiry the same execution continues as a background job. For a 30-second wait set 30000 here, not in timeout_ms. Cannot combine with background."});
         props["timeout_ms"]["maximum"] = json!(BACKGROUND_MAX_MS);
         if is_code {
@@ -117,7 +124,7 @@ pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
 }
 
 pub(crate) fn job_schema() -> Value {
-    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait (default 30000 ms). Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
+    json!({"name":"job","description":"Read status, briefly wait for text output, or cancel a background bash/run_code job in this session. Do not wait for a long job: the session is woken with the result when it finishes, so do other work or end the turn. Only a subagent, which cannot be woken, waits for its jobs. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait (default 30000 ms; at most 60000 takes effect outside subagents). Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
 }
 
 pub(crate) fn failure(msg: &str) -> ToolExecResult {
@@ -183,7 +190,7 @@ pub(crate) async fn control_in_turn(store: Option<&harness_store::Store>, sid: &
     control_keyed_in_turn(store, sid, jobs, args, cancel, input, None).await
 }
 
-/// `input` is the running turn's input control: a wait ends early on a steer, the job keeps running.
+/// `input` is the running turn's input control: a wait ends early once the user sends a message, the job keeps running.
 pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value,
     cancel: CancellationToken, input: Option<&harness_runtime::TurnInputControl>, call: Option<&CallId>) -> ToolExecResult {
     let Some(id) = args["job_id"].as_str().map(JobId::new) else { return failure("job_id is required"); };
@@ -193,10 +200,15 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
         let Some(ms) = value.as_u64().filter(|ms| action == "wait" && (1..=MAX_JOB_WAIT_MS).contains(ms)) else {
             return failure("wait_ms is only valid for wait and must be between 1 and 600000");
         };
+        let ms = if woken_when_done(sid) { ms.min(MAX_WOKEN_SESSION_WAIT_MS) } else { ms };
         Some(Instant::now() + Duration::from_millis(ms))
     } else { (action == "wait").then(|| Instant::now() + Duration::from_millis(DEFAULT_JOB_WAIT_MS)) };
     if id.as_str().starts_with("notif-daemon-") && jobs.supports_keeper_jobs() {
-        return keeper_wait::control(store, sid, jobs, args, cancel, input, call).await;
+        let mut args = args.clone();
+        if woken_when_done(sid) {
+            if let Some(ms) = args["wait_ms"].as_u64() { args["wait_ms"] = json!(ms.min(MAX_WOKEN_SESSION_WAIT_MS)); }
+        }
+        return keeper_wait::control(store, sid, jobs, &args, cancel, input, call).await;
     }
     if !jobs.owns_session(sid) || !jobs.is_bridge_background(&id) {
         return durable_control(store, sid, &id, action);
@@ -205,15 +217,13 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
         return ToolExecResult::ok_readonly(json!({"job_id":id,"cancellation_requested":jobs.cancel(&id)}).to_string());
     }
     let mut updates = jobs.subscribe();
-    let mut inputs = input.map(|control| control.subscribe());
-    let steered = async {
-        let Some(events) = inputs.as_mut() else { return std::future::pending::<()>().await; };
-        loop {
-            if events.borrow_and_update().steer { return; }
-            if events.changed().await.is_err() { return std::future::pending::<()>().await; }
+    let user_input = async {
+        match input {
+            Some(control) => control.user_input_arrived().await,
+            None => std::future::pending().await,
         }
     };
-    tokio::pin!(steered);
+    tokio::pin!(user_input);
     loop {
         // A job may be evicted after the initial lookup, including while wait is asleep.
         if action == "status" {
@@ -245,7 +255,7 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
                     None => durable_control(store, sid, &id, action),
                 };
             },
-            _ = &mut steered => {
+            _ = &mut user_input => {
                 if jobs.is_settled(&id) { continue; }
                 return match jobs.get(&id) {
                     Some(record) => ToolExecResult::ok_readonly(json!({"job":record,"output":null,"wait_interrupted":true,
@@ -262,7 +272,11 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
                 // Settlement wins if it completed while the wait timer was waking up.
                 if jobs.is_settled(&id) { continue; }
                 return match jobs.get(&id) {
-                    Some(record) => ToolExecResult::ok_readonly(json!({"job":record,"output":null,"wait_timed_out":true}).to_string()),
+                    Some(record) => {
+                        let mut value = json!({"job":record,"output":null,"wait_timed_out":true});
+                        if woken_when_done(sid) { value["next"] = json!(END_TURN_NEXT); }
+                        ToolExecResult::ok_readonly(value.to_string())
+                    }
                     None => durable_control(store, sid, &id, action),
                 };
             },
@@ -300,7 +314,7 @@ pub(crate) async fn dispatch(
         if explicit_bg || wait.is_some() { return fail("Background jobs are unavailable for this turn; omit background and foreground_wait_ms and split the work into shorter foreground calls"); }
         if name == "run_code" && timeout.is_some_and(|t| t > FRONT_RUN_CODE_MS) {
             return fail(if can_background {
-                "Foreground run_code exceeds 600000 ms; set background:true and retrieve its output with job(wait), or shorten the call"
+                "Foreground run_code exceeds 600000 ms; set background:true and read its output when it finishes, or shorten the call"
             } else {
                 "Foreground run_code exceeds 600000 ms; set timeout_ms to at most 600000 and split the work into shorter calls"
             });
@@ -457,10 +471,14 @@ pub(crate) async fn dispatch(
         "detach_reason":reason,
         "origin_run_id":turn.run_id(), "elapsed_ms":started.elapsed().as_millis(),
         "output_summary":progress.summary(),
-        "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."});
+        "next":if woken_when_done(&turn.run_id) {
+            "Do not wait for this job. Do other work, or end the turn if nothing else is left: the session is woken with the result when it finishes. job(action: status | cancel, job_id) checks or stops it."
+        } else {
+            "Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Collect the result before you finish: a subagent is not woken by it."
+        }});
     if reason == "hot_update" {
         receipt["hot_update"] = json!(true);
-        receipt["reason"] = json!("The service is hot-updating. The job was moved to the background and keeps running; you will be notified when it finishes, or use job(action: wait, job_id) to check on it.");
+        receipt["reason"] = json!("The service is hot-updating. The job was moved to the background and keeps running; you will be notified when it finishes; job(action: status, job_id) checks on it.");
     }
     if reason == "foreground_timeout" {
         if let Some(blocker) = queue.blocker() {

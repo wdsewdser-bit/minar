@@ -3297,6 +3297,7 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
     assert_eq!(actor2.snapshot().await.unwrap().pending_turns, 1);
     assert!(control.state().waiting, "queued input must signal waiting on NextTurn boundary");
     assert!(!control.state().steer, "queue must not mark steer");
+    tokio::time::timeout(Duration::from_secs(1), control.user_input_arrived()).await.expect("a queued message ends a wait");
     release2.notify_one();
     assert_eq!(first.await.unwrap().unwrap().status, RunStatus::Succeeded);
     assert_eq!(disp2.await.unwrap(), InputDisposition::Prepare);
@@ -3401,6 +3402,9 @@ async fn a_notice_that_follows_a_run_keeps_its_turn_scoped_tier() {
     let mut notice = TurnRequest::new("JOB_FINISHED_NOTICE");
     notice.job_notification_meta = Some(json!({}));
     let notice = actor.submit_turn_channel(notice).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
+    let waiting = backend.input_controls()[0].state();
+    assert!(waiting.waiting && !waiting.user_waiting, "a notice does not end a wait");
     release.notify_one();
     let first = tokio::time::timeout(Duration::from_secs(3), first).await.expect("first run").unwrap().unwrap();
     assert!(first.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
@@ -3439,7 +3443,8 @@ async fn an_input_accepted_before_a_run_starts_marks_that_run_waiting() {
     second_entered.await;
     // "three" was accepted while the first run was active, so nothing told the second run about it.
     assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
-    assert!(backend.input_controls()[1].state().waiting, "the second run must yield at its next tool boundary");
+    let state = backend.input_controls()[1].state();
+    assert!(state.waiting && state.user_waiting, "the second run must yield at its next tool boundary");
     second_release.notify_one();
     reply_a.await.unwrap().unwrap();
     assert_eq!(b.await.unwrap(), InputDisposition::Prepare);

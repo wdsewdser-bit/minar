@@ -3,7 +3,14 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct TurnInputState { pub waiting: bool, pub steer: bool, pub hard_stopped: bool }
+pub struct TurnInputState {
+    pub waiting: bool,
+    /// The waiting input is a message the user sent, not a background notice.
+    #[serde(default)]
+    pub user_waiting: bool,
+    pub steer: bool,
+    pub hard_stopped: bool,
+}
 
 #[derive(Debug)]
 pub struct TurnInputControl {
@@ -65,11 +72,25 @@ impl TurnInputControl {
         self.state.send_modify(|s| { if !s.hard_stopped { s.waiting = true; s.steer |= steer; } });
         *open
     }
+    /// Marks that the user sent one of the waiting inputs, so a call that only waits ends early.
+    pub fn mark_user_waiting(&self) {
+        let _fence = self.fence.lock().expect("run admission fence");
+        self.state.send_modify(|s| { if !s.hard_stopped { s.user_waiting = true; } });
+    }
+    /// Resolves once a message from the user, queued or steering, is waiting for this turn.
+    pub async fn user_input_arrived(&self) {
+        let mut events = self.subscribe();
+        // The sender lives in `self`, so the wait cannot fail while this future is borrowed from it.
+        if events.wait_for(|state| state.steer || state.user_waiting).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
     pub(crate) fn clear_queue_waiting(&self) {
         let _fence = self.fence.lock().expect("run admission fence");
         self.state.send_if_modified(|state| {
             if state.steer || !state.waiting { return false; }
             state.waiting = false;
+            state.user_waiting = false;
             true
         });
     }
