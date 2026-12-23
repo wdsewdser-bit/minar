@@ -800,6 +800,69 @@ fn classify_reproduces_work_issue(reason: &str) -> Option<(Value, bool)> {
     None
 }
 
+/// 失败原因里点名的、放在第三方目录下却不是压缩版的库文件及其未写入行数。
+/// 只取安全路径；其余原文一概不透传。
+fn unminified_vendor_files(reason: &str) -> Vec<(&str, u64)> {
+    let Some(i) = reason.find("most in ") else { return Vec::new() };
+    let mut found = Vec::new();
+    for item in reason[i + "most in ".len()..].split(", ").flat_map(|s| s.split(" and ")) {
+        let Some((path, tail)) = item.trim().split_once(" (") else { continue };
+        let Some(lines) = tail.split_once(" absent").and_then(|(n, _)| n.parse::<u64>().ok()) else { continue };
+        let lower = path.to_ascii_lowercase();
+        let (dirs, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
+        let vendored = dirs.split('/').any(|d| matches!(d, "vendor" | "node_modules" | "bower_components"));
+        let script = [".js", ".mjs", ".cjs", ".css"].iter().any(|e| name.ends_with(e));
+        let minified = [".min.js", ".min.mjs", ".min.cjs", ".min.css"].iter().any(|e| name.ends_with(e));
+        let safe = path.len() <= 200
+            && !path.contains("..")
+            && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'@'));
+        if vendored && script && !minified && safe {
+            found.push((path, lines));
+        }
+    }
+    found
+}
+
+/// 去掉这些库文件的行数后，原创占比和未写入占比是否都达标。解析不出数字时按不达标处理。
+fn share_passes_without(reason: &str, vendor_lines: u64) -> bool {
+    let percent = |prefix: &str| -> Option<f64> { reason.split_once(prefix)?.1.split_once('%')?.0.parse().ok() };
+    let share_ok = || -> Option<bool> {
+        let Some(required) = percent(", under the ") else { return Some(true) };
+        let (authored, rest) = reason.split_once("accounts for ")?.1.split_once(" of ")?;
+        let total: u64 = rest.split(' ').next()?.parse().ok()?;
+        let left = total.checked_sub(vendor_lines).filter(|n| *n > 0)?;
+        Some(authored.parse::<f64>().ok()? * 100.0 >= required * left as f64)
+    };
+    let unwritten_ok = || -> Option<bool> {
+        let Some(allowed) = percent(", over the ") else { return Some(true) };
+        let (head, _) = reason.split_once(" counted lines of text files are unwritten")?;
+        let total: u64 = head.rsplit(' ').next()?.parse().ok()?;
+        let unwritten: u64 = head.rsplit(' ').nth(2)?.parse().ok()?;
+        let left = total.checked_sub(vendor_lines).filter(|n| *n > 0)?;
+        Some(unwritten.checked_sub(vendor_lines)? as f64 * 100.0 <= allowed * left as f64)
+    };
+    share_ok() == Some(true) && unwritten_ok() == Some(true)
+}
+
+/// 未压缩的第三方库会被计入行数。返回 (修复项, 换成压缩版后占比是否仍不达标)。
+fn vendored_library_issue(reason: &str) -> Option<(Value, bool)> {
+    let files = unminified_vendor_files(reason);
+    if files.is_empty() {
+        return None;
+    }
+    let names = files.iter().map(|(p, _)| format!("`{p}`")).collect::<Vec<_>>().join("、");
+    let lines = files.iter().map(|(_, n)| n).sum();
+    Some((
+        json!({
+            "check": "vendored_library_not_minified",
+            "fix": format!(
+                "第三方库 {names} 是未压缩源码，比赛会把它的 {lines} 行计入作品行数，拉低你编写的代码占比。请换成该库官方发布的压缩文件（*.min.js，内容不要改动）；当前版本没有官方压缩文件时，换用仍提供压缩文件的最近版本（例如 three.js 从 0.186 起不再提供，可用 0.185.1）。然后更新引用路径、删除未压缩文件，确认作品运行正常后 git commit，再重新调用 h.makefun_deliver。不要自行压缩或改名你自己写的代码。"
+            ),
+        }),
+        !share_passes_without(reason, lines),
+    ))
+}
+
 pub fn classify_checks(report: &Value) -> Classified {
     let mut work = Vec::new();
     let mut session_failed = false;
@@ -810,11 +873,16 @@ pub fn classify_checks(report: &Value) -> Classified {
         let id = c["check"].as_str().unwrap_or("unknown");
         if id.eq_ignore_ascii_case("thinking_reproduces") {
             let reason = c["reason"].as_str().unwrap_or("");
-            if let Some((item, also_session)) = classify_reproduces_work_issue(reason) {
-                work.push(item);
-                if also_session {
-                    session_failed = true;
-                }
+            let entry = classify_reproduces_work_issue(reason);
+            let vendor = vendored_library_issue(reason);
+            if entry.is_some() || vendor.is_some() {
+                // 库行数能解释占比不足时，这是作品侧可修的问题，不算会话记录失败。
+                session_failed |= match (&entry, &vendor) {
+                    (_, Some((_, still_short))) => *still_short,
+                    (Some((_, also_session)), None) => *also_session,
+                    (None, None) => false,
+                };
+                work.extend(entry.into_iter().chain(vendor).map(|(item, _)| item));
                 continue;
             }
         }
@@ -1449,6 +1517,31 @@ if (a[0] === 'init') {
         let c = classify_checks(&report);
         assert!(c.session_failed);
         assert!(c.work.is_empty());
+    }
+
+    #[test]
+    fn classify_names_unminified_vendored_library() {
+        let report = |reason: &str| json!({ "checks": [{ "check": "thinking_reproduces", "status": "fail", "reason": reason, "fix": "INTERNAL" }] });
+        // 真实失败原因：three.js 源码把占比拉低到 11.8%。
+        let real = "the agent's own writing accounts for 5464 of 46161 counted lines (11.8%: 5464 authored, 0 copied, 0 pasted, 1 read, 40696 absent; left out: 1086 kit starter lines and 1 kit starter file as handed out), under the 30% required; 40690 of 46155 counted lines of text files are unwritten (88.1%: 40690 absent, 0 read in files an import command brought in), over the 40% allowed (10 or more unwritten lines), most in game/vendor/three/three.core.js (30883 absent), game/vendor/three/three.module.js (9660 absent), game/fonts/LilitaOne-OFL.txt (74 absent) and game/fonts/BarlowCondensed-OFL.txt (73 absent)";
+        let c = classify_checks(&report(real));
+        assert!(!c.session_failed);
+        assert_eq!(c.work.len(), 1);
+        assert_eq!(c.work[0]["check"], "vendored_library_not_minified");
+        let fix = c.work[0]["fix"].as_str().unwrap();
+        assert!(fix.contains("game/vendor/three/three.core.js") && fix.contains("three.module.js") && fix.contains("40543"), "{fix}");
+        assert!(!fix.contains("LilitaOne") && !fix.contains("INTERNAL"), "{fix}");
+
+        // 去掉库行数后仍不达标：两种提示都要给。
+        let c = classify_checks(&report(&real.replace("accounts for 5464 of", "accounts for 546 of")));
+        assert!(c.session_failed);
+        assert_eq!(c.work.len(), 1);
+
+        // 压缩版、自己的代码、不安全路径都不算未压缩的库。
+        for path in ["game/vendor/three/three.core.min.js", "game/src/three.core.js", "game/vendor/../x.js"] {
+            let c = classify_checks(&report(&real.replace("game/vendor/three/three.core.js", path).replace("game/vendor/three/three.module.js", "game/a.js")));
+            assert!(c.session_failed && c.work.is_empty(), "{path}");
+        }
     }
 
     #[test]
