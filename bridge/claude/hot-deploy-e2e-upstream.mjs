@@ -56,7 +56,7 @@ const startWaitDaemon = tool(8, 'run_code', { code: `
   }
   throw Error('daemon did not open its test port');
 ` });
-const waitJob = (id) => tool(9, 'job', { action: 'wait', job_id: id, wait_ms: 180000 });
+const waitJob = (id, ordinal = 9) => tool(ordinal, 'job', { action: 'wait', job_id: id, wait_ms: 180000 });
 const open = tool(4, 'browser', { steps: [
   { action: 'open', url: 'about:blank' },
   { action: 'eval', js: 'window.__hotMarker = 73' },
@@ -78,7 +78,7 @@ const runCodeBash = tool(11, 'run_code', {
   background: true, timeout_ms: 180000,
 });
 const launch = withKeeperRunCode ? runCodeBash : bash;
-const steps = withKeeperBash ? [launch, null, null, ...(cancelRunCode ? [null, null] : [])] : withApproval ? [write, null] : withKeeperWait ? [startWaitDaemon, null, null] : withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null, ...(withRefresh ? [null] : [])];
+const steps = withKeeperBash ? [launch, null, null, ...(cancelRunCode ? [null, null] : [])] : withApproval ? [write, null] : withKeeperWait ? [startWaitDaemon, null, null, null] : withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null, ...(withRefresh ? [null] : [])];
 const deployRequest = withProcesses ? 3 : 1;
 const report = {
   requests: 0, models: [], tools: [], same_prefix: true,
@@ -332,7 +332,15 @@ async function request(req, res) {
       if (!body.tools?.some(t => t.name === nextTool.name)) throw Error('keeper wait tool is missing from the SDK catalog');
     }
     if (withKeeperWait && index === 3) {
-      const wait = waitJob(report.keeper_job_id);
+      // The switch ends a blocked wait early; the job keeps running and the model waits again.
+      const early = jsonResult(body.messages, waitJob(report.keeper_job_id));
+      report.wait_ended_by_update = early.hot_update === true && early.wait_interrupted === true &&
+        early.job?.job_id === report.keeper_job_id && early.job?.state === 'running';
+      if (!report.wait_ended_by_update) throw Error('the hot update did not end the blocked wait');
+      nextTool = waitJob(report.keeper_job_id, 13);
+    }
+    if (withKeeperWait && index === 4) {
+      const wait = waitJob(report.keeper_job_id, 13);
       const data = jsonResult(body.messages, wait);
       const replies = body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
         .filter(b => b.type === 'tool_result' && b.tool_use_id === wait.id);
@@ -409,7 +417,8 @@ async function request(req, res) {
     save();
     reply(res, body.model, index, nextTool);
   } catch (error) {
-    report.error = 'invalid or unexpected model request: ' + error.message;
+    // Keep the first failure: the SDK retries, and a retry only adds 'unexpected request'.
+    report.error ??= 'invalid or unexpected model request: ' + error.message;
     save();
     if (!res.headersSent) res.writeHead(422);
     res.end();

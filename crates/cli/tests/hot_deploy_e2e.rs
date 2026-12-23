@@ -814,6 +814,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
         5
     } else if with_processes {
         7
+    } else if with_keeper_wait {
+        4
     } else {
         3
     };
@@ -879,8 +881,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
     } else if with_keeper_bash {
         Some(json!(["mcp__harness__bash", null, null]))
     } else if with_keeper_wait {
+        assert_eq!(wire["wait_ended_by_update"], true, "{wire}");
         assert_eq!(wire["one_keeper_wait_result"], true, "{wire}");
-        Some(json!(["mcp__harness__run_code", "mcp__harness__job", null]))
+        Some(json!(["mcp__harness__run_code", "mcp__harness__job", "mcp__harness__job", null]))
     } else if with_processes {
         for flag in [
             "same_tab",
