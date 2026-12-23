@@ -381,6 +381,13 @@ impl AgyMcpServer {
     pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) { reg.browser_enabled = enabled; }
     }
+    #[cfg(test)]
+    pub(crate) async fn input_waiting(&self, token: &str) -> bool {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-token", token.parse().unwrap());
+        handle_input_boundary(State(self.inner.clone()), headers).await.unwrap().0["waiting"] == true
+    }
+
     pub(crate) fn attach_actor(&self, session_id: &str, actor: &SessionActorHandle) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.effort_handler = Some(Arc::new(actor.bridge_effort_handler()));
@@ -792,7 +799,16 @@ fn authorized_session(inner: &AgyMcpInner, headers: &HeaderMap) -> Result<Sessio
 
 async fn handle_input_boundary(State(inner): State<Arc<AgyMcpInner>>, headers: HeaderMap) -> Result<Json<Value>, McpHttpReply> {
     let reg = authorized_session(&inner, &headers)?;
-    let state = reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()).map(|control| control.state());
+    let control = reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref());
+    // A reported blocker also waits here without a queued input; pruning must not clear it.
+    let blocked = reg.completed.lock().expect("completed tools").iter().any(|(_, _, result)| result.reported_stop().is_some());
+    if !blocked && control.is_some_and(|control| control.state().waiting) {
+        if let Some(actor) = reg.actor.as_ref().and_then(|actor| actor.upgrade()) {
+            // The bridge gives up after a second; without an answer the waiting flag stands.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), actor.drop_read_reports()).await;
+        }
+    }
+    let state = control.map(|control| control.state());
     Ok(Json(json!({"waiting":state.is_some_and(|state| state.waiting && !state.hard_stopped)})))
 }
 

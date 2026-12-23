@@ -628,6 +628,13 @@ where
                 let _ = reply.send(res);
                 None
             }
+            ActorCommand::DropReadReports { reply } => {
+                if let Some(control) = self.active_turn.as_ref().map(|turn| turn.input_control.clone()) {
+                    self.drop_read_reports(&control);
+                }
+                let _ = reply.send(Ok(()));
+                None
+            }
             ActorCommand::ReadyForJobWake { reply } => {
                 let ready = self.active_turn.is_none() && self.preparing.is_none() && self.cache_probe.is_none();
                 if !ready { self.job_wake.notify_one(); }

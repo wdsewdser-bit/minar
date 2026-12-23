@@ -488,6 +488,13 @@ impl SessionActorHandle {
         result.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
+    /// Forget queued child reports the running turn has already read, before it ends for them.
+    pub async fn drop_read_reports(&self) -> Result<(), RuntimeError> {
+        let (reply, result) = oneshot::channel();
+        self.tx.send(ActorCommand::DropReadReports { reply }).await.map_err(|_| RuntimeError::ActorClosed)?;
+        result.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
     /// 获取当前 Actor 状态快照 / Fetch a point-in-time snapshot of the actor state.
     pub async fn snapshot(&self) -> Result<SessionActorSnapshot, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();

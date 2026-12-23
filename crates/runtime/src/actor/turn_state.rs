@@ -471,6 +471,9 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::Snapshot { reply } => {
             let _ = reply.send(Err(error));
         }
+        ActorCommand::DropReadReports { reply } => {
+            let _ = reply.send(Err(error));
+        }
         ActorCommand::ReadyForJobWake { reply } => {
             let _ = reply.send(Err(error));
         }

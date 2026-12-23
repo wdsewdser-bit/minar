@@ -946,6 +946,10 @@ pub(super) enum ActorCommand {
     Snapshot {
         reply: oneshot::Sender<Result<SessionActorSnapshot, RuntimeError>>,
     },
+    /// A native run is at a tool-batch boundary: forget queued notices it has already read.
+    DropReadReports {
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
     ReadyForJobWake {
         reply: oneshot::Sender<Result<bool, RuntimeError>>,
     },

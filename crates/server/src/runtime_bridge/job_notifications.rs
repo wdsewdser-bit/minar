@@ -933,6 +933,42 @@ mod tests {
         f.shutdown().await;
     }
 
+    /// A native run asks at each batch boundary whether to end for a queued input. A child report it
+    /// has already read must not end it: that notice is cancelled and nothing would start the next run.
+    #[harness_fixture_test::test]
+    async fn native_batch_boundary_forgets_a_child_report_already_read() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, _) = worker_state(&f.service, &sid);
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        script_reply(&f);
+        let busy = handle.submit_turn_channel(TurnRequest::new("long turn")).await.unwrap();
+        enqueue_subagent_result(&f, &sid, "read", "child-read", "READ_REPORT", false, 1);
+        jobs.wake_notifications();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while handle.snapshot().await.unwrap().pending_turns != 1 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("child report was not queued behind the running turn");
+
+        let mcp = f.service.registry.agy_mcp();
+        let control = Arc::new(harness_runtime::TurnInputControl::default());
+        control.enqueue(false);
+        mcp.bind_bridge_turn(&sid, "native-run".into(), &CancellationToken::new(), CancellationToken::new(),
+            Some(("boundary-token".into(), control)));
+        mcp.input_waiting("boundary-token").await;
+        assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1, "an unread report still ends the run");
+
+        f.service.store.write_with(|tx, _| harness_store::mark_job_notification_delivered_in_tx(tx, "notif-subagent-read", 2)).unwrap();
+        mcp.input_waiting("boundary-token").await;
+        let snapshot = handle.snapshot().await.unwrap();
+        assert_eq!(snapshot.pending_turns, 0, "a read report must not end the run");
+        assert_eq!(snapshot.state, SessionActorState::Running);
+        release.notify_one();
+        assert_eq!(busy.await.unwrap().unwrap().status, RunStatus::Succeeded);
+        f.shutdown().await;
+    }
+
     #[harness_fixture_test::test]
     async fn long_turn_coalesces_fresh_subagent_results_and_skips_superseded_failure() {
         let f = Fixture::new();

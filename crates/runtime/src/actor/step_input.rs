@@ -90,13 +90,9 @@ where
         (target, self.next_step_routing_mode)
     }
 
-    /// At a completed tool batch: whether the next queued input cannot join this run's next step
-    /// (a job notice, an input with attachments or its own model, one accepted before this run,
-    /// or one that exceeds the byte budget or misses the live next-step route).
-    /// Such an input must not wait for the whole run, so the run ends here and it starts the next one.
-    pub(super) fn queued_input_needs_its_own_run(&mut self, turn: &ActiveTurn) -> bool {
-        // wait/list or a resume can settle a child while this tool batch is in flight.
-        // Do not end the active run for a now stale notice. Re-scan any unread siblings.
+    /// wait/list or a resume can settle a child while a tool batch is in flight. Drop queued
+    /// notices that are now stale, so a run never ends for an input that will not start the next one.
+    pub(super) fn drop_read_reports(&mut self, control: &crate::TurnInputControl) {
         while let (Some(store), Some(head)) = (&self.store, self.pending_turns.front()) {
             let request = &head.request;
             if !request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent") { break; }
@@ -109,9 +105,17 @@ where
             if pending { break; }
             let stale = self.pending_turns.pop_front().expect("checked front");
             let _ = stale.reply.send(Err(RuntimeError::JobWakeDeferred));
-            if self.pending_turns.is_empty() { turn.input_control.clear_queue_waiting(); }
+            if self.pending_turns.is_empty() { control.clear_queue_waiting(); }
             self.job_wake_deferred = true;
         }
+    }
+
+    /// At a completed tool batch: whether the next queued input cannot join this run's next step
+    /// (a job notice, an input with attachments or its own model, one accepted before this run,
+    /// or one that exceeds the byte budget or misses the live next-step route).
+    /// Such an input must not wait for the whole run, so the run ends here and it starts the next one.
+    pub(super) fn queued_input_needs_its_own_run(&mut self, turn: &ActiveTurn) -> bool {
+        self.drop_read_reports(&turn.input_control);
         let Some(head) = self.pending_turns.front() else { return false; };
         if turn.cancel.is_cancelled() || self.in_turn_rollover_limit.is_some()
             || self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::Api { return false; }
