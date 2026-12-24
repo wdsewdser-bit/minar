@@ -2,15 +2,8 @@ import { For, Show } from "solid-js";
 import { Choices } from "../../../components/Choices.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/ui.tsx";
-import { ACCENTS, type AccentPref, type ThemePref } from "../../../lib/prefs.ts";
-
-export interface AppearanceState {
-  theme: ThemePref;
-  accent: AccentPref;
-  time: boolean;
-  notify: boolean;
-  local: boolean;
-}
+import { ACCENTS, type ThemePref } from "../../../lib/prefs.ts";
+import type { AppearanceState } from "../drafts/createAppearanceDraft.ts";
 
 const THEME_CARDS = {
   dark: { label: "曜石暗", sub: "Obsidian Dark", bg: "#0b0d12", surface: "#161a23", dot: "#2dd4bf" },
@@ -24,6 +17,7 @@ const THEME_CARDS = {
     dot: "#8b93f8",
   },
 };
+
 const THEME_IDS = Object.keys(THEME_CARDS) as ThemePref[];
 
 export function AppearanceSection(props: {

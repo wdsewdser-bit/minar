@@ -2,20 +2,7 @@ import { For, onMount, Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
 import type { ClaudeChannel } from "../../../types.ts";
-import { createSettingsDraft } from "../settingsDraft.ts";
-
-export function createChannelDraft(
-  load: () => Promise<ClaudeChannel> | undefined,
-  save: (channel: ClaudeChannel) => Promise<ClaudeChannel>,
-) {
-  return createSettingsDraft({
-    key: "claude_channel",
-    label: "Claude 通道",
-    canSave: () => true,
-    load: () => load()?.then((channel) => ({ channel })),
-    persist: async ({ channel }) => ({ channel: await save(channel) }),
-  });
-}
+import type { createChannelDraft } from "../drafts/createChannelDraft.ts";
 
 const channels: { id: ClaudeChannel; label: string; detail: string }[] = [
   { id: "sdk", label: "SDK（默认）", detail: "保留目前的 SDK 通道和行为。" },

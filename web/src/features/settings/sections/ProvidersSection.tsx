@@ -7,7 +7,8 @@ import type { AccountAction, AccountCardProps } from "../../providers/AccountPoo
 import { AgyLogin } from "../../providers/AgyLogin.tsx";
 import { ChatGptLogin } from "../../providers/ChatGptLogin.tsx";
 import { ProvidersSection } from "../../providers/Providers.tsx";
-import { ClaudeChannelSettings, type createChannelDraft } from "../cards/ClaudeChannelCard.tsx";
+import { ClaudeChannelSettings } from "../cards/ClaudeChannelCard.tsx";
+import type { createChannelDraft } from "../drafts/createChannelDraft.ts";
 
 export function ProvidersSettingsSection(props: {
   providers: ProviderStatus[];
