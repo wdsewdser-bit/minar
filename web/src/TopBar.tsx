@@ -241,7 +241,7 @@ export function QuotaIndicator(props: QuotaProps) {
 }
 
 /** 顶栏标题；点开看工作区、生效档位与模型等会话详情 / Title opens a session detail popover. */
-export function TitleButton(props: { title: string; details?: Array<[string, JSX.Element]>; workspace?: string }) {
+export function TitleButton(props: { title: string; details?: Array<[string, JSX.Element]> }) {
   return (
     <Show when={props.details && props.details.length > 0} fallback={<span class="top-title">{props.title}</span>}>
       <Popover

@@ -1,11 +1,9 @@
 import { createSignal } from "solid-js";
 
-/** 界面偏好：主题与语言，存在本机浏览器 / UI preferences persisted in localStorage. */
+/** 界面偏好，存在本机浏览器 / UI preferences persisted in localStorage. */
 export type ThemePref = "dark" | "light" | "charcoal" | "system";
-export type LangPref = "zh" | "en";
 
 const THEME_KEY = "harness.theme";
-const LANG_KEY = "harness.lang";
 const NOTIFY_KEY = "harness.notify";
 const TIME_KEY = "harness.messageTime";
 const ACCENT_KEY = "harness.accent";
@@ -53,7 +51,6 @@ const canDock = () => typeof matchMedia !== "function" || matchMedia(PANEL_DOCK_
 const [themePref, setThemeSignal] = createSignal<ThemePref>(
   readPref(THEME_KEY, ["dark", "light", "charcoal", "system"] as const, "dark"),
 );
-const [langPref, setLangSignal] = createSignal<LangPref>(readPref(LANG_KEY, ["zh", "en"] as const, "zh"));
 const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
 const [showTimePref, setShowTimeSignal] = createSignal<boolean>(readBoolPref(TIME_KEY, true));
 const [accentPref, setAccentSignal] = createSignal<AccentPref>(
@@ -73,7 +70,6 @@ export {
   accentPref,
   inspectorOpenPref,
   inspectorTabPref,
-  langPref,
   notifyPref,
   sessionGroupPref,
   showTimePref,
@@ -170,16 +166,6 @@ export function setThemePref(pref: ThemePref): void {
     /* 隐私模式忽略 / ignore private mode */
   }
   applyTheme();
-}
-
-/** 语言开关目前只是占位：界面只提供中文 / Language switch is a placeholder; only Chinese is shipped. */
-export function setLangPref(pref: LangPref): void {
-  setLangSignal(pref);
-  try {
-    globalThis.localStorage?.setItem(LANG_KEY, pref);
-  } catch {
-    /* ignore */
-  }
 }
 
 /** 离开模式桌面通知开关：默认关闭，存在本机浏览器 / Desktop notification toggle persisted in localStorage. */

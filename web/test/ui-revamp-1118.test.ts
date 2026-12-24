@@ -4,11 +4,9 @@ import { renderToString } from "solid-js/web";
 import solid from "vite-plugin-solid";
 import {
   contextRingInfo,
-  eventsByTurn,
-  inputDeliveryByMessage,
+  getSessionTimelineProjection,
   parseContextWindowInput,
   prefetchReasonLabel,
-  runIdsByUserTurn,
   selectContextUsage,
   turnFlow,
 } from "../src/turnCore.ts";
@@ -37,9 +35,10 @@ test("replay associates injected input without duplicating the owning turn", () 
     effective_at: "next_step",
   });
   const history = [delivered, queued, first, steer, started];
-  assert.deepEqual(inputDeliveryByMessage(history).get("u2"), { label: "已注入当前回合", runId: "run" });
-  assert.match(inputDeliveryByMessage(history).get("u3")!.label, /打断当前输出后送达/);
-  assert.deepEqual([...runIdsByUserTurn(history)], [["u1", "run"]]);
+  const { inputDelivery, runIdsByUserTurn } = getSessionTimelineProjection(history);
+  assert.deepEqual(inputDelivery.get("u2"), { label: "已注入当前回合", runId: "run" });
+  assert.match(inputDelivery.get("u3")!.label, /打断当前输出后送达/);
+  assert.deepEqual([...runIdsByUserTurn], [["u1", "run"]]);
 });
 
 test("restored usage wins over replay, but later settled readings can decrease", () => {
@@ -119,7 +118,7 @@ test("turn ownership follows run.started input ids, and a reused call id stays i
     ev(7, "tool.state", { call_id: "call_read_1", state: "running" }, "r2"),
     ev(8, "prefetch.completed", { input_id: "i2", action: "pass" }),
   ];
-  const turns = eventsByTurn(events);
+  const turns = getSessionTimelineProjection(events).byOwner;
   assert.deepEqual(
     turns.get("u1")!.map((e) => e.seq),
     ["4", "5"],

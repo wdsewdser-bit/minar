@@ -3,7 +3,7 @@ import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
 import solid from "vite-plugin-solid";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { formatTurnUsage, turnUsageByRun } from "../src/turnCore.ts";
+import { formatTurnUsage, getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { latestChatGptFast } from "../src/usageCore.ts";
 import { createServer } from "./viteServer.ts";
@@ -127,7 +127,7 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
   for (const e of events) state = reduceState(state, { type: "event.received", event: e });
   const session = state.sessions.s1;
   assert.equal(session.messages.length, 2);
-  assert.equal(turnUsageByRun(session.events).size, 1);
+  assert.equal(getSessionTimelineProjection(session.events).turnUsages.size, 1);
 
   const render = (view: typeof session, withReceipt = false) =>
     renderToString(() =>

@@ -11,9 +11,7 @@ import {
   callInBackground,
   callRunEnded,
   getSessionTimelineProjection,
-  layoutTurnEvents,
   orderMessagesByRun,
-  runIdsByUserTurn,
   turnFlow,
 } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
@@ -289,9 +287,11 @@ test("late-finalized message of the previous run stays above the next turn", () 
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
-  const order = orderMessagesByRun(session.messages, session.events, runIdsByUserTurn(session.events)).map(
-    (m) => m.message_id,
-  );
+  const order = orderMessagesByRun(
+    session.messages,
+    session.events,
+    getSessionTimelineProjection(session.events).runIdsByUserTurn,
+  ).map((m) => m.message_id);
   assert.ok(order.indexOf("a26") < order.indexOf("u27"), order.join(","));
   const html = strip(
     renderToString(() =>
@@ -333,7 +333,9 @@ test("late user row of an earlier run (input outside the window) also moves up",
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const s = state.sessions.s;
   assert.deepEqual(
-    orderMessagesByRun(s.messages, s.events, runIdsByUserTurn(s.events)).map((m) => m.message_id),
+    orderMessagesByRun(s.messages, s.events, getSessionTimelineProjection(s.events).runIdsByUserTurn).map(
+      (m) => m.message_id,
+    ),
     ["u26", "a26", "u27"],
   );
 });
@@ -402,7 +404,7 @@ test("mid-run inputs only split display, preserving tool lifecycles and adjacent
     ev("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
     ev("message.part", { message_id: "m", kind: "reasoning", text: "继续分析" }, "r1"),
   ];
-  const layout = layoutTurnEvents([...events].reverse(), "r1");
+  const layout = getSessionTimelineProjection([...events].reverse());
   assert.deepEqual([...layout.byOwner.keys()], ["u1"]);
   assert.deepEqual(layout.byAnchor.get("u1"), [events[2], events[3], events[5], events[6]]);
   assert.deepEqual(layout.byAnchor.get("u2"), events.slice(7));
@@ -412,7 +414,7 @@ test("mid-run inputs only split display, preserving tool lifecycles and adjacent
     text: "正文",
     messageId: "m",
   });
-  assert.equal(layout.runningAnchor, "u2");
+  assert.equal(layout.runningAnchorByRun.get("r1"), "u2");
 });
 
 test("a notification queued before run.started does not take the run's tools, which carry no run_id", () => {
@@ -430,10 +432,10 @@ test("a notification queued before run.started does not take the run's tools, wh
     ev("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
     ev("message.part", { message_id: "m", kind: "reasoning", text: "正在想下一步" }, "r1"),
   ];
-  const layout = layoutTurnEvents(events, "r1");
+  const layout = getSessionTimelineProjection(events);
   assert.deepEqual([...layout.byAnchor.keys()], ["u1"]);
   assert.deepEqual(layout.byAnchor.get("u1"), events.slice(4));
-  assert.equal(layout.runningAnchor, "u1");
+  assert.equal(layout.runningAnchorByRun.get("r1"), "u1");
   const flow = turnFlow(layout.byAnchor.get("u1")!, { liveTail: true });
   assert.deepEqual(
     flow.map((s) => s.kind),
@@ -615,7 +617,7 @@ test("a tool handed to the background by a steer shows as running in the backgro
   // 结果在下一回合进行中才到：仍记在原来那次调用上，下一回合结束后也不会变回“已中断”。
   // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted once that run ends.
   const toolStates = (owner: string, list: DurableEvent[]) =>
-    (layoutTurnEvents(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+    (getSessionTimelineProjection(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", done), 2);
   assert.equal(toolStates("u2", done), 0);
   assert.equal(getSessionTimelineProjection(done).callRuns.get("long"), "r1");
@@ -640,7 +642,7 @@ test("an older handoff whose job event has no call id still gets its result on t
     ev("run.finished", { status: "succeeded" }, "r2"),
   ];
   const toolStates = (owner: string, list: DurableEvent[]) =>
-    (layoutTurnEvents(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+    (getSessionTimelineProjection(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", events), 2);
   assert.equal(toolStates("u2", events), 0);
   assert.doesNotMatch(renderSession(events, null), /已中断/);

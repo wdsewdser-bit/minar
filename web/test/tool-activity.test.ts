@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
 import solid from "vite-plugin-solid";
-import { toolEventsForMessage } from "../src/toolTimeline.ts";
+import { getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { createServer } from "./viteServer.ts";
 
@@ -305,10 +305,9 @@ test("no-tool pass turn survives message filtering and renders on live and rever
     e(5, "message.created", { role: "assistant", text: "一句回答" }),
   ];
   for (const source of [events, [...events].reverse()]) {
-    const filtered = toolEventsForMessage(source, "u1");
-    assert.equal(filtered.length, 1);
-    assert.match(text(renderToString(() => ToolActivity({ events: filtered }))), /预取 不需要 · 决策 630ms/);
-    assert.equal(toolEventsForMessage(source, "u2").length, 0);
+    const turns = getSessionTimelineProjection(source).byOwner;
+    assert.match(text(renderToString(() => ToolActivity({ events: turns.get("u1") }))), /预取 不需要 · 决策 630ms/);
+    assert.equal(turns.get("u2"), undefined);
   }
 });
 
@@ -325,12 +324,12 @@ test("automatic tier renders without tools and explicit choice stays quiet", () 
       advice: { reason: "实现、调试或分析" },
     },
   } as DurableEvent;
-  const events = toolEventsForMessage([event], "u");
+  const turns = getSessionTimelineProjection([event]).byOwner;
+  assert.deepEqual([...turns.keys()], ["u"]);
   assert.match(
-    renderToString(() => ToolActivity({ events })),
+    renderToString(() => ToolActivity({ events: turns.get("u") })),
     /自动 · med（实现、调试或分析）/,
   );
-  assert.equal(toolEventsForMessage([event], "other").length, 0);
   assert(
     !renderToString(() =>
       ToolActivity({ events: [{ ...event, data: { ...event.data, reason: "explicit_selection" } }] }),

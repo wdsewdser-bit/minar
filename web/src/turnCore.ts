@@ -64,7 +64,6 @@ const TURN_TYPES = (t: string) =>
   t.startsWith("prefetch.") ||
   t.startsWith("subagent.");
 
-/** Group events by the input that owns the run, independent of display position. */
 function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEvent[] {
   for (let i = 1; i < events.length; i++) {
     if (compareDecimal(events[i - 1].seq ?? "0", events[i].seq ?? "0") > 0) {
@@ -90,7 +89,9 @@ export function windowLabel(window: SessionWindow): string {
 
 export interface SessionTimelineProjection {
   window: SessionWindow;
+  /** Events of a turn by the input that owns its run, wherever they are shown. */
   byOwner: Map<string, DurableEvent[]>;
+  /** Events by the message they are shown under: an input arriving mid-run splits the display, not the ownership. */
   byAnchor: Map<string, DurableEvent[]>;
   runOwners: Map<string, string>;
   firstPartAnchor: Map<string, string>;
@@ -101,6 +102,7 @@ export interface SessionTimelineProjection {
   backgroundCalls: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
+  /** Delivery state by input message; it says nothing about who owns the reply, the tools or the usage. */
   inputDelivery: Map<string, InputDelivery>;
   dismissedQuotaMessages: Set<string>;
   turnUsages: Map<string, TurnUsageSummary>;
@@ -540,11 +542,6 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
   return projectionView(st);
 }
 
-/** Group events by the input that owns the run, independent of display position. */
-export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]> {
-  return layoutTurnEvents(events).byOwner;
-}
-
 /**
  * 工具所在的回合是否已经结束。回合被打断（比如服务重启）时工具收不到结束事件，
  * 之后会话又开始新回合，旧工具不能继续按“进行中”显示。按回合判断而不按界面上的
@@ -575,17 +572,6 @@ export function callInBackground(backgroundCalls: ReadonlyMap<string, string>, c
   return state === "running" || state === "queued";
 }
 
-/** An input arriving mid-run breaks the display flow, not the run's ownership. */
-export function layoutTurnEvents(events: DurableEvent[], activeRunId?: string | null) {
-  const proj = getSessionTimelineProjection(events);
-  return {
-    byOwner: proj.byOwner,
-    byAnchor: proj.byAnchor,
-    runOwners: proj.runOwners,
-    firstPartAnchor: proj.firstPartAnchor,
-    runningAnchor: activeRunId ? proj.runningAnchorByRun.get(activeRunId) : undefined,
-  };
-}
 export type GroupChildSegment =
   { kind: "reasoning"; key: string; text: string; messageId: string } | { kind: "tool"; key: string; callId: string };
 
@@ -1096,8 +1082,6 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
   return out;
 }
 
-export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");
-
 export const CACHE_INVALIDATION_WRITE_THRESHOLD = 1024;
 
 export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnUsageSummary | null {
@@ -1119,10 +1103,6 @@ export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnU
     cache_write_tokens: typeof u.cache_write_tokens === "number" ? u.cache_write_tokens : null,
     cache_hit_rate: u.cache_hit_rate,
   };
-}
-
-export function turnUsageByRun(events: DurableEvent[]): Map<string, TurnUsageSummary> {
-  return getSessionTimelineProjection(events).turnUsages;
 }
 
 export const TURN_QUOTA_HINT = "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。";
@@ -1178,15 +1158,6 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
   }
   if (!hasLatest) proj.quotaDefaultBox.value = result;
   return result;
-}
-
-export function runIdsByUserTurn(events: DurableEvent[]): Map<string, string> {
-  return getSessionTimelineProjection(events).runIdsByUserTurn;
-}
-
-/** Delivery belongs to the input card, not ownership of the assistant, tools or usage. */
-export function inputDeliveryByMessage(events: DurableEvent[]): Map<string, InputDelivery> {
-  return getSessionTimelineProjection(events).inputDelivery;
 }
 
 /** 12300 → 12.3k；800 → 800；1.2M 同理 / Compact token counts with one decimal under 100k. */

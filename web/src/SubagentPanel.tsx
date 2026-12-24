@@ -77,43 +77,14 @@ function StateBadge(props: { state: string; spin?: boolean }) {
   );
 }
 
-/**
- * “结果待送达”一行：子代理已完成，结果要等主会话结束当前回合才送进去。onDeliver 是将来的送达接口；
- * 没有时按钮只解释何时送达 / Pending-delivery strip; without a delivery RPC the button explains when it will arrive.
- */
-export function DeliverNote(props: { onDeliver?: () => Promise<unknown> | void }) {
-  const [hint, setHint] = createSignal("");
-  const deliver = async () => {
-    if (!props.onDeliver) {
-      setHint(DELIVER_AFTER_TURN_HINT);
-      return;
-    }
-    setHint("正在送达…");
-    try {
-      await props.onDeliver();
-      setHint("已请求送达");
-    } catch (e) {
-      setHint("送达失败：" + (e instanceof Error ? e.message : String(e)));
-    }
-  };
+/** The child is done, but its result reaches the parent only when the parent's current turn ends. */
+export function DeliverNote() {
   return (
     <div class="subagent-deliver">
       <span>已完成，结果还没送进主会话</span>
-      <Show
-        when={props.onDeliver}
-        fallback={
-          <span class="subagent-deliver-hint" title={DELIVER_AFTER_TURN_HINT}>
-            · 结束当前回合后送达
-          </span>
-        }
-      >
-        <button type="button" class="btn-link" title="把结果送进主会话" onClick={() => void deliver()}>
-          现在送达
-        </button>
-      </Show>
-      <Show when={hint()}>
-        <span role="status">{hint()}</span>
-      </Show>
+      <span class="subagent-deliver-hint" title={DELIVER_AFTER_TURN_HINT}>
+        · 结束当前回合后送达
+      </span>
     </div>
   );
 }

@@ -11,7 +11,7 @@ import {
 } from "../src/rpcCore.ts";
 import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/settingsCore.ts";
 import { backendNotices, backgroundJobsFromEvents, createInitialState, reduceState } from "../src/stateCore.ts";
-import { eventsByTurn, turnFlow, turnUsageByRun } from "../src/turnCore.ts";
+import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
 import { randomUuid } from "../src/uuid.ts";
 
@@ -689,8 +689,8 @@ test("compact replay restores final bodies and preserves timeline, jobs, ledger,
       context: session.contextUsage,
       undo: undoableRevert(session.events),
       panel,
-      flow: turnFlow(eventsByTurn(session.events).get("u") ?? []),
-      usage: turnUsageByRun(session.events),
+      flow: turnFlow(getSessionTimelineProjection(session.events).byOwner.get("u") ?? []),
+      usage: getSessionTimelineProjection(session.events).turnUsages,
     };
   };
   const reference = run(full);
@@ -1260,7 +1260,7 @@ test("opening an archive pages read-only history without sending a subscription"
       history.map((event) => event.seq),
       ["1", "2"],
     );
-    assert.deepEqual(client.getSubscribedSessions(), []);
+    assert.ok(!ws.sent.some((sent) => JSON.parse(sent).method === "event.subscribe"));
   } finally {
     client.disconnect();
   }
@@ -1641,7 +1641,7 @@ test("rewind squash keeps a human input that interrupted an automatic wake", () 
     assert.equal(session.messages[0].text, "New request");
     assert.equal(session.messages[0].attachmentDelivery, "files");
     assert.deepEqual(
-      turnFlow(eventsByTurn(session.events).get("human") ?? []).map((part) => part.kind),
+      turnFlow(getSessionTimelineProjection(session.events).byOwner.get("human") ?? []).map((part) => part.kind),
       ["text"],
     );
   }
@@ -1734,7 +1734,7 @@ test("rewind squash keeps a notification whose run produced tool calls and text"
     );
     assert.equal(session.messages[0].role, "system_notification", name);
     assert.deepEqual(
-      turnFlow(eventsByTurn(session.events).get("wake") ?? []).map((part) => part.kind),
+      turnFlow(getSessionTimelineProjection(session.events).byOwner.get("wake") ?? []).map((part) => part.kind),
       ["text", "tool"],
       name,
     );

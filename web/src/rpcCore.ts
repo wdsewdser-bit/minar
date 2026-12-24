@@ -514,10 +514,6 @@ export class HarnessRpcClient {
     return this.timelineInFlight;
   }
 
-  getSubscribedSessions(): string[] {
-    return [...this.subscribedSessions];
-  }
-
   private discardPartialBaseline(): void {
     this.assembler.discard();
     this.partialBaselineEpoch = undefined;
@@ -597,13 +593,6 @@ export class HarnessRpcClient {
       this.subscribePhase = "idle";
       throw err;
     }
-  }
-
-  /** 移除已删除会话的本地订阅记录 / Drop deleted sessions from tracked subscription state. */
-  removeSessions(ids: string[]): void {
-    const dropSet = new Set(ids);
-
-    this.subscribedSessions = this.subscribedSessions.filter((id) => !dropSet.has(id));
   }
 
   listModels(providerId?: string, includeDisabled = false) {
