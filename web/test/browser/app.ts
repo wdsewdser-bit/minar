@@ -1,28 +1,32 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inBrowser, until } from "./browser.ts";
+import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
 
-test("the App in a browser", { timeout: 110_000 }, async (t) => {
+test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/app.tsx", async (evaluate, keyboard, tab) => {
-    const seen = (expression: string, label: string, ms?: number) => until(() => evaluate(expression), label, ms);
-    /** Prepares the server, starts the App and waits for its first subscription. Compiling the App takes long. */
+    const seen = (expression: string, label: string) => until(() => evaluate(expression), label);
+    /** Prepares the server, starts the App and waits for its first subscription. */
     const start = async (
       prepare: string,
       ready = "backend.calls.some((call) => call.method === 'event.subscribe')",
     ) => {
       await tab.reload();
       await evaluate(`${prepare}; void startApp()`);
-      await seen(ready, "the App starts", 40_000);
+      await seen(ready, "the App starts");
     };
 
     await t.test("a login that failed while offline is restored when the network is back", async () => {
+      // The regular retry, five seconds later, never comes: only the network event can restore the login.
       await start(
-        "backend.online = false; backend.addSession('one', 'Kept session')",
+        `
+        const later = setTimeout;
+        window.setTimeout = (run, ms, ...args) => later(run, ms >= 5000 ? 2 ** 31 - 1 : ms, ...args);
+        backend.online = false;
+        backend.addSession("one", "Kept session")`,
         "document.body.innerText.includes('尚未登录')",
       );
       await evaluate("backend.online = true; dispatchEvent(new Event('online')); undefined");
-      // Sooner than the regular retry, which comes after five seconds.
-      await seen("document.body.innerText.includes('Kept session')", "the session list", 3000);
+      await seen("document.body.innerText.includes('Kept session')", "the session list");
       assert.equal(await evaluate("document.body.innerText.includes('尚未登录')"), false);
     });
 
@@ -323,13 +327,14 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
           }).map((banner) => banner.innerText).filter((text) => text.includes("额度已用"))`;
 
         await warn("five_hour", 3_600_000);
-        await warn("seven_day", 4000);
+        await warn("seven_day", 3_600_000);
         const both = await until(async () => {
           const texts = await evaluate(visible);
           return texts.length === 2 && texts;
         }, "both warnings");
         assert.match(both[0], /5 小时额度已用 90%，(\d+月\d+日 )?\d\d:\d\d 重置/);
         assert.match(both[1], /7 天额度已用 90%/);
+        await warn("seven_day", 100);
         await seen(`${visible}.length === 1`, "the end of the window that was reset");
         assert.match((await evaluate(visible))[0], /5 小时/);
 

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inBrowser } from "./browser.ts";
+import { inBrowser, SCENARIO_MS } from "../browser.ts";
 
 test("streamed thinking retains its open fold and scroll through replay and completion", {
-  timeout: 80000,
+  timeout: SCENARIO_MS,
 }, async (t) => {
   await inBrowser(t, "test/replay/thinking-scroll.tsx", async (evaluate) => {
     assert.deepEqual(await evaluate("window.replayTurnClocks()"), { turns: 21, running: 1, idle: 0 });

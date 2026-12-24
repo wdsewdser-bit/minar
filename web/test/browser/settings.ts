@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inBrowser, until } from "./browser.ts";
+import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
 
-test("the settings page", { timeout: 110_000 }, async (t) => {
+test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/settings-page.tsx", async (evaluate, _keyboard, tab) => {
     const seen = (expression: string, label: string) => until(() => evaluate(expression), label);
     const button = (text: string, within = "document") =>

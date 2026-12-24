@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inBrowser, until } from "./browser.ts";
+import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
 
-test("nested layers of a page", { timeout: 80_000 }, async (t) => {
+test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/dialogs.tsx", async (evaluate, keyboard, tab) => {
     const focused = () => evaluate("document.activeElement.id || document.activeElement.ariaLabel");
     const layers = () => evaluate("document.querySelectorAll('[role=dialog]').length");

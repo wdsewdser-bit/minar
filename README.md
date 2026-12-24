@@ -215,7 +215,7 @@ Minar 低约 13%。另一套长任务（77 张工单，每组 3 轮）里 Minar 
 
 [GitHub Actions](.github/workflows/ci.yml) 分四个任务：
 
-- **web（Ubuntu）**：类型检查、构建和全部离线测试（零挂起，跳过需要服务端的 `test/e2e.serve.test.ts`），最后用 Chrome 单独运行 `*.browser.test.ts`。
+- **web（Ubuntu）**：类型检查、构建和全部离线测试（零挂起，跳过需要服务端的 `test/e2e.serve.test.ts`），最后用 Chrome 单独运行 `test/browser.test.ts`。
 - **rust（Windows）**：运行部署与热切脚本测试（含 `scripts/hot-dev.test.mjs`）、`run-code` 沙箱和网关协议测试，再检查工作区全部目标并运行 Rust 工作区离线测试。
 - **rust-linux（Ubuntu）**：执行 Linux 无头工作区编译检查（`cargo check --locked --workspace`）。
 - **bridge（Ubuntu）**：先运行 `node --test scripts/bench/*.test.mjs`（以仓库根目录为准），再安装 Claude 桥接依赖并运行桥接测试。

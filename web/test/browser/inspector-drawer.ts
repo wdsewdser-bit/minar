@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inBrowser, until } from "./browser.ts";
+import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
 
-test("the inspector drawer is a modal layer, the docked inspector is not", { timeout: 80000 }, async (t) => {
+test("the inspector drawer is a modal layer, the docked inspector is not", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/inspector-drawer.tsx", async (evaluate, keyboard) => {
     const focused = () => evaluate("document.activeElement.id || document.activeElement.className");
     const focusInside = () => evaluate("!!document.activeElement.closest('.wb-inspector')");
