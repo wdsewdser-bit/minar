@@ -671,6 +671,7 @@ name = "harness-process"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

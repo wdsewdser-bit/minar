@@ -3,7 +3,11 @@
 pub mod browser;
 mod home;
 pub mod keeper;
+mod node;
+mod resource;
 pub use home::{harness_home, harness_home_in, user_home, user_home_in};
+pub use node::node_bin;
+pub use resource::resource;
 use std::{borrow::Cow, ffi::OsStr, path::Path, process::Command};
 
 #[cfg(windows)]

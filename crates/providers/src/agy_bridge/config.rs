@@ -239,17 +239,9 @@ pub fn default_mcp_config_path() -> Option<PathBuf> {
     harness_process::user_home().map(|h| h.join(".gemini").join("config").join("mcp_config.json"))
 }
 
+/// The MCP server of this installation that offers the Harness tools.
 pub fn default_mcp_server_script() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("bridge/mcp/harness-tools.mjs"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/mcp/harness-tools.mjs"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(std::fs::canonicalize(&c).unwrap_or(c));
-        }
-    }
-    None
+    harness_process::resource("bridge/mcp/harness-tools.mjs")
 }
 
 /// 在 Windows `%LOCALAPPDATA%` 及其 MSIX 沙盒 `LocalCache` 中定位最新修改的 `agy.exe`。
@@ -556,7 +548,7 @@ pub fn check_mcp_config_needs_registration(mcp_config_path: &Path, script_path: 
     if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    if entry.get("command").and_then(Value::as_str) != Some("node") {
+    if entry.get("command").and_then(Value::as_str).map(Path::new) != Some(&*harness_process::node_bin()) {
         return true;
     }
     let Some(first_arg) = entry.get("args").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str)
