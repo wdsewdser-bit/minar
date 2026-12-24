@@ -22,7 +22,7 @@ import {
   RpcError,
   RpcUnconfirmedError,
   sendComposerDraft,
-} from "../rpc.tsx";
+} from "../rpcCore.ts";
 import type { SentMark } from "../runStatusCore.ts";
 import type { StateAction } from "../state.tsx";
 import { CONTINUE_TEXT } from "../truncationCore.ts";

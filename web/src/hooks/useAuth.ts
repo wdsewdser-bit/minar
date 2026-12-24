@@ -4,7 +4,7 @@ import { AuthGeneration, requireCookie } from "../interactionCore.ts";
 import { errorText } from "../lib/errors.ts";
 import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "../pairingCore.ts";
 import { createPoll } from "../poll.ts";
-import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpc.tsx";
+import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpcCore.ts";
 import type { AuthSessionInfo } from "../types.ts";
 
 const LOGIN_RETRY_MS = 5000;

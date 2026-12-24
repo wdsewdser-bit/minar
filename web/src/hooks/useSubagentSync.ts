@@ -3,7 +3,7 @@ import { createChildSession } from "../appChildSession.ts";
 import type { SafeRpc } from "../appRpc.ts";
 import { errorText } from "../lib/errors.ts";
 import { omitKey } from "../record.ts";
-import { type HarnessRpcClient, RpcError } from "../rpc.tsx";
+import { type HarnessRpcClient, RpcError } from "../rpcCore.ts";
 import type { ListMemory } from "../SubagentPanel.tsx";
 import {
   buildChildSessionView,

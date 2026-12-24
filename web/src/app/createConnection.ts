@@ -8,10 +8,10 @@ import {
   bootstrapSessionSubscription,
   directoryReplyIsCurrent,
   HarnessRpcClient,
+  type RpcNotification,
   SESSION_DIRECTORY_LIMIT,
   type SessionDirectory,
-} from "../rpc.tsx";
-import type { RpcNotification } from "../rpcCore.ts";
+} from "../rpcCore.ts";
 import type { StateAction } from "../stateCore.ts";
 import type { AppState } from "../types.ts";
 import { visibleTimer } from "../visibility.ts";

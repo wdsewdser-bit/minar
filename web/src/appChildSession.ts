@@ -8,7 +8,7 @@ import {
 } from "./features/subagents/childScroll.ts";
 import { errorText } from "./lib/errors.ts";
 import { openHistoryLayer } from "./modalStack.ts";
-import { type HarnessRpcClient, readSessionEventsNewestFirst, readSessionEventsSince } from "./rpc.tsx";
+import { type HarnessRpcClient, readSessionEventsNewestFirst, readSessionEventsSince } from "./rpcCore.ts";
 import {
   buildChildSessionView,
   type ChildViewState,

@@ -66,6 +66,8 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       await seen("document.querySelector('[data-section=advanced]')", "the settings page");
       await evaluate("document.querySelector('[data-section=advanced]').click()");
       await seen(toggle, "a setting");
+      const leaves = () => evaluate("dispatchEvent(new Event('beforeunload', { cancelable: true }))");
+      assert.equal(await leaves(), true, "without a draft the browser does not ask");
       const before = await evaluate(`${toggle}.checked`);
       await evaluate(`${toggle}.click(); ${settings}.click()`);
       await seen(answer(0), "the question");
@@ -73,6 +75,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       await seen("!document.querySelector('[role=dialog]')", "the question is gone");
       assert.equal(await evaluate(`!!${settings}`), true, "a no stays on the page");
       assert.notEqual(await evaluate(`${toggle}.checked`), before, "with the draft");
+      assert.equal(await leaves(), false, "and the browser asks before it closes or reloads the page");
       await evaluate(`${settings}.click()`);
       await seen(answer(1), "the question again");
       await evaluate(`${answer(1)}.click()`);

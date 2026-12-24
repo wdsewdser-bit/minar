@@ -5,7 +5,7 @@ import type { useSessionCrud } from "../../hooks/useSessionCrud.ts";
 import type { useUsagePolling } from "../../hooks/useUsagePolling.ts";
 import { thinkingLabel } from "../../ModelChoice.tsx";
 import { displayTarget, modelLabel, restoreThinking } from "../../providerCore.ts";
-import type { HarnessRpcClient } from "../../rpc.tsx";
+import type { HarnessRpcClient } from "../../rpcCore.ts";
 import type { AppState, SessionView, ThinkingLevel, Tier, TierBindingTarget } from "../../types.ts";
 import type { SettingsSection } from "../settings/settingsIndex.ts";
 

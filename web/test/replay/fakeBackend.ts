@@ -63,6 +63,11 @@ export class FakeBackend {
     return event;
   }
 
+  /** Tells every page how far the server is, as it does after events that a page does not get. */
+  watermark() {
+    for (const socket of this.sockets) socket.notify("subscription.watermark", { gseq: String(this.gseq) });
+  }
+
   /** Closes every connection the way a lost network does. */
   dropConnections() {
     for (const socket of [...this.sockets]) socket.end(1006);

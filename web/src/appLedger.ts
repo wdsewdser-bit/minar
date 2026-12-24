@@ -2,7 +2,7 @@ import { createEffect, createSignal, type Setter } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
 import { towerAutoLoad } from "./interactionCore.ts";
 import type { TowerSnapshot } from "./Ledger.tsx";
-import type { HarnessRpcClient } from "./rpc.tsx";
+import type { HarnessRpcClient } from "./rpcCore.ts";
 import type { SessionView } from "./types.ts";
 
 export function createLedgerReader({

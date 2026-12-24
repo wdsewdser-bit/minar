@@ -4,7 +4,7 @@ import type { CacheKeepaliveStatus } from "../cacheKeepaliveCore.ts";
 import { createPoll } from "../poll.ts";
 import { omitKey } from "../record.ts";
 import type { Can } from "../rpc/can.ts";
-import type { HarnessRpcClient } from "../rpc.tsx";
+import type { HarnessRpcClient } from "../rpcCore.ts";
 import type { StateAction } from "../state.tsx";
 import { normalizeSystemHealth, type SystemHealthInfo } from "../systemHealth.ts";
 import { parseTurnUsage, selectContextUsage } from "../turnCore.ts";
