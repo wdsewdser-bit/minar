@@ -86,7 +86,7 @@ test("controllers that refer to later ones start without calling them", async ()
         const [view, setView] = createSignal<"chat" | "settings">("chat");
         const [settingsDirty, setSettingsDirty] = createSignal(false);
         const [, setSheet] = createSignal<null | "sessions" | "controls" | "quota">(null);
-        const [, setSessionFilter] = createSignal<"active" | "archived" | "all">("active");
+        const [, setSessionFilter] = createSignal<"active" | "archived">("active");
         const [actionFeedback, setActionFeedback] = createSignal("");
         const [timelineContainer] = createSignal<HTMLDivElement>();
 

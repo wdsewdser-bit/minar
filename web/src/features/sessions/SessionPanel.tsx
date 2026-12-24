@@ -53,7 +53,7 @@ export function SessionPanel(props: SessionPanelProps) {
           type="search"
           data-session-search
           aria-label="搜索会话"
-          placeholder="搜索会话、目录或分支…"
+          placeholder="搜索会话或目录…"
           title="搜索会话"
           value={list.query()}
           onInput={(e) => list.setQuery(e.currentTarget.value)}

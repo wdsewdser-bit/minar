@@ -1,7 +1,7 @@
 import { shortWorkspaceLabel } from "../../state/selectors.ts";
 import type { SessionView } from "../../types.ts";
 
-export type SessionFilter = "active" | "archived" | "all";
+export type SessionFilter = "active" | "archived";
 
 export const isAutomated = (s: SessionView) => s.origin === "auto_makefun" || s.origin === "automation";
 
@@ -15,8 +15,7 @@ export function filterSessions(
   filter: SessionFilter,
   query: string,
 ): SessionView[] {
-  const base =
-    filter === "active" ? parts.active : filter === "archived" ? parts.archived : [...parts.active, ...parts.archived];
+  const base = parts[filter];
   const q = query.trim().toLowerCase();
   if (!q) return base;
   return base.filter((s) =>
