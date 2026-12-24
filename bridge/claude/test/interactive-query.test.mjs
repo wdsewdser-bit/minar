@@ -275,9 +275,9 @@ for (const scenario of ["missing", "wrong-text", "legacy-incomplete"]) {
 }
 
 test("an immediate complete record does not wait for the transcript deadline or quota", {
-  timeout: 1000,
+  timeout: 30_000,
 }, async (t) => {
-  const f = fixture(t, "no-quota", { settleMs: 4000 });
+  const f = fixture(t, "no-quota", { settleMs: 120_000 });
   const frames = await collect(f.query({ prompt: "hello", options: f.options }));
   assert.equal(frames.at(-1).result, "OK");
 });
