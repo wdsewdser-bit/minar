@@ -11,6 +11,8 @@ import type { DurableEvent, SessionView } from "./types.ts";
 import { fallbackJobsFromEvents } from "./workbenchRpc.ts";
 import type { DaemonRecord, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
 
+const DAEMON_FEEDBACK = { start: "已启动", stop: "已停止", restart: "已重启" };
+
 type LedgerChange = Omit<RpcArgs<"ledger.update">[0], "session_id">;
 
 const JOBS_POLL_MS = 5000;
@@ -122,7 +124,7 @@ export function createInspectorData(opts: {
       );
       if (!res.ok) return;
       if (action !== "logs") {
-        opts.setActionFeedback(`守护进程 ${daemon.daemon_id} 已执行 ${action}`);
+        opts.setActionFeedback(`守护进程 ${daemon.daemon_id} ${DAEMON_FEEDBACK[action]}`);
         void refreshJobsAndDaemons();
       } else if (sessionId() === sid) {
         setDaemonLogs({ id: daemon.daemon_id, lines: res.value.lines ?? [] });

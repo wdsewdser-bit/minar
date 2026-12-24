@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
+import { stateLabel } from "../src/lib/labels.ts";
 import { PRESET_FEATURES } from "../src/settingsCore.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -44,6 +45,24 @@ for (const [name, preset] of Object.entries(PRESET_FEATURES)) {
     assert.deepEqual(preset, Object.fromEntries(values));
   });
 }
+
+test("every state of a job and of a daemon has a name", () => {
+  const jobs = source("../../crates/tools/src/jobs.rs")
+    .split("impl JobState {")[1]
+    ?.split(/^}/m)[0]
+    .matchAll(/Self::\w+ => "(\w+)"/g);
+  const daemons = events
+    .split("pub enum DaemonState {")[1]
+    ?.split(/^}/m)[0]
+    .matchAll(/^ +(\w+),$/gm);
+  assert.ok(jobs && daemons);
+  const states = [...Array.from(jobs, (m) => m[1]), ...Array.from(daemons, (m) => m[1].toLowerCase())];
+  assert.ok(states.includes("timed_out") && states.includes("stopped"), states.join());
+  assert.deepEqual(
+    states.filter((state) => stateLabel(state) === state),
+    [],
+  );
+});
 
 test("events and live blocks have the keys that the server sends", () => {
   // The replay query builds every event a client receives.

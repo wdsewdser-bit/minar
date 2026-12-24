@@ -46,6 +46,7 @@ import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
 import { errorText } from "./lib/errors.ts";
 import { formatElapsed } from "./lib/format/time.ts";
+import { stateLabel } from "./lib/labels.ts";
 import { compareSeq, laterSeq } from "./lib/seq.ts";
 import { zhOnly, zhReason } from "./lib/text.ts";
 import { MessageList, revealMessage } from "./Messages.tsx";
@@ -451,17 +452,6 @@ export function App() {
   const archivedSessions = createMemo(() => partitionedSessions().archived);
   const backgroundJobs = createMemo(() => backgroundJobsFromEvents(activeEvents()));
   const runningBackgroundJobs = createMemo(() => backgroundJobs().filter((job) => job.state === "running"));
-  const backgroundJobState = (status: string) =>
-    (
-      ({
-        running: "正在运行",
-        succeeded: "已完成",
-        failed: "失败",
-        timed_out: "超时",
-        cancelled: "已取消",
-        interrupted: "重启中断",
-      }) as Record<string, string>
-    )[status] ?? status;
   const connection = createMemo(() => state().connection);
   const scopes = createMemo(() => connection().device?.scopes ?? authSession()?.scopes ?? []);
   const canManage = createMemo(() => scopes().includes("manage"));
@@ -2192,7 +2182,7 @@ export function App() {
                             {(job) => (
                               <li>
                                 <strong>{String(job.command_summary ?? job.kind ?? "作业")}</strong> ·{" "}
-                                {backgroundJobState(String(job.state))}
+                                {stateLabel(String(job.state))}
                                 <code> {String(job.job_id)}</code>
                                 <Show when={typeof job.output_summary === "string" && job.output_summary}>
                                   <pre>{String(job.output_summary)}</pre>

@@ -3,6 +3,7 @@ import { type CacheKeepaliveStatus, cacheKeepaliveText } from "./cacheKeepaliveC
 import { KeyedFor } from "./components/KeyedFor.tsx";
 import { InspectorShell } from "./InspectorShell.tsx";
 import { formatTokens } from "./lib/format/tokens.ts";
+import { stateLabel } from "./lib/labels.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
 import type { PromptCacheState } from "./usageCore.ts";
@@ -442,7 +443,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                         <span>{job().kind}</span>
                       </span>
                       <span class={`micro-badge${active() ? " accent" : job().state === "failed" ? " warn" : ""}`}>
-                        {job().state}
+                        {stateLabel(job().state)}
                       </span>
                     </div>
                     <Show when={job().command || job().summary}>
@@ -479,7 +480,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                     <span
                       class={`micro-badge${dm().state === "running" ? " ok" : dm().state === "failed" ? " warn" : ""}`}
                     >
-                      {dm().state}
+                      {stateLabel(dm().state)}
                       {dm().port ? ` :${dm().port}` : ""}
                     </span>
                   </div>

@@ -16,6 +16,7 @@ import { LoadError } from "./components/LoadError.tsx";
 import { LedgerTasks } from "./Ledger.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
 import { errorText } from "./lib/errors.ts";
+import { stateLabel, stateMark, TIER_LABELS } from "./lib/labels.ts";
 import { Markdown } from "./Markdown.tsx";
 import {
   buildChildSessionView,
@@ -26,11 +27,10 @@ import {
   splitSubagents,
   subagentDisplayState,
   subagentFailureText,
-  subagentStateLabel,
 } from "./subagentCore.ts";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolContentReader, toolActivity } from "./ToolActivity.tsx";
-import type { DurableEvent, SubagentItem, TeamBoard, TeamUsageBucket, TeamUsageTokens } from "./types.ts";
+import type { DurableEvent, SubagentItem, TeamBoard, TeamUsageBucket, TeamUsageTokens, Tier } from "./types.ts";
 import { Icon } from "./ui.tsx";
 import { ledgerTaskActive } from "./uiCore.ts";
 
@@ -73,7 +73,7 @@ function StateBadge(props: { state: string; spin?: boolean }) {
       <Show when={props.spin ?? props.state === "running"}>
         <span class="spinner sm" aria-hidden="true" />
       </Show>
-      <span>{subagentStateLabel(props.state)}</span>
+      <span>{stateLabel(props.state)}</span>
     </span>
   );
 }
@@ -113,7 +113,6 @@ const residentPhaseLabel = {
   released: "已释放",
 } as const;
 
-const tierLabels: Record<string, string> = { low: "低档", med: "中档", high: "高档", xhigh: "超高档" };
 const tokenNumber = new Intl.NumberFormat("zh-CN");
 const countTokens = (value: number | null) => (value === null ? "未报告" : tokenNumber.format(value));
 const usageTokens = (row: TeamUsageTokens) =>
@@ -122,12 +121,11 @@ const costText = (usd: number | null) =>
   usd === null ? "" : ` · 已报告费用 $${usd.toLocaleString("en-US", { maximumFractionDigits: 6 })}`;
 
 function TeamUsage(props: { usage: NonNullable<TeamBoard["usage"]> }) {
-  const tierOrder = Object.keys(tierLabels);
-  const tierRank = (k: string) => {
-    const idx = tierOrder.indexOf(k);
-    return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
+  /** The known tiers in their order, then what else the server counts. */
+  const buckets = () => {
+    const [counted, known] = [Object.keys(props.usage.tiers), Object.keys(TIER_LABELS)];
+    return [...known.filter((tier) => counted.includes(tier)), ...counted.filter((tier) => !known.includes(tier))];
   };
-  const buckets = () => Object.keys(props.usage.tiers).sort((a, b) => tierRank(a) - tierRank(b));
   const Bucket = (p: { title: string; bucket: TeamUsageBucket }) => (
     <details class="team-usage-bucket">
       <summary>
@@ -158,7 +156,7 @@ function TeamUsage(props: { usage: NonNullable<TeamBoard["usage"]> }) {
       <h4>团队用量</h4>
       <p class="muted">小计只加已报告的数据，进行中的尝试按当前用量计。</p>
       <For each={buckets()} fallback={<p class="muted">暂无成员计费记录。</p>}>
-        {(tier) => <Bucket title={tierLabels[tier] ?? tier} bucket={props.usage.tiers[tier]} />}
+        {(tier) => <Bucket title={TIER_LABELS[tier as Tier] ?? tier} bucket={props.usage.tiers[tier]} />}
       </For>
       <Show when={props.usage.keeper.attempts.length} fallback={<p class="muted">缓存保活 keeper：0 次</p>}>
         <Bucket title="缓存保活 keeper" bucket={props.usage.keeper} />
@@ -187,7 +185,7 @@ export function TeamCards(props: { board?: TeamBoard; sessionId: string }) {
                 </p>
                 <p class="team-states">
                   <span class="team-tag" classList={{ "job-running": card.job_state === "running" }}>
-                    作业：{card.job_state === "succeeded" ? "完成" : subagentStateLabel(card.job_state)}
+                    作业：{stateLabel(card.job_state)}
                   </span>
                   <span class="team-tag">
                     驻留：{card.resident_phase ? residentPhaseLabel[card.resident_phase] : "未驻留"}
@@ -744,22 +742,15 @@ export function SubagentDetail(props: {
                   <For each={earlierKeys()}>
                     {(key, index) => {
                       const round = () => earlierRounds().get(key)!;
-                      const dot = () => {
-                        const s = round().terminalStatus;
-                        return s === "succeeded" ? "done" : s === undefined || s === "failed" ? "failed" : "stopped";
-                      };
+                      // A round without an end was cut off.
+                      const outcome = () => round().terminalStatus ?? "failed";
                       return (
                         <details class="fold act cs-earlier">
                           <summary>
-                            <span class={"act-dot is-" + dot()} aria-hidden="true" />
+                            <span class={"act-dot is-" + stateMark(outcome())} aria-hidden="true" />
                             <span class="k">第 {index() + 1} 轮</span>
                             <span class="s">
-                              {subagentStateLabel(
-                                round().terminalStatus === "succeeded"
-                                  ? "completed"
-                                  : (round().terminalStatus ?? "failed"),
-                              )}{" "}
-                              · {childProcessCounts(round()).count} 次工具
+                              {stateLabel(outcome())} · {childProcessCounts(round()).count} 次工具
                             </span>
                             <span class="chev" aria-hidden="true" />
                           </summary>

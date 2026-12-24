@@ -405,13 +405,6 @@ export function setUltraRoleTier(tiers: UltraDefaultTiers, role: UltraRole, tier
   return { ...tiers, [role]: tier };
 }
 
-export const TIER_LABELS: Record<Tier, { zh: string; en: string }> = {
-  low: { zh: "轻量 (low)", en: "Lightweight (low)" },
-  med: { zh: "主力 (med)", en: "Workhorse (med)" },
-  high: { zh: "旗舰 (high)", en: "Flagship (high)" },
-  xhigh: { zh: "极限 (xhigh)", en: "Extreme (xhigh)" },
-};
-
 export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeatures {
   const imageTtl =
     typeof raw.image_ttl_turns === "number" && Number.isFinite(raw.image_ttl_turns) && raw.image_ttl_turns >= 0

@@ -4,9 +4,11 @@ import { ChatImageThumbs, chatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Fold } from "./components/Fold.tsx";
 import { isFoldOpen } from "./lib/foldState.ts";
 import { formatDuration, formatElapsed } from "./lib/format/time.ts";
+import { stateLabel } from "./lib/labels.ts";
 import { Markdown } from "./Markdown.tsx";
 import { subagentEventState } from "./subagentCore.ts";
-import { formatToolDisplay, formatToolOutput, toolDisplayName, toolVerb } from "./toolOutputCore";
+import { formatToolDisplay, formatToolOutput, toolDisplayName, toolVerb } from "./toolOutputCore.ts";
+import { timelineMark } from "./toolTimeline.ts";
 import { prefetchReasonLabel } from "./turnCore.ts";
 import type { DurableEvent, SubagentItem } from "./types.ts";
 import { Icon } from "./ui.tsx";
@@ -110,16 +112,11 @@ export function toolActivity(events: DurableEvent[]) {
   return [...calls.values()];
 }
 
-const STATE_LABELS: Record<string, string> = {
-  running: "进行中",
-  completed: "完成",
-  failed: "失败",
-  skipped: "已跳过",
-  cancelled: "已取消",
-  pending: "等待中",
-  interrupted: "已中断",
+/** A tool that did not report a state yet is at work. */
+const toolStateLabel = (state: unknown) => {
+  const name = String(state ?? "running");
+  return name === "running" ? "进行中" : stateLabel(name);
 };
-const stateLabel = (state: unknown) => STATE_LABELS[String(state ?? "running")] ?? String(state ?? "running");
 
 // Only the host receipt is authoritative. Scripts may return arbitrary look-alike JSON.
 function runCodeHint(tool: Rec): string {
@@ -241,7 +238,7 @@ function prefetchStages(tool: Rec): { label: string; text: string }[] {
     const p = phases.exact ?? phases.local;
     rows.push({
       label: "精确定位",
-      text: [stateLabel(p.state), typeof p.duration_ms === "number" ? `${p.duration_ms} ms` : null]
+      text: [toolStateLabel(p.state), typeof p.duration_ms === "number" ? `${p.duration_ms} ms` : null]
         .filter(Boolean)
         .join(" · "),
     });
@@ -256,7 +253,7 @@ function prefetchStages(tool: Rec): { label: string; text: string }[] {
     rows.push({
       label: "子代理",
       text: [
-        stateLabel(p.state),
+        toolStateLabel(p.state),
         prefetchReasonLabel(p),
         typeof p.duration_ms === "number" ? `${p.duration_ms} ms` : null,
       ]
@@ -289,7 +286,7 @@ export function prefetchSummary(tool: Rec): string {
   const stage = prefetchStages(tool).at(-1);
   return stage
     ? `${tool.phase === "agent" && tool.state === "running" ? "子代理调查" : stage.label} · ${stage.text}`
-    : `精确定位 · ${stateLabel(tool.state)}`;
+    : `精确定位 · ${toolStateLabel(tool.state)}`;
 }
 
 function PrefetchBody(props: { tool: Rec }) {
@@ -492,11 +489,11 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   const detail = () => {
     if (isPrefetch()) return { state: "", label: "", rest: prefetchSummary(tool()) };
     const state = String(tool().state ?? "running");
-    if (isSubagent()) return { state, label: stateLabel(state), rest: subagentSummary(tool()) };
+    if (isSubagent()) return { state, label: toolStateLabel(state), rest: subagentSummary(tool()) };
     const hint = runCodeHint(tool());
     return {
       state,
-      label: tool().background === true && isRunning() ? "后台运行中" : (hint ? "脚本" : "") + stateLabel(state),
+      label: tool().background === true && isRunning() ? "后台运行中" : (hint ? "脚本" : "") + toolStateLabel(state),
       rest:
         [hint, isRunning() ? firstLine(tool().command_summary) : null, cleanRationale(tool().rationale)]
           .filter(Boolean)
@@ -524,19 +521,12 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   // 进行中且还没有任何结果时，展开体显示骨架占位 / A running tool with no result yet shows a skeleton.
   const awaiting = () =>
     isRunning() && tool().display == null && tool().output == null && tool().error == null && !contentRef();
-  // 行首状态点：进行中 / 待处理 / 失败 / 中止 / 完成 / Leading status dot.
-  const dotState = () =>
-    isRunning()
-      ? "running"
-      : isFailed()
-        ? "failed"
-        : isPrefetch() && final()
-          ? "done"
-          : isInteractiveTool(tool())
-            ? "attn"
-            : ["interrupted", "cancelled", "skipped"].includes(String(tool().state))
-              ? "stopped"
-              : "done";
+  /** The dot of the row; "attn" waits for the user. */
+  const dotState = () => {
+    const mark = timelineMark(tool());
+    const over = mark === "done" || mark === "stopped";
+    return over && !final() && isInteractiveTool(tool()) ? "attn" : mark;
+  };
   const hasOpenBtn = () => isSubagent() && !!openChild && !!childId();
   const hasSkipBtn = () => isPrefetch() && !final() && tool().skippable === true && !!props.onSkipPrefetch;
   const hasName = () => Boolean(agentName() && isSubagent());

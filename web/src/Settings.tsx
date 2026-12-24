@@ -23,6 +23,7 @@ import type { Automations } from "./features/automations/createAutomations.ts";
 import { SETTINGS_SECTIONS, type SettingsSection, searchSettings } from "./features/settings/settingsIndex.ts";
 import { errorText } from "./lib/errors.ts";
 import { parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
+import { TIER_LABELS } from "./lib/labels.ts";
 import { createMcpDraft } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
 import {
@@ -52,7 +53,6 @@ import {
   FEATURE_FLAGS_META,
   normalizeFeatures,
   PRESET_META,
-  TIER_LABELS,
   TIER_ORDER,
   ULTRA_ROLES,
   updateTierBinding,
@@ -389,7 +389,7 @@ export function Settings(props: SettingsProps) {
   const tierLabels = (s: "machine" | "project", tier: Tier, where: string) => {
     const current = bindingFor(s, tier),
       saved = savedBindingFor(s, tier);
-    const label = `${TIER_LABELS[tier].zh}（${where}）`;
+    const label = `${TIER_LABELS[tier]}（${where}）`;
     return [
       ...(JSON.stringify(current.primary) !== JSON.stringify(saved.primary) ? [`${label} 主模型`] : []),
       ...(JSON.stringify(current.fallback ?? null) !== JSON.stringify(saved.fallback ?? null)
@@ -420,7 +420,7 @@ export function Settings(props: SettingsProps) {
     ...dirtyTierEntries().flatMap(({ scope: s, tier }) => {
       const where = s === "machine" ? "本机" : "项目";
       const names = tierLabels(s, tier, where);
-      return names.length ? names : [`${TIER_LABELS[tier].zh}（${where}）`];
+      return names.length ? names : [`${TIER_LABELS[tier]}（${where}）`];
     }),
     ...featureLabels(),
     ...(globalWindowDirty() ? ["全局默认上下文上限"] : []),
@@ -541,7 +541,7 @@ export function Settings(props: SettingsProps) {
       const where = entry.scope === "machine" ? "本机" : "项目";
       items.push({
         key: `tier:${entry.key}`,
-        label: tierLabels(entry.scope, entry.tier, where).join("、") || `${TIER_LABELS[entry.tier].zh}（${where}）`,
+        label: tierLabels(entry.scope, entry.tier, where).join("、") || `${TIER_LABELS[entry.tier]}（${where}）`,
         run: async () => {
           await props.onSaveTier(entry.scope, entry.next, workspaceId);
           if (entry.scope === "project" && workspaceId) {

@@ -173,7 +173,7 @@ test("a fresh list keeps the rows on the page, so a focused button stays focused
   const buttons = findAll(root, (node) => node.tag === "button");
   assert.ok(buttons.includes(stop), "the button of j1");
   assert.ok(buttons.includes(logs), "the button of the daemon");
-  assert.ok(badge(root, /failed/), "the row of j2 shows its new state");
+  assert.ok(badge(root, /失败/), "the row of j2 shows its new state");
   assert.ok(badge(root, /:5174/), "the daemon row shows its new port");
   setJobs([]);
   assert.equal(findAll(root, (node) => textOf(node) === "j1").length, 0);
@@ -183,7 +183,7 @@ test("the badge of a daemon has the colour of its state", (t) => {
   const daemon = (state: string) => ({ daemon_id: state, cmd: "node server.mjs", state });
   const root = inspector(t, { jobs: [], daemons: ["running", "failed", "stopped"].map(daemon) });
   assert.deepEqual(
-    [/running/, /failed/, /stopped/].map((state) => badge(root, state).props.class.trim()),
+    [/运行中/, /失败/, /已停止/].map((state) => badge(root, state).props.class.trim()),
     ["micro-badge ok", "micro-badge warn", "micro-badge"],
   );
 });

@@ -1,4 +1,5 @@
-export type TimelineMark = "running" | "failed" | "stopped" | "done";
+import { type StateMark, stateMark } from "./lib/labels.ts";
+
 export interface TimelineToolLike {
   state?: unknown;
   final?: unknown;
@@ -6,14 +7,9 @@ export interface TimelineToolLike {
   started_at_ms?: unknown;
 }
 
-/** 一步工具的状态点，与工具行首的圆点同义 / Mark for one step, same meaning as the row's leading dot. */
-export function timelineMark(tool: TimelineToolLike): TimelineMark {
-  const state = String(tool.state ?? "running");
-  if (tool.final) return "done";
-  if (state === "running") return "running";
-  if (state === "failed") return "failed";
-  return state === "interrupted" || state === "cancelled" || state === "skipped" ? "stopped" : "done";
-}
+/** A prefetch that came to a decision is done, whatever its last state says. */
+export const timelineMark = (tool: TimelineToolLike): StateMark =>
+  tool.final ? "done" : stateMark(String(tool.state ?? "running"));
 
 /**
  * 一组工具的紧凑时间线：每步一个点（最多 max 个，多出的记数）和合计耗时，折叠时一眼看出进度和失败 /
@@ -23,7 +19,7 @@ export function groupTimeline(
   tools: readonly TimelineToolLike[],
   now: number,
   max = 12,
-): { marks: TimelineMark[]; more: number; totalMs: number } {
+): { marks: StateMark[]; more: number; totalMs: number } {
   let totalMs = 0;
   for (const tool of tools) {
     const mark = timelineMark(tool);

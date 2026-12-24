@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createComponent, renderToString } from "solid-js/web";
+import { stateLabel } from "../src/lib/labels.ts";
 import {
   applyChildMessageContent,
   applyChildToolContent,
@@ -9,7 +10,6 @@ import {
   mergeChildEvents,
   mergeSubagentItems,
   restartChildPollOnDispatch,
-  subagentStateLabel,
 } from "../src/subagentCore.ts";
 import { turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
@@ -313,7 +313,7 @@ test("mergeSubagentItems merges earlier server items with live events and marks 
 
   const idleMerged = mergeSubagentItems(serverItems, liveEvents, true);
   assert.equal(idleMerged[0].state, "interrupted");
-  assert.equal(subagentStateLabel(idleMerged[0].state), "已中断");
+  assert.equal(stateLabel(idleMerged[0].state), "已中断");
 });
 
 test("buildChildSessionView and mergeChildEvents support incremental live streaming and terminal state", () => {

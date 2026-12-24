@@ -97,16 +97,6 @@ function getSubagentEventsIndex(events: readonly DurableEvent[]): {
   return { cards: st.cards, startedAtByCall: st.startedAtByCall };
 }
 
-const STATE_LABELS: Record<string, string> = {
-  running: "运行中",
-  completed: "完成",
-  failed: "失败",
-  cancelled: "已取消",
-  interrupted: "已中断",
-  paused: "被中断（未完成）",
-  pending_delivery: "结果待送达",
-};
-
 /** 列表和详情显示的状态：完成但结果还没送进主会话时单列一档 / Display state; a finished child whose result is still queued gets its own state. */
 export function subagentDisplayState(
   item: { state: string; result_pending?: boolean } | undefined,
@@ -129,10 +119,6 @@ export function subagentFailureText(
 
 /** 没有“现在送达”接口时按钮给的说明 / What the deliver button says while no delivery RPC exists. */
 export const DELIVER_AFTER_TURN_HINT = "结果会在主会话结束当前回合后送达；想马上用到，可以停止或结束当前回合。";
-
-export function subagentStateLabel(state: string | undefined): string {
-  return STATE_LABELS[state ?? "running"] ?? (state || "运行中");
-}
 
 export function formatSubagentDuration(
   item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">,
