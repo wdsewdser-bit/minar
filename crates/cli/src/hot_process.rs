@@ -1,6 +1,7 @@
 //! The keeper owns OS process trees and raw log bytes, never daemon or browser sessions.
-use harness_process::keeper::{
-    KeeperProcesses, OutputChunk, OutputStream, ProcessOutput, ProcessStatus, ShellBackground, SpawnProcess,
+use harness_process::{
+    browser,
+    keeper::{KeeperProcesses, OutputChunk, OutputStream, ProcessOutput, ProcessStatus, ShellBackground, SpawnProcess},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -332,19 +333,13 @@ impl ProcessBroker {
     }
 
     fn endpoint(tree: &mut Tree, profile: &Path) -> io::Result<String> {
-        let path = profile.join("DevToolsActivePort");
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             if !tree.status()?.running {
                 return Err(io::Error::other("browser exited before writing DevToolsActivePort"));
             }
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                let mut lines = text.lines();
-                if let (Some(port), Some(path)) = (lines.next().and_then(|s| s.parse::<u16>().ok()), lines.next()) {
-                    if port != 0 && path.starts_with("/devtools/browser/") {
-                        return Ok(format!("ws://127.0.0.1:{port}{path}"));
-                    }
-                }
+            if let Some(endpoint) = browser::endpoint(profile) {
+                return Ok(endpoint);
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "browser did not write DevToolsActivePort"));
@@ -381,6 +376,10 @@ impl KeeperProcesses for ProcessBroker {
             }
             ProcessOutput::Browser { profile } => (Some(profile), None),
         };
+        // Outside the lock below, so that the output of other processes can still be read.
+        if let Some(profile) = browser_profile.as_ref().filter(|_| !self.status(&spec.id).is_ok_and(|s| s.running)) {
+            browser::wait_until_free(profile, Duration::from_secs(2));
+        }
         let handle = {
             let mut processes = self.0.lock().unwrap();
             if let Some(current) = processes.get(&spec.id) {
@@ -393,13 +392,7 @@ impl KeeperProcesses for ProcessBroker {
                     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 }
                 Some(profile) => {
-                    std::fs::create_dir_all(profile)?;
-                    match std::fs::remove_file(profile.join("DevToolsActivePort")) {
-                        Ok(()) => (),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                        Err(e) => return Err(e),
-                    }
-                    cmd.stdout(Stdio::null()).stderr(std::fs::File::create(profile.join("browser-stderr.log"))?);
+                    cmd.stdout(Stdio::null()).stderr(browser::prepare(profile)?);
                 }
             }
             let handle =
