@@ -22,6 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::private_file;
+
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const BROWSER_URL_WAIT: Duration = Duration::from_millis(1800);
 const MANUAL_URL_WAIT: Duration = Duration::from_secs(6);
@@ -119,6 +121,10 @@ pub struct AgyAccountRecord {
 }
 
 impl AgyAccountRecord {
+    fn selected(&self) -> SelectedAgyAccount {
+        SelectedAgyAccount { key: self.key.clone(), slot: self.slot.clone(), email: self.email.clone() }
+    }
+
     pub fn active_cooldown(&self, now: i64) -> Option<&AgyCooldown> {
         self.cooldown.as_ref().filter(|c| c.until > now)
     }
@@ -155,6 +161,26 @@ impl AgyAccountIndex {
             return Some(active);
         }
         Some(find_next_eligible_index(&self.accounts, active, now).unwrap_or(active))
+    }
+
+    /// Makes the next account that can serve requests the active one.
+    fn rotate_from(&mut self, failed: usize, now: i64) -> Option<SelectedAgyAccount> {
+        if !self.auto_rotate {
+            return None;
+        }
+        let next = find_next_eligible_index(&self.accounts, failed, now)?;
+        let selected = self.accounts[next].selected();
+        self.active = Some(selected.key.clone());
+        Some(selected)
+    }
+
+    /// Why no request can run: `account` is out of service, or every one is when they rotate.
+    fn unavailable(&self, account: usize, now: i64) -> ProviderError {
+        if self.auto_rotate {
+            all_accounts_unavailable_error(&self.accounts, now)
+        } else {
+            single_account_unavailable_error(&self.accounts[account], now)
+        }
     }
 }
 
@@ -232,6 +258,8 @@ pub struct AgyAccountSession {
     loaded: AtomicBool,
     next_login_id: AtomicU64,
     state: Mutex<InnerState>,
+    /// Held while the index is written.
+    saving: Mutex<()>,
 }
 
 impl Default for AgyAccountSession {
@@ -248,6 +276,7 @@ impl AgyAccountSession {
             loaded: AtomicBool::new(false),
             next_login_id: AtomicU64::new(1),
             state: Mutex::new(InnerState::default()),
+            saving: Mutex::new(()),
         }
     }
 
@@ -326,16 +355,19 @@ impl AgyAccountSession {
         Ok(())
     }
 
-    fn save_index(&self, index: &AgyAccountIndex) -> Result<(), AgyAccountError> {
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
-        let payload = serde_json::to_vec_pretty(index)
+    /// Writes the index as it is once the previous write is done, so that an older one never replaces a newer one.
+    fn save(&self) -> Result<(), AgyAccountError> {
+        let _saving = self.saving.lock().unwrap();
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        let payload = serde_json::to_vec_pretty(&self.state.lock().unwrap().index)
             .map_err(|e| AgyAccountError::Storage(format!("serializing index: {e}")))?;
         let tmp = self.root.join(format!("index.json.tmp.{}.{}", std::process::id(), random_hex(4)));
-        fs::write(&tmp, &payload).map_err(|e| AgyAccountError::Storage(format!("writing index tmp: {e}")))?;
+        private_file::write(&tmp, &payload).map_err(|e| AgyAccountError::Storage(format!("writing index tmp: {e}")))?;
         let dest = self.index_path();
         if let Err(err) = fs::rename(&tmp, &dest) {
             // Windows fallback if rename hits a transient lock.
-            if fs::write(&dest, &payload).is_ok() {
+            if private_file::write(&dest, &payload).is_ok() {
                 let _ = fs::remove_file(&tmp);
             } else {
                 let _ = fs::remove_file(&tmp);
@@ -343,6 +375,13 @@ impl AgyAccountSession {
             }
         }
         Ok(())
+    }
+
+    /// Saves what a request found out. The request goes on when that fails.
+    fn save_quietly(&self) {
+        if let Err(error) = self.save() {
+            eprintln!("[agy-accounts] the state of an account is not saved: {error}");
+        }
     }
 
     pub fn has_accounts(&self) -> bool {
@@ -357,10 +396,7 @@ impl AgyAccountSession {
     pub fn current_account(&self) -> Result<Option<SelectedAgyAccount>, AgyAccountError> {
         self.ensure_loaded()?;
         let guard = self.state.lock().unwrap();
-        Ok(guard.index.current(now_ms()).map(|i| {
-            let acc = &guard.index.accounts[i];
-            SelectedAgyAccount { key: acc.key.clone(), slot: acc.slot.clone(), email: acc.email.clone() }
-        }))
+        Ok(guard.index.current(now_ms()).map(|current| guard.index.accounts[current].selected()))
     }
 
     /// Whether another account takes over once the current one runs out.
@@ -439,46 +475,21 @@ impl AgyAccountSession {
 
     pub fn select_account_at(&self, now: i64) -> Result<Option<SelectedAgyAccount>, ProviderError> {
         self.ensure_loaded().map_err(|e| ProviderError::Transport { message: e.to_string(), retryable: true })?;
-        let (result, to_save) = {
-            let mut guard = self.state.lock().unwrap();
-            if guard.index.accounts.is_empty() {
-                return Ok(None);
+        let (selected, changed) = {
+            let index = &mut self.state.lock().unwrap().index;
+            let Some(current) = index.current(now) else { return Ok(None) };
+            if !index.accounts[current].eligible(now) {
+                return Err(index.unavailable(current, now));
             }
-            let active_idx = guard
-                .index
-                .active
-                .as_deref()
-                .and_then(|k| guard.index.accounts.iter().position(|a| a.key == k))
-                .unwrap_or(0);
-
-            if guard.index.accounts[active_idx].eligible(now) {
-                let selected = {
-                    let acc = &guard.index.accounts[active_idx];
-                    SelectedAgyAccount { key: acc.key.clone(), slot: acc.slot.clone(), email: acc.email.clone() }
-                };
-                let changed = guard.index.active.as_deref() != Some(selected.key.as_str());
-                if changed {
-                    guard.index.active = Some(selected.key.clone());
-                }
-                (Ok(Some(selected)), changed.then(|| guard.index.clone()))
-            } else if !guard.index.auto_rotate {
-                let acc = &guard.index.accounts[active_idx];
-                (Err(single_account_unavailable_error(acc, now)), None)
-            } else if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, active_idx, now) {
-                let selected = {
-                    let acc = &guard.index.accounts[next_idx];
-                    SelectedAgyAccount { key: acc.key.clone(), slot: acc.slot.clone(), email: acc.email.clone() }
-                };
-                guard.index.active = Some(selected.key.clone());
-                (Ok(Some(selected)), Some(guard.index.clone()))
-            } else {
-                (Err(all_accounts_unavailable_error(&guard.index.accounts, now)), None)
-            }
+            let selected = index.accounts[current].selected();
+            let before = index.active.replace(selected.key.clone());
+            let changed = before.as_ref() != Some(&selected.key);
+            (selected, changed)
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
+        if changed {
+            self.save_quietly();
         }
-        result
+        Ok(Some(selected))
     }
 
     pub fn record_success(&self, key: &str) {
@@ -487,7 +498,7 @@ impl AgyAccountSession {
 
     pub fn record_success_at(&self, key: &str, now: i64) {
         let _ = self.ensure_loaded();
-        let to_save = {
+        let should_persist = {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
                 return;
@@ -501,13 +512,11 @@ impl AgyAccountSession {
                 state_cleared || now.saturating_sub(guard.last_persisted_used_ms) >= LAST_USED_PERSIST_INTERVAL_MS;
             if should_persist {
                 guard.last_persisted_used_ms = now;
-                Some(guard.index.clone())
-            } else {
-                None
             }
+            should_persist
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
+        if should_persist {
+            self.save_quietly();
         }
     }
 
@@ -523,41 +532,24 @@ impl AgyAccountSession {
         now: i64,
     ) -> AgyRotateOutcome {
         let _ = self.ensure_loaded();
-        let (outcome, to_save) = {
-            let mut guard = self.state.lock().unwrap();
-            let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
+        let outcome = {
+            let index = &mut self.state.lock().unwrap().index;
+            let Some(failed) = index.accounts.iter().position(|a| a.key == failed_key) else {
                 return AgyRotateOutcome::NoAlternate(ProviderError::RateLimited {
                     message: message.to_owned(),
                     retry_after_ms: reset_at_ms.and_then(|at| at.checked_sub(now)).filter(|d| *d > 0).map(|d| d as u64),
                 });
             };
+            let account = &mut index.accounts[failed];
             let valid_reset = reset_at_ms.filter(|at| *at > now);
-            let cd = AgyCooldown::from_reset(now, valid_reset, guard.index.accounts[idx].cooldown.as_ref());
-            guard.index.accounts[idx].cooldown = Some(cd.clone());
-            guard.index.accounts[idx].last_error = Some(truncate_error(message));
-
-            if guard.index.auto_rotate {
-                if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, idx, now) {
-                    let selected = {
-                        let next = &guard.index.accounts[next_idx];
-                        SelectedAgyAccount { key: next.key.clone(), slot: next.slot.clone(), email: next.email.clone() }
-                    };
-                    guard.index.active = Some(selected.key.clone());
-                    (AgyRotateOutcome::Rotated(selected), Some(guard.index.clone()))
-                } else {
-                    (
-                        AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&guard.index.accounts, now)),
-                        Some(guard.index.clone()),
-                    )
-                }
-            } else {
-                let err = single_account_unavailable_error(&guard.index.accounts[idx], now);
-                (AgyRotateOutcome::NoAlternate(err), Some(guard.index.clone()))
+            account.cooldown = Some(AgyCooldown::from_reset(now, valid_reset, account.cooldown.as_ref()));
+            account.last_error = Some(truncate_error(message));
+            match index.rotate_from(failed, now) {
+                Some(next) => AgyRotateOutcome::Rotated(next),
+                None => AgyRotateOutcome::NoAlternate(index.unavailable(failed, now)),
             }
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
-        }
+        self.save_quietly();
         outcome
     }
 
@@ -567,57 +559,37 @@ impl AgyAccountSession {
 
     pub fn handle_auth_failure_at(&self, failed_key: &str, message: &str, now: i64) -> AgyRotateOutcome {
         let _ = self.ensure_loaded();
-        let (outcome, to_save) = {
-            let mut guard = self.state.lock().unwrap();
-            let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
+        let outcome = {
+            let index = &mut self.state.lock().unwrap().index;
+            let Some(failed) = index.accounts.iter().position(|a| a.key == failed_key) else {
                 return AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() });
             };
             let temporary = is_temporary_denial(message);
-            guard.index.accounts[idx].needs_login = !temporary;
-            guard.index.accounts[idx].last_error = Some(truncate_error(message));
-
-            if guard.index.auto_rotate {
-                if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, idx, now) {
+            index.accounts[failed].needs_login = !temporary;
+            index.accounts[failed].last_error = Some(truncate_error(message));
+            match index.rotate_from(failed, now) {
+                Some(next) => {
                     if temporary {
                         // Only while another account takes over: with none left, this one still
                         // serves the requests it does have access to.
-                        let previous = guard.index.accounts[idx].cooldown.as_ref();
-                        let cooldown = AgyCooldown::from_reset(now, None, previous);
-                        guard.index.accounts[idx].cooldown = Some(cooldown);
+                        let account = &mut index.accounts[failed];
+                        account.cooldown = Some(AgyCooldown::from_reset(now, None, account.cooldown.as_ref()));
                     }
-                    let selected = {
-                        let next = &guard.index.accounts[next_idx];
-                        SelectedAgyAccount { key: next.key.clone(), slot: next.slot.clone(), email: next.email.clone() }
-                    };
-                    guard.index.active = Some(selected.key.clone());
-                    (AgyRotateOutcome::Rotated(selected), Some(guard.index.clone()))
-                } else if temporary {
-                    (
-                        AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() }),
-                        Some(guard.index.clone()),
-                    )
-                } else {
-                    (
-                        AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&guard.index.accounts, now)),
-                        Some(guard.index.clone()),
-                    )
+                    AgyRotateOutcome::Rotated(next)
                 }
-            } else {
-                (
-                    AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() }),
-                    Some(guard.index.clone()),
-                )
+                None if index.auto_rotate && !temporary => {
+                    AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&index.accounts, now))
+                }
+                None => AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() }),
             }
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
-        }
+        self.save_quietly();
         outcome
     }
 
     pub fn switch_account(&self, key: &str) -> Result<Value, AgyAccountError> {
         self.ensure_loaded()?;
-        let index = {
+        {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
                 return Err(AgyAccountError::AccountNotFound);
@@ -628,15 +600,14 @@ impl AgyAccountSession {
             acc.cooldown = None;
             acc.last_error = None;
             guard.index.active = Some(key.to_owned());
-            guard.index.clone()
-        };
-        self.save_index(&index)?;
+        }
+        self.save()?;
         Ok(self.status())
     }
 
     pub fn delete_account(&self, key: &str) -> Result<Value, AgyAccountError> {
         self.ensure_loaded()?;
-        let (slot_dir, index) = {
+        let slot_dir = {
             let mut guard = self.state.lock().unwrap();
             let Some(pos) = guard.index.accounts.iter().position(|a| a.key == key) else {
                 return Err(AgyAccountError::AccountNotFound);
@@ -645,21 +616,17 @@ impl AgyAccountSession {
             if guard.index.active.as_deref() == Some(key) {
                 guard.index.active = guard.index.accounts.first().map(|a| a.key.clone());
             }
-            (self.root.join(&removed.slot), guard.index.clone())
+            self.root.join(&removed.slot)
         };
-        self.save_index(&index)?;
+        self.save()?;
         let _ = fs::remove_dir_all(&slot_dir);
         Ok(self.status())
     }
 
     pub fn set_auto_rotate(&self, enabled: bool) -> Result<Value, AgyAccountError> {
         self.ensure_loaded()?;
-        let index = {
-            let mut guard = self.state.lock().unwrap();
-            guard.index.auto_rotate = enabled;
-            guard.index.clone()
-        };
-        self.save_index(&index)?;
+        self.state.lock().unwrap().index.auto_rotate = enabled;
+        self.save()?;
         Ok(self.status())
     }
 
@@ -696,10 +663,12 @@ impl AgyAccountSession {
         let _ = self.ensure_loaded();
         let parsed = parse_imported_credentials(raw_json)?;
 
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
         let staging_dir = self.root.join(format!("_staging-{}", random_hex(8)));
         let cli_dir = staging_dir.join("antigravity-cli");
-        fs::create_dir_all(&cli_dir).map_err(|e| AgyAccountError::Storage(format!("creating staging cli dir: {e}")))?;
+        private_file::create_dir_all(&cli_dir)
+            .map_err(|e| AgyAccountError::Storage(format!("creating staging cli dir: {e}")))?;
 
         let write_res = write_imported_credentials_to_cli_dir(&cli_dir, &parsed);
         if let Err(err) = write_res {
@@ -819,11 +788,13 @@ impl AgyAccountSession {
 
     async fn begin_login(self: &Arc<Self>, kind: LoginKind) -> Result<Value, AgyAccountError> {
         let _ = self.ensure_loaded();
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
 
         let login_id = self.next_login_id.fetch_add(1, Ordering::Relaxed);
         let staging_dir = self.root.join(format!("_staging-{}", random_hex(8)));
-        fs::create_dir_all(&staging_dir).map_err(|e| AgyAccountError::Storage(format!("creating staging dir: {e}")))?;
+        private_file::create_dir_all(&staging_dir)
+            .map_err(|e| AgyAccountError::Storage(format!("creating staging dir: {e}")))?;
 
         let mut command = self.login_command(&staging_dir);
         command.stdin(Stdio::piped());
@@ -1065,7 +1036,7 @@ impl AgyAccountSession {
             (key, slot)
         };
 
-        let index = {
+        {
             let mut guard = self.state.lock().unwrap();
             if let Some(existing) = guard.index.accounts.iter_mut().find(|a| a.key == key) {
                 if normalized_email.is_some() {
@@ -1093,11 +1064,8 @@ impl AgyAccountSession {
                 }
             }
             guard.login_state = "complete".to_owned();
-            guard.index.clone()
-        };
-
-        self.save_index(&index)?;
-        Ok(())
+        }
+        self.save()
     }
 }
 
@@ -1207,12 +1175,12 @@ fn write_imported_credentials_to_cli_dir(cli_dir: &Path, cred: &ImportedAgyCrede
         .map_err(|e| AgyAccountError::Storage(format!("serializing imported credential: {e}")))?;
 
     if cred.unified {
-        fs::write(cli_dir.join("antigravity-oauth-token-unified"), bytes)
+        private_file::write(&cli_dir.join("antigravity-oauth-token-unified"), &bytes)
             .map_err(|e| AgyAccountError::Storage(format!("writing unified token: {e}")))?;
-        fs::write(cli_dir.join("antigravity-oauth-token-unified-session"), [])
+        private_file::write(&cli_dir.join("antigravity-oauth-token-unified-session"), &[])
             .map_err(|e| AgyAccountError::Storage(format!("writing unified session marker: {e}")))?;
     } else {
-        fs::write(cli_dir.join("antigravity-oauth-token"), bytes)
+        private_file::write(&cli_dir.join("antigravity-oauth-token"), &bytes)
             .map_err(|e| AgyAccountError::Storage(format!("writing oauth token: {e}")))?;
     }
     Ok(())
@@ -1304,7 +1272,7 @@ fn move_dir_with_fallback(src: &Path, dst: &Path) -> Result<(), AgyAccountError>
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
+    private_file::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -1749,6 +1717,24 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn requests_that_end_together_leave_the_newest_state_on_disk() {
+        let (root, session, key_a, key_b) = two_accounts("save-order");
+        for round in 0..50 {
+            std::thread::scope(|scope| {
+                for key in [&key_a, &key_b] {
+                    let session = &session;
+                    scope.spawn(move || {
+                        session.handle_rate_limit_at(key, Some(1_000_000 + round), "HTTP 429", 20_000);
+                    });
+                }
+            });
+            let saved: Value = serde_json::from_slice(&fs::read(root.join("index.json")).unwrap()).unwrap();
+            assert_eq!(saved, json!(session.state.lock().unwrap().index), "round {round}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// What the provider hands over after an upstream rejection with this status and reason.
     fn rejection(status: u16, google_status: &str, reason: &str) -> String {
         let body = json!({"error": {"code": status, "status": google_status, "message": "no access",
@@ -2077,5 +2063,12 @@ process.stdout.write('Signed in as ' + data.id_token_email + ' (Google OAuth).\\
         let raw_tok =
             fs::read_to_string(root.join(&slot1).join("antigravity-cli").join("antigravity-oauth-token")).unwrap();
         assert!(raw_tok.contains("1//0good2"));
+
+        #[cfg(unix)]
+        for path in ["index.json", &slot1, &format!("{slot1}/antigravity-cli/antigravity-oauth-token")] {
+            use std::os::unix::fs::PermissionsExt;
+            let rights = fs::metadata(root.join(path)).unwrap().permissions().mode();
+            assert_eq!(rights & 0o077, 0, "{path} is open to others: {rights:o}");
+        }
     }
 }
