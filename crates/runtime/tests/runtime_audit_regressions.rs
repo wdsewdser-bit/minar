@@ -1,6 +1,8 @@
 //! Targeted regression tests for runtime & context audit fixes, repaired features,
 //! and performance/concurrency optimizations.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -34,6 +36,8 @@ use harness_types::*;
 use serde_json::{json, Value};
 use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 
 fn init_test_store(root: &std::path::Path, ws: &std::path::Path, sid: &SessionId, wid: &WorkspaceId) -> Arc<Store> {
     let store = Arc::new(Store::open(StoreConfig::new(root.join("store"))).unwrap());
@@ -290,7 +294,7 @@ async fn handoff_retains_active_job_notification_and_closes_parallel_tool_pairs_
     tools.push_result(ToolExecResult::ok_readonly("contents of a.rs"));
     tools.push_result(ToolExecResult::ok_readonly("contents of b.rs"));
 
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId::new("sess-handoff-job"),
         HarnessFeatures::default(),
         router_config("sess-handoff-job", Tier::Med),
@@ -529,7 +533,7 @@ async fn idle_cache_deadline_does_not_spin_after_terminal_reasons() {
         let backend = Arc::new(KeepaliveMock::new(max_idle, enabled, min_prefix));
         backend.fake.push_scripts([FakeStepScript::text_with_cache_read("ok", cache_read)]);
         let actor = SessionActorHandle::spawn(
-            SessionActorConfig::new(
+            stored_config(
                 SessionId::new(format!("spin-{label}")),
                 HarnessFeatures::ultra_saver(),
                 router_config(&format!("spin-{label}"), Tier::Low),
@@ -572,7 +576,7 @@ async fn failed_provider_step_preserves_existing_live_cache_baseline() {
         })]),
     ]);
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(
+        stored_config(
             SessionId::new("preserve-429"),
             HarnessFeatures::ultra_saver(),
             router_config("preserve-429", Tier::Low),
@@ -655,7 +659,7 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
             FakeStepScript::text("second run handled queued input"),
         ]);
         let tools = Arc::new(SeqBarrierTools { started: started.clone(), release: release.clone() });
-        let cfg = SessionActorConfig::new(
+        let cfg = stored_config(
             SessionId::new(format!("join-{case_name}")),
             HarnessFeatures::default(),
             router_config(&format!("join-{case_name}"), Tier::Low),
@@ -902,7 +906,7 @@ async fn parallel_readonly_tool_batch_runs_concurrently_preserves_order_and_resp
         write_finished: Arc::new(AtomicBool::new(false)),
         post_write_saw_write_done: Arc::new(AtomicBool::new(false)),
     });
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId::new("parallel-ro"),
         HarnessFeatures::default(),
         router_config("parallel-ro", Tier::Low),
@@ -1112,11 +1116,7 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
         fail.slump_signal = Some(SlumpSignal::BashNonZeroExit { exit_code: 1 });
         tools.push_result(fail);
     }
-    let cfg = SessionActorConfig::new(
-        SessionId::new("slump-subagent"),
-        sub_features,
-        router_config("slump-subagent", Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("slump-subagent"), sub_features, router_config("slump-subagent", Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
     let outcome = actor.submit_turn(TurnRequest::new("run tests")).await.unwrap();
     assert_eq!(outcome.slump_escalations.len(), 1);
@@ -1150,12 +1150,8 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
         fail.slump_signal = Some(SlumpSignal::BashNonZeroExit { exit_code: 1 });
         tools2.push_result(fail);
     }
-    let cfg2 = SessionActorConfig::new(
-        SessionId::new("slump-shadow"),
-        borrow_features,
-        router_config("slump-shadow", Tier::Low),
-    )
-    .with_estimated_window_tokens(50_000);
+    let cfg2 = stored_config(SessionId::new("slump-shadow"), borrow_features, router_config("slump-shadow", Tier::Low))
+        .with_estimated_window_tokens(50_000);
     let actor2 = SessionActorHandle::spawn(cfg2, backend2.clone(), tools2).unwrap();
     actor2.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
     let t2 = actor2.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
@@ -1361,14 +1357,14 @@ async fn revert_emits_file_change_restored_for_every_change_id() {
 }
 
 #[tokio::test]
-async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
+async fn a_context_revert_stops_the_cache_keeper_and_shows_it_at_once() {
     let clock = Arc::new(ManualClock::new(100_000));
     let backend = Arc::new(KeepaliveMock::new(3, true, 1000));
     backend.fake.push_scripts([
         FakeStepScript::text_with_cache_read("r1", 8000),
         FakeStepScript::text_with_cache_read("r2", 8000),
     ]);
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId::new("mem-revert-cache"),
         HarnessFeatures::ultra_saver(),
         router_config("mem-revert-cache", Tier::Low),
@@ -1381,7 +1377,6 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
     actor.submit_turn(TurnRequest::new("second")).await.unwrap();
     assert!(backend.persisted.lock().unwrap().is_some());
 
-    // In-memory revert must invalidate cache_keeper and persisted cache!
     let after_first_turn = actor.context_snapshot().await.unwrap().checkpoints[0].checkpoint_id.clone();
     actor
         .revert(ActorRevertRequest {
@@ -1393,11 +1388,11 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
         })
         .await
         .unwrap();
-    assert!(backend.persisted.lock().unwrap().is_none(), "in-memory revert must invalidate persisted cache");
+    assert!(backend.persisted.lock().unwrap().is_none(), "a revert must drop the stored cache baseline");
     assert_eq!(
         backend.status.lock().unwrap()["reason"],
         "context_changed",
-        "in-memory revert must pause cache_keeper with context_changed"
+        "the published status must change with the revert, not with the next turn"
     );
     actor.shutdown().await.unwrap();
 }
@@ -1468,12 +1463,8 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     features.image_ttl_turns = 2;
     let mut ctx_cfg = ContextAssemblyConfig::default().with_auto_handoff_on_force(false);
     ctx_cfg.image_ttl_turns = 2;
-    let cfg = SessionActorConfig::new(
-        SessionId::new("kv-prefix-immut"),
-        features,
-        router_config("kv-prefix-immut", Tier::Med),
-    )
-    .with_context_config(ctx_cfg);
+    let cfg = stored_config(SessionId::new("kv-prefix-immut"), features, router_config("kv-prefix-immut", Tier::Med))
+        .with_context_config(ctx_cfg);
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
 
     // Turn 1 includes a historical user image attachment.
@@ -1492,7 +1483,7 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     actor
         .record_note(LedgerNoteEntry {
             id: "note-1".into(),
-            kind: "fact".into(),
+            kind: "decision".into(),
             task_key: None,
             status: None,
             content: "mid-epoch ledger note".into(),
@@ -1558,9 +1549,11 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
             prev.len()
         );
         for idx in 0..prev.len() {
+            // The store numbers a message when its turn is committed; no adapter sends that number.
+            let sent = |message: &Message| serde_json::to_vec(&Message { seq: 0, ..message.clone() }).unwrap();
             assert_eq!(
-                serde_json::to_vec(&curr[idx]).unwrap(),
-                serde_json::to_vec(&prev[idx]).unwrap(),
+                sent(&curr[idx]),
+                sent(&prev[idx]),
                 "step {step} mutated earlier active-window message[{idx}] (KV-cache prefix bust!)"
             );
         }
@@ -1657,7 +1650,7 @@ async fn configurable_handoff_thresholds_override_model_context_and_reset_withou
     let backend = Arc::new(FakeBackend::default());
     backend.push_scripts([FakeStepScript::text("t1"), FakeStepScript::text("t2")]);
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(
+        stored_config(
             SessionId::new("cfg-thresholds-prefix"),
             HarnessFeatures::ultra_saver(),
             router_config("cfg-thresholds-prefix", Tier::Med),

@@ -23,7 +23,7 @@ pub(crate) enum DispatchState {
 /// provider request. An ambiguous attempt is never automatically sent again.
 pub struct StepDispatch {
     pub(crate) state: Mutex<DispatchState>,
-    pub(crate) store: Option<Arc<Store>>,
+    pub(crate) store: Arc<Store>,
     pub(crate) session: SessionId,
     pub(crate) run: RunId,
     pub(crate) step: StepId,
@@ -34,40 +34,16 @@ pub struct StepDispatch {
 
 impl StepDispatch {
     fn persist(&self, phase: DispatchPhase) -> Result<Committed, StoreError> {
-        if let Some(store) = &self.store {
-            return crate::rewind::persist_input_dispatch(
-                store,
-                self.session.clone(),
-                self.run.clone(),
-                if phase == DispatchPhase::Uncertain { Vec::new() } else { self.segment.clone() },
-                self.records.clone(),
-                self.step.clone(),
-                phase,
-                if phase == DispatchPhase::Commit { self.extracted_notes.clone() } else { Vec::new() },
-            );
-        }
-        let events = self
-            .records
-            .iter()
-            .map(|(input_id, message_id)| match phase {
-                DispatchPhase::Claim => unreachable!("an in-memory attempt has no claim event"),
-                DispatchPhase::Commit => PersistentEvent::InputDelivered {
-                    input_id: input_id.clone(),
-                    run_id: self.run.clone(),
-                    effective_at: harness_types::events::EffectiveAt::NextStep,
-                    message_id: Some(message_id.clone()),
-                    step_id: Some(self.step.clone()),
-                    backend_ack_ref: None,
-                },
-                DispatchPhase::Uncertain => PersistentEvent::InputUncertain {
-                    input_id: input_id.clone(),
-                    run_id: self.run.clone(),
-                    step_id: self.step.clone(),
-                },
-            })
-            .collect();
-        let notes = if phase == DispatchPhase::Commit { self.extracted_notes.clone() } else { Vec::new() };
-        Ok((self.segment.clone(), events, 0, notes))
+        crate::rewind::persist_input_dispatch(
+            &self.store,
+            self.session.clone(),
+            self.run.clone(),
+            if phase == DispatchPhase::Uncertain { Vec::new() } else { self.segment.clone() },
+            self.records.clone(),
+            self.step.clone(),
+            phase,
+            if phase == DispatchPhase::Commit { self.extracted_notes.clone() } else { Vec::new() },
+        )
     }
 
     pub fn begin(&self) -> Result<(), ProviderError> {
@@ -75,9 +51,7 @@ impl StepDispatch {
         if !matches!(*state, DispatchState::Prepared) {
             return Err(ProviderError::Protocol { message: "duplicate input dispatch".into() });
         }
-        if self.store.is_some() {
-            self.persist(DispatchPhase::Claim).map_err(persist_error)?;
-        }
+        self.persist(DispatchPhase::Claim).map_err(persist_error)?;
         *state = DispatchState::Dispatching;
         Ok(())
     }

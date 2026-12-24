@@ -1,6 +1,8 @@
 //! harness-runtime 契约测试（W05）。
 //! Contract test suite for harness-runtime (W05).
 
+mod support;
+
 #[path = "cases/tool_images.rs"]
 mod tool_image_cases;
 
@@ -25,6 +27,8 @@ use harness_types::{
 };
 use serde_json::json;
 use tokio::sync::Notify;
+
+use support::stored_config;
 
 fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
     let agy = ProviderId("agy".to_string());
@@ -117,8 +121,7 @@ fn spawn_actor<T: harness_runtime::ToolRunner>(
     backend: Arc<FakeBackend>,
     tools: Arc<T>,
 ) -> SessionActorHandle {
-    let mut cfg =
-        SessionActorConfig::new(SessionId("sess-test".to_string()), features, test_router_config(baseline_tier));
+    let mut cfg = stored_config(SessionId("sess-test".to_string()), features, test_router_config(baseline_tier));
     cfg.auto_retry_safety_block = true;
     SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
 }
@@ -152,15 +155,14 @@ fn consult_selector() -> ModelSelector {
 }
 
 async fn consult_fixture(backend: Arc<ConsultBackend>, store: Option<Arc<harness_store::Store>>) -> SessionActorHandle {
-    let mut cfg = SessionActorConfig::new(
-        SessionId("consult-test".into()),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Med),
-    )
-    .with_context_config(
-        ContextAssemblyConfig::new("main system prefix").with_model_window(200_000).with_auto_handoff_on_force(false),
-    )
-    .with_estimated_window_tokens(12_000);
+    let mut cfg =
+        stored_config(SessionId("consult-test".into()), HarnessFeatures::default(), test_router_config(Tier::Med))
+            .with_context_config(
+                ContextAssemblyConfig::new("main system prefix")
+                    .with_model_window(200_000)
+                    .with_auto_handoff_on_force(false),
+            )
+            .with_estimated_window_tokens(12_000);
     if let Some(store) = store {
         cfg = cfg.with_store(store);
     }
@@ -324,11 +326,8 @@ fn tool_loop_call(id: usize, input: usize) -> (CallId, String, serde_json::Value
 }
 
 fn loop_actor(backend: Arc<ConsultBackend>, tools: Arc<FakeToolRunner>) -> SessionActorHandle {
-    let mut cfg = SessionActorConfig::new(
-        SessionId("loop-test".into()),
-        HarnessFeatures::vanilla_classic(),
-        test_router_config(Tier::Med),
-    );
+    let mut cfg =
+        stored_config(SessionId("loop-test".into()), HarnessFeatures::vanilla_classic(), test_router_config(Tier::Med));
     cfg.auto_retry_safety_block = true;
     SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
 }
@@ -701,11 +700,7 @@ async fn a_stopped_tool_batch_still_reports_what_its_finished_calls_did() {
     backend.push_scripts([FakeStepScript::tool_calls(vec![call("writes"), call("hangs")])]);
     let hanging = Arc::new(Notify::new());
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(
-            SessionId::new("sess-test"),
-            HarnessFeatures::ultra_saver(),
-            test_router_config(Tier::Med),
-        ),
+        stored_config(SessionId::new("sess-test"), HarnessFeatures::ultra_saver(), test_router_config(Tier::Med)),
         backend,
         Arc::new(WriteThenHang { hanging: Arc::clone(&hanging) }),
     )
@@ -1540,9 +1535,8 @@ fn lossless_backend_with_opus_baseline() -> (Arc<FakeBackend>, SessionActorConfi
         max_output_tokens: 16_384,
     });
 
-    let cfg =
-        SessionActorConfig::new(SessionId("sess-cache-guard".to_string()), HarnessFeatures::ultra_saver(), router_cfg)
-            .with_estimated_window_tokens(12_000);
+    let cfg = stored_config(SessionId("sess-cache-guard".to_string()), HarnessFeatures::ultra_saver(), router_cfg)
+        .with_estimated_window_tokens(12_000);
     (backend, cfg)
 }
 
@@ -1848,7 +1842,7 @@ async fn cache_guard_backend_declared_false_is_not_monitored() {
     let tools = Arc::new(FakeToolRunner::new());
 
     // 小窗口（< 4k）下即使原位切换，由于后端已声明 lossless_thinking_switch = false，也不参与监控与告警。
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId("sess-declared-false".into()),
         HarnessFeatures::ultra_saver(),
         test_router_config(Tier::High),
@@ -2732,7 +2726,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         FakeStepScript::text_with_cache_read("shadow low", 100),
     ]);
     let tools2 = Arc::new(FakeToolRunner::new());
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId("sess-shadow-compact".into()),
         HarnessFeatures::default(),
         test_router_config(Tier::Low),
@@ -2883,11 +2877,7 @@ async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
         ]),
         FakeStepScript::text("new run"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("steer-unsafe"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("steer-unsafe"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("first")).await.unwrap();
@@ -2920,11 +2910,7 @@ async fn a_notice_queued_behind_a_native_run_marks_it_waiting_for_the_tool_bound
         FakeStepScript::text("long native run").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("notice handled"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("native-notice"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("native-notice"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let first = actor.submit_turn_channel(TurnRequest::new("work")).await.unwrap();
@@ -2951,11 +2937,7 @@ async fn steer_interrupts_a_native_run_that_has_no_open_tool_call() {
         FakeStepScript::text("a long answer").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered run"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("native-steer"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("native-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
@@ -2988,11 +2970,8 @@ async fn steer_leaves_a_native_run_alone_while_a_tool_call_is_open() {
         FakeStepScript::text("native run with a tool").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("steered run"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("native-steer-tool"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg =
+        stored_config(SessionId::new("native-steer-tool"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("run the build")).await.unwrap();
@@ -3022,11 +3001,8 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
         FakeStepScript::text("long agy turn").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered agy reply"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("next-turn-steer"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg =
+        stored_config(SessionId::new("next-turn-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("work")).await.unwrap();
@@ -3055,11 +3031,8 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
         FakeStepScript::text("first turn").with_barriers(started2.clone(), release2.clone()),
         FakeStepScript::text("queued reply"),
     ]);
-    let cfg2 = SessionActorConfig::new(
-        SessionId::new("next-turn-queue"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg2 =
+        stored_config(SessionId::new("next-turn-queue"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor2 = SessionActorHandle::spawn(cfg2, backend2.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered2 = started2.notified();
     let first = actor2.submit_turn_channel(TurnRequest::new("first")).await.unwrap();
@@ -3089,8 +3062,7 @@ async fn steer_cancels_an_api_step_that_is_still_generating() {
         FakeStepScript::text("a long answer").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered run"),
     ]);
-    let cfg =
-        SessionActorConfig::new(SessionId::new("api-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = stored_config(SessionId::new("api-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
@@ -3122,11 +3094,7 @@ async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
         FakeStepScript::text("notice handled"),
         FakeStepScript::text("this step of the first run must not be requested"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("api-notice"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("api-notice"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let tool_started = started.notified();
     let first = actor.submit_turn_channel(TurnRequest::new("long task")).await.unwrap();
@@ -3164,11 +3132,7 @@ async fn a_steering_notice_does_not_interrupt_a_generating_native_run() {
         FakeStepScript::text("a long answer").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("wrap-up run"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("native-wrap"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("native-wrap"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
@@ -3194,11 +3158,8 @@ async fn a_notice_that_follows_a_run_keeps_its_turn_scoped_tier() {
         FakeStepScript::tool_calls(vec![(CallId::new("a"), "read".into(), json!({}))]),
         FakeStepScript::text("notice handled on the same tier"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("api-notice-tier"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg =
+        stored_config(SessionId::new("api-notice-tier"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let tool_started = started.notified();
     let selector =
@@ -3238,11 +3199,7 @@ async fn an_input_accepted_before_a_run_starts_marks_that_run_waiting() {
         FakeStepScript::text("second").with_barriers(second_started.clone(), second_release.clone()),
         FakeStepScript::text("third"),
     ]);
-    let cfg = SessionActorConfig::new(
-        SessionId::new("queued-early"),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("queued-early"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let first = actor.submit_turn_channel(TurnRequest::new("one")).await.unwrap();
@@ -3278,9 +3235,8 @@ async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
         (CallId::new("b"), "read".into(), json!({})),
     ]));
     backend.push_script(FakeStepScript::text("finished"));
-    let cfg =
-        SessionActorConfig::new(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low))
-            .with_context_config(ContextAssemblyConfig::default());
+    let cfg = stored_config(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low))
+        .with_context_config(ContextAssemblyConfig::default());
     let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("ok")));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let first_started = started.notified();
@@ -3334,12 +3290,9 @@ async fn queue_capacity_limit_and_shutdown_or_drop_reject_pending_and_abort_infl
             dropped_count: Arc::clone(&dropped),
         });
         let tools = Arc::new(FakeToolRunner::new());
-        let cfg = SessionActorConfig::new(
-            SessionId("sess-qfull".into()),
-            HarnessFeatures::default(),
-            test_router_config(Tier::Low),
-        )
-        .with_max_pending_turns(2);
+        let cfg =
+            stored_config(SessionId("sess-qfull".into()), HarnessFeatures::default(), test_router_config(Tier::Low))
+                .with_max_pending_turns(2);
         let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
         let h1 = handle.clone();
@@ -3375,11 +3328,8 @@ async fn queue_capacity_limit_and_shutdown_or_drop_reject_pending_and_abort_infl
             dropped_count: Arc::clone(&dropped),
         });
         let tools = Arc::new(FakeToolRunner::new());
-        let cfg = SessionActorConfig::new(
-            SessionId("sess-drop".into()),
-            HarnessFeatures::default(),
-            test_router_config(Tier::Low),
-        );
+        let cfg =
+            stored_config(SessionId("sess-drop".into()), HarnessFeatures::default(), test_router_config(Tier::Low));
         let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
         let rx1 = handle.submit_turn_channel(TurnRequest::new("active")).await.expect("submit1");
@@ -3409,12 +3359,9 @@ async fn consecutive_queued_empty_inputs_do_not_recurse_and_run_finished_tracks_
         FakeStepScript::text("valid-final"),
     ]);
     let tools = Arc::new(FakeToolRunner::new());
-    let cfg = SessionActorConfig::new(
-        SessionId("sess-empty-drain".into()),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    )
-    .with_max_pending_turns(300);
+    let cfg =
+        stored_config(SessionId("sess-empty-drain".into()), HarnessFeatures::default(), test_router_config(Tier::Low))
+            .with_max_pending_turns(300);
     let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
     let h1 = handle.clone();
@@ -3468,12 +3415,8 @@ async fn corrupted_store_startup_warning_surfaces_on_first_turn_only() {
     backend.push_scripts([FakeStepScript::text("t1"), FakeStepScript::text("t2")]);
     let tools = Arc::new(FakeToolRunner::new());
 
-    let cfg = SessionActorConfig::new(
-        SessionId("sess-warn".into()),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    )
-    .with_downgrade_store(store, "v1", clock);
+    let cfg = stored_config(SessionId("sess-warn".into()), HarnessFeatures::default(), test_router_config(Tier::Low))
+        .with_downgrade_store(store, "v1", clock);
     let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
     let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
@@ -3539,7 +3482,7 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
     };
     tools_shadow.push_results([fail(), fail()]);
 
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId("sess-slump-shadow".into()),
         HarnessFeatures {
             enable_anti_slump: true,
@@ -3847,7 +3790,7 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
         release: Arc::clone(&release),
         dropped_count: Arc::clone(&dropped),
     });
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId("sess-shutdown-drain".into()),
         HarnessFeatures::default(),
         test_router_config(Tier::Low),
@@ -4157,11 +4100,8 @@ async fn truncated_reply_finishes_with_explicit_truncation_reason() {
 async fn auto_continue_resumes_a_truncated_reply_only_when_enabled() {
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([truncated_script("first half, ", "length"), FakeStepScript::text("second half")]);
-    let mut cfg = SessionActorConfig::new(
-        SessionId("sess-test".to_string()),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    );
+    let mut cfg =
+        stored_config(SessionId("sess-test".to_string()), HarnessFeatures::default(), test_router_config(Tier::Low));
     cfg.auto_continue_on_truncation = true;
     let handle = SessionActorHandle::spawn(cfg, Arc::clone(&backend), Arc::new(FakeToolRunner::new())).expect("spawn");
     let outcome = handle.submit_turn(TurnRequest::new("long answer")).await.expect("turn");
@@ -4204,8 +4144,7 @@ fn warning_codes(events: &[PersistentEvent]) -> Vec<String> {
 async fn safety_block_without_retry_warns_and_fails() {
     let backend = Arc::new(FakeBackend::default());
     backend.push_script(refusal_script("", "refusal", None));
-    let cfg =
-        SessionActorConfig::new(SessionId("child".into()), HarnessFeatures::default(), test_router_config(Tier::Med));
+    let cfg = stored_config(SessionId("child".into()), HarnessFeatures::default(), test_router_config(Tier::Med));
     let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
     let out = actor.submit_turn(TurnRequest::new("work")).await.unwrap();
     assert_eq!(out.status, RunStatus::Failed);

@@ -717,6 +717,7 @@ impl SessionActorConfig {
     }
 
     /// 绑定单一 SQLite/Blob Store，用于单写事务事件落盘、文件回退与重建 / Attach Store.
+    /// The store that holds the session. Without one the actor does not start.
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.store = Some(store);
         self

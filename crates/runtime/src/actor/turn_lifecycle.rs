@@ -438,35 +438,34 @@ where
                     if turn.run_id == expected_run_id {
                         // Write the fence before releasing the stopped run or admitting queued work.
                         if self.in_turn_rollover_limit.is_none() {
-                            if let Some(store) = self.store.clone() {
-                                let (sid, run_id, now) =
-                                    (self.session_id.clone(), turn.run_id.clone(), now_unix_ms_actor());
-                                let fence_res = tokio::task::spawn_blocking(move || {
-                                    store.write_with(move |tx, _| {
-                                        harness_store::job_notifications::fence_stopped_job_wakes_in_tx(
-                                            tx,
-                                            sid.as_str(),
-                                            run_id.as_str(),
-                                            now,
-                                        )
-                                    })
+                            let store = Arc::clone(&self.store);
+                            let (sid, run_id, now) =
+                                (self.session_id.clone(), turn.run_id.clone(), now_unix_ms_actor());
+                            let fence_res = tokio::task::spawn_blocking(move || {
+                                store.write_with(move |tx, _| {
+                                    harness_store::job_notifications::fence_stopped_job_wakes_in_tx(
+                                        tx,
+                                        sid.as_str(),
+                                        run_id.as_str(),
+                                        now,
+                                    )
                                 })
-                                .await;
-                                match fence_res {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(error)) => {
-                                        // Stopping the running work still takes priority over an inbox write failure.
-                                        eprintln!(
-                                            "could not fence receipts for stopped session {}: {error}",
-                                            self.session_id
-                                        );
-                                    }
-                                    Err(error) => {
-                                        eprintln!(
-                                            "could not fence receipts task for stopped session {}: {error}",
-                                            self.session_id
-                                        );
-                                    }
+                            })
+                            .await;
+                            match fence_res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    // Stopping the running work still takes priority over an inbox write failure.
+                                    eprintln!(
+                                        "could not fence receipts for stopped session {}: {error}",
+                                        self.session_id
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "could not fence receipts task for stopped session {}: {error}",
+                                        self.session_id
+                                    );
                                 }
                             }
                         }
@@ -518,28 +517,20 @@ where
             }
             ActorCommand::RecordNote { note, reply } => {
                 let res = if self.tower_engine.is_some() {
-                    if let Some(store) = self.store.clone() {
-                        let sid = self.session_id.clone();
-                        let note_for_store = note.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            execute_store_record_note(&store, &sid, &note_for_store)
-                        })
+                    let store = Arc::clone(&self.store);
+                    let sid = self.session_id.clone();
+                    let note_for_store = note.clone();
+                    match tokio::task::spawn_blocking(move || execute_store_record_note(&store, &sid, &note_for_store))
                         .await
-                        {
-                            Ok(Ok(_)) => {
-                                if let Some(engine) = self.tower_engine.as_mut() {
-                                    engine.upsert_note(note);
-                                }
-                                Ok(())
+                    {
+                        Ok(Ok(_)) => {
+                            if let Some(engine) = self.tower_engine.as_mut() {
+                                engine.upsert_note(note);
                             }
-                            Ok(Err(err)) => Err(err),
-                            Err(err) => Err(RuntimeError::Store(format!("record_note task failed: {err}"))),
+                            Ok(())
                         }
-                    } else {
-                        if let Some(engine) = self.tower_engine.as_mut() {
-                            engine.upsert_note(note);
-                        }
-                        Ok(())
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(RuntimeError::Store(format!("record_note task failed: {err}"))),
                     }
                 } else {
                     Err(RuntimeError::InvalidArgument("context_config is required for record_note".to_string()))
@@ -591,8 +582,41 @@ where
         }
     }
 
+    /// Adds the job results that waited for the next user message to it, as many as fit, and returns their receipts.
+    fn attach_deferred_job_results(&self, message: &mut Message) -> (MessageId, Vec<String>) {
+        let mut receipts = Vec::new();
+        let mut remaining = DEFERRED_JOB_BATCH_BYTES;
+        match self.store.deferred_job_notifications(
+            self.session_id.as_str(),
+            DEFERRED_JOB_BATCH_ROWS,
+            now_unix_ms_actor(),
+        ) {
+            Ok(results) => {
+                for row in results {
+                    let text = match serde_json::from_str::<Value>(&row.payload) {
+                        Ok(payload) => render_deferred_job(&row.kind, &row.id, &payload),
+                        Err(error) => {
+                            eprintln!("invalid job notification {}: {error}", row.id);
+                            continue;
+                        }
+                    };
+                    let cost = text.len() + DEFERRED_JOB_NOTE_OVERHEAD;
+                    if cost > remaining {
+                        break;
+                    }
+                    remaining -= cost;
+                    message.blocks.push(Block::HarnessNote { source: "background_job".into(), text });
+                    receipts.push(row.id);
+                }
+            }
+            Err(error) => eprintln!("could not offer deferred job results for {}: {error}", self.session_id),
+        }
+        (message.id.clone(), receipts)
+    }
+
     pub(super) async fn try_start_turn(&mut self, mut queued: QueuedTurn) -> bool {
-        if let Some(store) = self.store.clone().filter(|_| !queued.request.job_notification_ids.is_empty()) {
+        if !queued.request.job_notification_ids.is_empty() {
+            let store = Arc::clone(&self.store);
             let sid = self.session_id.to_string();
             let mut request = queued.request;
             let now = now_unix_ms_actor();
@@ -908,36 +932,7 @@ where
             && queued.request.accepted_message_id.is_some()
             && self.in_turn_rollover_limit.is_none()
         {
-            self.store.as_ref().map(|store| {
-                let mut receipts = Vec::new();
-                let mut remaining = DEFERRED_JOB_BATCH_BYTES;
-                match store.deferred_job_notifications(
-                    self.session_id.as_str(),
-                    DEFERRED_JOB_BATCH_ROWS,
-                    now_unix_ms_actor(),
-                ) {
-                    Ok(results) => {
-                        for row in results {
-                            let text = match serde_json::from_str::<Value>(&row.payload) {
-                                Ok(payload) => render_deferred_job(&row.kind, &row.id, &payload),
-                                Err(error) => {
-                                    eprintln!("invalid job notification {}: {error}", row.id);
-                                    continue;
-                                }
-                            };
-                            let cost = text.len() + DEFERRED_JOB_NOTE_OVERHEAD;
-                            if cost > remaining {
-                                break;
-                            }
-                            remaining -= cost;
-                            user_msg.blocks.push(Block::HarnessNote { source: "background_job".into(), text });
-                            receipts.push(row.id);
-                        }
-                    }
-                    Err(error) => eprintln!("could not offer deferred job results for {}: {error}", self.session_id),
-                }
-                (user_msg.id.clone(), receipts)
-            })
+            Some(self.attach_deferred_job_results(&mut user_msg))
         } else {
             None
         };
@@ -1144,7 +1139,7 @@ where
         turn.step_routing_mode = std::mem::replace(&mut self.next_step_routing_mode, RoutingMode::InPlace);
         if turn.step_routing_mode == RoutingMode::ShadowConsultAndInject {
             let request = self.shadow_consult_request(turn, &routed);
-            let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+            let store = self.metered_store();
             turn.step_provider_id = self.tier_router.baseline().provider_id.clone();
             turn.phase = InFlightPhase::ShadowConsult(
                 routed,
@@ -1172,7 +1167,7 @@ where
             && turn.request.job_notification_meta.is_none()
             && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
             && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api
-            && (self.store.is_none() || self.tower_engine.is_some());
+            && self.tower_engine.is_some();
         turn.last_executed_target = Some(active.clone());
         turn.step_provider_id = active.provider_id.clone();
         turn.step_model_id = active.model_id.clone();
@@ -1221,9 +1216,8 @@ where
                     && !self.handoff_blocked_by_background(&target.provider_id);
                 if let Some(reason) = force_reason {
                     if auto_force {
-                        let store_opt = self.store.clone();
                         let engine_mut = self.tower_engine.as_mut().expect("checked");
-                        let handoff_opt = if let Some(store) = store_opt {
+                        let handoff_opt = {
                             let trigger = harness_types::HandoffTrigger {
                                 handoff_reason: handoff_reason_label(reason).to_string(),
                                 usage_tokens: Some(usage_tokens),
@@ -1238,7 +1232,7 @@ where
                                 idle_secs: self.last_cache_activity_ms.map(|_| idle_secs),
                             };
                             match crate::rewind::execute_store_skeletal_handoff_with_trigger(
-                                &store,
+                                &self.store,
                                 &self.session_id,
                                 engine_mut,
                                 &self.features,
@@ -1267,8 +1261,6 @@ where
                                     None
                                 }
                             }
-                        } else {
-                            Some(engine_mut.execute_handoff(&self.features, &self.window_messages, reason))
                         };
                         if let Some(handoff) = handoff_opt {
                             self.window_messages = handoff.retained_messages;
@@ -1450,7 +1442,7 @@ where
         }
         let context_sample = Arc::clone(&turn.context_sample);
         // The parent subagent event owns the aggregate usage of a private delegation.
-        let meter_store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+        let meter_store = self.metered_store();
         let (observations, receiver) = mpsc::channel(8);
         turn.cache_observations = Some(receiver);
         let handle = tokio::spawn(execute_backend_step(
@@ -1883,7 +1875,7 @@ where
                 if let Some(streak) = turn.tool_failure_streak.as_ref().filter(|_| diagnose) {
                     let target = self.tier_router.active().clone();
                     let request = self.tool_loop_diagnosis_request(&turn, &target, streak.diagnosis_prompt());
-                    let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+                    let store = self.metered_store();
                     self.state = SessionActorState::Running;
                     turn.phase = InFlightPhase::DiagnosingToolLoop(tokio::spawn(execute_shadow_consult(
                         Arc::clone(&self.backend),
@@ -1951,9 +1943,10 @@ where
         turn_messages: &mut [Message],
         rejections: &mut Vec<RejectionError>,
     ) -> Vec<LedgerNoteEntry> {
-        let stored = match &self.store {
-            Some(store) if self.may_hold_notes(turn_messages) => stored_message_seqs(store, self.session_id.as_str()),
-            _ => BTreeSet::new(),
+        let stored = if self.may_hold_notes(turn_messages) {
+            stored_message_seqs(&self.store, self.session_id.as_str())
+        } else {
+            BTreeSet::new()
         };
         self.extract_turn_notes_with_stored(turn_messages, rejections, stored)
     }
@@ -1961,9 +1954,10 @@ where
     /// Every stored message sequence, against which the evidence of the notes in `messages` is checked.
     /// Loaded on a blocking thread, and only when a reply holds a note.
     pub(super) async fn stored_note_evidence(&mut self, messages: &[Message]) -> BTreeSet<u64> {
-        let Some(store) = self.store.clone().filter(|_| self.may_hold_notes(messages)) else {
+        if !self.may_hold_notes(messages) {
             return BTreeSet::new();
-        };
+        }
+        let store = Arc::clone(&self.store);
         let session = self.session_id.to_string();
         tokio::task::spawn_blocking(move || stored_message_seqs(&store, &session)).await.unwrap_or_default()
     }
@@ -2049,12 +2043,10 @@ where
         checkpoint_prefix: &str,
         last_canonical_input_usage: Option<HandoffInputUsage>,
     ) -> Result<(), RuntimeError> {
-        let Some(store) = self.store.clone() else {
-            return Ok(());
-        };
         if turn.messages.is_empty() {
             return Ok(());
         }
+        let store = Arc::clone(&self.store);
         let mut messages = turn.messages.clone();
         let stored_seqs = self.stored_note_evidence(&messages).await;
         let extracted_notes = self.extract_turn_notes_with_stored(&mut messages, &mut turn.rejections, stored_seqs);
@@ -2222,17 +2214,15 @@ where
             turn.stalled_windows = stalled;
             turn.window_start_changes = turn.applied_file_changes;
             turn.window_start_notes = notes;
-        } else if self.store.is_some() {
-            self.persist_turn_segment(turn, "ckpt-api-step", None).await?;
         } else {
-            self.window_messages.append(&mut turn.messages);
+            self.persist_turn_segment(turn, "ckpt-api-step", None).await?;
         }
         let engine = self.tower_engine.as_mut().expect("checked above");
         // The new window's first message carries the standing rules.
         engine.set_omit_standing_notes(managed);
-        let handoff = if let Some(store) = &self.store {
+        let handoff = {
             let outcome = crate::rewind::execute_store_api_delegation_handoff(
-                store,
+                &self.store,
                 &self.session_id,
                 engine,
                 &self.features,
@@ -2252,8 +2242,6 @@ where
                 outcome.sealed_checkpoint,
             );
             outcome.handoff
-        } else {
-            engine.execute_api_delegation_handoff(&self.features, &self.window_messages, reason)
         };
         self.tower_engine.as_mut().expect("checked above").set_omit_standing_notes(false);
         turn.rollovers += 1;
@@ -2303,29 +2291,25 @@ where
             return;
         }
         self.auto_slump_protection = n;
-        if let Some(store) = &self.store {
-            let key = format!("auto_slump_protection:{}", self.session_id.as_str());
-            let _ = store.write_with(move |tx, _| harness_store::meta::set(tx, &key, &n));
-        }
+        let key = format!("auto_slump_protection:{}", self.session_id.as_str());
+        let _ = self.store.write_with(move |tx, _| harness_store::meta::set(tx, &key, &n));
     }
     pub(super) fn set_pending_slump(&mut self, pending: bool) {
         if pending {
             self.set_auto_slump_protection(self.backend.auto_thresholds().2);
         }
         self.pending_slump = pending;
-        if let Some(store) = &self.store {
-            let key = format!("pending_slump:{}", self.session_id.as_str());
-            let result = store.write_with(move |tx, _| {
-                if pending {
-                    tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,'true')", [key])?;
-                } else {
-                    tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
-                eprintln!("persist pending slump failed: {error}");
+        let key = format!("pending_slump:{}", self.session_id.as_str());
+        let result = self.store.write_with(move |tx, _| {
+            if pending {
+                tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,'true')", [key])?;
+            } else {
+                tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
             }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("persist pending slump failed: {error}");
         }
     }
 
@@ -2348,16 +2332,15 @@ where
             let merged = TowerEngine::merge_hot_file_entry(&mut hot_files, file);
             TowerEngine::apply_hot_file_event(&mut merged_batch, merged);
         }
-        if let Some(store) = self.store.clone() {
-            let session = self.session_id.clone();
-            let stored =
-                tokio::task::spawn_blocking(move || execute_store_upsert_hot_files(&store, &session, &merged_batch))
-                    .await
-                    .unwrap_or_else(|err| Err(RuntimeError::Store(err.to_string())));
-            if let Err(err) = stored {
-                eprintln!("persist tool hot files failed: {err}");
-                return;
-            }
+        let store = Arc::clone(&self.store);
+        let session = self.session_id.clone();
+        let stored =
+            tokio::task::spawn_blocking(move || execute_store_upsert_hot_files(&store, &session, &merged_batch))
+                .await
+                .unwrap_or_else(|err| Err(RuntimeError::Store(err.to_string())));
+        if let Err(err) = stored {
+            eprintln!("persist tool hot files failed: {err}");
+            return;
         }
         engine.state_mut().hot_files = hot_files;
     }
@@ -2447,8 +2430,7 @@ where
             if bridge_error {
                 let can_switch = self.features.enable_claude_in_turn_handoff
                     && self.features.enable_skeletal_handoff
-                    && self.tower_engine.is_some()
-                    && self.store.is_some();
+                    && self.tower_engine.is_some();
                 if !can_switch || !self.backend.arm_safety_window_switch(&self.session_id) {
                     stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
                     return false;

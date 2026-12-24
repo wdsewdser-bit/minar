@@ -18,7 +18,7 @@ impl Fixture {
         let root = dir.path().join("workspace");
         fs::create_dir_all(&root).unwrap();
         let sid = SessionId::new("turn-window");
-        let store = init_store_and_session(dir.path(), &root, &sid, &WorkspaceId::new("turn-window-ws"));
+        let store = open_store_with_session(dir.path(), &root, &sid, &WorkspaceId::new("turn-window-ws"));
         Self { _dir: dir, store, sid }
     }
 

@@ -36,6 +36,9 @@ impl SessionActorHandle {
         B: RuntimeBackend,
         T: ToolRunner,
     {
+        let store = config
+            .store
+            .ok_or_else(|| RuntimeError::InvalidArgument("a session actor needs the store of its session".into()))?;
         // Initialization completes synchronously before a handle is exposed.
         // The tiny downgrade file uses path-scoped in-process and OS file locks.
         let guard = match config.downgrade_store {
@@ -119,37 +122,13 @@ impl SessionActorHandle {
             )
         };
 
-        let pending_slump: bool = config
-            .store
-            .as_ref()
-            .map(|store| {
-                store.read_with(|c| {
-                    Ok(c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
-                        [format!("pending_slump:{}", config.session_id.as_str())],
-                        |r| r.get(0),
-                    )?)
-                })
-            })
-            .transpose()?
-            .unwrap_or(false);
-        let auto_slump_protection = config
-            .store
-            .as_ref()
-            .and_then(|s| {
-                s.read_with(|c| {
-                    Ok(c.query_row(
-                        "SELECT value_json FROM meta WHERE key=?1",
-                        [format!("auto_slump_protection:{}", config.session_id.as_str())],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok())
-                })
-                .ok()
-                .flatten()
-            })
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let (pending_slump, auto_slump_protection) = store.read_with(|c| {
+            let pending = harness_store::meta::get_raw(c, &format!("pending_slump:{}", config.session_id.as_str()))?;
+            // An unreadable counter only shortens the protection; it must not keep the session closed.
+            let protection =
+                harness_store::meta::get(c, &format!("auto_slump_protection:{}", config.session_id.as_str()));
+            Ok((pending.is_some(), protection.ok().flatten().unwrap_or(0)))
+        })?;
         let behavior_gate = if config.features.soft_gate {
             let gate = Arc::new(std::sync::Mutex::new(crate::behavior_gate::BehaviorGate::new()));
             tools.attach_behavior_gate(Some(Arc::clone(&gate)), Some(Arc::clone(&config.clock)));
@@ -188,7 +167,7 @@ impl SessionActorHandle {
             max_pending_turns: config.max_pending_turns,
             backend,
             tools,
-            store: config.store,
+            store,
             workspace_id: config.workspace_id,
             workspace_root: config.workspace_root,
             tower_engine,

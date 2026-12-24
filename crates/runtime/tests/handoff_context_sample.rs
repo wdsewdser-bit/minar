@@ -1,8 +1,12 @@
 //! 窗口占用以单请求快照为准，累加用量和失败回合都不能覆盖它。
 //! Window occupancy follows the single-request snapshot, even for summed usage and failed turns.
+mod support;
+
 use harness_runtime::*;
 use harness_types::*;
 use std::sync::Arc;
+
+use support::stored_config;
 
 fn router() -> TierRouterConfig {
     let provider = ProviderId("claude".to_string());
@@ -42,7 +46,7 @@ async fn occupancy(events: Vec<Result<ModelEvent, ProviderError>>) -> u64 {
     // 只看记录到的占用，不让强制换窗清掉它 / Inspect the recorded size without forced handoff clearing it.
     let mut context = ContextAssemblyConfig::default();
     context.auto_handoff_on_force = false;
-    let config = SessionActorConfig::new(SessionId("sess-sample".into()), HarnessFeatures::ultra_saver(), router())
+    let config = stored_config(SessionId("sess-sample".into()), HarnessFeatures::ultra_saver(), router())
         .with_context_config(context);
     let actor = SessionActorHandle::spawn(config, backend, Arc::new(FakeToolRunner::new())).unwrap();
     let _ = actor.submit_turn(TurnRequest::new("work")).await;
@@ -87,7 +91,7 @@ async fn failed_step_after_measured_step_keeps_reported_window_size() {
     backend.push_scripts([first, second]);
     let mut context = ContextAssemblyConfig::default();
     context.auto_handoff_on_force = false;
-    let config = SessionActorConfig::new(SessionId("sess-sample".into()), HarnessFeatures::ultra_saver(), router())
+    let config = stored_config(SessionId("sess-sample".into()), HarnessFeatures::ultra_saver(), router())
         .with_context_config(context);
     let actor = SessionActorHandle::spawn(config, backend, Arc::new(FakeToolRunner::new())).unwrap();
     let out = actor.submit_turn(TurnRequest::new("work")).await;
