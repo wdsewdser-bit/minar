@@ -13,8 +13,6 @@ pub enum RuntimeError {
     ActorClosed,
     #[error("rejected: {0}")]
     Rejected(#[from] RejectionError),
-    #[error("capability downgrade store i/o error: {0}")]
-    DowngradeStoreIo(String),
     #[error("automatic job notification is deferred")]
     JobWakeDeferred,
     #[error("pending turn queue full (capacity {capacity})")]

@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 
 use harness_types::backend::RequestCapabilities;
 use harness_types::errors::{RejectionCode, RejectionError};
-use harness_types::events::{Block, Message, NoteTag, Role};
 use harness_types::features::HarnessFeatures;
+use harness_types::message::{Block, Message, NoteTag, Role};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 

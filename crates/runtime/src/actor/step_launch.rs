@@ -1,6 +1,5 @@
 //! Prepares the next request of a turn and starts it.
 
-use super::window::handoff_reason_label;
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -10,19 +9,20 @@ where
 {
     // All continuations (including early-stop rescue, error fallback and rollover) join
     // here, after the previous step has settled and before taking Once or numbering a request.
-    pub(super) fn before_next_step(&mut self, turn: &mut ActiveTurn) {
+    pub(super) async fn before_next_step(&mut self, turn: &mut ActiveTurn) {
         if turn.native_arm.is_some() {
             turn.phase = InFlightPhase::BeforeNextStep(turn.cancel.clone());
             return;
         }
         if let Some(text) = turn.pending_verdict.take() {
-            turn.messages.push(self.make_message(
-                Role::User,
-                vec![Block::HarnessNote { source: "hot_deploy".into(), text }],
-                Provenance::CoreSynthetic,
-            ));
+            self.push_note(turn, "hot_deploy", text);
         }
-        self.launch_next_step(turn);
+        self.launch_next_step(turn).await;
+    }
+
+    pub(super) async fn go_on(&mut self, mut turn: ActiveTurn) {
+        self.before_next_step(&mut turn).await;
+        self.active_turn = Some(turn);
     }
 
     /// Whether moving between these targets rewrites the prefix the provider has cached.
@@ -50,7 +50,7 @@ where
         caps
     }
 
-    pub(super) fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
+    pub(super) async fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
         if let Some(pending_once) = self.pending_once_override.take() {
             let caps = self.switch_capabilities(&pending_once);
             match self.tier_router.apply_override(pending_once, &caps, self.estimated_window_tokens) {
@@ -87,10 +87,10 @@ where
         }
         let target =
             if turn.shadowed_target.as_ref() == Some(&routed) { self.tier_router.baseline().clone() } else { routed };
-        self.launch_main_step(turn, target);
+        self.launch_main_step(turn, target).await;
     }
 
-    pub(super) fn launch_main_step(&mut self, turn: &mut ActiveTurn, active: ResolvedModelTarget) {
+    pub(super) async fn launch_main_step(&mut self, turn: &mut ActiveTurn, active: ResolvedModelTarget) {
         let boundary = std::mem::take(&mut turn.tool_boundary);
         let injection_allowed = boundary
             && turn.last_executed_target.as_ref() == Some(&active)
@@ -125,95 +125,15 @@ where
         let step_num = turn.steps_executed + 1;
         let caps = self.backend.capabilities_for(&active.provider_id);
 
-        // 回合首步请求组装前评估真实空闲缓存 TTL，防止缓存静默失效继续冷扩。
+        // After a long pause the provider's cache is gone, and the turn would write a large window again in full.
         if turn.steps_executed == 0 && self.in_turn_rollover_limit.is_none() {
-            if let Some(engine_ref) = self.tower_engine.as_ref() {
-                let idle_secs = self
-                    .last_cache_activity_ms
-                    .map(|last_ms| ((self.clock.now_ms() - last_ms).max(0) / 1000) as u64)
-                    .unwrap_or(0);
-                let (usage_tokens, usage_source) = self.effective_window_input_tokens();
-                let decision = engine_ref.evaluate_handoff(usage_tokens, &self.features, &caps, Some(idle_secs));
-                let decision = if self.model_managed_window(&target.provider_id) {
-                    engine_ref.soften_for_model_managed(decision, &self.features, &caps, Some(idle_secs))
-                } else {
-                    decision
+            if let Some(check) = self.check_window(&target.provider_id, &caps) {
+                let changed = match check.forced {
+                    Some(reason) => self.change_window(turn, reason, Some(check.trigger(reason))).await,
+                    None => check.decision.action != HandoffAction::None,
                 };
-                let force_reason = match decision.action {
-                    HandoffAction::ForceHandoff { reason } => Some(reason),
-                    HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
-                    _ => None,
-                };
-                let auto_force = engine_ref.config().auto_handoff_on_force
-                    && !self.handoff_blocked_by_background(&target.provider_id);
-                if let Some(reason) = force_reason {
-                    if auto_force {
-                        let engine_mut = self.tower_engine.as_mut().expect("checked");
-                        let handoff_opt = {
-                            let trigger = harness_types::HandoffTrigger {
-                                handoff_reason: handoff_reason_label(reason).to_string(),
-                                usage_tokens: Some(usage_tokens),
-                                usage_source: Some(
-                                    match usage_source {
-                                        WindowUsageSource::ReportedCanonical => "reported_canonical",
-                                        WindowUsageSource::LocalEstimated => "local_estimated",
-                                    }
-                                    .to_string(),
-                                ),
-                                effective_limit: Some(decision.effective_limit),
-                                idle_secs: self.last_cache_activity_ms.map(|_| idle_secs),
-                            };
-                            match crate::rewind::execute_store_skeletal_handoff_with_trigger(
-                                &self.store,
-                                &self.session_id,
-                                engine_mut,
-                                &self.features,
-                                &self.window_messages,
-                                reason,
-                                self.last_file_change_cut,
-                                Some(trigger),
-                            ) {
-                                Ok(out) => {
-                                    for (_, ev) in out.persisted_events {
-                                        turn.events.push(ev);
-                                    }
-                                    apply_checkpoint_sealed(
-                                        &mut self.checkpoints,
-                                        &mut self.active_checkpoint,
-                                        &mut self.tx_start_checkpoint,
-                                        out.sealed_checkpoint,
-                                    );
-                                    Some(out.handoff)
-                                }
-                                Err(err) => {
-                                    turn.warnings.push(EphemeralNotification::ServerWarning {
-                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
-                                        message: err.to_string(),
-                                    });
-                                    None
-                                }
-                            }
-                        };
-                        if let Some(handoff) = handoff_opt {
-                            self.window_messages = handoff.retained_messages;
-                            self.tx_start_checkpoint = None;
-                            self.exploration_basis_checkpoint = None;
-                            self.cumulative_tx_exploration_tokens = 0;
-                            self.cumulative_tx_thinking_tokens = 0;
-                            self.last_cache_activity_ms = None;
-                            self.invalidate_cache("context_changed");
-                            self.last_canonical_input_usage = None;
-                            self.estimated_window_tokens = 0;
-                            self.window_usage_source = WindowUsageSource::LocalEstimated;
-                            self.tier_router.notify_all_context_compacted();
-                            self.hot_cache_preserved = false;
-                            turn.pre_request_handoff_decision = Some(decision);
-                        }
-                    } else if decision.action != HandoffAction::None {
-                        turn.pre_request_handoff_decision = Some(decision);
-                    }
-                } else if decision.action != HandoffAction::None {
-                    turn.pre_request_handoff_decision = Some(decision);
+                if changed {
+                    turn.pre_request_handoff_decision = Some(check.decision);
                 }
             }
         }

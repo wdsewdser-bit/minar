@@ -29,8 +29,11 @@ pub struct ToolExecResult {
     pub hot_files: Vec<HotFileEntry>,
 }
 
+/// The tool that stopped the turn, its text, and the reason stored with the finished run.
+pub type ReportedStop = (&'static str, String, String);
+
 impl ToolExecResult {
-    /// 构造成功的只读工具结果 / Construct a successful read-only tool result.
+    /// A call that worked and changed nothing.
     pub fn ok_readonly(output: impl Into<String>) -> Self {
         Self {
             images: Vec::new(),
@@ -47,7 +50,12 @@ impl ToolExecResult {
         }
     }
 
-    /// 附加一条 Harness 运行时通告，在工具结果之后独立注入。/ Attach a Harness runtime note injected after tool results.
+    /// A call that failed and changed nothing.
+    pub fn failed(output: impl Into<String>) -> Self {
+        Self { is_error: true, ..Self::ok_readonly(output) }
+    }
+
+    /// Adds a note that the model gets as a message of its own after the tool results.
     pub fn with_harness_note(mut self, source: impl Into<String>, text: impl Into<String>) -> Self {
         self.harness_notes.push((source.into(), text.into()));
         self
@@ -61,7 +69,7 @@ impl ToolExecResult {
     }
 
     /// A successful report_blocker / report_safety_block result: (tool name, text, durable run.finished reason).
-    pub fn reported_stop(&self) -> Option<(&'static str, String, String)> {
+    pub fn reported_stop(&self) -> Option<ReportedStop> {
         self.harness_notes.iter().find_map(|(source, text)| {
             if self.is_error {
                 return None;

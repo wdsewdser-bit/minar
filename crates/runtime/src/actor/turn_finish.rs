@@ -1,3 +1,4 @@
+use super::tool_batch::unanswered_call;
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -433,11 +434,7 @@ where
                     || !self.features.enable_skeletal_handoff
                     || !self.tower_engine.as_ref().is_some_and(|t| t.config().auto_handoff_on_force));
             if !idle_squash_enabled {
-                SquashDecision::Skip {
-                    reason: SquashSkipReason::FeatureDisabled,
-                    keep_hot_cache: true,
-                    rejection: None,
-                }
+                SquashDecision::skip(SquashSkipReason::FeatureDisabled)
             } else {
                 evaluate_idle_squash_policy(&IdleSquashContext {
                     features: self.features.clone(),
@@ -453,7 +450,7 @@ where
                 })
             }
         } else {
-            SquashDecision::Skip { reason: SquashSkipReason::TurnNotSucceeded, keep_hot_cache: true, rejection: None }
+            SquashDecision::skip(SquashSkipReason::TurnNotSucceeded)
         };
 
         if let SquashDecision::Skip { rejection: Some(ref rej), .. } = squash_decision {
@@ -570,24 +567,8 @@ where
 
                     match &executed_outcome {
                         SquashOutcome::Executed { rewound_messages, .. } => {
-                            self.window_messages = rewound_messages.clone();
-                            if let Some(engine) = self.tower_engine.as_mut() {
-                                engine.invalidate_epoch_prefix();
-                            }
-                            self.tier_router.notify_all_context_compacted();
+                            self.adopt_squashed_window(rewound_messages.clone());
                             hot_cache_preserved = false;
-                            self.tx_start_checkpoint = None;
-                            self.exploration_basis_checkpoint = None;
-                            self.cumulative_tx_exploration_tokens = 0;
-                            self.cumulative_tx_thinking_tokens = 0;
-                            self.last_cache_activity_ms = None;
-                            self.invalidate_cache("context_changed");
-                            self.last_assembled = None;
-                            // 与手动 Squash 一致：上下文已变，旧规范用量失效，回落到本地估算。
-                            self.last_canonical_input_usage = None;
-                            self.estimated_window_tokens =
-                                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-                            self.window_usage_source = WindowUsageSource::LocalEstimated;
                         }
                         SquashOutcome::DegradeToHandoffOnly { warning } => {
                             turn.warnings.push(EphemeralNotification::ServerWarning {
@@ -617,102 +598,21 @@ where
                 engine.update_routed_context(window, native_bytes.max(serialized_bytes));
             }
 
-            if let Some(engine) = self
-                .tower_engine
-                .as_ref()
-                .filter(|_| self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none())
-            {
-                let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
-                let idle_secs =
-                    self.last_cache_activity_ms.map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
+            let check = if self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none() {
                 let caps = self.backend.capabilities_for(&effective_target.provider_id);
-                let decision = engine.evaluate_handoff(usage_tokens, &self.features, &caps, idle_secs);
-                let decision = if self.model_managed_window(&effective_target.provider_id) {
-                    engine.soften_for_model_managed(decision, &self.features, &caps, idle_secs)
+                self.check_window(&effective_target.provider_id, &caps)
+            } else {
+                None
+            };
+            if let Some(check) = check {
+                handoff_decision = if check.decision.action == HandoffAction::None {
+                    turn.pre_request_handoff_decision.take().or(Some(check.decision))
                 } else {
-                    decision
+                    Some(check.decision)
                 };
-                let force_reason = match decision.action {
-                    HandoffAction::ForceHandoff { reason } => Some(reason),
-                    HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
-                    _ => None,
-                };
-                handoff_decision = if decision.action == HandoffAction::None {
-                    turn.pre_request_handoff_decision.take().or(Some(decision))
-                } else {
-                    Some(decision)
-                };
-
-                if let Some(reason) = force_reason {
-                    if engine.config().auto_handoff_on_force
-                        && !self.handoff_blocked_by_background(&effective_target.provider_id)
-                    {
-                        let store = Arc::clone(&self.store);
-                        let engine_mut = self.tower_engine.as_mut().expect("tower_engine");
-                        let res = {
-                            let mut working_engine = engine_mut.clone();
-                            let sid = self.session_id.clone();
-                            let features = self.features.clone();
-                            let window_messages = self.window_messages.clone();
-                            let file_change_cut = self.last_file_change_cut;
-                            let handoff_res = tokio::task::spawn_blocking(move || {
-                                let res = execute_store_skeletal_handoff(
-                                    &store,
-                                    &sid,
-                                    &mut working_engine,
-                                    &features,
-                                    &window_messages,
-                                    reason,
-                                    file_change_cut,
-                                );
-                                (working_engine, res)
-                            })
-                            .await;
-                            match handoff_res {
-                                Ok((updated_engine, Ok(out))) => {
-                                    *engine_mut = updated_engine;
-                                    for (_, ev) in out.persisted_events {
-                                        turn.events.push(ev);
-                                    }
-                                    apply_checkpoint_sealed(
-                                        &mut self.checkpoints,
-                                        &mut self.active_checkpoint,
-                                        &mut self.tx_start_checkpoint,
-                                        out.sealed_checkpoint,
-                                    );
-                                    Some(out.handoff)
-                                }
-                                Ok((_, Err(err))) => {
-                                    turn.warnings.push(EphemeralNotification::ServerWarning {
-                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
-                                        message: err.to_string(),
-                                    });
-                                    None
-                                }
-                                Err(err) => {
-                                    turn.warnings.push(EphemeralNotification::ServerWarning {
-                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
-                                        message: err.to_string(),
-                                    });
-                                    None
-                                }
-                            }
-                        };
-
-                        if let Some(handoff) = res {
-                            self.window_messages = handoff.retained_messages;
-                            self.tx_start_checkpoint = None;
-                            self.exploration_basis_checkpoint = None;
-                            self.cumulative_tx_exploration_tokens = 0;
-                            self.cumulative_tx_thinking_tokens = 0;
-                            self.last_cache_activity_ms = None;
-                            self.invalidate_cache("context_changed");
-                            self.last_canonical_input_usage = None;
-                            self.estimated_window_tokens = 0;
-                            self.window_usage_source = WindowUsageSource::LocalEstimated;
-                            self.tier_router.notify_all_context_compacted();
-                            hot_cache_preserved = false;
-                        }
+                if let Some(reason) = check.forced {
+                    if self.change_window(&mut turn, reason, None).await {
+                        hot_cache_preserved = false;
                     }
                 }
             }
@@ -868,47 +768,13 @@ where
                 _ => None,
             })
             .collect();
-        results.extend(open.into_iter().map(|call_id| Block::ToolResult {
-            call_id,
-            content: format!("CANCELLED: {reason}"),
-            is_error: true,
-            images: Vec::new(),
-            artifact_ref: None,
-        }));
+        results.extend(open.into_iter().map(|call_id| unanswered_call(call_id, format!("CANCELLED: {reason}"))));
         if results.is_empty() {
             return;
         }
         let message = self.make_message(Role::Tool, results, Provenance::CoreSynthetic);
         turn.messages.push(message);
     }
-}
-
-/// A failed request whose error text is the provider's safety-classifier block
-/// (Claude Code CLI bridge: "API Error: ... safeguards flagged this message (https://www.anthropic.com/legal/aup)").
-pub(super) fn is_safety_block_error(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    m.contains("safeguards flagged") || m.contains("anthropic.com/legal/aup")
-}
-
-/// A provider stop that means the safety classifier blocked the reply
-/// (Anthropic stop_reason "refusal"; OpenAI finish_reason / incomplete_details.reason "content_filter").
-pub(super) fn is_safety_block(finish_reason: &str, native: Option<&str>) -> bool {
-    [finish_reason, native.unwrap_or("")]
-        .iter()
-        .any(|raw| matches!(raw.to_ascii_lowercase().as_str(), "refusal" | "content_filter"))
-}
-
-/// Maps a provider stop/finish reason that means "output limit hit" to a stable label.
-pub(super) fn truncation_reason(finish_reason: &str, native: Option<&str>) -> Option<String> {
-    for raw in [finish_reason, native.unwrap_or("")] {
-        match raw.to_ascii_lowercase().as_str() {
-            "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => {
-                return Some(raw.to_ascii_lowercase());
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 pub(super) fn compute_exploration_tokens(messages: &[Message]) -> u64 {
@@ -925,133 +791,4 @@ pub(super) fn compute_exploration_tokens(messages: &[Message]) -> u64 {
                 .sum::<u64>()
         })
         .sum()
-}
-
-pub(super) struct CountingWriter(u64);
-
-impl std::io::Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len() as u64);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Sequence numbers of the session's stored messages. When they cannot be read the set is empty,
-/// and a note that points at one of them is stored as unverified.
-pub(super) fn stored_message_seqs(store: &Store, session: &str) -> BTreeSet<u64> {
-    store.read_with(|c| harness_store::part_compaction::session_seqs(c, session, u64::MAX)).unwrap_or_else(|err| {
-        eprintln!(
-            "session {session}: could not read the stored sequence numbers, note evidence stays unverified: {err}"
-        );
-        BTreeSet::new()
-    })
-}
-
-/// Approximate JSON length of `value`, without formatting numbers or escapes.
-fn rough_json_len(value: &Value) -> u64 {
-    match value {
-        Value::Null | Value::Bool(_) => 5,
-        Value::Number(_) => 8,
-        Value::String(text) => 2 + text.len() as u64,
-        Value::Array(items) => 2 + items.iter().map(|item| 1 + rough_json_len(item)).sum::<u64>(),
-        Value::Object(fields) => {
-            2 + fields.iter().map(|(key, field)| 4 + key.len() as u64 + rough_json_len(field)).sum::<u64>()
-        }
-    }
-}
-
-/// Fast zero-allocation window JSON byte estimator; only runs a zero-alloc streaming JSON count
-/// when the rough size approaches the 20 MiB byte cap (>= 3 MiB), eliminating per-step `to_vec`.
-pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
-    const EXACT_COUNT_THRESHOLD: u64 = 3 * 1024 * 1024;
-    let mut rough: u64 = 2;
-    for msg in messages {
-        rough = rough
-            .saturating_add(256)
-            .saturating_add(msg.id.0.len() as u64)
-            .saturating_add(msg.skeletal_summary.len() as u64);
-        for block in &msg.blocks {
-            rough = rough.saturating_add(match block {
-                Block::Text { text } => 32 + text.len() as u64,
-                Block::Reasoning { text, signature } => {
-                    48 + text.len() as u64 + signature.as_deref().map_or(0, |s| s.len() as u64)
-                }
-                Block::ToolUse { call_id, name, input, rationale, .. } => {
-                    128 + call_id.0.len() as u64
-                        + name.len() as u64
-                        + rough_json_len(input)
-                        + rationale.as_deref().map_or(0, |r| r.len() as u64)
-                }
-                Block::ToolResult { call_id, content, images, .. } => {
-                    64 + call_id.0.len() as u64 + content.len() as u64 + (images.len() as u64) * 192
-                }
-                Block::Image { alt_text, .. } => 160 + alt_text.as_deref().map_or(0, |a| a.len() as u64),
-                Block::PrefetchedContext { slices } => slices
-                    .iter()
-                    .map(|s| 64 + s.path.len() as u64 + s.verbatim_lines.len() as u64 + s.reason.len() as u64)
-                    .sum(),
-                Block::SystemSquash { summary, .. } => 48 + summary.len() as u64,
-                Block::HarnessNote { source, text } => 48 + source.len() as u64 + text.len() as u64,
-            });
-        }
-        for item in &msg.native_items {
-            rough = rough.saturating_add(
-                64 + item.backend.len() as u64 + item.kind.len() as u64 + rough_json_len(&item.payload),
-            );
-        }
-        for note in &msg.extracted_notes {
-            rough = rough.saturating_add(64 + note.content.len() as u64);
-        }
-    }
-    if rough < EXACT_COUNT_THRESHOLD {
-        return rough;
-    }
-    let mut counter = CountingWriter(0);
-    serde_json::to_writer(&mut counter, messages).map(|()| counter.0).unwrap_or(u64::MAX)
-}
-
-pub(super) fn estimate_local_window_tokens(engine: Option<&TowerEngine>, window_messages: &[Message]) -> u64 {
-    // A restart may not know the final provider prefix, but known message
-    // blocks must have the same weights as assembly (including image refs).
-    let msg_tokens: u64 = window_messages.iter().map(harness_context::estimate_message_tokens).sum();
-    let layer3_tokens = engine.and_then(|e| e.state().sealed_layer3_text.as_deref()).map(estimate_tokens).unwrap_or(0);
-    msg_tokens.saturating_add(layer3_tokens)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use harness_types::NativeItem;
-
-    fn assistant_message(blocks: Vec<Block>, native_items: Vec<NativeItem>) -> Message {
-        Message {
-            id: MessageId::new("m1"),
-            seq: 1,
-            role: Role::Assistant,
-            blocks,
-            extracted_notes: Vec::new(),
-            skeletal_summary: String::new(),
-            canonical_bytes_ref: None,
-            source: Provenance::CoreSynthetic,
-            is_pinned: false,
-            complete: true,
-            native_items,
-        }
-    }
-
-    #[test]
-    fn window_size_includes_tool_inputs_and_native_payloads() {
-        // Above the size from which the window is counted exactly.
-        let large = json!({"text": "x".repeat(4 * 1024 * 1024)});
-        let call =
-            Block::ToolUse { call_id: CallId::new("c1"), name: "write".into(), input: large.clone(), rationale: None };
-        let native = NativeItem { backend: "claude-bridge".into(), kind: "message".into(), payload: large };
-        for window in [vec![assistant_message(vec![call], vec![])], vec![assistant_message(vec![], vec![native])]] {
-            let exact = serde_json::to_vec(&window).unwrap().len() as u64;
-            assert_eq!(estimate_serialized_window_bytes(&window), exact);
-        }
-    }
 }

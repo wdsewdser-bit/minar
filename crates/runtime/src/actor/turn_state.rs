@@ -5,7 +5,7 @@ pub(super) struct QueuedTurn {
     pub(super) device_id: DeviceId,
     pub(super) request: TurnRequest,
     pub(super) deferred: Option<DeferredInput>,
-    pub(super) reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
+    pub(super) reply: Reply<TurnOutcome>,
 }
 
 impl QueuedTurn {
@@ -198,14 +198,6 @@ pub(super) fn parse_tool_loop_diagnosis(text: &str) -> (bool, String) {
     (is_loop, hint.chars().take(500).collect())
 }
 
-pub(super) struct ToolBatch {
-    pub(super) executed: Vec<(CollectedToolCall, ToolExecResult)>,
-    pub(super) skipped: Vec<CallId>,
-    pub(super) streak: Option<ToolFailureStreak>,
-    pub(super) stop_reason: Option<String>,
-    pub(super) diagnose: bool,
-}
-
 pub(super) struct CacheRequestObservation {
     pub(super) at: tokio::time::Instant,
     pub(super) read: u64,
@@ -283,7 +275,7 @@ macro_rules! active_turn {
             pub(super) cancel_deadline: Option<tokio::time::Instant>,
             pub(super) interrupted_text: String,
             pub(super) dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>, Vec<RejectionError>)>,
-            pub(super) reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
+            pub(super) reply: Option<Reply<TurnOutcome>>,
             pub(super) cancel: CancellationToken,
             pub(super) phase: InFlightPhase,
             pub(super) cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
@@ -296,6 +288,14 @@ macro_rules! active_turn {
                 ActiveProgress { $( $field: self.$field.clone(), )* }
             }
 
+            /// The turn goes on in another window. A later failed step would report the sizes measured in the old one.
+            pub(super) fn forget_window_samples(&mut self) {
+                self.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.last_reported_sample = 0;
+                self.last_assembled = None;
+                self.prepared_input_estimate = None;
+            }
+
             pub(super) fn estimated_prepared_input_tokens(&self) -> Option<u64> {
                 self.prepared_input_estimate.or_else(|| {
                     self.last_assembled.as_ref().map(|ctx| ctx.budget.total_tokens)
@@ -306,7 +306,7 @@ macro_rules! active_turn {
             pub(super) fn attach(self, phase: InFlightPhase, fence: FenceSlot, input_control: Arc<crate::TurnInputControl>,
                 cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
                 observations: mpsc::Receiver<CacheRequestObservation>,
-                reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
+                reply: Reply<TurnOutcome>) -> ActiveTurn {
                 ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
                     cache_observations: Some(observations), reply: Some(reply), dispatching: None, cancel_deadline: None, interrupted_text: String::new() }
             }
@@ -424,7 +424,6 @@ pub(super) struct SessionActor<B, T> {
     pub(super) next_run_seq: u64,
     pub(super) next_input_seq: u64,
     pub(super) next_msg_seq: u64,
-    pub(super) startup_warnings_emitted: bool,
     pub(super) next_step_routing_mode: RoutingMode,
     pub(super) pending_once_override: Option<ModelSelector>,
     pub(super) tier_history: harness_types::auto_tier::TierHistory,
@@ -442,6 +441,23 @@ pub(super) struct SessionActor<B, T> {
     pub(super) busy_wake_tx: Option<mpsc::Sender<()>>,
     /// A wake was consumed while a turn ran; repeat it once the turn ends.
     pub(super) job_wake_deferred: bool,
+}
+
+impl ActiveTurn {
+    /// Tells the user now and keeps it in the history of the session.
+    pub(super) fn warn(&mut self, code: &str, message: String) {
+        self.events.push(PersistentEvent::ProviderWarning { code: code.to_owned(), message: message.clone() });
+        self.warnings.push(EphemeralNotification::ServerWarning { code: code.to_owned(), message });
+    }
+
+    /// Books the end of a temporary override.
+    pub(super) fn note_tier_revert(&mut self, revert: TierRevertOutcome) {
+        if revert.reverted {
+            self.reverted_in_turn = true;
+            self.reverted_tier_name = Some(format!("{:?}", revert.to.tier).to_lowercase());
+        }
+        self.events.extend(revert.event);
+    }
 }
 
 /// Aborts the wrapped task when dropped, so cancelling a batch also stops its in-flight call.

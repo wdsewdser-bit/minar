@@ -1,4 +1,4 @@
-use harness_types::features::{bridge_tool_definitions, tool_surface_for_features};
+use harness_types::tool_schema::{bridge_tool_definitions, tool_surface_for_features};
 use harness_types::{HarnessFeatures, ToolSurfaceMode};
 #[test]
 fn bridge_browser_surface_uses_native_schema_and_honors_session_access() {

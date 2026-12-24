@@ -22,14 +22,15 @@ use harness_context::{
 use harness_store::{Store, StoreError};
 use harness_tools::ToolsError;
 use harness_types::backend::StableDeveloperPrefix;
-use harness_types::events::{PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus};
-use harness_types::features::tool_surface_for_features;
+use harness_types::events::{PinTargetKind, PreflightCompileStatus, RunStatus};
+use harness_types::message::PrefetchedSlice;
 use harness_types::rpc::{CompactMode, RevertMode};
+use harness_types::tool_schema::tool_surface_for_features;
 use harness_types::{
-    clock, BlobRef, Block, CallId, CheckpointId, DeviceId, EphemeralNotification, EpochId, HarnessFeatures, InputId,
-    Message, MessageId, ModelEvent, ModelSelector, OperationId, OverrideDuration, PersistentEvent, PreparedRequest,
-    Provenance, ProviderError, ProviderId, QuotaBucketId, RejectionError, RequestCapabilities, Role, RunId, SessionId,
-    StepId, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
+    clock, BlobRef, Block, CallId, CheckpointId, Clock, DeviceId, EphemeralNotification, EpochId, HandoffTrigger,
+    HarnessFeatures, InputId, Message, MessageId, ModelEvent, ModelSelector, OperationId, OverrideDuration,
+    PersistentEvent, PreparedRequest, Provenance, ProviderError, ProviderId, QuotaBucketId, RejectionError,
+    RequestCapabilities, Role, RunId, SessionId, StepId, SystemClock, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -38,27 +39,28 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use self::commands::{ActorCommand, DeferredInput, TurnReply};
+use self::commands::{ActorCommand, DeferredInput, Reply, TurnReply};
 use self::consult::consult_prefix;
 use self::contracts::MAX_AUTO_CONTINUES;
 use self::effort::parse_effort_selector;
+use self::finish_reason::{is_safety_block, is_safety_block_error, truncation_reason};
 use self::hot::{FenceSlot, HotCommand};
 use self::stream_runner::{
     collect_step, execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation,
 };
-use self::tool_batch::prune_read_reports;
-use self::turn_finish::{
-    compute_exploration_tokens, estimate_local_window_tokens, estimate_serialized_window_bytes, is_safety_block,
-    is_safety_block_error, stored_message_seqs, truncation_reason,
-};
+use self::tool_batch::{prune_read_reports, ToolBatch};
+use self::tool_runner::ReportedStop;
+use self::turn_finish::compute_exploration_tokens;
 use self::turn_state::{
     parse_tool_loop_diagnosis, partial_usage_gate_context, render_deferred_job, reply_closed_to_command, AbortOnDrop,
     ActiveProgress, ActiveTurn, CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase,
-    QueuedTurn, SessionActor, StepFailure, StepModelOutput, StreakAction, ToolBatch, ToolFailureStreak,
-    DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT,
-    TOOL_LOOP_NUDGE,
+    QueuedTurn, SessionActor, StepFailure, StepModelOutput, StreakAction, ToolFailureStreak, DEFERRED_JOB_BATCH_BYTES,
+    DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
 };
-use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock, SystemClock};
+use self::window_size::{estimate_local_window_tokens, estimate_serialized_window_bytes};
+use crate::cache_guard::{
+    load_downgrades, save_downgrade, CacheDowngradeEvent, CacheInvalidationGuard, CAPABILITY_TABLE_VERSION,
+};
 use crate::early_stop::{EarlyStopContext, EarlyStopDecision, CONTINUE_NOTE};
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason};
 use crate::rewind::{
@@ -70,7 +72,7 @@ use crate::rewind::{
 };
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
-    OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRouter, TierRouterConfig, TierRouterError,
+    OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRevertOutcome, TierRouter, TierRouterConfig, TierRouterError,
 };
 use crate::tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};
 
@@ -90,8 +92,11 @@ mod hot;
 mod keepalive;
 mod notes;
 mod run_loop;
+mod safety;
+mod start;
 mod step_input;
 mod step_launch;
+mod step_output;
 mod step_result;
 mod stream_runner;
 mod tool_batch;
@@ -100,6 +105,7 @@ mod tool_runner;
 mod turn_finish;
 mod turn_start;
 mod window;
+mod window_size;
 
 pub use self::backend::{BoxFuture, ModelStream, RuntimeBackend};
 pub use self::config::{SessionActorConfig, DEFAULT_MAX_PENDING_TURNS};

@@ -1,7 +1,7 @@
 //! A turn checkpoint names the stored bodies of its window messages instead of repeating them.
 
 use harness_runtime::rewind::{persist_turn_commit, ContextSpecPayload, StoreTurnCommitRequest};
-use harness_types::events::{Provenance, Role};
+use harness_types::message::{Provenance, Role};
 use harness_types::{CheckpointId, Message, MessageId, RunId};
 
 use super::*;

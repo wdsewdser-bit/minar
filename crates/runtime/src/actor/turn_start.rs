@@ -233,12 +233,7 @@ where
             let result = if let Some(d) =
                 tier_decision.as_ref().filter(|d| !d.advice.shadow && d.reason != "explicit_selection")
             {
-                self.tier_router.apply_auto_selection(
-                    selector,
-                    &caps,
-                    self.estimated_window_tokens,
-                    d.switch_breaks_cache,
-                )
+                self.tier_router.apply_auto_selection(selector, self.estimated_window_tokens, d.switch_breaks_cache)
             } else {
                 let caps = self.switch_capabilities(&selector);
                 self.tier_router.apply_override(selector, &caps, self.estimated_window_tokens)
@@ -289,13 +284,6 @@ where
             budget_ref: BlobRef::from_bytes(b"{}", "application/json"),
             authorization_ref: "local".to_string(),
         });
-
-        let initial_warnings = if !self.startup_warnings_emitted {
-            self.startup_warnings_emitted = true;
-            self.tier_router.cache_guard().startup_warnings().to_vec()
-        } else {
-            Vec::new()
-        };
 
         let mut user_msg = self.make_message_with_id(
             Role::User,
@@ -409,7 +397,7 @@ where
             override_outcomes: initial_overrides,
             slump_escalations: Vec::new(),
             cache_downgrades: Vec::new(),
-            warnings: initial_warnings,
+            warnings: Vec::new(),
             rejections: Vec::new(),
             tool_outputs: Vec::new(),
             tool_failure_streak: None,
@@ -446,7 +434,7 @@ where
                 return true;
             }
         }
-        self.launch_next_step(&mut turn);
+        self.launch_next_step(&mut turn).await;
         self.state = SessionActorState::Running;
         self.active_turn = Some(turn);
         true

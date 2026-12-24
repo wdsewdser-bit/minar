@@ -154,7 +154,6 @@ pub struct SessionActorSnapshot {
     pub pending_turns: usize,
     pub hot_cache_preserved: bool,
     pub completed_turns: u64,
-    pub startup_warnings: Vec<EphemeralNotification>,
     pub epoch_no: u64,
     pub window_message_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
