@@ -3,6 +3,8 @@
 use super::*;
 
 const MAX_PREFETCH_CANDIDATES: usize = 64;
+/// Only for a directory without git, where the list costs one disk access per file.
+const MAX_WALKED_PATHS: usize = 512;
 const MAX_PREFETCH_CANDIDATE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) fn normalize_candidate_path(path: &str) -> String {
@@ -13,27 +15,13 @@ pub(super) fn normalize_candidate_path(path: &str) -> String {
     key
 }
 
-fn collect_git_tracked_files(workspace_root: &Path, limit: usize) -> Option<Vec<String>> {
+fn collect_git_tracked_files(workspace_root: &Path) -> Option<Vec<String>> {
     let out = std::process::Command::new("git").arg("-C").arg(workspace_root).args(["ls-files", "-z"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let mut files = Vec::new();
-    for raw in out.stdout.split(|b| *b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(raw) {
-            let norm = normalize_candidate_path(s);
-            if !norm.is_empty() {
-                files.push(norm);
-                if files.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-    Some(files)
+    let paths = out.stdout.split(|b| *b == 0).filter_map(|raw| std::str::from_utf8(raw).ok());
+    Some(paths.map(normalize_candidate_path).filter(|path| !path.is_empty()).collect())
 }
 
 fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
@@ -72,10 +60,10 @@ fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limi
     }
 }
 
-fn collect_tracked_paths(workspace_root: &Path, scan_cap: usize) -> Vec<String> {
-    collect_git_tracked_files(workspace_root, scan_cap).filter(|list| !list.is_empty()).unwrap_or_else(|| {
+fn collect_tracked_paths(workspace_root: &Path) -> Vec<String> {
+    collect_git_tracked_files(workspace_root).filter(|list| !list.is_empty()).unwrap_or_else(|| {
         let mut walked = Vec::new();
-        walk_workspace_recursive(workspace_root, workspace_root, &mut walked, scan_cap);
+        walk_workspace_recursive(workspace_root, workspace_root, &mut walked, MAX_WALKED_PATHS);
         walked
     })
 }
@@ -86,8 +74,7 @@ pub(crate) fn collect_prefetch_candidates(
     session_files: &[String],
     limit: usize,
 ) -> Vec<HotFile> {
-    let scan_cap = limit.saturating_mul(8).max(256);
-    let tracked = collect_tracked_paths(workspace_root, scan_cap);
+    let tracked = collect_tracked_paths(workspace_root);
     collect_prefetch_candidates_from_tracked(workspace_root, session_files, tracked, limit)
 }
 
@@ -98,24 +85,14 @@ fn collect_prefetch_candidates_from_tracked(
     limit: usize,
 ) -> Vec<HotFile> {
     use std::io::Read;
-    let mut ordered_paths: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for path in session_files {
-        let norm = normalize_candidate_path(path);
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            ordered_paths.push(norm);
-        }
-    }
-    for path in tracked {
-        if seen.insert(path.clone()) {
-            ordered_paths.push(path);
-        }
-    }
-
     let mut hot_files = Vec::new();
-    for rel in ordered_paths {
+    for rel in session_files.iter().map(|path| normalize_candidate_path(path)).chain(tracked) {
         if hot_files.len() >= limit {
             break;
+        }
+        if rel.is_empty() || !seen.insert(rel.clone()) {
+            continue;
         }
         let Ok(wp) = harness_tools::files::resolve_workspace_path(workspace_root, &rel) else {
             continue;
@@ -289,11 +266,10 @@ pub(super) fn collect_prefetch_context(
     recent_turns: Vec<String>,
 ) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
     // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
-    let scan_cap = MAX_PREFETCH_CANDIDATES.saturating_mul(8).max(256);
     let (tracked, ((ledger_text, db_files, tool_logs), db_ms), scan_ms) = std::thread::scope(|s| {
         let fs_handle = s.spawn(|| {
             let t0 = std::time::Instant::now();
-            let paths = collect_tracked_paths(workspace_root, scan_cap);
+            let paths = collect_tracked_paths(workspace_root);
             (paths, t0.elapsed().as_millis() as u64)
         });
         let db_res = collect_prefetch_db(store, session_id);
@@ -305,12 +281,14 @@ pub(super) fn collect_prefetch_context(
     session_files.extend(db_files);
     // Repository paths expand a working set, but cannot create one on their own.
     // Keep the index for explicit lookups and traceback frames on a fresh session.
-    let hot_files =
-        if session_files.is_empty() && !explicit_request && prefetch_stack_seeds(&tool_logs, &tracked).is_empty() {
-            Vec::new()
-        } else {
-            collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
-        };
+    let framed = prefetch_stack_seeds(&tool_logs, &tracked);
+    let hot_files = if session_files.is_empty() && !explicit_request && framed.is_empty() {
+        Vec::new()
+    } else {
+        // The files of a traceback come before the rest of the repository, which is cut off.
+        session_files.extend(framed.into_iter().map(|seed| seed.path));
+        collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
+    };
     let fs_ms = scan_ms.saturating_add(hash_start.elapsed().as_millis() as u64);
     (hot_files, ledger_text, recent_turns, tool_logs, fs_ms, db_ms)
 }

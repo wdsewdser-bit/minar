@@ -649,6 +649,41 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     assert!(fallback_collected.iter().any(|h| h.path == "sub/dir/target.rs"));
 }
 
+/// `git ls-files` is sorted, so the file of a traceback can be anywhere in the list.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let repo = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| {
+        let path = repo.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    (0..600).for_each(|i| write(&format!("a/{i:03}.py"), "x\n"));
+    write("web/jobs/worker.py", &"# line\n".repeat(300));
+    for args in [&["init"][..], &["add", "."]] {
+        let out = harness_process::command("git").arg("-C").arg(repo.path()).args(args).output().expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let traceback = "Traceback (most recent call last):\n  File \"/srv/app/web/jobs/worker.py\", line 252, in run\nRuntimeError: quota exceeded";
+    append_observed_event(
+        &f.service.dispatcher,
+        &sid,
+        "tool.state",
+        None,
+        json!({"call_id":"run","name":"bash","state":"completed","output":json!({"stderr":traceback,"exit_code":1}).to_string()}),
+        None,
+        auth::now_ms(),
+    );
+    let (files, _, _, outputs, _, _) =
+        collect_prefetch_context(&f.service.store, &sid, repo.path(), &[], false, vec![]);
+    let paths: Vec<_> = files.into_iter().map(|file| file.path).collect();
+    assert_eq!(paths.first().map(String::as_str), Some("web/jobs/worker.py"));
+    assert_eq!(paths.len(), 64, "the candidates stay limited");
+    assert_eq!(prefetch_stack_seeds(&outputs, &paths).len(), 1);
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_slices() {
     use super::decision_settings_tests::{config, mock};

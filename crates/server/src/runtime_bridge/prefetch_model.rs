@@ -42,7 +42,7 @@ pub(super) fn prefetch_skip_reason(prompt: &PrefetchPrompt) -> Option<&'static s
     None
 }
 
-// Decode nested run_code JSON output before matching Python traceback frames.
+/// The places that the newest tracebacks name, among the candidates. Decodes nested run_code JSON output first.
 pub(super) fn prefetch_stack_seeds(outputs: &[String], candidates: &[String]) -> Vec<SliceCoordinate> {
     fn texts(value: &Value, out: &mut Vec<String>) {
         match value {
@@ -65,8 +65,10 @@ pub(super) fn prefetch_stack_seeds(outputs: &[String], candidates: &[String]) ->
             _ => {}
         }
     }
+    const MAX_SEEDS: usize = 8;
     let mut coords = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut by_path: Option<HashMap<String, Vec<usize>>> = None;
     for output in outputs.iter().rev() {
         let mut decoded = vec![output.clone()];
         // Event excerpts carry a header before the JSON result.
@@ -87,12 +89,26 @@ pub(super) fn prefetch_stack_seeds(outputs: &[String], candidates: &[String]) ->
                 else {
                     continue;
                 };
-                let normalized = path.replace('\\', "/").to_ascii_lowercase();
-                for candidate in candidates {
-                    let key = candidate.replace('\\', "/").to_ascii_lowercase();
-                    if (normalized == key || normalized.ends_with(&format!("/{key}")))
-                        && seen.insert((candidate.clone(), n))
-                    {
+                let framed = path.replace('\\', "/").to_ascii_lowercase();
+                // Built for the first frame only: most outputs have none, and a repository can have many files.
+                let by_path = by_path.get_or_insert_with(|| {
+                    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+                    for (i, candidate) in candidates.iter().enumerate() {
+                        index.entry(candidate.replace('\\', "/").to_ascii_lowercase()).or_default().push(i);
+                    }
+                    index
+                });
+                // The program may have run elsewhere, so every tail of its path can be the one in this workspace.
+                let tails = framed.match_indices('/').map(|(i, _)| &framed[i + 1..]);
+                let mut found: Vec<usize> = std::iter::once(framed.as_str())
+                    .chain(tails)
+                    .filter_map(|tail| by_path.get(tail))
+                    .flatten()
+                    .copied()
+                    .collect();
+                found.sort_unstable();
+                for candidate in found.into_iter().map(|i| &candidates[i]) {
+                    if seen.insert((candidate.clone(), n)) {
                         coords.push(SliceCoordinate {
                             path: candidate.clone(),
                             start_line: n.saturating_sub(12).max(1),
@@ -101,10 +117,13 @@ pub(super) fn prefetch_stack_seeds(outputs: &[String], candidates: &[String]) ->
                         });
                     }
                 }
+                if coords.len() >= MAX_SEEDS {
+                    coords.truncate(MAX_SEEDS);
+                    return coords;
+                }
             }
         }
     }
-    coords.truncate(8);
     coords
 }
 
