@@ -56,7 +56,7 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
         native_items: vec![],
     };
     let recent_turns = prefetch_context::prefetch_recent_turns(&[msg]);
-    let traceback = "Traceback (most recent call last):\n  File \"D:\\harness-accept-8787\\src\\jobs\\worker.py\", line 252, in dispatch\n    raise RuntimeError('quota exceeded')\nRuntimeError: quota exceeded: total=12 limit=2";
+    let traceback = "Traceback (most recent call last):\n  File \"C:\\work\\demo\\src\\jobs\\worker.py\", line 252, in dispatch\n    raise RuntimeError('quota exceeded')\nRuntimeError: quota exceeded: total=12 limit=2";
     // Session A gseq 1210: approved execution persists as bash/completed,
     // with failure status and stderr nested inside the output JSON (not state=failed).
     append_observed_event(
