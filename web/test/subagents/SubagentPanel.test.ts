@@ -121,3 +121,30 @@ test("the open task of a subagent that has ended leads to its ledger", (t) => {
   const tab = findAll(root, (node) => node.props.role === "tab").find((node) => /账本 1/.test(textOf(node)));
   assert.deepEqual(focused, [tab?.props.id]);
 });
+
+test("the work of an earlier round is built when somebody opens it", (t) => {
+  stubPage(t);
+  Object.assign(globalThis, {
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+  });
+  t.after(() => Reflect.deleteProperty(globalThis, "ResizeObserver"));
+  const events = [
+    event("message.finalized", { role: "user", text: "first task" }),
+    event("tool.state", { call_id: "c1", name: "run_code", state: "completed" }),
+    event("message.finalized", { role: "assistant", text: "first conclusion" }),
+    event("run.finished", { status: "succeeded" }),
+    event("message.finalized", { role: "user", text: "second task" }),
+  ];
+  const { root, dispose } = mountWith(nodes, SubagentDetail, detail(events));
+  t.after(dispose);
+  const earlier = findAll(root, (node) => /cs-earlier/.test(node.props.class ?? ""))[0];
+  assert.match(textOf(earlier), /第 1 轮.*1 次工具/);
+  assert.doesNotMatch(textOf(earlier), /first conclusion/);
+  earlier.props.onToggle({ currentTarget: { open: true } });
+  assert.match(textOf(earlier), /first task.*first conclusion/s);
+  earlier.props.onToggle({ currentTarget: { open: false } });
+  assert.doesNotMatch(textOf(earlier), /first conclusion/);
+});

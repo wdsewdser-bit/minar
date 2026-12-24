@@ -1,4 +1,5 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
+import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
 import { errorText } from "../../lib/errors.ts";
@@ -54,15 +55,19 @@ function EarlierRound(props: { round: ChildSessionViewData; number: number; read
   // A round without an end was cut off.
   const outcome = () => props.round.terminalStatus ?? "failed";
   return (
-    <details class="fold act cs-earlier">
-      <summary>
-        <span class={"act-dot is-" + stateMark(outcome())} aria-hidden="true" />
-        <span class="k">第 {props.number} 轮</span>
-        <span class="s">
-          {stateLabel(outcome())} · {childProcessCounts(props.round).count} 次工具
-        </span>
-        <span class="chev" aria-hidden="true" />
-      </summary>
+    <Fold
+      class="fold act cs-earlier"
+      summary={
+        <>
+          <span class={"act-dot is-" + stateMark(outcome())} aria-hidden="true" />
+          <span class="k">第 {props.number} 轮</span>
+          <span class="s">
+            {stateLabel(outcome())} · {childProcessCounts(props.round).count} 次工具
+          </span>
+          <span class="chev" aria-hidden="true" />
+        </>
+      }
+    >
       <Show when={props.round.taskText}>
         <ChildTaskText text={props.round.taskText} earlier />
       </Show>
@@ -74,7 +79,7 @@ function EarlierRound(props: { round: ChildSessionViewData; number: number; read
           <RoundAnswer round={props.round} readMessage={props.readMessage} />
         </div>
       </Show>
-    </details>
+    </Fold>
   );
 }
 
