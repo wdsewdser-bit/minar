@@ -81,7 +81,6 @@ where
                     let res = extract_notes_with_seqs(text, &self.features, &valid_seqs);
                     rejections.extend(res.diagnostics);
                     for mut tag in res.notes {
-                        // 与服务端旧路径一致地规范化枚举，避免笔记使整回合事务失败。
                         // Normalize enums like the legacy server path so notes cannot abort a turn transaction.
                         if !matches!(
                             tag.kind.as_str(),

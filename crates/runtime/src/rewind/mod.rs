@@ -1,5 +1,5 @@
 //! Snapshot-level Rewind-Squash, three-way revert (context/files/both), external conflict detection,
-//! single-write-tx event persistence, and event-sourced state reconstruction (W17).
+//! single-write-tx event persistence, and event-sourced state reconstruction.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

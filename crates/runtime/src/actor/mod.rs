@@ -1,10 +1,10 @@
-//! 会话 Actor 状态机与单任务消息循环（SPEC 0, 1.4, 3.2, W05）。
-//! Session Actor state machine and single-task message loop (SPEC 0, 1.4, 3.2, W05).
+//! The session actor. One task owns all state that changes, so turns need no locks.
 //!
-//! - 单任务持有全部会话可变状态（`SessionActorState`、`TierRouter`、`SlumpGuard`、待处理队列），无锁串行化回合；
-//! - `CancelActiveTurn` 与 `GetSnapshot` 通过 `tokio::select!` 立即响应，绝不被运行中步骤或门禁等待阻塞；
-//! - 回合结束时（无论成功、失败或取消）100% 调用 `TierRouter::on_turn_finished` 归还临时借调档位，
-//!   并在 `Succeeded` 路径按 `evaluate_idle_squash_policy` 保护只读探查热缓存。
+//! - Cancelling a turn and reading a snapshot are answered at once; a running step or a waiting approval never delays
+//!   them.
+//! - Every turn gives back a model it had borrowed, however the turn ends (`TierRouter::on_turn_finished`).
+//! - After a successful turn `evaluate_idle_squash_policy` decides whether to shrink the window; an exploration that
+//!   only read keeps its warm cache.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};

@@ -9,8 +9,7 @@ use super::hot_files::hot_file_path_key;
 use super::TowerEngine;
 
 impl TowerEngine {
-    /// 切换 Pin 永驻状态并按最新状态重新锁定 Layer 3（保证 Pin 永驻且后续回合前缀稳定）。
-    /// Toggle permanent Pin status across Layer 3 state and re-seal Layer 3 deterministically.
+    /// Pins or unpins a message, a file slice or a note. Returns whether anything changed.
     pub fn toggle_pin(
         &mut self,
         features: &HarnessFeatures,
@@ -22,7 +21,7 @@ impl TowerEngine {
         let mut changed = false;
         match target_kind {
             PinTargetKind::Message => {
-                // 同步更新当前窗口与已转入抽骨底座的历史消息，防止二次换窗时旧状态重钉或新 Pin 漏网。
+                // A message may have left the window already; without the history a handoff would bring back its old state.
                 for msg in window_messages.iter_mut().chain(self.state.recent_skeletal_history.iter_mut()) {
                     if msg.id.0 == target_id && msg.is_pinned != pinned {
                         msg.is_pinned = pinned;
@@ -99,8 +98,7 @@ impl TowerEngine {
             }
         }
 
-        // 仅在当前 epoch 尚未锁定 Layer 3 时才构建；窗口期已锁定则保持静态前缀不被中途打破。
-        // Preserve intra-epoch cache prefix stability: only build if Layer 3 is not yet sealed.
+        // A sealed layer keeps its bytes until the next handoff: the prompt cache depends on it.
         if features.enable_skeletal_handoff && self.state.sealed_layer3_text.is_none() {
             self.rebuild_sealed_layer3(features, window_messages);
         } else if !features.enable_skeletal_handoff && changed {
@@ -109,8 +107,6 @@ impl TowerEngine {
         changed
     }
 
-    /// 新增或更新账本笔记条目（按 id 幂等更新）。
-    /// Insert or update a ledger note entry by id.
     pub fn upsert_note(&mut self, note: LedgerNoteEntry) {
         if let Some(existing) = self.state.notes.iter_mut().find(|n| n.id == note.id) {
             *existing = note;

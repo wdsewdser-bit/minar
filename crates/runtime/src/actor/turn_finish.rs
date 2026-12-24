@@ -350,9 +350,8 @@ where
         }));
     }
 
-    /// 为最后一条助手消息中尚无结果的 tool_use 补上取消结果（连同 `results` 一并作为一条 Tool 消息），
-    /// 否则持久化的历史会带着孤立调用，下一次请求被提供方拒绝。
-    /// Pair every unanswered tool_use of the last assistant message before the turn is persisted.
+    /// Gives every open call of the last assistant message a cancelled result, together with `results`. Providers refuse
+    /// a history with an open call.
     pub(super) fn close_open_tool_calls(&mut self, turn: &mut ActiveTurn, mut results: Vec<Block>, reason: &str) {
         let Some(pos) = turn.messages.iter().rposition(|m| m.role == Role::Assistant) else {
             return;

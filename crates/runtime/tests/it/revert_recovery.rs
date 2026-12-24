@@ -44,7 +44,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     let workspace_id = WorkspaceId("ws-revert-comp".to_string());
     let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
-    // 1. 先跑 Turn 0 拿到基线检查点 cp0（此时磁盘上已有 a.txt=orig 与 c.txt=c-orig，尚无 b.txt）
+    // Turn 0 ends with cp0: a.txt and c.txt exist, b.txt does not.
     fs::write(ws_root.join("a.txt"), b"v1-original").unwrap();
     fs::write(ws_root.join("c.txt"), b"c-original").unwrap();
 
@@ -59,7 +59,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     handle.submit_turn(TurnRequest::new("Baseline turn")).await.unwrap();
     let cp0 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
-    // Turn 1 期间 agent：覆写 a.txt，新建 b.txt，删除 c.txt
+    // Turn 1 overwrites a.txt, creates b.txt and deletes c.txt.
     record_disk_and_store_write(
         &store,
         &workspace_id,
@@ -100,7 +100,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     let pre_revert_snap = handle.context_snapshot().await.unwrap();
     handle.shutdown().await.unwrap();
 
-    // 2. 注入“磁盘文件全部恢复成功后，最终 SQLite 提交失败”的钩子
+    // All files are restored, then the commit fails.
     struct FailOnCommitHook {
         applied: Mutex<Vec<String>>,
         saw_a_restored_before_commit: Mutex<bool>,
@@ -112,7 +112,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
             Ok(())
         }
         fn before_store_commit(&self) -> Result<(), StoreError> {
-            // 提交前那一刻磁盘已经被恢复成 v1-original 了
+            // At this moment the disk is already restored.
             let a_path = self.applied.lock().unwrap().iter().find(|n| *n == "a.txt").cloned();
             if a_path.is_some() {
                 *self.saw_a_restored_before_commit.lock().unwrap() = true;
@@ -155,18 +155,18 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     assert!(res.is_err(), "forced final tx failure must return Err");
     assert!(*hook.saw_a_restored_before_commit.lock().unwrap());
 
-    // 3. 断言磁盘三类变更全部被进程内 CAS 补偿回“回退前状态”
+    // All three kinds of change are back on disk.
     assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"v2-agent-edit");
     assert_eq!(fs::read(ws_root.join("b.txt")).unwrap(), b"agent-created-b");
     assert!(!ws_root.join("c.txt").exists(), "c.txt must be deleted back after compensation");
 
-    // 4. 断言数据库未发生回退
+    // The store knows nothing of a revert.
     let post_fail_ctx = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(post_fail_ctx.window_messages.len(), pre_revert_snap.window_messages.len());
     let phases = recorded_file_phases(&store, &session_id);
     assert!(!phases.is_empty() && phases.values().all(|phase| phase == "applied"), "{phases:?}");
 
-    // 5. 若某文件补偿失败，错误消息必须明确包含失败路径与失败原因
+    // If a file cannot be put back, the error names it and says why.
     let fail_comp_hook = Arc::new(FailOnCommitHook {
         applied: Mutex::new(Vec::new()),
         saw_a_restored_before_commit: Mutex::new(false),
@@ -216,7 +216,7 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
     handle.submit_turn(TurnRequest::new("Baseline turn")).await.unwrap();
     let cp0 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
-    // a.txt 被改写；d.txt 由 agent 新建后又删除，回退前后磁盘上都不存在。
+    // d.txt was created and deleted again, so it is not on disk before or after the revert.
     record_disk_and_store_write(
         &store,
         &workspace_id,
@@ -284,7 +284,7 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
     assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"v2-agent-edit");
     assert!(!ws_root.join("d.txt").exists());
 
-    // 补偿成功后挂起的回退意图已清除，后续文件回退不会被“仍需恢复”拒绝。
+    // Nothing is left to recover, so the next revert is not refused.
     execute_store_revert_with_hook(&store, &req, &cfg, &HarnessFeatures::default(), None)
         .expect("follow-up revert must not be blocked by a stale rewind intent");
     assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"v1-original");

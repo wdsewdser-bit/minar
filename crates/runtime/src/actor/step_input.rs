@@ -237,7 +237,6 @@ pub(super) const MAX_STEP_INPUT_BYTES: usize = 16 * 1024;
 pub(super) fn step_input_byte_budget(turn: &ActiveTurn, window: Option<u64>, base_estimate: u64) -> usize {
     let usage = turn.last_usage.as_ref().map(compute_handoff_input_usage).map_or(0, |u| u.total_input_tokens);
     window.map_or(MAX_STEP_INPUT_BYTES, |limit| {
-        // 输出预留最多占窗口一半：默认输出上限 128k 时，256k 窗口仍有余量，小窗口不会被预留吃光。
         // Reserve at most half the window for output so a 128k default cannot starve small windows.
         limit
             .saturating_sub(base_estimate.max(usage))

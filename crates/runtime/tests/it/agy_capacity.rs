@@ -1,4 +1,4 @@
-//! 模型容量与字节上限交接 / Model capacity and byte-limit handoff.
+//! Model capacity and byte-limit handoff.
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};

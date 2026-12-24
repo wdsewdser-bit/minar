@@ -6,7 +6,7 @@ use harness_context::DEFAULT_IMAGE_TTL_TURNS;
 use harness_types::Tier;
 use serde::{Deserialize, Serialize};
 
-/// 会话级上下文拼装与抽骨塔静态配置 / Per-session configuration for sandwich & skeletal tower assembly.
+/// Per-session configuration for sandwich & skeletal tower assembly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextAssemblyConfig {
     pub model_window: u64,

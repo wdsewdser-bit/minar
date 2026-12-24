@@ -1,7 +1,6 @@
 use super::*;
 
-/// 在 Store 单写事务中切换 Pin 永驻状态并同步更新 Layer 3 锁定文本与事件日志。
-/// Toggle permanent Pin status in Store & TowerEngine atomically in a single write tx.
+/// Pins or unpins an item in the store and in the running tower.
 pub fn execute_store_pin_toggle(
     store: &Store,
     session_id: &SessionId,
@@ -12,7 +11,7 @@ pub fn execute_store_pin_toggle(
     target_id: &str,
     pinned: bool,
 ) -> Result<PinToggleOutcome, RuntimeError> {
-    // 写时复制：先在副本计算 Pin 变更与 Layer 3，Store 提交成功后再提交内存修改。
+    // Works on copies: the running state must not change if the store fails.
     let mut working_engine = tower_engine.clone();
     let mut working_msgs = window_messages.to_vec();
     let changed = working_engine.toggle_pin(features, &mut working_msgs, target_kind, target_id, pinned);
@@ -82,7 +81,6 @@ pub fn execute_store_pin_toggle(
     })
 }
 
-/// 在 Store 单写事务中同步落盘一条结构化笔记（返回前即可重放）。
 /// Persist a ledger note in Store before returning to caller.
 pub fn execute_store_record_note(
     store: &Store,
@@ -97,7 +95,6 @@ pub fn execute_store_record_note(
     Ok(events)
 }
 
-/// 在 Store 单写事务中批量落盘热文件工作集条目更新（合并为单事务写入）。
 /// Persist a batch of hot-file workset entries in Store in a single write transaction.
 pub fn execute_store_upsert_hot_files(
     store: &Store,
@@ -116,8 +113,6 @@ pub fn execute_store_upsert_hot_files(
         )?;
         for file in files {
             let path_key = crate::tower::hot_file_path_key(&file.path_display);
-            // 调用方（在线 Actor）已完成唯一一次合并：此处与事件载荷都原样写入，
-            // 不再参照库内旧行的 is_pinned 二次合并，避免表行/事件与在线内存状态分叉。
             // The live actor already performed the single merge: persist the payload verbatim so the
             // table row, the event payload, and the online state can never disagree.
 
@@ -160,7 +155,6 @@ pub fn execute_store_upsert_hot_files(
     Ok(events)
 }
 
-/// 查询目标微事务区间 (basis_checkpoint, now] 内真实的 applied 文件变更与最近批次预检状态。
 /// Query real applied file changes and latest preflight status inside target micro-tx (basis, now].
 pub fn query_tx_writes_and_preflight(
     store: &Store,

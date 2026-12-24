@@ -107,7 +107,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
 
-    // 连续两次失败：第 1 次 STALE_REVISION，第 2 次 ANCHOR_MISMATCH（或 h.bash 非零退出）
+    // Two failures of different kinds in a row.
     tools.push_results([
         ToolExecResult {
             slump_signal: Some(SlumpSignal::StaleRevision),
@@ -145,11 +145,11 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     assert_eq!(outcome.slump_escalations[0].to_tier, Tier::Med);
     assert_eq!(outcome.slump_escalations[0].header, SLUMP_HEADER);
 
-    // 验证第 2 次工具输出头部已注入标准提示 / Header injected into 2nd tool output.
+    // Header injected into 2nd tool output.
     assert!(!outcome.tool_outputs[0].output.starts_with(SLUMP_HEADER));
     assert!(outcome.tool_outputs[1].output.starts_with(SLUMP_HEADER));
 
-    // 验证第 3 步已自动提档至 Med（agy/4h）发送给模型，且回合结束后按 turn 归还基准 Low（不改写 baseline_tier）。
+    // This turn stays on Low: Med is only scheduled, for the next turn, and the baseline does not change.
     let reqs = backend.recorded_requests();
     assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[0].tier, Tier::Low);
@@ -185,17 +185,17 @@ fn slump_guard_single_failure_and_intermediate_success_do_not_escalate() {
     let features = HarnessFeatures::ultra_saver();
     let mut guard = SlumpGuard::new();
 
-    // 1 次报错不提档 / Single failure must not escalate.
+    // Single failure must not escalate.
     let first = guard.observe_failure(&features, Tier::Low, SlumpSignal::AnchorMismatch);
     assert!(first.is_none());
     assert_eq!(guard.consecutive_failures(), 1);
 
-    // 中间被计数操作成功清零 / Tracked tool success resets streak to zero.
+    // Tracked tool success resets streak to zero.
     assert!(SlumpGuard::is_tracked_tool("h.edit"));
     guard.record_tracked_success();
     assert_eq!(guard.consecutive_failures(), 0);
 
-    // 再来 1 次报错仍不提档 / Another single failure does not escalate.
+    // Another single failure does not escalate.
     let second = guard.observe_failure(&features, Tier::Low, SlumpSignal::BashNonZeroExit { exit_code: 2 });
     assert!(second.is_none());
     assert_eq!(guard.consecutive_failures(), 1);
@@ -231,8 +231,8 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
 
-    // Turn 1: Low -> 2 次连续失败 -> 提档 Med 执行第 3 步 -> Idle 归还 Low。
-    // Turn 2: 再次从 Low 起步 -> 2 次连续失败 -> 再次触发提档 Med -> Idle 归还 Low。
+    // Turn 1 fails twice on Low and ends on Low.
+    // Turn 2 runs on the borrowed Med, where failures do not count, and gives it back. Turn 3 is on Low again.
     tools.push_results([
         ToolExecResult { slump_signal: Some(SlumpSignal::StaleRevision), ..ToolExecResult::failed("stale 1") },
         ToolExecResult { slump_signal: Some(SlumpSignal::AnchorMismatch), ..ToolExecResult::failed("anchor 2") },
@@ -283,7 +283,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
 
 #[tokio::test]
 async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
-    // 场景 A：失败 edit -> 成功 read -> 失败 edit => 必须触发熔断提档。
+    // Failed edit, read, failed edit: a read does not break the row of failures.
     let backend_a = Arc::new(FakeBackend::default());
     let tools_a = Arc::new(FakeToolRunner::new());
     tools_a.push_results([
@@ -312,7 +312,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
     assert_eq!(borrowed.effective_target.tier, Tier::Med);
     actor_a.shutdown().await.expect("shutdown a");
 
-    // 场景 B：失败 edit -> 成功 edit -> 失败 edit => 不触发熔断提档。
+    // Failed edit, edit that works, failed edit: no two failures in a row.
     let backend_b = Arc::new(FakeBackend::default());
     let tools_b = Arc::new(FakeToolRunner::new());
     tools_b.push_results([

@@ -8,25 +8,20 @@ use super::tier1::format_extracted_note;
 use super::LineTokenTracker;
 use crate::{estimate_tokens, normalize_newlines, truncate_to_token_budget};
 
-/// 抽骨时代码块脱水行数阈值（DESIGN 5.7：超过 15 行的代码块脱水）。
 /// Line-count threshold above which fenced code blocks are dehydrated during skeletal handoff.
 const CODE_BLOCK_DEHYDRATE_LINE_LIMIT: usize = 15;
 
-/// 抽骨脱水：使用 `pulldown-cmark` 识别 CommonMark 围栏代码块（杜绝缩进伪闭合），
-/// 超过 15 行的代码块替换为 `[代码片段已归档 -> #seq]`（DESIGN 5.7），并统一归一化为 `\n`。
-/// Dehydrate CommonMark fenced code blocks exceeding 15 body lines using `pulldown-cmark`.
+/// Replaces fenced code of more than 15 lines by a reference to its message.
 pub fn dehydrate_long_code_blocks(raw_text: &str, seq: u64) -> String {
     let text = normalize_newlines(raw_text);
     if text.is_empty() {
         return String::new();
     }
 
-    // 正文行数取自解析器给出的代码文本（已剥离容器前缀与闭合围栏），
-    // 避免引用块/深缩进列表内的闭合行被误计为正文。
     // Body lines come from the parser's code text, which already excludes container
     // prefixes and the closing fence.
     let mut fenced_ranges: Vec<(usize, usize, usize)> = Vec::new();
-    // (start, end, 已见换行数, 末段是否以换行结尾, 是否见过文本)
+    // (start, end, line breaks so far, whether the last text ended with one, whether there was any text)
     let mut current: Option<(usize, usize, usize, bool, bool)> = None;
     for (event, range) in Parser::new_ext(&text, Options::empty()).into_offset_iter() {
         match event {
@@ -54,7 +49,6 @@ pub fn dehydrate_long_code_blocks(raw_text: &str, seq: u64) -> String {
         return text.trim_end().to_string();
     }
 
-    // 去重并排序区间（避免嵌套重复事件）/ Sort & deduplicate ranges.
     fenced_ranges.sort_unstable();
     fenced_ranges.dedup();
 
@@ -165,7 +159,6 @@ fn split_tier3_user_prefix(line: &str) -> (&str, &str) {
     }
 }
 
-/// 消息抽骨后是否还剩内容；工具原始输出、思考和预取切片没有骨架，进不了塔。
 /// Whether a message leaves anything in the tower: raw tool output, thinking and prefetch do not.
 pub fn has_skeleton(msg: &Message) -> bool {
     skeletonize_message(msg).is_some()
@@ -183,7 +176,6 @@ pub(super) fn skeletonize_message(msg: &Message) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for block in &msg.blocks {
         match block {
-            // 100% 剥离机器载荷：thinking、tool_result 原始输出、预取切片
             // Strip machine payloads: thinking, raw tool_result, prefetched slices.
             Block::Reasoning { .. }
             | Block::ToolResult { .. }
@@ -202,7 +194,7 @@ pub(super) fn skeletonize_message(msg: &Message) -> Option<String> {
                 }
             }
             Block::ToolUse { name, rationale, .. } => {
-                // 单行工具路标 / Single-line tool signpost.
+                // Single-line tool signpost.
                 let rat = rationale
                     .as_deref()
                     .map(str::trim)
@@ -224,7 +216,6 @@ pub(super) fn skeletonize_message(msg: &Message) -> Option<String> {
         }
     }
 
-    // 若消息已剥离正文内联标签但携带了 extracted_notes，补回抽骨骨架中的笔记结晶
     // Restore extracted_notes into skeleton if body text no longer carries inline <note> tags.
     if !msg.extracted_notes.is_empty() {
         let joined = parts.join("\n");

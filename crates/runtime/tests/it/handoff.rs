@@ -137,7 +137,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
         "Layer 3 skeletal tower must respect 15k ceiling"
     );
 
-    // 再追加超过 Tier 3（10k tokens）窗口的增量消息，驱动抽骨换窗生成 ChapterCard 并保持 Layer 3 <= 15k
+    // More new messages than tier 3 holds, so that the handoff writes a chapter card.
     handle
         .submit_turn(TurnRequest::new(format!(
             "Turn 3 bulky context A: {}",
@@ -153,7 +153,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
         .await
         .unwrap();
 
-    // 执行 SkeletalHandoff（进入 epoch 2），验证全部 Pin（Message / FileSlice / Note）永驻 Tier 1
+    // All three kinds of pins must be in tier 1 after the handoff.
     let handoff = handle
         .compact(ActorCompactRequest {
             mode: CompactMode::SkeletalHandoff,
@@ -266,7 +266,7 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
     assert_eq!(t1.epoch_no, 1);
     assert_eq!(t1.handoff_decision.as_ref().map(|d| d.action), Some(HandoffAction::None));
 
-    // 空闲超过 300s TTL，下次提交请求在组装前必须触发 CacheExpired 抽骨换窗！
+    // Idle for longer than the cache lives: the next turn starts with a handoff.
     clock.advance_ms(301_000);
     let t2 = handle.submit_turn(TurnRequest::new("Turn 2 after idle")).await.unwrap();
     assert_eq!(t2.epoch_no, 2);
@@ -515,7 +515,7 @@ async fn midturn_window_switch_follows_input_boundary_not_kind() {
     );
 }
 
-// 回合首步强制换窗必须把触发原因写进 context.activated / Forced turn-start handoff records its trigger.
+// Forced turn-start handoff records its trigger.
 #[tokio::test]
 async fn forced_turn_start_handoff_records_trigger_on_context_activated() {
     let tmp = TempDir::new().unwrap();

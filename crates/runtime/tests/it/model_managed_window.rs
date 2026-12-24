@@ -1,4 +1,4 @@
-//! 模型自己管理窗口时仅超限强制 / Model-managed windows force only past the limit.
+//! Model-managed windows force only past the limit.
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
