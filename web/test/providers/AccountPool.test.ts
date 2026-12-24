@@ -125,10 +125,10 @@ for (const channel of channels) {
       [],
     );
     assert.deepEqual(
-      fields.items().map((item: { label: string }) => item.label),
+      fields.saveItems().map((item: { label: string }) => item.label),
       [`${channel.name} 自动轮换`],
     );
-    await fields.items()[0].run();
+    await fields.saveItems()[0].run();
     assert.deepEqual(calls.at(-1), ["set_auto_rotate", { enabled: false }]);
   });
 }

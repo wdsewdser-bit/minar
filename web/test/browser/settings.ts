@@ -222,6 +222,21 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       assert.equal(await evaluate("probe.pairRequests"), 1);
     });
 
+    await t.test("the bar names an unsaved provider form, does not save it, and can close it", async () => {
+      await restart();
+      await section("providers");
+      await click(button("编辑"));
+      await fill("供应商地址", "http://localhost:9");
+      const bar = (text: string) => `document.querySelector('.savebar').textContent.includes('${text}')`;
+      await seen(bar("供应商编辑表单"), "the form in the bar");
+      await save();
+      await seen(bar("请点表单里的“保存并检测”"), "where to save it");
+      assert.equal(await fieldValue("供应商地址"), "http://localhost:9", "the form stays open");
+      await click(button("放弃"));
+      await saved();
+      assert.equal(await evaluate(`!${labelled("供应商地址")}`), true, "the form is closed");
+    });
+
     await t.test("the appearance is a preview until it is saved", async () => {
       await restart();
       const appearance = () =>

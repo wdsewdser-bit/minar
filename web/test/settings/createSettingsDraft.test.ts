@@ -21,7 +21,7 @@ test("saving a settings snapshot advances the baseline without losing newer edit
   });
   await draft.load();
   draft.edit({ threshold: 55 });
-  const pending = draft.saveItem()!.run();
+  const pending = draft.saveItems()[0].run();
   await draft.load(); // A section remount must not reload over the draft.
   draft.edit({ threshold: 40 });
   resolve({ threshold: 55 });
@@ -53,7 +53,7 @@ test("a settings draft names the single changed settings and hands the saved sta
   assert.deepEqual(draft.dirtyLabels(), []);
   draft.edit({ threshold: 55 });
   assert.deepEqual(draft.dirtyLabels(), ["limit"]);
-  const item = draft.saveItem()!;
+  const [item] = draft.saveItems();
   assert.equal(item.label, "limit");
   await item.run();
   assert.deepEqual(seen, [

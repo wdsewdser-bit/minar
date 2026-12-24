@@ -1,7 +1,6 @@
 import { onMount, Show } from "solid-js";
 import { DraftPending } from "../../../components/LoadError.tsx";
-import { NumberField } from "../../../components/NumberField.tsx";
-import { SettingsRow } from "../../../components/SettingsCard.tsx";
+import { NumberRow, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/ui.tsx";
 import type { createKeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
 
@@ -27,26 +26,24 @@ export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createK
                 onChange={(v) => s.edit({ config: { ...c().config, enabled: v } })}
               />
             </SettingsRow>
-            <SettingsRow title="主会话次数上限" desc="默认 1，0 = 关闭">
-              <NumberField
-                label="主会话次数上限"
-                min={0}
-                max={10000}
-                value={c().config.max_idle_keepalives}
-                disabled={disabled()}
-                onChange={(n) => s.edit({ config: { ...c().config, max_idle_keepalives: n } })}
-              />
-            </SettingsRow>
-            <SettingsRow title="每个子代理次数上限" desc="默认 1">
-              <NumberField
-                label="每个子代理次数上限"
-                min={0}
-                max={10000}
-                value={c().config.subagent_max_idle_keepalives}
-                disabled={disabled()}
-                onChange={(n) => s.edit({ config: { ...c().config, subagent_max_idle_keepalives: n } })}
-              />
-            </SettingsRow>
+            <NumberRow
+              title="主会话次数上限"
+              desc="默认 1，0 = 关闭"
+              min={0}
+              max={10000}
+              value={c().config.max_idle_keepalives}
+              disabled={disabled()}
+              onChange={(n) => s.edit({ config: { ...c().config, max_idle_keepalives: n } })}
+            />
+            <NumberRow
+              title="每个子代理次数上限"
+              desc="默认 1"
+              min={0}
+              max={10000}
+              value={c().config.subagent_max_idle_keepalives}
+              disabled={disabled()}
+              onChange={(n) => s.edit({ config: { ...c().config, subagent_max_idle_keepalives: n } })}
+            />
             <SettingsRow
               title="全局保活间隔"
               desc="留空按 TTL 自动计算；下限 30 秒，支持 5m / 1h / 秒数（若 ≥ 对应 TTL 则回退自动）"

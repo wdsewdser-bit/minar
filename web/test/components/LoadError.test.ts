@@ -60,13 +60,12 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     loaded: /已配置服务器/,
     mount: async () => {
       const { createMcpDraft } = await load("/src/features/settings/drafts/createMcpDraft.ts");
-      const { McpSettings } = await load("/src/features/settings/cards/McpCard.tsx");
-      const read = flaky({
+      const { McpCard } = await load("/src/features/settings/cards/McpCard.tsx");
+      const loadMcp = flaky({
         config: { servers: {} },
         runtime: { servers: [], tools: [], catalog_fingerprint: "0123456789abcdef0123" },
       });
-      const model = owned(() => createMcpDraft({ saving: false, load: read, canManage: true }));
-      return mountWith(nodes, McpSettings, { model, load: read, canManage: true });
+      return mountWith(nodes, McpCard, { mcp: owned(() => createMcpDraft({ loadMcp })), saving: false });
     },
   },
   "cache keepalive": {
@@ -74,13 +73,8 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     mount: async () => {
       const { createKeepaliveDraft } = await load("/src/features/settings/drafts/createKeepaliveDraft.ts");
       const { CacheKeepaliveSettings } = await load("/src/features/settings/cards/CacheKeepaliveCard.tsx");
-      const read = flaky(keepalive);
-      const state = owned(() =>
-        createKeepaliveDraft(
-          () => read,
-          () => async (config: object) => config,
-        ),
-      );
+      const source = { loadCacheKeepalive: flaky(keepalive), saveCacheKeepalive: async (config: object) => config };
+      const state = owned(() => createKeepaliveDraft(source));
       return mountWith(nodes, CacheKeepaliveSettings, { state, saving: false });
     },
   },
@@ -89,17 +83,27 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     mount: async () => {
       const { createQuotaDraft } = await load("/src/features/settings/drafts/createQuotaDraft.ts");
       const { QuotaAutomationSettings } = await load("/src/features/settings/cards/QuotaAutomationCard.tsx");
-      const read = flaky({ enabled: true, threshold_percent: 90, credits_fallback: false });
-      const state = owned(() =>
-        createQuotaDraft(
-          () => read,
-          () => async (config: object) => config,
-        ),
-      );
+      const source = {
+        loadQuotaAutomation: flaky({ enabled: true, threshold_percent: 90, credits_fallback: false }),
+        saveQuotaAutomation: async (config: object) => config,
+      };
+      const state = owned(() => createQuotaDraft(source));
       return mountWith(nodes, QuotaAutomationSettings, { state, saving: false });
     },
   },
+  "decision service": {
+    loaded: /自动选档/,
+    mount: () =>
+      mountDecision({ loadDecision: flaky({ prefetch_backend: "low", api_key_env: "", configured: false }) }),
+  },
 };
+
+async function mountDecision(source: object) {
+  const { createDecisionDraft } = await load("/src/features/settings/drafts/createDecisionDraft.ts");
+  const { DecisionCard } = await load("/src/features/settings/cards/DecisionCard.tsx");
+  const decision = owned(() => createDecisionDraft({ unsupportedMethods: {}, ...source }));
+  return mountWith(nodes, DecisionCard, { decision, saving: false });
+}
 
 for (const [name, card] of Object.entries(cards)) {
   test(`${name}: a failed first load offers a retry`, async (t) => {
@@ -112,7 +116,12 @@ for (const [name, card] of Object.entries(cards)) {
 test("the Claude channel can be chosen after a failed first load", async (t) => {
   const { createChannelDraft } = await load("/src/features/settings/drafts/createChannelDraft.ts");
   const { ClaudeChannelSettings } = await load("/src/features/settings/cards/ClaudeChannelCard.tsx");
-  const state = owned(() => createChannelDraft(flaky("sdk_harness"), async (channel: string) => channel));
+  const state = owned(() =>
+    createChannelDraft({
+      loadClaudeChannel: flaky("sdk_harness"),
+      saveClaudeChannel: async (channel: string) => channel,
+    }),
+  );
   const { root, dispose } = mountWith(nodes, ClaudeChannelSettings, { state, canManage: true, saving: false });
   t.after(dispose);
   await settle();
@@ -131,18 +140,14 @@ test("the Claude channel can be chosen after a failed first load", async (t) => 
   assert.deepEqual(alerts(root), []);
 });
 
-test("the decision settings offer a retry and tell a lost connection from an old server", async (t) => {
-  const { DecisionSection } = await load("/src/features/settings/cards/DecisionCard.tsx");
-  let retried = 0;
-  const { root, dispose } = mountWith(nodes, DecisionSection, {
-    settings: undefined,
-    loadError: "连接断开",
-    keyText: "",
-    busy: false,
-    onRefresh: () => retried++,
+test("the decision settings tell an old server from a lost connection", async (t) => {
+  const { root, dispose } = await mountDecision({
+    loadDecision: async () => {
+      throw new Error("METHOD_NOT_FOUND");
+    },
+    unsupportedMethods: { "decision.get": true },
   });
   t.after(dispose);
-  assert.match(alerts(root).join("|"), /连接断开.*重试$/);
-  click(button(root, "重试"));
-  assert.equal(retried, 1);
+  await settle();
+  assert.match(alerts(root).join("|"), /当前服务暂不支持智能选档决策设置/);
 });

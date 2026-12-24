@@ -1,9 +1,9 @@
 import { For, Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
 import { Icon } from "../../../components/ui.tsx";
-import { applyPreset } from "../../../state/features.ts";
-import type { FeaturePreset, HarnessFeatures } from "../../../types.ts";
+import type { FeaturePreset } from "../../../types.ts";
 import type { SystemHealthInfo } from "../../usage/systemHealth.ts";
+import type { FeatureDraft } from "../drafts/createFeatureDraft.ts";
 import { PRESET_META } from "../featureMeta.ts";
 
 const PRESET_TITLE: Record<FeaturePreset, string> = {
@@ -13,17 +13,13 @@ const PRESET_TITLE: Record<FeaturePreset, string> = {
 };
 
 export function PresetsSection(props: {
-  featuresUnavailable: boolean;
-  currentPreset: FeaturePreset | null;
-  presetDraft: FeaturePreset | null;
-  isPresetRequest: boolean;
+  features: FeatureDraft;
   systemHealth?: SystemHealthInfo | null;
-  onSelectPreset: (preset: FeaturePreset, features: HarnessFeatures) => void;
   onOpenAdvanced: () => void;
 }) {
   return (
     <div class="settings-v2-stack">
-      <Show when={props.featuresUnavailable}>
+      <Show when={props.features.unsupported()}>
         <p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p>
       </Show>
 
@@ -31,7 +27,7 @@ export function PresetsSection(props: {
         title="工作模式预设"
         sub="一键切换工具面形态与上下文优化策略；保存后对新会话及支持热更新的运行态生效。"
         aside={
-          <Show when={props.currentPreset === null}>
+          <Show when={props.features.preset() === null}>
             <span class="micro-badge accent">自定义组合</span>
           </Show>
         }
@@ -39,15 +35,15 @@ export function PresetsSection(props: {
         <div class="sv2-preset-grid">
           <For each={PRESET_META}>
             {(preset) => {
-              const active = () => props.currentPreset === preset.id;
+              const active = () => props.features.preset() === preset.id;
               return (
                 <button
                   type="button"
                   class={`sv2-preset-card${active() ? " active" : ""}`}
                   title={PRESET_TITLE[preset.id]}
                   aria-pressed={active()}
-                  disabled={props.featuresUnavailable}
-                  onClick={() => props.onSelectPreset(preset.id, applyPreset(preset.id))}
+                  disabled={props.features.unsupported()}
+                  onClick={() => props.features.choosePreset(preset.id)}
                 >
                   <div class="sv2-preset-top">
                     <strong>{preset.zh}</strong>
@@ -63,10 +59,8 @@ export function PresetsSection(props: {
           </For>
         </div>
 
-        <Show when={props.presetDraft && props.isPresetRequest}>
-          <p class="sv2-hint-ok">
-            已在草稿中选中预设「{PRESET_META.find((p) => p.id === props.presetDraft)?.zh}」，点击底部“保存”后生效。
-          </p>
+        <Show when={PRESET_META.find((p) => p.id === props.features.newPreset())}>
+          {(preset) => <p class="sv2-hint-ok">已在草稿中选中预设「{preset().zh}」，点击底部“保存”后生效。</p>}
         </Show>
 
         <div class="sv2-card-foot">
