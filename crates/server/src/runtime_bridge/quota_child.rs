@@ -1,8 +1,8 @@
 //! Quota wrap-up of running subagents, delivered as a real input on the child's own channel.
 //!
 //! The notice never travels inside a tool result: a model rightly distrusts instructions there.
-//! The child's `quota_notice` row is written only after delivery, so a child without one is told
-//! again on the next tick. That also covers a restart or a hot switch in the middle of a delivery.
+//! The delivery is stored only after it happened, so a child without that record is told again on
+//! the next tick. That also covers a restart or a hot switch in the middle of a delivery.
 use super::*;
 use harness_runtime::{InputDisposition, InputPolicy};
 use harness_store::event_log::{append_in_tx, NewEvent};
@@ -66,7 +66,7 @@ impl RuntimeService {
     pub(super) fn wrap_child(&self, child: RunningChild, window: Window, now: i64) -> Result<()> {
         let Some(in_flight) = InFlight::claim(&self.registry, &child.id) else { return Ok(()) };
         // Read after the claim: a delivery that ended a moment ago has stored its result by now.
-        if let Some(reset) = told_reset(&self.store, &child, now)? {
+        if let Some(reset) = self.store.read_with(|c| told_reset(c, &child, now))? {
             return report_overdue(&self.store, &self.dispatcher, &child, Window { reset, ..window }, now);
         }
         let dispatcher = self.dispatcher.clone();
@@ -132,15 +132,28 @@ async fn deliver(registry: &ProviderRegistry, child: &RunningChild, text: String
     }
 }
 
-fn told_reset(store: &Store, child: &RunningChild, now: i64) -> Result<Option<i64>> {
-    Ok(store.read_with(|c| {
-        Ok(c.query_row(
+/// The reset stored with the delivery to this child, while that window lasts.
+///
+/// The `quota_notice` row alone does not prove a delivery: a lead also gets one when it hears that a
+/// member's account ran low.
+fn told_reset(
+    c: &rusqlite::Connection,
+    child: &RunningChild,
+    now: i64,
+) -> std::result::Result<Option<i64>, harness_store::StoreError> {
+    let reset = c
+        .query_row(
             "SELECT reset_at_ms FROM quota_notice WHERE session_id=?1 AND account=?2 AND window=?3 AND reset_at_ms>?4",
             (&child.id, &child.account, Period::FiveHour.id(), now),
             |r| r.get(0),
         )
-        .optional()?)
-    })?)
+        .optional()?;
+    let Some(reset) = reset else { return Ok(None) };
+    Ok(event_at(c, &event_id("told", &child.id, child, reset))?.map(|_| reset))
+}
+
+fn event_at(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<i64>> {
+    c.query_row("SELECT at_ms FROM event WHERE event_id=?1", [id], |r| r.get(0)).optional()
 }
 
 async fn record(dispatcher: &Dispatcher, child: &RunningChild, window: Window, outcome: Outcome) {
@@ -178,9 +191,12 @@ fn first_in_window(
 fn record_told(dispatcher: &Dispatcher, child: RunningChild, window: Window, now: i64) -> Result<()> {
     dispatcher.commit(|store| {
         Ok(store.write_with(move |tx, _| {
+            if told_reset(tx, &child, now)?.is_some() {
+                return Ok(());
+            }
             tx.execute(
-                "DELETE FROM quota_notice WHERE session_id=?1 AND account=?2 AND window=?3",
-                (&child.id, &child.account, MISSED),
+                "DELETE FROM quota_notice WHERE session_id=?1 AND account=?2 AND window IN (?3,?4)",
+                (&child.id, &child.account, Period::FiveHour.id(), MISSED),
             )?;
             if first_in_window(tx, &child, Period::FiveHour.id(), window.reset, now)? {
                 for stream in [&child.id, &child.parent] {
@@ -216,12 +232,9 @@ fn report_overdue(
     let told = event_id("told", &child.id, child, window.reset);
     let overdue = event_id("overdue", &child.parent, child, window.reset);
     let due = store.read_with(|c| {
-        let at = |id: &str| {
-            c.query_row("SELECT at_ms FROM event WHERE event_id=?1", [id], |r| r.get::<_, i64>(0)).optional()
-        };
         // A child resumed on purpose in the same window has not ignored anything.
-        Ok(at(&told)?.is_some_and(|at| at >= child.started_ms && now.saturating_sub(at) >= OVERDUE_MS)
-            && at(&overdue)?.is_none())
+        Ok(event_at(c, &told)?.is_some_and(|at| at >= child.started_ms && now.saturating_sub(at) >= OVERDUE_MS)
+            && event_at(c, &overdue)?.is_none())
     })?;
     if !due {
         return Ok(());

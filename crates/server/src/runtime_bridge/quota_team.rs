@@ -1,4 +1,5 @@
-//! Team quota uses the existing wait rows and directed team inbox, not child actors.
+//! Team quota uses the existing wait rows and the directed team inbox.
+//! Only the five-hour notice of a running member goes to the member itself, like for every other child.
 use super::*;
 
 const ACTIVE_RUN: &str = "r.state IN ('starting','running','gated','stopping')";
@@ -45,18 +46,33 @@ pub(super) fn tick(runtime: &RuntimeService, cache: &HashMap<String, Vec<Window>
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })?;
-    for (sid, owner, root, provider, model, running) in branches {
-        let Some(account) = current_account(&runtime.registry, &provider, &model) else { continue };
-        let Some(windows) = cache.get(&account) else { continue };
-        for &window in windows {
-            let target =
-                Target { sid: sid.clone(), account: account.clone(), provider: provider.clone(), model: model.clone() };
-            let recipients = [Some(owner.as_str()), root.as_deref()];
-            if has_quota_alternate(&runtime.registry, &target.provider, &target.account) {
-                record_notice(&runtime.dispatcher, &target, window, now, true)?;
-            } else {
-                notice(&runtime.dispatcher, &target, Some(&sid), &recipients, window, now, running, false)?;
+    let routes: Vec<_> = branches
+        .into_iter()
+        .filter_map(|(sid, owner, root, provider, model, running)| {
+            let account = current_account(&runtime.registry, &provider, &model)?;
+            let windows = cache.get(&account)?;
+            let warn_only = has_quota_alternate(&runtime.registry, &provider, &account);
+            Some((Target { sid, account, provider, model }, owner, root, running, warn_only, windows))
+        })
+        .collect();
+    // `wrap_child` asks these to stop. News about a member on the same account adds nothing to that.
+    let asked: BTreeSet<(&str, &str)> = routes
+        .iter()
+        .filter(|(.., running, warn_only, _)| *running && !warn_only)
+        .map(|(target, ..)| (target.sid.as_str(), target.account.as_str()))
+        .collect();
+    for (target, owner, root, running, warn_only, windows) in &routes {
+        for &window in *windows {
+            if *warn_only {
+                record_notice(&runtime.dispatcher, target, window, now, true)?;
+                continue;
             }
+            let recipients = [Some(owner.as_str()), root.as_deref()].map(|recipient| {
+                recipient.filter(|sid| {
+                    window.period != Period::FiveHour || !asked.contains(&(*sid, target.account.as_str()))
+                })
+            });
+            notice(&runtime.dispatcher, target, Some(&target.sid), &recipients, window, now, *running, false)?;
         }
     }
     Ok(())
@@ -118,13 +134,6 @@ fn notice(
             for (sid, message, reading) in std::iter::once((&target.sid, &own_text, &own_reading))
                 .chain(ancestors.iter().map(|s| (s, &branch_text, &branch_reading)))
             {
-                let fresh = tx.execute(
-                    "INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
-                SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
-                ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
-                WHERE quota_notice.reset_at_ms<=?5",
-                    (sid, &target.account, period.id(), reset, now),
-                )?;
                 // Even when a descendant already warned the lead/root about this account,
                 // its own running route still needs an independent wait.
                 if sid == &target.sid && running && period == Period::FiveHour {
@@ -133,7 +142,18 @@ fn notice(
                     VALUES (?1,?2,?3,?4,?5,0)",
                         (sid, &target.account, &target.provider, &target.model, reset),
                     )?;
+                    // A running member reads the notice as an input of its own; `wrap_child` records it.
+                    if source.is_some() {
+                        continue;
+                    }
                 }
+                let fresh = tx.execute(
+                    "INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
+                SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
+                ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
+                WHERE quota_notice.reset_at_ms<=?5",
+                    (sid, &target.account, period.id(), reset, now),
+                )?;
                 if fresh == 0 {
                     continue;
                 }
