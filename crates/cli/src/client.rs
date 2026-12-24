@@ -4,6 +4,7 @@ mod auth;
 mod bootstrap;
 mod chat;
 mod commands;
+mod ctrl_c;
 mod endpoint;
 mod input;
 mod live_blocks;

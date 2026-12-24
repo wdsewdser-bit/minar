@@ -2,6 +2,7 @@
 use super::{
     approval::{approval_command, approval_prompt, reply},
     clean,
+    ctrl_c::CtrlC,
     input::Input,
     live_blocks::LiveBlocks,
     messages::full_message,
@@ -115,19 +116,20 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
     rpc.call("event.subscribe", json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await?;
     let mut view = View::default();
     let mut baseline = true;
+    let mut ctrl_c = CtrlC::listen()?;
     let mut interrupted = false;
     let mut pending_input: Option<String> = None;
     eprintln!("Loading history; live changes from every client will follow. /help for commands, /exit quits.");
     loop {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
+            () = ctrl_c.pressed() => {
                 if interrupted { return Err(Error::interrupted()); }
                 interrupted=true;
                 if let Some(run)=&view.output.run {
                     tokio::select! {
                         result=rpc.mutate("turn.interrupt",json!({"session_id":sid,"run_id":run})) => { result?; },
-                        _=tokio::signal::ctrl_c() => return Err(Error::interrupted()),
+                        () = ctrl_c.pressed() => return Err(Error::interrupted()),
                     }
                     eprintln!("Stopping turn; Ctrl+C again exits.");
                 } else { eprintln!("Ctrl+C again exits (queued input will be stopped when it starts)."); }

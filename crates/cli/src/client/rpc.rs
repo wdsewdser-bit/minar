@@ -23,7 +23,26 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+type Pending = Arc<Mutex<Calls>>;
+
+/// Notifications that wait while the client is busy with its own call. A call takes at
+/// most 30 s, so a client that has more than this unread is not going to catch up.
+const UNREAD_LIMIT: usize = 65_536;
+
+enum Calls {
+    Waiting(HashMap<u64, oneshot::Sender<Result<Value>>>),
+    /// Nobody reads answers any more, for this reason.
+    Closed(&'static str),
+}
+
+impl Calls {
+    fn take(&mut self, id: u64) -> Option<oneshot::Sender<Result<Value>>> {
+        match self {
+            Self::Waiting(calls) => calls.remove(&id),
+            Self::Closed(_) => None,
+        }
+    }
+}
 
 struct PendingGuard {
     pending: Pending,
@@ -31,8 +50,8 @@ struct PendingGuard {
 }
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.pending.lock() {
-            map.remove(&self.id);
+        if let Ok(mut calls) = self.pending.lock() {
+            calls.take(self.id);
         }
     }
 }
@@ -50,19 +69,28 @@ impl RpcClient {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        match &mut *self.pending.lock().unwrap() {
+            Calls::Waiting(calls) => calls.insert(id, tx),
+            Calls::Closed(reason) => return Err(Error::transport(reason)),
+        };
         let _guard = PendingGuard { pending: self.pending.clone(), id };
         let frame = Message::Text(
             json!({"jsonrpc":"2.0","id":id.to_string(),"method":method,"params":params}).to_string().into(),
         );
-        {
-            let mut sink = self.sink.lock().await;
-            sink.send(frame).await.map_err(|_| Error::transport("RPC connection closed"))?;
-        }
-        tokio::time::timeout(Duration::from_secs(30), rx)
+        let answer = async {
+            self.sink.lock().await.send(frame).await.map_err(|_| self.closed())?;
+            rx.await.map_err(|_| self.closed())?
+        };
+        tokio::time::timeout(Duration::from_secs(30), answer)
             .await
             .map_err(|_| Error::transport("RPC timed out; command outcome may be unknown"))?
-            .map_err(|_| Error::transport("RPC connection closed"))?
+    }
+
+    fn closed(&self) -> Error {
+        Error::transport(match &*self.pending.lock().unwrap() {
+            Calls::Closed(reason) => reason,
+            Calls::Waiting(_) => "RPC connection closed",
+        })
     }
 }
 
@@ -95,6 +123,10 @@ impl Drop for Rpc {
     }
 }
 impl Rpc {
+    /// The address and the credential, for a connection that replaces this one.
+    pub(super) fn address(&self) -> (String, String) {
+        (self.url.clone(), self.token.clone())
+    }
     pub(super) fn endpoint(&self) -> RunEndpoint<'_> {
         RunEndpoint { url: &self.url, token: &self.token }
     }
@@ -121,10 +153,11 @@ impl Rpc {
             return Err(Error::client("Server did not negotiate harness.rpc.v1"));
         }
         let (sink, mut stream) = socket.split();
-        let pending: Pending = Arc::default();
+        let pending = Arc::new(Mutex::new(Calls::Waiting(HashMap::new())));
         let reader_pending = pending.clone();
-        let (tx, events) = mpsc::channel(1024);
+        let (tx, events) = mpsc::channel(UNREAD_LIMIT);
         let reader = tokio::spawn(async move {
+            let mut reason = "RPC connection closed";
             while let Some(Ok(frame)) = stream.next().await {
                 match frame {
                     Message::Text(text) => {
@@ -132,7 +165,7 @@ impl Rpc {
                             break;
                         };
                         if let Some(id) = value["id"].as_str().and_then(|id| id.parse::<u64>().ok()) {
-                            if let Some(reply) = reader_pending.lock().unwrap().remove(&id) {
+                            if let Some(reply) = reader_pending.lock().unwrap().take(id) {
                                 let result = if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
                                     Err(parse_rpc_error(error))
                                 } else {
@@ -141,6 +174,7 @@ impl Rpc {
                                 let _ = reply.send(result);
                             }
                         } else if tx.try_send(value).is_err() {
+                            reason = "RPC connection closed: this client fell too far behind the events";
                             break;
                         }
                     }
@@ -149,7 +183,7 @@ impl Rpc {
                 }
             }
             // Channel closure is an explicit failure, never a successful truncated run.
-            reader_pending.lock().unwrap().clear();
+            *reader_pending.lock().unwrap() = Calls::Closed(reason);
         });
         let client = RpcClient { sink: Arc::new(AsyncMutex::new(sink)), pending, next_id: Arc::new(AtomicU64::new(0)) };
         let mut rpc =

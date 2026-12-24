@@ -3,6 +3,7 @@
 use super::messages::{full_message, full_reasoning};
 use super::{
     approval::{decision, reply},
+    ctrl_c::CtrlC,
     live_blocks::LiveBlocks,
     messages::read_message_field_with_client,
     rpc::Rpc,
@@ -12,17 +13,22 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 pub mod model;
+mod reconnect;
 pub mod render;
 use crossterm::{
     event::{
         DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use futures_util::StreamExt;
 use model::{Choice, PendingStop, State};
 use ratatui::{backend::CrosstermBackend, Terminal};
+use reconnect::Reconnect;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -450,26 +456,6 @@ impl Driver {
         }
     }
 
-    async fn reconnect(&mut self) -> Result<()> {
-        self.cancel_hydrations();
-        self.state.connected = false;
-        let replacement = self
-            .rpc
-            .endpoint()
-            .reconnect(async |rpc| Self::new(rpc, self.state.selected.clone(), Some(self.cwd.clone())).await)
-            .await?;
-        self.rpc = replacement.rpc;
-        self.subscribed_session = replacement.subscribed_session;
-        self.subscription_active = replacement.subscription_active;
-        self.subscription_key = replacement.subscription_key;
-        self.directory_dirty = replacement.directory_dirty;
-        self.last_directory_refresh = replacement.last_directory_refresh;
-        self.live_blocks = replacement.live_blocks;
-        // Rebuild the projection from the baseline while keeping drafts and local UI state.
-        self.state.apply_reconnect(replacement.state.sessions, replacement.state.order, replacement.state.selected);
-        Ok(())
-    }
-
     async fn apply(&mut self, notification: Value) -> Result<()> {
         self.drain_hydrations();
         let params = &notification["params"];
@@ -691,7 +677,11 @@ impl Driver {
             }
             KeyCode::PageUp => self.state.scroll_up(5),
             KeyCode::PageDown => self.state.scroll_down(5),
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.state.insert_input("\n"),
+            // Most terminals on Linux and macOS send a plain Enter for Shift+Enter.
+            KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                self.state.insert_input("\n");
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => self.state.insert_input("\n"),
             KeyCode::Enter => {
                 let text = self.state.input.clone();
                 self.send(&text).await?;
@@ -717,9 +707,28 @@ impl Driver {
     }
 }
 
-struct Screen;
+struct Screen {
+    keyboard_flags: bool,
+}
+impl Screen {
+    fn open() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut screen = Self { keyboard_flags: false };
+        execute!(std::io::stdout(), EnterAlternateScreen, EnableBracketedPaste, crossterm::cursor::Hide)?;
+        if supports_keyboard_enhancement().unwrap_or(false) {
+            // With this a terminal tells Shift+Enter from Enter.
+            let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+            execute!(std::io::stdout(), PushKeyboardEnhancementFlags(flags))?;
+            screen.keyboard_flags = true;
+        }
+        Ok(screen)
+    }
+}
 impl Drop for Screen {
     fn drop(&mut self) {
+        if self.keyboard_flags {
+            let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = disable_raw_mode();
         let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableBracketedPaste, crossterm::cursor::Show);
     }
@@ -734,21 +743,21 @@ pub(super) async fn terminal(rpc: Rpc, selected: Option<String>, new: bool, cwd:
     if new || driver.state.selected.is_none() {
         driver.new_session().await?;
     }
-    enable_raw_mode()?;
-    let _screen = Screen;
-    execute!(std::io::stdout(), EnterAlternateScreen, EnableBracketedPaste, crossterm::cursor::Hide)?;
+    let mut ctrl_c = CtrlC::listen()?;
+    let _screen = Screen::open()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut reconnect: Option<Reconnect> = None;
     loop {
         terminal.draw(|frame| render::draw(frame, &driver.state))?;
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
-                if driver.interrupt().await? {
-                    return Ok(130);
-                }
-            }
+            () = ctrl_c.pressed() => match driver.interrupt().await {
+                Ok(true) => return Ok(130),
+                Ok(false) => {}
+                Err(error) => driver.state.notice = error.to_string(),
+            },
             Some(update) = driver.hydration_rx.recv() => {
                 driver.apply_hydration(update);
             }
@@ -759,8 +768,16 @@ pub(super) async fn terminal(rpc: Rpc, selected: Option<String>, new: bool, cwd:
                             driver.state.notice = error.to_string();
                         }
                     }
-                    None => {
-                        driver.reconnect().await?;
+                    None => reconnect = Some(driver.connection_lost()),
+                }
+            }
+            result = async { reconnect.as_mut().expect("the connection is lost").attempt().await }, if reconnect.is_some() => {
+                let tried = reconnect.take().expect("the connection is lost");
+                match result {
+                    Ok(replacement) => driver.adopt(replacement),
+                    Err(error) => {
+                        driver.state.notice = format!("Not connected yet: {error}");
+                        reconnect = Some(tried.again(&driver));
                     }
                 }
             }
