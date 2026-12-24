@@ -2,10 +2,23 @@
 //!
 //! Images are metered separately from chat, so running out here never cools an account down for
 //! chat and never moves the active account under a running conversation.
-use super::*;
-use crate::{HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError, RequestBody};
-use base64::{engine::general_purpose::STANDARD, Engine};
+
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use harness_types::ProviderError;
+use serde_json::{json, Value};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use super::accounts::quota_now_ms;
+use super::{Account, Accounts, ChatGptSession};
+use crate::chatgpt::{adapter, native, AuthError};
+use crate::{HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError, RequestBody};
 
 const MODEL: &str = "gpt-image-2";
 /// One image takes about a minute, and nothing arrives before it is finished.

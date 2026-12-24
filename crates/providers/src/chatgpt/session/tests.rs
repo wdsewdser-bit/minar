@@ -1,5 +1,20 @@
+use std::sync::atomic::Ordering;
+
+use harness_types::{PreparedRequest, ProviderError};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::{timeout, Duration};
+
+use super::accounts::quota_now_ms;
+use super::provider::{metering_account_ref, set_service_tier, PreparedBinding, SessionProvider};
 use super::*;
+use crate::chatgpt::adapter::{ChatGptConfig, ChatGptProvider};
+use crate::chatgpt::auth::{self, AuthManager, OAuthTransport};
+use crate::chatgpt::keyring::{AccountIndex, Cooldown, TokenKeyring, CURRENT_SLOT};
 use crate::chatgpt::oauth::CodeExchange;
+use crate::chatgpt::{native, TokenSet};
+use crate::{BoxFuture, ModelStream, RequestProvider};
 
 #[cfg(feature = "chatgpt-experimental")]
 mod rotation {
