@@ -21,7 +21,6 @@ impl PrefetchEvents for Events {
 }
 struct Fake {
     delay: Duration,
-    decision_budget: Duration,
     decision: Result<PrefetchDecision, String>,
     prompts: Mutex<Vec<PrefetchPrompt>>,
     changed: Option<(std::path::PathBuf, String)>,
@@ -37,7 +36,6 @@ impl Fake {
     fn new(decision: PrefetchDecision) -> Self {
         Self {
             delay: Duration::ZERO,
-            decision_budget: FAST_PASS_BUDGET,
             decision: Ok(decision),
             prompts: Mutex::new(vec![]),
             changed: None,
@@ -46,9 +44,6 @@ impl Fake {
     }
 }
 impl PrefetchModel for Fake {
-    fn decision_budget(&self, _: &harness_runtime::ResolvedModelTarget) -> Duration {
-        self.decision_budget
-    }
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>> {
         self.prompts.lock().unwrap().push(prompt);
         let (d, result, changed, flag) =
@@ -138,45 +133,38 @@ async fn skip_prefetch_also_bypasses() {
     assert!(f.prompts.lock().unwrap().is_empty());
 }
 #[tokio::test(start_paused = true)]
-async fn pass_fast_channel_finishes_at_300ms_without_waiting_four_seconds() {
+async fn a_decision_ends_the_wait_as_soon_as_it_is_there() {
     let dir = TempDir::new().unwrap();
-    let mut f = Fake::new(PrefetchDecision::Pass);
-    f.delay = FAST_PASS_BUDGET;
-    let start = tokio::time::Instant::now();
-    let out = run(Arc::new(f), input(&dir)).await;
-    assert_eq!(out.action, PrefetchAction::Pass);
-    assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
+    for wait in [Duration::ZERO, Duration::from_secs(9)] {
+        let mut f = Fake::new(PrefetchDecision::Pass);
+        f.delay = wait;
+        let start = tokio::time::Instant::now();
+        let out = run(Arc::new(f), input(&dir)).await;
+        assert_eq!(out.action, PrefetchAction::Pass);
+        assert_eq!(start.elapsed(), wait);
+    }
 }
 #[tokio::test(start_paused = true)]
-async fn pass_returns_immediately_not_after_fast_budget() {
+async fn no_decision_before_the_deadline_continues_without_slices() {
     let dir = TempDir::new().unwrap();
-    let out = run(Arc::new(Fake::new(PrefetchDecision::Pass)), input(&dir)).await;
-    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 0..=1, .. }));
-}
-#[tokio::test(start_paused = true)]
-async fn excessive_cli_budget_cannot_extend_the_ten_second_total_deadline() {
-    let dir = TempDir::new().unwrap();
-    let mut fake = Fake::new(PrefetchDecision::Pass);
-    fake.decision_budget = Duration::from_secs(20);
-    fake.delay = Duration::from_secs(11);
-    let fake = Arc::new(fake);
+    let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
+    f.delay = HARD_TIMEOUT + Duration::from_secs(1);
+    let f = Arc::new(f);
     let start = tokio::time::Instant::now();
-    let out = run(fake.clone(), input(&dir)).await;
+    let out = run(f.clone(), input(&dir)).await;
     assert_eq!(start.elapsed(), HARD_TIMEOUT);
-    assert_eq!(out.action, PrefetchAction::Skipped);
-    assert!(fake.dropped.load(Ordering::SeqCst));
+    assert!(f.dropped.load(Ordering::SeqCst));
     assert!(matches!(out.event, PersistentEvent::PrefetchCompleted {
         action: PrefetchAction::Skipped, duration_ms: 10000,
         reason: Some(ref reason), ..
     } if reason.contains("deadline exceeded")));
     assert!(out.slices.is_empty() && out.harness_notes.is_empty());
 }
-
 #[tokio::test]
-async fn late_pass_is_cancelled_at_300ms() {
+async fn the_deadline_follows_the_clock_of_the_prefetcher() {
     let dir = TempDir::new().unwrap();
     let mut f = Fake::new(PrefetchDecision::Pass);
-    f.delay = Duration::from_millis(800);
+    f.delay = Duration::from_secs(3600);
     let f = Arc::new(f);
     let clock = Arc::new(harness_types::ManualClock::new(0));
     let prefetch = SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default())).with_clock(clock.clone());
@@ -185,7 +173,7 @@ async fn late_pass_is_cancelled_at_300ms() {
     let work = prefetch.run(&features, &router, input(&dir));
     tokio::pin!(work);
     // Poll the classifier and arm its timer before advancing virtual time.
-    for delta in [0, 299] {
+    for delta in [0, 9_999] {
         clock.advance_ms(delta);
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(work.as_mut(), cx).is_pending());
@@ -196,21 +184,8 @@ async fn late_pass_is_cancelled_at_300ms() {
     clock.advance_ms(1);
     let out = work.await;
     assert_eq!(out.action, PrefetchAction::Skipped);
-    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 300, .. }));
+    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 10_000, .. }));
     assert!(f.dropped.load(Ordering::SeqCst));
-}
-#[tokio::test(start_paused = true)]
-async fn no_decision_before_the_deadline_continues_without_slices() {
-    let dir = TempDir::new().unwrap();
-    let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
-    f.delay = Duration::from_secs(99);
-    let f = Arc::new(f);
-    let start = tokio::time::Instant::now();
-    let out = run(f.clone(), input(&dir)).await;
-    assert_eq!(out.action, PrefetchAction::Skipped);
-    assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
-    assert!(f.dropped.load(Ordering::SeqCst));
-    assert!(out.slices.is_empty());
 }
 #[tokio::test]
 async fn coordinates_are_real_verbatim_lines_with_raw_byte_revision() {
