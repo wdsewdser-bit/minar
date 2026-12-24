@@ -203,15 +203,7 @@ impl RuntimeService {
                 }
             }
         }
-        for entry in self.permissions.entries.lock().expect("permissions").values_mut() {
-            if memory_session.as_ref().is_none_or(|sid| sid == &entry.session_id)
-                && entry.resolved_decision.is_none()
-                && (memory_session.is_none() || entry.background_child.is_none())
-            {
-                entry.resolved_decision = Some(PermissionDecisionKind::Reject);
-                entry.waiter.take();
-            }
-        }
+        self.permissions.reject_recovered(memory_session.as_deref());
         Ok(())
     }
 }

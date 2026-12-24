@@ -880,9 +880,6 @@ impl RuntimeService {
             }
         }
         for (child, parent, provider, model, started_ms) in children {
-            if team::is_member(&self.store, &child)? {
-                continue;
-            }
             let Some(account) = current_account(&self.registry, &provider, &model) else {
                 continue;
             };
@@ -892,27 +889,28 @@ impl RuntimeService {
             if has_quota_alternate(&self.registry, &provider, &account) {
                 continue;
             }
-            // The parent owns the wake. It is asked to stop only when it spends the same account.
-            let parent_account =
-                self.session_route(&parent)?.and_then(|(p, m)| current_account(&self.registry, &p, &m));
-            let running = child::RunningChild {
-                id: child,
-                parent: parent.clone(),
-                provider: provider.clone(),
-                account: account.clone(),
-                started_ms,
-            };
-            let target = Target { sid: parent, account: account.clone(), provider, model };
-            if parent_account.as_deref() == Some(account.as_str()) {
-                record_notice(&self.dispatcher, &target, *window, now, false)?;
-            } else {
-                let reset = window.reset;
-                self.store.write_with(move |tx, _| {
-                    tx.execute(WAIT, (&target.sid, &target.account, &target.provider, &target.model, reset, false))?;
-                    Ok(())
-                })?;
+            // The parent owns the wake, except for team members: they have wait rows of their own.
+            if !team::is_member(&self.store, &child)? {
+                // It is asked to stop only when it spends the same account.
+                let parent_account =
+                    self.session_route(&parent)?.and_then(|(p, m)| current_account(&self.registry, &p, &m));
+                let own = parent_account.as_deref() == Some(account.as_str());
+                let target =
+                    Target { sid: parent.clone(), account: account.clone(), provider: provider.clone(), model };
+                if own {
+                    record_notice(&self.dispatcher, &target, *window, now, false)?;
+                } else {
+                    let reset = window.reset;
+                    self.store.write_with(move |tx, _| {
+                        tx.execute(
+                            WAIT,
+                            (&target.sid, &target.account, &target.provider, &target.model, reset, false),
+                        )?;
+                        Ok(())
+                    })?;
+                }
             }
-            self.wrap_child(running, *window, now)?;
+            self.wrap_child(child::RunningChild { id: child, parent, provider, account, started_ms }, *window, now)?;
         }
         team::tick(self, &cache, now)?;
         self.quota_deliver_due(now)

@@ -1,6 +1,6 @@
 //! A running Claude child, driven through the quota tick and a scripted bridge process.
 //! The native API child is covered in `subagent_background_tests.rs`, the AGY child in `w11_review_tests.rs`.
-use super::super::tests::{child_notices, finished, fixture, send, MODEL, PROVIDER};
+use super::super::tests::{child_notices, finished, fixture, fixture_lead, send, wait_reset, MODEL, PROVIDER};
 use super::*;
 use crate::runtime_bridge::w11_review_tests::Fixture;
 
@@ -64,6 +64,34 @@ impl Running {
         for stream in [&self.parent, &self.child] {
             until(&format!("{expected:?}"), || (self.states(stream) == expected).then_some(())).await;
         }
+    }
+
+    /// Turns the running child into a team lead with one idle member on the same account.
+    fn join_team(&self) {
+        use harness_store::{
+            job_notifications::BackgroundSubagentJob,
+            team::{TeamCardSpec, TeamKind},
+        };
+        let job = BackgroundSubagentJob {
+            id: "job-running-lead".into(),
+            parent: self.parent.clone(),
+            child: self.child.clone(),
+            origin_run: "fixture-board".into(),
+            call: "running-lead".into(),
+            team: Some(TeamCardSpec { task: "Lead the fixture".into(), needs: None, acceptance: None }),
+        };
+        let store = &self.f.service.store;
+        store.write_with(move |tx, _| job.insert_with_kind(tx, 1, TeamKind::Lead)).unwrap();
+        fixture_lead(&self.f, &self.child, "idle-member", false);
+    }
+
+    fn team_facts(&self, recipient: &str) -> String {
+        let read = |c: &rusqlite::Connection| {
+            let mut q = c.prepare("SELECT body FROM team_fact WHERE recipient=?1 AND kind='quota_notice'")?;
+            let rows = q.query_map([recipient], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        };
+        self.f.service.store.read_with(read).unwrap().join("\n")
     }
 
     async fn attempt_is_over(&self) {
@@ -149,6 +177,43 @@ async fn a_child_that_works_on_after_the_notice_is_shown_in_the_parent_and_keeps
     assert_eq!(run.states(&run.parent), ["told", "overdue"]);
     assert_eq!(run.states(&run.child), ["told"]);
     assert!(run.f.service.registry.subagent_runs.lock().unwrap().contains_key(&run.child));
+    assert_eq!(run.steers().len(), 1);
+    run.f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_team_member_is_told_through_its_own_input_and_not_as_a_team_fact() {
+    let run = Running::start().await;
+    run.join_team();
+    run.tick(0);
+    run.both_say(&["told"]).await;
+    run.attempt_is_over().await;
+    run.tick(5_000);
+    run.attempt_is_over().await;
+    assert_eq!(run.steers().len(), 1);
+    // The weekly reading asks for nothing urgent and stays a team fact.
+    let facts = run.team_facts(&run.child);
+    assert!(facts.contains("周额度") && !facts.contains("5 小时额度"), "{facts}");
+    // Its own wait lets the root wake the team after the reset.
+    assert!(wait_reset(&run.f.service.store, &run.child).is_some());
+    run.f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lead_that_only_heard_about_a_branch_is_still_told_when_its_own_turn_runs() {
+    let run = Running::start().await;
+    run.join_team();
+    let service = &run.f.service;
+    let account = current_account(&service.registry, PROVIDER, MODEL).unwrap();
+    let (lead, reset) = (run.child.clone(), auth::now_ms() + 3_600_000);
+    // What a branch notice leaves behind for a lead without a turn.
+    let insert = "INSERT INTO quota_notice(session_id,account,window,reset_at_ms) VALUES (?1,?2,'five_hour',?3)";
+    service.store.write_with(move |tx, _| Ok(tx.execute(insert, (lead, account, reset))?)).unwrap();
+    run.tick(0);
+    run.both_say(&["told"]).await;
+    run.attempt_is_over().await;
+    run.tick(5_000);
+    run.attempt_is_over().await;
     assert_eq!(run.steers().len(), 1);
     run.f.shutdown().await;
 }

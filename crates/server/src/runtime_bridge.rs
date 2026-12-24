@@ -275,21 +275,11 @@ pub enum PermissionDecisionKind {
     Reject,
 }
 
-struct PendingPermission {
-    call_id: String,
-    session_id: String,
-    background_child: Option<String>,
-    action: String,
-    waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
-    resolved_decision: Option<PermissionDecisionKind>,
-    expires_at_ms: i64,
-    seq: u64,
-}
-
 /// 权限门禁管理器 / In-flight permission request manager backed by Dispatcher.
+#[derive(Clone)]
 pub struct PermissionManager {
     dispatcher: Dispatcher,
-    entries: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    entries: Arc<Mutex<HashMap<String, Arc<permissions::PendingPermission>>>>,
     // Populated only for detached executions. Regular tools must not scan historical approvals.
     hot_resends: Arc<Mutex<HashMap<String, String>>>,
     always_rules: Arc<Mutex<BTreeSet<(String, String)>>>,

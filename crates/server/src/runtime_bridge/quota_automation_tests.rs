@@ -150,7 +150,7 @@ async fn turn_ultra_off(f: &Fixture, sid: &str) {
     .expect("session kept changing while turning Ultra off");
 }
 
-fn wait_reset(store: &Store, sid: &str) -> Option<i64> {
+pub(super) fn wait_reset(store: &Store, sid: &str) -> Option<i64> {
     store
         .read_with(|c| {
             let mut q = c.prepare("SELECT reset_at_ms FROM quota_wait WHERE session_id=?1")?;
@@ -1009,7 +1009,7 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
     assert_eq!(notification_policy("quota.resume"), None);
 }
 
-fn fixture_lead(f: &Fixture, root: &str, id: &str, native_claude: bool) {
+pub(super) fn fixture_lead(f: &Fixture, root: &str, id: &str, native_claude: bool) {
     use harness_store::{
         job_notifications::BackgroundSubagentJob,
         team::{TeamCardSpec, TeamKind},
