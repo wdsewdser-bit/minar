@@ -268,8 +268,22 @@ fn run_write_tx(conn: &mut Connection, config: &StoreConfig, op: WriteTxOp) -> R
     Ok(())
 }
 
-const PERIODIC_CHECKPOINT_WRITES: u64 = 256;
-const PERIODIC_TRUNCATE_WAL_BYTES: u64 = 2 * 1024 * 1024;
+/// When the write-ahead log is copied back into the database file.
+#[derive(Clone, Copy)]
+struct WalLimits {
+    /// Commits between two looks at the size of the log.
+    check_every: u64,
+    /// From this size on, a quiet period copies the log back and cuts the file.
+    truncate_bytes: u64,
+    /// From this size on, the log is copied back while commits keep coming: constant streaming has no quiet period.
+    busy_bytes: u64,
+}
+
+const WAL_LIMITS: WalLimits =
+    WalLimits { check_every: 256, truncate_bytes: 2 * 1024 * 1024, busy_bytes: 64 * 1024 * 1024 };
+/// Last resort when the background copy never catches up: from this many pages on (128 MiB with SQLite's default
+/// page size) the writer copies the rest back itself, so the next commit starts again at the head of the file.
+const WRITER_CHECKPOINT_PAGES: u32 = 32 * 1024;
 const CHECKPOINT_IDLE: Duration = Duration::from_millis(250);
 const CHECKPOINT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -300,30 +314,55 @@ fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// TRUNCATE keeps the write lock from start to finish, so on its own it makes every write wait for the
-/// whole copy and its fsync: seconds on a busy disk. PASSIVE does the same copy without that lock.
-fn checkpoint_in_background(conn: &Connection) -> Result<(), StoreError> {
+/// Copy the log back without taking the write lock. Commits may arrive meanwhile, so a few passes chase the end.
+fn copy_back(conn: &Connection) -> Result<(), StoreError> {
     let mut seen = None;
     for _ in 0..3 {
         let frames: i64 = conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| r.get(1))?;
-        // Nothing was written since the last pass: what is left for TRUNCATE is cutting the file.
+        // Nothing was written since the last pass.
         if seen.replace(frames) == Some(frames) {
             break;
         }
     }
+    Ok(())
+}
+
+/// TRUNCATE keeps the write lock from start to finish, so on its own it makes every write wait for the
+/// whole copy and its fsync: seconds on a busy disk. After `copy_back` it only has to cut the file.
+fn checkpoint_in_background(conn: &Connection) -> Result<(), StoreError> {
+    copy_back(conn)?;
     checkpoint_truncate(conn)
 }
 
-/// Wait for a quiet period before using the separate connection for best-effort truncation.
-fn run_periodic_checkpoint(conn: Connection, wal_path: &Path, activity: Receiver<()>, committed: &AtomicU64) {
+/// Wait for a quiet period before using the separate connection for best-effort truncation. A log that grows
+/// large before one comes is copied back in between, so that the writer can start again at the head of the file.
+fn run_periodic_checkpoint(
+    conn: Connection,
+    wal_path: &Path,
+    activity: Receiver<()>,
+    committed: &AtomicU64,
+    limits: WalLimits,
+) {
+    let wal_len = || fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
     let mut last_checked = 0;
+    let mut last_busy_check = 0;
     let mut backoff: Option<Duration> = None;
     let mut next_retry_at: Option<Instant> = None;
     while activity.recv().is_ok() {
         loop {
             let wait_for = checkpoint_wait_duration(Instant::now(), next_retry_at);
             match activity.recv_timeout(wait_for) {
-                Ok(()) => continue,
+                Ok(()) => {
+                    let count = committed.load(Ordering::Relaxed);
+                    if count.wrapping_sub(last_busy_check) >= limits.check_every {
+                        last_busy_check = count;
+                        // Best effort: a reader may pin old pages, and the next round tries again.
+                        if wal_len() >= limits.busy_bytes {
+                            let _ = copy_back(&conn);
+                        }
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -333,11 +372,10 @@ fn run_periodic_checkpoint(conn: Connection, wal_path: &Path, activity: Receiver
                 }
             }
             let count = committed.load(Ordering::Relaxed);
-            if count.wrapping_sub(last_checked) < PERIODIC_CHECKPOINT_WRITES {
+            if count.wrapping_sub(last_checked) < limits.check_every {
                 break;
             }
-            let wal_bytes = fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
-            if wal_bytes >= PERIODIC_TRUNCATE_WAL_BYTES {
+            if wal_len() >= limits.truncate_bytes {
                 // A reader can pin the WAL across the threshold. Retry after
                 // an exponentially backed-off quiet interval, even if no further
                 // commits arrive, so repeated busy/failed checkpoints do not spin.
@@ -519,7 +557,7 @@ impl ReadPool {
     }
 }
 
-fn open_writer(path: &Path, create: bool) -> Result<Connection, StoreError> {
+fn open_writer(path: &Path, create: bool, checkpoint_pages: u32) -> Result<Connection, StoreError> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -529,12 +567,12 @@ fn open_writer(path: &Path, create: bool) -> Result<Connection, StoreError> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
-         PRAGMA wal_autocheckpoint = 0;
          PRAGMA cache_size = -64000;
          PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = 268435456;
          PRAGMA busy_timeout = 5000;",
     )?;
+    conn.pragma_update(None, "wal_autocheckpoint", checkpoint_pages)?;
     Ok(conn)
 }
 
@@ -630,6 +668,37 @@ fn writer_loop(
     (conn, None)
 }
 
+const REOPEN_DELAY_INITIAL: Duration = Duration::from_millis(100);
+const REOPEN_DELAY_MAX: Duration = Duration::from_secs(5);
+
+/// Reopen the database after the writer panicked, however long that takes. Meanwhile queued writes fail at once, so
+/// nobody waits for a disk that may not come back. Returns the shutdown request (or none) that ended the wait.
+fn reopen_writer(
+    rx: &Receiver<StoreCommand>,
+    deferred: &mut Option<StoreCommand>,
+    mut open: impl FnMut() -> Result<Connection, StoreError>,
+) -> Result<Connection, Option<SyncSender<Result<(), StoreError>>>> {
+    let mut delay = REOPEN_DELAY_INITIAL;
+    loop {
+        match open() {
+            Ok(conn) => return Ok(conn),
+            Err(error) => {
+                eprintln!("store writer cannot reopen the database, next try in {} ms: {error}", delay.as_millis())
+            }
+        }
+        let retry_at = Instant::now() + delay;
+        while let Some(left) = retry_at.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+            match deferred.take().map_or_else(|| rx.recv_timeout(left), Ok) {
+                Ok(StoreCommand::Shutdown { ack }) => return Err(Some(ack)),
+                Ok(rejected) => drop(rejected),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return Err(None),
+            }
+        }
+        delay = (delay * 2).min(REOPEN_DELAY_MAX);
+    }
+}
+
 struct StoreInner {
     committed: Arc<AtomicU64>,
     pending_parts: Arc<AtomicU64>,
@@ -669,7 +738,7 @@ impl Store {
     /// Explicit maintenance only. VACUUM holds the SQLite write lock and may
     /// need twice the size of the database in free space. Never create a DB.
     pub fn vacuum_database(root: &Path) -> Result<(), StoreError> {
-        let conn = open_writer(&root.join("database.sqlite"), false)?;
+        let conn = open_writer(&root.join("database.sqlite"), false, WRITER_CHECKPOINT_PAGES)?;
         conn.execute_batch("VACUUM;")?;
         Ok(())
     }
@@ -700,7 +769,7 @@ impl Store {
 
         let db_path = config.root_dir.join("database.sqlite");
         let wal_path = config.root_dir.join("database.sqlite-wal");
-        let mut write_conn = open_writer(&db_path, !hot)?;
+        let mut write_conn = open_writer(&db_path, !hot, WRITER_CHECKPOINT_PAGES)?;
         if !hot {
             write_conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             apply_migrations(&mut write_conn)?;
@@ -726,7 +795,7 @@ impl Store {
                 };
                 let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
                 if conn.busy_timeout(Duration::ZERO).is_ok() {
-                    run_periodic_checkpoint(conn, &wal_path, checkpoint_rx, &checkpoint_committed);
+                    run_periodic_checkpoint(conn, &wal_path, checkpoint_rx, &checkpoint_committed, WAL_LIMITS);
                 }
             })?;
 
@@ -753,20 +822,31 @@ impl Store {
                             .map(|worker| worker.join())
                     })?;
                     match outcome {
-                        Ok(done) => break done,
+                        Ok((conn, ack)) => break (Some(conn), ack),
                         Err(payload) => {
                             let message = panic_message(payload);
                             eprintln!("store writer panicked; restarting: {message}");
-                            conn = open_writer(&config_for_thread.root_dir.join("database.sqlite"), false)?;
-                            crate::event_contract::install(&conn)?;
+                            let db = config_for_thread.root_dir.join("database.sqlite");
+                            let reopened = reopen_writer(&rx, &mut deferred, || {
+                                let conn = open_writer(&db, false, WRITER_CHECKPOINT_PAGES)?;
+                                crate::event_contract::install(&conn)?;
+                                Ok(conn)
+                            });
+                            conn = match reopened {
+                                Ok(conn) => conn,
+                                Err(ack) => break (None, ack),
+                            };
                         }
                     }
                 };
                 drop(checkpoint_tx);
                 let _ = checkpoint_handle.join();
                 if let Some(ack) = shutdown {
-                    let result =
-                        if write_permission.load(Ordering::Acquire) { checkpoint_truncate(&conn) } else { Ok(()) };
+                    let result = match &conn {
+                        Some(conn) if write_permission.load(Ordering::Acquire) => checkpoint_truncate(conn),
+                        Some(_) => Ok(()),
+                        None => Err(StoreError::ChannelClosed),
+                    };
                     let _ = ack.send(result);
                 }
                 Ok(())
@@ -960,7 +1040,7 @@ impl Store {
             }))
             .is_err()
         {
-            pending.fetch_sub(1, Ordering::AcqRel);
+            // Dropping the rejected write has already reported the failure and lowered the counter.
             return Err(StoreError::ChannelClosed);
         }
         Ok(())
@@ -2491,6 +2571,95 @@ mod slow_log_tests {
             0,
             "the WAL is still truncated"
         );
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn insert_quarter_mib(conn: &Connection) {
+        conn.execute("INSERT INTO t VALUES (zeroblob(262144))", []).unwrap();
+    }
+
+    #[test]
+    fn a_large_log_is_copied_back_although_commits_keep_coming() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("database.sqlite");
+        let writer = open_writer(&db, true, 0).unwrap();
+        writer.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(v BLOB);").unwrap();
+        for _ in 0..16 {
+            insert_quarter_mib(&writer);
+        }
+        let db_len = || fs::metadata(&db).unwrap().len();
+        assert!(db_len() < MIB, "nothing has been copied back yet");
+
+        // Only the busy limit can act: signals never pause for long, and a quiet period would find nothing to cut.
+        let limits = WalLimits { check_every: 8, truncate_bytes: u64::MAX, busy_bytes: MIB };
+        let checkpointer = Connection::open(&db).unwrap();
+        let committed = AtomicU64::new(16);
+        let (signal, activity) = sync_channel(1);
+        let copied = thread::scope(|scope| {
+            let wal = dir.path().join("database.sqlite-wal");
+            let committed = &committed;
+            scope.spawn(move || run_periodic_checkpoint(checkpointer, &wal, activity, committed, limits));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while db_len() < 4 * MIB && Instant::now() < deadline {
+                let _ = signal.try_send(());
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(signal);
+            db_len()
+        });
+        assert!(copied >= 4 * MIB, "the log was not copied back: database has {copied} bytes");
+    }
+
+    #[test]
+    fn the_writer_itself_keeps_the_log_bounded_without_any_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("database.sqlite");
+        let writer = open_writer(&db, true, 256).unwrap();
+        writer.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(v BLOB);").unwrap();
+        for _ in 0..32 {
+            insert_quarter_mib(&writer);
+        }
+        let log = fs::metadata(dir.path().join("database.sqlite-wal")).unwrap().len();
+        assert!(log < 3 * MIB, "8 MiB of commits left a log of {log} bytes");
+    }
+
+    #[test]
+    fn a_rejected_stream_write_does_not_break_the_pending_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        // A sender whose receiver is gone: what callers hold once the writer thread has ended.
+        *store.inner.tx.lock().unwrap() = Some(sync_channel(1).0);
+        assert!(store.enqueue_stream_write(|_| Ok(()), |_| {}).is_err());
+        assert_eq!(store.inner.pending_parts.load(Ordering::Acquire), 0);
+        store.flush_stream_parts().expect("nothing is pending, so reads need no writer");
+    }
+
+    #[test]
+    fn queued_writes_fail_while_a_panicked_writer_cannot_reopen_the_database() {
+        let (commands, rx) = sync_channel(1);
+        let (ack, acked) = sync_channel(1);
+        commands.send(StoreCommand::Flush { ack }).unwrap();
+        let mut failures = 2;
+        let reopened = reopen_writer(&rx, &mut None, || {
+            if failures > 0 {
+                failures -= 1;
+                return Err(StoreError::ChannelClosed);
+            }
+            Ok(Connection::open_in_memory()?)
+        });
+        assert!(reopened.is_ok(), "the writer must come back once the database can be opened");
+        assert!(acked.recv().is_err(), "a queued write must get an error, not wait");
+    }
+
+    #[test]
+    fn shutdown_ends_the_wait_for_an_unavailable_database() {
+        let (commands, rx) = sync_channel(1);
+        let (ack, acked) = sync_channel(1);
+        commands.send(StoreCommand::Shutdown { ack }).unwrap();
+        let ended = reopen_writer(&rx, &mut None, || Err(StoreError::ChannelClosed));
+        ended.unwrap_err().expect("the shutdown request is handed back").send(Ok(())).unwrap();
+        assert!(acked.recv().unwrap().is_ok());
     }
 
     #[test]
