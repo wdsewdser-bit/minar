@@ -80,8 +80,8 @@ pub struct FileRestoreReport {
 }
 
 impl FileRestoreReport {
-    /// 若存在冲突或中途 I/O 停止，生成确定的拒绝载荷 / Build deterministic rejection if conflicts or partial I/O errors exist.
-    pub fn into_rejection(&self) -> Option<RejectionError> {
+    /// The refusal to send when a file was changed by somebody else or the restore stopped half way.
+    pub fn rejection(&self) -> Option<RejectionError> {
         if !self.conflicts.is_empty() {
             let paths: Vec<&str> = self.conflicts.iter().map(|c| c.path_display.as_str()).collect();
             return Some(

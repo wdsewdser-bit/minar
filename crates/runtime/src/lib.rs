@@ -1,8 +1,22 @@
-//! harness-runtime: session actor state machine, four-tier router, anti-slump guard, readonly squash policy,
-//! 15k skeletal tower, snapshot-level Rewind-Squash, three-way revert, and fake backend (W05, W17).
+//! One session as an actor: it takes inputs, runs model steps and tool calls, decides when the context window is
+//! replaced, and stores every change through `harness-store`.
 //!
-//! 本 crate 严格遵守零生命周期 `'a` 约束，领域类型均直接复用 `harness-types`，不重复定义。
-//! This crate enforces lifetime-free (`no 'a`) boundaries and reuses domain types directly from `harness-types`.
+//! # Words for the context window
+//!
+//! Stored rows, RPC fields and settings use these words too, so they keep their spelling everywhere.
+//!
+//! - **epoch**: the time between two replacements of the window. The standing layers of the prompt keep their bytes
+//!   for a whole epoch; that is what lets the provider's prompt cache hit.
+//! - **handoff** (stored as `skeletal_handoff`): replaces the window. The history shrinks to the memory tower
+//!   ([`tower`]) and the model goes on from there.
+//! - **rollover**: a handoff inside a running turn.
+//! - **micro window**: a handoff at its own low ratio (`agy_micro_window_ratio`), for backends that cannot resume an
+//!   earlier point of a conversation.
+//! - **squash** (stored as `rewind_squash`): replaces only the messages since a checkpoint, usually a read-only
+//!   exploration, by its conclusions. What came before the checkpoint keeps its bytes.
+//! - **compact**: the command of a user who asks for a handoff or a squash.
+//!
+//! `harness_store::part_compaction` is something else: it packs the streamed parts of a finished message into one row.
 
 pub mod actor;
 mod input_dispatch;

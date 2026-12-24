@@ -1,7 +1,8 @@
+//! The store side of a window change: a squash or a handoff, each in one write transaction.
+
 use super::*;
 
-/// 在 Store 单写事务中执行事务级 Rewind-Squash（组装 -> 标记已折叠消息 -> 写入 SystemSquash 与检查点）。
-/// Execute transaction-level Rewind-Squash and persist events atomically via single write tx.
+/// Folds the messages since a checkpoint into one squash message.
 pub(crate) fn execute_store_rewind_squash(
     store: &Store,
     req: &StoreRewindSquashRequest,
