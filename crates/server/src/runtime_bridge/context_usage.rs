@@ -1,5 +1,6 @@
 use super::stored_settings::stored_setting;
 use super::*;
+use harness_types::is_agy_kind;
 
 pub(crate) const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
 pub(crate) const MAX_CONTEXT_WINDOW_TOKENS: u64 = 10_000_000;
@@ -151,7 +152,7 @@ impl ProviderRegistry {
             }
         }
         let is_agy = provider == "agy"
-            || self.list_entries().into_iter().find(|p| p.id == provider).is_some_and(|p| p.kind == "agy");
+            || self.list_entries().into_iter().find(|p| p.id == provider).is_some_and(|p| is_agy_kind(&p.kind));
         if is_agy {
             Some(AGY_DEFAULT_CONTEXT_WINDOW_TOKENS)
         } else {
@@ -188,7 +189,7 @@ impl ProviderRegistry {
                 return Some(w);
             }
         }
-        if kind == "agy" {
+        if is_agy_kind(&kind) {
             if let Some(agy) = self.agy_bridge() {
                 if let Some(w) = agy
                     .config()

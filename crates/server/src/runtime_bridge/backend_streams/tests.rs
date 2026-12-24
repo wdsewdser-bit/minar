@@ -189,6 +189,19 @@ async fn a_native_backend_stream_waits_for_the_database_off_the_worker_thread() 
     assert_eq!(acked.as_deref(), Some("9"));
 }
 
+#[test]
+fn a_bridge_warning_is_stored_with_its_code() {
+    for (message, code) in [
+        ("[TAIL_STRIP_SKIPPED] quota_query_draining", json!("TAIL_STRIP_SKIPPED")),
+        ("AGY_RESIDENT_FALLBACK: no prompt yet", json!("AGY_RESIDENT_FALLBACK")),
+        ("slow start: retrying", Value::Null),
+        ("[note] text", Value::Null),
+    ] {
+        let payload = warning_payload(message);
+        assert_eq!((&payload["code"], &payload["message"]), (&code, &json!(message)));
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writes_of_a_dropped_stream_keep_their_place_before_later_ones() {
     let f = Fixture::new();

@@ -3,6 +3,7 @@
 use super::*;
 use harness_store::meta;
 use harness_store::queries::get_stream_last_seq;
+use harness_types::is_claude_kind;
 
 type StoreResult<T> = std::result::Result<T, harness_store::StoreError>;
 
@@ -68,7 +69,7 @@ fn save_backend_resume(
     }
     let key = backend_resume_key(backend_kind, session_id);
     let value = json!({ "native_ref": native_ref }).to_string();
-    let claude = harness_types::is_claude_kind(backend_kind);
+    let claude = is_claude_kind(backend_kind);
     let (sid, run) = (session_id.to_owned(), run.to_owned());
     Some(move |tx: &rusqlite::Transaction<'_>| {
         // A queued checkpoint from the retiring native stream cannot overwrite the committed candidate.
@@ -149,7 +150,7 @@ impl BackendCheckpointSink {
 
     /// The place in the native transcript that a rewind to the end of this run needs. Only Claude has one.
     pub(super) async fn save_anchor(&self, anchor: &str, run: &str) -> StoreResult<()> {
-        if !harness_types::is_claude_kind(&self.backend_kind) {
+        if !is_claude_kind(&self.backend_kind) {
             return Ok(());
         }
         let key = format!("backend_anchor:{}:{run}", self.session_id);
@@ -699,7 +700,7 @@ impl RuntimeService {
 
     pub(super) fn validate_native_target(&self, sid: &str, provider: &ProviderId, anchor: Option<&str>) -> Result<()> {
         let entry = self.registry.get_provider(provider.as_str()).ok_or_else(Error::not_found)?;
-        if entry.kind.starts_with("claude") {
+        if is_claude_kind(&entry.kind) {
             let bridge = self.registry.claude_bridge().ok_or_else(Error::internal)?;
             if bridge.capabilities().rewind_available {
                 let anchor = anchor.ok_or_else(|| Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR"))?;

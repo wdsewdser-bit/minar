@@ -212,7 +212,8 @@ struct SessionBackend {
     api_child: Option<Arc<subagent::api::Execution>>,
     observations: crate::prefetch_outcome::TurnObservations,
 }
-/// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
+
+/// How long each stage of a turn's prefetch took, and what the prefetch decided.
 #[derive(Default, Clone, Debug, serde::Serialize)]
 struct PrefetchStageTimings {
     collect_fs_ms: u64,
@@ -538,9 +539,6 @@ impl RuntimeService {
         svc
     }
 
-    /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。
-    /// 返回 (agy 会话数, claude 会话数)。
-    /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
     pub fn startup_warnings(&self) -> &[String] {
         &self.startup_warnings
     }
@@ -603,6 +601,8 @@ impl RuntimeService {
         self.registry.mcp_host.shutdown();
     }
 
+    /// Shut down both backend bridges and their child processes when the service ends, bounded by the timeout.
+    /// Returns how many sessions of AGY and of Claude it closed.
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
         if let Some(sidecar) = &self.registry.agy_gateway_sidecar {
             sidecar.shutdown(timeout).await;
@@ -638,23 +638,17 @@ mod review_feature_signal_tests {
     }
 }
 #[cfg(test)]
-#[path = "runtime_bridge/attachment_tests.rs"]
 mod attachment_tests;
-#[path = "runtime_bridge/browser.rs"]
 mod browser;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
 mod cache_keepalive_off_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_tests.rs"]
 mod cache_keepalive_tests;
 #[cfg(test)]
 mod chatgpt_tests;
-#[path = "runtime_bridge/tool_display.rs"]
 pub(crate) mod tool_display;
 
 #[cfg(test)]
-#[path = "runtime_bridge/claude_channel_tests.rs"]
 mod claude_channel_tests;
 #[cfg(test)]
 mod d4_behavior_gate_tests;
@@ -691,14 +685,12 @@ mod revert_preview_tests;
 mod revert_target_tests;
 #[cfg(test)]
 mod session_list_tests;
-#[path = "runtime_bridge/subagent.rs"]
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;
 #[cfg(test)]
 mod thinking_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/tool_image_tests.rs"]
 mod tool_image_tests;
 #[cfg(test)]
 pub(crate) mod w11_review_tests;

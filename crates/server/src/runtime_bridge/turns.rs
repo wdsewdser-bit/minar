@@ -1025,8 +1025,6 @@ impl RuntimeService {
     }
 }
 
-/// User turns and explicit continuations share the same cancellable delay and
-/// delivery guards. Other background notifications never start a handoff chain.
 /// Tell clients that wait for a continuation (the CLI) that none was scheduled.
 /// Only runs that wrote a ledger entry can be continued, so only they get the event.
 fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: &str, message: Option<&str>) {
@@ -1055,6 +1053,8 @@ fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: 
     }
 }
 
+/// User turns and explicit continuations share the same cancellable delay and
+/// delivery guards. Other background notifications never start a handoff chain.
 pub(super) async fn consider_auto_handoff(
     registry: &ProviderRegistry,
     store: &Store,
