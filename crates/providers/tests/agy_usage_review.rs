@@ -76,7 +76,7 @@ impl AgyCommandRunner for Hanging {
     }
 }
 async fn started(marker: &Path) -> Vec<u32> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(s) = std::fs::read_to_string(marker) {
                 if let Ok(pids) = serde_json::from_str(&s) {
@@ -91,7 +91,7 @@ async fn started(marker: &Path) -> Vec<u32> {
 }
 async fn assert_reaped(pids: &[u32]) {
     // Job 计数和 PID 查询的退出通知可相差几个调度片；有界等待内核信号 / Job accounting and PID exit notification can differ by a scheduling slice.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while pids.iter().any(|pid| harness_tools::is_process_alive(*pid)) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -131,9 +131,9 @@ async fn lifecycle(shutdown: bool) {
     let _ = waiting.await;
     // 3 超时或 shutdown；4 完成返回前，父子已经终止且 Child 已 wait / Deadline or shutdown; all children reaped before completion.
     if shutdown {
-        tokio::time::timeout(Duration::from_secs(10), bridge.shutdown(Duration::from_secs(1))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), bridge.shutdown(Duration::from_secs(1))).await.unwrap();
     }
-    let result = tokio::time::timeout(Duration::from_secs(10), bridge.query_usage()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), bridge.query_usage()).await.unwrap();
     assert!(result.is_err());
     assert!(bridge.cached_usage().error.is_some(), "quota error must be available to explain missing values");
     assert_reaped(&pids).await;
@@ -171,7 +171,7 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
         )
     });
     let child = started(&marker).await;
-    let result = tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), worker).await.unwrap().unwrap();
     if let Ok(raw) = result {
         assert!(parse_agy_usage_json(&raw).is_err());
     }

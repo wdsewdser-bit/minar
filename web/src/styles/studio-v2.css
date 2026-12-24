@@ -503,17 +503,6 @@
 .usage-sep {
   opacity: 0.4;
 }
-.turn-usage-receipt {
-  margin-left: auto;
-  color: var(--ac-text);
-  font-weight: 550;
-  padding: 1px 6px;
-  border-radius: 5px;
-}
-.turn-usage-receipt:hover {
-  background: var(--ac-soft);
-  text-decoration: none;
-}
 
 /* ---------- Fused Composer + Approval Dock ---------- */
 .composer-dock {
@@ -539,7 +528,7 @@
   border-bottom: 1px solid var(--attn-line);
   border-radius: 15px 15px 0 0;
 }
-.ctx-meter.clickable {
+.ctx-meter {
   display: inline-flex;
   align-items: center;
   border-radius: 6px;
@@ -547,7 +536,7 @@
     background 0.12s,
     color 0.12s;
 }
-.ctx-meter.clickable:hover {
+.ctx-meter:hover {
   background: var(--hover);
   color: var(--text);
 }
@@ -906,27 +895,6 @@
   color: var(--sub);
   cursor: pointer;
 }
-.insp-quick-notes {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.quick-note {
-  gap: 6px;
-  padding: 10px 11px;
-}
-.quick-note.is-done {
-  opacity: 0.65;
-}
-.quick-note.is-done .quick-note-body {
-  text-decoration: line-through;
-}
-.quick-note-body {
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
 
 /* Studio toggle switch */
 .toggle-sw {
@@ -975,6 +943,7 @@
   padding: min(11vh, 84px) 16px 24px;
 }
 .cmd-dialog {
+  position: relative;
   width: 100%;
   max-width: 560px;
   border-radius: 15px;

@@ -2,12 +2,16 @@
 //!
 //! 运行 / Run: cargo test -p harness-cli --test lan_link -- --ignored --nocapture
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_server::lan;
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpStream},
     path::PathBuf,
     process::{Child, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,10 +29,6 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn now_ms() -> i64 {
@@ -100,7 +100,7 @@ async fn http(
 }
 
 async fn recv(ws: &mut Ws) -> Value {
-    let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+    let message = tokio::time::timeout(Duration::from_secs(30), ws.next())
         .await
         .expect("websocket timed out")
         .expect("websocket closed")
@@ -188,7 +188,7 @@ fn synced_gseq(frames: &[Value]) -> (String, String, u64) {
 }
 
 async fn wait_listening(ip: Ipv4Addr, port: u16, child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if TcpStream::connect((ip, port)).is_ok() {
             return;
@@ -319,7 +319,7 @@ async fn w16c_cookie_saved_address_browser_and_missing_interface() {
     // 不再带 LAN 参数，验证保存地址；真实执行默认浏览器命令 / No LAN arguments: reuse the saved address and execute the browser launcher.
     let mut child = spawn(&[], "browser.log");
     wait_listening(ip, port, &mut child.0).await;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let log = std::fs::read_to_string(dir.path().join("browser.log")).unwrap();
         if log.contains("Default browser launch command executed") {
@@ -333,7 +333,7 @@ async fn w16c_cookie_saved_address_browser_and_missing_interface() {
     eprintln!("[W16c] real CLI without LAN override reloaded 10.0.0.2; default browser launch command executed; no login fragment in logs");
     let mut child = spawn(&["--no-open", "--lan-address", "10.255.255.254"], "pending.log");
     wait_listening(Ipv4Addr::LOCALHOST, port, &mut child.0).await;
-    let deadline = Instant::now() + Duration::from_secs(14);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let log = std::fs::read_to_string(dir.path().join("pending.log")).unwrap();
         if log.matches("LAN pending").count() >= 2 {
@@ -598,7 +598,7 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     assert!(revoke.get("error").is_none(), "{revoke}");
     loop {
         let message =
-            tokio::time::timeout(Duration::from_secs(10), phone.next()).await.expect("revocation close timed out");
+            tokio::time::timeout(Duration::from_secs(30), phone.next()).await.expect("revocation close timed out");
         match message {
             Some(Ok(Message::Close(Some(frame)))) => {
                 assert_eq!(u16::from(frame.code), 4401);

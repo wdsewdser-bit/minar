@@ -1,15 +1,25 @@
 //! Single-writer Claude and native batch handoff. Only keeper-mode CLI entry points call these methods.
+use super::backend_streams::{AdapterHandoff, LiveHandoff};
 use super::*;
 use harness_providers::chatgpt::session::HotPersistentState;
 use harness_providers::claude_bridge::{ClaudeRunningBatch, PreparedClaudeBatch};
+use harness_providers::keeper_http::{KeeperHttpClient, NativeStreamContext, NativeStreamHandoff};
 use harness_runtime::actor::ActorHandoff;
 use serde::{Deserialize, Serialize};
 
+mod hold;
+
 pub const HOT_HANDOFF_VERSION: u32 = 6;
 type Hot<T> = std::result::Result<T, String>;
-/// A Claude turn that has not reached a tool-batch boundary this long is cut mid-stream.
-const STREAM_CUT_AFTER: Duration = Duration::from_secs(3);
-const STREAM_CUT_RETRY: Duration = Duration::from_millis(250);
+
+/// Why the old brain did not hand over its turns.
+#[derive(Debug)]
+pub enum HotDetachError {
+    /// Found before the first change: this brain still owns every turn and `hot_abort` resumes them.
+    Refused(String),
+    /// Some turns may already be given up, so this brain cannot go on serving.
+    Failed(String),
+}
 
 #[derive(Serialize, Deserialize)]
 struct Parked {
@@ -42,21 +52,38 @@ struct NativeParked {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     child: Option<subagent::api::HotChild>,
 }
-pub(super) struct NativePrepared {
+/// What every parked turn needs to go on in this brain.
+struct PreparedTurn {
     actor: ActorHandoff,
-    live: TurnLiveState,
     handle: SessionActorHandle,
-    user: Option<Arc<turns::UserEpilogue>>,
-    child: Option<subagent::api::PreparedChild>,
-}
-pub(super) struct Prepared {
-    actor: ActorHandoff,
     supervisor: PreparedSupervisor,
-    handle: SessionActorHandle,
     input: Arc<harness_runtime::TurnInputControl>,
     cancel: CancellationToken,
+}
+pub(super) struct NativePrepared {
+    turn: PreparedTurn,
+    step: NativeStep,
+}
+/// Where a native API turn was parked.
+enum NativeStep {
+    /// Between two steps: the actor sends its next request after the verdict.
+    Boundary { live: TurnLiveState },
+    /// Inside a response that the keeper goes on receiving.
+    Stream { client: Arc<dyn KeeperHttpClient>, handoff: NativeStreamHandoff, live: LiveHandoff },
+}
+pub(super) struct Prepared {
+    turn: PreparedTurn,
+    bridge: Arc<ClaudeBridge>,
     batch: ClaudeRunningBatch,
     transport: PreparedClaudeBatch,
+    adapter: AdapterHandoff,
+    live: LiveHandoff,
+}
+/// How an adopted turn goes on.
+enum Resume {
+    Stream(ModelStream),
+    /// The next request waits for the verdict of this deployment.
+    NextStep(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,18 +136,15 @@ fn decode(bytes: &[u8]) -> Hot<Manifest> {
             return Err("invalid native turn continuation".into());
         }
         if is_stream_fence {
-            let _: harness_providers::keeper_http::NativeStreamHandoff =
-                serde_json::from_value(t.actor.backend["native"].clone())
-                    .map_err(|_| "incompatible native stream handoff manifest")?;
+            let _: NativeStreamHandoff = serde_json::from_value(t.actor.backend["native"].clone())
+                .map_err(|_| "incompatible native stream handoff manifest")?;
             let live = &t.actor.backend["live"];
-            let _: TurnLiveState =
-                serde_json::from_value(live["state"].clone()).map_err(|_| "invalid native live stream manifest")?;
+            let _: LiveHandoff =
+                serde_json::from_value(live.clone()).map_err(|_| "invalid native live stream manifest")?;
             if t.actor.backend["deploy_id"] != m.deploy
                 || live["step"] != t.actor.step_id().as_str()
                 || live["run"] != t.actor.run_id().as_str()
                 || live["session"] != t.actor.session_id.as_str()
-                || live["provider"].as_str().is_none()
-                || live["model"].as_str().is_none()
             {
                 return Err("inconsistent native stream fence manifest".into());
             }
@@ -414,7 +438,7 @@ impl RuntimeService {
         deadline: Duration,
     ) -> Hot<Vec<u8>> {
         let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
-        // 执行体已退出的会话不会再回应，留着会让每次热部署都失败 / An exited actor never answers and would fail every switch.
+        // An exited actor never answers and would fail every switch.
         let service = self.clone();
         crate::blocking(move || {
             service.rebuild_exited_sessions();
@@ -429,6 +453,7 @@ impl RuntimeService {
         }
         let mut native = self.hot_native_armed(id).await?;
         let mut fenced_native_streams = std::collections::HashSet::<String>::new();
+        let mut hold = hold::ClaudeHold::new(self, Arc::clone(&bridge), id);
         let mut last_blocker = "work is still running".to_owned();
         let pre = async {
             self.registry.cache_keepalive.hot_probes.close().await;
@@ -438,10 +463,17 @@ impl RuntimeService {
                 }
                 self.hot_native_arm_new(id, &mut native).await?;
                 self.fence_active_native_streams(id, &native, &mut fenced_native_streams).await;
+                let all_held = self.hot_can_hold(&native).await? && hold.arm_all().await;
                 let mut live = bridge.hot_active_turns();
                 live.extend(self.hot_native_ready(id, &native).await?);
                 match self.transient_hot_blocker(&live).await? {
                     Some(reason) => last_blocker = reason,
+                    None if !all_held => {
+                        last_blocker = match hold.blockers() {
+                            arming if arming.is_empty() => "a running turn cannot be handed over".into(),
+                            arming => blocker_detail(&arming),
+                        }
+                    }
                     None => {
                         if self.request_keeper_pauses() {
                             return Ok::<(), String>(());
@@ -458,66 +490,17 @@ impl RuntimeService {
         let mut waiting = String::from("ingress drain");
         let rendezvous = async {
             ingress.close().await;
-            let mut kept = Vec::new();
-            let deployer = self.hot_deployer.lock().unwrap().clone();
-            for (sid, run) in bridge.hot_active_turns() {
-                waiting = format!("arm session_id={sid} run_id={run}");
-                if !deployer.as_ref().is_some_and(|(d, s)| *d == id && s == &sid)
-                    && bridge.hot_control(&sid, &run, "hot_arm", id, None).await.map_err(serr)?["armed"] != true
-                {
-                    return Err("running Claude transport cannot park".into());
-                }
-                kept.push((sid, run));
+            waiting.clear();
+            while !hold.arm_all().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let mcp = self.registry.agy_mcp();
             mcp.hot_begin_handoff(id);
-            for (sid, run) in &kept {
-                waiting = format!("park session_id={sid} run_id={run}");
-                let parked = bridge.hot_wait_parked(sid, run, id);
-                tokio::pin!(parked);
-                let began = tokio::time::Instant::now();
-                let mut last_cut = began;
-                let (mut is_parked, mut stream_cut) = (false, false);
-                loop {
-                    // A turn cut mid-stream is only settled once tool calls admitted before the
-                    // block have finished or frozen; later ones wait for GO via not_started.
-                    if is_parked && (!stream_cut || mcp.hot_session_inflight(sid) == 0) {
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        p = &mut parked, if !is_parked => { p.map_err(serr)?; is_parked = true; }
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                            // The hook was armed above. The SDK confirms every still-open tool
-                            // is one of these *same* durable waits after the model stream ended.
-                            // A leftover receipt that matches no open tool must not hide the stream cut.
-                            let wait_parked = mcp.freeze_hot_waits(sid).await > 0
-                                && bridge.hot_park_wait(sid, run, id, mcp.hot_wait_ids(sid)).await.map_err(serr)?;
-                            if !wait_parked && !is_parked && !stream_cut
-                                && began.elapsed() >= STREAM_CUT_AFTER
-                                && last_cut.elapsed() >= STREAM_CUT_RETRY {
-                                // Still inside one model stream with nothing open: hand the live
-                                // stream to the new brain instead of waiting for a step boundary.
-                                last_cut = tokio::time::Instant::now();
-                                match bridge.hot_park_stream(sid, run, id).await {
-                                    Ok(()) => {
-                                        mcp.hot_block_session(sid);
-                                        stream_cut = true;
-                                    }
-                                    Err(why) => waiting = format!("park session_id={sid} run_id={run} (stream not cut: {why})"),
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for (sid, run) in &kept {
-                waiting = format!("fence session_id={sid} run_id={run}");
-                bridge.hot_control(sid, run, "hot_fence", id, None).await.map_err(serr)?;
-            }
+            let kept = hold.park_all().await;
             mcp.hot_set_admission(false);
-            if mcp.hot_requests_pending() != 0 {
-                return Err("MCP callbacks have not settled".into());
+            waiting = "MCP callbacks".into();
+            while mcp.hot_requests_pending() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             if let Some(b) = self.persistent_hot_blocker() {
                 return Err(b);
@@ -564,7 +547,9 @@ impl RuntimeService {
                     let saved = mcp.snapshot_hot_session(&sid).await?;
                     let supervisor = match self.registry.hot_child_snapshot(&sid) {
                         Some(child) => Supervisor::Child { child },
-                        None => Supervisor::User { user: self.hot_user_epilogue(&sid, actor.input_id())? },
+                        None => Supervisor::User {
+                            user: self.hot_user_epilogue(&sid, actor.run_id().as_str(), actor.input_id())?,
+                        },
                     };
                     turns.push(Parked { actor, mcp: saved, supervisor });
                 } else if native.iter().any(|(s, _)| s == &sid) {
@@ -600,7 +585,7 @@ impl RuntimeService {
                             .ok_or("native child supervisor stopped before the fence")?;
                         (None, Some(child))
                     } else {
-                        (Some(self.hot_user_epilogue(&sid, actor.input_id())?), None)
+                        (Some(self.hot_user_epilogue(&sid, actor.run_id().as_str(), actor.input_id())?), None)
                     };
                     let live = if actor.is_native_stream_fence() {
                         serde_json::from_value::<TurnLiveState>(actor.backend["live"]["state"].clone())
@@ -654,11 +639,12 @@ impl RuntimeService {
             .map_err(serr)
         };
         tokio::time::timeout(deadline, rendezvous).await.map_err(|_| {
-            let mut blockers = vec![if waiting == "ingress drain" {
-                format!("ingress drain: permits still held: {}", ingress.inflight_report(5))
-            } else {
-                waiting
-            }];
+            let mut blockers = hold.blockers();
+            if waiting == "ingress drain" {
+                blockers.push(format!("ingress drain: permits still held: {}", ingress.inflight_report(5)));
+            } else if !waiting.is_empty() {
+                blockers.push(waiting);
+            }
             for (sid, _, runner) in self.hot_sessions() {
                 for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(true)) {
                     blockers.push(format!("session_id={sid} job_id={job} kind={}", kind.as_str()));
@@ -829,17 +815,17 @@ impl RuntimeService {
             let actor = turn.actor;
             let sid = actor.session_id.as_str();
             let batch: ClaudeRunningBatch = serde_json::from_value(actor.backend["provider"].clone()).map_err(serr)?;
-            let live = &actor.backend["live"];
-            let _: TurnLiveState = serde_json::from_value(live["state"].clone()).map_err(serr)?;
-            for v in [&live["provider"], &live["model"], &actor.backend["adapter"]["kind"]] {
-                if v.as_str().is_none() {
-                    return Err("incomplete live Claude step manifest".into());
-                }
+            let live: LiveHandoff = serde_json::from_value(actor.backend["live"].clone())
+                .map_err(|_| "incomplete live Claude step manifest")?;
+            let adapter: AdapterHandoff = serde_json::from_value(actor.backend["adapter"].clone())
+                .map_err(|_| "incomplete live Claude step manifest")?;
+            if adapter.kind.is_none() {
+                return Err("incomplete live Claude step manifest".into());
             }
             let (handle, cancel, supervisor) = match turn.supervisor {
                 Supervisor::User { user } => {
                     let handle = self.ensure_session(sid).map_err(serr)?;
-                    let owner = self.restore_user_epilogue(sid, user)?;
+                    let owner = self.restore_user_epilogue(sid, actor.run_id().as_str(), user)?;
                     (handle, CancellationToken::new(), PreparedSupervisor::User(owner))
                 }
                 Supervisor::Child { child } => {
@@ -857,7 +843,8 @@ impl RuntimeService {
             // A parent's re-attachable foreground dispatch names the live child. Wait
             // until that child's owner is registered before validating any saved receipt.
             pending_mcp.push((sid.to_owned(), turn.mcp));
-            prepared.push(Prepared { actor, handle, batch, transport, input, cancel, supervisor });
+            let turn = PreparedTurn { actor, handle, supervisor, input, cancel };
+            prepared.push(Prepared { turn, bridge: bridge.clone(), batch, transport, adapter, live });
         }
         for (sid, saved) in pending_mcp {
             mcp.restore_hot_session(&sid, saved, self.store.clone(), self.dispatcher.clone())?;
@@ -874,72 +861,117 @@ impl RuntimeService {
                 .ok_or("cannot prepare native child before its owning supervisor")?;
             let turn = native_turns.swap_remove(idx);
             let actor = turn.actor;
-            if actor.is_native_stream_fence() && self.registry.keeper_http().is_none() {
-                return Err("candidate lacks keeper HTTP stream client".into());
-            }
+            let step = if actor.is_native_stream_fence() {
+                NativeStep::Stream {
+                    client: self.registry.keeper_http().ok_or("candidate lacks keeper HTTP stream client")?,
+                    handoff: serde_json::from_value(actor.backend["native"].clone()).map_err(serr)?,
+                    live: serde_json::from_value(actor.backend["live"].clone()).map_err(serr)?,
+                }
+            } else {
+                NativeStep::Boundary { live: turn.live }
+            };
             if let Some(state) = turn.persistent {
                 if !self.registry.chatgpt.restore_hot_persistent(actor.run_id().as_str(), state).await {
                     return Err("cannot restore Persistent account before GO".into());
                 }
             }
             let sid = actor.session_id.as_str();
-            let (handle, user, child) = match (turn.user, turn.child) {
+            let (handle, supervisor) = match (turn.user, turn.child) {
                 (_, Some(child)) => {
                     let owner = self.hot_prepare_child(child)?;
-                    (owner.handle.clone(), None, Some(owner))
+                    (owner.handle.clone(), PreparedSupervisor::Child(owner))
                 }
                 (Some(user), None) => {
                     let handle = self.ensure_session(sid).map_err(serr)?;
-                    (handle, Some(self.restore_user_epilogue(sid, user)?), None)
+                    let owner = self.restore_user_epilogue(sid, actor.run_id().as_str(), user)?;
+                    (handle, PreparedSupervisor::User(owner))
                 }
                 (None, None) => return Err("native turn has no completion supervisor".into()),
             };
             if handle.snapshot().await.map_err(serr)?.state != harness_runtime::actor::SessionActorState::Idle {
                 return Err("candidate native session was not idle".into());
             }
-            native.push(NativePrepared { actor, live: turn.live, handle, user, child });
+            let input = actor.new_input_control();
+            let turn = PreparedTurn { actor, handle, supervisor, input, cancel: CancellationToken::new() };
+            native.push(NativePrepared { turn, step });
         }
         *self.hot_native_prepared.lock().unwrap() = Some((manifest.deploy, native));
         *self.hot_prepared.lock().unwrap() = Some((manifest.deploy, prepared));
         Ok(())
     }
-    pub async fn hot_commit_detach(&self, id: u64, bytes: &[u8]) -> Hot<()> {
-        let m = decode(bytes)?;
-        if m.deploy != id {
+    /// Give every parked turn up to the next brain. A refusal leaves this brain in charge of all of them.
+    pub async fn hot_commit_detach(&self, id: u64, bytes: &[u8]) -> std::result::Result<(), HotDetachError> {
+        let manifest = decode(bytes).map_err(HotDetachError::Refused)?;
+        let handles: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, handle, _)| (sid, handle)).collect();
+        self.hot_check_detach(id, &manifest, &handles).await.map_err(HotDetachError::Refused)?;
+        self.hot_detach_checked(id, manifest, &handles).await.map_err(HotDetachError::Failed)
+    }
+
+    /// Everything that can stop the handover, looked at without changing anything.
+    async fn hot_check_detach(
+        &self,
+        id: u64,
+        manifest: &Manifest,
+        handles: &HashMap<String, SessionActorHandle>,
+    ) -> Hot<()> {
+        if manifest.deploy != id {
             return Err("wrong deployment".into());
         }
+        if self.registry.agy_mcp().hot_requests_pending() != 0 {
+            return Err("MCP callbacks have not settled".into());
+        }
         let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
-        for turn in &m.turns {
-            if matches!(turn.supervisor, Supervisor::Child { .. })
-                && self.registry.hot_child_snapshot(turn.actor.session_id.as_str()).is_none()
-            {
-                return Err("child supervisor stopped before commit".into());
+        for turn in &manifest.turns {
+            let (sid, run) = (turn.actor.session_id.as_str(), turn.actor.run_id().as_str());
+            if !bridge.hot_is_parked(sid, run, id) {
+                return Err(format!("Claude turn left its boundary before commit: session_id={sid}"));
             }
         }
-        for turn in &m.turns {
+        let claude = manifest.turns.iter().map(|t| (&t.actor, matches!(t.supervisor, Supervisor::Child { .. })));
+        let native = manifest.native_turns.iter().map(|t| (&t.actor, t.child.is_some()));
+        for (actor, is_child) in claude.chain(native) {
+            let sid = actor.session_id.as_str();
+            if is_child && self.registry.hot_child_snapshot(sid).is_none() {
+                return Err(format!("child supervisor stopped before commit: session_id={sid}"));
+            }
+            if actor.is_native_stream_fence() && !self.registry.native_stream_tracker.has_active_session(sid) {
+                return Err(format!("native stream closed before commit: session_id={sid}"));
+            }
+            let handle = handles.get(sid).ok_or("actor disappeared")?;
+            if handle.hot_native_parked_run(id).await.map_err(serr)?.as_ref() != Some(actor.run_id()) {
+                return Err(format!("turn left its boundary before commit: session_id={sid}"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn hot_detach_checked(
+        &self,
+        id: u64,
+        manifest: Manifest,
+        handles: &HashMap<String, SessionActorHandle>,
+    ) -> Hot<()> {
+        let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
+        for turn in &manifest.turns {
             bridge.hot_preserve(turn.actor.session_id.as_str(), turn.actor.run_id().as_str()).map_err(serr)?;
         }
-        let handles: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, handle, _)| (sid, handle)).collect();
-        for turn in &m.turns {
+        // Detaching drops the old TurnReply; it is not a failed child or a reason
+        // to close the keeper-owned process. Mark this before detaching any actor.
+        for turn in &manifest.turns {
             if matches!(turn.supervisor, Supervisor::Child { .. }) {
-                // Detaching drops the old TurnReply; it is not a failed child or a reason
-                // to close the keeper-owned process. Mark this before detaching any actor.
                 self.registry.hot_detach_child(turn.actor.session_id.as_str())?;
             }
         }
-        for turn in &m.native_turns {
+        for turn in &manifest.native_turns {
             if turn.actor.is_native_stream_fence() {
                 self.registry.native_stream_tracker.preserve_session(turn.actor.session_id.as_str());
             }
             if turn.child.is_some() {
-                if self.registry.hot_child_snapshot(turn.actor.session_id.as_str()).is_none() {
-                    return Err("child supervisor stopped before commit".into());
-                }
                 self.registry.hot_detach_child(turn.actor.session_id.as_str())?;
             }
         }
-        let actors = m.turns.into_iter().map(|t| t.actor).chain(m.native_turns.into_iter().map(|t| t.actor));
-        for actor in actors {
+        let native = manifest.native_turns.into_iter().map(|t| t.actor);
+        for actor in manifest.turns.into_iter().map(|t| t.actor).chain(native) {
             handles.get(actor.session_id.as_str()).ok_or("actor disappeared")?.hot_detach(id).await.map_err(serr)?;
         }
         self.registry.agy_mcp().release_hot_listener().await?;
@@ -949,25 +981,26 @@ impl RuntimeService {
         }
         Ok(())
     }
+
     pub async fn hot_attach_after_go(&self, bytes: &[u8]) -> Hot<()> {
         let manifest = decode(bytes)?;
         let (deploy, turns) = self.hot_prepared.lock().unwrap().take().ok_or("candidate was not prepared")?;
-        if deploy != manifest.deploy {
-            return Err("wrong prepared release".into());
-        }
-        if let Some(tools) = manifest.keeper_tools {
-            self.restore_keeper_tools_after_go(tools, true).await?;
-        }
-        for turn in turns {
-            self.attach_parked(turn).await?;
-        }
         let (native_deploy, native) =
             self.hot_native_prepared.lock().unwrap().take().ok_or("candidate native state was not prepared")?;
-        if native_deploy != deploy {
-            return Err("wrong prepared native release".into());
+        if deploy != manifest.deploy || native_deploy != deploy {
+            return Err("wrong prepared release".into());
+        }
+        // The old brain is gone. An error from here on would end every turn, so each loss stays where it is.
+        if let Some(tools) = manifest.keeper_tools {
+            if let Err(error) = self.restore_keeper_tools_after_go(tools, true).await {
+                eprintln!("Could not adopt every kept process after GO: {error}");
+            }
+        }
+        for turn in turns {
+            self.attach_parked(turn).await;
         }
         for turn in native {
-            self.attach_native(deploy, turn).await?;
+            self.attach_native(deploy, turn).await;
         }
         self.registry.agy_mcp().hot_set_admission(true);
         self.registry.cache_keepalive.hot_probes.reopen();
@@ -979,8 +1012,12 @@ impl RuntimeService {
         if let Err(error) = self.resume_cache_keepers() {
             eprintln!("Could not restore idle cache keepers after GO: {error}");
         }
-        self.resume_pending_inputs().map_err(serr)?;
-        self.resume_pending_job_notifications().map_err(serr)?;
+        if let Err(error) = self.resume_pending_inputs() {
+            eprintln!("Could not resume the accepted inputs after GO: {error}");
+        }
+        if let Err(error) = self.resume_pending_job_notifications() {
+            eprintln!("Could not resume the job notifications after GO: {error}");
+        }
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.wake_notifications();
         }
@@ -999,213 +1036,180 @@ impl RuntimeService {
             .unwrap_or_default()
     }
 
-    async fn attach_native(&self, deploy: u64, turn: NativePrepared) -> Hot<()> {
-        let NativePrepared { actor, live, handle, user, child } = turn;
-        let sid = actor.session_id.0.clone();
-        let run = actor.run_id().0.clone();
-        let input = actor.new_input_control();
-        let cancel = CancellationToken::new();
-        if actor.is_native_stream_fence() {
-            let client = self.registry.keeper_http().ok_or("keeper HTTP stream client unavailable")?;
-            let handoff: harness_providers::keeper_http::NativeStreamHandoff =
-                serde_json::from_value(actor.backend["native"].clone()).map_err(serr)?;
-            let live_meta = &actor.backend["live"];
-            let state: TurnLiveState = serde_json::from_value(live_meta["state"].clone()).map_err(serr)?;
-            if state.rev != 0 {
-                self.dispatcher
-                    .set_live(LiveBlock {
-                        session_id: sid.clone(),
-                        message_id: state.message_id.clone(),
-                        rev: state.rev.to_string(),
-                        text: state.text.clone(),
-                        reasoning: state.reasoning.clone(),
-                        thinking_tokens: state.thinking_tokens,
-                        updated_at_ms: None,
-                    })
-                    .map_err(serr)?;
+    async fn attach_native(&self, deploy: u64, prepared: NativePrepared) {
+        let NativePrepared { turn, step } = prepared;
+        let run = turn.actor.run_id().0.clone();
+        let resume = match step {
+            NativeStep::Boundary { live } => {
+                self.restore_live_block(&live);
+                self.registry.run_live_states.lock().unwrap().insert(run, Arc::new(Mutex::new(live)));
+                Resume::NextStep(deploy)
             }
-            let state = Arc::new(Mutex::new(state));
-            self.registry.run_live_states.lock().unwrap().insert(run.clone(), state.clone());
-            let _ = deploy; // attach() atomically supersedes the old brain attachment and clears its fence.
-            let provider_id: String = live_meta["provider"].as_str().ok_or("missing native provider")?.into();
-            let model_id: String = live_meta["model"].as_str().ok_or("missing native model")?.into();
-            let step_id = actor.step_id().0.clone();
-            let retry_observer = provider_backend::make_retry_observer(
-                self.dispatcher.clone(),
-                sid.clone(),
-                run.clone(),
-                step_id.clone(),
-                provider_id.clone(),
-                model_id.clone(),
-            );
-            let ctx = harness_providers::keeper_http::NativeStreamContext {
-                session_id: sid.clone(),
-                run_id: run.clone(),
-                client,
-                tracker: Arc::clone(&self.registry.native_stream_tracker),
-                agy_gen_id: None,
-            };
-            let inner = harness_providers::keeper_http::resume_keeper_model_stream(
-                ctx,
-                handoff,
-                Some(retry_observer),
-                cancel.clone(),
-            )
-            .await
-            .map_err(serr)?;
-            let stream: ModelStream = Box::pin(LiveBridgeStream {
-                inner: ready_deltas::model(inner),
-                dispatcher: self.dispatcher.clone(),
-                session_id: sid.clone(),
-                step_id,
-                run_id: run.clone(),
-                live_state: state,
-                provider_id,
-                model_id,
-                context_window: live_meta["window"].as_u64(),
-                context_window_source: live_meta["source"].as_str().map(str::to_owned),
-                physical_window: live_meta["physical"].as_u64(),
-                clamped: live_meta["clamped"] == true,
-                has_context_snapshot: live_meta["sampled"] == true,
-                hot_durable: true,
-                part_failure: None,
-                pending_event: None,
-                stream_open: Arc::new(AtomicBool::new(true)),
-            });
-            let stream = match &child {
-                Some(child) => child.wrap_stream(stream, self.registry.clone()),
-                None => stream,
-            };
-            let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
-            let carried = self.carry_notices(&actor);
-            let reply = handle.hot_attach(actor, stream, cancel, input).await.map_err(serr)?;
-            let reply = carried.until(reply);
-            match (user, child) {
-                (_, Some(child)) => self.hot_finish_child(child, pending, reply),
-                (Some(user), None) => {
-                    let svc = self.clone();
-                    tokio::spawn(async move {
-                        svc.finish_user_reply(sid, handle, user, pending, reply).await;
-                    });
-                }
-                (None, None) => return Err("native turn has no completion supervisor".into()),
-            }
-            return Ok(());
-        }
-        if live.rev != 0 {
-            self.dispatcher
-                .set_live(LiveBlock {
+            NativeStep::Stream { client, handoff, live } => {
+                self.restore_live_block(&live.state);
+                let sid = &turn.actor.session_id.0;
+                let (provider, model) = live.route();
+                let retries = provider_backend::make_retry_observer(
+                    self.dispatcher.clone(),
+                    sid.clone(),
+                    run.clone(),
+                    turn.actor.step_id().0.clone(),
+                    provider.to_owned(),
+                    model.to_owned(),
+                );
+                let ctx = NativeStreamContext {
                     session_id: sid.clone(),
-                    message_id: live.message_id.clone(),
-                    rev: live.rev.to_string(),
-                    text: live.text.clone(),
-                    reasoning: live.reasoning.clone(),
-                    thinking_tokens: live.thinking_tokens,
-                    updated_at_ms: None,
-                })
-                .map_err(serr)?;
-        }
-        self.registry.run_live_states.lock().unwrap().insert(run, Arc::new(Mutex::new(live)));
-        let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
-        let carried = self.carry_notices(&actor);
-        let reply = handle.hot_attach_native(deploy, actor, cancel, input).await.map_err(serr)?;
-        let reply = carried.until(reply);
-        match (user, child) {
-            (_, Some(child)) => self.hot_finish_child(child, pending, reply),
-            (Some(user), None) => {
-                let svc = self.clone();
-                tokio::spawn(async move {
-                    svc.finish_user_reply(sid, handle, user, pending, reply).await;
-                });
+                    run_id: run,
+                    client,
+                    tracker: Arc::clone(&self.registry.native_stream_tracker),
+                    agy_gen_id: None,
+                };
+                // Attaching supersedes the old brain's attachment and clears its fence.
+                let inner = match harness_providers::keeper_http::resume_keeper_model_stream(
+                    ctx,
+                    handoff,
+                    Some(retries),
+                    turn.cancel.clone(),
+                )
+                .await
+                {
+                    Ok(stream) => ready_deltas::model(stream),
+                    Err(error) => lost_stream(&error),
+                };
+                Resume::Stream(self.resume_live_stream(live, inner))
             }
-            (None, None) => return Err("native turn has no completion supervisor".into()),
-        }
-        Ok(())
+        };
+        self.adopt(turn, resume).await;
     }
 
-    async fn attach_parked(&self, turn: Prepared) -> Hot<()> {
-        let Prepared { actor, handle, input, cancel, batch, transport, supervisor } = turn;
-        let sid = actor.session_id.0.clone();
-        let run = actor.run_id().0.clone();
+    async fn attach_parked(&self, prepared: Prepared) {
+        let Prepared { turn, bridge, batch, transport, adapter, live } = prepared;
+        let sid = turn.actor.session_id.0.clone();
         let mcp = self.registry.agy_mcp();
-        let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
-        let adapter = &actor.backend["adapter"];
-        let live = &actor.backend["live"];
         // The native cancel token and callback scope have already been bound on the
         // candidate; rebinding here would erase the restored window and completed tools.
         let opts = ClaudeMcpSessionEnv { tool_activity: mcp.tool_activity(&sid), ..Default::default() };
-        let stream = bridge.attach_running_batch(batch, transport, opts, cancel.clone()).await.map_err(serr)?;
-        let bridge_cb = bridge.clone();
-        let sid_cb = sid.clone();
-        let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
-            inner: ready_deltas::backend(stream),
-            dispatcher: self.dispatcher.clone(),
-            session_id: sid.clone(),
-            run_id: run.clone(),
-            expected_resume_ref: adapter["expected"].as_str().map(str::to_owned),
-            persisted_ref: adapter["persisted"].as_str().map(str::to_owned),
-            warned_divergence: adapter["warned"] == true,
-            checkpoints_committed: true,
-            pending_context_ack: adapter["ack"].as_u64(),
-            resume_ref_of: Arc::new(move |_| bridge_cb.claude_session_id(&sid_cb)),
-            checkpoint_sink: Some(BackendCheckpointSink {
-                store: self.store.clone(),
-                session_id: sid.clone(),
-                backend_kind: adapter["kind"].as_str().ok_or("missing backend kind")?.into(),
-            }),
-        });
-        let state: TurnLiveState = serde_json::from_value(live["state"].clone()).map_err(serr)?;
-        let state = Arc::new(Mutex::new(state));
-        self.registry.run_live_states.lock().unwrap().insert(run.clone(), state.clone());
-        let stream: ModelStream = Box::pin(LiveBridgeStream {
-            inner,
-            dispatcher: self.dispatcher.clone(),
-            session_id: sid.clone(),
-            step_id: actor.step_id().0.clone(),
-            run_id: run.clone(),
-            live_state: state,
-            provider_id: live["provider"].as_str().ok_or("missing route")?.into(),
-            model_id: live["model"].as_str().ok_or("missing model")?.into(),
-            context_window: live["window"].as_u64(),
-            context_window_source: live["source"].as_str().map(str::to_owned),
-            physical_window: live["physical"].as_u64(),
-            clamped: live["clamped"] == true,
-            has_context_snapshot: live["sampled"] == true,
-            hot_durable: true,
-            part_failure: None,
-            pending_event: None,
-            stream_open: Arc::new(AtomicBool::new(true)),
-        });
+        let inner = match bridge.attach_running_batch(batch, transport, opts, turn.cancel.clone()).await {
+            Ok(stream) => {
+                let (bridge, resumed) = (bridge.clone(), sid.clone());
+                BackendStreamAdapter {
+                    inner: ready_deltas::backend(stream),
+                    dispatcher: self.dispatcher.clone(),
+                    session_id: sid.clone(),
+                    run_id: turn.actor.run_id().0.clone(),
+                    expected_resume_ref: adapter.expected,
+                    persisted_ref: adapter.persisted,
+                    warned_divergence: adapter.warned,
+                    checkpoints_committed: true,
+                    pending_context_ack: adapter.ack,
+                    resume_ref_of: Arc::new(move |_| bridge.claude_session_id(&resumed)),
+                    checkpoint_sink: adapter.kind.map(|backend_kind| BackendCheckpointSink {
+                        store: self.store.clone(),
+                        session_id: sid.clone(),
+                        backend_kind,
+                    }),
+                }
+                .into_stream()
+            }
+            Err(error) => {
+                // The kept process still runs this query; the next turn needs a new one.
+                bridge.close_session(&sid);
+                lost_stream(&error)
+            }
+        };
+        let stream = self.resume_live_stream(live, inner);
         // Same terminal budget check as the ordinary Claude provider stream. In
         // particular a child crossing its switch cap must remain paused, not succeeded.
-        let owner = sid.clone();
         let stream: ModelStream = Box::pin(stream.map(move |event| {
             if matches!(event, Ok(ModelEvent::Finished { .. })) {
-                if let Some(message) = mcp.hot_window_budget_error(&owner) {
+                if let Some(message) = mcp.hot_window_budget_error(&sid) {
                     return Err(ProviderError::Protocol { message });
                 }
             }
             event
         }));
-        let stream = match &supervisor {
-            PreparedSupervisor::User(_) => stream,
-            PreparedSupervisor::Child(child) => child.wrap_stream(stream, self.registry.clone()),
-        };
+        self.adopt(turn, Resume::Stream(stream)).await;
+    }
+
+    /// Show the unfinished text of an adopted turn again. The next delta repairs a failed write.
+    fn restore_live_block(&self, live: &TurnLiveState) {
+        if live.rev == 0 {
+            return;
+        }
+        let shown = self.dispatcher.set_live(LiveBlock {
+            session_id: live.session_id.clone(),
+            message_id: live.message_id.clone(),
+            rev: live.rev.to_string(),
+            text: live.text.clone(),
+            reasoning: live.reasoning.clone(),
+            thinking_tokens: live.thinking_tokens,
+            updated_at_ms: None,
+        });
+        if let Err(error) = shown {
+            eprintln!("could not show the live text of {} after GO: {error}", live.session_id);
+        }
+    }
+
+    /// Carry on with the live message of the parked step.
+    fn resume_live_stream(&self, live: LiveHandoff, inner: ModelStream) -> ModelStream {
+        let stream = live.resume(inner, self.dispatcher.clone());
+        let (run, state) = stream.live();
+        self.registry.run_live_states.lock().unwrap().insert(run, state);
+        stream.into_stream()
+    }
+
+    /// Give an adopted turn to its actor and to the supervisor that reports its end.
+    /// An actor that refuses it loses this one run, not the switch.
+    async fn adopt(&self, turn: PreparedTurn, resume: Resume) {
+        let PreparedTurn { actor, handle, supervisor, input, cancel } = turn;
+        let (sid, run) = (actor.session_id.0.clone(), actor.run_id().0.clone());
         let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
         let carried = self.carry_notices(&actor);
-        let reply = handle.hot_attach(actor, stream, cancel, input).await.map_err(serr)?;
-        let reply = carried.until(reply);
-        let svc = self.clone();
-        match supervisor {
-            PreparedSupervisor::User(user) => {
-                tokio::spawn(async move {
-                    svc.finish_user_reply(sid, handle, user, pending, reply).await;
-                });
+        let attached = match resume {
+            Resume::Stream(stream) => {
+                let stream = match &supervisor {
+                    PreparedSupervisor::User(_) => stream,
+                    PreparedSupervisor::Child(child) => child.wrap_stream(stream, self.registry.clone()),
+                };
+                handle.hot_attach(actor, stream, cancel.clone(), input).await
             }
-            PreparedSupervisor::Child(child) => self.hot_finish_child(child, pending, reply),
+            Resume::NextStep(deploy) => handle.hot_attach_native(deploy, actor, cancel.clone(), input).await,
+        };
+        match (attached, supervisor) {
+            (Ok(reply), PreparedSupervisor::User(user)) => {
+                let (service, reply) = (self.clone(), carried.until(reply));
+                tokio::spawn(async move { service.finish_user_reply(sid, handle, user, pending, reply).await });
+            }
+            (Ok(reply), PreparedSupervisor::Child(child)) => {
+                self.hot_finish_child(child, pending, carried.until(reply));
+            }
+            (Err(error), supervisor) => {
+                cancel.cancel();
+                record_runtime_error(&self.dispatcher, &sid, Some(&run), "hot.attach", &error.to_string());
+                if let Err(error) = self.recover_interrupted(Some(&sid), "热切换后无法接管，可重试") {
+                    eprintln!("could not close the run {run} that its session refused after GO: {error}");
+                }
+                let (reply, refused) = oneshot::channel();
+                match supervisor {
+                    // The run is closed above; a closed reply only releases the claims of the turn.
+                    PreparedSupervisor::User(user) => {
+                        drop(reply);
+                        self.finish_user_reply(sid, handle, user, pending, refused).await;
+                    }
+                    PreparedSupervisor::Child(child) => {
+                        let _ = reply.send(Err(error));
+                        self.hot_finish_child(child, pending, refused);
+                    }
+                }
+            }
         }
-        Ok(())
     }
+}
+
+/// A stream that only says why a parked step cannot go on: its turn then ends like any other failed step.
+fn lost_stream(error: &ProviderError) -> ModelStream {
+    let message = format!("热切换后没能接上这个回合，可重试：{error}");
+    Box::pin(futures_util::stream::iter([Err(ProviderError::Transport { message, retryable: false })]))
 }
 
 /// At most five entries, then a count of the rest, so a deploy reason stays one readable line.
@@ -1222,22 +1226,7 @@ fn rendezvous_error(items: &[String]) -> String {
 }
 
 #[cfg(test)]
-mod blocker_detail_tests {
-    #[test]
-    fn batch_deadline_names_session_and_job() {
-        let reason = super::rendezvous_error(&["park session_id=s1".into(), "session_id=s2 job_id=j2".into()]);
-        assert!(
-            reason.contains("batch rendezvous deadline")
-                && reason.contains("session_id=s1")
-                && reason.contains("job_id=j2")
-        );
-    }
-    use super::blocker_detail;
-    #[test]
-    fn lists_at_most_five_blockers_and_counts_the_rest() {
-        let items: Vec<String> = (0..7).map(|i| format!("session_id=s{i} job_id=j{i} kind=run_code")).collect();
-        let text = blocker_detail(&items);
-        assert!(text.contains("job_id=j4") && !text.contains("job_id=j5") && text.ends_with("(+2 more)"), "{text}");
-        assert_eq!(blocker_detail(&items[..1]), "session_id=s0 job_id=j0 kind=run_code");
-    }
-}
+mod busy_children_tests;
+#[cfg(test)]
+#[path = "hot_tests.rs"]
+mod tests;

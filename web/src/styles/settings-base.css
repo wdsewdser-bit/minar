@@ -140,25 +140,6 @@
   width: 100%;
   font-family: var(--mono);
 }
-.settings-preset {
-  width: 100%;
-  text-align: left;
-  border-radius: 0;
-}
-.settings-preset:hover:not(:disabled) strong {
-  color: var(--ac-text);
-}
-.settings-choice {
-  flex: none;
-  width: 18px;
-  height: 18px;
-  border: 1px solid var(--line-strong);
-  border-radius: 50%;
-}
-.settings-preset[aria-pressed="true"] .settings-choice {
-  border-color: var(--ac);
-  background: radial-gradient(circle, var(--ac) 0 4px, transparent 5px);
-}
 .settings-accents {
   display: flex;
   flex: none;
@@ -227,6 +208,15 @@
   flex-wrap: wrap;
   gap: var(--s2);
 }
+.settings-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+.settings-entry > input {
+  flex: 1;
+  min-width: 0;
+}
 .settings .row > .settings-actions {
   flex: 0 1 52%;
   min-width: 0;
@@ -240,9 +230,12 @@
 .settings .row .select-trigger {
   max-width: 100%;
 }
+/* A long text may wrap at the edge of the card, but a neighbour in the row must not squeeze it. */
 .settings .btn-primary,
 .settings .btn-secondary,
 .settings .btn-ghost {
+  flex: none;
+  max-width: 100%;
   white-space: normal;
 }
 .advanced {
@@ -310,20 +303,7 @@
   align-items: center;
   gap: 4px;
 }
-.tier-v .pill-select {
-  border: 1px solid var(--line);
-}
-.tier-v .pill-select select {
-  max-width: 100%;
-}
 .tier-v .mc {
-  width: 100%;
-}
-.tier-v .mc-model {
-  flex: 1;
-  min-width: 0;
-}
-.tier-v .mc-model select {
   width: 100%;
 }
 .section-tools {

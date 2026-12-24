@@ -1,4 +1,4 @@
-//! Injectable clock abstraction for deterministic testing across crates.
+//! The system clock, and a clock that tests move by hand.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,27 +11,27 @@ fn system_monotonic_ms() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
-/// 可注入时钟抽象 / Injectable clock trait for wall-clock timestamps, monotonic deadlines, and tests.
+/// Code that waits or compares times takes a clock, so its tests need no real waiting.
 pub trait Clock: Send + Sync + 'static {
-    /// 当前毫秒级墙钟时间戳（Unix epoch ms）。
+    /// Wall clock in Unix milliseconds.
     fn now_ms(&self) -> i64;
 
-    /// 单调递增毫秒计数（用于超时与耗时统计，不受系统时钟回拨影响）。
+    /// Milliseconds that never go back, for timeouts and durations.
     fn monotonic_ms(&self) -> u64 {
         self.now_ms().max(0) as u64
     }
 
-    /// 是否为手动推进的测试时钟；生产环境 SystemClock 返回 false 以走零开销原生路径。
+    /// True for the test clock that is moved by hand. Production code then sleeps natively.
     fn is_manual(&self) -> bool {
         false
     }
 
-    /// 注册时钟推进唤醒回调（仅 ManualClock 返回 Some(id)）。
+    /// Calls the waker whenever a manual clock moves. Other clocks return None.
     fn register_waker(&self, _waker: Arc<dyn Fn() + Send + Sync>) -> Option<u64> {
         None
     }
 
-    /// 注销时钟推进唤醒回调。
+    /// Removes a waker of a manual clock.
     fn unregister_waker(&self, _id: u64) {}
 }
 
@@ -40,7 +40,27 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as i64).unwrap_or(0)
 }
 
-/// Wall-clock and monotonic implementation backed by std::time.
+/// Year, month and day of a number of days since 1970-01-01.
+pub fn civil_date(days: i64) -> (i64, i64, i64) {
+    // The calendar repeats every 400 years of 146,097 days. Years start in March here, so a leap day is the last day.
+    let days = days + 719_468;
+    let (era, day_of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// The UTC second of a Unix time in milliseconds, as `2026-12-24T22:54:48Z`.
+pub fn utc_iso(ms: i64) -> String {
+    let seconds = ms.div_euclid(1000);
+    let (year, month, day) = civil_date(seconds.div_euclid(86_400));
+    let time = seconds.rem_euclid(86_400);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", time / 3600, time % 3600 / 60, time % 60)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
@@ -59,7 +79,7 @@ struct ManualInner {
     wakers: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
 }
 
-/// 可控模拟时钟（测试用，支持唤醒异步/同步等待者）/ Controllable manual clock for deterministic tests.
+/// Stands still until a test moves it.
 pub struct ManualClock {
     now_ms: AtomicI64,
     mono_ms: AtomicU64,
@@ -147,6 +167,19 @@ impl Clock for ManualClock {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn unix_times_become_utc_dates() {
+        for (ms, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59Z"),
+            (951_782_400_000, "2000-02-29T00:00:00Z"),
+            (4_107_542_399_999, "2100-02-28T23:59:59Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00Z"),
+        ] {
+            assert_eq!(utc_iso(ms), expected);
+        }
+    }
 
     #[test]
     fn manual_clock_advances_and_notifies_wakers() {

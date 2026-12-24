@@ -24,7 +24,7 @@ async fn restart_skips_malformed_pending_input_and_resumes_the_next() {
     }
     f.service.shutdown().await;
     let restarted = f.restart();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -71,7 +71,7 @@ async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() 
     append_internal_event(&f.service.dispatcher, &sid, "input.dispatching", Some("dead"), json!({"input_id":"maybe-sent","run_id":"dead","step_id":"dead-step-2","message_id":"msg-maybe-sent","segment_ref":content_ref}), None, auth::now_ms()).unwrap();
     f.service.shutdown().await;
     let restarted = f.restart();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.events(&sid, "run.finished").len() == 2 {
                 break;
@@ -308,7 +308,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "permission.requested").len() < index + 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -327,7 +327,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() < index + 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -503,7 +503,7 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
     finish("success");
     assert_eq!(state("success"), (1, 1, 0));
     seed("retry");
-    store.write_with(|tx,_|{tx.execute_batch("CREATE TRIGGER fail_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ABORT,'injected failure'); END;")?;Ok(())}).unwrap();
+    store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ABORT,'injected failure'); END;")?;Ok(())}).unwrap();
     finish("retry");
     assert_eq!(state("retry"), (2, 1, 1));
     store
@@ -539,7 +539,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     }
     let before = store.list_events(&sid, 0, u32::MAX).unwrap();
     store.write_with(|tx, _| {
-        tx.execute_batch("CREATE TRIGGER rollback_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ROLLBACK,'injected transaction rollback'); END;")?;
+        tx.execute_batch("CREATE TEMP TRIGGER rollback_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ROLLBACK,'injected transaction rollback'); END;")?;
         Ok(())
     }).unwrap();
     persistence::persist_terminal(
@@ -578,7 +578,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     assert_eq!(physical, (2, 0));
 }
 
-/// 长回合要分多次短写压缩，别的写入才不会等上几十秒 / A long turn is folded in several short writes, so other writes never wait for all of it.
+/// A long turn is folded in several short writes, so other writes never wait for all of it.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_turn_is_folded_in_several_short_writes() {
     use harness_store::part_compaction as parts;
@@ -673,7 +673,7 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
         }
     };
     append("run.started", json!({"run_id":"r"}));
-    // 一段超过行数上限的连续排除行 / A run of excluded rows longer than the row cap.
+    // A run of excluded rows longer than the row cap.
     for i in 0..(HISTORY_PAGE_ROWS + 40) {
         append(if i % 2 == 0 { "job.changed" } else { "file.change" }, json!({"job_id":format!("j{i}"),"path":"a"}));
     }
@@ -692,13 +692,13 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     append("preflight.checked", json!({"ok":true}));
     append("run.finished", json!({"status":"succeeded"}));
 
-    // A: 行数上限放宽后，字节上限仍让页提前结束 / Byte cap still ends pages under the wider row cap.
+    // A: the byte cap still ends pages under the wider row cap.
     let first = dispatcher.history_page_with_window(&sid, 0, None, 500, false, false, false).unwrap();
     let n = first["events"].as_array().unwrap().len();
     assert!(n > 32, "row cap widened beyond the baseline page: {n}");
     let (full, full_pages) = read_all(false, 500);
     assert!(full_pages >= 3, "120 x 4KB outputs must span several 256KB pages");
-    // session.created + run.started + 排除行 + 工具 + 预检 + run.finished
+    // session.created + run.started + excluded rows + tools + preflight + run.finished
     assert_eq!(full.len(), 2 + HISTORY_PAGE_ROWS + 40 + 121 + 2 + 1);
     let mut seqs: Vec<u64> = full.iter().map(|e| e["seq"].as_str().unwrap().parse().unwrap()).collect();
     let sorted = {
@@ -709,7 +709,7 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     assert_eq!(seqs.len(), sorted.len());
     seqs.sort();
 
-    // B + C: 子会话视图过滤类型、游标连续，工具输出不下发 / Child view filters types, keeps cursors, defers tool output.
+    // B + C: the child view filters types, keeps cursors and defers tool output.
     let (child, child_pages) = read_all(true, 500);
     assert!(child_pages < full_pages);
     let types: Vec<&str> = child.iter().map(|e| e["type"].as_str().unwrap()).collect();
@@ -728,7 +728,7 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     }
     let report = child.iter().find(|e| e["data"]["call_id"] == "rep").unwrap();
     assert_eq!(report["data"]["arguments"]["text"], "done");
-    // 点开时 tool.content 取回完整输出 / tool.content still returns the full fields on demand.
+    // tool.content still returns the full fields on demand.
     let tool = child.iter().find(|e| e["data"]["call_id"] == "c3").unwrap();
     let mut offset = 0u64;
     let mut text = String::new();
@@ -743,7 +743,7 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     let fields: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(fields["output"], big);
     assert_eq!(fields["display"]["text"], "d");
-    // 小 limit 下游标仍正确 / Cursors stay correct with tiny limits too.
+    // Cursors stay correct with tiny limits too.
     let (tiny, _) = read_all(true, 7);
     assert_eq!(
         tiny.iter().map(|e| e["seq"].clone()).collect::<Vec<_>>(),
@@ -751,7 +751,7 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     );
 }
 
-/// 单会话恢复在写线程里跑，不能扫整张事件表 / Single-session recovery runs on the writer thread and must not scan the event table.
+/// Single-session recovery runs on the writer thread and must not scan the event table.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_recovery_statements_use_the_stream_index() {
     let f = Fixture::new();
@@ -789,7 +789,7 @@ async fn session_recovery_statements_use_the_stream_index() {
     }
 }
 
-/// 热切时限内跑的恢复读取不能扫事件表 / The restore read inside the hot-switch deadline must not scan events.
+/// The restore read inside the hot-switch deadline must not scan events.
 #[harness_fixture_test::test]
 async fn pending_input_restore_seeks_the_stream_index() {
     use super::recovery::PENDING_INPUTS_SQL;

@@ -56,6 +56,8 @@ impl Fixture {
                     Ok((mut s, _)) => {
                         let root = root.clone();
                         workers.push(std::thread::spawn(move||{
+                        // Windows passes the listener's non-blocking mode on to accepted sockets.
+                        let _ = s.set_nonblocking(false);
                         let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
                         let mut b = [0; 8192];
                         let mut n = 0;
@@ -276,6 +278,11 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     ok(&long_doc);
     assert_eq!(long_doc["completed"][1]["result"]["data"]["text"].as_str().unwrap().len(), 40);
     ok(&quiet(&s, json!([{"action":"eval","js":"document.getElementById('long-text').remove();true"}])));
+    // A page that has just begun to load has no body yet.
+    ok(&quiet(
+        &s,
+        json!([{"action":"eval","js":"document.body.remove();setTimeout(()=>{document.documentElement.append(document.createElement('body'));document.body.innerText='here at last'},300);true"},{"action":"wait","text":"here at last"}]),
+    ));
     let cookie = call(
         &s,
         json!([{"action":"eval","js":"document.cookie='login=persisted; Max-Age=3600; Path=/'; document.cookie"}]),

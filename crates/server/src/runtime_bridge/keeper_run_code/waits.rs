@@ -1,6 +1,10 @@
 //! Long host waits have their own continuation: preserve the original approval
 //! and child selection, never resend a permission request or consume a result twice.
 use super::*;
+use harness_tools::exec::keeper::KeeperBash;
+use harness_types::JobId;
+use permissions::{PendingPermission, PermissionState};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Approval {
@@ -15,16 +19,16 @@ pub(super) struct Approval {
 
 impl Approval {
     fn capture(manager: &PermissionManager, id: &str) -> Self {
-        let entries = manager.entries.lock().unwrap();
-        let e = &entries[id];
+        let e = manager.entry(id).expect("known approval");
+        let (seq, decision) = e.settled(|state| (state.seq, state.decision.clone()));
         Self {
             id: id.to_owned(),
             session_id: e.session_id.clone(),
             action: e.action.clone(),
             background_child: e.background_child.clone(),
             expires_at_ms: e.expires_at_ms,
-            seq: e.seq,
-            decision: e.resolved_decision.clone(),
+            seq,
+            decision,
         }
     }
 
@@ -37,19 +41,17 @@ impl Approval {
     }
 
     pub(super) fn restore(&self, manager: &PermissionManager, call: &CallId) {
-        manager.entries.lock().unwrap().insert(
-            self.id.clone(),
-            PendingPermission {
-                session_id: self.session_id.clone(),
-                call_id: call.to_string(),
-                background_child: self.background_child.clone(),
-                action: self.action.clone(),
-                expires_at_ms: self.expires_at_ms,
-                seq: self.seq,
-                resolved_decision: self.decision.clone(),
-                waiter: None,
-            },
+        let state = PermissionState { seq: self.seq, decision: self.decision.clone(), waiter: None };
+        let entry = PendingPermission::new(
+            &self.session_id,
+            call.as_str(),
+            &self.action,
+            self.background_child.clone(),
+            self.expires_at_ms,
+            false, // the keeper's checkpoint moves it
+            state,
         );
+        manager.entries.lock().unwrap().insert(self.id.clone(), entry);
     }
 }
 
@@ -69,10 +71,7 @@ impl KeeperCallback<'_> {
             stopped(self.cancel, self.guest)?;
             let token = CancelToken::new();
             let linked = token.clone();
-            let _hook = RpcCancelHookGuard {
-                cancel: Some(parent.clone()),
-                hook_id: parent.register_abort_hook(move || linked.cancel()),
-            };
+            let _hook = run_code_host::AbortHook::new(parent, move || linked.cancel());
             {
                 let mut programs = states.lock().unwrap();
                 if !matches!(programs.get(id), Some(Program::Running)) {
@@ -211,12 +210,14 @@ impl KeeperCallback<'_> {
         let (id, rx, deadline) = match self.wait {
             HostWait::Approval(a) if a.action == action => {
                 let (tx, rx) = oneshot::channel();
-                let mut entries = manager.entries.lock().unwrap();
-                let entry = entries.get_mut(&a.id).expect("restored approval");
-                if let Some(decision) = &entry.resolved_decision {
-                    return Ok(decision.clone());
+                let entry = manager.entry(&a.id).expect("restored approval");
+                {
+                    let mut state = entry.state();
+                    if let Some(decision) = &state.decision {
+                        return Ok(decision.clone());
+                    }
+                    state.waiter = Some(tx);
                 }
-                entry.waiter = Some(tx);
                 let left = a.expires_at_ms.saturating_sub(manager.clock.now_ms()).max(0) as u64;
                 (
                     a.id.clone(),
@@ -225,7 +226,8 @@ impl KeeperCallback<'_> {
                 )
             }
             _ => manager
-                .request_permission_details(&host.permission_session, &host.call_id, action, resources, preview)
+                .open_request(&host.permission_session, &host.call_id, action, resources, preview, false)
+                .await
                 .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?,
         };
         self.parkable(host, manager.await_decision(&id, rx, deadline, cancel, extra), || {

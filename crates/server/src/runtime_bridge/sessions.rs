@@ -328,7 +328,7 @@ impl RuntimeService {
         let out = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                         return Ok(prev);
                     }
                     tx.execute(
@@ -372,7 +372,7 @@ impl RuntimeService {
                         (&event_id, &sid, now, &created_payload),
                     )?;
                     let gseq = tx.last_insert_rowid() as u64;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })
                 .map_err(Error::from)
@@ -712,7 +712,7 @@ impl RuntimeService {
         let (out, files_to_delete, deleted_children) = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, root_dir| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                         return Ok((prev, Default::default(), Vec::new()));
                     }
                     let del = harness_store::delete_session_in_tx(tx, root_dir, &sid, expected_seq)?;
@@ -733,7 +733,7 @@ impl RuntimeService {
                         "deleted_blobs": del.deleted_blobs,
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                     Ok((acceptance, del.files_to_delete, del.deleted_children))
                 })
                 .map_err(Error::from)

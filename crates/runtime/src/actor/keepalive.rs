@@ -20,6 +20,20 @@ where
         }
     }
 
+    /// Runs a change of the router. Model settings are sent to every open session, and most of them change nothing for
+    /// this one. The cached prefix is lost only when the next request goes to another provider, model or thinking level
+    /// than before.
+    pub(super) fn retarget<R>(&mut self, change: impl FnOnce(&mut TierRouter) -> R) -> R {
+        let before = self.tier_router.active().clone();
+        let result = change(&mut self.tier_router);
+        let now = self.tier_router.active();
+        if now.provider_id != before.provider_id || now.model_id != before.model_id || now.thinking != before.thinking {
+            self.invalidate_cache("configuration_changed");
+            self.publish_cache_status(self.active_turn.is_some());
+        }
+        result
+    }
+
     pub(super) fn commit_pending_cache_request(&mut self) {
         let Some((req, started, policy)) = self.pending_cache_request.take() else {
             return;
@@ -49,17 +63,23 @@ where
         let Some((request, _)) = self.cache_request.as_mut() else {
             return;
         };
-        if let Some(provider) = identity.payload["provider_id"].as_str() {
-            if provider != request.provider_id.as_str() {
+        let payload = &identity.payload;
+        let provider = payload["provider_id"].as_str().filter(|provider| *provider != request.provider_id.as_str());
+        let model = payload["model_id"].as_str().filter(|model| *model != request.model_id);
+        let thinking = serde_json::from_value(payload["thinking"].clone()).ok().filter(|t| *t != request.thinking);
+        if provider.is_some() || model.is_some() || thinking.is_some() {
+            // The running step shares this request, so a change copies the prompt once.
+            let request = Arc::make_mut(request);
+            if let Some(provider) = provider {
                 self.cache_keeper.pause("backend_changed");
                 request.provider_id = ProviderId::new(provider);
             }
-        }
-        if let Some(model) = identity.payload["model_id"].as_str() {
-            request.model_id = model.into();
-        }
-        if let Ok(thinking) = serde_json::from_value(identity.payload["thinking"].clone()) {
-            request.thinking = thinking;
+            if let Some(model) = model {
+                request.model_id = model.into();
+            }
+            if let Some(thinking) = thinking {
+                request.thinking = thinking;
+            }
         }
         self.cache_policy = self.backend.cache_keepalive_policy(request);
     }
@@ -222,7 +242,7 @@ where
                 started: crate::clock_util::now(self.clock.as_ref()),
                 claude: self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude"),
                 invalidated: false,
-                result: self.backend.cache_keepalive(req.clone(), cancel.clone()),
+                result: self.backend.cache_keepalive(PreparedRequest::clone(req), cancel.clone()),
                 cancel,
             });
         } else {

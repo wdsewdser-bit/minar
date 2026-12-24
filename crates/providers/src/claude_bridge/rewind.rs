@@ -213,6 +213,7 @@ impl ClaudeBridge {
         let entry = self.ensure_session_entry(session, "", "", &[]);
         let active = Arc::clone(&self.active_turns);
         let session = session.to_owned();
+        let kills = self.kills.clone();
         let expiry = tokio::time::Instant::now() + remaining;
         Box::pin(async move {
             let mismatch = || ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() };
@@ -244,6 +245,7 @@ impl ClaudeBridge {
             let client = BridgeProcessClient::start(
                 runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?,
                 Arc::default(),
+                kills,
             );
             let work = async {
                 let mut init = json!({"cwd":harness_process::path_for_node(&cwd),"model":baseline.recipe.model,"session_id":baseline.native_id});
@@ -341,17 +343,23 @@ impl ClaudeBridge {
         client.call_rpc(op, params, self.config.rpc_timeout).await
     }
 
-    /// Match the SDK's own top-level tool_use IDs, not JSON-RPC IDs or the adapter's UUID.
-    pub async fn hot_park_wait(
+    /// Park a turn inside a tool batch that cannot go on: `held` are its calls (by the tool_use id of the
+    /// SDK) that wait for the verdict, and the caller knows that no other call runs.
+    ///
+    /// The SDK runs the tools of a batch one after the other but lists all of them as open. The later
+    /// ones have not been sent yet, so they are parked along with the one they wait for.
+    pub async fn hot_park_held(
         &self,
         sid: &str,
         run: &str,
         deploy: u64,
-        tools: Vec<String>,
+        held: &[String],
     ) -> Result<bool, ProviderError> {
         let (client, _) = self.hot_turn(sid, run)?;
+        let status = client.call_rpc("status", json!({}), self.config.rpc_timeout).await?;
+        let Some(open) = tools_waiting_for(&status, held) else { return Ok(false) };
         let reply = client
-            .call_rpc("hot_park_wait", json!({"deploy_id":deploy,"tool_use_ids":tools}), self.config.rpc_timeout)
+            .call_rpc("hot_park_wait", json!({"deploy_id":deploy,"tool_use_ids":open}), self.config.rpc_timeout)
             .await?;
         Ok(reply["parked"] == true)
     }
@@ -386,13 +394,8 @@ impl ClaudeBridge {
         self.active_turns.lock().unwrap().iter().map(|(sid, t)| (sid.clone(), t.run_id.clone())).collect()
     }
 
-    pub async fn hot_wait_parked(&self, sid: &str, run: &str, id: u64) -> Result<(), ProviderError> {
-        let (_, state) = self.hot_turn(sid, run)?;
-        let mut rx = state.subscribe();
-        rx.wait_for(|v| *v == Some(id))
-            .await
-            .map(|_| ())
-            .map_err(|_| ProviderError::Protocol { message: "Claude turn closed before batch boundary".into() })
+    pub fn hot_is_parked(&self, sid: &str, run: &str, id: u64) -> bool {
+        self.hot_turn(sid, run).is_ok_and(|(_, parked)| *parked.borrow() == Some(id))
     }
 
     /// Only after a durable, accepted fence; shutdown/drops may not terminate this SDK iterator.
@@ -411,5 +414,35 @@ impl ClaudeBridge {
         let (p, _) = self.hot_turn(sid, run)?;
         p.detached.store(true, Ordering::Release);
         Ok(())
+    }
+}
+
+/// All open tools of a turn, if one of `held` keeps their batch open. `None` while a tool of the SDK
+/// itself is open, because nobody holds that one.
+fn tools_waiting_for(status: &Value, held: &[String]) -> Option<Vec<String>> {
+    let open = status["pending"]["open_tools"].as_array()?;
+    let is_held = |tool: &Value| held.iter().any(|id| tool["id"] == **id);
+    let is_ours = |tool: &Value| tool["name"].as_str().is_some_and(|name| name.starts_with("mcp__"));
+    (open.iter().any(is_held) && open.iter().all(|tool| is_held(tool) || is_ours(tool)))
+        .then(|| open.iter().filter_map(|tool| tool["id"].as_str().map(str::to_owned)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_call_parks_the_rest_of_its_batch_unless_the_sdk_runs_a_tool_itself() {
+        let status = |tools: &[(&str, &str)]| {
+            let open: Vec<_> = tools.iter().map(|(id, name)| json!({"id":id, "name":name, "openedAt":1})).collect();
+            json!({"state":"gated", "pending":{"requests":[], "open_tools":open}})
+        };
+        let held = ["b1".to_owned()];
+        let (first, second) = (("b1", "mcp__harness__bash"), ("b2", "mcp__harness__bash"));
+        assert_eq!(tools_waiting_for(&status(&[first, second]), &held).unwrap(), ["b1", "b2"]);
+        assert_eq!(tools_waiting_for(&status(&[second]), &held), None, "a late receipt of an older batch");
+        assert_eq!(tools_waiting_for(&status(&[first, ("w", "WebSearch")]), &held), None);
+        assert_eq!(tools_waiting_for(&status(&[]), &held), None);
+        assert_eq!(tools_waiting_for(&json!({}), &held), None);
     }
 }

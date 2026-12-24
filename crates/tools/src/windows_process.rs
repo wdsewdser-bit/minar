@@ -82,6 +82,22 @@ fn bad_byte_keeps_utf8_around_it() {
     assert_eq!(decoded.text, "中文�结尾");
 }
 
+/// A thread that wakes up late (a busy machine) must not turn a finished command into one that was cut off.
+#[test]
+fn a_command_that_has_ended_is_complete_even_after_the_deadline() {
+    let mut command = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+    command.args([if cfg!(windows) { "/c" } else { "-c" }, "exit 7"]);
+    let config = ProcessTreeRunConfig { timeout: Duration::from_secs(1), ..Default::default() };
+    let look_late = |pid: u32| {
+        while is_process_alive(pid) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let outcome = run_command_in_job(command, config, &CancelToken::new(), Some(&look_late)).unwrap();
+    assert_eq!((outcome.status, outcome.exit_code), (ProcessTreeStatus::Completed, Some(7)));
+}
+
 /// 可注入的 Windows Job Object 加入接口（用于测试模拟父 Job 限制导致加入失败时的降级路径）。
 /// Injectable Job Object assignment trait (enables testing fallback when nested-job assignment fails).
 pub trait JobAssigner: Send + Sync {
@@ -1197,16 +1213,14 @@ mod win_impl {
             if cancel.is_cancelled() {
                 break ProcessTreeStatus::Cancelled;
             }
-            let wait_ms = if manual_clock {
-                if clock.monotonic_ms() >= deadline_mono_ms {
-                    break ProcessTreeStatus::TimedOut;
-                }
+            // Past the deadline the wait only looks: a command that has ended is complete, however late this thread is.
+            let now = Instant::now();
+            let expired = if manual_clock { clock.monotonic_ms() >= deadline_mono_ms } else { now >= deadline };
+            let wait_ms = if expired {
+                0
+            } else if manual_clock {
                 INFINITE
             } else {
-                let now = Instant::now();
-                if now >= deadline {
-                    break ProcessTreeStatus::TimedOut;
-                }
                 deadline.duration_since(now).as_millis().clamp(1, 60_000) as u32
             };
             let res = unsafe { WaitForMultipleObjects(handle_count, handles.as_ptr(), FALSE, wait_ms) };
@@ -1217,15 +1231,11 @@ mod win_impl {
                 break ProcessTreeStatus::Completed;
             } else if res == WAIT_OBJECT_0 + 1 {
                 break ProcessTreeStatus::Cancelled;
-            } else if manual_clock && res == WAIT_OBJECT_0 + 2 {
-                if clock.monotonic_ms() >= deadline_mono_ms {
-                    break ProcessTreeStatus::TimedOut;
-                }
             } else if res == WAIT_TIMEOUT {
-                if Instant::now() >= deadline {
+                if expired {
                     break ProcessTreeStatus::TimedOut;
                 }
-            } else {
+            } else if !(manual_clock && res == WAIT_OBJECT_0 + 2) {
                 if cancel.is_cancelled() {
                     break ProcessTreeStatus::Cancelled;
                 }
@@ -1792,13 +1802,14 @@ mod unix_impl {
             if cancel.is_cancelled() {
                 break (ProcessTreeStatus::Cancelled, None);
             }
-            if Instant::now() >= deadline {
-                break (ProcessTreeStatus::TimedOut, None);
-            }
+            // The time is read first: a command that has ended is complete, however late this thread is.
+            let expired = Instant::now() >= deadline;
             match child.try_wait() {
                 Ok(Some(st)) => break (ProcessTreeStatus::Completed, Some(st)),
-                Ok(None) => std::thread::sleep(WAIT_POLL.min(deadline.saturating_duration_since(Instant::now()))),
-                Err(_) => break (ProcessTreeStatus::TimedOut, None),
+                Ok(None) if !expired => {
+                    std::thread::sleep(WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())))
+                }
+                Ok(None) | Err(_) => break (ProcessTreeStatus::TimedOut, None),
             }
         };
         let keeping =

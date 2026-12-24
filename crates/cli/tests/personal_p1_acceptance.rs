@@ -1,12 +1,16 @@
 //! W16b 个人 P1 验收；默认仅本机替身，不访问外网。
 //! Personal P1 acceptance; default tests use loopback fakes, never external networks.
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,
     io::{Read, Write},
     net::Ipv4Addr,
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     pin::Pin,
     process::{Child, Stdio},
     sync::{Arc, Mutex},
@@ -222,7 +226,7 @@ impl TestHarness {
     ) -> Self {
         let auth_dir = root.join("auth");
         let data_dir = root.join("data");
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let host = format!("127.0.0.1:{port}");
         let origin = format!("http://127.0.0.1:{port}");
 
@@ -379,7 +383,7 @@ async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> (Va
     ws.send(Message::Text(frame.into())).await.unwrap();
     let mut notifications = Vec::new();
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .expect("rpc timeout")
             .expect("ws closed")
@@ -466,7 +470,7 @@ async fn init_and_sub(
 async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec<Value>, Vec<Value>) {
     let mut events = Vec::new();
     let mut live = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut perm_idx = 0usize;
     loop {
         assert!(
@@ -474,7 +478,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
             "timeout waiting for message.finalized; collected {} events",
             events.len()
         );
-        let msg = tokio::time::timeout(Duration::from_secs(4), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .expect("ws event timeout")
             .expect("ws closed")
@@ -1632,7 +1636,7 @@ async fn live_backend(kind: &str, model: &str) {
     }
     let config = root.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let ip = harness_server::lan::primary_lan_address().expect("private LAN IPv4 required");
     let auth = root.path().join("auth");
     let mut guard = ServeGuard(

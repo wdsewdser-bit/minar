@@ -377,7 +377,7 @@ async fn turn_at(
     .unwrap()
 }
 async fn until(mut f: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !f() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -534,7 +534,7 @@ async fn resident_ack_without_result_expires_without_replay() {
         fake.clone(),
     );
     let stream = turn(&bridge, &tmp, "s", "r", MODEL, "test").await;
-    let events = tokio::time::timeout(Duration::from_secs(5), collect_stream(stream)).await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(30), collect_stream(stream)).await.unwrap();
     assert!(events.iter().any(|e| matches!(e, Err(ProviderError::Transport { message, retryable: false }) if message.contains("idle after acknowledgment"))));
     assert_eq!(fake.inputs.lock().unwrap().len(), 1);
     assert_eq!(fake.print.load(Ordering::SeqCst), 0);

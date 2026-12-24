@@ -11,29 +11,34 @@
 //! - Never depend on `HashMap` iteration order (use `BTreeMap` / `BTreeSet` / `Vec`);
 //! - Pure functions normalizing CRLF -> LF for 100% identical output bytes across platforms.
 
+mod handoff_policy;
 pub mod note_parser;
+mod note_text;
 pub mod rewind_squash;
 pub mod sandwich;
 pub mod skeletal_tower;
-mod tool_images;
+pub mod ultra_review;
 
-use harness_types::events::{Block, Message};
+use harness_types::message::{Block, Message};
 
+pub use handoff_policy::{
+    compute_handoff_input_usage, effective_context_limit, evaluate_handoff_at_limit, HandoffAction, HandoffDecision,
+    HandoffInputUsage, HandoffReason,
+};
 pub use note_parser::{extract_notes, extract_notes_with_seqs, strip_historical_thinking, NoteExtractionResult};
 pub use rewind_squash::{
-    assemble_rewind_squash, should_mark_tx_start, PreflightGateStatus, RewindSquashInput, SquashOutcome,
-    SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES,
-    SQUASH_SUMMARY_MAX_CHARS,
+    assemble_rewind_squash, should_mark_tx_start, squash_veto, PreflightGateStatus, RewindSquashInput, SquashOutcome,
+    SquashVeto, SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS,
+    SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 pub use sandwich::{
-    apply_bridge_tool_surface, assemble_sandwich, assemble_sandwich_with_prefix_and_patch, AssembledContext,
-    BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
+    apply_bridge_tool_surface, assemble_sandwich_with_prefix_and_patch, AssembledContext, BridgeOverheadReport,
+    LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
-    build_skeletal_tower, compress_messages_to_chapter_card, compute_handoff_input_usage, dehydrate_long_code_blocks,
-    effective_context_limit, evaluate_handoff, fold_expired_images, ChapterCard, HandoffAction, HandoffDecision,
-    HandoffInputUsage, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput,
-    TowerBudget, DEFAULT_IMAGE_TTL_TURNS, STANDING_LABEL,
+    build_skeletal_tower, compress_messages_to_chapter_card, dehydrate_long_code_blocks, fold_expired_images,
+    ChapterCard, HotFileEntry, LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput, TowerBudget,
+    DEFAULT_IMAGE_TTL_TURNS, STANDING_LABEL,
 };
 
 /// 将文本中的 Windows/Mac 换行符统一归一化为 `\n`，确保跨平台字节与 Token 统计一致。
@@ -45,87 +50,35 @@ pub fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// 归一化单条消息内所有文本块的换行符（若未包含 `\r` 则保持原字段不变）。
-/// Normalize line endings inside all text-bearing blocks of a Message.
-pub(crate) fn normalize_message(msg: &Message) -> Message {
-    let mut out = msg.clone();
+/// Normalize the line endings of every text in a message. A changed message no longer matches the bytes
+/// its provider signed, so it loses `canonical_bytes_ref`.
+pub(crate) fn normalize_message(msg: &mut Message) {
     let mut changed = false;
-    for block in &mut out.blocks {
-        match block {
-            Block::Text { text } => {
-                if text.contains('\r') {
-                    *text = normalize_newlines(text);
-                    changed = true;
-                }
-            }
-            Block::Reasoning { text, .. } => {
-                if text.contains('\r') {
-                    *text = normalize_newlines(text);
-                    changed = true;
-                }
-            }
-            Block::ToolResult { content, .. } => {
-                if content.contains('\r') {
-                    *content = normalize_newlines(content);
-                    changed = true;
-                }
-            }
-            Block::PrefetchedContext { slices } => {
-                for s in slices {
-                    if s.verbatim_lines.contains('\r') {
-                        s.verbatim_lines = normalize_newlines(&s.verbatim_lines);
-                        changed = true;
-                    }
-                }
-            }
-            Block::SystemSquash { summary, .. } => {
-                if summary.contains('\r') {
-                    *summary = normalize_newlines(summary);
-                    changed = true;
-                }
-            }
-            Block::HarnessNote { source, text } => {
-                if source.contains('\r') {
-                    *source = normalize_newlines(source);
-                    changed = true;
-                }
-                if text.contains('\r') {
-                    *text = normalize_newlines(text);
-                    changed = true;
-                }
-            }
-            Block::ToolUse { rationale, .. } => {
-                if let Some(r) = rationale {
-                    if r.contains('\r') {
-                        *r = normalize_newlines(r);
-                        changed = true;
-                    }
-                }
-            }
-            Block::Image { alt_text, .. } => {
-                if let Some(alt) = alt_text {
-                    if alt.contains('\r') {
-                        *alt = normalize_newlines(alt);
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-    if out.skeletal_summary.contains('\r') {
-        out.skeletal_summary = normalize_newlines(&out.skeletal_summary);
-        changed = true;
-    }
-    for note in &mut out.extracted_notes {
-        if note.content.contains('\r') {
-            note.content = normalize_newlines(&note.content);
+    let mut fix = |text: &mut String| {
+        if text.contains('\r') {
+            *text = normalize_newlines(text);
             changed = true;
         }
+    };
+    for block in &mut msg.blocks {
+        match block {
+            Block::Text { text } | Block::Reasoning { text, .. } => fix(text),
+            Block::ToolResult { content, .. } => fix(content),
+            Block::PrefetchedContext { slices } => slices.iter_mut().for_each(|slice| fix(&mut slice.verbatim_lines)),
+            Block::SystemSquash { summary, .. } => fix(summary),
+            Block::HarnessNote { source, text } => {
+                fix(source);
+                fix(text);
+            }
+            Block::ToolUse { rationale, .. } => rationale.iter_mut().for_each(&mut fix),
+            Block::Image { alt_text, .. } => alt_text.iter_mut().for_each(&mut fix),
+        }
     }
+    fix(&mut msg.skeletal_summary);
+    msg.extracted_notes.iter_mut().for_each(|note| fix(&mut note.content));
     if changed {
-        out.canonical_bytes_ref = None;
+        msg.canonical_bytes_ref = None;
     }
-    out
 }
 
 /// 统计文本的 (ASCII 字符数忽略 `\r`, 非 ASCII 字符数)，用于与换行符拼接完全精确一致的 Token 估算。

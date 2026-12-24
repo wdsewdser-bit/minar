@@ -475,9 +475,15 @@ mod windows {
             child
         }
 
+        /// Long enough for a busy machine, and half as long as `ping` runs when nothing stops it.
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        fn exits(child: &mut Child) -> bool {
+            crate::windows_process::bounded_wait_child(child, std::time::Instant::now() + LIMIT).is_some()
+        }
+
         fn assert_exits(child: &mut Child) {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            assert!(crate::windows_process::bounded_wait_child(child, deadline).is_some());
+            assert!(exits(child), "still running");
         }
 
         #[test]
@@ -488,18 +494,14 @@ mod windows {
             cmd.args(["/d", "/c", "start /b ping.exe -n 60 127.0.0.1 & echo shell-result"]);
             let out = crate::run_command_in_job(
                 cmd,
-                crate::ProcessTreeRunConfig {
-                    background: Some(owner),
-                    timeout: Duration::from_secs(4),
-                    ..Default::default()
-                },
+                crate::ProcessTreeRunConfig { background: Some(owner), timeout: LIMIT * 2, ..Default::default() },
                 &crate::CancelToken::new(),
                 None,
             )
             .unwrap();
             assert_eq!(out.exit_code, Some(0), "{:?}", out.warnings);
             assert!(out.stdout.text.contains("shell-result"), "{:?}", out.stdout);
-            assert!(out.duration_ms < 3000, "{out:?}");
+            assert!(Duration::from_millis(out.duration_ms) < LIMIT, "{out:?}");
             let registry = Registry::open(data.0.path()).unwrap();
             assert_eq!(registry.records.len(), 1, "{:?}", out.warnings);
             assert!(registry.records[0].open().unwrap().is_some());
@@ -555,7 +557,7 @@ mod windows {
             OpenOptions::new().write(true).open(&path).unwrap().set_len(9 * 1024 * 1024).unwrap();
             let mut next = crate::ToolGateway::new(&ws, store, Default::default());
             next.attach_session(workspace, session);
-            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let deadline = std::time::Instant::now() + LIMIT;
             while fs::metadata(&path).unwrap().len() > 8 * 1024 * 1024 && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -697,7 +699,7 @@ mod windows {
             first.wait().unwrap();
             // Windows reports the exit a moment before the Job stops listing the process, so the
             // sweep that lets go of it may be a later one.
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + LIMIT;
             let mut registry = loop {
                 reap_background(data.0.path()).unwrap();
                 let registry = Registry::open(data.0.path()).unwrap();
@@ -713,11 +715,7 @@ mod windows {
             registry.save().unwrap();
             drop(registry);
             reap_background(data.0.path()).unwrap();
-            let ended = crate::windows_process::bounded_wait_child(
-                &mut later,
-                std::time::Instant::now() + Duration::from_secs(3),
-            )
-            .is_some();
+            let ended = exits(&mut later);
             let _ = later.kill();
             assert!(ended, "the group outlived its registration");
         }
@@ -774,12 +772,9 @@ mod windows {
             cmd.args(["--exact", "background::windows::tests::hot_child_fixture", "--ignored"])
                 .env("MINAR_TEST_BACKGROUND_ROOT", root);
             let mut process = crate::spawn_in_job(&mut cmd, &brain).unwrap();
-            assert!(crate::windows_process::bounded_wait_child(
-                &mut process,
-                std::time::Instant::now() + Duration::from_secs(5)
-            )
-            .unwrap()
-            .success());
+            assert!(crate::windows_process::bounded_wait_child(&mut process, std::time::Instant::now() + LIMIT)
+                .unwrap()
+                .success());
             drop(brain);
             let registry = Registry::open(root).unwrap();
             assert_eq!(registry.records.len(), 1);

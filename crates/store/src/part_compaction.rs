@@ -1,7 +1,7 @@
 //! Durable message.part compaction and lossless logical event boundaries.
 use crate::{EventRecord, StoreError};
 use harness_types::{EventId, OperationId, RunId, StreamId};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row, Transaction};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -270,6 +270,40 @@ pub(crate) fn read_event(row: &Row<'_>) -> Result<(Value, Option<Vec<u8>>)> {
     ))
 }
 
+/// Adds the logical events of one row to `out`, up to `limit` records in total. Only a packed row
+/// needs the JSON envelope that `slice_event` clips.
+pub(crate) fn push_records(
+    row: &Row<'_>,
+    bounds: EventBounds,
+    raw: bool,
+    limit: usize,
+    out: &mut Vec<EventRecord>,
+) -> Result<()> {
+    if row.get_ref(10)? != ValueRef::Null {
+        let (event, meta) = read_event(row)?;
+        for event in slice_event(event, meta.as_deref(), bounds, raw)?.take(limit.saturating_sub(out.len())) {
+            out.push(record(event?)?);
+        }
+        return Ok(());
+    }
+    let (gseq, seq) = (row.get(0)?, row.get(3)?);
+    if out.len() < limit && bounds.includes(seq, gseq) {
+        out.push(EventRecord {
+            gseq,
+            event_id: EventId::new(row.get::<_, String>(1)?),
+            stream_id: StreamId::new(row.get::<_, String>(2)?),
+            seq,
+            event_type: row.get(4)?,
+            event_version: row.get(5)?,
+            at_ms: row.get(6)?,
+            operation_id: row.get::<_, Option<String>>(7)?.map(OperationId::new),
+            run_id: row.get::<_, Option<String>>(8)?.map(RunId::new),
+            payload_json: serde_json::from_str(row.get_ref(9)?.as_str().map_err(rusqlite::Error::from)?)?,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn record(mut event: Value) -> Result<EventRecord> {
     let string = |k: &str| event[k].as_str().map(str::to_owned).ok_or_else(corrupt);
     Ok(EventRecord {
@@ -453,13 +487,11 @@ pub fn historical_runs(c: &Connection) -> Result<Vec<(String, String)>> {
 // checkpoint_gseq is generated from attributed/completed/prepared_gseq, all probed here.
 const PROTECTED: &str = "
       EXISTS(SELECT 1 FROM event_blob b WHERE b.event_id=e.event_id)
-   OR EXISTS(SELECT 1 FROM artifact a WHERE a.source_event_id=e.event_id)
    OR EXISTS(SELECT 1 FROM message m WHERE m.source_event_id=e.event_id)
    OR EXISTS(SELECT 1 FROM message m WHERE m.session_id=e.stream_id AND m.finalized_seq=e.seq)
    OR EXISTS(SELECT 1 FROM checkpoint c WHERE c.through_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM checkpoint c WHERE c.file_change_cut=e.gseq)
    OR EXISTS(SELECT 1 FROM checkpoint c WHERE c.session_id=e.stream_id AND c.through_seq=e.seq)
-   OR EXISTS(SELECT 1 FROM inbox i WHERE i.session_id=e.stream_id AND i.enqueued_seq=e.seq)
    OR EXISTS(SELECT 1 FROM ledger_note n WHERE n.source_event_id=e.event_id)
    OR EXISTS(SELECT 1 FROM ledger_note n WHERE n.session_id=e.stream_id AND n.evidence_seq=e.seq)
    OR EXISTS(SELECT 1 FROM chapter_card a WHERE a.source_event_id=e.event_id)
@@ -470,7 +502,6 @@ const PROTECTED: &str = "
    OR EXISTS(SELECT 1 FROM file_change f WHERE f.completed_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM file_change f WHERE f.attributed_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM config_entry x WHERE x.source_event_id=e.event_id)
-   OR EXISTS(SELECT 1 FROM projection_checkpoint p WHERE p.stream_id=e.stream_id AND p.through_seq=e.seq)
    OR EXISTS(SELECT 1 FROM command_dedupe d WHERE d.accepted_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM meta m WHERE m.key GLOB 'context_ack:*' AND CAST(m.value_json AS INTEGER)=e.gseq)
    OR EXISTS(SELECT 1 FROM stream s WHERE s.id=e.stream_id AND s.last_seq=e.seq)";

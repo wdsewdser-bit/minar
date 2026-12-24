@@ -1,0 +1,212 @@
+# Command line
+
+One program, `harness` (`harness.exe` on Windows), is the server, the terminal interface and the command-line client.
+Everything you do here shows up in the web interface too: all clients work on the same sessions.
+
+```text
+harness                 terminal interface (same as harness tui)
+harness serve           start the server
+harness chat            line-by-line chat
+harness run "PROMPT"    one task, then exit
+harness sessions        list sessions
+harness session ...     create, change or read one session
+harness settings        show the settings
+harness chatgpt ...     sign in to ChatGPT
+harness cache-keepalive show or change the cache keep-alive
+harness backup verify   check a backup copy
+harness vacuum          shrink the database
+harness ops ...         list, clean or roll back releases (Windows)
+harness deploy --hot    switch to a staged release
+harness keeper ...      the process behind managed deployments
+harness --help          short help
+harness --version       version
+```
+
+## Which server is used
+
+Client commands (`tui`, `chat`, `run`, `sessions`, `session`, `settings`, `chatgpt`, `cache-keepalive`) take these options:
+
+| Option | What it does |
+|---|---|
+| `--url URL` | Server to use. Without it: `HARNESS_URL`, then `http://127.0.0.1:8787` |
+| `--no-autostart` | Do not start a server when none is running |
+
+- **Local server.** If nothing answers on the default local port, the client starts `harness serve --no-open` in the background
+  and writes its output to `logs/cli-serve.out` and `logs/cli-serve.err` in the Minar home directory. Sign-in is automatic.
+- **Remote server.** The first command asks for a pairing code. Create one in the web interface of that server.
+  The credential is stored in `cli-token` in the Minar home directory and belongs to one address. For a second server, point
+  `HARNESS_CLI_TOKEN_FILE` to another file.
+
+The address must be a plain `http` or `https` origin: no path, user name or password. Over plain `http` to another machine the client
+warns you, because pairing codes and tokens travel unencrypted.
+
+## `harness serve`
+
+Starts the server on `127.0.0.1:8787` and opens the web interface in your default browser.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--port PORT` | `HARNESS_PORT` or 8787 | Port to listen on |
+| `--no-open` | off | Do not open a browser |
+| `--data-dir DIR` | `~/.harness/data` | Database and stored files |
+| `--auth-dir DIR` | `~/.harness` | Main key of this computer |
+| `--config FILE` | `config.json` in the auth directory | Configuration file |
+| `--web-dist DIR` | found automatically | Folder of the web build |
+| `--lan` | off | Also listen on the private network addresses of this computer |
+| `--lan-address IP` | | Listen on this private IPv4 address. Can be repeated, up to 8 addresses |
+| `--save-lan` | off | Store the network choice in `config.json` |
+| `--host HOST` | | Accept this extra host name in requests. Can be repeated |
+| `--origin ORIGIN` | | Accept requests from this extra web origin. Can be repeated |
+| `--keeper-ipc ENDPOINT` | | Connect to a keeper. Set by the deployment scripts |
+
+`~` stands for your home directory. `HARNESS_HOME` replaces `~/.harness`. See [Getting started](getting-started.md#use-it-from-your-phone)
+for the local network and [Security](../SECURITY.md) before you open the server to other machines.
+
+## `harness tui`
+
+Full-screen terminal interface. Without options it opens the most recent session. In a script or a pipe use `run` or `chat`.
+
+| Option | What it does |
+|---|---|
+| `--session ID` | Open this session |
+| `--new` | Create a session in the current directory |
+| `--cwd DIR` | Directory for `--new` |
+
+| Key | What it does |
+|---|---|
+| Enter, Shift+Enter | Send, new line |
+| Alt+Up, Alt+Down | Switch session |
+| Ctrl+N | New session |
+| Page Up, Page Down | Scroll |
+| F1 | Help |
+| F2 | Show or hide thinking |
+| F3, F4, F5 | Choose model, thinking effort, tier |
+| F6 | Show the settings (read-only) |
+| Tab, then 1, 2 or 3 | Answer an approval: once, always, reject |
+| Ctrl+C | Stop the turn. Press again to quit |
+| Ctrl+Q | Quit |
+
+## `harness chat`
+
+Chat in a plain terminal. Without options it continues the most recent session. It takes the same options as `tui`.
+
+| Input | What it does |
+|---|---|
+| `/help` | List these commands |
+| `/settings [SECTION]` | Show the settings |
+| `/approve once`, `always` or `reject` | Answer an approval. `1`, `2` and `3` work too |
+| `/exit` | Leave |
+| Ctrl+C | Stop the turn. Press again to leave |
+
+## `harness run`
+
+Runs one prompt and exits. Without `--session` it creates a new session in the current directory.
+
+```bash
+harness run "Find out why the tests fail"
+harness run "Continue with the next step" --session SESSION_ID
+harness run "Summarize the open changes" --json --no-stream
+```
+
+| Option | What it does |
+|---|---|
+| `--session ID` | Continue this session |
+| `--json` | Print events instead of the answer, one JSON object per line |
+| `--no-stream` | With `--json`: leave out the live text and keep only finished events |
+
+Without `--json` the last answer goes to standard output. Progress, approvals and warnings go to standard error.
+
+An approval request waits for `/approve once`, `/approve always` or `/approve reject` on standard input. When standard input is closed,
+the request is rejected, so a script never hangs. To run without questions, create the session with a fitting policy first
+(see [`session`](#harness-session)).
+
+**JSON lines.** Every line is a JSON-RPC notification. Lines with `"method":"event"` carry a stored event: its name is in
+`params.type` (for example `run.started`, `tool.state`, `message.finalized`, `permission.requested`, `run.finished`) and its content in `params.data`.
+Lines with `stream.snapshot` and `stream.delta` carry the text while it is written.
+
+**Exit codes**
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | The run failed, or the server could not be reached |
+| 2 | Wrong usage |
+| 3 | An approval was rejected or timed out |
+| 4 | Paused because the quota is used up. The server continues later by itself: do not send the task again |
+| 130 | Interrupted |
+
+## `harness sessions`
+
+Prints up to 500 sessions as tab-separated lines: ID, state, archived, last active, title and directory.
+
+## `harness session`
+
+```bash
+harness session create --cwd path/to/project --title "Fix the login" --tier high
+harness session set SESSION_ID --tier med --effort medium
+harness session get SESSION_ID
+```
+
+| Command | What it prints |
+|---|---|
+| `session create` | The ID of the new session |
+| `session set ID` | A confirmation |
+| `session get ID` | Everything about the session as JSON |
+
+| Option | For | What it does |
+|---|---|---|
+| `--cwd DIR` | create | Project directory. Default: the current one |
+| `--title TITLE` | create, set | Title |
+| `--tier TIER` | create, set | `low`, `med`, `high` or `xhigh` |
+| `--effort EFFORT` | create, set | Thinking effort: `off`, `low`, `medium`, `high`, `xhigh`, `max` or `persistent`. The model decides which ones it supports |
+| `--policy POLICY` | create, set | `default` asks before every action that needs permission, `auto_edits` allows file edits, `auto_approve` allows everything |
+| `--no-auto-tier` | create, set | Keep tier and effort fixed |
+| `--features KEY=VALUE` | create, set | Change a [feature switch](configuration.md#feature-switches) for this session. Separate several with commas or repeat the option |
+| `--features-json JSON` | create, set | The same as a JSON object |
+| `--json` | create, set | Print the full answer of the server |
+
+## `harness settings`
+
+```bash
+harness settings
+harness settings providers --json
+```
+
+Shows the settings of the server; it changes nothing, and keys are hidden. Sections: `features`, `tiers`, `decision`, `providers`, `mcp`,
+`devices`, `usage`, `appearance`. Change settings in the web interface.
+
+## `harness chatgpt`
+
+| Command | What it does |
+|---|---|
+| `chatgpt login` | Sign in with the browser. `--device` shows a code to enter on another device; this is always used for a remote server |
+| `chatgpt import` | Copy the sign-in of the Codex CLI from `~/.codex/auth.json` on the computer of the server |
+| `chatgpt status` | Show the accounts and the state of the sign-in |
+| `chatgpt logout` | Sign out |
+
+## `harness cache-keepalive`
+
+Without an argument it prints the settings of the [cache keep-alive](context.md#cache-keepalive). With a JSON object it changes the given fields:
+
+```bash
+harness cache-keepalive '{"max_idle_keepalives":0}'
+```
+
+## Maintenance commands
+
+| Command | What it does |
+|---|---|
+| `harness backup verify --snapshot-db FILE --session-id ID` | Checks one session in a copy of the database. See [Backups](operations/backup.md) |
+| `harness vacuum --data-dir DIR` | Rewrites the database to free disk space. Stop the server first and keep twice the size of the database free. See [Storage](operations/storage.md) |
+| `harness ops list [--keep N]` | Lists the deployed releases |
+| `harness ops clean [--keep N] [--yes]` | Shows which old releases would be deleted. `--yes` deletes them |
+| `harness ops rollback COMMIT` | Goes back to a release that is still on disk |
+| `harness deploy --hot RELEASE --keeper-ipc ENDPOINT` | Asks the keeper to switch to a staged release |
+| `harness keeper status ENDPOINT [ID]` | State of the keeper, or of one deployment |
+| `harness keeper preflight RELEASE DATA_DIR CONFIG` | Checks whether a release can be switched to without a restart |
+| `harness keeper run ENDPOINT --brain RELEASE -- SERVE_OPTIONS` | Starts a keeper that supervises the server |
+
+`ops` works on Windows only and runs scripts of the repository: start it inside a checkout or pass `--repo PATH`. It also takes `--home PATH`,
+`--release-root PATH` and `--port PORT`. See [Deploying on Windows](operations/deploy-windows.md).
+
+These commands exit with 0 on success and 1 on failure. `backup verify` uses 2 for wrong usage.

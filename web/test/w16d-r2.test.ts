@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AuthGeneration, confirmedRevert, requireCookie, singleFlight, syncSelection } from "../src/interactionCore.ts";
-import { explainError } from "../src/providerCore.ts";
-import { pairConsume } from "../src/rpcCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
+import { AuthGeneration, requireCookie } from "../src/features/auth/authGeneration.ts";
+import { explainError } from "../src/lib/errors.ts";
+import { pairConsume } from "../src/rpc/auth.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 
 const event = (n: number, type: string, data: Record<string, unknown>) => ({
   event_id: "r2-e" + n,
@@ -30,53 +31,12 @@ test("r2 accepted and finalized user message share one card live and on baseline
   });
   assert.equal(state.sessions.s.messages.length, 1);
 });
-test("r2 context revert asks once and cancellation sends no mutation; file denials explain exec not provider", async () => {
-  let applied = 0,
-    asked = 0;
-  assert.equal(
-    await confirmedRevert(
-      "context_only",
-      "cp",
-      (message) => {
-        asked++;
-        assert.match(message, /不修改文件/);
-        return false;
-      },
-      async () => {
-        applied++;
-      },
-    ),
-    false,
-  );
-  assert.equal(applied, 0);
-  await confirmedRevert(
-    "both",
-    "cp",
-    () => true,
-    async () => {
-      applied++;
-    },
-  );
-  assert.equal(applied, 1);
-  assert.equal(asked, 1);
+test("r2 file restore denials explain the exec permission, provider denials do not", () => {
   assert.match(explainError("session.revert: FORBIDDEN"), /exec/);
   assert.ok(!explainError("provider.save: FORBIDDEN").includes("文件恢复"));
   assert.ok(!explainError("FORBIDDEN").includes("供应商状态"));
 });
-test("r2 first create runs immediately and overlapping bootstrap/click shares one request", async () => {
-  let calls = 0;
-  let finish!: () => void;
-  const create = singleFlight(async () => {
-    calls++;
-    await new Promise<void>((r) => (finish = r));
-    return "new-session";
-  });
-  const first = create();
-  assert.equal(calls, 1);
-  const second = create();
-  assert.equal(second, first);
-  finish();
-  assert.equal(await first, "new-session");
+test("r2 a baseline does not take the selection away from a new session", () => {
   let s = createInitialState();
   s = reduceState(s, { type: "session.select", sessionId: "new-session" });
   s = reduceState(s, {
@@ -137,28 +97,6 @@ test("r2 invalid first pair code produces an actionable visible error and second
     globalThis.fetch = original;
   }
 });
-test("r2 asynchronously replaced options and model summary retain the same provider", () => {
-  const select = {
-    value: "agy",
-    options: [
-      { value: "agy", selected: true },
-      { value: "claude-bridge", selected: false },
-    ],
-  };
-  syncSelection(select, "claude-bridge");
-  assert.equal(select.value, "claude-bridge");
-  assert.deepEqual(
-    select.options.map((o) => o.selected),
-    [false, true],
-  );
-  select.options = [
-    { value: "command", selected: true },
-    { value: "claude-bridge", selected: false },
-  ];
-  syncSelection(select, "claude-bridge");
-  assert.equal(select.value, "claude-bridge");
-  assert.equal(select.options[1].selected, true);
-});
 test("r2 first user message never derives a title locally; server session.changed is authoritative", () => {
   let s = createInitialState();
   s = reduceState(s, {
@@ -176,17 +114,10 @@ test("r2 first user message never derives a title locally; server session.change
     event: event(3, "session.changed", { patch: { title: "自动标题来自这里", baseline_tier: "low" } }),
   });
   assert.equal(s.sessions.s.title, "自动标题来自这里");
-  assert.equal(s.sessions.s.active_tier, "low");
+  assert.equal(s.sessions.s.activeTier, "low");
   assert.equal(Object.keys(s.sessions).length, 1);
 });
-test("r2 first stop callback runs once immediately and session terminal clears the active run", async () => {
-  let calls = 0;
-  const stop = singleFlight(async () => {
-    calls++;
-    return "requested";
-  });
-  assert.equal(await stop(), "requested");
-  assert.equal(calls, 1);
+test("r2 a cancelled run clears the active run", () => {
   let s = createInitialState();
   s = reduceState(s, { type: "event.received", event: { ...event(1, "run.started", { run_id: "r" }), run_id: "r" } });
   assert.equal(s.sessions.s.activeRunId, "r");

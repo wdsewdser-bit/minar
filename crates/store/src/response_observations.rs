@@ -1,8 +1,11 @@
 //! Compact, non-billing, request-local response evidence. Meter checkpoints are
 //! cumulative; a single SDK request can contain many distinct responses.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+
+use crate::blobs::is_bare_blake3_hex;
 
 const MAX_SAMPLES: usize = 2048;
 const MAX_CALLS: usize = 128;
@@ -80,10 +83,6 @@ pub struct Observations {
     pub samples: Vec<Sample>,
 }
 
-fn valid_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit())
-}
-
 impl Observations {
     pub fn observe<'a>(
         &mut self,
@@ -92,7 +91,7 @@ impl Observations {
         dispatch_ms: i64,
         now: i64,
     ) {
-        let Some(id) = marker["id_hash"].as_str().filter(|s| valid_hash(s)) else {
+        let Some(id) = marker["id_hash"].as_str().filter(|s| is_bare_blake3_hex(s)) else {
             return;
         };
         let Some(phase @ ("start" | "assistant" | "delta" | "stop" | "direct")) = marker["phase"].as_str() else {
@@ -129,7 +128,7 @@ impl Observations {
                     sample.has_content = true;
                     for tool in tools {
                         sample.add_call(
-                            tool["id_hash"].as_str().filter(|s| valid_hash(s)),
+                            tool["id_hash"].as_str().filter(|s| is_bare_blake3_hex(s)),
                             tool["name"].as_str().unwrap_or(""),
                         );
                     }

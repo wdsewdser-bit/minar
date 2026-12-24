@@ -1,8 +1,9 @@
 //! Turn submission, prefetch orchestration, execution, and interruption.
 
-use super::persistence::lookup_dedupe_async;
+use super::persistence::{insert_dedupe_only_in_tx, lookup_dedupe_async};
 use super::*;
 use crate::prefetch_outcome::{ObservedRead, TurnObservations};
+use harness_store::event_log::{append_in_tx, NewEvent};
 use serde::{Deserialize, Serialize};
 
 /// Captured at preparation, not reloaded from possibly edited settings at the end of the turn.
@@ -51,7 +52,6 @@ impl Drop for UserSupervisorGuard<'_> {
     }
 }
 
-// 预取期间的已接收输入也阻止回退，Drop 在所有失败路径归还计数。
 // Accepted inputs awaiting prefetch also block rewinds; Drop releases every failure path.
 pub(super) struct PendingSubmission {
     counts: Arc<Mutex<HashMap<String, usize>>>,
@@ -62,26 +62,6 @@ impl PendingSubmission {
         *counts.lock().expect("pending").entry(sid.clone()).or_default() += 1;
         Self { counts, sid }
     }
-}
-
-pub(super) fn format_utc_iso_ms(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3600;
-    let min = (sod % 3600) / 60;
-    let sec = sod % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let y = y + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 impl Drop for PendingSubmission {
@@ -141,19 +121,6 @@ impl RuntimeService {
         }
     }
 
-    /// Take update_gate only when no drain is active; waits outside the lock and re-checks after.
-    #[allow(dead_code)]
-    pub(crate) async fn lock_gate_undrained(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        loop {
-            self.wait_hot_drain().await?;
-            let guard = self.update_gate.clone().lock_owned().await;
-            if !self.hot_drain.load(Ordering::Acquire) {
-                return Ok(guard);
-            }
-            drop(guard);
-        }
-    }
-
     pub async fn turn_send(&self, device: &Device, params: Value) -> Result<Value> {
         self.wait_hot_drain().await?;
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;
@@ -174,7 +141,6 @@ impl RuntimeService {
             model_ov,
             thinking_ov,
         ) = crate::blocking(move || {
-            // 已归档会话不接收新输入，也不为它启动执行体；取消归档由用户显式操作。
             // An archived session takes no new input and gets no actor; unarchiving stays an explicit user action.
             if sessions::is_archived(&service.store, &sid)? {
                 return Err(Error::rpc(-32019, "SESSION_ARCHIVED"));
@@ -240,7 +206,6 @@ impl RuntimeService {
             let evt_id = format!("evt_{}", auth::random_secret()?);
             let user_msg_id = format!("umsg_{}", auth::random_secret()?);
 
-            // 在单写事务中写入 input.enqueued、user message 与 command_dedupe（含完整 acceptance）
             // Commit input.enqueued, user message row, and full acceptance in command_dedupe atomically.
             let sid_tx = session_id.clone();
             let inp_tx = input_id.clone();
@@ -262,7 +227,7 @@ impl RuntimeService {
                 && attachments.is_empty()
                 && !user_text.trim().is_empty()
                 && display_blocks.iter().all(|block| matches!(block, Block::Text { .. }));
-            let payload_str = serde_json::to_string(&json!({
+            let payload = json!({
                 "input_id": inp_tx,
                 "message_id": user_msg_id,
                 "command_id": cmd.command_id.as_str(),
@@ -279,7 +244,7 @@ impl RuntimeService {
                 "device_id": dev_tx,
                 "attachments": attachments,
                 "attachment_delivery": attachment_delivery,
-            }))?;
+            });
             let body_hash = content_ref.blake3.clone();
             let display_body_hash = display_content_ref.blake3;
             let accepted_message_id = harness_types::MessageId::new(&user_msg_id);
@@ -289,21 +254,22 @@ impl RuntimeService {
             let (acceptance, was_replayed) = service.dispatcher.commit(move |store| {
                 store
                     .write_with(move |tx, _| {
-                        if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                             return Ok((prev, true));
                         }
                         harness_store::attachments::claim_in_tx(tx, &sid_tx, &attachment_ids)?;
-                        let current_seq: i64 =
-                            tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid_tx], |r| r.get(0))?;
-                        let next_seq = current_seq + 1;
-                        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid_tx))?;
-                        tx.execute(
-                            "INSERT INTO event (
-                                event_id, stream_id, seq, type, event_version, at_ms, payload_json
-                             ) VALUES (?1, ?2, ?3, 'input.enqueued', 1, ?4, ?5)",
-                            (&evt_id, &sid_tx, next_seq, now, &payload_str),
+                        let enqueued = append_in_tx(
+                            tx,
+                            &NewEvent {
+                                event_id: &evt_id,
+                                stream_id: &sid_tx,
+                                kind: "input.enqueued",
+                                at_ms: now,
+                                operation_id: None,
+                                run_id: None,
+                                payload: &payload,
+                            },
                         )?;
-                        let gseq = tx.last_insert_rowid() as u64;
                         tx.execute(
                             "INSERT INTO event_blob(event_id,blob_hash,purpose) VALUES
                              (?1,?2,'input_model_content'), (?1,?3,'input_display_content')",
@@ -314,9 +280,8 @@ impl RuntimeService {
                                 id, session_id, run_id, role, finalized_seq, body_hash,
                                 skeletal_summary, is_pinned, complete, source_event_id
                              ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
-                            (&user_msg_id, &sid_tx, next_seq, &body_hash, &u_summary, &evt_id),
+                            (&user_msg_id, &sid_tx, enqueued.seq as i64, &body_hash, &u_summary, &evt_id),
                         )?;
-                        // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
                         // The first user message replaces a placeholder title; only the server decides titles.
                         let prev_title: String =
                             tx.query_row("SELECT title FROM session WHERE id=?1", [&sid_tx], |r| r.get(0))?;
@@ -325,25 +290,27 @@ impl RuntimeService {
                         } else {
                             None
                         };
-                        let mut final_seq = next_seq;
+                        let mut final_seq = enqueued.seq;
                         if let Some(title) = auto_title {
-                            final_seq = next_seq + 1;
                             tx.execute(
                                 "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
                                 (&title, now, &sid_tx),
                             )?;
-                            tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (final_seq, &sid_tx))?;
-                            let payload = serde_json::to_string(&json!({
+                            let payload = json!({
                                 "session_id": sid_tx,
                                 "patch": { "title": title },
                                 "revision_reason": "first_user_message",
-                            }))?;
-                            tx.execute(
-                                "INSERT INTO event (
-                                    event_id, stream_id, seq, type, event_version, at_ms, payload_json
-                                 ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
-                                (&title_evt_id, &sid_tx, final_seq, now, &payload),
-                            )?;
+                            });
+                            let changed = NewEvent {
+                                event_id: &title_evt_id,
+                                stream_id: &sid_tx,
+                                kind: "session.changed",
+                                at_ms: now,
+                                operation_id: None,
+                                run_id: None,
+                                payload: &payload,
+                            };
+                            final_seq = append_in_tx(tx, &changed)?.seq;
                         }
                         let acc = json!({
                             "input_id": inp_tx,
@@ -352,7 +319,7 @@ impl RuntimeService {
                             "effective_at": "next_turn",
                         });
                         let acc_str = serde_json::to_string(&acc)?;
-                        insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acc_str)?;
+                        insert_dedupe_in_tx(tx, &cmd_clone, enqueued.gseq, &acc_str)?;
                         Ok((acc, false))
                     })
                     .map_err(Error::from)
@@ -407,15 +374,10 @@ impl RuntimeService {
         skip_prefetch: bool,
     ) -> Result<()> {
         use harness_runtime::InputDisposition;
-        let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
+        let (workspace_id, workspace_root, session_tool_runner) = {
             let map = self.sessions.lock().expect("sessions");
             let st = map.get(session_id).ok_or_else(Error::not_found)?;
-            (
-                st.workspace_id.clone(),
-                st.workspace_root.clone(),
-                st.observations.clone(),
-                Arc::clone(&st.session_tool_runner),
-            )
+            (st.workspace_id.clone(), st.workspace_root.clone(), Arc::clone(&st.session_tool_runner))
         };
         let inp_id = request.input_id.clone().ok_or_else(Error::invalid)?;
         let accepted_message_id = request.accepted_message_id.clone().ok_or_else(Error::invalid)?;
@@ -475,7 +437,6 @@ impl RuntimeService {
                     return;
                 }
             }
-            // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
             // 1. Real prefetch decision with workspace hot files, ledger notes, and recent turns.
             let snapshot = match handle.snapshot().await {
                 Ok(snapshot) => snapshot,
@@ -544,7 +505,17 @@ impl RuntimeService {
             let recent_turns =
                 if collect_history { prefetch_context::prefetch_recent_turns(&window) } else { Vec::new() };
             drop(window);
-            let ((hot_files, ledger_text, recent_turns, recent_tool_outputs, collect_fs_ms, collect_db_ms), prep_res) = tokio::join!(
+            let (
+                prefetch_context::PrefetchInputs {
+                    hot_files,
+                    ledger_and_notes: ledger_text,
+                    recent_turns,
+                    tool_outputs: recent_tool_outputs,
+                    fs_ms: collect_fs_ms,
+                    db_ms: collect_db_ms,
+                },
+                prep_res,
+            ) = tokio::join!(
                 collect_prefetch_bounded(
                     &features,
                     skip_prefetch,
@@ -723,7 +694,6 @@ impl RuntimeService {
             if let Some(sel) = override_sel {
                 req = req.with_override(sel);
             }
-            // 保留本回合实际注入的切片，回合结束时与读取观察对照。
             // Keep this turn's injected slices for the outcome comparison at turn end.
             req.prefetched_slices = prefetched_slices.clone();
             if let Some(text) = ledger_reminder {
@@ -732,11 +702,7 @@ impl RuntimeService {
             if !prefetch_harness_notes.is_empty() {
                 req = req.with_harness_notes(prefetch_harness_notes);
             }
-            // 清空上一回合遗留的观察，保证统计只覆盖本回合。
-            // Clear stale observations so the stats cover this turn only.
-            prefetch_observations.clear();
 
-            // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
             // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
             let user = Arc::new(UserEpilogue {
                 input_id: inp_id,
@@ -804,6 +770,7 @@ impl RuntimeService {
     pub(super) fn hot_user_epilogue(
         &self,
         sid: &str,
+        run_id: &str,
         input_id: Option<&str>,
     ) -> std::result::Result<HotUserEpilogue, String> {
         let unsupported = "active turn has no transferable user supervisor";
@@ -851,7 +818,7 @@ impl RuntimeService {
             })
         };
         let (reads, tool_inputs) = if user.tracks_observations() {
-            self.turn_observations(sid).ok_or("missing parked session")?.at_fence()
+            self.turn_observations(sid).ok_or("missing parked session")?.at_fence(run_id)
         } else {
             (vec![], vec![])
         };
@@ -861,10 +828,12 @@ impl RuntimeService {
     pub(super) fn restore_user_epilogue(
         &self,
         sid: &str,
+        run_id: &str,
         saved: HotUserEpilogue,
     ) -> std::result::Result<Arc<UserEpilogue>, String> {
         if saved.user.tracks_observations() {
-            self.turn_observations(sid).ok_or("missing adopted session")?.adopt(saved.reads, saved.tool_inputs);
+            let observations = self.turn_observations(sid).ok_or("missing adopted session")?;
+            observations.adopt(run_id, saved.reads, saved.tool_inputs);
         }
         let user = Arc::new(saved.user);
         self.track_user_epilogue(sid, &user);
@@ -967,11 +936,10 @@ impl RuntimeService {
                 auth::now_ms(),
             );
         }
-        // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
-        // Turn end: drain this turn's observations and write the verdict event.
+        // Compare what this turn read with what prefetch gave it. Agent mode also records its cost.
         if let Some(prefetch_observations) = self.turn_observations(&sid).filter(|_| user.tracks_observations()) {
             waiting_for("prefetch_outcome");
-            let (reads, tool_inputs) = prefetch_observations.drain();
+            let (reads, tool_inputs) = prefetch_observations.take(&run_id_str);
             let status_str = serde_json::to_value(outcome.status)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
@@ -1060,8 +1028,6 @@ impl RuntimeService {
     }
 }
 
-/// User turns and explicit continuations share the same cancellable delay and
-/// delivery guards. Other background notifications never start a handoff chain.
 /// Tell clients that wait for a continuation (the CLI) that none was scheduled.
 /// Only runs that wrote a ledger entry can be continued, so only they get the event.
 fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: &str, message: Option<&str>) {
@@ -1090,6 +1056,8 @@ fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: 
     }
 }
 
+/// User turns and explicit continuations share the same cancellable delay and
+/// delivery guards. Other background notifications never start a handoff chain.
 pub(super) async fn consider_auto_handoff(
     registry: &ProviderRegistry,
     store: &Store,
@@ -1196,7 +1164,6 @@ pub(super) fn finalize_turn_outcome(
         }
     }
 
-    // 这一轮没写进库，只留在当前进程里，重启后模型会忘记，要让用户知道。
     // The turn could not be stored and lives only in this process; the user must know a restart drops it.
     for warning in &outcome.warnings {
         if let harness_types::events::EphemeralNotification::ServerWarning { code, message } = warning {
@@ -1239,7 +1206,9 @@ pub(super) fn finalize_turn_outcome(
         return finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, terminal_committed);
     }
 
-    let valid_seqs = load_session_seqs(store, sid);
+    // Only a note refers to other events. Most replies have none, and a long session has many events.
+    let has_notes = features.enable_inline_notes && outcome.assistant_text.contains("<note");
+    let valid_seqs = if has_notes { load_session_seqs(store, sid) } else { BTreeSet::new() };
     let mut note_res = extract_notes_with_seqs(&outcome.assistant_text, features, &valid_seqs);
     let mut attribute_diagnostics = Vec::new();
     for note in &mut note_res.notes {
@@ -1288,7 +1257,6 @@ pub(super) fn finalize_turn_outcome(
         "finish": if body_ref.is_none() { "error" } else if complete { "stop" } else { "cancelled" },
         "complete": complete,
     });
-    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     let body_hash = body_ref.as_ref().map(|b| b.blake3.clone());
     let summary: String = finalized_text.chars().take(160).collect();
 
@@ -1297,15 +1265,26 @@ pub(super) fn finalize_turn_outcome(
     let msg_owned = msg_id.clone();
     let finalized_commit = dispatcher.commit(move |s| {
         s.write_with(move |tx, _| {
-            let cur: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid_owned], |r| r.get(0))?;
-            let mut next_seq = cur;
+            let append = |event_id: &str, kind: &str, payload: &Value| {
+                append_in_tx(
+                    tx,
+                    &NewEvent {
+                        event_id,
+                        stream_id: &sid_owned,
+                        kind,
+                        at_ms: now_fin,
+                        operation_id: None,
+                        run_id: Some(&run_owned),
+                        payload,
+                    },
+                )
+            };
             for (nid, note) in &note_records {
                 if let Some(seq) = note.evidence_seq {
                     harness_store::part_compaction::materialize_seq(tx, &sid_owned, seq)?;
                 }
-                next_seq += 1;
                 let n_evt_id = format!("evt_{}", auth::random_secret().unwrap_or_else(|_| nid.clone()));
-                let n_payload = serde_json::to_string(&json!({
+                let n_payload = json!({
                     "note_id": nid,
                     "session_id": sid_owned,
                     "kind": note.kind,
@@ -1316,14 +1295,8 @@ pub(super) fn finalize_turn_outcome(
                     "evidence_status": note.evidence_status,
                     "is_pinned": false,
                     "source": "inline_note",
-                }))?;
-                tx.execute(
-                    "INSERT INTO event (
-                        event_id, stream_id, seq, type, event_version, at_ms,
-                        operation_id, run_id, payload_json
-                     ) VALUES (?1, ?2, ?3, 'note.recorded', 1, ?4, NULL, ?5, ?6)",
-                    (&n_evt_id, &sid_owned, next_seq, now_fin, &run_owned, &n_payload),
-                )?;
+                });
+                append(&n_evt_id, "note.recorded", &n_payload)?;
                 tx.execute(
                     "INSERT INTO ledger_note (
                         id, session_id, kind, task_key, status, content,
@@ -1342,14 +1315,7 @@ pub(super) fn finalize_turn_outcome(
                     ),
                 )?;
             }
-            next_seq += 1;
-            tx.execute(
-                "INSERT INTO event (
-                    event_id, stream_id, seq, type, event_version, at_ms,
-                    operation_id, run_id, payload_json
-                 ) VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, NULL, ?5, ?6)",
-                (&fin_evt_id, &sid_owned, next_seq, now_fin, &run_owned, &payload_str),
-            )?;
+            let finalized = append(&fin_evt_id, "message.finalized", &payload)?;
             if let Some(bh) = &body_hash {
                 tx.execute(
                     "INSERT INTO message (
@@ -1360,7 +1326,7 @@ pub(super) fn finalize_turn_outcome(
                         &msg_owned,
                         &sid_owned,
                         &run_owned,
-                        next_seq,
+                        finalized.seq as i64,
                         bh,
                         &summary,
                         if complete { 1i64 } else { 0i64 },
@@ -1368,7 +1334,6 @@ pub(super) fn finalize_turn_outcome(
                     ),
                 )?;
             }
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid_owned))?;
             Ok(())
         })
         .map_err(|e| {
@@ -1516,19 +1481,7 @@ impl RuntimeService {
             let permissions = self.permissions.clone();
             let sid = session_id.clone();
             crate::blocking(move || {
-                let ids: Vec<String> = permissions
-                    .entries
-                    .lock()
-                    .expect("permissions")
-                    .iter()
-                    .filter(|(_, p)| {
-                        p.session_id == sid && p.background_child.is_none() && p.resolved_decision.is_none()
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in ids {
-                    permissions.resolve_cancelled(&id);
-                }
+                permissions.cancel_turn(&sid);
                 Ok(())
             })
             .await?;
@@ -1569,14 +1522,10 @@ impl RuntimeService {
         crate::blocking(move || {
             let _update_guard = update_guard;
             Ok(store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                     return Ok(prev);
                 }
-                let gseq: u64 =
-                    tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
-                        r.get(0)
-                    })?;
-                insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                insert_dedupe_only_in_tx(tx, &cmd_clone, &acceptance_str)?;
                 Ok(acceptance)
             })?)
         })
@@ -1620,6 +1569,9 @@ fn load_session_seqs(store: &Store, session_id: &str) -> BTreeSet<u64> {
 }
 
 #[cfg(test)]
+mod observation_tests;
+
+#[cfg(test)]
 mod hot_epilogue_tests {
     use super::*;
     use crate::runtime_bridge::w11_review_tests::Fixture;
@@ -1644,7 +1596,7 @@ mod hot_epilogue_tests {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.model.started_requests.lock().unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -1662,7 +1614,7 @@ mod hot_epilogue_tests {
             "{text}"
         );
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.service.hot_user_epilogue_unsettled(&[]) {
                 tokio::task::yield_now().await;
             }
@@ -1692,14 +1644,14 @@ mod hot_epilogue_tests {
         let guard = UserSupervisorGuard(&f.service, key);
         let live = vec![(sid.clone(), "synthetic-run".to_owned())];
         assert!(!f.service.hot_user_epilogue_unsettled(&live));
-        assert!(f.service.hot_user_epilogue(&sid, Some("unrelated-wake")).is_err());
+        assert!(f.service.hot_user_epilogue(&sid, "synthetic-run", Some("unrelated-wake")).is_err());
         f.service.store.enqueue_job_notification("job-wake", &sid, "job.bridge", "{}", 1).unwrap();
-        let wake = f.service.hot_user_epilogue(&sid, Some("jinp_job-wake")).unwrap();
+        let wake = f.service.hot_user_epilogue(&sid, "synthetic-run", Some("jinp_job-wake")).unwrap();
         assert_eq!(wake.user.input_id, "jinp_job-wake");
-        assert!(f.service.hot_user_epilogue(&sid, Some("jinp_missing")).is_err());
-        let saved = f.service.hot_user_epilogue(&sid, Some(&input)).unwrap();
+        assert!(f.service.hot_user_epilogue(&sid, "synthetic-run", Some("jinp_missing")).is_err());
+        let saved = f.service.hot_user_epilogue(&sid, "synthetic-run", Some(&input)).unwrap();
         let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        let restored = f.service.restore_user_epilogue(&sid, saved).unwrap();
+        let restored = f.service.restore_user_epilogue(&sid, "synthetic-run", saved).unwrap();
         assert_eq!(restored.input_id, input);
         assert_eq!(restored.features, recipe.features);
         // SDK leaves the live list before terminal writes / the automatic handoff delay finish.

@@ -233,19 +233,8 @@ pub fn is_generated_or_env_artifact(path: &str) -> bool {
     let lower = norm.to_ascii_lowercase();
     let segments: Vec<&str> = lower.split('/').collect();
     if segments.iter().any(|s| {
-        matches!(
-            *s,
-            ".git"
-                | ".pytest_cache"
-                | "__pycache__"
-                | "node_modules"
-                | "target"
-                | ".venv"
-                | "venv"
-                | ".mypy_cache"
-                | ".ruff_cache"
-                | ".tox"
-        )
+        crate::files::is_skipped_dir(s)
+            || matches!(*s, ".pytest_cache" | "__pycache__" | "venv" | ".mypy_cache" | ".ruff_cache" | ".tox")
     }) {
         return true;
     }

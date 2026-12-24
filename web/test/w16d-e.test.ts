@@ -5,9 +5,10 @@ import {
   modelMismatch,
   modelOptionLabel,
   normalizeTarget,
-  type ProviderStatus,
-} from "../src/providerCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
+} from "../src/features/providers/providerStatus.ts";
+import type { ProviderStatus } from "../src/rpc/wire.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 
 const p: ProviderStatus = {
   provider_id: "claude-bridge",
@@ -64,26 +65,26 @@ test("E5 actual model mismatch is conspicuous, matching model has no warning and
   assert.equal(modelMismatch("gemini-4-neon", "gemini-4-carbon-high"), true);
   assert.equal(modelMismatch(undefined, undefined), false);
 });
-test("E2 live snapshots and deltas retain thinking separately from text", () => {
+test("E2 live output keeps thinking separate from text", () => {
   let s = createInitialState();
   s = reduceState(s, {
     type: "stream.snapshot",
     block: { session_id: "s", message_id: "m", rev: "1", text: "", reasoning: "first" },
   });
   s = reduceState(s, {
-    type: "stream.delta",
-    delta: { session_id: "s", message_id: "m", rev: "2", text: "answer", reasoning: "first second" },
+    type: "stream.snapshot",
+    block: { session_id: "s", message_id: "m", rev: "2", text: "answer", reasoning: "first second" },
   });
   assert.equal(s.sessions.s.liveBlocks.m.reasoning, "first second");
   assert.equal(s.sessions.s.liveBlocks.m.text, "answer");
 });
 
-import { formatCountdown, formatQuotaPool } from "../src/usageCore.ts";
+import { cacheCountdown, formatQuotaPool } from "../src/features/usage/usage.ts";
 
 test("E3 unavailable quotas explain their cause and cache never presents unknown as 00:00", () => {
-  assert.match(formatCountdown(null), /暂不可用/);
-  assert.equal(formatCountdown(0), "缓存已过期");
-  assert.equal(formatCountdown(61000), "01:01");
+  assert.match(cacheCountdown(null), /暂不可用/);
+  assert.equal(cacheCountdown(0), "缓存已过期");
+  assert.equal(cacheCountdown(61000), "01:01");
   const qb = {
     quota_bucket_id: "agy:gemini",
     provider_id: "agy",

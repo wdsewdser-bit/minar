@@ -14,7 +14,7 @@ impl RuntimeService {
         s.into_owned()
     }
 
-    /// 校验并解析显式工作目录路径（绝不自动创建不存在的目录）。
+    /// Validate and resolve an explicit working directory. A directory that does not exist is never created.
     pub(super) fn validate_explicit_workspace_dir(raw: &str) -> Result<PathBuf> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
@@ -31,7 +31,6 @@ impl RuntimeService {
         Ok(canonical)
     }
 
-    /// 校验并解析工作区路径，确保沙箱根目录合法（拒绝越界、非法或不存在的显式路径）。
     /// Validate and canonicalize workspace path so tool sandbox boundaries are strictly enforced.
     pub(super) fn resolve_workspace_path(&self, workspace_id: &str) -> Result<PathBuf> {
         if workspace_id.trim().is_empty() || workspace_id.contains('\0') {
@@ -63,7 +62,6 @@ impl RuntimeService {
             if raw_path.components().any(|c| matches!(c, Component::ParentDir)) {
                 return Err(Error::invalid());
             }
-            // 符号工作区 ID 映射到数据目录下的独立隔离目录，防止暴露进程 cwd
             // Map symbolic workspace slug to an isolated directory under data_dir/workspaces.
             let isolated = self.workspaces_base_dir.join(workspace_id);
             std::fs::create_dir_all(&isolated).map_err(|_| Error::internal())?;
@@ -94,7 +92,6 @@ impl RuntimeService {
         Ok(max_seq + 1)
     }
 
-    /// 会话选过的模型即使后来被隐藏或删除，也留在它自己的模型池里。
     /// Keep an existing explicit selection usable even if hidden/deleted. This private actor-only
     /// placeholder is never advertised; validation rejects a deleted provider before sending.
     pub(super) fn keep_selected_model(&self, selector: &harness_types::ModelSelector, pool: &mut Vec<ModelPoolItem>) {
@@ -116,7 +113,7 @@ impl RuntimeService {
         }
     }
 
-    /// 执行体还在运行时才返回句柄 / The session's handle, only while its actor is running.
+    /// The session's handle, only while its actor is running.
     pub(super) fn live_handle(&self, session_id: &str) -> Option<SessionActorHandle> {
         self.sessions
             .lock()
@@ -126,7 +123,7 @@ impl RuntimeService {
             .filter(|handle| !handle.is_closed())
     }
 
-    /// 执行体因写库失败等原因自己退出，会话还留在表里 / The actor ended by itself while its session is still listed.
+    /// The actor ended by itself while its session is still listed.
     pub(super) fn actor_exited(&self, session_id: &str) -> bool {
         self.sessions.lock().expect("sessions").get(session_id).is_some_and(|s| s.handle.is_closed())
     }
@@ -143,11 +140,10 @@ impl RuntimeService {
         if let Some(handle) = self.live_handle(session_id) {
             return Ok(handle);
         }
-        // 执行体自己退出过：先给它没写完的回合补上结束记录，再按库里的内容重建，并接上当时排队的输入。
         // The actor ended by itself: close the run it left open, rebuild from the store, then requeue its inputs.
         let mut queued = Vec::new();
         if self.actor_exited(session_id) {
-            // 上一回合的收尾可能还在写库，现在补记录会写出两份 / Its supervisor may still be writing the same terminal event.
+            // Its supervisor may still be writing the same terminal event.
             if self.pending_submissions.lock().expect("pending").contains_key(session_id) {
                 return Err(Error::rpc(-32006, "SESSION_BUSY"));
             }
@@ -155,13 +151,13 @@ impl RuntimeService {
             queued = self.pending_inputs(Some(session_id))?;
         }
         let handle = self.start_session(session_id)?;
-        // 接回输入时会再次进入本函数 / Requeueing an input enters this function again.
+        // Requeueing an input enters this function again.
         drop(init);
         self.schedule_pending_inputs(queued);
         Ok(handle)
     }
 
-    /// 重建所有执行体已退出的会话 / Rebuild every session whose actor ended by itself.
+    /// Rebuild every session whose actor ended by itself.
     pub(super) fn rebuild_exited_sessions(&self) {
         let exited: Vec<String> = self
             .sessions
@@ -178,7 +174,7 @@ impl RuntimeService {
         }
     }
 
-    /// 只由 ensure_session 在持有该会话的初始化锁时调用 / Only ensure_session calls this, holding the session's init lock.
+    /// Only ensure_session calls this, holding the session's init lock.
     fn start_session(&self, session_id: &str) -> Result<SessionActorHandle> {
         let row = self.store.read_with(|c| {
             let mut q = c.prepare(
@@ -231,17 +227,9 @@ impl RuntimeService {
         let job_wake = Arc::new(tokio::sync::Notify::new());
         let (idle_wake_tx, idle_wake_rx) = tokio::sync::mpsc::channel(1);
         let (busy_wake_tx, busy_wake_rx) = tokio::sync::mpsc::channel(1);
-        let downgrade_store = Arc::new(harness_runtime::FileCapabilityDowngradeStore::new(
-            harness_runtime::default_capability_downgrades_path(self.store.root_dir()),
-        ));
         let mut cfg = SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
             .with_initial_run_seq(initial_run_seq)
             .with_clock(Arc::clone(&self.registry.clock))
-            .with_downgrade_store(
-                downgrade_store,
-                harness_runtime::DEFAULT_CAPABILITY_TABLE_VERSION,
-                Arc::clone(&self.registry.clock),
-            )
             .with_store(Arc::new(self.store.clone()))
             .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
             .with_context_config(ContextAssemblyConfig::default())
@@ -326,6 +314,7 @@ impl RuntimeService {
             session_id: session_id.to_owned(),
             provider: Mutex::new(selected),
             api_child: session_tool_runner.api_child.clone(),
+            observations: prefetch_observations.clone(),
         });
         let handle = SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
         self.registry.agy_mcp().attach_actor(session_id, &handle);
@@ -356,7 +345,7 @@ impl RuntimeService {
                 _job_notifications: job_notifications,
             },
         );
-        drop(replaced); // 放开会话表的锁之后再释放 / Released after the map lock.
+        drop(replaced); // Released after the map lock.
         if self.store.list_undelivered_job_notifications(Some(session_id)).is_ok_and(|list| !list.is_empty()) {
             job_wake.notify_one();
         }
@@ -371,6 +360,7 @@ mod init_tests {
     use std::time::Duration;
 
     // A slow cold start (history replay) of one session must not stop another session from opening.
+    #[expect(clippy::await_holding_lock, reason = "the held lock stands in for the slow session")]
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_session_open_does_not_block_other_sessions() {
         let f = Fixture::new();

@@ -32,7 +32,6 @@ where
                 target,
                 turn.step_routing_mode,
                 budget.saturating_sub(used),
-                self.store.is_some(),
                 self.tower_engine.is_some(),
             ) else {
                 break;
@@ -71,7 +70,7 @@ where
             messages.iter().flat_map(|m| m.extracted_notes.iter().cloned()).collect();
         let plan = Arc::new(crate::StepDispatch {
             state: std::sync::Mutex::new(crate::input_dispatch::DispatchState::Prepared),
-            store: self.store.clone(),
+            store: Arc::clone(&self.store),
             session: self.session_id.clone(),
             run: turn.run_id.clone(),
             step: step.clone(),
@@ -110,15 +109,16 @@ where
     /// wait/list or a resume can settle a child while a tool batch is in flight. Drop queued
     /// notices that are now stale, so a run never ends for an input that will not start the next one.
     pub(super) fn drop_read_reports(&mut self, control: &crate::TurnInputControl) {
-        while let (Some(store), Some(head)) = (&self.store, self.pending_turns.front()) {
+        while let Some(head) = self.pending_turns.front() {
             let request = &head.request;
             if !request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent") {
                 break;
             }
             let pending = self.pending_turns.front_mut().is_some_and(|head| {
                 let request = &mut head.request;
-                prune_read_reports(store, self.session_id.as_str(), request).is_ok()
-                    && store
+                prune_read_reports(&self.store, self.session_id.as_str(), request).is_ok()
+                    && self
+                        .store
                         .read_with(|db| {
                             harness_store::job_notifications::job_wake_allowed(
                                 db,
@@ -126,7 +126,7 @@ where
                                 &request.job_notification_ids,
                                 None,
                                 false,
-                                now_unix_ms_actor(),
+                                clock::now_ms(),
                             )
                         })
                         .unwrap_or(true)
@@ -152,26 +152,16 @@ where
         let Some(head) = self.pending_turns.front() else {
             return false;
         };
-        if turn.cancel.is_cancelled()
-            || self.in_turn_rollover_limit.is_some()
-            || self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::Api
-        {
+        if turn.cancel.is_cancelled() || self.in_turn_rollover_limit.is_some() || !self.owns_tool_loop(turn) {
             return false;
         }
         let (next_target, next_routing_mode) = self.live_next_step_route(turn);
         let window = self.backend.context_window_for(&next_target.provider_id, &next_target.model_id);
         let base_estimate = turn.estimated_prepared_input_tokens().unwrap_or(0);
         let budget = step_input_byte_budget(turn, window, base_estimate);
-        let joins_next_step = can_join_next_step(
-            head,
-            turn,
-            &next_target,
-            next_routing_mode,
-            budget,
-            self.store.is_some(),
-            self.tower_engine.is_some(),
-        )
-        .is_some();
+        let joins_next_step =
+            can_join_next_step(head, turn, &next_target, next_routing_mode, budget, self.tower_engine.is_some())
+                .is_some();
         !joins_next_step
     }
 
@@ -280,7 +270,6 @@ pub(super) fn can_join_next_step(
     next_target: &ResolvedModelTarget,
     next_routing_mode: RoutingMode,
     remaining_budget: usize,
-    has_store: bool,
     has_tower: bool,
 ) -> Option<usize> {
     if next_routing_mode != RoutingMode::InPlace {
@@ -288,7 +277,7 @@ pub(super) fn can_join_next_step(
     }
     if turn.request.job_notification_meta.is_some()
         || turn.deferred_job_receipts.as_ref().is_some_and(|(_, ids)| !ids.is_empty())
-        || (has_store && !has_tower)
+        || !has_tower
     {
         return None;
     }

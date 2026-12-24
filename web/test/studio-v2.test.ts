@@ -1,22 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  HarnessRpcClient,
-  interruptTurn,
-  isTransientDisconnectError,
-  sendComposerDraft,
-  type WsLike,
-} from "../src/rpcCore.ts";
-import { FEATURE_FLAGS_META } from "../src/settingsCore.ts";
-import { orderMessagesByRun } from "../src/turnCore.ts";
+import { jobsFromEvents } from "../src/features/inspector/jobs.ts";
+import { FEATURE_FLAGS_META } from "../src/features/settings/featureMeta.ts";
+import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
+import { HarnessRpcClient, type WsLike } from "../src/rpc/client.ts";
+import { interruptTurn, isTransientDisconnectError, sendComposerDraft } from "../src/rpc/turn.ts";
+import { partitionSessions } from "../src/state/selectors.ts";
 import type { DurableEvent, TimelineMessage } from "../src/types.ts";
-import {
-  extractDiffFilesFromEvents,
-  fallbackAutomationsFromMakefun,
-  fallbackJobsFromEvents,
-  supportsRpcMethod,
-} from "../src/workbenchRpc.ts";
-import { createServer } from "./viteServer.ts";
+import { reactiveServer } from "./helpers/viteServer.ts";
 
 class StubSocket implements WsLike {
   static instances: StubSocket[] = [];
@@ -99,7 +90,7 @@ test("sendComposerDraft retries transient WebSocket disconnect keeping the exact
   let waited = 0;
   const ok = await sendComposerDraft(
     fakeClient,
-    { session_id: "s1", expected_seq: "1", text: "hello studio v2", delivery: "queue" },
+    { session_id: "s1", text: "hello studio v2", delivery: "queue" },
     () => {
       cleared = true;
     },
@@ -133,13 +124,10 @@ test("sendComposerDraft does NOT retry WebSocket disconnect after manual disconn
 
   await assert.rejects(
     () =>
-      sendComposerDraft(
-        fakeClient,
-        { session_id: "s1", expected_seq: "1", text: "bye", delivery: "queue" },
-        () => {},
-        "cmd-manual-disc",
-        { maxMs: 5000, sleep: async () => {} },
-      ),
+      sendComposerDraft(fakeClient, { session_id: "s1", text: "bye", delivery: "queue" }, () => {}, "cmd-manual-disc", {
+        maxMs: 5000,
+        sleep: async () => {},
+      }),
     /WebSocket is not open/,
   );
   assert.equal(calls, 1);
@@ -239,68 +227,54 @@ test("stream.delta forward rev gap triggers timeline resync (event.subscribe) on
   }
 });
 
-test("createAppStore fine-grained streaming: 50 stream.delta updates cause 0 sidebar session partition recomputations", async () => {
-  const vite = await createServer({
-    configFile: false,
-    root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-    appType: "custom",
-    resolve: { conditions: ["browser", "development"] },
-    ssr: {
-      noExternal: true,
-      resolve: { conditions: ["browser", "development"], externalConditions: ["browser", "development"] },
-    },
-    optimizeDeps: { noDiscovery: true },
-    server: { middlewareMode: true, ws: false, watch: null },
-  });
-  try {
-    const solid = (await vite.ssrLoadModule("solid-js")) as typeof import("solid-js");
-    const stateMod = (await vite.ssrLoadModule("/src/state.tsx")) as typeof import("../src/state.tsx");
-    solid.createRoot((dispose) => {
-      try {
-        const { state, dispatch } = stateMod.createAppStore();
-        // Populate 120 sessions to simulate real sidebar workload.
-        const items = Array.from({ length: 120 }, (_, i) => ({
-          session_id: `s-${i}`,
-          title: `Session ${i}`,
-          last_activity_at_ms: 1_700_000_000_000 + i * 1000,
-          archived: false,
-        }));
-        dispatch({ type: "session.directory_synced", items });
-        dispatch({ type: "session.select", sessionId: "s-0" });
+test("live output does not recompute the session list of the sidebar", async () => {
+  const { load } = await reactiveServer();
+  const solid = (await load("solid-js")) as typeof import("solid-js");
+  const stateMod = (await load("/src/state/store.ts")) as typeof import("../src/state/store.ts");
+  solid.createRoot((dispose) => {
+    try {
+      const { state, dispatch } = stateMod.createAppStore();
+      // Populate 120 sessions to simulate real sidebar workload.
+      const items = Array.from({ length: 120 }, (_, i) => ({
+        session_id: `s-${i}`,
+        title: `Session ${i}`,
+        last_activity_at_ms: 1_700_000_000_000 + i * 1000,
+        archived: false,
+      }));
+      dispatch({ type: "session.directory_synced", items });
+      dispatch({ type: "session.select", sessionId: "s-0" });
 
-        let sidebarComputes = 0;
-        const sidebarParts = solid.createMemo(() => {
-          sidebarComputes++;
-          return stateMod.partitionSessions(state().sessions);
+      let sidebarComputes = 0;
+      const sidebarParts = solid.createMemo(() => {
+        sidebarComputes++;
+        return partitionSessions(state().sessions);
+      });
+      assert.equal(sidebarParts().active.length, 120);
+      const before = sidebarComputes;
+
+      let liveComputes = 0;
+      const activeLiveText = solid.createMemo(() => {
+        liveComputes++;
+        return state().sessions["s-0"]?.liveBlocks["m-live"]?.text ?? "";
+      });
+      assert.equal(activeLiveText(), "");
+
+      let text = "";
+      for (let i = 1; i <= 50; i++) {
+        text += `tok${i} `;
+        dispatch({
+          type: "stream.snapshot",
+          block: { session_id: "s-0", message_id: "m-live", rev: String(i), text },
         });
-        assert.equal(sidebarParts().active.length, 120);
-        const before = sidebarComputes;
-
-        let liveComputes = 0;
-        const activeLiveText = solid.createMemo(() => {
-          liveComputes++;
-          return state().sessions["s-0"]?.liveBlocks["m-live"]?.text ?? "";
-        });
-        assert.equal(activeLiveText(), "");
-
-        // Stream 50 incremental deltas into s-0.
-        for (let i = 1; i <= 50; i++) {
-          dispatch({
-            type: "stream.delta",
-            delta: { session_id: "s-0", message_id: "m-live", rev: String(i), delta: `tok${i} ` },
-          });
-        }
-        assert.equal(activeLiveText().includes("tok50"), true);
-        assert.equal(sidebarParts().active.length, 120);
-        assert.equal(sidebarComputes, before, "streaming deltas must NOT recompute sidebar session partitions");
-        assert.ok(liveComputes >= 2, "active streaming block memo must react to deltas");
-      } finally {
-        dispose();
       }
-    });
-  } finally {
-    await vite.close();
-  }
+      assert.equal(activeLiveText().includes("tok50"), true);
+      assert.equal(sidebarParts().active.length, 120);
+      assert.equal(sidebarComputes, before, "live output must NOT recompute sidebar session partitions");
+      assert.ok(liveComputes >= 2, "active streaming block memo must react to deltas");
+    } finally {
+      dispose();
+    }
+  });
 });
 
 test("orderMessagesByRun scales linearly and moves late-finalized messages before the next turn input", () => {
@@ -360,27 +334,8 @@ test("orderMessagesByRun scales linearly and moves late-finalized messages befor
   assert.ok(dt < 500, `orderMessagesByRun on ${N * 2} messages should be linear & fast, took ${dt.toFixed(1)}ms`);
 });
 
-test("workbenchRpc capability checks and local fallback projections work cleanly", () => {
-  assert.equal(supportsRpcMethod(["session.fork", "job.list"], {}, "session.fork"), true);
-  assert.equal(supportsRpcMethod(["session.fork"], { "session.fork": true }, "session.fork"), false);
-  assert.equal(supportsRpcMethod(["job.list"], {}, "session.fork"), false);
-
+test("the events of a session tell its jobs when the server has no job list", () => {
   const events: DurableEvent[] = [
-    makeEvent("1", "1", "tool.state", {
-      state: "completed",
-      name: "edit",
-      arguments: {
-        path: "web/src/App.tsx",
-        old_string: "const a = 1;",
-        new_string: "const a = 2;\nconst b = 3;",
-        start_line: 10,
-      },
-    }),
-    makeEvent("2", "2", "file.changed", {
-      path_display: "crates/cli/src/client/rpc.rs",
-      after_blake3: "8f3c91a4deadbeef",
-      diff: "@@ -10,2 +10,3 @@\n fn foo() {\n-  old();\n+  new1();\n+  new2();\n }",
-    }),
     makeEvent("3", "3", "job.changed", {
       background: true,
       job_id: "job-1",
@@ -390,78 +345,10 @@ test("workbenchRpc capability checks and local fallback projections work cleanly
     }),
   ];
 
-  const diffs = extractDiffFilesFromEvents(events);
-  assert.equal(diffs.length, 2);
-  assert.equal(diffs[0].path, "web/src/App.tsx");
-  assert.equal(diffs[0].add, 2);
-  assert.equal(diffs[0].del, 1);
-  assert.equal(diffs[1].path, "crates/cli/src/client/rpc.rs");
-  assert.equal(diffs[1].rev, "8f3c91a4");
-  assert.equal(diffs[1].add, 2);
-  assert.equal(diffs[1].del, 1);
-
-  const jobs = fallbackJobsFromEvents(events);
+  const jobs = jobsFromEvents(events);
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].job_id, "job-1");
   assert.equal(jobs[0].state, "running");
-
-  const autos = fallbackAutomationsFromMakefun({ enabled: true, limit: 3, root: "C:/repo" });
-  assert.equal(autos.length, 1);
-  assert.equal(autos[0].template, "auto_makefun");
-  assert.equal(autos[0].enabled, true);
-  assert.equal(autos[0].concurrency_limit, 3);
-});
-
-test("extractDiffFilesFromEvents parses live file.change and run_code applied_changes without double counting", () => {
-  const events: DurableEvent[] = [
-    makeEvent("1", "1", "file.change", {
-      phase: "planned",
-      change_id: "chg-1",
-      path_key: "repo/src/sky.wgsl",
-    }),
-    makeEvent("2", "2", "file.change", {
-      phase: "applied",
-      change_id: "chg-1",
-      path_key: "repo/src/sky.wgsl",
-      before_blake3: null,
-      after_blake3: "a53dd0c19c6ccb9d59ad5dd6babbd3d0",
-    }),
-    makeEvent("3", "3", "tool.state", {
-      name: "run_code",
-      state: "completed",
-      display: {
-        body: JSON.stringify({
-          applied_changes: [
-            {
-              change_id: "chg-1",
-              path: "src/sky.wgsl",
-              operation: "create",
-              after_rev_short: "a53dd0c1",
-              unified_diff: "--- a/src/sky.wgsl\n+++ b/src/sky.wgsl\n@@ -0,0 +1,2 @@\n+line1\n+line2",
-            },
-            {
-              change_id: "chg-2",
-              path: "src/main.ts",
-              operation: "replace",
-              after_rev_short: "beef1234",
-              unified_diff: "@@ -4,2 +4,2 @@\n-old();\n+new();",
-            },
-          ],
-        }),
-      },
-    }),
-  ];
-  const diffs = extractDiffFilesFromEvents(events);
-  assert.equal(diffs.length, 2);
-  assert.equal(diffs[0].path, "src/sky.wgsl");
-  assert.equal(diffs[0].status, "added");
-  assert.equal(diffs[0].rev, "a53dd0c1");
-  assert.equal(diffs[0].add, 2);
-  assert.equal(diffs[0].del, 0);
-  assert.equal(diffs[1].path, "src/main.ts");
-  assert.equal(diffs[1].rev, "beef1234");
-  assert.equal(diffs[1].add, 1);
-  assert.equal(diffs[1].del, 1);
 });
 
 test("FEATURE_FLAGS_META exposes enable_subagents", () => {

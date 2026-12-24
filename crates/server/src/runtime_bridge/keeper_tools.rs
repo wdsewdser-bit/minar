@@ -128,6 +128,7 @@ impl RuntimeService {
     }
 
     /// Resume CDP and the log watchers after GO; no process is spawned from this snapshot.
+    /// One that cannot be resumed does not hold up the others; the error names every loss.
     pub async fn restore_keeper_tools_after_go(
         &self,
         handoff: KeeperToolHandoff,
@@ -140,29 +141,46 @@ impl RuntimeService {
             .expect("keeper tools")
             .clone()
             .ok_or_else(|| "keeper tools were not configured".to_owned())?;
-        keeper.browser.restore_hot(handoff.browser)?;
+        let mut lost = Vec::new();
+        if let Err(error) = keeper.browser.restore_hot(handoff.browser) {
+            lost.push(format!("browser: {error}"));
+        }
         let runners: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, _, runner)| (sid, runner)).collect();
         for (sid, state) in handoff.daemons {
-            let runner = self.keeper_handoff_runner(&runners, &sid)?;
-            runner.gateway.lock().expect("gateway").daemons().attach_after_go(state).map_err(|e| e.to_string())?;
+            let restored = self.keeper_handoff_runner(&runners, &sid).and_then(|runner| {
+                runner.gateway.lock().expect("gateway").daemons().attach_after_go(state).map_err(|e| e.to_string())
+            });
+            if let Err(error) = restored {
+                lost.push(format!("daemons of {sid}: {error}"));
+            }
         }
         if adopt_bash {
             // Re-establish verification leases before another script can mutate the workspace.
             let mut programs = handoff.run_code;
             programs.sort_by_key(|(_, program)| !program.holds_write_lease());
             for (sid, program) in programs {
-                self.keeper_handoff_runner(&runners, &sid)?
-                    .adopt_keeper_run_code(keeper.process.clone(), program)
-                    .await?;
+                let adopted = match self.keeper_handoff_runner(&runners, &sid) {
+                    Ok(runner) => runner.adopt_keeper_run_code(keeper.process.clone(), program).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = adopted {
+                    lost.push(format!("run_code of {sid}: {error}"));
+                }
             }
             for (sid, jobs) in handoff.bash {
-                let runner = self.keeper_handoff_runner(&runners, &sid)?;
-                for job in jobs {
-                    runner.adopt_keeper_bash(job)?;
+                let adopted = self
+                    .keeper_handoff_runner(&runners, &sid)
+                    .and_then(|runner| jobs.into_iter().try_for_each(|job| runner.adopt_keeper_bash(job)));
+                if let Err(error) = adopted {
+                    lost.push(format!("bash of {sid}: {error}"));
                 }
             }
         }
-        Ok(())
+        if lost.is_empty() {
+            Ok(())
+        } else {
+            Err(lost.join("; "))
+        }
     }
 
     fn keeper_handoff_runner(
@@ -189,7 +207,7 @@ impl SessionToolRunner {
         let runner = self.clone();
         tokio::task::spawn_blocking(move || {
             let _execution = execution;
-            let (state, exit, output, payload) = match job.collect(&runner.jobs, &runner.store) {
+            let (state, exit, output, (shown_state, card)) = match job.collect(&runner.jobs, &runner.store) {
                 Ok(mut result) => {
                     runner.gateway.lock().expect("gateway").finish_bash(&mut result);
                     let state = match result.status {
@@ -201,31 +219,19 @@ impl SessionToolRunner {
                     let val = serde_json::to_value(&result).expect("serializable bash result");
                     let output = val.to_string();
                     let display = tool_display::build_tool_display("bash", &val);
-                    let payload = json!({"state":"completed", "output":output.chars().take(16000).collect::<String>(),
-                        "output_truncated":output.chars().count() > 16000, "display":display});
-                    (state, result.exit_code, output, payload)
+                    let (shown, cut) = tool_dispatch::card_output(&output);
+                    let card = json!({"output": shown, "output_truncated": cut, "display": display});
+                    (state, result.exit_code, output, ("completed", card))
                 }
                 Err(error) => {
                     let output = error.to_string();
                     let display = tool_display::build_tool_error_display("bash", &output);
-                    let payload = json!({"state":"failed","error":output,"display":display});
-                    (harness_tools::JobState::Failed, None, output, payload)
+                    let card = json!({"error": output, "display": display});
+                    (harness_tools::JobState::Failed, None, output, ("failed", card))
                 }
             };
             if let Some(call_id) = job.call_id {
-                let mut payload = payload;
-                payload["call_id"] = json!(call_id);
-                payload["name"] = json!("bash");
-                payload["effect_class"] = json!("exec");
-                append_observed_event(
-                    &runner.dispatcher,
-                    &runner.session_id,
-                    "tool.state",
-                    None,
-                    payload,
-                    None,
-                    auth::now_ms(),
-                );
+                runner.tool_card(&call_id, "bash", "exec", shown_state, card);
             }
             runner.jobs.finish_job_with_result(&job.id, state, exit, vec![], None, Some(output), 0);
         });

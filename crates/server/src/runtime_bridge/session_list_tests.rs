@@ -222,7 +222,7 @@ async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
         .unwrap();
 
     // Wait until first delta is emitted and stream is parked on gate.notified().
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let live = f
                 .service
@@ -270,7 +270,7 @@ async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&s1, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -1,5 +1,6 @@
 //! Durable, account-level subscription readings for user runs.
 use super::*;
+use harness_types::is_claude_kind;
 
 const STARTED: &str = "run.quota.started";
 const MAX_AGE_MS: i64 = 60_000;
@@ -126,7 +127,7 @@ fn comparison(start: &Value, end: &Value) -> Value {
                 status = "stale";
             } else if let (Some(a), Some(b)) = (before["used_percent"].as_f64(), after["used_percent"].as_f64()) {
                 let resets = (before["reset_at_ms"].as_i64(), after["reset_at_ms"].as_i64());
-                // 两次读数的重置时间可能有毫秒级抖动 / Reset timestamps jitter by milliseconds between samples.
+                // Reset timestamps jitter by milliseconds between samples.
                 if b < a || matches!(resets, (Some(x), Some(y)) if x.abs_diff(y) >= 1_000) {
                     status = "reset";
                 } else if matches!(resets, (Some(_), Some(_))) {
@@ -177,7 +178,7 @@ pub(super) fn on_turn_start(registry: &ProviderRegistry, sid: &str, run: &str, e
         }
         return;
     }
-    if !events.iter().filter_map(kind_of).any(|k| matches!(k.as_str(), "claude" | "claude-bridge")) {
+    if !events.iter().filter_map(kind_of).any(|k| is_claude_kind(&k)) {
         return;
     }
     if !registry.store().is_some_and(|s| enabled(&s, Some(sid))) {
@@ -187,9 +188,16 @@ pub(super) fn on_turn_start(registry: &ProviderRegistry, sid: &str, run: &str, e
 }
 
 /// A run initially routed elsewhere may fall back to Claude before using its subscription.
-pub(super) fn on_claude_route(dispatcher: &Dispatcher, store: &Store, sid: &str, run: &str, bridge: &ClaudeBridge) {
+pub(super) async fn on_claude_route(
+    dispatcher: &Dispatcher,
+    store: &Store,
+    sid: &str,
+    run: &str,
+    bridge: &ClaudeBridge,
+) {
     if enabled(store, Some(sid)) && load_start(store, sid, run).is_none() {
-        record_start(dispatcher, sid, run, Some(bridge));
+        let start = snapshot(&bridge.cached_usage(), auth::now_ms(), false);
+        persistence::observe_stream_event(dispatcher, sid, STARTED, run, start).await;
     }
 }
 

@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, PipeReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,6 +89,7 @@ mod review_tests {
             pending_rpcs: Arc::default(),
             active_turn_tx: Arc::new(Mutex::new(None)),
             kill_fn: Arc::new(|| {}),
+            kills: Default::default(),
             closed: Arc::new(AtomicBool::new(false)),
             req_seq: AtomicU64::new(1),
             detached: AtomicBool::new(false),
@@ -125,7 +126,26 @@ mod review_tests {
             replies.lock().unwrap().take();
         };
         let spawned = SpawnedClaudeBridge { stdin: Box::new(stdin), stdout: Box::new(stdout), kill: Arc::new(kill) };
-        (BridgeProcessClient::start(spawned, Arc::default()), requests)
+        (BridgeProcessClient::start(spawned, Arc::default(), Default::default()), requests)
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_the_kill_of_a_process_that_was_dropped() {
+        let bridge = ClaudeBridge::new(ClaudeBridgeConfig::default());
+        let gone = Arc::new(AtomicBool::new(false));
+        let killed = Arc::clone(&gone);
+        let kill = move || {
+            std::thread::sleep(Duration::from_millis(200));
+            killed.store(true, Ordering::Release);
+        };
+        let spawned = SpawnedClaudeBridge {
+            stdin: Box::new(std::io::sink()),
+            stdout: Box::new(std::io::empty()),
+            kill: Arc::new(kill),
+        };
+        drop(BridgeProcessClient::start(spawned, Arc::default(), bridge.kills.clone()));
+        bridge.shutdown(Duration::ZERO).await;
+        assert!(gone.load(Ordering::Acquire), "the service would exit and leave the process behind");
     }
 
     fn large_turn() -> serde_json::Value {

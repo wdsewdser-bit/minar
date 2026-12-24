@@ -42,4 +42,5 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 futures-core.workspace = true
+harness-store = { workspace = true, features = ["test-support"] }
 tokio-util.workspace = true

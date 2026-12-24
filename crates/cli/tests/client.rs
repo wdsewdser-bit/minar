@@ -1,4 +1,8 @@
 //! Real CLI + real temporary serve + local HTTP/SSE provider. Never touches port 8787.
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::AppConfig;
 use harness_server::auth::{now_ms, Auth};
@@ -41,7 +45,12 @@ impl Provider {
         let worker = thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve_provider(stream, &disconnect_gate),
+                    Ok((stream, _)) => {
+                        // Windows passes the listener's non-blocking mode on to accepted sockets: a request that is
+                        // still arriving would fail to read and lose its connection.
+                        stream.set_nonblocking(false).unwrap();
+                        serve_provider(stream, &disconnect_gate);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
                     Err(e) => panic!("{e}"),
                 }
@@ -175,7 +184,7 @@ impl Fixture {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let provider = Provider::start();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         assert_ne!(port, 8787);
         let mut cfg = serde_json::to_value(AppConfig::default()).unwrap();
         cfg["schema_version"] = json!(20);
@@ -451,7 +460,7 @@ async fn run_through_disconnect(expire_cursor: bool) {
             assert!(!finished(), "the original client must disconnect before the provider completes");
             continue_run.send(()).unwrap();
             // Do not reconnect upstream until the run has finished without any subscriber.
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while !finished() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }

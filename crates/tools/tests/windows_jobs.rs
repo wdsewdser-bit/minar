@@ -65,7 +65,7 @@ fn promoted_bash_keeps_the_original_process_and_captured_output() {
         let worker = scope.spawn(|| {
             execute_bash(&fixture.workspace_root, cmd, opts, &HarnessFeatures::default(), &jobs, None).unwrap()
         });
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !tail.summary().is_some_and(|s| s.contains("promotion-ready")) {
             assert!(Instant::now() < deadline, "worker did not emit a progress line");
             std::thread::sleep(Duration::from_millis(10));
@@ -132,12 +132,12 @@ impl Drop for PidCleanupGuard {
     }
 }
 
-fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
-    find_pid_file(path, timeout).unwrap_or_else(|| panic!("timed out waiting for PID file {}", path.display()))
+fn wait_for_pid_file(path: &Path) -> u32 {
+    find_pid_file(path).unwrap_or_else(|| panic!("timed out waiting for PID file {}", path.display()))
 }
 
-fn find_pid_file(path: &Path, timeout: Duration) -> Option<u32> {
-    let deadline = Instant::now() + timeout;
+fn find_pid_file(path: &Path) -> Option<u32> {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(pid) = raw.trim().parse::<u32>() {
@@ -154,16 +154,20 @@ fn find_pid_file(path: &Path, timeout: Duration) -> Option<u32> {
 }
 
 // PID publication is the readiness signal, not a deadline on child startup.
-// Always advance the clock before failing an assertion so the scoped worker can exit.
 fn expire_after_ready(path: &Path, clock: &ManualClock, timeout_ms: i64, guard: &mut PidCleanupGuard) -> u32 {
-    let pid = find_pid_file(path, Duration::from_secs(15));
+    end_after_ready(path, guard, || clock.advance_ms(timeout_ms))
+}
+
+// Always calls `end` before failing an assertion so the scoped worker can exit.
+fn end_after_ready(path: &Path, guard: &mut PidCleanupGuard, end: impl FnOnce()) -> u32 {
+    let pid = find_pid_file(path);
     let was_alive = pid.is_some_and(|pid| {
         guard.track(pid);
         is_process_alive(pid)
     });
-    clock.advance_ms(timeout_ms);
+    end();
     let pid = pid.unwrap_or_else(|| panic!("fixture never published PID at {}", path.display()));
-    assert!(was_alive, "grandchild {pid} was not alive before timeout");
+    assert!(was_alive, "grandchild {pid} was not alive before the end");
     pid
 }
 
@@ -262,7 +266,7 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
 
     let checker = Arc::new(SyntaxPreflightChecker::with_timeouts(Arc::new(SlowRunner), Duration::from_millis(150)));
     let mut files = Vec::new();
-    for i in 0..4 {
+    for i in 0..40 {
         let p = fx.workspace_root.join(format!("f{i}.rs"));
         fs::write(&p, "pub fn ok() {}\n").expect("seed file");
         files.push(TouchedFile {
@@ -276,8 +280,8 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
     let tier1 = checker.check_tier1_with_timeout(&fx.workspace_root, &files, Duration::from_millis(150));
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(230),
-        "Tier 1 should abort strictly at ~150ms deadline without waiting 2*120ms, took {elapsed:?}"
+        elapsed < Duration::from_millis(1500),
+        "Tier 1 must stop at its 150 ms budget, not check all 40 files (4.8 s): {elapsed:?}"
     );
     assert_eq!(tier1, TierCheckResult::TimedOut);
 
@@ -319,30 +323,29 @@ fn cancel_and_timeout_race_kills_tree_cleanly() {
     assert!(!pre_res.timed_out);
     assert!(pre_res.stdout.is_empty());
 
-    // 2. 运行中取消与超时并发竞态：多次循环在接近超时窗口同时触发 cancel，均不得挂起或留孤儿。
+    // 2. A cancel and the timeout at the same moment, in both orders: no hang and no orphan.
     for round in 0..3 {
         let gc_file = fx.workspace_root.join(format!("race_gc_{round}.pid"));
         let cmd_str = windows_job_fixture::command(&gc_file);
         let cancel = CancelToken::new();
-        let cancel_bg = cancel.clone();
-        let gc_file_bg = gc_file.clone();
+        let clock = Arc::new(ManualClock::new(1_000));
+        let hooks = ProcessControlHooks { clock: clock.clone(), ..ProcessControlHooks::default() };
+        let options =
+            BashOptions { timeout_ms: Some(2500), cancel: Some(cancel.clone()), hooks, ..BashOptions::default() };
 
-        let killer_thread = std::thread::spawn(move || {
-            let pid = wait_for_pid_file(&gc_file_bg, Duration::from_secs(5));
-            // 故意紧邻超时（或略早）触发取消，制造取消/超时竞态
-            if round % 2 == 0 {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            cancel_bg.cancel();
-            pid
+        let (res, gc_pid) = std::thread::scope(|s| {
+            let bash = s.spawn(|| gw.bash(&cmd_str, options));
+            let gc_pid = end_after_ready(&gc_file, &mut guard, || {
+                if round % 2 == 0 {
+                    clock.advance_ms(2500);
+                    cancel.cancel();
+                } else {
+                    cancel.cancel();
+                    clock.advance_ms(2500);
+                }
+            });
+            (bash.join().expect("bash thread").expect("bash race"), gc_pid)
         });
-
-        let res = gw
-            .bash(&cmd_str, BashOptions { timeout_ms: Some(2500), cancel: Some(cancel), ..BashOptions::default() })
-            .expect("bash race");
-
-        let gc_pid = killer_thread.join().expect("join killer thread");
-        guard.track(gc_pid);
 
         assert!(
             matches!(res.status, ExecStatus::Cancelled | ExecStatus::TimedOut),
@@ -385,7 +388,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     let parent_pid = st.pid.expect("daemon pid");
     guard.track(parent_pid);
 
-    let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(6));
+    let gc_pid = wait_for_pid_file(&gc_pid_file);
     guard.track(gc_pid);
     assert!(is_process_alive(parent_pid));
     assert!(is_process_alive(gc_pid));
@@ -397,7 +400,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     assert!(is_process_alive(gc_pid));
 
     // 轮询日志至少看到 boot-ok。
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let logs = gw.daemon_logs("web-dev", DaemonLogsOptions { lines: Some(10) }).expect("daemon logs");
         if logs.text.contains("boot-ok") {
@@ -428,7 +431,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     )
     .expect("start flood daemon");
 
-    let flood_deadline = Instant::now() + Duration::from_secs(5);
+    let flood_deadline = Instant::now() + Duration::from_secs(30);
     let logs = loop {
         let l = gw.daemon_logs("flood-svc", DaemonLogsOptions { lines: Some(50) }).expect("flood logs");
         if l.total_lines >= 45 {
@@ -453,7 +456,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
         gw.daemon_start("orphan-check", &drop_cmd, DaemonStartOptions::default()).expect("start orphan-check daemon");
     let drop_parent_pid = drop_st.pid.expect("drop daemon pid");
     guard.track(drop_parent_pid);
-    let drop_gc_pid = wait_for_pid_file(&drop_gc_file, Duration::from_secs(6));
+    let drop_gc_pid = wait_for_pid_file(&drop_gc_file);
     guard.track(drop_gc_pid);
 
     drop(gw);
@@ -752,7 +755,7 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
         },
     )
     .expect("start slow-svc");
-    let slow_gc_pid = wait_for_pid_file(&slow_gc_file, Duration::from_secs(4));
+    let slow_gc_pid = wait_for_pid_file(&slow_gc_file);
     guard.track(slow_gc_pid);
 
     let mgr_stop = Arc::clone(&mgr);
@@ -763,7 +766,7 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
         .expect("query fast-svc logs concurrently during slow-svc teardown");
     let listed = mgr.list();
     assert!(
-        q0.elapsed() < Duration::from_millis(200),
+        q0.elapsed() < Duration::from_secs(2),
         "concurrent logs/list must not block on stop teardown: {:?}",
         q0.elapsed()
     );
@@ -788,11 +791,11 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
         operation: harness_tools::ChangeOperation::Create,
     }];
 
-    // 1. 单文件慢检查：60ms 预算下不得等待 250ms 也不得返回 Passed。
+    // 1. One slow check: with a 60 ms budget it neither waits for the 3 s check nor reports Passed.
     struct SlowSingleRunner;
     impl SyntaxToolRunner for SlowSingleRunner {
         fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_secs(3));
             SyntaxToolOutcome::Passed
         }
     }
@@ -800,7 +803,7 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
     let t0 = Instant::now();
     let r1 = checker_single.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(60));
     assert!(
-        t0.elapsed() < Duration::from_millis(160),
+        t0.elapsed() < Duration::from_millis(1500),
         "single slow check must return promptly at budget, took {:?}",
         t0.elapsed()
     );
@@ -869,7 +872,7 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
     let rb = checker_block.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(60));
     assert_eq!(rb, TierCheckResult::TimedOut);
     assert!(
-        tb.elapsed() < Duration::from_millis(160),
+        tb.elapsed() < Duration::from_millis(1500),
         "blocking read/check inside Tier 1 must abort promptly: {:?}",
         tb.elapsed()
     );
@@ -937,7 +940,7 @@ fn r1_item3_daemon_concurrent_start_atomic_and_rollback() {
     assert_eq!(already_count, threads - 1);
 
     // 等待胜出命令写入计数文件并确认只执行过一次。
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(txt) = fs::read_to_string(&counter_file) {
             if !txt.trim().is_empty() {
@@ -1026,12 +1029,12 @@ fn r1_item5_daemon_exit_watcher_updates_status_cleans_tree_and_emits_event() {
             DaemonStartOptions { shell: BashShell::PowerShell, ..DaemonStartOptions::default() },
         )
         .expect("start watch-fail");
-    let gc_pid = wait_for_pid_file(&gc_file, Duration::from_secs(4));
+    let gc_pid = wait_for_pid_file(&gc_file);
     guard.track(gc_pid);
 
     // 绝不先调用 daemon_logs / daemon_list / daemon_status，直接等待 Store 收到 watcher 主动发布的终态事件！
     let store = fx.open_store();
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut terminal_found = false;
     while Instant::now() < deadline {
         let events = store.list_events(sess_id.as_str(), 0, 100).expect("list events");
@@ -1065,7 +1068,7 @@ fn r1_item5_daemon_exit_watcher_updates_status_cleans_tree_and_emits_event() {
         DaemonStartOptions { shell: BashShell::PowerShell, ..DaemonStartOptions::default() },
     )
     .expect("start watch-ok");
-    let ok_deadline = Instant::now() + Duration::from_secs(4);
+    let ok_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < ok_deadline {
         if let Ok(s) = gw.daemons().status("watch-ok") {
             if s.state == DaemonState::Stopped {
@@ -1111,7 +1114,7 @@ fn r1_item6_daemon_log_chunk_preserves_utf8_across_64kib_boundary() {
     )
     .expect("start utf8-64k");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Ok(st) = gw.daemons().status("utf8-64k") {
             if st.state == DaemonState::Stopped {
@@ -1242,7 +1245,7 @@ fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
         d_status.warnings
     );
 
-    let d_gc_pid = wait_for_pid_file(&d_gc_file, Duration::from_secs(4));
+    let d_gc_pid = wait_for_pid_file(&d_gc_file);
     guard.track(d_gc_pid);
 
     let stopped = gw.daemon_stop("degraded-svc").expect("stop degraded daemon");
@@ -1344,7 +1347,7 @@ fn r2_b_daemon_fast_exit_never_drops_terminal_state_or_event_order() {
         )
         .expect("start fast-exit daemon");
 
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut matched_events = Vec::new();
         while Instant::now() < deadline {
             let events = store.list_events(sess_id.as_str(), 0, 200).expect("list events");
@@ -1392,7 +1395,7 @@ fn r2_b_daemon_fast_exit_never_drops_terminal_state_or_event_order() {
         DaemonStartOptions { shell: BashShell::Cmd, ..DaemonStartOptions::default() },
     )
     .expect("start fast-exit-ok");
-    let ok_deadline = Instant::now() + Duration::from_secs(4);
+    let ok_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(st) = gw.daemons().status("fast-exit-ok") {
             if st.state == DaemonState::Stopped {

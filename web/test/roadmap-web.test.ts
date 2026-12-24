@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createInitialState, NOTICE_LIMIT, reduceState } from "../src/stateCore.ts";
+import { explainError } from "../src/lib/errors.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState, NOTICE_LIMIT } from "../src/state/selectors.ts";
 
 test("all transient notice paths deduplicate and retain only the latest distinct banners", () => {
   let s = createInitialState();
@@ -14,9 +16,9 @@ test("all transient notice paths deduplicate and retain only the latest distinct
   assert.ok(!s.notices.includes("0"));
 });
 
-import { FirstSession } from "../src/firstSessionCore.ts";
-import { explainError } from "../src/providerCore.ts";
-import { type HarnessRpcClient, RpcUnconfirmedError } from "../src/rpcCore.ts";
+import { FirstSession } from "../src/features/composer/firstSession.ts";
+import type { HarnessRpcClient } from "../src/rpc/client.ts";
+import { RpcUnconfirmedError } from "../src/rpc/codec.ts";
 
 test("losing the first create ACK retries only the same device, workspace, command and original body", async () => {
   const sent: { method: string; params: unknown; id: string }[] = [];
@@ -85,7 +87,8 @@ test("bare error and provider unavailable explain what to verify instead of a ge
   assert.match(explainError("capability unsupported: provider:chatgpt"), /模型通道/);
 });
 
-import { getSessionTimelineProjection, windowLabel } from "../src/turnCore.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { windowLabel } from "../src/features/usage/contextUsage.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("window number counts only skeletal handoffs and never borrows a reason from a different epoch", () => {

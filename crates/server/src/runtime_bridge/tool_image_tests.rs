@@ -48,7 +48,8 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
     assert!(forged.output.contains("TOOL_IMAGE_REJECTED"));
     let resolver = crate::image_resolver::StoreImageResolver(runner.store.clone());
     assert!(resolver.resolve(&captured.images[0].blob).is_ok());
-    assert_eq!(service.shutdown()["cleanup_complete"], true);
+    let (asked, status) = (std::time::Instant::now(), service.shutdown());
+    assert_eq!(status["cleanup_complete"], true, "{status} after {:?}", asked.elapsed());
 }
 #[test]
 fn run_code_text_cannot_be_parsed_into_images() {

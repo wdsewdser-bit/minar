@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ClaudeBridgeSession } from "../../bridge/claude/session.mjs";
+import { isMain } from "../../bridge/is-main.mjs";
 
 export const fixture = JSON.parse(readFileSync(new URL("./continuation-eval.fixture.json", import.meta.url), "utf8"));
 export const arms = ["workspace_only", "baseline", "candidate"];
@@ -213,7 +214,7 @@ async function deliver(scenario, arm) {
   }
 }
 
-if (import.meta.main) {
+if (isMain(import.meta.url)) {
   // Never enable local trace writes or require a real key in the standalone fixture.
   delete process.env.HARNESS_CLAUDE_EVENT_TRACE;
   delete process.env.HARNESS_CLAUDE_API_KEY_MODE;

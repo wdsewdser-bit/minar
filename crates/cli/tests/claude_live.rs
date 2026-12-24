@@ -1,9 +1,13 @@
 //! 真实链路验收测试（需要本机现有 Claude 登录与网络额度）：
 //!   cargo test -p harness-cli --test claude_live -- --ignored --nocapture
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -282,7 +286,7 @@ async fn claude_live_turn_continuation_and_rewind() {
     let auth_dir = root.join("auth");
     let data_dir = root.join("data");
 
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 

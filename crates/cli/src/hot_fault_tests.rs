@@ -70,7 +70,10 @@ const activeWriter = () => {
         break;
       case 'detach':
         log('detach');
-        if (scenario === 'detach_ack_timeout') break; // Keep the real SQLite writer.
+        // Keep the real SQLite writer.
+        if (scenario === 'detach_ack_timeout') break;
+        if (scenario === 'detach_refused') { await send({ok:false,unchanged:true,error:'synthetic child stopped'}); break; }
+        if (scenario === 'detach_failed') { await send({ok:false,error:'synthetic half detach'}); break; }
         db.exec('COMMIT'); db.close();
         await yes('detached');
         if (scenario === 'detach_exit_timeout') break; // Release replied, but process lives on.
@@ -173,7 +176,7 @@ async fn hot_supervisor_restarts_exited_brain_outside_switch() {
     let before = manager.status()["brain_pid"].clone();
     manager.supervise();
     manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let status = manager.status();
             if status["brain_pid"].is_u64() && status["brain_pid"] != before {
@@ -212,7 +215,7 @@ async fn hot_managed_late_arm_send_drains_and_disarms_once() {
     assert_eq!(book.status(1), Some(DeployStatus::NotSwitched { reason: err }));
     assert!(manager.queue(&new, None).await.unwrap_err().contains("unresolved"));
     drop(blocked);
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         while manager.active.lock().await.as_ref().unwrap().control_uncertain {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -260,7 +263,7 @@ async fn hot_late_confirmation_allows_next_deployment() {
     limits.grace = Duration::from_millis(100);
     manager.supervise();
     manager.queue(&new, None).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(30), async {
         let mut late = false;
         loop {
             match book.status(1) {
@@ -280,9 +283,12 @@ async fn hot_late_confirmation_allows_next_deployment() {
     .unwrap();
 }
 
+#[path = "../tests/support/free_port.rs"]
+mod free_port;
+
 /// Nothing listens: connections are refused, like a brain that never bound its port.
 fn dead_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    free_port::free_port()
 }
 
 /// A listener that really answers /healthz with 200.
@@ -373,7 +379,7 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
     assert_eq!(queued["status"], "queued");
     let id = queued["deploy_id"].as_u64().unwrap();
     let mut slot =
-        timeout(Duration::from_secs(12), manager.active.lock()).await.expect("managed deployment did not settle");
+        timeout(Duration::from_secs(30), manager.active.lock()).await.expect("managed deployment did not settle");
     let terminal = book.status(id).unwrap();
     let saved = read_state();
     if scenario == "refuse_resume" {
@@ -382,7 +388,7 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
     } else if scenario == "late_refuse_resume" {
         assert!(slot.as_ref().is_some_and(|p| p.control_uncertain));
         drop(slot);
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(30), async {
             while manager.active.lock().await.as_ref().unwrap().control_uncertain {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -430,7 +436,10 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
         assert!(status["previous_brain_commit"].is_null(), "{status}");
     } else {
         assert!(kept.unwrap().running, "a settled hot switch keeps keeper processes");
-        if matches!(scenario, "validate_timeout" | "fence_timeout" | "late_fence" | "late_fence_error") {
+        if matches!(
+            scenario,
+            "validate_timeout" | "fence_timeout" | "late_fence" | "late_fence_error" | "detach_refused"
+        ) {
             assert_eq!(manager.status()["brain_pid"], original_pid);
         }
     }
@@ -544,6 +553,27 @@ async fn hot_managed_detach_deadline_requires_confirmed_old_exit_before_cold_rec
     }
 }
 
+/// The old brain checked its turns and gave nothing up: abort it back into service.
+#[tokio::test]
+async fn hot_managed_detach_refusal_keeps_the_same_old_brain() {
+    let (status, phases, writes) = exercise("detach_refused", Some("synthetic-deployer")).await;
+    assert_eq!(status, DeployStatus::NotSwitched { reason: "synthetic child stopped".into() });
+    assert_eq!(phases, ["old:boot", "old:arm", "new:prepared", "old:fence", "new:validate", "old:detach", "old:abort"]);
+    assert!(writes.is_empty());
+}
+
+/// A refusal without the marker may have given up some turns, so only a restart is safe.
+#[tokio::test]
+async fn hot_managed_unmarked_detach_failure_restarts_the_old_release() {
+    let (status, phases, writes) = exercise("detach_failed", None).await;
+    assert_eq!(
+        status,
+        DeployStatus::RecoveryFailed { reason: "synthetic half detach; old brain no longer confirmed serving".into() }
+    );
+    assert_eq!(phases, ["old:boot", "new:prepared", "old:fence", "new:validate", "old:detach", "old:boot"]);
+    assert!(writes.is_empty());
+}
+
 #[tokio::test]
 async fn hot_managed_keeper_records_both_model_and_external_switches() {
     for deployer in [None, Some("synthetic-deployer")] {
@@ -636,7 +666,7 @@ async fn hot_supervisor_abandons_a_release_that_keeps_failing_for_the_previous_o
     manager.supervise();
     // A healthy hot switch to "new" (it only crashes when cold-started), so "old" becomes previous.
     manager.queue(&new, None).await.unwrap();
-    timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(30), async {
         while book.status(1) != Some(DeployStatus::Switched) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

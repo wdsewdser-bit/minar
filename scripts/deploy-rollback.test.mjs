@@ -58,7 +58,7 @@ for (const change of ["none", "new migration", "same version, changed checksum"]
         function StopOwned($p){Write-Host "stop:$p"}
         function StartRelease($d,[switch]$AsManaged) { Write-Host "start:$($d.release)"; 'old' }
         function WaitReleaseHealth($p,$d){$p}
-        function Smoke($p,$hash){if ($hash -cne $Previous.commit) {throw 'missing recovery build check'}; Write-Host "smoke:$p"}
+        function Smoke($p,$release){if ($release.commit -cne $Previous.commit) {throw 'missing recovery build check'}; Write-Host "smoke:$p"}
         function InstallCli($p){}; function SaveDeployment($a,$b,$c){}; function PruneDeploymentCopies(){}
         function WriteHistory($result,$reason){Write-Host "history:$result|$reason"}
         $handler=$ast.EndBlock.Statements[-1].CatchClauses[0].Extent.Text

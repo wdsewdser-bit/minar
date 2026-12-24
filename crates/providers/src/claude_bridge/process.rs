@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use harness_types::ProviderError;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::config::*;
@@ -607,11 +607,28 @@ impl Drop for PendingRpc<'_> {
     }
 }
 
+/// Counts the kills in progress, no matter which thread runs them or who waits. `ClaudeBridge::shutdown`
+/// waits for all of them: the service exits right after it, and an unfinished kill leaves the process behind.
+#[derive(Clone, Default)]
+pub(super) struct RunningKills(Arc<watch::Sender<()>>);
+
+impl RunningKills {
+    /// The kill counts as running until the returned value is dropped.
+    pub(super) fn begin(&self) -> watch::Receiver<()> {
+        self.0.subscribe()
+    }
+
+    pub(super) async fn finished(&self) {
+        self.0.closed().await;
+    }
+}
+
 pub(super) struct BridgeProcessClient {
     pub(super) stdin: std::sync::mpsc::Sender<StdinFrame>,
     pub(super) pending_rpcs: Arc<PendingRpcs>,
     pub(super) active_turn_tx: Arc<Mutex<Option<TurnChannel>>>,
     pub(super) kill_fn: Arc<dyn Fn() + Send + Sync>,
+    pub(super) kills: RunningKills,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) req_seq: AtomicU64,
     // A planned detach closes the IPC attachment, never the keeper-owned process.
@@ -620,13 +637,14 @@ pub(super) struct BridgeProcessClient {
 }
 
 impl BridgeProcessClient {
-    pub(super) fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<QuotaCache>>) -> Arc<Self> {
-        Self::start_with_channel(spawned, quota, None, 1)
+    pub(super) fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<QuotaCache>>, kills: RunningKills) -> Arc<Self> {
+        Self::start_with_channel(spawned, quota, kills, None, 1)
     }
 
     pub(super) fn start_with_channel(
         spawned: SpawnedClaudeBridge,
         quota: Arc<Mutex<QuotaCache>>,
+        kills: RunningKills,
         channel: Option<TurnChannel>,
         next_rpc: u64,
     ) -> Arc<Self> {
@@ -639,6 +657,7 @@ impl BridgeProcessClient {
             pending_rpcs: Arc::clone(&pending_rpcs),
             active_turn_tx: Arc::clone(&active_turn_tx),
             kill_fn: spawned.kill,
+            kills,
             closed: Arc::clone(&closed),
             detached: AtomicBool::new(false),
             req_seq: AtomicU64::new(next_rpc),
@@ -836,16 +855,22 @@ impl BridgeProcessClient {
 
     /// Kills the process tree and returns once it is gone, without blocking an async worker.
     pub(super) async fn kill(self: &Arc<Self>) {
-        self.closed.store(true, Ordering::Release);
-        let client = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || client.kill_blocking()).await;
+        let _ = tokio::task::spawn_blocking(self.kill_work()).await;
     }
 
     /// Starts the kill for a caller that cannot wait; a later `kill` still waits until the tree is gone.
     pub(super) fn kill_detached(self: &Arc<Self>) {
+        std::thread::spawn(self.kill_work());
+    }
+
+    fn kill_work(self: &Arc<Self>) -> impl FnOnce() + Send + 'static {
         self.closed.store(true, Ordering::Release);
         let client = Arc::clone(self);
-        std::thread::spawn(move || client.kill_blocking());
+        let running = self.kills.begin();
+        move || {
+            client.kill_blocking();
+            drop(running);
+        }
     }
 
     /// Can take two seconds. Only for threads that may block.
@@ -885,7 +910,11 @@ impl Drop for BridgeProcessClient {
         }
         // The last owner is usually an async task, and its worker must not wait for the tree.
         let kill = Arc::clone(&self.kill_fn);
-        std::thread::spawn(move || kill());
+        let running = self.kills.begin();
+        std::thread::spawn(move || {
+            kill();
+            drop(running);
+        });
     }
 }
 

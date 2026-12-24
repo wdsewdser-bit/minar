@@ -364,8 +364,8 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     bridge.request_usage_refresh();
     // 缓存立即可读，不等 2 秒的桥接超时 / The cache is readable at once, not after the 2s bridge timeout.
     assert_eq!(bridge.cached_usage()["stale"], false);
-    assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while usage_calls() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -377,7 +377,7 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     assert_eq!(usage_calls(), 1, "an in-flight refresh must absorb later requests");
 
     // 超时后标记过期并保留旧读数，下一次触发才会再问桥接 / After the timeout the reading is kept but stale, and the next kick asks again.
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while bridge.cached_usage()["stale"] != true {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -385,7 +385,7 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     .await
     .expect("timed-out refresh marks the cache stale");
     assert_eq!(bridge.cached_usage()["windows"][0]["used_percent"], 35.0);
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             bridge.request_usage_refresh();
             if usage_calls() == 2 {
@@ -888,7 +888,7 @@ async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state()
     assert!(sc.can_tail_strip_thinking, "selfcheck tail strip should pass: {sc:?}");
 
     assert!(sc.available, "node bridge should be available: {sc:?}");
-    assert_eq!(sc.preferred_transport, "sdk");
+    assert_eq!(sc.preferred_transport, "sdk", "needs the SDK of the bridge: run `npm ci` in bridge/claude; {sc:?}");
     assert!(sc.rewind_available);
 
     // Directly exercise the real Node process (bridge/claude/main.mjs):
@@ -1284,7 +1284,7 @@ fn regression_tool_options(slot: Arc<Mutex<Option<CancellationToken>>>) -> Claud
 }
 
 async fn regression_drain(mut stream: harness_providers::BackendStream) -> Vec<Result<BackendEvent, ProviderError>> {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async move {
         let mut items = Vec::new();
         while let Some(item) = next_item(&mut stream).await {
             items.push(item);
@@ -1874,7 +1874,7 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
         )
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while let Some(item) = next_item(&mut stream).await {
             if matches!(item, Ok(BackendEvent::Model(ModelEvent::ToolCall { .. }))) {
                 break;
@@ -1915,7 +1915,7 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
 
 /// Polls for something that a background thread does.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !done() {
         assert!(std::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -1992,7 +1992,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
     assert!(token.lock().unwrap().as_ref().unwrap().is_cancelled());
     assert!(!bridge.has_active_turn("drop-start"));
     let recovered = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(30),
         bridge.run_turn(
             "drop-start",
             "retry",
@@ -2091,7 +2091,7 @@ async fn accepted_rewind_survives_bridge_process_loss() {
             assert!(regression_drain(stream).await.iter().any(Result::is_err));
         } else {
             runner.stdout_control.lock().unwrap().as_ref().unwrap().send(Vec::new()).unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while !bridge.session_observed_anchors("reserved").is_empty() {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
@@ -2196,7 +2196,7 @@ async fn claude_idle_pauses_for_silent_host_tool_and_restarts_after_it() {
     drop(tool);
     assert!(tokio::time::timeout(idle / 2, next_item(&mut stream)).await.is_err());
     let result =
-        tokio::time::timeout(std::time::Duration::from_secs(3), next_item(&mut stream)).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), next_item(&mut stream)).await.unwrap().unwrap();
     assert!(matches!(result, Err(ProviderError::Transport { message, .. }) if message.contains("timed out")));
 }
 

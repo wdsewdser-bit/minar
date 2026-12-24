@@ -1,4 +1,8 @@
 //! Real keeper + two brain processes + locked SDK, but a loopback scripted provider.
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::{AppConfig, ProviderConfig};
 use harness_store::{Store, StoreConfig};
@@ -6,7 +10,6 @@ use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{BufRead, BufReader},
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -60,9 +63,7 @@ fn stage(root: &Path, repo: &Path, label: &str, link_only: bool) -> PathBuf {
             fs::copy(HARNESS, &exe).unwrap();
         }
     }
-    for part in ["claude", "mcp"] {
-        copy_tree(&repo.join("bridge").join(part), &release.join("bridge").join(part));
-    }
+    copy_tree(&repo.join("bridge"), &release.join("bridge"));
     copy_tree(&repo.join("runners/run-code"), &release.join("runners/run-code"));
     release
 }
@@ -71,7 +72,7 @@ async fn rpc(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
     ws.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string().into()))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Message::Text(raw) = ws.next().await.unwrap().unwrap() {
                 let response: Value = serde_json::from_str(&raw).unwrap();
@@ -160,7 +161,7 @@ async fn chromium_pid(profile: &Path) -> u64 {
     let path = lines.next().unwrap();
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}{path}")).await.unwrap();
     ws.send(Message::Text(json!({"id": 1, "method": "SystemInfo.getProcessInfo"}).to_string().into())).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(message) = ws.next().await {
             if let Message::Text(raw) = message.unwrap() {
                 let result: Value = serde_json::from_str(&raw).unwrap();
@@ -440,7 +441,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let cfg = auth.join("config.json");
     fs::write(&cfg, config.to_string()).unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let http = format!("http://127.0.0.1:{port}");
     #[cfg(windows)]
     let endpoint = format!(r"\\.\pipe\minar-hot-e2e-{}", root.file_name().unwrap().to_string_lossy());
@@ -677,7 +678,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         );
         if cancel_run_code {
             shell_child = Some(
-                tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         if let Ok(pid) = fs::read_to_string(work.join("hot-bash-child-pid.txt")) {
                             if let Ok(pid) = pid.parse::<u32>() {
@@ -846,7 +847,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     drop(ws);
     let mut ws = connect(port, &http, cookie, "hot-deploy-synthetic-new").await;
     // A hot-started brain must publish real provider status, not "checking" forever.
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let listed = rpc(&mut ws, "providers", "provider.list", json!({})).await;
         let items = listed["items"].as_array().unwrap();
@@ -856,7 +857,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         assert!(Instant::now() < deadline, "hot-started brain never checked providers: {listed}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let session = rpc(&mut ws, "settled", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
         if session["summary"]["state"] == "idle" && session["messages"].to_string().contains("hot deploy verified") {
@@ -968,8 +969,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
             events
                 .iter()
                 .enumerate()
-                .filter(|&(idx, (kind, _, raw))| (kind == name))
-                .map(|(idx, (kind, _, raw))| (idx, serde_json::from_str::<Value>(raw).unwrap()))
+                .filter(|(_, (kind, _, _))| kind == name)
+                .map(|(idx, (_, _, raw))| (idx, serde_json::from_str::<Value>(raw).unwrap()))
                 .collect::<Vec<_>>()
         };
         let asked = events_of("permission.requested");

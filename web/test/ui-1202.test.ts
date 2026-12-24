@@ -1,37 +1,25 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import test, { after } from "node:test";
-import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
-import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
-import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
-import {
-  callInBackground,
-  callRunEnded,
-  getSessionTimelineProjection,
-  layoutTurnEvents,
-  orderMessagesByRun,
-  runIdsByUserTurn,
-  turnFlow,
-} from "../src/turnCore.ts";
+import test from "node:test";
+import { idleBackgroundNote, runActivity } from "../src/features/runs/runStatus.ts";
+import { mergeSubagentItems } from "../src/features/subagents/subagentPoll.ts";
+import { splitSubagents } from "../src/features/subagents/subagents.ts";
+import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { callInBackground, callRunEnded, turnFlow } from "../src/features/timeline/turnFlow.ts";
+import { cacheKeepaliveText } from "../src/features/usage/cacheKeepalive.ts";
+import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/features/usage/usage.ts";
+import { formatElapsed } from "../src/lib/format/time.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
-import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
-import { flatSource } from "./source.ts";
-import { createServer } from "./viteServer.ts";
+import { htmlOf } from "./helpers/html.ts";
+import { ssrServer } from "./helpers/viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
-const { SubagentButtons } = await vite.ssrLoadModule("/src/SubagentButton.tsx");
-const { Thinking } = await vite.ssrLoadModule("/src/Thinking.tsx");
+const { load } = await ssrServer();
+const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+const { SubagentButtons } = await load("/src/features/subagents/SubagentButton.tsx");
+const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
 
 let n = 0;
 const ev = (type: string, data: Record<string, unknown>, run_id?: string, at = 1000 + n): DurableEvent => {
@@ -48,7 +36,6 @@ const ev = (type: string, data: Record<string, unknown>, run_id?: string, at = 1
     ...(run_id ? { run_id } : {}),
   } as DurableEvent;
 };
-const strip = (html: string) => html.replace(/<!--[^>]*-->/g, "");
 
 test("run activity reads tool events without run_id after run.started", () => {
   n = 0;
@@ -93,21 +80,13 @@ test("subagent badge and list share one source", () => {
   const g = splitSubagents(items);
   assert.equal(g.running.length, 2);
   assert.equal(g.finished.length, 2);
-  const mobile = (running: number) => strip(renderToString(() => SubagentButtons({ running, total: 22, onOpen() {} })));
+  const mobile = (running: number) => htmlOf(() => SubagentButtons({ running, total: 22, onOpen() {} }));
   const html = mobile(9);
   const btn = html.slice(html.indexOf("subagent-mobile-btn"));
   assert.match(btn, /class="subagent-pill">9</);
   assert.doesNotMatch(btn.slice(0, btn.indexOf("</button>")), />子代理</, "mobile button shows icon + badge only");
   assert.match(html, /aria-label="子代理：9 个运行中，共 22 个"/);
   assert.doesNotMatch(mobile(0), /subagent-pill/);
-});
-
-test("narrow layout: the mobile subagent button stays one row", () => {
-  const css = flatSource("styles.css");
-  const media = css.slice(css.indexOf(".mobile-only { display: inline-grid !important; }"));
-  assert.match(media.slice(0, 2000), /\.subagent-mobile-btn\.mobile-only \{ display: inline-flex !important; \}/);
-  assert.match(css, /\.subagent-mobile-btn \{[^}]*white-space: nowrap;[^}]*\}/);
-  assert.match(css, /\.subagent-pill \{[^}]*height: 16px;/);
 });
 
 test("keepalive panel explains running turns and missing baselines", () => {
@@ -151,7 +130,7 @@ test("running turn keeps the newest reasoning outside the tool group", () => {
     ["group", "reasoning"],
   );
   assert.equal((live[1] as { text: string }).text, "newest");
-  const html = strip(renderToString(() => Thinking({ reasoning: "新的思考内容", live: true })));
+  const html = htmlOf(() => Thinking({ reasoning: "新的思考内容", live: true }));
   assert.doesNotMatch(html, / 字</); // 进行中没有真实 token 时不显示字数 / No char count while running
 });
 
@@ -167,22 +146,20 @@ test("a reported blocker is an inline status, not a send error", () => {
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
   assert.equal(session.activeRunId, null);
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /class="inline-note" role="status">需要人工介入：缺少签名密钥；已检查环境。/);
   assert.equal(html.match(/需要人工介入/g)?.length, 1);
@@ -210,22 +187,20 @@ test("safety-block retries and a model-confirmed block are inline timeline notes
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /回复被安全分类器拦截，正在自动重试（第 1 次）/);
   assert.match(html, /回复被安全分类器拦截，正在自动重试（第 2 次）/);
@@ -249,22 +224,20 @@ test("exhausted safety retries show the stop notice", () => {
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /连续被拦截 4 次，已停止自动重试/);
   assert.doesNotMatch(html, /Blocked 4 times/);
@@ -289,27 +262,27 @@ test("late-finalized message of the previous run stays above the next turn", () 
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
-  const order = orderMessagesByRun(session.messages, session.events, runIdsByUserTurn(session.events)).map(
-    (m) => m.message_id,
-  );
+  const order = orderMessagesByRun(
+    session.messages,
+    session.events,
+    getSessionTimelineProjection(session.events).runIdsByUserTurn,
+  ).map((m) => m.message_id);
   assert.ok(order.indexOf("a26") < order.indexOf("u27"), order.join(","));
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session: { ...session, activeRunId: "r27" },
-        live: [],
-        noProvider: false,
-        waiting: { seconds: 1705, phase: null, activity: "思考中", lastOutputSeconds: 3 },
-        idleNote: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session: { ...session, activeRunId: "r27" },
+      live: [],
+      noProvider: false,
+      waiting: { seconds: 1705, phase: null, activity: "思考中", lastOutputSeconds: 3 },
+      idleNote: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   const a26 = html.indexOf('data-message-id="a26"');
   const u27 = html.indexOf('data-message-id="u27"');
@@ -333,7 +306,9 @@ test("late user row of an earlier run (input outside the window) also moves up",
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const s = state.sessions.s;
   assert.deepEqual(
-    orderMessagesByRun(s.messages, s.events, runIdsByUserTurn(s.events)).map((m) => m.message_id),
+    orderMessagesByRun(s.messages, s.events, getSessionTimelineProjection(s.events).runIdsByUserTurn).map(
+      (m) => m.message_id,
+    ),
     ["u26", "a26", "u27"],
   );
 });
@@ -356,22 +331,20 @@ test("run-33 replay renders live reasoning after a tool that followed a queued i
   });
   const session = state.sessions.session;
   assert.equal(session.activeRunId, "run-33");
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: { seconds: 632, phase: null, lastOutputSeconds: 3 },
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: { seconds: 632, phase: null, lastOutputSeconds: 3 },
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   const first = html.indexOf("first tool</span>");
   const queued = html.indexOf('data-message-id="queued"');
@@ -402,7 +375,7 @@ test("mid-run inputs only split display, preserving tool lifecycles and adjacent
     ev("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
     ev("message.part", { message_id: "m", kind: "reasoning", text: "继续分析" }, "r1"),
   ];
-  const layout = layoutTurnEvents([...events].reverse(), "r1");
+  const layout = getSessionTimelineProjection([...events].reverse());
   assert.deepEqual([...layout.byOwner.keys()], ["u1"]);
   assert.deepEqual(layout.byAnchor.get("u1"), [events[2], events[3], events[5], events[6]]);
   assert.deepEqual(layout.byAnchor.get("u2"), events.slice(7));
@@ -412,7 +385,7 @@ test("mid-run inputs only split display, preserving tool lifecycles and adjacent
     text: "正文",
     messageId: "m",
   });
-  assert.equal(layout.runningAnchor, "u2");
+  assert.equal(layout.runningAnchorByRun.get("r1"), "u2");
 });
 
 test("a notification queued before run.started does not take the run's tools, which carry no run_id", () => {
@@ -430,10 +403,10 @@ test("a notification queued before run.started does not take the run's tools, wh
     ev("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
     ev("message.part", { message_id: "m", kind: "reasoning", text: "正在想下一步" }, "r1"),
   ];
-  const layout = layoutTurnEvents(events, "r1");
+  const layout = getSessionTimelineProjection(events);
   assert.deepEqual([...layout.byAnchor.keys()], ["u1"]);
   assert.deepEqual(layout.byAnchor.get("u1"), events.slice(4));
-  assert.equal(layout.runningAnchor, "u1");
+  assert.equal(layout.runningAnchorByRun.get("r1"), "u1");
   const flow = turnFlow(layout.byAnchor.get("u1")!, { liveTail: true });
   assert.deepEqual(
     flow.map((s) => s.kind),
@@ -457,23 +430,21 @@ test("idle session keeps server-reported background children running", () => {
 });
 
 test("idle main session with background children shows a status line", () => {
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session: null,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        idleNote: "空闲 · 9 个子代理在后台运行",
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session: null,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      idleNote: "空闲 · 9 个子代理在后台运行",
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /空闲 · 9 个子代理在后台运行/);
 });
@@ -481,23 +452,21 @@ test("idle main session with background children shows a status line", () => {
 const renderSession = (events: DurableEvent[], activeRunId: string | null) => {
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
-  return strip(
-    renderToString(() =>
-      MessageList({
-        session: { ...state.sessions.s, activeRunId },
-        live: [],
-        noProvider: false,
-        waiting: null,
-        idleNote: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  return htmlOf(() =>
+    MessageList({
+      session: { ...state.sessions.s, activeRunId },
+      live: [],
+      noProvider: false,
+      waiting: null,
+      idleNote: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
 };
 
@@ -615,7 +584,7 @@ test("a tool handed to the background by a steer shows as running in the backgro
   // 结果在下一回合进行中才到：仍记在原来那次调用上，下一回合结束后也不会变回“已中断”。
   // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted once that run ends.
   const toolStates = (owner: string, list: DurableEvent[]) =>
-    (layoutTurnEvents(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+    (getSessionTimelineProjection(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", done), 2);
   assert.equal(toolStates("u2", done), 0);
   assert.equal(getSessionTimelineProjection(done).callRuns.get("long"), "r1");
@@ -640,7 +609,7 @@ test("an older handoff whose job event has no call id still gets its result on t
     ev("run.finished", { status: "succeeded" }, "r2"),
   ];
   const toolStates = (owner: string, list: DurableEvent[]) =>
-    (layoutTurnEvents(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+    (getSessionTimelineProjection(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", events), 2);
   assert.equal(toolStates("u2", events), 0);
   assert.doesNotMatch(renderSession(events, null), /已中断/);

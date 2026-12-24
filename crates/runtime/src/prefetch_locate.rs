@@ -8,7 +8,7 @@
 //! 3. 单文件合计不超过 MAX_FILE_LINES，全部文件合计不超过 MAX_TOTAL_LINES，切片数不超过 MAX_LOCATE_SLICES。
 //! 4. 完全没命中时才回退到文件开头：小文件取全文，大文件只取开头 FALLBACK_HEAD_LINES 行。
 
-use crate::prefetch::SliceCoordinate;
+use crate::prefetch::{SliceCoordinate, MAX_FILE_BYTES};
 use std::path::Path;
 
 /// 命中行前后各取的窗口半径 / Window radius around each matched line.
@@ -26,7 +26,6 @@ pub const FALLBACK_HEAD_LINES: usize = 80;
 /// 提取词条上限 / Maximum extracted search terms.
 pub const MAX_TERMS: usize = 24;
 const MAX_TERM_CHARS: usize = 64;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// 预算不足该行数时不再截断出新窗口 / Stop when the remaining budget is smaller than this.
 const MIN_TRUNCATED_WINDOW: usize = 12;
 const MAX_REASON_CHARS: usize = 120;
@@ -57,21 +56,6 @@ pub fn terms(user_text: &str, ledger_and_notes: &str) -> Vec<LocateTerm> {
         }
     }
     out
-}
-
-/// 纯函数：对单个文件内容定位行段（不含跨文件预算）。
-/// Pure function: locate windows inside one file's text without cross-file budgets.
-pub fn locate_file(path: &str, content: &str, terms: &[LocateTerm]) -> Vec<SliceCoordinate> {
-    let lines: Vec<&str> = content.lines().collect();
-    windows(&lines, terms, true)
-        .into_iter()
-        .map(|w| SliceCoordinate {
-            path: path.to_owned(),
-            start_line: w.start as u32,
-            end_line: w.end as u32,
-            reason: w.reason,
-        })
-        .collect()
 }
 
 /// 在候选文件里定位行段，返回坐标与诊断；读取失败的文件被跳过并记录诊断。

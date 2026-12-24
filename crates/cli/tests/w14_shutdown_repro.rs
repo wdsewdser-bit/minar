@@ -7,10 +7,14 @@
 
 #![cfg(windows)]
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -92,7 +96,7 @@ async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> Val
     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
     ws.send(Message::Text(frame.into())).await.unwrap();
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .expect("rpc_call timeout")
             .expect("ws closed")
@@ -183,7 +187,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     }
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let log_path = root.join("serve.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut serve = harness_process::command(env!("CARGO_BIN_EXE_harness"))
@@ -333,7 +337,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     let _ = serve.wait();
     println!("[REPRO] serve exited");
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let alive: Vec<u32> = tracked.iter().map(|(pid, _)| *pid).filter(|pid| is_alive(*pid)).collect();
         if alive.is_empty() {

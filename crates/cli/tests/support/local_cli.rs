@@ -22,7 +22,7 @@ impl Drop for AutoHome {
             {
                 let _ = harness_process::command("kill").args(["-TERM", pid]).output();
             }
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while TcpStream::connect(("127.0.0.1", self.port)).is_ok() && Instant::now() < deadline
             {
                 thread::sleep(Duration::from_millis(20));
@@ -71,11 +71,7 @@ impl AutoHome {
 #[test]
 fn zero_configuration_local_login_and_detached_autostart() {
     let mock = Provider::start();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     assert_ne!(port, 8787);
     let home = AutoHome {
         dir: tempfile::tempdir().unwrap(),
@@ -179,11 +175,7 @@ fn zero_configuration_local_login_and_detached_autostart() {
     drop(auth);
     drop(store);
     // A fresh run (not just chat) must bootstrap with no service or token too.
-    let second_port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let second_port = free_port();
     assert_ne!(second_port, 8787);
     let second = AutoHome {
         dir: tempfile::tempdir().unwrap(),

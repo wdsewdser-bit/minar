@@ -187,16 +187,23 @@ impl ProviderRegistry {
         configured: &[String],
         discovered: &[String],
     ) -> Vec<String> {
-        // Configured and already-used models survive incomplete discovery for every provider.
-        let discovery_off = self.catalog.discovery_off.lock().unwrap().contains(id);
-        let mut ids: std::collections::BTreeSet<String> = configured.iter().chain(discovered).cloned().collect();
-        if let Some(store) = self.store().filter(|_| !discovery_off) {
-            if let Ok(saved)=store.read_with(|c|{
-                let mut q=c.prepare("SELECT model_id FROM session WHERE backend_id=?1 UNION SELECT substr(json_extract(settings_json,'$.explicit_model'),length(?1)+2) FROM session WHERE substr(json_extract(settings_json,'$.explicit_model'),1,length(?1)+1)=?1||'/' UNION SELECT primary_model_id FROM tier_binding WHERE primary_provider_id=?1 UNION SELECT fallback_model_id FROM tier_binding WHERE fallback_provider_id=?1")?;
-                let rows=q.query_map([id],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;Ok(rows)
-            }) {ids.extend(saved.into_iter().filter(|s|!s.is_empty() && !foreign_saved_model(kind,s)));}
-        }
+        let mut ids = self.runtime_models(id, kind, configured, self.saved_models().of(id));
+        ids.extend(discovered.iter().cloned());
         ids.into_iter().collect()
+    }
+    /// Configured and already-used models survive incomplete discovery for every provider.
+    pub(crate) fn runtime_models<'a>(
+        &self,
+        id: &str,
+        kind: &str,
+        configured: &[String],
+        saved: impl Iterator<Item = &'a str>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut ids: std::collections::BTreeSet<String> = configured.iter().cloned().collect();
+        if !self.catalog.discovery_off.lock().unwrap().contains(id) {
+            ids.extend(saved.filter(|s| !s.is_empty() && !foreign_saved_model(kind, s)).map(str::to_owned));
+        }
+        ids
     }
 
     #[cfg(test)]
@@ -894,7 +901,7 @@ mod tests {
             let registry = registry.clone();
             async move { registry.recheck_provider("example").await }
         });
-        tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), started.notified()).await.unwrap();
         spec.base_url = urls[1].clone();
         spec.kind = "anthropic".into();
         let saved = registry.provider_save(&device, json!({"provider":spec})).await.unwrap();

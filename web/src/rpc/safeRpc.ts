@@ -1,0 +1,22 @@
+import { RpcError, rpcErrorText } from "./codec.ts";
+
+export function createSafeRpc(dispatch: (action: { type: "notice.push"; message: string }) => void) {
+  async function safeRpc<T>(fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
+    try {
+      const value = await fn();
+      return { ok: true, value };
+    } catch (err) {
+      if (err instanceof RpcError && err.isCapabilityUnsupported) {
+        return { ok: false };
+      }
+      dispatch({
+        type: "notice.push",
+        message: rpcErrorText(err),
+      });
+      return { ok: false };
+    }
+  }
+  return safeRpc;
+}
+
+export type SafeRpc = ReturnType<typeof createSafeRpc>;
