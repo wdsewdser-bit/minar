@@ -320,7 +320,7 @@ export interface MessageListProps {
   onFork?: (msg: TimelineMessage) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
-  onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
+  onLoadReasoning?: (msg: TimelineMessage) => Promise<{ ok: boolean }>;
   onShowReceipt?: (sessionId: string, runId: string) => void;
   onSkipPrefetch: (sessionId: string, callId: string) => Promise<unknown>;
   onCancelInput?: (sessionId: string, inputId: string) => Promise<InputWithdrawal>;
@@ -1553,7 +1553,7 @@ function MessageItem(props: {
   onFork?: (msg: TimelineMessage) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
-  onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
+  onLoadReasoning?: (msg: TimelineMessage) => Promise<{ ok: boolean }>;
   onFeedback: (text: string) => void;
 }) {
   const m = () => props.msg;

@@ -1,23 +1,12 @@
 import assert from "node:assert/strict";
-import { after, type TestContext, test } from "node:test";
-import { findAll, mountable, mountWith, textOf } from "./mountNodes.ts";
-import { createServer } from "./viteServer.ts";
+import { type TestContext, test } from "node:test";
+import { findAll, mountServer, mountWith, textOf } from "./mountNodes.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: mountable(),
-  resolve: { conditions: ["browser"] },
-  ssr: { resolve: { conditions: ["browser"], externalConditions: ["browser"] }, noExternal: ["solid-js"] },
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { createRoot } = await vite.ssrLoadModule("solid-js");
-const { createPoll } = await vite.ssrLoadModule("/src/poll.ts");
-const { ChatGptLogin } = await vite.ssrLoadModule("/src/ChatGptLogin.tsx");
-const { useAuth } = await vite.ssrLoadModule("/src/hooks/useAuth.ts");
-const nodes = await vite.ssrLoadModule("virtual:nodes");
+const { load, nodes } = await mountServer();
+const { createRoot } = await load("solid-js");
+const { createPoll } = await load("/src/poll.ts");
+const { ChatGptLogin } = await load("/src/ChatGptLogin.tsx");
+const { useAuth } = await load("/src/hooks/useAuth.ts");
 
 /** A visible tab whose timers the test moves by hand. */
 function page(t: TestContext) {

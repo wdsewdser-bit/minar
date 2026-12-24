@@ -1,5 +1,7 @@
+import { after } from "node:test";
 import type { Plugin } from "vite";
 import solid from "vite-plugin-solid";
+import { createServer } from "./viteServer.ts";
 
 export type MountedNode = {
   tag: string;
@@ -39,6 +41,22 @@ export const mountable = (): Plugin[] => [
   },
   solid({ ssr: false, solid: { generate: "universal", moduleName: "virtual:nodes" } }) as Plugin,
 ];
+
+/** Loads source files for `mountWith`: Solid's browser build, and components that render onto plain nodes. */
+export async function mountServer() {
+  const vite = await createServer({
+    configFile: false,
+    plugins: mountable(),
+    resolve: { conditions: ["browser"] },
+    ssr: { resolve: { conditions: ["browser"], externalConditions: ["browser"] }, noExternal: ["solid-js"] },
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    appType: "custom",
+  });
+  after(() => vite.close());
+  const load = (path: string) => vite.ssrLoadModule(path);
+  return { vite, load, nodes: await load("virtual:nodes") };
+}
 
 /** Mounts a component with the renderer loaded from "virtual:nodes" by the same server. */
 export function mountWith(nodes: any, component: unknown, props: object) {

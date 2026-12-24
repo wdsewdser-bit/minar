@@ -1,47 +1,35 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { findAll, mountable, mountWith, textOf } from "./mountNodes.ts";
+import { findAll, mountServer, mountWith, textOf } from "./mountNodes.ts";
 import { cssRule, flatSource } from "./source.ts";
-import { createServer } from "./viteServer.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
-const vite = await createServer({
-  configFile: false,
-  plugins: mountable(),
-  resolve: { conditions: ["browser"] },
-  ssr: { resolve: { conditions: ["browser"], externalConditions: ["browser"] }, noExternal: ["solid-js"] },
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const solidReactive = await vite.ssrLoadModule("solid-js");
-const { unwrap } = await vite.ssrLoadModule("solid-js/store");
-const { createAppStore, createLogMemo } = await vite.ssrLoadModule("/src/state.tsx");
-const { createSafeRpc } = await vite.ssrLoadModule("/src/appRpc.ts");
-const { useSubagentSync } = await vite.ssrLoadModule("/src/hooks/useSubagentSync.ts");
-const { useSessionCrud } = await vite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
-const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await vite.ssrLoadModule("/src/hooks/useComposerSubmit.ts");
-const { createInspectorData } = await vite.ssrLoadModule("/src/appInspectorData.ts");
-const { Markdown } = await vite.ssrLoadModule("/src/Markdown.tsx");
-const { ApprovalCards } = await vite.ssrLoadModule("/src/Composer.tsx");
-const { WorkbenchInspector } = await vite.ssrLoadModule("/src/WorkbenchInspector.tsx");
-const { FeaturesSection } = await vite.ssrLoadModule("/src/settings/FeaturesSection.tsx");
-const { AutomationsSection } = await vite.ssrLoadModule("/src/settings/AutomationsSection.tsx");
-const { CommandPalette } = await vite.ssrLoadModule("/src/CommandPalette.tsx");
-const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
-const { ChatImageThumbs, sessionImages } = await vite.ssrLoadModule("/src/ChatImagePreview.tsx");
-const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
-const nodes = await vite.ssrLoadModule("virtual:nodes");
-const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } =
-  await vite.ssrLoadModule("/src/rpcCore.ts");
+const { vite, load, nodes } = await mountServer();
+const solidReactive = await load("solid-js");
+const { unwrap } = await load("solid-js/store");
+const { createAppStore, createLogMemo } = await load("/src/state.tsx");
+const { createSafeRpc } = await load("/src/appRpc.ts");
+const { useSubagentSync } = await load("/src/hooks/useSubagentSync.ts");
+const { useSessionCrud } = await load("/src/hooks/useSessionCrud.ts");
+const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/hooks/useComposerSubmit.ts");
+const { createInspectorData } = await load("/src/appInspectorData.ts");
+const { Markdown } = await load("/src/Markdown.tsx");
+const { ApprovalCards } = await load("/src/Composer.tsx");
+const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { FeaturesSection } = await load("/src/settings/FeaturesSection.tsx");
+const { AutomationsSection } = await load("/src/settings/AutomationsSection.tsx");
+const { CommandPalette } = await load("/src/CommandPalette.tsx");
+const { SessionPanel } = await load("/src/Sidebar.tsx");
+const { ChatImageThumbs, sessionImages } = await load("/src/ChatImagePreview.tsx");
+const { MessageList } = await load("/src/Messages.tsx");
+const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpcCore.ts");
 
 /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
 const inRoot = (run: () => Promise<void>) =>
@@ -1179,7 +1167,7 @@ test("C20. the first download leaves the settings page out", async () => {
 });
 
 test("C20. a page fetched on first use says it is loading, explains a failure, retries, and opens at once afterwards", async () => {
-  const { LazyPage, createLazyPage } = await vite.ssrLoadModule("/src/LazyPage.tsx");
+  const { LazyPage, createLazyPage } = await load("/src/LazyPage.tsx");
   const fetches: Array<{ arrive: (module: { body: string }) => void; fail: (reason: Error) => void }> = [];
   const page = createLazyPage(
     () =>

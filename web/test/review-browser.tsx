@@ -436,8 +436,9 @@ render(
           reasoning="preview"
           deferred
           foldId="review-think"
-          onLoadFull={() => {
+          onLoadFull={async () => {
             probe.reasoning++;
+            return { ok: true };
           }}
         />
       </Show>
