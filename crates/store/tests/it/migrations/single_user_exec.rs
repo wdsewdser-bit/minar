@@ -1,7 +1,7 @@
 use harness_store::{apply_migrations, apply_migrations_with, MIGRATIONS};
 use rusqlite::Connection;
 #[test]
-fn r2_old_device_exec_migration_is_idempotent_and_skips_revoked() {
+fn old_devices_get_exec_once_and_revoked_ones_never() {
     let mut c = Connection::open_in_memory().unwrap();
     apply_migrations_with(&mut c, &MIGRATIONS[..2]).unwrap();
     for (id, scopes, revoked) in [
