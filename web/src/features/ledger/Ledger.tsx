@@ -3,9 +3,9 @@ import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/ui.tsx";
 import { isFoldOpen, setFoldOpen } from "../../lib/foldState.ts";
-import { ledgerStatusLabel, towerDigest } from "../../lib/uiCore.ts";
 import type { PinnedItem, SessionView } from "../../types.ts";
 import { citations, type EvidenceView, evidenceViewer, type ReadEvidence } from "./ledgerEvidence.ts";
+import { ledgerStatusLabel, towerDigest } from "./ledgerGroups.ts";
 import {
   buildLedgerModel,
   isClosedStatus,

@@ -1,9 +1,9 @@
 import { createMemo, createSelector, createSignal, For, Show } from "solid-js";
 import { Choices } from "../../components/Choices.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
+import { listHighlight } from "../../components/listHighlight.ts";
 import { Icon, Popover, Select, type SelectOption } from "../../components/ui.tsx";
 import { zhReason } from "../../lib/text.ts";
-import { listHighlight } from "../../lib/uiCore.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingInfo, TierBindingTarget } from "../../types.ts";
 import {
   autoThinkingReason,

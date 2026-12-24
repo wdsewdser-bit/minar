@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatToolDisplay, formatToolOutput, toolVerb } from "../../src/features/timeline/toolOutput.ts";
+import { formatToolDisplay, formatToolOutput } from "../../src/features/timeline/toolOutput.ts";
+import { toolVerb } from "../../src/lib/toolNames.ts";
 
 test("read 结果只显示带行号正文", () => {
   const raw = JSON.stringify({

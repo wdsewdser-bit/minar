@@ -6,7 +6,7 @@ import { button, click, findAll, mountServer, mountWith, stubPage, textOf } from
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
 const { SubagentDetail, SubagentList } = await load("/src/features/subagents/SubagentPanel.tsx");
-const { applyChildMessageContent } = await load("/src/features/subagents/subagents.ts");
+const { applyChildMessageContent } = await load("/src/features/subagents/childView.ts");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 

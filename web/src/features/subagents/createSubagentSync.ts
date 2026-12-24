@@ -6,15 +6,11 @@ import { type HarnessRpcClient, RpcError } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { AppState, DurableEvent, SessionView, SubagentItem, TeamBoard } from "../../types.ts";
 import type { SubagentLiveInfo } from "../timeline/ToolActivity.tsx";
+import { buildChildSessionView } from "./childView.ts";
 import { createChildSession } from "./createChildSession.ts";
 import type { ListMemory } from "./SubagentPanel.tsx";
-import {
-  buildChildSessionView,
-  mergeSubagentItems,
-  SubagentRefreshGate,
-  splitSubagents,
-  subagentPanelPoll,
-} from "./subagents.ts";
+import { mergeSubagentItems, SubagentRefreshGate, subagentPanelPoll } from "./subagentPoll.ts";
+import { splitSubagents } from "./subagents.ts";
 
 function sameSubagentItems(a: readonly SubagentItem[], b: readonly SubagentItem[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i] || JSON.stringify(item) === JSON.stringify(b[i]));

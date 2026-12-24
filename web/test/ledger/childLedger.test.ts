@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildChildSessionView } from "../../src/features/subagents/subagents.ts";
-import { groupLedger, ledgerStatusLabel, parseLedgerEntry } from "../../src/lib/uiCore.ts";
+import { groupLedger, ledgerStatusLabel, parseLedgerEntry } from "../../src/features/ledger/ledgerGroups.ts";
+import { buildChildSessionView } from "../../src/features/subagents/childView.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 const event = (seq: string, type: string, data: DurableEvent["data"]): DurableEvent => ({

@@ -1,8 +1,8 @@
 import { createMemo, For, Show } from "solid-js";
 import { formatTokens } from "../../lib/format/tokens.ts";
-import type { ContextUsage, SessionView, TurnUsageSummary } from "../../types.ts";
+import type { CacheKeepaliveStatus, ContextUsage, SessionView, TurnUsageSummary } from "../../types.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "../timeline/turns.ts";
-import { type CacheKeepaliveStatus, cacheKeepaliveText } from "../usage/cacheKeepalive.ts";
+import { cacheKeepaliveText } from "../usage/cacheKeepalive.ts";
 import type { SystemHealthInfo } from "../usage/systemHealth.ts";
 import type { PromptCacheState } from "../usage/usage.ts";
 

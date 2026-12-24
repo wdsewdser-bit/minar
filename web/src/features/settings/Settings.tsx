@@ -75,9 +75,9 @@ import { PresetsSection } from "./sections/PresetsSection.tsx";
 import { ProvidersSettingsSection } from "./sections/ProvidersSection.tsx";
 import { createFieldDrafts } from "./settingsDraft.ts";
 import { SETTINGS_SECTIONS, type SettingsSection, searchSettings } from "./settingsIndex.ts";
-import type { ProviderSave } from "./settingsSave.ts";
 import {
   featureSaveRequest,
+  type ProviderSave,
   runSaveItems,
   type SaveItem,
   type SaveResult,

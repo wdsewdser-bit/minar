@@ -1,12 +1,5 @@
 import { batch, createEffect, createMemo, createSignal } from "solid-js";
 import { ARCHIVED_SEND_HINT, explainError } from "../../lib/errors.ts";
-import {
-  acquireSendSlot,
-  isSendSlotActive,
-  reconcilePendingSends,
-  releaseSendSlot,
-  type SessionRevisions,
-} from "../../lib/interactionCore.ts";
 import { omitKey } from "../../lib/record.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import {
@@ -19,6 +12,7 @@ import {
   sendComposerDraft,
 } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
+import type { SessionRevisions } from "../../state/revisions.ts";
 import type { StateAction } from "../../state/store.ts";
 import type {
   AppState,
@@ -35,6 +29,7 @@ import type { SentMark } from "../runs/runStatus.ts";
 import { CONTINUE_TEXT } from "../runs/truncation.ts";
 import type { ComposerDrafts, SubmittedDraft } from "./composerDrafts.ts";
 import type { FirstSession } from "./firstSession.ts";
+import { acquireSendSlot, isSendSlotActive, reconcilePendingSends, releaseSendSlot } from "./pendingSends.ts";
 
 export type PendingSend = {
   draft: SubmittedDraft;

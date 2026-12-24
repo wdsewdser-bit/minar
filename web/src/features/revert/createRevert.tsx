@@ -1,13 +1,13 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { Dialog } from "../../components/ui.tsx";
 import { explainError } from "../../lib/errors.ts";
-import { revertOutcome, undoableRevert } from "../../lib/interactionCore.ts";
 import { compareSeq } from "../../lib/seq.ts";
 import { type HarnessRpcClient, RpcError } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { StateAction } from "../../state/reducer.ts";
 import type { AppState, DurableEvent, RevertMode, SessionView } from "../../types.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
+import { revertOutcome, undoableRevert } from "./revertFlow.ts";
 import { type ReviewedRevert, readRevertPreview, revertReviewedParams } from "./revertPreview.ts";
 
 export function createRevert({

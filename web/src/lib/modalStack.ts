@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
+import { trapFocusTarget } from "./focusTrap.ts";
 import { createModalHistory } from "./modalHistory.ts";
-import { trapFocusTarget } from "./uiCore.ts";
 import { randomUuid } from "./uuid.ts";
 
 // Listen from startup, even if no new modal is opened after reload.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { permissionReplyFeedback, SessionRevisions } from "../../src/lib/interactionCore.ts";
+import { permissionReplyFeedback } from "../../src/features/approvals/approvals.ts";
+import { SessionRevisions } from "../../src/state/revisions.ts";
 
 test("accepted setting revision precedes subscription replay without a false CAS conflict", () => {
   const r = new SessionRevisions();

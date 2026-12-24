@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { towerDigest } from "../src/features/ledger/ledgerGroups.ts";
+import { activityGroup, filterSessions } from "../src/features/sessions/sessionFilter.ts";
 import {
   applyPreset,
   detectPreset,
@@ -18,9 +20,9 @@ import {
   usePastedKey,
   validateProviderDraft,
 } from "../src/features/settings/settingsSave.ts";
+import { worstQuotaPercent } from "../src/features/usage/usage.ts";
 import { resolveTheme } from "../src/lib/prefs.ts";
 import { zhOnly } from "../src/lib/text.ts";
-import { activityGroup, filterSessions, towerDigest, worstQuotaPercent } from "../src/lib/uiCore.ts";
 import { createEmptySession, createInitialState, reduceState } from "../src/state/reducer.ts";
 
 test("save bar runs every dirty section independently and never reports partial success as saved", async () => {

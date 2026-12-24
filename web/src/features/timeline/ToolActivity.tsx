@@ -7,11 +7,12 @@ import { Icon } from "../../components/ui.tsx";
 import { isFoldOpen } from "../../lib/foldState.ts";
 import { formatDuration, formatElapsed } from "../../lib/format/time.ts";
 import { stateLabel } from "../../lib/labels.ts";
+import { toolDisplayName, toolVerb } from "../../lib/toolNames.ts";
 import { visibleClock } from "../../lib/visibility.ts";
 import type { DurableEvent, SubagentItem } from "../../types.ts";
 import { ChatImageThumbs, chatImagePreviewOn } from "../attachments/ChatImagePreview.tsx";
-import { subagentEventState } from "../subagents/subagents.ts";
-import { formatToolDisplay, formatToolOutput, toolDisplayName, toolVerb } from "./toolOutput.ts";
+import { subagentEventState } from "./toolCalls.ts";
+import { formatToolDisplay, formatToolOutput } from "./toolOutput.ts";
 import { timelineMark } from "./toolTimeline.ts";
 import { prefetchReasonLabel } from "./turns.ts";
 

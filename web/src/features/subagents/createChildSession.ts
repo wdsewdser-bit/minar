@@ -13,7 +13,7 @@ import {
   childViewLoadFailed,
   childViewOpening,
   mergeChildEvents,
-} from "./subagents.ts";
+} from "./childView.ts";
 
 /** The session of a subagent, shown in the inspector over the list. Back in the browser returns to the list. */
 export function createChildSession({

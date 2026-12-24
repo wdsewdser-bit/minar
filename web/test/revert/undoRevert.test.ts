@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { undoableRevert } from "../../src/lib/interactionCore.ts";
+import { undoableRevert } from "../../src/features/revert/revertFlow.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 const ev = (type: string, operation_id?: string, data: Record<string, unknown> = {}) =>

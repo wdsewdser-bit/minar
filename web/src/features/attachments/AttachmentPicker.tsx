@@ -3,7 +3,8 @@ import { Icon } from "../../components/ui.tsx";
 import { formatBytes } from "../../lib/format/bytes.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import { DRAINING_NOTICE } from "../../rpc/hotRetry.ts";
-import { type AttachmentDraft, attachmentUrl, fileError, type UploadedAttachment, uploadFile } from "./attachments.ts";
+import type { UploadedAttachment } from "../../types.ts";
+import { type AttachmentDraft, attachmentUrl, fileError, uploadFile } from "./attachments.ts";
 import "./attachments.css";
 export function createAttachmentDrafts(
   session: () => string | undefined,

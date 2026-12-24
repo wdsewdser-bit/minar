@@ -3,8 +3,8 @@ import { test } from "node:test";
 import { renderToString } from "solid-js/web";
 import { ComposerDrafts } from "../../src/features/composer/composerDrafts.ts";
 import { FirstSession } from "../../src/features/composer/firstSession.ts";
-import { SessionRevisions } from "../../src/lib/interactionCore.ts";
 import { HarnessRpcClient } from "../../src/rpc/client.ts";
+import { SessionRevisions } from "../../src/state/revisions.ts";
 import type { SessionView } from "../../src/types.ts";
 import { reactiveServer, ssrServer } from "../helpers/viteServer.ts";
 

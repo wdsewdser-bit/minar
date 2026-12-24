@@ -1,5 +1,5 @@
 import { formatTime } from "../../lib/format/time.ts";
-import type { DurableEvent } from "../../types.ts";
+import type { CacheKeepaliveStatus, DurableEvent } from "../../types.ts";
 
 export interface CacheKeepaliveConfig {
   enabled: boolean;
@@ -16,9 +16,11 @@ export interface CacheKeepaliveConfig {
   provider_max_idle_keepalives: Record<string, number>;
   model_max_idle_keepalives: Record<string, Record<string, number>>;
 }
+
 // Only replay changes relative to the loaded form. Unedited provider/model keys
 // may have changed in another settings client since the draft was opened.
 type Overrides = Record<string, number>;
+
 function applyOverrides(latest: Overrides = {}, before: Overrides = {}, draft: Overrides = {}) {
   const next = { ...latest };
   for (const key of Object.keys(before)) if (!(key in draft)) delete next[key];
@@ -54,29 +56,6 @@ export function mergeKeepalive(
     next[key] = models;
   }
   return next;
-}
-
-export type CacheHealthStatus = "active_turn" | "warm" | "expired" | "unknown";
-
-export interface CacheKeepaliveStatus {
-  cache_metrics_note?: string;
-  state?: string;
-  reason?: string | null;
-  ttl_secs?: number;
-  ttl_source?: string;
-  interval_secs?: number;
-  interval_source?: string;
-  count?: number;
-  max_idle_keepalives?: number;
-  next_at_ms?: number | null;
-  background_active?: boolean;
-  /** Wave-2 live cache telemetry fields from server / runtime. */
-  last_activity_ms?: number | null;
-  ttl_ms?: number | null;
-  expires_at_ms?: number | null;
-  remaining_ms?: number | null;
-  turn_running?: boolean;
-  cache_status?: CacheHealthStatus | string;
 }
 
 /** 与后端一致的自动保活阈值计算 / Auto keepalive threshold matching backend threshold_secs. */
@@ -134,6 +113,7 @@ export function parseKeepaliveCountInput(
   if (!Number.isSafeInteger(n) || n < 0 || n > 10000) return { ok: false, error: "保活次数需在 0~10000 之间" };
   return { ok: true, value: n };
 }
+
 /** Latest main-session probe from the ordered event stream. Legacy hit only
  * meant "some cached tokens", so it cannot justify a label for old records. */
 export function latestCacheKeepaliveText(events: readonly Pick<DurableEvent, "type" | "data">[]): string | null {
@@ -186,6 +166,7 @@ const reasons: Record<string, string> = {
   context_changed: "上下文已变更",
   model_or_effort_changed: "模型或思考强度已变更",
 };
+
 export function cacheKeepaliveText(
   s: CacheKeepaliveStatus | null | undefined,
   ctx: { turnRunning?: boolean } = {},

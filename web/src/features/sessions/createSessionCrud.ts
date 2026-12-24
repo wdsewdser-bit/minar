@@ -1,17 +1,12 @@
 import { createEffect, createMemo, createSignal } from "solid-js";
 import { explainError } from "../../lib/errors.ts";
-import {
-  isChoiceOverrideActive,
-  permissionReplyFeedback,
-  type SessionChoiceOverride,
-  type SessionRevisions,
-} from "../../lib/interactionCore.ts";
 import { omitKey } from "../../lib/record.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import type { Can } from "../../rpc/can.ts";
 import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../../rpc/client.ts";
 import type { NewSession } from "../../rpc/methods.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
+import type { SessionRevisions } from "../../state/revisions.ts";
 import { buildCreateSessionParams, type StateAction } from "../../state/store.ts";
 import type {
   AppState,
@@ -21,8 +16,10 @@ import type {
   Tier,
   TierBindingTarget,
 } from "../../types.ts";
+import { permissionReplyFeedback } from "../approvals/approvals.ts";
 import type { ComposerDrafts } from "../composer/composerDrafts.ts";
 import type { FirstSession } from "../composer/firstSession.ts";
+import { isChoiceOverrideActive, type SessionChoiceOverride } from "./choiceOverride.ts";
 
 export function useSessionCrud(opts: {
   client: HarnessRpcClient;

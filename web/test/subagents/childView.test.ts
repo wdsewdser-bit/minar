@@ -7,9 +7,9 @@ import {
   buildChildSessionView,
   carryLoadedChildContent,
   mergeChildEvents,
-  mergeSubagentItems,
   restartChildPollOnDispatch,
-} from "../../src/features/subagents/subagents.ts";
+} from "../../src/features/subagents/childView.ts";
+import { mergeSubagentItems } from "../../src/features/subagents/subagentPoll.ts";
 import { turnFlow } from "../../src/features/timeline/turns.ts";
 import { stateLabel } from "../../src/lib/labels.ts";
 import type { DurableEvent, SubagentItem } from "../../src/types.ts";

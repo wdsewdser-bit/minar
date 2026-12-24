@@ -1,7 +1,7 @@
 import { compareSeq } from "../../lib/seq.ts";
+import { toolDisplayName } from "../../lib/toolNames.ts";
 import { createFoldCache, type FoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { DurableEvent } from "../../types.ts";
-import { toolDisplayName } from "../timeline/toolOutput.ts";
 
 /** A message sent from this page. */
 export interface SentMark {

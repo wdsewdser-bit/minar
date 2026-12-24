@@ -3,7 +3,7 @@ import {
   applyChildMessageContent,
   applyChildToolContent,
   type ChildViewState,
-} from "../features/subagents/subagents.ts";
+} from "../features/subagents/childView.ts";
 import { type HarnessRpcClient, type MessageField, readMessageContent, readToolContent } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
 import type { StateAction } from "../state/reducer.ts";

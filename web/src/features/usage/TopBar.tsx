@@ -2,10 +2,9 @@ import { For, type JSX, Show } from "solid-js";
 import { StatusDot } from "../../components/StatusDot.tsx";
 import { Icon, Popover } from "../../components/ui.tsx";
 import { formatTime } from "../../lib/format/time.ts";
-import { worstQuotaPercent } from "../../lib/uiCore.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../types.ts";
 import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepalive.ts";
-import { formatQuotaPool, type PromptCacheState, quotaWindowLabel } from "./usage.ts";
+import { formatQuotaPool, type PromptCacheState, quotaWindowLabel, worstQuotaPercent } from "./usage.ts";
 
 export const CONNECTION_LABELS: Record<string, string> = {
   connected: "已连接",
@@ -21,7 +20,7 @@ export interface QuotaProps {
   order: string[];
   buckets: Record<string, QuotaBucketStatus>;
   cacheState: PromptCacheState;
-  cacheKeepalive?: import("./cacheKeepalive.ts").CacheKeepaliveStatus | null;
+  cacheKeepalive?: import("../../types.ts").CacheKeepaliveStatus | null;
   cacheEvents?: readonly DurableEvent[];
   connection: string;
   deviceId?: string;

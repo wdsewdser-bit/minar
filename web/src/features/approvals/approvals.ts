@@ -41,3 +41,7 @@ export function approvalBadge(snapshot: ApprovalInboxSnapshot): string {
   if (!total) return "";
   return total > 99 ? "99+" : String(total) + (snapshot.truncated ? "+" : "");
 }
+
+export function permissionReplyFeedback(decision: string) {
+  return decision === "reject" ? "拒绝已提交" : "批准已提交；若再次出现，请核对新请求 ID 和文件内容";
+}

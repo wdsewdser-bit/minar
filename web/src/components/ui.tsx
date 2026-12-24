@@ -1,8 +1,13 @@
 import { createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { registerModal, registerPopoverOwner } from "../lib/modalStack.ts";
-import { computePopoverStyle, MENU_NAV_SELECTOR, type PopoverPlacement, popoverInteractions } from "../lib/uiCore.ts";
 import { Backdrop } from "./Backdrop.tsx";
+import {
+  computePopoverStyle,
+  MENU_NAV_SELECTOR,
+  type PopoverPlacement,
+  popoverInteractions,
+} from "./popoverPosition.ts";
 
 const ICONS = {
   plus: "M12 5v14M5 12h14",

@@ -1,8 +1,7 @@
 /** 账本给人看的整理：按任务归并、决定与标记不藏、长文分段 / Reader-facing ledger model: grouped by task, long text segmented. */
 
-import { groupLedger, type LedgerUpdate } from "../../lib/uiCore.ts";
-import type { LedgerNote } from "../../types.ts";
-import type { ChildNote } from "../subagents/subagents.ts";
+import type { ChildNote, LedgerNote } from "../../types.ts";
+import { groupLedger, type LedgerUpdate } from "./ledgerGroups.ts";
 
 export interface LedgerItem extends ChildNote {
   /** 主会话笔记才有，用来钉住 / Only main-session notes can be pinned. */

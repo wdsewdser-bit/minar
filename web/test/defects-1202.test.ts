@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SubagentRefreshGate } from "../src/features/subagents/subagents.ts";
-import { isChoiceOverrideActive } from "../src/lib/interactionCore.ts";
+import { isChoiceOverrideActive } from "../src/features/sessions/choiceOverride.ts";
+import { SubagentRefreshGate } from "../src/features/subagents/subagentPoll.ts";
 import { compareSeq, laterSeq } from "../src/lib/seq.ts";
 import { directoryReplyIsCurrent, HarnessRpcClient } from "../src/rpc/client.ts";
 import { createInitialState, reduceState } from "../src/state/reducer.ts";

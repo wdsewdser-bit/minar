@@ -1,10 +1,10 @@
 import { createSignal } from "solid-js";
 import { errorText } from "../../lib/errors.ts";
-import { AuthGeneration, requireCookie } from "../../lib/interactionCore.ts";
 import { createPoll } from "../../lib/poll.ts";
 import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../../rpc/client.ts";
 import type { AuthSessionInfo } from "../../types.ts";
 import type { SettingsSection } from "../settings/settingsIndex.ts";
+import { AuthGeneration, requireCookie } from "./authGeneration.ts";
 import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "./pairing.ts";
 
 const LOGIN_RETRY_MS = 5000;

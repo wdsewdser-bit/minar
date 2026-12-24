@@ -8,6 +8,7 @@ import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { StateAction } from "../../state/store.ts";
 import type {
   AppState,
+  CacheKeepaliveStatus,
   ContextUsage,
   CurrentProvider,
   DurableEvent,
@@ -18,7 +19,6 @@ import type {
   UsageResult,
 } from "../../types.ts";
 import { parseTurnUsage, selectContextUsage } from "../timeline/turns.ts";
-import type { CacheKeepaliveStatus } from "./cacheKeepalive.ts";
 import { normalizeSystemHealth, type SystemHealthInfo } from "./systemHealth.ts";
 import { type PromptCacheState, resolvePromptCacheState } from "./usage.ts";
 

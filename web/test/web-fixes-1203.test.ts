@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { acquireSendSlot, isSendSlotActive, releaseSendSlot } from "../src/features/composer/pendingSends.ts";
 import {
   ANODE_DEFAULT_SERVER,
   isMcpDraftDirty,
   type McpConfig,
   validateAndBuildMcpConfig,
 } from "../src/features/settings/cards/mcp.ts";
-import { buildChildSessionView } from "../src/features/subagents/subagents.ts";
-import { acquireSendSlot, isSendSlotActive, releaseSendSlot } from "../src/lib/interactionCore.ts";
-import { trapFocusTarget } from "../src/lib/uiCore.ts";
+import { buildChildSessionView } from "../src/features/subagents/childView.ts";
+import { trapFocusTarget } from "../src/lib/focusTrap.ts";
 import { createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent } from "../src/types.ts";
 
@@ -151,7 +151,7 @@ test("6b. subagentCore propagates reasoningDeferred on child assistant message.f
   assert.equal(v1.reasoningDeferred, true);
 });
 
-import { copyMessageText } from "../src/lib/interactionCore.ts";
+import { copyMessageText } from "../src/features/timeline/copyMessage.ts";
 import { logoutSession } from "../src/rpc/client.ts";
 
 test("4. logoutSession rejects on 503 without swallowing error so dialog stays open for retry", async () => {
@@ -233,7 +233,7 @@ test("6c. contentDeferred copy path remains intact and independent of reasoningD
 });
 
 import { ComposerDrafts } from "../src/features/composer/composerDrafts.ts";
-import { reconcilePendingSends } from "../src/lib/interactionCore.ts";
+import { reconcilePendingSends } from "../src/features/composer/pendingSends.ts";
 
 test("3. Reconcile unconfirmedSends via (device_id, command_id) on replay and live events without clobbering newer drafts", () => {
   const drafts = new ComposerDrafts();

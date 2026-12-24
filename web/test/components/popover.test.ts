@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { computePopoverStyle, listHighlight, popoverInteractions } from "../../src/lib/uiCore.ts";
+import { listHighlight } from "../../src/components/listHighlight.ts";
+import { computePopoverStyle, popoverInteractions } from "../../src/components/popoverPosition.ts";
 
 function setup(explicitDismissal: boolean) {
   const trigger = new EventTarget(),

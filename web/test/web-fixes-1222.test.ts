@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ComposerDrafts } from "../src/features/composer/composerDrafts.ts";
-import * as settingsCore from "../src/features/settings/features.ts";
-import { SessionRevisions } from "../src/lib/interactionCore.ts";
+import { applyPreset, effectiveHandoffPercent, validateHandoffThresholds } from "../src/features/settings/features.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpc/client.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/state/reducer.ts";
+import { SessionRevisions } from "../src/state/revisions.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { findAll, mountServer, mountWith, stubPage, textOf } from "./helpers/mountNodes.ts";
 
@@ -749,7 +749,6 @@ test("B9. the context tab shows the real total and counts, never an invented spl
 });
 
 test("B10. empty handoff thresholds are described and shown per channel, as the server resolves them", () => {
-  const { applyPreset, effectiveHandoffPercent } = settingsCore;
   assert.deepEqual(effectiveHandoffPercent(null, null, true), { urge: 75, force: 90 });
   assert.deepEqual(effectiveHandoffPercent(null, null, false), { urge: 65, force: 75 });
   assert.deepEqual(effectiveHandoffPercent(70, null, false), { urge: 70, force: 75 });
@@ -771,7 +770,6 @@ test("B10. empty handoff thresholds are described and shown per channel, as the 
 });
 
 test("B11. one threshold on its own is saved; only an inverted pair is refused", () => {
-  const { validateHandoffThresholds } = settingsCore;
   assert.equal(validateHandoffThresholds(null, 70), null);
   assert.equal(validateHandoffThresholds(92, null), null);
   assert.ok(validateHandoffThresholds(80, 80));

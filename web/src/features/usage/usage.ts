@@ -1,6 +1,12 @@
 import { formatCountdown } from "../../lib/format/time.ts";
-import type { CurrentProvider, QuotaBucketStatus, QuotaWindow } from "../../types.ts";
-import type { CacheHealthStatus, CacheKeepaliveStatus } from "./cacheKeepalive.ts";
+import type {
+  CacheHealthStatus,
+  CacheKeepaliveStatus,
+  CurrentProvider,
+  QuotaBucketStatus,
+  QuotaWindow,
+} from "../../types.ts";
+
 export function latestChatGptFast(events: readonly { type: string; data: unknown }[]): boolean {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
@@ -34,6 +40,7 @@ export function lastRealRequestAtMs(
   }
   return last;
 }
+
 export function runCacheRemainingMs(lastAtMs: number | null, ttlSecs: number, nowMs: number): number | null {
   return lastAtMs === null ? null : Math.max(0, lastAtMs + ttlSecs * 1000 - nowMs);
 }
@@ -288,9 +295,11 @@ const WINDOW_NAMES: Record<string, string> = {
   seven_day_sonnet: "7 天 · Sonnet",
   seven_day_oauth_apps: "7 天 · 第三方应用",
 };
+
 export function quotaWindowName(id: string): string {
   return WINDOW_NAMES[id] ?? id;
 }
+
 export function quotaWindowLabel(window: QuotaWindow): string {
   const minutes = window.window_minutes;
   if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return quotaWindowName(window.id);
@@ -366,4 +375,18 @@ export function selectExpiringQuotaWindow(params: {
   );
   const { secondaryRank: _rank, ...best } = candidates[0];
   return best;
+}
+
+/** 额度常驻指示取最紧张的池，不把不同池相加 / The resident meter shows the most constrained pool, never a sum. */
+export function worstQuotaPercent(
+  buckets: Array<{ windows: Array<{ used_percent?: number }> } | undefined>,
+): number | null {
+  let worst: number | null = null;
+  for (const bucket of buckets) {
+    for (const window of bucket?.windows ?? []) {
+      const used = window.used_percent;
+      if (typeof used === "number" && Number.isFinite(used)) worst = worst === null ? used : Math.max(worst, used);
+    }
+  }
+  return worst;
 }

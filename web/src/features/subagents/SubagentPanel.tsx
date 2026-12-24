@@ -16,25 +16,18 @@ import { LoadError } from "../../components/LoadError.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
 import { Icon } from "../../components/ui.tsx";
 import { errorText } from "../../lib/errors.ts";
+import { formatSubagentDuration } from "../../lib/format/time.ts";
 import { stateLabel, stateMark, TIER_LABELS } from "../../lib/labels.ts";
-import { ledgerTaskActive } from "../../lib/uiCore.ts";
 import type { DurableEvent, SubagentItem, TeamBoard, TeamUsageBucket, TeamUsageTokens, Tier } from "../../types.ts";
 import { ChatImageThumbs } from "../attachments/ChatImagePreview.tsx";
 import { LedgerTasks } from "../ledger/Ledger.tsx";
+import { ledgerTaskActive } from "../ledger/ledgerGroups.ts";
 import { buildLedgerModel } from "../ledger/ledgerView.ts";
 import { Thinking } from "../timeline/Thinking.tsx";
 import { ToolActivity, ToolContentReader, toolActivity } from "../timeline/ToolActivity.tsx";
 import type { ChildTab } from "./childScroll.ts";
-import {
-  buildChildSessionView,
-  type ChildSessionViewData,
-  type ChildViewState,
-  DELIVER_AFTER_TURN_HINT,
-  formatSubagentDuration,
-  splitSubagents,
-  subagentDisplayState,
-  subagentFailureText,
-} from "./subagents.ts";
+import { buildChildSessionView, type ChildSessionViewData, type ChildViewState } from "./childView.ts";
+import { DELIVER_AFTER_TURN_HINT, splitSubagents, subagentDisplayState, subagentFailureText } from "./subagents.ts";
 
 const subagentKey = (item: SubagentItem) => item.child_id || item.call_id || "";
 

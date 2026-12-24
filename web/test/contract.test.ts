@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { undoableRevert } from "../src/features/revert/revertFlow.ts";
 import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/features/settings/features.ts";
 import { getSessionTimelineProjection, turnFlow } from "../src/features/timeline/turns.ts";
-import { undoableRevert } from "../src/lib/interactionCore.ts";
 import { randomUuid } from "../src/lib/uuid.ts";
 import {
   BaselineAssembler,

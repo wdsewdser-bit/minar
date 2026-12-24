@@ -1,11 +1,6 @@
 import { HotDrainingError, isDrainingStatus, retryWhileDraining } from "../../rpc/hotRetry.ts";
-export interface UploadedAttachment {
-  id: string;
-  session_id: string;
-  name: string;
-  blob: { blake3: string; bytes: number; media_type: string };
-  url?: string;
-}
+import type { UploadedAttachment } from "../../types.ts";
+
 export interface AttachmentDraft {
   key: string;
   session: string;
@@ -17,6 +12,7 @@ export interface AttachmentDraft {
   error?: string;
   waiting?: boolean;
 }
+
 export function fileError(file: Pick<File, "size" | "type" | "name">): string | undefined {
   if (file.size === 0) return "不能上传空文件";
   const image = file.type.startsWith("image/");
@@ -25,6 +21,7 @@ export function fileError(file: Pick<File, "size" | "type" | "name">): string | 
   if (file.size > (image ? 5 : 20) * 1024 * 1024) return image ? "图片不能超过 5 MiB" : "文件不能超过 20 MiB";
   return undefined;
 }
+
 export function visionNotice(
   kind: string,
   _model: string,
@@ -35,9 +32,11 @@ export function visionNotice(
   if (supports === false) return "当前模型不支持看图，请更换支持视觉的模型后再发送";
   return undefined;
 }
+
 export function attachmentUrl(a: UploadedAttachment): string {
   return "/api/sessions/" + encodeURIComponent(a.session_id) + "/attachments/" + encodeURIComponent(a.id);
 }
+
 /** 磁盘不足要直说原因，其他失败保留状态码 / Name a full disk explicitly; keep the status code otherwise. */
 export function uploadError(status: number, body: string): string {
   let code = "";
@@ -52,6 +51,7 @@ export function uploadError(status: number, body: string): string {
   if (code === "UNSUPPORTED_IMAGE_FORMAT") return "图片格式不受支持或内容与类型不匹配（仅支持 PNG/JPEG/GIF/WebP）";
   return "上传失败（" + status + "），请检查登录、文件类型与配额后重试";
 }
+
 /** 单次上传；服务端排空时抛 HotDrainingError 供外层退避 / One attempt; a draining server rejects with HotDrainingError. */
 function uploadOnce(
   session: string,
@@ -88,6 +88,7 @@ function uploadOnce(
     xhr.send(file);
   });
 }
+
 /** 热部署排空（503 / HOT_DEPLOY_DRAINING）时自动退避重试约 3 分钟，期间 onWaiting(true) / Auto-retries a draining server for ~3 minutes. */
 export function uploadFile(
   session: string,

@@ -1,7 +1,8 @@
 import type { Setter } from "solid-js";
 import type { useComposerSubmit } from "../features/composer/createComposerSubmit.ts";
+import { restartChildPollOnDispatch } from "../features/subagents/childView.ts";
 import type { useSubagentSync } from "../features/subagents/createSubagentSync.ts";
-import { boardChanged, restartChildPollOnDispatch } from "../features/subagents/subagents.ts";
+import { boardChanged } from "../features/subagents/subagentPoll.ts";
 import type { useUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { notifyPref } from "../lib/prefs.ts";
 import type { HarnessRpcClient, RpcNotification } from "../rpc/client.ts";

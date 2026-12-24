@@ -17,13 +17,14 @@ import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
 import { copyText } from "../../lib/clipboard.ts";
 import { formatDuration, formatElapsed, formatExactTime, formatTime } from "../../lib/format/time.ts";
-import { copyMessageText } from "../../lib/interactionCore.ts";
 import { zhOnly } from "../../lib/text.ts";
+import { toolDisplayName } from "../../lib/toolNames.ts";
 import { turnClock } from "../../lib/visibility.ts";
 import { createLogMemo, createQuiet } from "../../state/store.ts";
 import { MessageAttachments } from "../attachments/AttachmentPicker.tsx";
 import { formatThinkingTokensHint } from "../runs/runStatus.ts";
 import { CONTINUE_TEXT, truncationLabel, turnTruncation } from "../runs/truncation.ts";
+import { copyMessageText } from "./copyMessage.ts";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { SLOT_MARGIN_PX, SlotWindow, slotInitiallyMounted, slotPinned } from "./renderWindow.ts";
 import { Thinking } from "./Thinking.tsx";
@@ -36,7 +37,6 @@ import {
   ToolCard,
   toolActivity,
 } from "./ToolActivity.tsx";
-import { toolDisplayName } from "./toolOutput.ts";
 import { groupTimeline } from "./toolTimeline.ts";
 import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./withdrawInput.ts";
 

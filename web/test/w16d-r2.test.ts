@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { AuthGeneration, requireCookie } from "../src/features/auth/authGeneration.ts";
 import { explainError } from "../src/lib/errors.ts";
-import { AuthGeneration, requireCookie } from "../src/lib/interactionCore.ts";
 import { pairConsume } from "../src/rpc/client.ts";
 import { createInitialState, reduceState } from "../src/state/reducer.ts";
 

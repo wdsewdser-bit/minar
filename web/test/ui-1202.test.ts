@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { idleBackgroundNote, runActivity } from "../src/features/runs/runStatus.ts";
-import { mergeSubagentItems, splitSubagents } from "../src/features/subagents/subagents.ts";
+import { mergeSubagentItems } from "../src/features/subagents/subagentPoll.ts";
+import { splitSubagents } from "../src/features/subagents/subagents.ts";
 import {
   callInBackground,
   callRunEnded,

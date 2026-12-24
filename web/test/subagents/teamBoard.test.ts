@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boardChanged, SubagentRefreshGate } from "../../src/features/subagents/subagents.ts";
+import { boardChanged, SubagentRefreshGate } from "../../src/features/subagents/subagentPoll.ts";
 import type { TeamBoard } from "../../src/types.ts";
 import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";

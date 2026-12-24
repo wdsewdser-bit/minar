@@ -10,7 +10,7 @@ import { LedgerPanel } from "../features/ledger/Ledger.tsx";
 import { thinkingLabel } from "../features/models/ModelChoice.tsx";
 import { effectiveHandoffPercent } from "../features/settings/features.ts";
 import { SubagentDetail, SubagentList, TeamCards } from "../features/subagents/SubagentPanel.tsx";
-import { boardChanged } from "../features/subagents/subagents.ts";
+import { boardChanged } from "../features/subagents/subagentPoll.ts";
 import { inspectorTabPref } from "../lib/prefs.ts";
 import { useApp } from "./context.ts";
 
