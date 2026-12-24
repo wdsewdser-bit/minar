@@ -225,6 +225,8 @@ export function ModelPoolDropdown(props: {
       )}
     </Show>
   );
+  const shown = () =>
+    items() ? `已启用 ${enabledCount()} / ${items()!.length} 个模型` : loadError() ? "模型读取失败" : "正在读取模型…";
   return (
     <div class="pool-row">
       <div class="row-l">
@@ -235,6 +237,7 @@ export function ModelPoolDropdown(props: {
       </div>
       <Popover
         ariaLabel="管理可用模型"
+        value={shown()}
         triggerClass="select-trigger pool-trigger"
         panelClass="pool-popover"
         placement="bottom-end"
@@ -244,13 +247,7 @@ export function ModelPoolDropdown(props: {
         explicitDismissal
         label={
           <>
-            <span class="select-v">
-              {items()
-                ? `已启用 ${enabledCount()} / ${items()!.length} 个模型`
-                : loadError()
-                  ? "模型读取失败"
-                  : "正在读取模型…"}
-            </span>
+            <span class="select-v">{shown()}</span>
             <Icon name="down" size={13} class="select-caret" />
           </>
         }

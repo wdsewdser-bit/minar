@@ -7,6 +7,7 @@ import "../../src/styles.css";
 // A sheet over a page, and a dialog over the sheet.
 const [sheet, setSheet] = createSignal(false);
 const [dialog, setDialog] = createSignal(false);
+const [busy, setBusy] = createSignal(false);
 
 // A dialog whose code arrives when the test says so.
 declare global {
@@ -38,6 +39,7 @@ render(
       <Show when={dialog()}>
         <Dialog
           title="确认注销"
+          busy={busy()}
           onClose={() => setDialog(false)}
           footer={
             <button type="button" onClick={() => setDialog(false)}>
@@ -45,7 +47,7 @@ render(
             </button>
           }
         >
-          <button type="button" id="confirm">
+          <button type="button" id="confirm" onClick={() => setBusy(true)}>
             确认
           </button>
         </Dialog>

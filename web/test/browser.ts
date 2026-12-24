@@ -85,6 +85,8 @@ export interface Tab {
   reload(): Promise<void>;
   /** Sizes the page. Below 500 px it also behaves like a phone. */
   resize(width: number, height: number): Promise<void>;
+  /** Presses the mouse at one point and releases it at another. The same point twice is a click. */
+  drag(from: [x: number, y: number], to: [x: number, y: number]): Promise<void>;
   /** A PNG of what the page shows now. */
   screenshot(): Promise<Buffer>;
 }
@@ -303,6 +305,13 @@ export async function inBrowser(
         const mobile = width < 500;
         await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
         await page("Emulation.setTouchEmulationEnabled", { enabled: mobile });
+      },
+      drag: async (from, to) => {
+        const mouse = (type: string, [x, y]: [number, number], buttons: number) =>
+          page("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: 1 });
+        await mouse("mousePressed", from, 1);
+        await mouse("mouseMoved", to, 1);
+        await mouse("mouseReleased", to, 0);
       },
       screenshot: async () => Buffer.from((await page("Page.captureScreenshot", { format: "png" })).data, "base64"),
     };

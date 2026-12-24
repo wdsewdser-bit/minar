@@ -7,7 +7,8 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
     const seen = (expression: string, label: string) => until(() => evaluate(expression), label);
     const button = (text: string, within = "document") =>
       `[...${within}.querySelectorAll('button')].find((b) => b.textContent.trim() === '${text}')`;
-    const labelled = (label: string) => `document.querySelector('[aria-label="${label}"]')`;
+    /** A button that opens a list adds what it shows to its label: "label：value". */
+    const labelled = (label: string) => `document.querySelector('[aria-label="${label}"], [aria-label^="${label}："]')`;
     const click = async (element: string) => {
       await seen(element, element);
       await evaluate(`${element}.click()`);

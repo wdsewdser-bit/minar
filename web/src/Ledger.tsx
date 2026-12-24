@@ -701,9 +701,9 @@ export function LedgerPanel(props: {
                   {showRaw() ? "收起原文" : "查看原文"} <Icon name={showRaw() ? "down" : "chevron"} size={13} />
                 </button>
                 <Show when={showRaw()}>
-                  <pre class="raw-snapshot" aria-label={`记忆塔只读快照 #${snap().revision}`}>
-                    {snap().text}
-                  </pre>
+                  <section aria-label={`记忆塔只读快照 #${snap().revision}`}>
+                    <pre class="raw-snapshot">{snap().text}</pre>
+                  </section>
                 </Show>
               </>
             )}

@@ -12,6 +12,7 @@ import {
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs } from "./ChatImagePreview.tsx";
 import { Tabs } from "./components/Choices.tsx";
+import { Fold } from "./components/Fold.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import type { ChildTab } from "./features/subagents/childScroll.ts";
 import { LedgerTasks } from "./Ledger.tsx";
@@ -125,7 +126,7 @@ function TeamUsage(props: { usage: NonNullable<TeamBoard["usage"]> }) {
     </details>
   );
   return (
-    <div class="team-usage" aria-label="团队用量">
+    <section class="team-usage" aria-label="团队用量">
       <h4>团队用量</h4>
       <p class="muted">小计只加已报告的数据，进行中的尝试按当前用量计。</p>
       <For each={buckets()} fallback={<p class="muted">暂无成员计费记录。</p>}>
@@ -134,7 +135,7 @@ function TeamUsage(props: { usage: NonNullable<TeamBoard["usage"]> }) {
       <Show when={props.usage.keeper.attempts.length} fallback={<p class="muted">缓存保活 keeper：0 次</p>}>
         <Bucket title="缓存保活 keeper" bucket={props.usage.keeper} />
       </Show>
-    </div>
+    </section>
   );
 }
 
@@ -478,33 +479,25 @@ function childProcessCounts(round: ChildSessionViewData) {
 
 function ChildProcess(props: { round: ChildSessionViewData; running: boolean; foldId: string }) {
   const counts = createMemo(() => childProcessCounts(props.round));
-  const [opened, setOpened] = createSignal<boolean>();
-  const isOpen = () => opened() ?? (props.running || counts().failed > 0);
+  const state = () => (counts().running ? "running" : counts().failed ? "failed" : "done");
   return (
-    <details
-      class="fold act cs-process"
-      classList={{ "is-running": counts().running > 0, "is-failed": counts().failed > 0 }}
-      open={isOpen()}
+    <Fold
+      class={`fold act cs-process is-${state()}`}
+      initial={props.running || counts().failed > 0}
+      summary={
+        <>
+          <span class={`act-dot is-${state()}`} aria-hidden="true" />
+          <span class="k">过程</span>
+          <span class="s">
+            {counts().count} 次工具{counts().running ? " · 进行中 " + counts().running : ""}
+          </span>
+          <Show when={counts().failed}>
+            <span class="t group-fail-badge">{counts().failed} 失败</span>
+          </Show>
+          <span class="chev" aria-hidden="true" />
+        </>
+      }
     >
-      <summary
-        onClick={(event) => {
-          event.preventDefault();
-          setOpened(!isOpen());
-        }}
-      >
-        <span
-          class={"act-dot is-" + (counts().running ? "running" : counts().failed ? "failed" : "done")}
-          aria-hidden="true"
-        />
-        <span class="k">过程</span>
-        <span class="s">
-          {counts().count} 次工具{counts().running ? " · 进行中 " + counts().running : ""}
-        </span>
-        <Show when={counts().failed}>
-          <span class="t group-fail-badge">{counts().failed} 失败</span>
-        </Show>
-        <span class="chev" aria-hidden="true" />
-      </summary>
       <ToolActivity events={props.round.toolEvents} />
       <Show when={props.round.reasoningText || props.round.reasoningDeferred}>
         <Thinking
@@ -514,7 +507,7 @@ function ChildProcess(props: { round: ChildSessionViewData; running: boolean; fo
           foldId={props.foldId}
         />
       </Show>
-    </details>
+    </Fold>
   );
 }
 

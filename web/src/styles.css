@@ -678,27 +678,14 @@ details.raw pre {
 /* 开关 */
 .switch {
   position: relative;
-  display: inline-flex;
   flex: none;
   width: 36px;
   height: 20px;
-}
-.switch input {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  margin: 0;
-  cursor: pointer;
-  z-index: 1;
-}
-.switch-track {
-  position: absolute;
-  inset: 0;
   border-radius: 10px;
   background: var(--line-strong);
   transition: background 0.15s;
 }
-.switch-track::after {
+.switch::after {
   content: "";
   position: absolute;
   top: 2px;
@@ -710,18 +697,15 @@ details.raw pre {
   transition: transform 0.15s;
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
 }
-.switch input:checked + .switch-track {
+.switch[aria-checked="true"] {
   background: var(--ac);
 }
-.switch input:checked + .switch-track::after {
+.switch[aria-checked="true"]::after {
   transform: translateX(16px);
 }
-.switch input:focus-visible + .switch-track {
+.switch:focus-visible {
   outline: 2px solid var(--ac);
   outline-offset: 2px;
-}
-.switch input:disabled + .switch-track {
-  opacity: 0.45;
 }
 
 /* 分段选择 */
@@ -2997,6 +2981,7 @@ details.nested > summary {
   font-size: var(--fs-sm);
 }
 .pair-code {
+  display: block;
   font-family: var(--mono);
   font-size: clamp(32px, 7vw, 48px);
   font-weight: 600;
@@ -3144,9 +3129,6 @@ details.nested > summary {
   }
   .topbar .top-title.as-button {
     min-height: 44px;
-  }
-  .tier-v .mc-model {
-    flex-basis: 100%;
   }
   .banner {
     padding: var(--s2) var(--s3);

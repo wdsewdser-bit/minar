@@ -529,6 +529,7 @@ export function ModelThinkingPill(props: ModelThinkingProps) {
   return (
     <Popover
       ariaLabel="模型与思考"
+      value={props.invalid ? `${label()}，已失效` : label()}
       title={props.summary}
       triggerClass={`mt-pill${props.invalid ? " invalid" : ""}`}
       panelClass="mt-popover"

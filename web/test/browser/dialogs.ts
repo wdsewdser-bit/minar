@@ -37,6 +37,33 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
       });
     }
 
+    await t.test("a click beside a layer closes it, a press that began inside it does not", async () => {
+      await tab.resize(1440, 844);
+      await tab.reload();
+      const middle = (id: string): Promise<[number, number]> =>
+        evaluate(
+          `{ const r = document.getElementById("${id}").getBoundingClientRect(); [r.x + r.width / 2, r.y + r.height / 2] }`,
+        );
+      const outside: [number, number] = [20, 20];
+      await open("background", 1);
+      await open("logout", 2);
+      const inside = await middle("confirm");
+      await tab.drag(inside, outside);
+      await tab.drag(outside, inside);
+      assert.equal(await layers(), 2);
+      await tab.drag(outside, outside);
+      assert.equal(await layers(), 1, "only the dialog on top");
+      await tab.drag(outside, outside);
+      assert.equal(await layers(), 0);
+
+      await open("background", 1);
+      await open("logout", 2);
+      await evaluate("document.getElementById('confirm').click()");
+      await tab.drag(outside, outside);
+      await keyboard.press("Escape");
+      assert.equal(await layers(), 2, "a dialog that is working stays until it is done");
+    });
+
     await t.test("Back closes one layer at a time and stays on the page", async () => {
       await tab.reload();
       await evaluate("history.replaceState({ base: true }, '')");

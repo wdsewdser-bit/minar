@@ -85,8 +85,8 @@ export function ApprovalCards(props: {
       {(perm) => (
         <div
           class="approvals"
-          role="alert"
-          tabindex="0"
+          role="group"
+          tabindex={-1}
           aria-label={`${props.items.length} 项等你批准`}
           onKeyDown={(e) => {
             // 按住不放只算一次，否则会接着处理排在后面的几项 / A held key counts once, or it would answer the queued cards too.
@@ -107,6 +107,10 @@ export function ApprovalCards(props: {
             }
           }}
         >
+          {/* Read out once per request; the card around it changes with every second of its deadline. */}
+          <p class="sr-only" role="alert">
+            需要你批准{permissionActionLabel(perm().action)}：{perm().resources.join(", ")}
+          </p>
           <div class="approval">
             <div class="approval-head">
               <Icon name="shield" size={15} />
@@ -314,6 +318,7 @@ export function PermissionTag(props: { policyId?: string; disabled?: boolean; on
     <Popover
       role="menu"
       ariaLabel="权限模式"
+      value={policyLabel(id())}
       title={POLICY_OPTIONS.find((p) => p[0] === id())?.[2]}
       triggerClass={`perm-tag${id() === "auto_approve" ? " danger" : ""}`}
       placement="top-start"
@@ -328,7 +333,7 @@ export function PermissionTag(props: { policyId?: string; disabled?: boolean; on
       }
     >
       {(close) => (
-        <div class="menu">
+        <div class="menu" role="menu" aria-label="权限模式">
           <For each={POLICY_OPTIONS}>
             {([pid, label, desc]) => (
               <button
@@ -399,7 +404,7 @@ export function ContextMeter(props: {
   run?: TurnUsageSummary;
   handoffPercent?: number | null;
   costUsd?: number | null;
-  onClick?: () => void;
+  onClick: () => void;
 }) {
   const info = () => contextRingInfo(props.usage);
   const runText = () => {
@@ -421,22 +426,14 @@ export function ContextMeter(props: {
   return (
     <Show when={info()}>
       {(i) => (
-        <span
-          class={`ctx-ring ctx-meter tone-${i().tone}${props.onClick ? " clickable" : ""}`}
-          tabindex="0"
-          role={props.onClick ? "button" : "img"}
+        <button
+          type="button"
+          class={`ctx-ring ctx-meter tone-${i().tone}`}
           aria-label={label()}
           data-tip={label()}
-          onClick={(e) => {
-            if (props.onClick) props.onClick();
-            else e.currentTarget.focus();
-          }}
+          onClick={() => props.onClick()}
           onKeyDown={(e) => {
             if (e.key === "Escape") e.currentTarget.blur();
-            if (props.onClick && (e.key === "Enter" || e.key === " ")) {
-              e.preventDefault();
-              props.onClick();
-            }
           }}
         >
           <Show when={props.window}>
@@ -457,7 +454,7 @@ export function ContextMeter(props: {
           <Show when={runText()}>
             <span class="ctx-run">{runText()}</span>
           </Show>
-        </span>
+        </button>
       )}
     </Show>
   );

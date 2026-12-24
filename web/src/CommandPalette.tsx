@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { Backdrop } from "./components/Backdrop.tsx";
 import { registerModal } from "./modalStack.ts";
 import { Icon } from "./ui.tsx";
 import type { CommandPaletteItem } from "./workbenchTypes.ts";
@@ -65,12 +66,8 @@ export function CommandPalette(props: { items: CommandPaletteItem[]; onClose: ()
   };
 
   return (
-    <div
-      class="cmd-modal-bg open"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
-      }}
-    >
+    <div class="cmd-modal-bg open">
+      <Backdrop onClose={props.onClose} />
       <div
         ref={dialogEl}
         class="cmd-dialog"

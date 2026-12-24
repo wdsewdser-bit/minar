@@ -175,9 +175,9 @@ export function Devices(props: DevicesProps) {
                 <div class="qr-box" innerHTML={qrMarkup()} />
               </Show>
               <div class="pair-details">
-                <div class="pair-code" aria-label="配对码">
+                <output class="pair-code" aria-label="配对码">
                   {formatPairCode(info().code)}
-                </div>
+                </output>
                 <div class="muted">权限：{describeScopes([...PHONE_PAIR_SCOPES])}</div>
                 <Show when={!expired()} fallback={<div class="warn-text">已过期，请重新生成</div>}>
                   <div class="muted">

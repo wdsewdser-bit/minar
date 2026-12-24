@@ -114,10 +114,9 @@ const submit = async (root: MountedNode) => {
   await settle();
 };
 const flip = async (root: MountedNode, label: string) => {
-  const el = { checked: false };
-  labelled(root, label).props.onChange({ currentTarget: el });
+  click(labelled(root, label));
   await settle();
-  return el.checked;
+  return labelled(root, label).props["aria-checked"];
 };
 
 test("a failed read is reported above the rows that are still there, and a retry ends it", async (t) => {
