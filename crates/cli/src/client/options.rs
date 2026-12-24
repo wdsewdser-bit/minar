@@ -78,8 +78,9 @@ impl Options {
             json: false,
             no_stream: false,
             no_autostart: false,
-            url: std::env::var("HARNESS_URL").unwrap_or(crate::paths::default_url().map_err(Error::usage)?),
+            url: String::new(),
         };
+        let mut url = None;
         let mut args = args.into_iter();
         let mut seen = HashSet::new();
         let mut positional = false;
@@ -90,7 +91,7 @@ impl Options {
             }
             if !positional && arg.starts_with("--") {
                 if arg != "--features" && !seen.insert(arg.clone()) {
-                    return Err(Error::usage("Duplicate option"));
+                    return Err(Error::usage(format!("{arg} is given twice")));
                 }
                 match arg.as_str() {
                     "--device" if options.command == "chatgpt" => options.device = true,
@@ -106,9 +107,9 @@ impl Options {
                         let value = args
                             .next()
                             .filter(|v| !v.is_empty() && !v.starts_with("--"))
-                            .ok_or_else(|| Error::usage("Missing option value"))?;
+                            .ok_or_else(|| Error::usage(format!("{arg} needs a value")))?;
                         match arg.as_str() {
-                            "--url" => options.url = value,
+                            "--url" => url = Some(value),
                             "--session" if matches!(options.command.as_str(), "tui" | "chat" | "run" | "session") => {
                                 options.session = Some(value)
                             }
@@ -121,10 +122,20 @@ impl Options {
                             "--policy" if options.command == "session" => options.policy = Some(value),
                             "--features" if options.command == "session" => options.features.push(value),
                             "--features-json" if options.command == "session" => options.features_json = Some(value),
-                            _ => return Err(Error::usage("Option not supported for this command")),
+                            _ => {
+                                return Err(Error::usage(format!(
+                                    "{arg} does not belong to harness {}",
+                                    options.command
+                                )))
+                            }
                         }
                     }
-                    _ => return Err(Error::usage("Unknown option; use harness --help")),
+                    _ => {
+                        return Err(Error::usage(format!(
+                            "Unknown option {arg} of harness {}; use harness --help",
+                            options.command
+                        )))
+                    }
                 }
             } else if matches!(options.command.as_str(), "run" | "chatgpt" | "cache-keepalive" | "session" | "settings")
                 && options.prompt.is_none()
@@ -133,7 +144,7 @@ impl Options {
             } else if options.command == "session" && options.target_id.is_none() {
                 options.target_id = Some(arg);
             } else {
-                return Err(Error::usage("Unexpected argument"));
+                return Err(Error::usage(format!("Unexpected argument {arg}")));
             }
         }
         if options.no_stream && !options.json {
@@ -196,9 +207,19 @@ impl Options {
                 _ => return Err(Error::usage("Use harness session create|set|get")),
             }
         }
-        options.url = auth::normalize_url(&options.url)?;
+        let url = server_url(url, std::env::var("HARNESS_URL").ok(), crate::paths::default_url)?;
+        options.url = auth::normalize_url(&url)?;
         Ok(options)
     }
+}
+
+/// The default port is not looked at, and cannot be wrong, when an address is given.
+fn server_url(
+    given: Option<String>,
+    environment: Option<String>,
+    default: impl FnOnce() -> std::result::Result<String, String>,
+) -> Result<String> {
+    given.or(environment).map_or_else(|| default().map_err(Error::usage), Ok)
 }
 
 #[cfg(test)]
@@ -242,6 +263,28 @@ mod tests {
         ] {
             assert!(parse_arguments(cmd, &args).is_err());
         }
+    }
+    #[test]
+    fn a_wrong_option_is_named_in_the_error() {
+        for (args, message) in [
+            (vec!["hi", "--frob"], "Unknown option --frob of harness run; use harness --help"),
+            (vec!["hi", "--url"], "--url needs a value"),
+            (vec!["hi", "--url", "--json"], "--url needs a value"),
+            (vec!["hi", "--json", "--json"], "--json is given twice"),
+            (vec!["hi", "--title", "x"], "--title does not belong to harness run"),
+            (vec!["hi", "there"], "Unexpected argument there"),
+        ] {
+            let error = parse_arguments("run", &args).unwrap_err();
+            assert_eq!((error.code, &*error.message), (2, message));
+        }
+    }
+    #[test]
+    fn a_given_address_wins_and_a_wrong_default_port_does_not_matter_then() {
+        let bad = || Err("HARNESS_PORT must be 1..65535".to_owned());
+        assert_eq!(server_url(Some("http://a".into()), Some("http://b".into()), bad).unwrap(), "http://a");
+        assert_eq!(server_url(None, Some("http://b".into()), bad).unwrap(), "http://b");
+        assert_eq!(server_url(None, None, bad).unwrap_err().code, 2);
+        assert_eq!(server_url(None, None, || Ok("http://c".into())).unwrap(), "http://c");
     }
     #[test]
     fn chatgpt_auth_arguments() {

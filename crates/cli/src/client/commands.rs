@@ -7,6 +7,9 @@ use super::{
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// The server lists no more than this.
+const MOST_SESSIONS: usize = 500;
+
 pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
     if options.command == "cache-keepalive" {
         let value = if let Some(raw) = options.prompt {
@@ -32,10 +35,12 @@ pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input:
             println!("Open {} and enter code: {}", string(&result, "verification_url"), string(&result, "user_code"));
         } else {
             let url = string(&result, "authorization_url");
-            println!("Complete ChatGPT authorization in your browser.");
-            let (program, args) = crate::browser::launcher(&url);
-            if std::process::Command::new(program).args(args).spawn().is_err() {
-                return Err(Error::client("Cannot open browser; use harness chatgpt login --device"));
+            match crate::browser::open(&url) {
+                Ok(()) => println!("Complete ChatGPT authorization in your browser."),
+                Err(_) => println!(
+                    "Open this address in a browser of this computer, or use harness chatgpt login --device:\n{}",
+                    one_line(&url)
+                ),
             }
         }
         let wait = async {
@@ -75,7 +80,7 @@ pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input:
         return execute_session(options, rpc).await;
     }
     if options.command == "sessions" {
-        let list = rpc.call("session.list", json!({"limit":500})).await?;
+        let list = rpc.call("session.list", json!({"limit":MOST_SESSIONS})).await?;
         println!("SESSION	STATE	ARCHIVED	LAST ACTIVE	TITLE	WORKSPACE");
         // The server sorts by last_active_at_ms and event gseq (not creation time).
         for item in list["items"].as_array().into_iter().flatten() {
@@ -90,6 +95,9 @@ pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input:
                 one_line(&string(item, "title")),
                 one_line(&string(item, "workspace_path"))
             );
+        }
+        if list["items"].as_array().is_some_and(|items| items.len() >= MOST_SESSIONS) {
+            eprintln!("Only the {MOST_SESSIONS} sessions used last are listed. The web page finds older ones.");
         }
         return Ok(0);
     }
