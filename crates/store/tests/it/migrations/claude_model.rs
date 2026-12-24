@@ -1,7 +1,7 @@
 use harness_store::{apply_migrations, apply_migrations_with, MIGRATIONS};
 use rusqlite::Connection;
 #[test]
-fn e_existing_session_and_tier_aliases_migrate_but_custom_values_survive() {
+fn session_and_tier_aliases_migrate_but_custom_values_survive() {
     let mut c = Connection::open_in_memory().unwrap();
     apply_migrations_with(&mut c, &MIGRATIONS[..3]).unwrap();
     c.execute("INSERT INTO workspace VALUES ('w','w','w',0)", []).unwrap();

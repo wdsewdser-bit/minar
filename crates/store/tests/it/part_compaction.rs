@@ -81,7 +81,8 @@ fn utf8_limit_reference_barrier_and_logical_event_ranges() {
             parts::session_seqs(&tx, "s", a).unwrap().into_iter().collect::<Vec<_>>(),
             (1..=a).collect::<Vec<_>>()
         );
-        // 回放缓存整条流的序号再按 through 截取，必须与直接按 through 读出的集合相同。
+        // Replay cuts the cached sequence numbers of the whole stream: that has to give the same set as reading
+        // only up to the cut.
         // Replay caches the whole stream's seqs and cuts at `through`; that must equal a direct read.
         assert_eq!(
             parts::session_seqs(&tx, "s", u64::MAX).unwrap().range(..=a).copied().collect::<Vec<_>>(),
