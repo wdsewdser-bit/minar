@@ -2438,7 +2438,7 @@ mod slow_log_tests {
         // The log names the line of the call, so the call and line!() must share one.
         let (read_line, _) = (line!(), store.read_with(|_| pause(SLOW_READ_HOLD)).unwrap());
         let (write_line, _) = (line!(), store.write_with(move |_, _| pause(SLOW_WRITE_TOTAL)).unwrap());
-        store.read_with(|_| Ok(())).unwrap();
+        let (fast_line, _) = (line!(), store.read_with(|_| Ok(())).unwrap());
         let lines = SLOW_LINES.lock().unwrap().clone();
         let here = |line: u32| format!("at={}:{line}", file!());
         assert!(
@@ -2449,7 +2449,8 @@ mod slow_log_tests {
             lines.iter().any(|l| l.starts_with("Store write slow: total_ms=") && l.ends_with(&here(write_line))),
             "{lines:#?}"
         );
-        assert_eq!(lines.iter().filter(|l| l.contains(file!())).count(), 2, "fast reads stay silent: {lines:#?}");
+        // Other tests of this process may log slow calls of their own.
+        assert!(!lines.iter().any(|l| l.ends_with(&here(fast_line))), "fast reads stay silent: {lines:#?}");
         store.shutdown().unwrap();
     }
 

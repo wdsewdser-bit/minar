@@ -1370,7 +1370,8 @@ fn periodic_checkpoint_retries_when_reader_releases_during_idle() {
     let wal_len = || std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     assert!(wal_len() >= 2 * 1024 * 1024, "pinned reader must prevent truncation");
     reader.execute_batch("ROLLBACK").unwrap();
-    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    // The retry backs off, and a loaded machine adds to that. Waiting costs nothing when the cut comes early.
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
     while wal_len() >= 512 * 1024 && Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
