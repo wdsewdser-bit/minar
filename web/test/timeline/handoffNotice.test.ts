@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getSessionTimelineProjection } from "../../src/features/timeline/turns.ts";
+import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import { explainError } from "../../src/lib/errors.ts";
 import { backendNotices } from "../../src/state/reducer.ts";
 

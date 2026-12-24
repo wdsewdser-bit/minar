@@ -1,8 +1,9 @@
 import type { HarnessRpcClient } from "../../rpc/client.ts";
+import type { RunReceipt, TokenField } from "../../rpc/wire.ts";
 
 export const RUN_RECEIPT_METHOD = "usage.receipt";
 
-export const RECEIPT_TOKEN_FIELDS = [
+export const RECEIPT_TOKEN_FIELDS: ReadonlyArray<readonly [TokenField, string]> = [
   ["input_uncached", "未缓存输入"],
   ["cache_read", "缓存读取"],
   ["cache_write", "缓存写入"],
@@ -12,43 +13,7 @@ export const RECEIPT_TOKEN_FIELDS = [
   ["cache_write_12h", "其中 12 小时写入"],
   ["output", "输出"],
   ["reasoning", "其中思考输出"],
-] as const;
-type TokenField = (typeof RECEIPT_TOKEN_FIELDS)[number][0];
-export type ReceiptAttemptStatus = "complete" | "partial" | "unknown";
-type ReceiptRoute = { provider_id: string; model_id: string };
-
-export interface ReceiptAttempt {
-  request_key: string;
-  observed_at_ms: number | null;
-  status: ReceiptAttemptStatus;
-  requested_route: ReceiptRoute | null;
-  effective_route: (ReceiptRoute & { kind: string; route: string; billing_profile: string }) | null;
-  tokens: Record<TokenField, number | null>;
-  service_tier: string | null;
-  requested_service_tier: string | null;
-}
-
-export interface RunReceipt {
-  version: 1;
-  session_id: string;
-  run_id: string;
-  state: string;
-  started_at_ms: number | null;
-  ended_at_ms: number | null;
-  scope: "main_requests_only";
-  excluded_purposes: string[];
-  coverage: { total: number } & Record<ReceiptAttemptStatus, number>;
-  totals: Record<TokenField, { tokens: number | null; reported_attempts: number }>;
-  charges: {
-    basis: "not_reconciled";
-    billed_usd: null;
-    estimated_usd: null;
-    subscription_units: null;
-  };
-  diagnostics?: import("./diagnostics.ts").Diagnostics;
-  attempts: ReceiptAttempt[];
-  attempts_truncated: boolean;
-}
+];
 
 export async function readRunReceipt(
   client: Pick<HarnessRpcClient, "call">,

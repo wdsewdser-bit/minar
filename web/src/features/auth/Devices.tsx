@@ -4,14 +4,13 @@ import { errorText } from "../../lib/errors.ts";
 import { formatCountdown, formatTime } from "../../lib/format/time.ts";
 import { qrSvg } from "../../lib/qr.ts";
 import { visibleClock } from "../../lib/visibility.ts";
+import type { DeviceRow, PairInfo } from "../../rpc/wire.ts";
 import {
   absolutePairUrl,
-  type DeviceRow,
   describeScopes,
   formatPairCode,
   groupLocalBrowsers,
   isRevoked,
-  type PairInfo,
   PHONE_PAIR_SCOPES,
   pairRemainingMs,
   ROOT_DEVICE_ID,

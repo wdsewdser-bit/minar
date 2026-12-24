@@ -1,28 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { towerDigest } from "../src/features/ledger/ledgerGroups.ts";
-import { activityGroup, filterSessions } from "../src/features/sessions/sessionFilter.ts";
 import {
-  applyPreset,
-  detectPreset,
-  FEATURE_FLAGS_META,
-  normalizeFeatures,
-  PRESET_FEATURES,
-  PRESET_META,
-} from "../src/features/settings/features.ts";
+  looksLikeKey,
+  providerPayload,
+  usePastedKey,
+  validateProviderDraft,
+} from "../src/features/providers/providerDraft.ts";
+import { activityGroup, filterSessions } from "../src/features/sessions/sessionFilter.ts";
+import { FEATURE_FLAGS_META, PRESET_META } from "../src/features/settings/featureMeta.ts";
 import {
   featurePatch,
   featureSaveRequest,
-  looksLikeKey,
-  providerPayload,
   runSaveItems,
   summarizeSave,
-  usePastedKey,
-  validateProviderDraft,
 } from "../src/features/settings/settingsSave.ts";
 import { worstQuotaPercent } from "../src/features/usage/usage.ts";
 import { resolveTheme } from "../src/lib/prefs.ts";
 import { zhOnly } from "../src/lib/text.ts";
+import { applyPreset, detectPreset, normalizeFeatures, PRESET_FEATURES } from "../src/state/features.ts";
 import { createEmptySession, createInitialState, reduceState } from "../src/state/reducer.ts";
 
 test("save bar runs every dirty section independently and never reports partial success as saved", async () => {

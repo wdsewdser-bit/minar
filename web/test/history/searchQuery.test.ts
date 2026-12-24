@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  type HistorySearchHit,
   historyHitText,
   historyQuery,
   readHistoryAnchor,
   readHistoryText,
   searchSessionHistory,
 } from "../../src/features/history/searchQuery.ts";
+import type { HistorySearchHit } from "../../src/rpc/wire.ts";
 
 const hit: HistorySearchHit = {
   message_id: "message-A",

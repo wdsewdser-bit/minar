@@ -1,7 +1,7 @@
+import { asStr } from "../../lib/text.ts";
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { DurableEvent, SubagentItem } from "../../types.ts";
 import { subagentEventState } from "../timeline/toolCalls.ts";
-import { asStr } from "./subagents.ts";
 
 interface SubagentEventsIndex {
   calls: Map<string, Record<string, unknown>>;

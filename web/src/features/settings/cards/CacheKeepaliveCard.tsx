@@ -3,12 +3,8 @@ import { DraftPending } from "../../../components/LoadError.tsx";
 import { NumberField } from "../../../components/NumberField.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/ui.tsx";
-import {
-  type CacheKeepaliveConfig,
-  formatDurationInput,
-  mergeKeepalive,
-  parseDurationInput,
-} from "../../usage/cacheKeepalive.ts";
+import type { CacheKeepaliveConfig } from "../../../rpc/wire.ts";
+import { formatDurationInput, mergeKeepalive, parseDurationInput } from "../../usage/cacheKeepalive.ts";
 import { createSettingsDraft } from "../settingsDraft.ts";
 
 export function createKeepaliveDraft(

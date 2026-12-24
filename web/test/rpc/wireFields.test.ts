@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
-import { PRESET_FEATURES } from "../../src/features/settings/features.ts";
 import { stateLabel } from "../../src/lib/labels.ts";
+import { PRESET_FEATURES } from "../../src/state/features.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const types = ts.createSourceFile("types.ts", source("../../src/types.ts"), ts.ScriptTarget.Latest);

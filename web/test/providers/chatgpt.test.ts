@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeTarget, type ProviderStatus, thinkingChoices } from "../../src/features/providers/providerStatus.ts";
+import { normalizeTarget, thinkingChoices } from "../../src/features/providers/providerStatus.ts";
 import { quotaWindowLabel, worstQuotaPercent } from "../../src/features/usage/usage.ts";
+import type { ProviderStatus } from "../../src/rpc/wire.ts";
 import { currentQuotaBuckets } from "../../src/state/reducer.ts";
 import type { QuotaWindow, UsageResult } from "../../src/types.ts";
 

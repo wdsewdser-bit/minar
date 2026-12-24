@@ -1,19 +1,7 @@
 import type { HarnessRpcClient } from "../../rpc/client.ts";
+import type { ApprovalInboxSnapshot } from "../../rpc/wire.ts";
 
 export const APPROVAL_INBOX_METHOD = "permission.inbox";
-
-export interface InboxSession {
-  session_id: string;
-  title: string;
-  pending_count: number;
-  next_expires_at_ms: number;
-}
-
-export interface ApprovalInboxSnapshot {
-  as_of_ms: number;
-  truncated: boolean;
-  items: InboxSession[];
-}
 
 export async function readApprovalInbox(client: Pick<HarnessRpcClient, "call">): Promise<ApprovalInboxSnapshot> {
   const result = await client.call("permission.inbox");

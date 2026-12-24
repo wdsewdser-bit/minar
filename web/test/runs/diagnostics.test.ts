@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compareRuns, inspectRun, type ResponseSample } from "../../src/features/runs/diagnostics.ts";
-import type { RunReceipt } from "../../src/features/runs/receipt.ts";
+import { compareRuns, inspectRun } from "../../src/features/runs/diagnostics.ts";
+import type { ResponseSample, RunReceipt } from "../../src/rpc/wire.ts";
 
 const sample = (at: number, batch: number | null, extras: Partial<ResponseSample> = {}): ResponseSample => ({
   key: "sample-" + at,

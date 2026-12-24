@@ -1,54 +1,5 @@
-export interface DecisionSettings {
-  api_key_env: string;
-  prefetch_backend: "low" | "gemini";
-  prefetch_mode: "agent" | "local" | "low";
-  prefetch_subagent_timeout_ms: number;
-  prefetch_next?: boolean;
-  early_stop?: boolean;
-  auto_tier?: boolean;
-  auto_tier_mode?: "tier" | "effort";
-  auto_tier_shadow?: boolean;
-  tier_upgrade_threshold?: number;
-  tier_downgrade_threshold?: number;
-  tier_slump_protection_turns?: number;
-  tier_downgrade_confirmations?: number;
-  early_stop_threshold?: number;
-  early_stop_timeout_ms?: number;
-  prefetch_cost_gate?: boolean;
-  prefetch_prices?: Record<
-    string,
-    { input: number; output: number; cache_read: number; cache_write_5m: number; cache_write_1h: number }
-  >;
-  prefetch_auto_off_window?: number;
-  prefetch_auto_off?: {
-    active: boolean;
-    window: number;
-    samples: number;
-    covered: number;
-    redundant: number;
-    miss: number;
-    net: number;
-    at_ms: number;
-    reason: string;
-  } | null;
-  prefetch_locate: "local" | "low";
-  prefetch_threshold: number;
-  relevance_threshold: number;
-  max_files: number;
-  timeout_ms: number;
-  keys?: Array<{
-    index: number;
-    suffix: string;
-    status: string;
-    exhausted_until_ms: number;
-    cooldown_until_ms: number;
-  }>;
-  /** 可删除的稳定引用：保存态与环境变量态 / Stable deletable references (saved and environment keys). */
-  saved_keys?: Array<{ key_id: string; source: "saved"; suffix: string }>;
-  environment_keys?: Array<{ key_id: string; source: "environment"; name: string }>;
-  configured: boolean;
-  reason: string | null;
-}
+import type { DecisionSettings } from "../../../rpc/wire.ts";
+
 /** 决策后端预连接的前端节流窗口 / Client-side warm-up throttle window. */
 export const DECISION_WARM_INTERVAL_MS = 30_000;
 
@@ -79,12 +30,15 @@ export function decisionNotice(settings: DecisionSettings): string | null {
     return null;
   return settings.reason ?? (settings.configured ? null : "未配置 key / 决策 API 未配置");
 }
+
 export function prefetchAutoOffNotice(settings: DecisionSettings): string | null {
   const ao = settings.prefetch_auto_off;
   if (!ao?.active) return null;
   return ao.reason || `近 ${ao.samples} 轮预取净收益为负（净收益 ${ao.net}），已自动将决策 API 分流降级为关闭`;
 }
+
 type ReadOnlyKey = "configured" | "reason" | "keys" | "saved_keys" | "environment_keys" | "prefetch_auto_off";
+
 type EditableKey = Exclude<keyof DecisionSettings, ReadOnlyKey>;
 
 /** The settings that this page changes: the name in the list of unsaved changes, and the value where the server sent none. */
@@ -113,6 +67,7 @@ const EDITABLE: { [K in EditableKey]-?: [label: string, missing?: DecisionSettin
   timeout_ms: ["自动化"],
   prefetch_locate: ["自动化"],
 };
+
 const EDITABLE_KEYS = Object.keys(EDITABLE) as EditableKey[];
 
 type DecisionPatch = Required<Omit<Pick<DecisionSettings, EditableKey>, "prefetch_prices">> &

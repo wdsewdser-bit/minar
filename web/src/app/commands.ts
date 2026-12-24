@@ -1,4 +1,3 @@
-import type { CommandPaletteItem } from "../features/inspector/types.ts";
 import {
   inspectorOpenPref,
   setInspectorOpenPref,
@@ -157,4 +156,13 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
     });
   }
   return items;
+}
+
+export interface CommandPaletteItem {
+  id: string;
+  label: string;
+  hint?: string;
+  category: "操作" | "检查器" | "会话" | "主题";
+  keywords?: string;
+  onSelect: () => void;
 }

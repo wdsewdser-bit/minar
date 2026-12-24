@@ -5,8 +5,8 @@ import {
   modelMismatch,
   modelOptionLabel,
   normalizeTarget,
-  type ProviderStatus,
 } from "../src/features/providers/providerStatus.ts";
+import type { ProviderStatus } from "../src/rpc/wire.ts";
 import { createInitialState, reduceState } from "../src/state/reducer.ts";
 
 const p: ProviderStatus = {

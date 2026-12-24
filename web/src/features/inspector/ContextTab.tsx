@@ -1,9 +1,10 @@
 import { createMemo, For, Show } from "solid-js";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import type { CacheKeepaliveStatus, ContextUsage, SessionView, TurnUsageSummary } from "../../types.ts";
-import { contextRingInfo, formatTurnUsage, type SessionWindow } from "../timeline/turns.ts";
 import { cacheKeepaliveText } from "../usage/cacheKeepalive.ts";
+import { contextRingInfo, type SessionWindow } from "../usage/contextUsage.ts";
 import type { SystemHealthInfo } from "../usage/systemHealth.ts";
+import { formatTurnUsage } from "../usage/turnUsage.ts";
 import type { PromptCacheState } from "../usage/usage.ts";
 
 /** How full the context window is, how long the prompt cache lives, and the health of the host. */

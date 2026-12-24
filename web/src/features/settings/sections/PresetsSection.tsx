@@ -1,9 +1,10 @@
 import { For, Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
 import { Icon } from "../../../components/ui.tsx";
+import { applyPreset } from "../../../state/features.ts";
 import type { FeaturePreset, HarnessFeatures } from "../../../types.ts";
 import type { SystemHealthInfo } from "../../usage/systemHealth.ts";
-import { applyPreset, PRESET_META } from "../features.ts";
+import { PRESET_META } from "../featureMeta.ts";
 
 const PRESET_TITLE: Record<FeaturePreset, string> = {
   ultra_saver: "ultra_saver · compact_2",

@@ -1,50 +1,5 @@
 import { formatBytes } from "../../lib/format/bytes.ts";
-
-export interface SystemHealthVolumeRaw {
-  label: string;
-  role: string;
-  path?: string;
-  free_bytes: number;
-  total_bytes: number;
-  used_bytes?: number;
-  used_percent?: number;
-  status: "ok" | "warning" | "critical" | string;
-}
-
-export interface SystemHealthDisksRaw {
-  warn_threshold_bytes?: number;
-  fail_closed_threshold_bytes?: number;
-  warning_below_threshold?: boolean;
-  fail_closed?: boolean;
-  volumes?: SystemHealthVolumeRaw[];
-}
-
-export interface SystemHealthDatabaseRaw {
-  db_bytes?: number;
-  wal_bytes?: number;
-  shm_bytes?: number;
-  schema_version?: number;
-  read_pool_size?: number;
-  rpc_read_slots_available?: number;
-}
-
-export interface SystemHealthResponse {
-  ok: boolean;
-  observed_at_ms?: number;
-  backend_commit?: string | null;
-  frontend_commit?: string | null;
-  server_instance_id?: string | null;
-  disks?: SystemHealthDisksRaw | null;
-  database?: SystemHealthDatabaseRaw | null;
-  hot_deploy_ready?: boolean;
-  hot_draining?: boolean;
-  hot_deploy_blockers?: string[];
-  running_background_jobs?: number;
-  running_daemons?: number;
-  running_subagents?: number;
-  active_turns?: number;
-  active_sessions?: number;
-}
+import type { SystemHealthResponse } from "../../rpc/wire.ts";
 
 export interface SystemHealthVolumeView {
   label: string;
@@ -52,25 +7,6 @@ export interface SystemHealthVolumeView {
   totalLabel: string;
   usedPercent: number | null;
   severity: "ok" | "warn" | "critical";
-}
-
-export interface SystemHealthInfo {
-  backendCommit: string | null;
-  volumes: SystemHealthVolumeView[];
-  dbLabel: string | null;
-  schemaVersion: number | null;
-  readPoolSize: number | null;
-  rpcReadSlotsAvailable: number | null;
-  hotDeployReady: boolean;
-  hotDraining: boolean;
-  blockingReason: string | null;
-  runningBackgroundJobs: number;
-  runningDaemons: number;
-  runningSubagents: number;
-  activeTurns: number;
-  /** Compact summary line for the sidebar dock. */
-  dockSummary: string;
-  dockSeverity: "ok" | "warn" | "critical";
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -172,4 +108,23 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
     dockSummary,
     dockSeverity,
   };
+}
+
+export interface SystemHealthInfo {
+  backendCommit: string | null;
+  volumes: SystemHealthVolumeView[];
+  dbLabel: string | null;
+  schemaVersion: number | null;
+  readPoolSize: number | null;
+  rpcReadSlotsAvailable: number | null;
+  hotDeployReady: boolean;
+  hotDraining: boolean;
+  blockingReason: string | null;
+  runningBackgroundJobs: number;
+  runningDaemons: number;
+  runningSubagents: number;
+  activeTurns: number;
+  /** Compact summary line for the sidebar dock. */
+  dockSummary: string;
+  dockSeverity: "ok" | "warn" | "critical";
 }

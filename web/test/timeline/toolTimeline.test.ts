@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getSessionTimelineProjection } from "../../src/features/timeline/turns.ts";
+import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 const callEvents = (events: DurableEvent[], owner: string) =>

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ComposerDrafts } from "../src/features/composer/composerDrafts.ts";
-import { applyPreset, effectiveHandoffPercent, validateHandoffThresholds } from "../src/features/settings/features.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpc/client.ts";
+import { applyPreset, effectiveHandoffPercent, validateHandoffThresholds } from "../src/state/features.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/state/reducer.ts";
 import { SessionRevisions } from "../src/state/revisions.ts";
 import type { DurableEvent } from "../src/types.ts";
@@ -1008,7 +1008,7 @@ test("C20. the first download leaves out what is opened later", async () => {
   };
   await visit("/src/app/App.tsx");
   assert.ok(
-    eager.has("/src/features/sessions/Sidebar.tsx") && eager.has("/src/features/timeline/turns.ts"),
+    eager.has("/src/features/sessions/Sidebar.tsx") && eager.has("/src/features/timeline/projection.ts"),
     "the walk follows static imports",
   );
   const later = ["Settings", "InspectorContent", "SubagentPanel", "Ledger", "AutomationList", "RunReceipt"];

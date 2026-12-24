@@ -1,3 +1,5 @@
+import type { DeviceRow } from "../../rpc/wire.ts";
+
 /**
  * 配对相关的纯函数：短码规范化、链接片段解析、倒计时。
  * Pure pairing helpers: short-code normalization, link fragment parsing, countdowns.
@@ -6,8 +8,10 @@
  */
 
 export const PAIR_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
 /** 与 auth.key 对应的根设备 id；服务端拒绝撤销它 / Root device bound to auth.key; the server refuses to revoke it. */
 export const ROOT_DEVICE_ID = "local-admin";
+
 export const PAIR_CODE_LENGTH = 8;
 
 /** 单用户自己的设备可执行文件操作，但不自动授予管理权限。/ Personal devices may execute, without granting Manage. */
@@ -65,23 +69,6 @@ export function absolutePairUrl(pairUrl: string, origin: string): string {
 export function pairRemainingMs(expiresAtMs: number | null, nowMs: number): number {
   if (expiresAtMs === null) return 0;
   return Math.max(0, expiresAtMs - nowMs);
-}
-
-export interface PairInfo {
-  code: string;
-  pair_url: string | null;
-  phone_entry_ready: boolean;
-  lan_url?: string | null;
-  expires_at_ms: number;
-}
-
-export interface DeviceRow {
-  id: string;
-  label: string;
-  scopes: string[];
-  created_at_ms: number;
-  last_seen_ms?: number | null;
-  revoked_at_ms?: number | null;
 }
 
 export function isRevoked(device: DeviceRow): boolean {

@@ -4,6 +4,7 @@ import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
 import { Icon, Popover, Toggle } from "../../components/ui.tsx";
 import { errorText } from "../../lib/errors.ts";
+import type { FieldDrafts } from "../../lib/fieldDrafts.ts";
 import {
   formatTokens,
   parseContextWindowInput,
@@ -11,9 +12,10 @@ import {
   type TokenInput,
   tokenInput,
 } from "../../lib/format/tokens.ts";
+import type { CacheKeepaliveConfig } from "../../rpc/wire.ts";
 import type { ModelListResponse, ModelPoolItem, ProviderWindowInfo } from "../../types.ts";
 import { modelLabel } from "../providers/providerStatus.ts";
-import { type CacheKeepaliveConfig, formatDurationInput } from "../usage/cacheKeepalive.ts";
+import { formatDurationInput } from "../usage/cacheKeepalive.ts";
 import type { createKeepaliveDraft } from "./cards/CacheKeepaliveCard.tsx";
 import {
   editOverride,
@@ -23,7 +25,6 @@ import {
   overridePlaceholder,
 } from "./keepaliveOverrides.ts";
 import { DEFAULT_OUTPUT_TOKENS, outputSourceLabel } from "./outputLimit.ts";
-import type { FieldDrafts } from "./settingsDraft.ts";
 
 /** The error of a change to a model, with what to do about it. */
 export function modelToggleError(err: unknown): string {

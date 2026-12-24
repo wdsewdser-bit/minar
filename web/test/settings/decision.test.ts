@@ -3,12 +3,12 @@ import test from "node:test";
 import {
   changedDecisionLabels,
   DECISION_WARM_INTERVAL_MS,
-  type DecisionSettings,
   decisionNotice,
   decisionPatch,
   makeDecisionWarmer,
   prefetchAutoOffNotice,
 } from "../../src/features/settings/cards/decision.ts";
+import type { DecisionSettings } from "../../src/rpc/wire.ts";
 
 const base: DecisionSettings = {
   api_key_env: "GEMINI_API_KEY",

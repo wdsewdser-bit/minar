@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type DeviceRow, groupLocalBrowsers } from "../src/features/auth/pairing.ts";
+import { groupLocalBrowsers } from "../src/features/auth/pairing.ts";
+import type { DeviceRow } from "../src/rpc/wire.ts";
 
 test("old Local browser records collapse by last use, without deleting or hiding other devices", () => {
   const rows: DeviceRow[] = [

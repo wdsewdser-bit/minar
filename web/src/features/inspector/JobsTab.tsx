@@ -1,8 +1,8 @@
 import { Show } from "solid-js";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { stateLabel } from "../../lib/labels.ts";
+import type { DaemonRecord, JobRecord } from "../../rpc/wire.ts";
 import { isActiveJob } from "./jobs.ts";
-import type { DaemonRecord, JobRecord } from "./types.ts";
 
 export type DaemonAction = "start" | "stop" | "restart" | "logs";
 

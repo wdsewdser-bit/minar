@@ -4,17 +4,14 @@ import { NumberField } from "../../../components/NumberField.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/ui.tsx";
 import { errorText } from "../../../lib/errors.ts";
+import type { SaveItem } from "../../../lib/fieldDrafts.ts";
 import { visibleTimer } from "../../../lib/visibility.ts";
-import type { SaveItem } from "../settingsSave.ts";
+import type { McpConfig, McpServerConfig, McpServerStatus, McpStateResponse } from "../../../rpc/wire.ts";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
   isMcpDraftDirty,
-  type McpConfig,
   type McpRawServerDraft,
-  type McpServerConfig,
-  type McpServerStatus,
-  type McpStateResponse,
   parseArgsText,
   parseCommaList,
   parseEnvJson,

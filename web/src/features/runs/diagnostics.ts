@@ -1,6 +1,7 @@
-import { type RunReceipt, runElapsedMs } from "./receipt.ts";
+import type { MarkKind, ResponseSample, RunReceipt, SampleClass } from "../../rpc/wire.ts";
+import { runElapsedMs } from "./receipt.ts";
 
-export const CLASSES = {
+export const CLASSES: Record<SampleClass, string> = {
   read: "读取",
   edit: "编辑",
   execute: "执行",
@@ -11,38 +12,21 @@ export const CLASSES = {
   mixed: "混合",
   no_tool: "无工具",
   unknown: "类别未知",
-} as const;
-export const MARKS = { window: "换窗", advice: "换窗提示", hint: "高上下文提示", cooldown: "冷却拒绝" } as const;
-type Kind = keyof typeof CLASSES;
-type MarkKind = keyof typeof MARKS;
-type Timing = "dispatch" | "stream";
-export interface ResponseSample {
-  key: string;
-  at_ms: number;
-  duration_ms: number | null;
-  timing: Timing;
-  class: Kind | null;
-  batch: number | null;
-  input: number | null;
-  read: number | null;
-  write: number | null;
-  output: number | null;
-  estimated_usd: number | null;
-  basis: string | null;
-}
-export interface Diagnostics {
-  version: 1;
-  rows_with_ids: number;
-  balanced_rows: number;
-  truncated: boolean;
-  samples: ResponseSample[];
-  marks: { kind: MarkKind; at_ms: number }[];
-  marks_truncated: boolean;
-}
+};
+
+export const MARKS: Record<MarkKind, string> = {
+  window: "换窗",
+  advice: "换窗提示",
+  hint: "高上下文提示",
+  cooldown: "冷却拒绝",
+};
+
 const known = (n: number | null): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
 function sum(items: (number | null)[]) {
   return items.length && items.every(known) ? items.reduce((a, b) => a + b, 0) : null;
 }
+
 const unique = <T>(values: (T | null)[]): T | null =>
   values.length && values.every((v) => v === values[0]) ? values[0]! : null;
 
@@ -61,7 +45,7 @@ export function inspectRun(receipt: RunReceipt) {
       d.balanced_rows === receipt.coverage.total &&
       receipt.ended_at_ms != null,
   );
-  const byClass = new Map<Kind, ResponseSample[]>();
+  const byClass = new Map<SampleClass, ResponseSample[]>();
   const batch = { single: 0, multiple: 0, noTool: 0, unknown: 0, longest: 0 };
   let streak = 0;
   let cursor = 0;
@@ -144,6 +128,7 @@ export const METRICS = {
   multiple: "批量",
   longest: "最长连续单发",
 };
+
 type Inspection = ReturnType<typeof inspectRun>;
 
 export function compareRuns(base: Inspection, current: Inspection) {

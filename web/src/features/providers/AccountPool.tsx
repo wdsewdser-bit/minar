@@ -4,10 +4,10 @@ import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
 import { SettingsCard, SettingsRow } from "../../components/SettingsCard.tsx";
 import { errorText } from "../../lib/errors.ts";
+import type { FieldDrafts } from "../../lib/fieldDrafts.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import { createPoll } from "../../lib/poll.ts";
 import type { AccountMethod } from "../../rpc/methods.ts";
-import type { FieldDrafts } from "../settings/settingsDraft.ts";
 
 type Answer = Record<string, unknown>;
 export type AccountAction = (method: AccountMethod, params?: Record<string, unknown>) => Promise<Answer>;

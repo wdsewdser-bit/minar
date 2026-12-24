@@ -5,18 +5,18 @@ import { Dialog, Icon, Select } from "../../components/ui.tsx";
 import { errorText } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import { zhOnly, zhReason } from "../../lib/text.ts";
+import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 import type { ProviderDeleteResult } from "../../types.ts";
 import {
   addCustomModel,
   customDraftFields,
   looksLikeKey,
   type ProviderDraft,
-  type ProviderSave,
   providerPayload,
   usePastedKey,
   validateProviderDraft,
-} from "../settings/settingsSave.ts";
-import { type ProviderStatus, providerAvailability, unavailableProviderLabel } from "./providerStatus.ts";
+} from "./providerDraft.ts";
+import { providerAvailability, unavailableProviderLabel } from "./providerStatus.ts";
 
 const CONNECTIVITY: Record<string, string> = { unchecked: "未检测", reachable: "可连通", unreachable: "不可连通" };
 const CONVERSATION: Record<string, string> = {

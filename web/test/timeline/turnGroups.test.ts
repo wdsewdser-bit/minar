@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { turnFlow } from "../../src/features/timeline/turns.ts";
+import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
 import { isFoldOpen, setFoldOpen } from "../../src/lib/foldState.ts";
 import type { DurableEvent, SessionView } from "../../src/types.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
@@ -150,7 +150,7 @@ test("failed tools mark group header and interactive tools stay visible outside 
   assert.match(html, /class="flow-group-alerts"[\s\S]*?等待用户确认修改/);
 });
 
-import { resolveGroupFoldKey } from "../../src/features/timeline/turns.ts";
+import { resolveGroupFoldKey } from "../../src/features/timeline/turnFlow.ts";
 
 test("resolveGroupFoldKey preserves group key when earlier tool is prepended during resync", () => {
   const liveGroupKeys = new Map<string, string>();

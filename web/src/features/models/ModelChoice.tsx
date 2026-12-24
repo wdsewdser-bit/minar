@@ -4,6 +4,7 @@ import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { listHighlight } from "../../components/listHighlight.ts";
 import { Icon, Popover, Select, type SelectOption } from "../../components/ui.tsx";
 import { zhReason } from "../../lib/text.ts";
+import type { ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingInfo, TierBindingTarget } from "../../types.ts";
 import {
   autoThinkingReason,
@@ -12,7 +13,6 @@ import {
   modelLabel,
   modelOptionLabel,
   normalizeTarget,
-  type ProviderStatus,
   sessionThinkingChoices,
   thinkingChoices,
   unavailableProviderLabel,

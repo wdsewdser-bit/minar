@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createFieldDrafts } from "../src/features/settings/settingsDraft.ts";
 import { runSaveItems, saveWithSecret } from "../src/features/settings/settingsSave.ts";
-import { getSessionTimelineProjection } from "../src/features/timeline/turns.ts";
-import { type CacheKeepaliveConfig, mergeKeepalive } from "../src/features/usage/cacheKeepalive.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { mergeKeepalive } from "../src/features/usage/cacheKeepalive.ts";
+import { createFieldDrafts } from "../src/lib/fieldDrafts.ts";
 import { HarnessRpcClient } from "../src/rpc/client.ts";
+import type { CacheKeepaliveConfig } from "../src/rpc/wire.ts";
 import { backendNotices, createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent } from "../src/types.ts";
 

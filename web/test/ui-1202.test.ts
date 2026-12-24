@@ -4,13 +4,9 @@ import test from "node:test";
 import { idleBackgroundNote, runActivity } from "../src/features/runs/runStatus.ts";
 import { mergeSubagentItems } from "../src/features/subagents/subagentPoll.ts";
 import { splitSubagents } from "../src/features/subagents/subagents.ts";
-import {
-  callInBackground,
-  callRunEnded,
-  getSessionTimelineProjection,
-  orderMessagesByRun,
-  turnFlow,
-} from "../src/features/timeline/turns.ts";
+import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { callInBackground, callRunEnded, turnFlow } from "../src/features/timeline/turnFlow.ts";
 import { cacheKeepaliveText } from "../src/features/usage/cacheKeepalive.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/features/usage/usage.ts";
 import { formatElapsed } from "../src/lib/format/time.ts";

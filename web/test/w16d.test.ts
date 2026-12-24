@@ -1,13 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  family,
-  modelChoices,
-  normalizeTarget,
-  type ProviderStatus,
-  thinkingChoices,
-} from "../src/features/providers/providerStatus.ts";
+import { family, modelChoices, normalizeTarget, thinkingChoices } from "../src/features/providers/providerStatus.ts";
 import { explainError } from "../src/lib/errors.ts";
+import type { ProviderStatus } from "../src/rpc/wire.ts";
 import { createInitialState, reduceState } from "../src/state/reducer.ts";
 
 test("DeepSeek sparse advertised effort keeps all five UI choices", () => {

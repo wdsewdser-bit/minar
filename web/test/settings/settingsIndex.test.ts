@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FEATURE_FLAGS_META } from "../../src/features/settings/features.ts";
+import { FEATURE_FLAGS_META } from "../../src/features/settings/featureMeta.ts";
 import { searchSettings, showsFlag, showsRow } from "../../src/features/settings/settingsIndex.ts";
 
 const labels = (query: string) => searchSettings(query).map((hit) => hit.label);

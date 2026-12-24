@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { formatTurnUsage, getSessionTimelineProjection } from "../../src/features/timeline/turns.ts";
+import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
+import { formatTurnUsage } from "../../src/features/usage/turnUsage.ts";
 import { latestChatGptFast } from "../../src/features/usage/usage.ts";
 import { createInitialState, reduceState } from "../../src/state/reducer.ts";
 import type { DurableEvent } from "../../src/types.ts";

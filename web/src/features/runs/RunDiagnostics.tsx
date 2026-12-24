@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
+import type { RunReceipt } from "../../rpc/wire.ts";
 import { CLASSES, compareRuns, inspectRun, MARKS, METRICS } from "./diagnostics.ts";
-import { type RunReceipt, receiptTokens } from "./receipt.ts";
+import { receiptTokens } from "./receipt.ts";
 
 // Ephemeral, client-scoped numeric data only. Do not put comparison state in
 // the account, the project, localStorage or the next logged-in client.

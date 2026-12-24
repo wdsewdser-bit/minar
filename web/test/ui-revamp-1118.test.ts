@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import {
-  contextRingInfo,
-  getSessionTimelineProjection,
-  prefetchReasonLabel,
-  selectContextUsage,
-  turnFlow,
-} from "../src/features/timeline/turns.ts";
+import { prefetchReasonLabel } from "../src/features/timeline/prefetch.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { turnFlow } from "../src/features/timeline/turnFlow.ts";
+import { contextRingInfo, selectContextUsage } from "../src/features/usage/contextUsage.ts";
 import { zhOnly, zhReason } from "../src/lib/text.ts";
 import { visibleText } from "./helpers/html.ts";
 import { ssrServer } from "./helpers/viteServer.ts";

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ProviderStatus } from "../../src/features/providers/providerStatus.ts";
 import { autoThinkingReason, providerAvailability } from "../../src/features/providers/providerStatus.ts";
+import type { ProviderStatus } from "../../src/rpc/wire.ts";
 
 const base = { provider_id: "c", kind: "claude-bridge", available: true } as ProviderStatus;
 test("automatic effort requires discovered model support, including Haiku", () => {

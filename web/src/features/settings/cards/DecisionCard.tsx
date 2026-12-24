@@ -6,7 +6,8 @@ import { SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Icon, Select, Toggle } from "../../../components/ui.tsx";
 import { errorText } from "../../../lib/errors.ts";
 import { formatTime } from "../../../lib/format/time.ts";
-import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decision.ts";
+import type { DecisionSettings as Settings } from "../../../rpc/wire.ts";
+import { decisionNotice, prefetchAutoOffNotice } from "./decision.ts";
 
 /**
  * 自动化分区，只编辑草稿；持久化统一走设置页底部保存条 / Decision API section; edits a draft only,

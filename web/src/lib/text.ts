@@ -14,3 +14,7 @@ export function zhReason(text: string | null | undefined, available?: boolean): 
   if (/unreachable|connect|refused|network/i.test(t)) return "无法连通，请检查地址和网络后重新检测";
   return available ? "可用" : "不可用，请重新检测";
 }
+
+export function asStr(v: unknown): string | undefined {
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}

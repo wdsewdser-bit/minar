@@ -85,7 +85,8 @@ test("bare error and provider unavailable explain what to verify instead of a ge
   assert.match(explainError("capability unsupported: provider:chatgpt"), /模型通道/);
 });
 
-import { getSessionTimelineProjection, windowLabel } from "../src/features/timeline/turns.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { windowLabel } from "../src/features/usage/contextUsage.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("window number counts only skeletal handoffs and never borrows a reason from a different epoch", () => {

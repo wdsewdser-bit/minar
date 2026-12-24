@@ -8,7 +8,7 @@ const { load } = await ssrServer();
 const { Markdown, createBlockParser, reuseBlocks } = await load("/src/components/Markdown.tsx");
 /** A fresh parser has nothing to reuse, so this is the full parse. */
 const parseBlocks = (text: string) => createBlockParser()(text);
-const { stripNotes } = await load("/src/features/timeline/turns.ts");
+const { stripNotes } = await load("/src/features/timeline/turnFlow.ts");
 test("real Markdown rendering supports bold, lists, code blocks and safe links", () => {
   const html = renderToString(() =>
     Markdown({

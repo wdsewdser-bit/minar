@@ -8,9 +8,9 @@ import {
   modelLabel,
   modelVisionSupport,
   normalizeTarget,
-  type ProviderStatus,
   thinkingChoices,
 } from "../../src/features/providers/providerStatus.ts";
+import type { ProviderStatus } from "../../src/rpc/wire.ts";
 import type { ModelPoolItem } from "../../src/types.ts";
 import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";

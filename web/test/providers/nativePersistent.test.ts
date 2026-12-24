@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  type ProviderStatus,
-  sessionThinkingChoices,
-  thinkingChoices,
-} from "../../src/features/providers/providerStatus.ts";
+import { sessionThinkingChoices, thinkingChoices } from "../../src/features/providers/providerStatus.ts";
+import type { ProviderStatus } from "../../src/rpc/wire.ts";
 
 const model = "gpt-6.3-astra";
 const base = {

@@ -8,10 +8,10 @@ import { LedgerTab } from "../features/inspector/LedgerTab.tsx";
 import type { WorkbenchTab } from "../features/inspector/types.ts";
 import { LedgerPanel } from "../features/ledger/Ledger.tsx";
 import { thinkingLabel } from "../features/models/ModelChoice.tsx";
-import { effectiveHandoffPercent } from "../features/settings/features.ts";
 import { SubagentDetail, SubagentList, TeamCards } from "../features/subagents/SubagentPanel.tsx";
 import { boardChanged } from "../features/subagents/subagentPoll.ts";
 import { inspectorTabPref } from "../lib/prefs.ts";
+import { effectiveHandoffPercent } from "../state/features.ts";
 import { useApp } from "./context.ts";
 
 function DiffView() {
