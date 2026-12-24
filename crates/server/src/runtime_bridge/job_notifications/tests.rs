@@ -27,7 +27,7 @@ async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
 }
 
 /// The receipt of a notice, once a turn has taken it. `rounds` does not count a delivery to a busy session.
-async fn delivered(f: &Fixture, id: &str) -> harness_store::JobNotificationRecord {
+async fn delivered(f: &Fixture, id: &str) -> JobNotificationRecord {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match f.service.store.get_job_notification(id).unwrap() {
