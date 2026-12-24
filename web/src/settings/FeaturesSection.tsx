@@ -1,5 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
 import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
+import { LoadError } from "../components/LoadError.tsx";
 import { NumberField } from "../components/NumberField.tsx";
 import { parseOutputLimitInput } from "../outputLimitCore.ts";
 import {
@@ -442,12 +443,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                         </p>
                       </Show>
                       <Show when={props.sessionFlagsError}>
-                        <p class="inline-alert">
-                          未能读取会话设置。
-                          <button type="button" class="btn-link" onClick={props.onRetrySessionFlags}>
-                            重试
-                          </button>
-                        </p>
+                        <LoadError message="未能读取会话设置。" onRetry={props.onRetrySessionFlags} />
                       </Show>
                     </>
                   )}

@@ -57,6 +57,7 @@ import {
 import { createFieldDrafts } from "./settingsDraft.ts";
 import type { ProviderSave } from "./settingsSave.ts";
 import {
+  errorText,
   featureSaveRequest,
   runSaveItems,
   type SaveItem,
@@ -337,8 +338,12 @@ export function Settings(props: SettingsProps) {
       setDecisionSaved(s);
       setDecisionDraft({ ...s });
       setDecisionError("");
-    } catch {
-      setDecisionError("当前服务暂不支持智能选档决策设置");
+    } catch (error) {
+      setDecisionError(
+        isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "decision.get")
+          ? "当前服务暂不支持智能选档决策设置"
+          : "智能决策设置读取失败：" + errorText(error),
+      );
     } finally {
       setDecisionBusy(false);
     }

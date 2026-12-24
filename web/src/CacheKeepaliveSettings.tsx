@@ -5,6 +5,7 @@ import {
   mergeKeepalive,
   parseDurationInput,
 } from "./cacheKeepaliveCore.ts";
+import { DraftPending } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
 import { Toggle } from "./ui.tsx";
@@ -90,7 +91,7 @@ export function CacheKeepaliveSettings(props: {
   return (
     <section class="keepalive">
       <h3 class="group-h">提示缓存保活</h3>
-      <Show when={draft()} fallback={<p class="muted">{error() || "正在读取服务端设置…"}</p>}>
+      <Show when={draft()} fallback={<DraftPending state={s} />}>
         {(c) => (
           <div class="settings-group">
             <div class="row">

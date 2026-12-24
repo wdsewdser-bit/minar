@@ -1,6 +1,8 @@
 import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { type AgyAccount, agyAuthorizationUrl } from "./agyCore.ts";
+import { LoadError } from "./components/LoadError.tsx";
 import { createPoll } from "./poll.ts";
+import { errorText } from "./settingsSave.ts";
 
 export type AgyAction = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
@@ -9,6 +11,7 @@ const PENDING_POLL_MS = 2000;
 export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   const [busy, setBusy] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
+  const [loadError, setLoadError] = createSignal("");
   const [accounts, setAccounts] = createSignal<AgyAccount[]>([]);
   const [autoRotate, setAutoRotate] = createSignal(true);
   const [loginState, setLoginState] = createSignal("idle");
@@ -57,8 +60,10 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
     apply: (value) => {
       apply(value);
       setLoaded(true);
+      setLoadError("");
       return isPending() ? PENDING_POLL_MS : null;
     },
+    failed: (error) => setLoadError(errorText(error)),
   });
 
   createEffect(
@@ -175,6 +180,9 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
       </Show>
       <Show when={!props.canManage}>
         <p class="row-d">需要管理权限才能管理 AGY 账号。</p>
+      </Show>
+      <Show when={props.canManage && loadError()}>
+        {(error) => <LoadError message={"AGY 账号读取失败：" + error()} onRetry={() => void poll.refresh()} />}
       </Show>
       <Show when={props.canManage && loaded()}>
         <div class="row">

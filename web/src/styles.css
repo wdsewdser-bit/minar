@@ -607,6 +607,14 @@ textarea {
   color: var(--warn-text);
   margin-top: 2px;
 }
+.load-error > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.load-error > .btn-link {
+  flex: none;
+  padding: 0;
+}
 .window-switch {
   display: flex;
   flex-wrap: wrap;

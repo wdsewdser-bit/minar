@@ -13,6 +13,7 @@ import {
   ROOT_DEVICE_ID,
 } from "./pairingCore.ts";
 import { qrSvg } from "./qr.ts";
+import { errorText } from "./settingsSave.ts";
 import { visibleClock } from "./visibility.ts";
 
 export interface DevicesProps {
@@ -21,10 +22,6 @@ export interface DevicesProps {
   listDevices: () => Promise<DeviceRow[]>;
   revokeDevice: (deviceId: string) => Promise<void>;
   onNotice: (message: string) => void;
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 function formatTime(ms: number | null | undefined): string {

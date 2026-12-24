@@ -1,4 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
+import { LoadError } from "../components/LoadError.tsx";
 import { ModelChoice } from "../ModelChoice.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../types.ts";
@@ -383,17 +384,18 @@ export function AutomationsSection(props: AutomationsSectionProps) {
         )}
       </Show>
 
+      <Show when={props.loadError}>
+        <LoadError message={"自动化任务读取失败：" + props.loadError} busy={props.loading} onRetry={props.onRefresh} />
+      </Show>
       <div class="sv2-auto-list">
         <Show
           when={props.automations.length > 0}
           fallback={
-            <div class="sv2-empty-hint">
-              {props.loading
-                ? "正在读取自动化任务列表…"
-                : props.loadError
-                  ? `自动化任务读取失败：${props.loadError}`
-                  : "暂无定时自动化任务，点右上角「新建任务」即可创建。"}
-            </div>
+            <Show when={!props.loadError}>
+              <div class="sv2-empty-hint">
+                {props.loading ? "正在读取自动化任务列表…" : "暂无定时自动化任务，点右上角「新建任务」即可创建。"}
+              </div>
+            </Show>
           }
         >
           <For each={props.automations}>

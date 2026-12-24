@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import { type CacheKeepaliveStatus, cacheKeepaliveText } from "./cacheKeepaliveCore.ts";
+import { LoadError } from "./components/LoadError.tsx";
 import { InspectorShell } from "./InspectorShell.tsx";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
@@ -753,9 +754,11 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
           </Show>
 
           <Show when={props.autoError}>
-            <p class="inline-note" role="alert">
-              自动化任务读取失败：{props.autoError}
-            </p>
+            <LoadError
+              message={"自动化任务读取失败：" + props.autoError}
+              busy={props.autoLoading}
+              onRetry={props.onRefreshAutomations}
+            />
           </Show>
           <Show
             when={props.automations.length > 0}

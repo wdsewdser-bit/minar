@@ -1,4 +1,5 @@
 import { For, onMount, Show } from "solid-js";
+import { LoadError } from "./components/LoadError.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
 
 export function createChannelDraft(
@@ -86,9 +87,14 @@ export function ClaudeChannelSettings(props: {
         </div>
       </div>
       <Show when={error()}>
-        <div class="inline-alert" role="alert">
-          {error()}
-        </div>
+        <Show
+          when={draft()}
+          fallback={<LoadError message={"读取失败：" + error()} onRetry={() => void props.state.load()} />}
+        >
+          <p class="inline-alert" role="alert">
+            {error()}
+          </p>
+        </Show>
       </Show>
     </section>
   );

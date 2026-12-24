@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
+import { LoadError } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
 import {
   ANODE_DEFAULT_SERVER,
@@ -278,7 +279,7 @@ export function McpSettings(props: {
 
   return (
     <section class="mcp-settings">
-      <Show when={error()}>
+      <Show when={state() && error()}>
         <p class="inline-alert" role="alert">
           {error()}
         </p>
@@ -291,7 +292,14 @@ export function McpSettings(props: {
 
       <Show
         when={state()}
-        fallback={<p class="muted">{props.load ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}
+        fallback={
+          <Show
+            when={error()}
+            fallback={<p class="muted">{props.load ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}
+          >
+            {(text) => <LoadError message={"MCP 配置读取失败：" + text()} onRetry={() => void refresh()} />}
+          </Show>
+        }
       >
         <h3 class="group-h">工具目录</h3>
         <div class="settings-group">

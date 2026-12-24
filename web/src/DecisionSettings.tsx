@@ -1,4 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
+import { LoadError } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
 import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
@@ -43,9 +44,7 @@ export function DecisionSection(props: {
         使用 Gemini 做决策时，可能按请求发送相关对话、账本或代码片段。开启前请确认允许将这些数据发给 Google。
       </div>
       <Show when={props.loadError}>
-        <p class="warn-text" role="alert">
-          {props.loadError}
-        </p>
+        <LoadError message={props.loadError} busy={props.busy} onRetry={props.onRefresh} />
       </Show>
       <Show when={props.settings}>
         {(s) => (
