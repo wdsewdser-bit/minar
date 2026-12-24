@@ -166,37 +166,25 @@ impl ChatGptSession {
         let auth = &account.auth;
         let login = |e: AuthError| Failure::Account(e.to_string());
         let transport = self.image_transport().map_err(login)?;
-        let mut credential = auth.access_credential(auth::unix_now()).await.map_err(login)?;
-        let mut refreshed = false;
-        let response = loop {
-            let spec = HttpRequestSpec {
-                url: url.into(),
-                headers: vec![
-                    ("content-type".into(), "application/json".into()),
-                    ("accept".into(), "application/json".into()),
-                    ("chatgpt-account-id".into(), auth.account_id().into()),
-                    ("originator".into(), "harness".into()),
-                    ("authorization".into(), format!("Bearer {}", credential.token)),
-                ],
-                body: body.clone(),
-            };
-            match transport.post_sse(spec, cancel.clone()).await {
-                Ok(response) => break response,
-                Err(HttpTransportError::Status(failure)) if failure.status == 401 && !refreshed => {
-                    refreshed = true;
-                    credential = auth
-                        .refresh_rejected(credential.generation, credential.authorization_epoch, auth::unix_now())
-                        .await
-                        .map_err(login)?
-                        .ok_or_else(|| login(AuthError::LoginRequired))?;
-                }
-                Err(HttpTransportError::Status(failure)) => return Err(status_failure(failure, quota_now_ms())),
-                Err(HttpTransportError::Transport { message, retryable }) => {
-                    return Err(Failure::Request(ProviderError::Transport { message, retryable }))
-                }
-                Err(HttpTransportError::Cancelled) => return Err(Failure::Request(ProviderError::Cancelled)),
-            }
+        let send = |token: String| {
+            let headers = vec![
+                ("content-type".into(), "application/json".into()),
+                ("accept".into(), "application/json".into()),
+                ("chatgpt-account-id".into(), auth.account_id().into()),
+                ("originator".into(), "harness".into()),
+                ("authorization".into(), format!("Bearer {token}")),
+            ];
+            transport.post_sse(HttpRequestSpec { url: url.into(), headers, body: body.clone() }, cancel.clone())
         };
+        let refused = |answer: &Result<_, HttpTransportError>| matches!(answer, Err(HttpTransportError::Status(failure)) if failure.status == 401);
+        let answer = auth.with_token(send, refused).await.map_err(login)?;
+        let response = answer.map_err(|error| match error {
+            HttpTransportError::Status(failure) => status_failure(failure, quota_now_ms()),
+            HttpTransportError::Transport { message, retryable } => {
+                Failure::Request(ProviderError::Transport { message, retryable })
+            }
+            HttpTransportError::Cancelled => Failure::Request(ProviderError::Cancelled),
+        })?;
         read_image(response).await.map_err(Failure::Request)
     }
 

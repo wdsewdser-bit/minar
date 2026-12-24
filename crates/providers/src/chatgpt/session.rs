@@ -574,25 +574,8 @@ impl ChatGptSession {
     }
 
     async fn refresh_usage(account: &Account) -> Result<(), AuthError> {
-        let auth = &account.auth;
-        let token = auth.access_token(auth::unix_now()).await?;
         let sampled_at = quota_now_ms();
-        let response = native::client()
-            .get(native::USAGE_URL)
-            .bearer_auth(token)
-            .header("chatgpt-account-id", auth.account_id())
-            .header("originator", "harness")
-            .send()
-            .await
-            .map_err(|_| AuthError::Temporary)?;
-        if !response.status().is_success() {
-            return Err(if matches!(response.status().as_u16(), 401 | 403) {
-                AuthError::LoginRequired
-            } else {
-                AuthError::Temporary
-            });
-        }
-        let value: Value = response.json().await.map_err(|_| AuthError::InvalidTokens)?;
+        let value = native::get_json(&account.auth, native::USAGE_URL).await?;
         account.quota.lock().unwrap().observe_usage(&value, sampled_at);
         Ok(())
     }
@@ -818,25 +801,8 @@ impl ChatGptSession {
     }
 
     async fn fetch_models(account: Account) -> Result<Value, AuthError> {
-        let auth = &account.auth;
-        let token = auth.access_token(auth::unix_now()).await?;
-        let response = native::client()
-            .get(format!("{}/models", native::BASE_URL))
-            .query(&[("client_version", native::CATALOG_VERSION)])
-            .bearer_auth(token)
-            .header("chatgpt-account-id", auth.account_id())
-            .header("originator", "harness")
-            .send()
-            .await
-            .map_err(|_| AuthError::Temporary)?;
-        if !response.status().is_success() {
-            return Err(if matches!(response.status().as_u16(), 401 | 403) {
-                AuthError::LoginRequired
-            } else {
-                AuthError::Temporary
-            });
-        }
-        response.json().await.map_err(|_| AuthError::Temporary)
+        let url = format!("{}/models?client_version={}", native::BASE_URL, native::CATALOG_VERSION);
+        native::get_json(&account.auth, &url).await
     }
 
     async fn discover_with<F, Fut>(&self, fetch: F) -> Result<Vec<String>, AuthError>

@@ -1,6 +1,6 @@
 //! Responses wire adapter for the audited direct subscription endpoint.
 //! Keep explicit transport injection for offline contracts.
-use super::auth::{unix_now, AuthError, AuthManager};
+use super::auth::{AuthError, AuthManager};
 use crate::stream::{
     open_model_stream_with_opener, post_within_budget, RetryBudget, SharedRetryBudget, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
 };
@@ -239,44 +239,30 @@ impl Attempts {
         budget: SharedRetryBudget,
         cancel: CancellationToken,
     ) -> Result<(HttpSseResponse, HttpRequestSpec), ProviderError> {
-        let mut credential = tokio::select! {
+        let send = |token: String| {
+            let spec = self.spec(&token);
+            let (transport, budget, cancel) = (&self.transport, &budget, &cancel);
+            async move { post_preserving_auth_status(transport, &spec, budget, cancel).await.map(|sent| (sent, spec)) }
+        };
+        let refused = |answer: &Result<_, RequestFailure>| matches!(answer, Err(RequestFailure::Status(failure)) if failure.status == 401);
+        let answer = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            credential = self.auth.access_credential(unix_now()) => credential?,
+            answer = self.auth.with_token(send, refused) => answer?,
         };
-        let mut refreshed = false;
-        loop {
-            let spec = self.spec(&credential.token);
-            let failure = match post_preserving_auth_status(&self.transport, &spec, &budget, &cancel).await {
-                Ok(response) => return Ok((response, spec)),
-                Err(RequestFailure::Provider(error)) => return Err(error),
-                Err(RequestFailure::Status(failure)) => failure,
-            };
-            let auth_required = |message: String| ProviderError::AuthRequired { message };
-            match failure.status {
-                // The model is not for this account; its login is fine.
-                403 => {
-                    let capability = format!("HTTP 403: permission denied for model {}", self.model_id);
-                    return Err(ProviderError::CapabilityUnsupported { capability });
-                }
-                401 if !refreshed => {
-                    let renewed = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                        renewed = self.auth.refresh_rejected(credential.generation, credential.authorization_epoch, unix_now()) => renewed?,
-                    };
-                    credential = renewed.ok_or_else(|| {
-                        auth_required("HTTP 401 for superseded credentials; current authorization unchanged".into())
-                    })?;
-                    refreshed = true;
-                }
-                status => {
-                    return Err(auth_required(format!(
-                        "HTTP {status}: request credentials rejected after refresh; no account fallback"
-                    )));
-                }
-            }
-        }
+        answer.map_err(|failure| match failure {
+            RequestFailure::Provider(error) => error,
+            // The model is not for this account; its login is fine.
+            RequestFailure::Status(failure) if failure.status == 403 => ProviderError::CapabilityUnsupported {
+                capability: format!("HTTP 403: permission denied for model {}", self.model_id),
+            },
+            RequestFailure::Status(failure) => ProviderError::AuthRequired {
+                message: format!(
+                    "HTTP {}: request credentials rejected after refresh; no account fallback",
+                    failure.status
+                ),
+            },
+        })
     }
 }
 
