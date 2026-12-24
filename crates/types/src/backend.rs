@@ -1,10 +1,5 @@
 //! Plain data shared by all backends and providers. The async traits that use it live in
 //! `harness-providers`, so this crate needs no async runtime.
-//!
-//! Pure data types for backend and provider boundaries (SPEC 3.2).
-//! Note: Async traits (RequestProvider, SessionBackendFactory, BackendControl) that depend on
-//! Stream / CancellationToken belong in the `harness-providers` crate. This crate avoids
-//! tokio/futures/tokio-util and freezes only owned, lifetime-free data types.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,60 +19,52 @@ pub fn is_agy_kind(kind: &str) -> bool {
     matches!(kind, "agy" | "agy-bridge")
 }
 
-/// Rewind-Squash execution strategy per backend track.
+/// How a channel gets rid of finished work in its context window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SquashStrategy {
-    /// Direct array rewind.
+    /// Every request carries all messages, so the finished ones are left out.
     NativeArrayRewind,
-    /// SDK resumeSessionAt rewind.
+    /// The Claude SDK resumes its session at an earlier message.
     ResumeSessionAt,
-    /// Handoff-only rebuild (micro-window disabled by default).
+    /// The channel cannot go back, so a handoff text starts a new window.
     MicroWindowRebuild,
 }
 
-/// Availability of thinking text in backend output.
+/// Whether a channel streams the text of the model's thinking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingTextAvailability {
-    /// Always returned in stream.
     Always,
-    /// Best-effort only.
+    /// Some models or requests come without it.
     BestEffort,
-    /// Never available in stream.
     Never,
 }
 
-/// Provider request capabilities.
+/// What a channel can do with a request, its cached prefix and its context window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestCapabilities {
-    /// Whether image blocks are supported.
     pub supports_vision: bool,
-    /// Whether explicit cache breakpoints are supported.
     pub supports_explicit_cache_breakpoints: bool,
-    /// Lossless thinking switch flag.
+    /// Changing the thinking level keeps the prompt cache.
     pub lossless_thinking_switch: bool,
-    /// Rewind-Squash strategy for this backend.
     pub squash_strategy: SquashStrategy,
-    /// Whether historical thinking can be stripped in-window.
+    /// Thinking of earlier turns can be left out of requests.
     pub can_strip_thinking_in_window: bool,
-    /// Whether in-window stripping may also remove active-turn thinking.
+    /// The same for thinking of the turn that is running.
     #[serde(default)]
     pub can_strip_thinking_mid_tool_loop: bool,
-    /// Whether Idle-boundary transcript tail-stripping of thinking is supported.
+    /// Thinking can be cut from the end of the transcript between two turns.
     pub can_tail_strip_thinking: bool,
-    /// Runtime self-check result for rewind availability.
+    /// False after a failed check at run time: the window is then replaced instead of rewound.
     pub rewind_available: bool,
     /// Prompt cache lifetime in seconds. 0 means unknown, so it never marks a cache as expired.
-    /// Per-channel cache TTL in seconds; zero means unspecified, not immediately expired.
     pub cache_ttl_secs: u64,
-    /// Availability of thinking text in backend output.
     pub thinking_text_available: ThinkingTextAvailability,
-    /// Whether historical thinking tokens count in later input.
+    /// Thinking of earlier turns stays in later requests and fills the window.
     pub thinking_counts_in_later_input: bool,
-    /// Whether cache write tokens are reported.
     pub reports_cache_write: bool,
-    /// Minimum prefix tokens required for cache hit.
+    /// A shorter prefix is never cached.
     pub min_cacheable_prefix_tokens: Option<u32>,
 }
 
@@ -104,7 +91,6 @@ impl Default for RequestCapabilities {
 impl RequestCapabilities {
     /// Claude subscription bridge: 1 h cache, thinking stays in the window. Switching the thinking
     /// level is not known to keep the cache, so it counts as lossy.
-    /// Capability preset for Claude subscription bridge.
     pub fn claude_subscription() -> Self {
         Self {
             supports_vision: true,
@@ -125,7 +111,6 @@ impl RequestCapabilities {
 
     /// agy CLI bridge: no rewind, thinking cannot be removed, cache writes are not reported and the
     /// smallest cacheable prefix is about 1024 tokens.
-    /// Capability preset for official agy CLI bridge.
     pub fn agy_cli() -> Self {
         Self {
             supports_vision: true,
@@ -146,7 +131,6 @@ impl RequestCapabilities {
 
     /// Direct HTTP APIs: thinking can be removed after a turn and the cache lifetime comes from the
     /// provider configuration.
-    /// Capability preset for native HTTP API providers.
     pub fn native_api(cache_ttl_secs: u64) -> Self {
         Self {
             supports_vision: true,
@@ -180,7 +164,7 @@ pub enum UsageBillingProfile {
     ClaudeSubscription,
 }
 
-/// Normalized token usage report.
+/// Token usage in the terms all channels share.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
@@ -190,15 +174,12 @@ pub struct TokenUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
     /// Whether the provider reported cache writes at all. False means unknown, not zero.
-    /// Whether cache write tokens were explicitly reported by the provider (false => unknown, not zero).
     #[serde(default)]
     pub cache_write_known: bool,
     /// Part of the cache write with a 5 minute lifetime (Anthropic ephemeral_5m_input_tokens).
-    /// 5-minute TTL cache write token breakdown (e.g. Anthropic ephemeral_5m_input_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_5m_tokens: Option<u64>,
     /// Part of the cache write with a 1 hour lifetime (Anthropic ephemeral_1h_input_tokens).
-    /// 1-hour TTL cache write token breakdown (e.g. Anthropic ephemeral_1h_input_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<u64>,
     /// OpenAI Responses 30-minute writes; distinct from Anthropic 5m/1h.
@@ -207,7 +188,6 @@ pub struct TokenUsage {
     /// OpenAI Responses 12-hour writes; distinct from Anthropic 5m/1h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_12h_tokens: Option<u64>,
-    /// Resolved quota bucket ID for this request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_bucket_id: Option<QuotaBucketId>,
 }
@@ -381,7 +361,6 @@ pub enum ModelEvent {
     },
     /// A signed reasoning block that has to go back unchanged: Anthropic thinking with its signature,
     /// redacted thinking, or a reasoning item of the Responses API.
-    /// Captured opaque native item for verbatim replay (e.g. Anthropic thinking+signature / Responses reasoning item).
     NativeItemCaptured {
         item: NativeItem,
     },

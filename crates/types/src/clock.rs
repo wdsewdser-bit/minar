@@ -1,4 +1,4 @@
-//! Injectable clock abstraction for deterministic testing across crates.
+//! The system clock, and a clock that tests move by hand.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,7 +11,7 @@ fn system_monotonic_ms() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
-/// Injectable clock trait for wall-clock timestamps, monotonic deadlines, and tests.
+/// Code that waits or compares times takes a clock, so its tests need no real waiting.
 pub trait Clock: Send + Sync + 'static {
     /// Wall clock in Unix milliseconds.
     fn now_ms(&self) -> i64;
@@ -61,7 +61,6 @@ pub fn utc_iso(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", time / 3600, time % 3600 / 60, time % 60)
 }
 
-/// Wall-clock and monotonic implementation backed by std::time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
@@ -80,7 +79,7 @@ struct ManualInner {
     wakers: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
 }
 
-/// Controllable manual clock for deterministic tests.
+/// Stands still until a test moves it.
 pub struct ManualClock {
     now_ms: AtomicI64,
     mono_ms: AtomicU64,
