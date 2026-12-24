@@ -3,15 +3,9 @@
 use super::*;
 use permissions::{ApprovalPolicy, Gate};
 
+mod abort;
 mod receipt;
-
-impl Drop for RpcCancelHookGuard {
-    fn drop(&mut self) {
-        if let (Some(c), Some(id)) = (self.cancel.as_ref(), self.hook_id.take()) {
-            c.unregister_abort_hook(id);
-        }
-    }
-}
+pub(super) use abort::AbortHook;
 
 pub(super) fn session_logs_result(
     store: &Store,
@@ -531,11 +525,7 @@ impl SessionRunCodeHost {
             let mut input = args;
             input["action"] = json!("wait");
             let wait = self.async_cancel.child_token();
-            let hook_id = cancel.as_ref().and_then(|c| {
-                let wait = wait.clone();
-                c.register_abort_hook(move || wait.cancel())
-            });
-            let _guard = RpcCancelHookGuard { cancel, hook_id };
+            let _hook = AbortHook::cancels(cancel.as_ref(), &wait);
             let (value, changes) = self
                 .tokio_handle
                 .block_on(runner.child_results(&input, &wait, keeper.map(|k| (k, &*self))))
@@ -638,12 +628,9 @@ impl SessionRunCodeHost {
                     return Err(ToolsError::PermissionDenied(permissions::denied(tool)));
                 }
 
+                // Not a child of the script's token: the message tells which of the two ended the wait.
                 let rpc_async_cancel = CancellationToken::new();
-                let hook_id = cancel.as_ref().and_then(|c| {
-                    let ac = rpc_async_cancel.clone();
-                    c.register_abort_hook(move || ac.cancel())
-                });
-                let _hook_guard = RpcCancelHookGuard { cancel: cancel.clone(), hook_id };
+                let _hook = AbortHook::cancels(cancel.as_ref(), &rpc_async_cancel);
 
                 let decision = if let Some(k) = keeper {
                     self.tokio_handle.block_on(k.permission(
@@ -704,11 +691,7 @@ impl SessionRunCodeHost {
         if name == "image_gen" {
             let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
             let wait = self.async_cancel.child_token();
-            let hook_id = cancel.as_ref().and_then(|c| {
-                let wait = wait.clone();
-                c.register_abort_hook(move || wait.cancel())
-            });
-            let _guard = RpcCancelHookGuard { cancel, hook_id };
+            let _hook = AbortHook::cancels(cancel.as_ref(), &wait);
             let result =
                 self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
             if let Some(job) = &self.h_summary.receipt_job {
@@ -1189,12 +1172,8 @@ pub(super) fn cap_model_output(store: &Store, session_id: &str, out: String, cap
             &blob.blake3,
             harness_store::EvidenceHandleMeta {
                 captured_bytes: full.len(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                stdout_lossy: false,
-                stderr_lossy: false,
-                streams_merged_not_interleaved: false,
                 source_tool: harness_store::RUN_CODE_OUTPUT_SOURCE.to_owned(),
+                ..Default::default()
             },
         )
     });

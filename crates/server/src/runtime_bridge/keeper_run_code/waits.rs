@@ -67,10 +67,7 @@ impl KeeperCallback<'_> {
             stopped(self.cancel, self.guest)?;
             let token = CancelToken::new();
             let linked = token.clone();
-            let _hook = RpcCancelHookGuard {
-                cancel: Some(parent.clone()),
-                hook_id: parent.register_abort_hook(move || linked.cancel()),
-            };
+            let _hook = run_code_host::AbortHook::new(parent, move || linked.cancel());
             {
                 let mut programs = states.lock().unwrap();
                 if !matches!(programs.get(id), Some(Program::Running)) {
