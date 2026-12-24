@@ -5240,6 +5240,37 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
 }
 
 #[tokio::test]
+async fn failed_step_after_a_handoff_does_not_report_the_old_window_size() {
+    use harness_runtime::FakeStepScript;
+    use tokio::sync::Notify;
+    const OLD_WINDOW_TOKENS: u64 = 150_000;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut measured = FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), json!({"path":"x"}))]);
+    measured.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens: OLD_WINDOW_TOKENS }));
+    let mut failing =
+        FakeStepScript::error(ProviderError::Transport { message: "connection reset".into(), retryable: false });
+    // The bridge commits its new window while the second step is in flight.
+    failing.on_start = Some(started.clone());
+    failing.wait_for_release = Some(release.clone());
+    let (_tmp, _backend, tools, handle) = safety_handoff_fixture("stale-size", vec![measured, failing]).await;
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    simulate_bridge_switch(&handle, "stale-size-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    let after = handle.context_snapshot().await.unwrap();
+    assert!(
+        after.effective_window_tokens < OLD_WINDOW_TOKENS,
+        "the new window was reported with the old window's {} tokens",
+        after.effective_window_tokens
+    );
+}
+
+#[tokio::test]
 async fn bridge_safety_block_in_the_new_window_stops_without_switching_again() {
     assert_safety_retry_stops_in_new_window(safeguards_error()).await;
     let mut refusal = harness_runtime::FakeStepScript::text("");

@@ -88,6 +88,8 @@ where
             self.cache_keeper.pause("context_changed");
             self.tier_router.notify_all_context_compacted();
             turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+            // The size of the window that was just left behind; a later failed step would report it again.
+            turn.last_reported_sample = 0;
             turn.last_assembled = None;
             turn.prepared_input_estimate = None;
             self.last_assembled = None;
