@@ -1,9 +1,8 @@
-//! W08 预取契约；假模型、临时工作区、无网络。
-//! W08 prefetch contracts; fake model, temporary workspace, no network.
+//! Prefetch contracts with a fake model and a temporary workspace; no network.
 use harness_runtime::{prefetch::*, TierRouter, TierRouterConfig};
 use harness_types::{
-    events::PrefetchAction, BlobRef, Block, HarnessFeatures, InputId, PersistentEvent, ProviderId, SessionId,
-    ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
+    events::PrefetchAction, BlobRef, HarnessFeatures, InputId, PersistentEvent, ProviderId, SessionId, ThinkingLevel,
+    Tier, TierBindingInfo, TierBindingTarget,
 };
 use std::{
     sync::{
@@ -22,17 +21,12 @@ impl PrefetchEvents for Events {
 }
 struct Fake {
     delay: Duration,
-    generation_delay: Duration,
     decision_budget: Duration,
-    generation_dropped: Arc<AtomicBool>,
     decision: Result<PrefetchDecision, String>,
     prompts: Mutex<Vec<PrefetchPrompt>>,
-    vision: Mutex<Vec<ResolvedVision>>,
     changed: Option<(std::path::PathBuf, String)>,
     dropped: Arc<AtomicBool>,
-    can_see: bool,
 }
-type ResolvedVision = (Tier, String);
 struct DropFlag(Arc<AtomicBool>);
 impl Drop for DropFlag {
     fn drop(&mut self) {
@@ -43,15 +37,11 @@ impl Fake {
     fn new(decision: PrefetchDecision) -> Self {
         Self {
             delay: Duration::ZERO,
-            generation_delay: Duration::ZERO,
             decision_budget: FAST_PASS_BUDGET,
-            generation_dropped: Arc::new(AtomicBool::new(false)),
             decision: Ok(decision),
             prompts: Mutex::new(vec![]),
-            vision: Mutex::new(vec![]),
             changed: None,
             dropped: Arc::new(AtomicBool::new(false)),
-            can_see: true,
         }
     }
 }
@@ -71,32 +61,6 @@ impl PrefetchModel for Fake {
             }
             result
         })
-    }
-    fn generate_slices(
-        &self,
-        _: PrefetchPrompt,
-        slices: Vec<SliceCoordinate>,
-    ) -> PrefetchFuture<Result<Vec<SliceCoordinate>, String>> {
-        let delay = self.generation_delay;
-        let flag = self.generation_dropped.clone();
-        Box::pin(async move {
-            let _guard = DropFlag(flag);
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            Ok(slices)
-        })
-    }
-    fn supports_vision(&self, _: &harness_runtime::ResolvedModelTarget) -> bool {
-        self.can_see
-    }
-    fn extract_vision(
-        &self,
-        t: harness_runtime::ResolvedModelTarget,
-        _: Vec<BlobRef>,
-    ) -> PrefetchFuture<Result<String, String>> {
-        self.vision.lock().unwrap().push((t.tier, t.model_id));
-        Box::pin(async { Ok("Button: Save; dialog open".into()) })
     }
 }
 fn router() -> TierRouter {
@@ -190,27 +154,6 @@ async fn pass_returns_immediately_not_after_fast_budget() {
     assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 0..=1, .. }));
 }
 #[tokio::test(start_paused = true)]
-async fn timeout_drops_model_and_turn_continues_at_ten_seconds() {
-    let dir = TempDir::new().unwrap();
-    let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
-    f.delay = Duration::from_millis(200);
-    f.generation_delay = Duration::from_secs(99);
-    let f = Arc::new(f);
-    let start = tokio::time::Instant::now();
-    let out = run(f.clone(), input(&dir)).await;
-    assert_eq!(out.action, PrefetchAction::Skipped);
-    assert_eq!(start.elapsed(), HARD_TIMEOUT);
-    assert!(f.dropped.load(Ordering::SeqCst));
-    assert!(f.generation_dropped.load(Ordering::SeqCst));
-    let mut blocks = vec![Block::Text { text: "continue turn".into() }];
-    out.append_to(&mut blocks);
-    assert_eq!(blocks.len(), 1);
-    assert!(matches!(
-        out.event,
-        PersistentEvent::PrefetchCompleted { action: PrefetchAction::Skipped, duration_ms: 10000, .. }
-    ));
-}
-#[tokio::test(start_paused = true)]
 async fn excessive_cli_budget_cannot_extend_the_ten_second_total_deadline() {
     let dir = TempDir::new().unwrap();
     let mut fake = Fake::new(PrefetchDecision::Pass);
@@ -226,9 +169,7 @@ async fn excessive_cli_budget_cannot_extend_the_ten_second_total_deadline() {
         action: PrefetchAction::Skipped, duration_ms: 10000,
         reason: Some(ref reason), ..
     } if reason.contains("deadline exceeded")));
-    let mut blocks = vec![Block::Text { text: "main turn continues".into() }];
-    out.append_to(&mut blocks);
-    assert_eq!(blocks.len(), 1);
+    assert!(out.slices.is_empty() && out.harness_notes.is_empty());
 }
 
 #[tokio::test]
@@ -257,10 +198,9 @@ async fn late_pass_is_cancelled_at_300ms() {
     assert_eq!(out.action, PrefetchAction::Skipped);
     assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 300, .. }));
     assert!(f.dropped.load(Ordering::SeqCst));
-    assert!(!f.generation_dropped.load(Ordering::SeqCst));
 }
 #[tokio::test(start_paused = true)]
-async fn no_action_before_deadline_passes_without_generating_slices() {
+async fn no_decision_before_the_deadline_continues_without_slices() {
     let dir = TempDir::new().unwrap();
     let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
     f.delay = Duration::from_secs(99);
@@ -270,18 +210,7 @@ async fn no_action_before_deadline_passes_without_generating_slices() {
     assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
     assert!(f.dropped.load(Ordering::SeqCst));
-    assert!(!f.generation_dropped.load(Ordering::SeqCst));
     assert!(out.slices.is_empty());
-}
-#[tokio::test]
-async fn opted_in_prefetch_can_generate_after_300ms() {
-    let dir = TempDir::new().unwrap();
-    let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
-    f.delay = Duration::from_millis(20);
-    f.generation_delay = Duration::from_millis(350);
-    let out = run(Arc::new(f), input(&dir)).await;
-    assert_eq!(out.action, PrefetchAction::Prefetch);
-    assert_eq!(out.slices.len(), 1);
 }
 #[tokio::test]
 async fn coordinates_are_real_verbatim_lines_with_raw_byte_revision() {
@@ -294,9 +223,6 @@ async fn coordinates_are_real_verbatim_lines_with_raw_byte_revision() {
     assert_eq!(out.slices[0].rev_short, hash[..8]);
     assert_eq!(out.slices[0].start_line, 1);
     assert_eq!(out.slices[0].end_line, 2);
-    let mut blocks = vec![];
-    out.append_to(&mut blocks);
-    assert!(matches!(&blocks[0], Block::PrefetchedContext { .. }));
     if let PersistentEvent::PrefetchCompleted { slices, tier, model_id, .. } = out.event {
         assert_eq!(slices[0].rev_short, hash[..8]);
         assert_eq!(tier, Tier::Low);
@@ -403,32 +329,6 @@ async fn model_errors_fail_open_and_emit_once() {
     assert!(!out.diagnostics.join("").contains("secret"));
 }
 #[tokio::test]
-async fn med_vision_borrow_only_when_main_lacks_vision() {
-    let dir = TempDir::new().unwrap();
-    let mut i = input(&dir);
-    i.main_supports_vision = false;
-    i.screenshots.push(BlobRef::from_bytes(b"fake image", "image/png"));
-    let f = Arc::new(Fake::new(PrefetchDecision::Pass));
-    let out = run(f.clone(), i.clone()).await;
-    assert_eq!(*f.vision.lock().unwrap(), vec![(Tier::Med, "eye".into())]);
-    assert!(out.vision_text.unwrap().contains("Save"));
-    i.main_supports_vision = true;
-    run(f.clone(), i).await;
-    assert_eq!(f.vision.lock().unwrap().len(), 1);
-}
-#[tokio::test]
-async fn vision_unavailable_is_explicit_not_silently_claimed() {
-    let dir = TempDir::new().unwrap();
-    let mut i = input(&dir);
-    i.main_supports_vision = false;
-    i.screenshots.push(BlobRef::from_bytes(b"x", "image/png"));
-    let mut f = Fake::new(PrefetchDecision::Pass);
-    f.can_see = false;
-    let out = run(Arc::new(f), i).await;
-    assert!(out.vision_text.is_none());
-    assert!(out.diagnostics[0].contains("vision"));
-}
-#[tokio::test]
 async fn slice_count_and_lines_are_bounded() {
     let dir = TempDir::new().unwrap();
     let mut i = input(&dir);
@@ -447,7 +347,6 @@ async fn symlink_or_junction_escape_is_rejected() {
     let secret = outside.path().join("secret.rs");
     std::fs::write(&secret, "outside\n").unwrap();
     let link = dir.path().join("link");
-    // Windows junction 不需要符号链接权限，保证此边界不被跳过。
     // Windows junctions need no symlink privilege, so this boundary is never skipped.
     #[cfg(windows)]
     {

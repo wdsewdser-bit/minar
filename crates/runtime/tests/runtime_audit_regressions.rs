@@ -18,7 +18,7 @@ use harness_context::{
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::behavior_gate::ActionSignature;
 use harness_runtime::cache_keepalive::{Policy, Probe, SavedKeeper, Settings};
-use harness_runtime::prefetch_locate::{locate_file, LocateTerm};
+use harness_runtime::prefetch_locate::locate_in_workspace;
 use harness_runtime::{
     ActorRevertRequest, CapabilityDowngradeStore, ContextAssemblyConfig, ContextRevertMode, DowngradeRecord,
     FakeBackend, FakeStepScript, FakeToolRunner, FileCapabilityDowngradeStore, InputDisposition, InputPolicy,
@@ -1168,17 +1168,18 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
 }
 
 #[test]
-fn prefetch_locate_matches_utf8_lines_case_insensitively_and_behavior_gate_checks_separators() {
-    // Chinese/UTF-8 line with mixed-case ASCII symbol must match case-insensitively!
+fn prefetch_locate_matches_lines_with_non_ascii_text_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
     let content = "// 中文注释: 初始化 SessionActor 配置\nfn init_sessionactor() {}\n";
-    let terms = vec![LocateTerm { text: "sessionactor".into(), anchor: false }];
-    let slices = locate_file("src/cn.rs", content, &terms);
-    assert!(
-        !slices.is_empty() && slices[0].start_line == 1 && slices[0].reason.contains("sessionactor"),
-        "UTF-8 line containing SessionActor must match 'sessionactor' case-insensitively: {slices:?}"
-    );
+    std::fs::write(dir.path().join("cn.rs"), content).unwrap();
+    let (slices, _) = locate_in_workspace(dir.path(), &["cn.rs".to_owned()], "sessionactor", "");
+    assert_eq!(slices.len(), 1, "{slices:?}");
+    assert_eq!(slices[0].start_line, 1);
+    assert_eq!(slices[0].reason, "local match: sessionactor");
+}
 
-    // BehaviorGate ActionSignature separator boundary checks.
+#[test]
+fn behavior_gate_matches_an_action_key_only_at_a_separator() {
     assert!(
         ActionSignature::new("bash_exec", "cargo test").matches(&ActionSignature::new("bash_exec", "cargo test --lib"))
     );
