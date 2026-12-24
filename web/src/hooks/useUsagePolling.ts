@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { SafeRpc } from "../appRpc.ts";
 import type { CacheKeepaliveStatus } from "../cacheKeepaliveCore.ts";
+import { omitKey } from "../record.ts";
 import type { HarnessRpcClient } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
 import { fetchSystemHealthRpc, normalizeSystemHealth, type SystemHealthInfo } from "../systemHealth.ts";
@@ -310,18 +311,8 @@ export function useUsagePolling(opts: {
   });
 
   const purgeUsageCaches = (sid: string) => {
-    setTurnQuotaBySession((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setLastStreamActivityBySession((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
+    setTurnQuotaBySession((prev) => omitKey(prev, sid));
+    setLastStreamActivityBySession((prev) => omitKey(prev, sid));
   };
 
   return {

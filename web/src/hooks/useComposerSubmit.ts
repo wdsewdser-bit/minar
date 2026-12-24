@@ -18,6 +18,7 @@ import {
   type ProviderStatus,
   providerAvailability,
 } from "../providerCore.ts";
+import { omitKey } from "../record.ts";
 import {
   type ComposerSendParams,
   type HarnessRpcClient,
@@ -87,6 +88,8 @@ export function useComposerSubmit(opts: {
   const [sendingSessions, setSendingSessions] = createSignal<Record<string, number>>({});
   const [sendingSince, setSendingSince] = createSignal<Record<string, SentMark>>({});
   const [unconfirmedSends, setUnconfirmedSends] = createSignal(new Map<string, PendingSend>());
+  const forgetUnconfirmed = (sid: string) =>
+    setUnconfirmedSends((sends) => (sends.has(sid) ? new Map([...sends].filter(([id]) => id !== sid)) : sends));
   const [stopInFlight, setStopInFlight] = createSignal<{ sessionId: string; runId: string }>();
   const [continuing, setContinuing] = createSignal(false);
 
@@ -315,12 +318,7 @@ export function useComposerSubmit(opts: {
           delivery: submittedDelivery,
         },
       };
-      const forget = () =>
-        setUnconfirmedSends((old) => {
-          const next = new Map(old);
-          next.delete(sid);
-          return next;
-        });
+      const forget = () => forgetUnconfirmed(sid);
       opts.setActionFeedback("");
       setSendingSince((v) => ({ ...v, [sid]: { atMs: Date.now(), afterSeq: attempt.params.expected_seq } }));
       composerDrafts.submitting(draft);
@@ -444,18 +442,8 @@ export function useComposerSubmit(opts: {
   };
 
   const purgeSessionSendState = (sid: string) => {
-    setSendingSince((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setUnconfirmedSends((prev) => {
-      if (!prev.has(sid)) return prev;
-      const next = new Map(prev);
-      next.delete(sid);
-      return next;
-    });
+    setSendingSince((prev) => omitKey(prev, sid));
+    forgetUnconfirmed(sid);
   };
 
   return {

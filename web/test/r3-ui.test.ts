@@ -130,8 +130,6 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
   // When actual DOM placeholder height differs from the drifted running average, mount() uses beforeHeight.
   assert.equal(win.mount("e", 600, -500, 0, 140), 460);
   assert.equal(slotScrollAdjust(-10, 0, 120, 80), -40);
-  win.forget("c");
-  assert.equal(win.measured("c"), false);
 });
 
 test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {

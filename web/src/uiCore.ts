@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { createSignal, getListener, onCleanup, type Signal } from "solid-js";
 import { compareDecimal } from "./stateCore.ts";
 import type { ChildNote } from "./subagentCore.ts";
 import type { SessionView } from "./types.ts";
@@ -110,21 +110,26 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
   );
 }
 
-/**
- * 折叠行的展开状态按稳定 id 保存，事件流重建节点后仍保持 / Fold open-state keyed by stable id,
- * so rows rebuilt by streaming events keep what the user expanded.
- */
-const folds = new Map<string, ReturnType<typeof createSignal<boolean | undefined>>>();
-function fold(id: string) {
-  let signal = folds.get(id);
-  if (!signal) folds.set(id, (signal = createSignal<boolean | undefined>(undefined)));
-  return signal;
-}
+/** Folds that were opened or closed, by a stable id, so rows that streaming events rebuild keep their state. */
+const folds = new Map<string, boolean>();
+/** Notifies the readers of one fold. It goes with the last of them: a long session shows thousands of folds. */
+const foldReaders = new Map<string, { count: number; signal: Signal<undefined> }>();
 export function isFoldOpen(id: string, fallback = false): boolean {
-  return fold(id)[0]() ?? fallback;
+  if (getListener()) {
+    const entry = foldReaders.get(id) ?? { count: 0, signal: createSignal(undefined, { equals: false }) };
+    foldReaders.set(id, entry);
+    entry.count++;
+    onCleanup(() => {
+      if (--entry.count === 0) foldReaders.delete(id);
+    });
+    entry.signal[0]();
+  }
+  return folds.get(id) ?? fallback;
 }
 export function setFoldOpen(id: string, open: boolean): void {
-  fold(id)[1](open);
+  if (folds.get(id) === open) return;
+  folds.set(id, open);
+  foldReaders.get(id)?.signal[1](undefined);
 }
 
 export type PopoverPlacement = "bottom-start" | "bottom-end" | "top-start" | "top-end";

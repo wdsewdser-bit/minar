@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { createChildSession } from "../appChildSession.ts";
 import type { SafeRpc } from "../appRpc.ts";
+import { omitKey } from "../record.ts";
 import { type HarnessRpcClient, RpcError } from "../rpc.tsx";
 import {
   buildChildSessionView,
@@ -50,11 +51,7 @@ export function useSubagentSync(opts: {
       if (includeBoard) setTeamBoards((prev) => ({ ...prev, [sessionId]: res.team_board }));
       setSubagentsBySession((prev) => ({ ...prev, [sessionId]: res.items ?? [] }));
       setSubagentCountsBySession((prev) => ({ ...prev, [sessionId]: (res.items ?? []).length }));
-      setSubagentListErrors((prev) => {
-        const next = { ...prev };
-        delete next[sessionId];
-        return next;
-      });
+      setSubagentListErrors((prev) => omitKey(prev, sessionId));
     } catch (error) {
       if (error instanceof RpcError && error.isCapabilityUnsupported) return;
       setSubagentListErrors((prev) => ({
@@ -160,30 +157,10 @@ export function useSubagentSync(opts: {
   );
 
   const purgeSubagentCaches = (sid: string) => {
-    setSubagentsBySession((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setTeamBoards((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setSubagentCountsBySession((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setSubagentListErrors((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
+    setSubagentsBySession((prev) => omitKey(prev, sid));
+    setTeamBoards((prev) => omitKey(prev, sid));
+    setSubagentCountsBySession((prev) => omitKey(prev, sid));
+    setSubagentListErrors((prev) => omitKey(prev, sid));
   };
 
   return {
