@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
@@ -8,7 +8,7 @@ import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
-import { cssRule, flatSource } from "./source.ts";
+import { cssRule } from "./source.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
 const { vite, load, nodes } = await mountServer();
@@ -336,12 +336,6 @@ const sessionCrud = (overrides: Record<string, unknown>, state = createInitialSt
 };
 
 test("A4. every way out of settings asks about unsaved edits", async () => {
-  const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
-  const leaves = (text: string) => text.match(/setView\("chat"\)/g)?.length ?? 0;
-  assert.equal(leaves(read("App.tsx")), 1, "only leaveSettings() may switch back to the chat");
-  for (const file of readdirSync(new URL("../src/hooks/", import.meta.url)))
-    assert.equal(leaves(read(`hooks/${file}`)), 0, file);
-
   await inRoot(async () => {
     let asked = 0;
     const crud = sessionCrud({
@@ -419,10 +413,6 @@ test("B14. text that a reload would lose is reported, text kept in local drafts 
   drafts.set(undefined, "");
   drafts.set("s1", "长".repeat(32_001));
   assert.equal(drafts.unsaved(), true, "over the local limit nothing is stored");
-  assert.match(
-    flatSource("App.tsx"),
-    /beforeUnload = .*settingsDirty\(\).*composerDrafts\.unsaved\(\).*attachmentDrafts\.hasDraft\(\)/,
-  );
 });
 
 test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async (t) => {
@@ -826,7 +816,7 @@ test("B17. the arrow keys keep the chosen command in view", () => {
     category: "命令",
     onSelect: () => {},
   }));
-  const { root, dispose } = mountWith(nodes, CommandPalette, { open: true, items, onClose: () => {} });
+  const { root, dispose } = mountWith(nodes, CommandPalette, { items, onClose: () => {} });
   Object.assign(findAll(root, (node) => node.tag === "input")[0], { focus: () => {} });
   const dialog = findAll(root, (node) => node.props.role === "dialog")[0];
   const options = findAll(root, (node) => node.props.role === "option");

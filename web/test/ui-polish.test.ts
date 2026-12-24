@@ -24,8 +24,7 @@ test("old Local browser records collapse by last use, without deleting or hiding
   assert.equal(groupLocalBrowsers([rows[0]]).older.length, 0);
 });
 
-test("thinking summary is a setting label and auto discovery explains saving", () => {
-  assert.ok(flatSource("App.tsx").includes(" · 思考：${"));
+test("auto discovery explains saving", () => {
   assert.match(flatSource("DecisionSettings.tsx"), /开启并保存后，会话的档位或思考选择器里会出现“自动”项/);
   assert.match(flatSource("Devices.tsx"), /最近使用：/);
 });

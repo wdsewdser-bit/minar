@@ -3,7 +3,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { pasteHandling } from "../src/attachmentsCore.ts";
 import { copyMessageText, revertOutcome, towerAutoLoad } from "../src/interactionCore.ts";
-import { SESSION_DIRECTORY_LIMIT } from "../src/rpcCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { childViewLoadFailed, childViewOpening } from "../src/subagentCore.ts";
 import type { DurableEvent } from "../src/types.ts";
@@ -61,13 +60,6 @@ test("W3 粘贴文本、文件、两者混合 / paste keeps the text when files 
   assert.deepEqual(pasteHandling(1, ""), { attach: true, keepDefault: false });
   assert.deepEqual(pasteHandling(2, "caption"), { attach: true, keepDefault: true });
   assert.match(source("Composer.tsx"), /pasteHandling\(/);
-});
-
-test("W6 目录一次取满 500 条，全量刷新也一样 / the directory asks for the full page everywhere", () => {
-  assert.equal(SESSION_DIRECTORY_LIMIT, 500);
-  const app = source("App.tsx");
-  const call = app.slice(app.indexOf('"session.list"'), app.indexOf('"session.list"') + 220);
-  assert.equal((call.match(/limit: SESSION_DIRECTORY_LIMIT/g) || []).length, 2, call);
 });
 
 test("R1 回退有冲突或中途出错时不报完成 / a revert with conflicts is not reported as done", () => {

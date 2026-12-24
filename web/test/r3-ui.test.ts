@@ -434,7 +434,7 @@ test("appearance preview does not persist; discard restores both saved choices",
 
 // ---- 5. 离线可读 / Offline browsing
 test("offline sidebar stays usable: list and search render enabled, mutations are disabled", async () => {
-  const { SidebarFrame } = await load("/src/App.tsx");
+  const { SidebarFrame } = await load("/src/app/AppSidebar.tsx");
   const frame = (signedIn: boolean) =>
     renderToString(() =>
       SidebarFrame({ authSession: () => (signedIn ? {} : null), ready: () => false, children: "会话" }),
