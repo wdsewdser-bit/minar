@@ -545,7 +545,26 @@ impl ActiveTurn {
     /// Tells the user now and keeps it in the history of the session.
     pub(super) fn warn(&mut self, code: &str, message: String) {
         self.events.push(PersistentEvent::ProviderWarning { code: code.to_owned(), message: message.clone() });
+        self.notify(code, message);
+    }
+
+    /// Tells the user now, and only now.
+    pub(super) fn notify(&mut self, code: &str, message: String) {
         self.warnings.push(EphemeralNotification::ServerWarning { code: code.to_owned(), message });
+    }
+
+    /// Reports events that a transaction has already stored.
+    pub(super) fn add_stored_events(&mut self, events: Vec<(u64, PersistentEvent)>) {
+        self.events.extend(events.into_iter().map(|(_, event)| event));
+    }
+
+    /// The size of the window as a single request measured it, 0 without a measurement. A step that failed may have
+    /// ended before its request was counted. Then the step before it counts.
+    pub(super) fn window_sample(&self, status: RunStatus) -> u64 {
+        match self.context_sample.load(std::sync::atomic::Ordering::Relaxed) {
+            0 if status != RunStatus::Succeeded => self.last_reported_sample,
+            sample => sample,
+        }
     }
 
     /// Books the end of a temporary override.

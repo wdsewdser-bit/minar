@@ -149,10 +149,7 @@ where
             "session {} run {}: cancelled turn did not stop within {:?}; forcing it to finish",
             self.session_id, turn.run_id, CANCEL_GRACE
         );
-        turn.warnings.push(EphemeralNotification::ServerWarning {
-            code: "CANCEL_FORCED".into(),
-            message: "cancelled turn did not stop in time and was force-finished".into(),
-        });
+        turn.notify("CANCEL_FORCED", "cancelled turn did not stop in time and was force-finished".into());
         self.close_open_tool_calls(
             &mut turn,
             Vec::new(),

@@ -1,5 +1,6 @@
 //! Stores a part of a running turn, and moves to a new context window when the model or its window demands it.
 
+use super::turn_finish::TurnEnd;
 use super::*;
 
 /// The answer to the question whether the session needs a new window.
@@ -103,13 +104,8 @@ where
         let error = match result {
             Ok((engine, Ok(outcome))) => {
                 self.tower_engine = Some(engine);
-                turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
-                apply_checkpoint_sealed(
-                    &mut self.checkpoints,
-                    &mut self.active_checkpoint,
-                    &mut self.tx_start_checkpoint,
-                    outcome.sealed_checkpoint,
-                );
+                turn.add_stored_events(outcome.persisted_events);
+                self.adopt_checkpoint(outcome.sealed_checkpoint);
                 self.invalidate_cache("context_changed");
                 self.adopt_window(outcome.handoff.retained_messages, 0);
                 return true;
@@ -117,9 +113,45 @@ where
             Ok((_, Err(err))) => err.to_string(),
             Err(err) => err.to_string(),
         };
-        turn.warnings
-            .push(EphemeralNotification::ServerWarning { code: "HANDOFF_PERSIST_ERROR".to_string(), message: error });
+        turn.notify("HANDOFF_PERSIST_ERROR", error);
         false
+    }
+
+    /// Tells the tower how large the window of a model is and how much data the session has outside the token count.
+    /// Returns the window.
+    pub(super) fn update_routed_window(&mut self, target: &ResolvedModelTarget) -> Option<u64> {
+        let window = self.backend.context_window_for(&target.provider_id, &target.model_id);
+        let native_bytes = self.backend.session_data_bytes(&self.session_id);
+        let serialized_bytes =
+            if window.is_some() { estimate_serialized_window_bytes(&self.window_messages) } else { 0 };
+        if let Some(engine) = self.tower_engine.as_mut() {
+            engine.update_routed_context(window, native_bytes.max(serialized_bytes));
+        }
+        window
+    }
+
+    /// Changes a full window at the end of a turn, so that the next one does not start with it. Returns the last thing
+    /// the turn was told about its window.
+    pub(super) async fn check_idle_window(&mut self, turn: &mut ActiveTurn, end: &TurnEnd) -> Option<HandoffDecision> {
+        self.update_routed_window(&end.target);
+        if self.in_turn_rollover_limit.is_some() || turn.end_reason.is_some() {
+            return None;
+        }
+        let check = self.check_window(&end.target.provider_id, &end.caps)?;
+        if let Some(reason) = check.forced {
+            self.change_window(turn, reason, None).await;
+        }
+        let nothing_new = check.decision.action == HandoffAction::None;
+        turn.pre_request_handoff_decision.take().filter(|_| nothing_new).or(Some(check.decision))
+    }
+
+    pub(super) fn adopt_checkpoint(&mut self, sealed: CheckpointEntry) {
+        apply_checkpoint_sealed(
+            &mut self.checkpoints,
+            &mut self.active_checkpoint,
+            &mut self.tx_start_checkpoint,
+            sealed,
+        );
     }
 
     /// Continues with another window: what the actor knew about the old one no longer applies. `estimated_tokens` is
@@ -195,12 +227,7 @@ where
         .map_err(|err| RuntimeError::Store(format!("persist_turn_segment task failed: {err}")))??;
         self.next_msg_seq = self.next_msg_seq.max(outcome.final_seq + 1);
         self.last_file_change_cut = outcome.checkpoint.file_change_cut;
-        apply_checkpoint_sealed(
-            &mut self.checkpoints,
-            &mut self.active_checkpoint,
-            &mut self.tx_start_checkpoint,
-            outcome.checkpoint,
-        );
+        self.adopt_checkpoint(outcome.checkpoint);
         if let Some(engine) = self.tower_engine.as_mut() {
             for note in request.extracted_notes {
                 engine.upsert_note(note);
@@ -208,7 +235,7 @@ where
         }
         self.window_messages.extend(request.messages);
         turn.messages.clear();
-        turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
+        turn.add_stored_events(outcome.persisted_events);
         Ok(())
     }
 
@@ -374,13 +401,8 @@ where
         );
         engine.set_omit_standing_notes(false);
         let outcome = outcome?;
-        turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
-        apply_checkpoint_sealed(
-            &mut self.checkpoints,
-            &mut self.active_checkpoint,
-            &mut self.tx_start_checkpoint,
-            outcome.sealed_checkpoint,
-        );
+        turn.add_stored_events(outcome.persisted_events);
+        self.adopt_checkpoint(outcome.sealed_checkpoint);
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
         self.invalidate_cache("context_changed");
