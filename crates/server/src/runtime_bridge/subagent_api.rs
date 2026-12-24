@@ -2,7 +2,6 @@
 use super::*;
 use harness_providers::tool_activity::ToolActivity;
 use harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX;
-use std::time::Instant;
 
 /// 子会话账本里每个任务的最新状态，只列未结束的 / Latest state per child ledger task, unfinished ones only.
 fn unfinished_tasks(store: &Store, child_id: &str) -> String {
@@ -98,34 +97,22 @@ pub(in crate::runtime_bridge) struct Execution {
     meter: Option<ChildUsageMeter>,
 }
 
-/// Interim counts grow with every token, and one row update per second is enough to show them.
-const INTERIM_USAGE_INTERVAL: Duration = Duration::from_secs(1);
-
 struct ChildUsageMeter {
     store: Store,
     parent: String,
     job: Option<String>,
     identity: Value,
     started_at: i64,
-    interim_stored: Mutex<Option<Instant>>,
 }
 
 impl ChildUsageMeter {
     fn new(store: Store, parent: String, job: Option<String>, identity: Value, started_at: i64) -> Self {
-        Self { store, parent, job, identity, started_at, interim_stored: Mutex::new(None) }
-    }
-
-    fn interim_due(&self, now: Instant) -> bool {
-        let mut stored = self.interim_stored.lock().unwrap_or_else(|e| e.into_inner());
-        let due = stored.is_none_or(|at| now.saturating_duration_since(at) >= INTERIM_USAGE_INTERVAL);
-        if due {
-            *stored = Some(now);
-        }
-        due
+        Self { store, parent, job, identity, started_at }
     }
 
     /// Queue the running total without waiting for its commit. The store queue is FIFO:
-    /// the final receipt is written later and still wins.
+    /// the final receipt is written later and still wins. Every count is stored, because a
+    /// child in a long step sends no further one; the queue merges those that come close together.
     fn checkpoint(&self, usage: Option<TokenUsage>, actual_model: Option<String>) {
         let mut payload = self.identity.clone();
         payload["usage"] = json!(usage);
@@ -221,9 +208,9 @@ impl Execution {
                 registry.child_cache_request_usage(id, *cache_read_tokens, *cache_write_tokens);
             }
             ModelEvent::PartialUsage { usage } => {
-                if let Some(meter) = &self.meter {
+                if self.meter.is_some() {
                     partial.step_usage = Some((usage.clone(), true));
-                    store_usage = meter.interim_due(Instant::now());
+                    store_usage = true;
                 }
             }
             ModelEvent::Usage { usage } => {
@@ -1653,11 +1640,14 @@ mod execution_tests {
             })
         });
         ready.recv().unwrap();
+        let before = f.service.store.write_generation();
         let (done, observed) = mpsc::channel();
         let registry = f.service.registry.clone();
         let child = std::thread::spawn(move || {
-            execution.observe("child", &registry, &ModelEvent::PartialUsage { usage: output(7) });
-            execution.observe("child", &registry, &ModelEvent::Usage { usage: output(9) });
+            for tokens in 1..=50 {
+                execution.observe("child", &registry, &ModelEvent::PartialUsage { usage: output(tokens) });
+            }
+            execution.observe("child", &registry, &ModelEvent::Usage { usage: output(60) });
             done.send(()).unwrap();
         });
         let returned = observed.recv_timeout(Duration::from_secs(5)).is_ok();
@@ -1666,33 +1656,9 @@ mod execution_tests {
         child.join().unwrap();
         assert!(returned, "a usage event waited for the other write");
         f.service.store.flush_stream_parts().unwrap();
-        assert_eq!(stored_output(&f), 9);
-    }
-
-    #[harness_fixture_test::test]
-    async fn interim_usage_needs_few_commits_and_the_final_count_is_stored() {
-        let f = Fixture::new();
-        let parent = f.create();
-        let execution = metered(&f, &parent);
-        let before = f.service.store.write_generation();
-        for tokens in 1..=50 {
-            execution.observe("child", &f.service.registry, &ModelEvent::PartialUsage { usage: output(tokens) });
-        }
-        execution.observe("child", &f.service.registry, &ModelEvent::Usage { usage: output(60) });
-        f.service.store.flush_stream_parts().unwrap();
         let commits = f.service.store.write_generation() - before;
         assert!(commits <= 5, "{commits} commits for one request");
         assert_eq!(stored_output(&f), 60);
-    }
-
-    #[harness_fixture_test::test]
-    async fn interim_usage_is_stored_once_per_second() {
-        let f = Fixture::new();
-        let parent = f.create();
-        let meter = metered(&f, &parent).meter.unwrap();
-        let start = Instant::now();
-        let due_after = |ms| meter.interim_due(start + Duration::from_millis(ms));
-        assert_eq!([0, 1, 999, 1000, 1001, 2500].map(due_after), [true, false, false, true, false, true]);
     }
 
     fn stored_output(f: &Fixture) -> i64 {
