@@ -2,6 +2,11 @@
 
 use super::*;
 
+mod policy;
+mod preview;
+pub(super) use policy::{denied, ApprovalPolicy, Gate};
+pub(super) use preview::tool_permission_preview;
+
 const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One approval. What it asks for never changes; how it was answered is in `state`.

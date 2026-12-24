@@ -98,16 +98,16 @@ use prefetch_context::query_session_logs;
 use prefetch_context::write_prefetch_outcome_with_meta;
 mod permission_inbox;
 mod permissions;
+use permissions::tool_permission_preview;
 mod tool_dispatch;
 
-pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "上下文占用较高，连续多轮没有新增读取得到的证据或文件修改。若在重复探索，请收敛范围或验证已有结论；不要为了提示而改文件。";
 use tool_dispatch::canonical_permission_action;
 use tool_dispatch::gateway_slump_signal;
 use tool_dispatch::is_file_write_tool;
 use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
 use tool_dispatch::off_worker;
-use tool_dispatch::tool_permission_preview;
+pub(crate) use tool_dispatch::HIGH_CONTEXT_STALL_MESSAGE;
 mod image_gen;
 mod run_code_host;
 use harness_server_export::{makefun_atif, makefun_deliver};

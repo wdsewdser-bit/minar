@@ -1,6 +1,8 @@
 //! Browser policy is session/domain scoped, shared by classic and synchronous run_code routes.
 use super::*;
 use harness_tools::browser::BrowserSession;
+use permissions::{ApprovalPolicy, Gate};
+use tool_dispatch::{card_output, failed, CallResult, ToolCall};
 
 pub(super) fn validate_feature_change(before: bool, after: &HarnessFeatures) -> Result<()> {
     if before != after.enable_browser {
@@ -17,7 +19,7 @@ async fn approve(
     permissions: &PermissionManager,
     session: &str,
     call: &str,
-    policy: &str,
+    policy: ApprovalPolicy,
     args: &Value,
     cancel: &CancellationToken,
 ) -> std::result::Result<(), ToolsError> {
@@ -29,7 +31,7 @@ async fn approve_with_keeper(
     permissions: &PermissionManager,
     session: &str,
     call: &str,
-    policy: &str,
+    policy: ApprovalPolicy,
     args: &Value,
     cancel: &CancellationToken,
     keeper: Option<(&keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>,
@@ -43,11 +45,15 @@ async fn approve_with_keeper(
             return Err(ToolsError::Cancelled("browser cancelled".into()));
         }
         let action = format!("browser:{domain}");
-        let resuming = keeper.is_some_and(|(k, _)| k.resuming_approval(&action));
-        if (policy != "auto_approve" || resuming) && (resuming || !permissions.has_always_rule(session, &action)) {
-            if !resuming && policy == "deny_unapproved" {
-                return Err(ToolsError::PermissionDenied(format!("Browser domain not approved: {domain}")));
-            }
+        let gate = if keeper.is_some_and(|(k, _)| k.resuming_approval(&action)) {
+            Gate::Ask
+        } else {
+            policy.gate(false, || permissions.has_always_rule(session, &action))
+        };
+        if gate == Gate::Deny {
+            return Err(ToolsError::PermissionDenied(format!("Browser domain not approved: {domain}")));
+        }
+        if gate == Gate::Ask {
             let decision = if let Some((k, host)) = keeper {
                 k.permission(host, &action, json!([domain]), json!({"domain":domain,"tool":"browser"}), cancel, None)
                     .await?
@@ -81,13 +87,13 @@ pub(super) fn call_sync(
     let cancel_async = ac.clone();
     let hook = c.register_abort_hook(move || cancel_async.cancel());
     let _guard = RpcCancelHookGuard { cancel: Some(c.clone()), hook_id: hook };
-    let policy = host.policy.lock().expect("policy").clone();
+    let policy = ApprovalPolicy::from(host.policy.lock().expect("policy").as_str());
     host.tokio_handle.block_on(approve_with_keeper(
         &host.browser,
         &host.permissions,
         &host.permission_session,
         &host.call_id,
-        &policy,
+        policy,
         &args,
         &ac,
         keeper.map(|k| (k, &*host)),
@@ -107,86 +113,42 @@ pub(super) fn call_sync(
     })
 }
 
-pub(super) async fn execute(
-    runner: &SessionToolRunner,
-    call: &CallId,
-    name: &str,
-    args: Value,
-    cancel: CancellationToken,
-) -> ToolExecResult {
-    let policy = runner.policy_id.lock().expect("policy").clone();
-    if let Err(e) = approve(
-        &runner.browser,
-        &runner.permissions,
-        runner.api_parent_id.as_deref().unwrap_or(&runner.session_id),
-        call.as_str(),
-        &policy,
-        &args,
-        &cancel,
-    )
-    .await
-    {
-        return record(runner, call, name, failure(e.to_string()));
-    }
-    let features = runner.features.lock().expect("features").clone();
-    let bg_hint = if features.soft_gate {
-        match runner.behavior_gate_precheck(&features, call, name, &args, "exec", true) {
-            Ok(hint) => hint,
-            Err(soft_reject) => return soft_reject,
-        }
-    } else {
-        None
+/// The browser as a tool of the model itself, not of a script.
+pub(super) async fn execute(call: &ToolCall) -> CallResult {
+    let (runner, cancel) = (&call.runner, &call.cancel);
+    let policy = ApprovalPolicy::from(call.policy.as_str());
+    let session = runner.permission_session();
+    approve(&runner.browser, &runner.permissions, session, call.id.as_str(), policy, &call.input, cancel)
+        .await
+        .map_err(|error| finish(call, failed(error.to_string())))?;
+    let hint = call.soft_gate(true)?;
+    let token = call.cancel_token(false);
+    let (browser, store, args) = (runner.browser.clone(), runner.store.clone(), call.input.clone());
+    let worker_token = token.clone();
+    let work = tokio::task::spawn_blocking(move || browser.call_with_images(args, Some(store), Some(worker_token)));
+    let result = match call.join(&token, work).await {
+        Ok(done) => ToolExecResult {
+            images: done.images,
+            is_error: !done.value["error"].is_null(),
+            ..ToolExecResult::ok_readonly(done.value.to_string())
+        },
+        Err(error) => failed(error.to_string()),
     };
-    let browser = runner.browser.clone();
-    let store = runner.store.clone();
-    let c = CancelToken::new();
-    let worker_cancel = c.clone();
-    let mut task =
-        tokio::task::spawn_blocking(move || browser.call_with_images(args, Some(store), Some(worker_cancel)));
-    let result = tokio::select! {r=&mut task=>r,_=cancel.cancelled()=>{c.cancel();task.await}};
-    let result = match result {
-        Ok(Ok(v)) => {
-            let mut out = ToolExecResult::ok_readonly(v.value.to_string());
-            out.images = v.images;
-            out.is_error = !v.value["error"].is_null();
-            out
-        }
-        Ok(Err(e)) => failure(e.to_string()),
-        Err(e) => failure(e.to_string()),
-    };
-    let mut out = record(runner, call, name, result);
-    if features.soft_gate {
-        out.output = runner.behavior_gate_postprocess_classic(&features, 0, bg_hint.as_ref(), None, out.output);
-    }
-    out
+    let mut result = finish(call, result);
+    result.output = runner.behavior_gate_postprocess_classic(&call.features, 0, hint.as_ref(), None, result.output);
+    Ok(result)
 }
-fn record(runner: &SessionToolRunner, call: &CallId, name: &str, result: ToolExecResult) -> ToolExecResult {
-    let display = if result.is_error {
-        tool_display::build_tool_error_display(name, &result.output)
+
+/// Closes the card with the result.
+fn finish(call: &ToolCall, result: ToolExecResult) -> ToolExecResult {
+    let (state, display) = if result.is_error {
+        ("failed", tool_display::build_tool_error_display(&call.name, &result.output))
     } else {
-        tool_display::build_tool_display(name, &Value::String(result.output.clone()))
+        ("completed", tool_display::build_tool_display(&call.name, &Value::String(result.output.clone())))
     };
-    append_observed_event(
-        &runner.dispatcher,
-        runner.tool_event_session_id(),
-        "tool.state",
-        None,
-        json!({
-            "call_id":call.as_str(),"name":name,"effect_class":"exec",
-            "state":if result.is_error {"failed"}else{"completed"},
-            "output":result.output.chars().take(16000).collect::<String>(),
-            "output_truncated":result.output.chars().count()>16000,
-            "display":display
-        }),
-        None,
-        auth::now_ms(),
-    );
+    let (shown, cut) = card_output(&result.output);
+    call.card(state, json!({"output": shown, "output_truncated": cut, "display": display}));
     result
-}
-fn failure(message: String) -> ToolExecResult {
-    let mut out = ToolExecResult::ok_readonly(message);
-    out.is_error = true;
-    out
 }
 
 #[cfg(test)]
@@ -222,7 +184,7 @@ mod tests {
                 &p,
                 &session,
                 "first",
-                "default",
+                ApprovalPolicy::Ask,
                 &json!({"steps":[{"action":"open","url":"https://example.test/one"}]}),
                 &CancellationToken::new(),
             )
@@ -247,7 +209,7 @@ mod tests {
             &f.service.permissions,
             &sid,
             "second",
-            "default",
+            ApprovalPolicy::Ask,
             &json!({"steps":[{"action":"open","url":"https://example.test/two"},{"action":"click","element":"e1"}]}),
             &CancellationToken::new(),
         )
@@ -259,7 +221,7 @@ mod tests {
             &f.service.permissions,
             &sid,
             "third",
-            "deny_unapproved",
+            ApprovalPolicy::DenyUnapproved,
             &json!({"steps":[{"action":"open","url":"https://different.test/"}]}),
             &CancellationToken::new(),
         )
@@ -272,7 +234,7 @@ mod tests {
             &f.service.permissions,
             &sid,
             "prefetch",
-            "auto_approve",
+            ApprovalPolicy::AutoApprove,
             &json!({"steps":[{"action":"open","url":"about:blank"}]}),
             &CancellationToken::new()
         )
