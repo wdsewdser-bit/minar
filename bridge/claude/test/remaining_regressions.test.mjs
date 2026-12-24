@@ -464,7 +464,7 @@ test("tail_strip_protocol_documents_idle_exited_process_and_bridge_only_lock_con
 
 test("tail_strip_protocol_does_not_claim_off_by_default_while_host_presets_enable_it", () => {
   const doc = protocolPage();
-  const features = fs.readFileSync(new URL("../../../crates/types/src/features/mod.rs", import.meta.url), "utf8");
+  const features = fs.readFileSync(new URL("../../../crates/types/src/features.rs", import.meta.url), "utf8");
   const preset = (name) =>
     features.match(new RegExp(`fn ${name}\\(\\)[\\s\\S]*?enable_thinking_tail_strip: (true|false)`))?.[1];
   assert.equal(preset("ultra_saver"), "true");
