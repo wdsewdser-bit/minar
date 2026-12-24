@@ -25,7 +25,7 @@ use crate::stream::{
     open_model_stream_with_opener, post_within_budget, ClientOptions, HttpRequestSpec, HttpSseResponse,
     HttpTimeoutConfig, HttpTransport, RetryBudget, RetryPolicy, SharedRetryBudget, DEFAULT_CONNECT_TIMEOUT,
 };
-use crate::{extract_tool_definitions, BoxFuture, ImageResolver, ModelStream};
+use crate::{extract_tool_definitions, BoxFuture, ImageResolver, ModelStream, RequestBody};
 use errors::{classify_account_refusal, classify_gemini_refusal};
 use history::{convert_gemini_messages, maybe_log_route_switch_once, ForeignItemLimits};
 
@@ -224,7 +224,7 @@ impl NativeProtocol for GeminiNative {
                 headers.push(("x-goog-api-key".to_owned(), key.to_owned()));
             }
             let url = resolve_gemini_stream_endpoint(&base_url, &wire.model_id);
-            let spec = HttpRequestSpec { url, headers, body: wire.payload };
+            let spec = HttpRequestSpec { url, headers, body: RequestBody::new(&wire.payload) };
             Ok(NativeRequest {
                 timeouts: config.http_timeouts,
                 retry_policy: config.retry_policy,

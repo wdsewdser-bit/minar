@@ -272,14 +272,14 @@ async fn sent(provider: &dyn RequestProvider, transport: &CaptureTransport, requ
     let wire_hash = wire.wire_hash.clone();
     let _ = provider.start(wire, CancellationToken::new()).await;
     let spec = transport.requests.lock().unwrap().pop().expect("the adapter sends one request");
-    let bytes = serde_json::to_vec(&spec.body).unwrap();
-    assert_eq!(blake3::hash(&bytes).to_hex().as_str(), wire_hash, "wire_hash describes the body that is sent");
+    let bytes = spec.body.text().as_bytes();
+    assert_eq!(blake3::hash(bytes).to_hex().as_str(), wire_hash, "wire_hash describes the body that is sent");
     let headers: Vec<String> = spec
         .headers
         .iter()
         .map(|(name, value)| format!("{name}: {}", value.replace(TEST_KEY, "<key>").replace("access-old", "<token>")))
         .collect();
-    json!({ "url": spec.url, "headers": headers, "bytes": bytes.len(), "body_blake3": wire_hash, "body": spec.body })
+    json!({ "url": spec.url, "headers": headers, "bytes": bytes.len(), "body_blake3": wire_hash, "body": spec.body.json() })
 }
 
 async fn assert_conversations(

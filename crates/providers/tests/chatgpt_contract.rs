@@ -647,7 +647,7 @@ mod status_and_generation {
         let seen = h.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(header(&seen[0]), header(&seen[1]));
-        assert_eq!(seen[1].body["model"], "gpt-5-mini");
+        assert_eq!(seen[1].body.json()["model"], "gpt-5-mini");
     }
     #[tokio::test]
     async fn current_401_refreshes_and_retries_once_without_permanent_invalidation() {

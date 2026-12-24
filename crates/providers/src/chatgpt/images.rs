@@ -3,7 +3,7 @@
 //! Images are metered separately from chat, so running out here never cools an account down for
 //! chat and never moves the active account under a running conversation.
 use super::*;
-use crate::{HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError};
+use crate::{HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError, RequestBody};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashMap;
 
@@ -65,7 +65,7 @@ impl ChatGptSession {
         }
         let url =
             format!("{}/{}", native::IMAGES_URL, if request.references.is_empty() { "generations" } else { "edits" });
-        let body = request.body();
+        let body = RequestBody::new(&request.body());
         let mut failed = HashMap::new();
         let mut tried = Vec::new();
         while let Some(account) = self.next_image_account(&tried) {
@@ -160,7 +160,7 @@ impl ChatGptSession {
         &self,
         account: &Account,
         url: &str,
-        body: &Value,
+        body: &RequestBody,
         cancel: &CancellationToken,
     ) -> Result<(Vec<u8>, Option<String>), Failure> {
         let auth = &account.auth;

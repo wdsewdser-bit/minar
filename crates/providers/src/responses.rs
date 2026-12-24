@@ -163,7 +163,8 @@ impl NativeProtocol for OpenAiResponses {
         let config = &self.config;
         let request = required_key(&config.api_key, "OpenAI Responses").map(|key| {
             let url = resolve_v1_endpoint(&config.base_url, "responses");
-            let spec = HttpRequestSpec { url, headers: bearer_headers(key), body: wire.payload };
+            let (body, without_part) = self.reasoning.write(wire.payload);
+            let spec = HttpRequestSpec { url, headers: bearer_headers(key), body };
             let decoder = NativeDecoderSpec::Responses {
                 quota_bucket_id: bucket.0,
                 read_openai_cache_writes: direct_usage_billing_profile("responses", &config.base_url)
@@ -173,7 +174,7 @@ impl NativeProtocol for OpenAiResponses {
                 timeouts: config.http_timeouts,
                 retry_policy: config.retry_policy.clone(),
                 follow_redirects: config.follow_redirects(),
-                optional_part: Some(self.reasoning.clone()),
+                without_part,
                 ..NativeRequest::new(spec, decoder)
             }
         });

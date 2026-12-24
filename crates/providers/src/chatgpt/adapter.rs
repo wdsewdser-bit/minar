@@ -5,8 +5,8 @@ use crate::stream::{
     open_model_stream_with_opener, post_within_budget, RetryBudget, SharedRetryBudget, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
 };
 use crate::{
-    BoxFuture, HttpRequestSpec, HttpTransport, ModelStream, RequestProvider, ResponsesConfig, ResponsesProvider,
-    ResponsesStreamDecoder,
+    BoxFuture, HttpRequestSpec, HttpTransport, ModelStream, RequestBody, RequestProvider, ResponsesConfig,
+    ResponsesProvider, ResponsesStreamDecoder,
 };
 use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
 use std::sync::{Arc, Mutex};
@@ -144,7 +144,11 @@ impl RequestProvider for ChatGptProvider {
             let requested = request.payload["service_tier"].as_str().map(str::to_owned);
             let bucket = config.default_quota_bucket_id;
             let model_id = request.model_id.clone();
-            let payload = request.payload.clone();
+            // The Codex affinity headers. Without them requests land on random shards and mostly miss the prefix cache
+            // (live: 0 to 20 percent hits); with them about 99 percent from the second step.
+            let cache_key =
+                request.payload["prompt_cache_key"].as_str().filter(|key| !key.is_empty()).map(str::to_owned);
+            let body = RequestBody::new(&request.payload);
             let opener = Arc::new(
                 move |budget: SharedRetryBudget,
                       cancel: CancellationToken|
@@ -152,7 +156,7 @@ impl RequestProvider for ChatGptProvider {
                     let auth = Arc::clone(&auth);
                     let transport = Arc::clone(&transport);
                     let url = url.clone();
-                    let payload = payload.clone();
+                    let (cache_key, body) = (cache_key.clone(), body.clone());
                     let model_id = model_id.clone();
                     Box::pin(async move {
                         let mut credential = tokio::select! {
@@ -171,17 +175,14 @@ impl RequestProvider for ChatGptProvider {
                                     ("originator".into(), "harness".into()),
                                     ("authorization".into(), format!("Bearer {}", credential.token)),
                                 ],
-                                body: payload.clone(),
+                                body: body.clone(),
                             };
                             if persistent {
                                 spec.headers.push((super::persistent::LITE_HEADER.into(), "true".into()));
                             }
-                            // Live probes (12-16 Persistent, 12-17 max): without the Codex affinity headers
-                            // carrying the cache key, requests land on random shards and mostly miss the
-                            // prefix cache (0% in probes, ~20% live); with them ~99% from the second step.
-                            if let Some(key) = payload["prompt_cache_key"].as_str().filter(|k| !k.is_empty()) {
-                                spec.headers.push((super::persistent::SESSION_HEADER.into(), key.into()));
-                                spec.headers.push((super::persistent::CONVERSATION_HEADER.into(), key.into()));
+                            if let Some(key) = &cache_key {
+                                spec.headers.push((super::persistent::SESSION_HEADER.into(), key.clone()));
+                                spec.headers.push((super::persistent::CONVERSATION_HEADER.into(), key.clone()));
                             }
                             match post_preserving_auth_status(&transport, &spec, &budget, &cancel).await {
                                 Ok(r) => return Ok((r, spec)),

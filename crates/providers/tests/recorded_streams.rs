@@ -13,7 +13,7 @@ use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
     sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder, BoxFuture,
     CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse,
-    HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver, ModelStream,
+    HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver, ModelStream, RequestBody,
     RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
@@ -382,8 +382,8 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
 
     let seen = transport.seen_requests.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    let before = &seen[0].body;
-    let after = &seen[1].body;
+    let before = seen[0].body.json();
+    let after = seen[1].body.json();
     assert_eq!(before["system"], after["system"]);
     assert_eq!(before["tools"], after["tools"]);
     let description = before["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "run_code").unwrap()
@@ -408,9 +408,9 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
             })
             .collect()
     };
-    assert!(wire_results(before).is_empty());
+    assert!(wire_results(&before).is_empty());
     assert_eq!(
-        wire_results(after),
+        wire_results(&after),
         cases
             .iter()
             .map(|case| (
@@ -1028,8 +1028,9 @@ async fn responses_answers_although_the_endpoint_cannot_read_the_reasoning() {
         let events = collect_model_events(stream.unwrap()).await;
         assert_eq!(events.first(), Some(&Ok(ModelEvent::TextDelta { text: "answer".into() })), "{through_keeper}");
         assert!(events.iter().all(Result::is_ok), "{through_keeper}: {events:?}");
-        let requests = transport.seen_requests.lock().unwrap();
-        let sent: Vec<_> = requests.iter().map(|request| reasoning_and_calls(&request.body)).collect();
+        let bodies: Vec<_> =
+            transport.seen_requests.lock().unwrap().iter().map(|request| request.body.json()).collect();
+        let sent: Vec<_> = bodies.iter().map(reasoning_and_calls).collect();
         assert_eq!(sent, [vec!["rs_2", "call-2", "call-2"], vec!["call-2", "call-2"]], "{through_keeper}");
         let next = provider.prepare(req.clone()).unwrap();
         assert_eq!(reasoning_and_calls(&next.payload), ["call-2", "call-2"], "{through_keeper}: remembered");
@@ -1067,7 +1068,8 @@ async fn chat_answers_although_the_model_takes_no_pictures() {
         let messages = body["messages"].as_array().unwrap().iter();
         messages.map(|message| message["role"].as_str().unwrap().to_owned()).collect()
     };
-    let sent: Vec<_> = transport.seen_requests.lock().unwrap().iter().map(|request| roles(&request.body)).collect();
+    let sent: Vec<_> =
+        transport.seen_requests.lock().unwrap().iter().map(|request| roles(&request.body.json())).collect();
     let text_only = vec!["system", "user", "assistant", "tool"];
     assert_eq!(sent, [[text_only.clone(), vec!["user"]].concat(), text_only.clone()]);
     assert_eq!(roles(&provider.prepare(req.clone()).unwrap().payload), text_only, "remembered for this model");
@@ -1644,7 +1646,7 @@ fn sec1_debug_redacts_api_keys_and_auth_headers() {
             ("x-api-key".to_owned(), secret.to_owned()),
             ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
         ],
-        body: json!({}),
+        body: RequestBody::new(&json!({})),
     };
     let spec_dbg = format!("{spec:?}");
     assert!(!spec_dbg.contains(secret));
@@ -2343,7 +2345,11 @@ async fn p1_transport_gives_up_on_missing_headers_and_on_a_stalled_error_body() 
     });
     let transport =
         ReqwestTransport::new().with_response_timeouts(Duration::from_millis(200), Duration::from_millis(200));
-    let spec = || HttpRequestSpec { url: format!("http://{addr}/v1/messages"), headers: Vec::new(), body: json!({}) };
+    let spec = || HttpRequestSpec {
+        url: format!("http://{addr}/v1/messages"),
+        headers: Vec::new(),
+        body: RequestBody::new(&json!({})),
+    };
     let started = std::time::Instant::now();
 
     let silent = transport.post_sse(spec(), CancellationToken::new()).await;
@@ -2463,15 +2469,16 @@ async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
     let expected_prefix = r#"{"content":[{"text":"保留原文\r\n\n\nCheck evidence.","type":"input_text"}],"role":"developer","type":"message"}"#;
     for (captured, wire) in captured.iter().zip([&first, &second]) {
         assert_eq!(captured.url, "https://api.openai.com/v1/responses");
-        assert_eq!(captured.body, wire.payload);
-        assert_eq!(serde_json::to_vec(&captured.body["input"][0]).unwrap(), expected_prefix.as_bytes());
-        assert!(captured.body.get("prompt_cache_options").is_none());
-        let key = captured.body["prompt_cache_key"].as_str().unwrap();
+        let body = captured.body.json();
+        assert_eq!(body, wire.payload);
+        assert_eq!(serde_json::to_vec(&body["input"][0]).unwrap(), expected_prefix.as_bytes());
+        assert!(body.get("prompt_cache_options").is_none());
+        let key = body["prompt_cache_key"].as_str().unwrap();
         assert!(key.starts_with("minar-") && key.len() == 38);
-        assert_eq!(captured.body["prompt_cache_key"], first.payload["prompt_cache_key"]);
-        assert_eq!(captured.body["reasoning"]["effort"], "max");
-        assert_eq!(captured.body["reasoning"], legacy.payload["reasoning"]);
-        assert_eq!(captured.body["tools"], legacy.payload["tools"]);
+        assert_eq!(body["prompt_cache_key"], first.payload["prompt_cache_key"]);
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["reasoning"], legacy.payload["reasoning"]);
+        assert_eq!(body["tools"], legacy.payload["tools"]);
     }
     assert_eq!(&first.payload["input"].as_array().unwrap()[1..], legacy.payload["input"].as_array().unwrap(),);
     assert_eq!(second.payload["input"].as_array().unwrap().last().unwrap()["role"], "user");

@@ -248,7 +248,7 @@ async fn agy_gateway_busy_does_not_cool_down_or_rotate_accounts() {
     let spec = HttpRequestSpec {
         url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
         headers: Vec::new(),
-        body: json!({}),
+        body: RequestBody::new(&json!({})),
     };
     let policy = RetryPolicy { max_retries: 0, ..RetryPolicy::default() };
 
@@ -305,7 +305,7 @@ async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() 
     let spec = HttpRequestSpec {
         url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".into(),
         headers: vec![],
-        body: Value::Null,
+        body: RequestBody::new(&Value::Null),
     };
     let policy = GeminiNativeConfig::agy_gateway().retry_policy;
     let res = crate::stream::with_retry_observer(

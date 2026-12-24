@@ -79,7 +79,9 @@ pub use gemini_native::{
 };
 pub use native::{NativeProvider, NativeRequest};
 mod quota_reset;
+mod request_body;
 pub use quota_reset::{parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
+pub use request_body::RequestBody;
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
 pub use stream::{
     classify_http_failure, parse_retry_after_ms, sse_bytes_to_model_stream,

@@ -175,11 +175,12 @@ impl NativeProtocol for ChatCompletions {
         };
         let request = required_key(&config.api_key, channel).map(|key| {
             let url = resolve_v1_endpoint(&config.base_url, "chat/completions");
-            let spec = HttpRequestSpec { url, headers: bearer_headers(key), body: wire.payload };
+            let (body, without_part) = self.tool_images.write(wire.payload);
+            let spec = HttpRequestSpec { url, headers: bearer_headers(key), body };
             NativeRequest {
                 timeouts: config.http_timeouts,
                 retry_policy: config.retry_policy.clone(),
-                optional_part: Some(self.tool_images.clone()),
+                without_part,
                 ..NativeRequest::new(spec, NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 })
             }
         });

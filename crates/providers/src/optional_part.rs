@@ -14,7 +14,7 @@ use harness_types::{ModelEvent, ProviderError};
 use serde_json::Value;
 
 use crate::stream::{commits_output, current_retry_observer, with_retry_observer};
-use crate::{BoxFuture, ModelStream};
+use crate::{BoxFuture, ModelStream, RequestBody};
 
 type Opening = BoxFuture<Result<ModelStream, ProviderError>>;
 
@@ -40,23 +40,36 @@ impl OptionalPart {
         }
     }
 
-    /// Opens a stream for `body`. `send` is called again without the part when the endpoint refuses the request before
-    /// it says anything else.
-    pub async fn open(
-        self,
-        mut body: Value,
-        send: impl Fn(Value) -> Opening + Send + 'static,
-    ) -> Result<ModelStream, ProviderError> {
+    /// Writes a request body, and keeps what it takes to send the request again without the part.
+    pub fn write(&self, mut body: Value) -> (RequestBody, Option<WithoutPart>) {
         self.leave_out_if_refused(&mut body);
-        let mut without = body.clone();
-        if !(self.remove)(&mut without) {
-            return send(body).await;
-        }
+        let whole = RequestBody::new(&body);
+        let without = (self.remove)(&mut body).then(|| WithoutPart { part: self.clone(), body });
+        (whole, without)
+    }
+}
+
+/// A request body whose optional part is gone.
+#[derive(Clone)]
+pub(crate) struct WithoutPart {
+    part: OptionalPart,
+    body: Value,
+}
+
+impl WithoutPart {
+    /// Opens a stream for `whole`. `send` is called again without the part when the endpoint refuses the request before
+    /// it says anything else.
+    pub async fn open_after(
+        self,
+        whole: RequestBody,
+        send: impl Fn(RequestBody) -> Opening + Send + 'static,
+    ) -> Result<ModelStream, ProviderError> {
+        let Self { part, body } = self;
         let model = model_of(&body).to_owned();
         let observer = current_retry_observer();
-        let opening = send(body);
+        let opening = send(whole);
         let send_without = move || -> Opening {
-            let again = send(without);
+            let again = send(RequestBody::new(&body));
             match observer {
                 Some(observer) => Box::pin(with_retry_observer(observer, again)),
                 None => again,
@@ -64,10 +77,10 @@ impl OptionalPart {
         };
         let (inner, attempt) = match opening.await {
             Ok(inner) => (inner, Attempt::With(Box::new(send_without))),
-            Err(error) if (self.refuses)(&error) => (send_without().await?, Attempt::Without),
+            Err(error) if (part.refuses)(&error) => (send_without().await?, Attempt::Without),
             Err(error) => return Err(error),
         };
-        Ok(Box::pin(OptionalPartStream { part: self, model, inner, attempt, opening: None }))
+        Ok(Box::pin(OptionalPartStream { part, model, inner, attempt, opening: None }))
     }
 }
 
@@ -170,13 +183,19 @@ mod tests {
         let replies = Mutex::new(VecDeque::from(replies));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
-        let send = move |body: Value| -> Opening {
+        let send = move |body: RequestBody| -> Opening {
+            let body = body.json();
             assert_eq!(body["kept"], true, "only the part goes");
             seen.lock().unwrap().push(body.get("extra").is_some());
             let reply = replies.lock().unwrap().pop_front().expect("a request too many");
             Box::pin(async move { reply.map(|events| Box::pin(Events(events.into())) as ModelStream) })
         };
-        let answer = match part.clone().open(body, send).await {
+        let (whole, without) = part.write(body);
+        let opened = match without {
+            Some(without) => without.open_after(whole, send).await,
+            None => send(whole).await,
+        };
+        let answer = match opened {
             Ok(mut stream) => {
                 let mut events = Vec::new();
                 while let Some(event) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {

@@ -42,7 +42,7 @@ mod rotation {
                     .cloned()
                     .collect(),
             );
-            self.tiers.lock().unwrap().push(req.body["service_tier"].as_str().map(str::to_owned));
+            self.tiers.lock().unwrap().push(req.body.json()["service_tier"].as_str().map(str::to_owned));
             let exhausted = self.fail.contains(&id.as_str());
             Box::pin(async move {
                 if exhausted {
@@ -775,7 +775,7 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
             request: HttpRequestSpec,
             _: CancellationToken,
         ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
-            self.0.lock().unwrap().push(request.body);
+            self.0.lock().unwrap().push(request.body.json());
             Box::pin(async {
                 Ok(HttpSseResponse{stream:Box::pin(BytesOnce(Some(bytes::Bytes::from_static(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":8000,\"output_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":7900}}}}\n\n")))) as ByteChunkStream,status:200})
             })
@@ -1247,7 +1247,7 @@ mod image_generation {
                 retry_after_ms: None,
                 body: f.2.into(),
             });
-            self.sent.lock().unwrap().push((id, req.url, req.body));
+            self.sent.lock().unwrap().push((id, req.url, req.body.json()));
             Box::pin(async move {
                 match failure {
                     Some(failure) => Err(HttpTransportError::Status(failure)),

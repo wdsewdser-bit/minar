@@ -20,7 +20,7 @@ use bytes::Bytes;
 use futures_core::Stream;
 use harness_types::{ModelEvent, NativeItem, ProviderError, QuotaBucketId};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
@@ -36,7 +36,7 @@ use crate::stream::{
     RetryBudget, RetryObserver, RetryPolicy, SseDecoding, SseEventDecoder, SseParser, DEFAULT_ERROR_BODY_TIMEOUT,
     DEFAULT_RESPONSE_HEADER_TIMEOUT, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
 };
-use crate::{BoxFuture, ModelStream};
+use crate::{BoxFuture, ModelStream, RequestBody};
 
 /// Maximum raw SSE bytes retained in memory for deterministic mid-stream handoff replay (32 MiB).
 pub const MAX_REPLAY_BUFFER_BYTES: usize = 32 * 1024 * 1024;
@@ -69,7 +69,7 @@ fn is_keeper_fence_event(ev: &ModelEvent) -> bool {
 pub struct KeeperHttpOpen {
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Value,
+    pub body: RequestBody,
     pub connect_timeout_ms: u64,
     pub header_timeout_ms: u64,
     pub idle_timeout_ms: u64,
@@ -1540,6 +1540,8 @@ pub async fn resume_keeper_model_stream(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
     use crate::stream::{ByteChunkStream, HttpSseResponse, RetryNotice};
     use std::future::poll_fn;
@@ -1615,7 +1617,11 @@ mod tests {
     async fn a_finished_stream_is_freed_as_soon_as_it_was_read() {
         let (_, transport) = scripted_bodies(vec![vec!["data: {}\n\n".into()]]);
         let hub = HttpStreamHub::with_transport(transport);
-        let spec = HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) };
+        let spec = HttpRequestSpec {
+            url: "https://upstream.test/v1".into(),
+            headers: vec![],
+            body: RequestBody::new(&json!({})),
+        };
         let request = NativeRequest::new(spec, NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() });
         let id = hub.open_stream(KeeperHttpOpen::new(&request, None));
         let stream = Arc::downgrade(&hub.streams.lock().unwrap()[&id]);
@@ -1637,7 +1643,7 @@ mod tests {
             let request = NativeRequest {
                 follow_redirects,
                 ..NativeRequest::new(
-                    HttpRequestSpec { url, headers: vec![], body: json!({"input": "private"}) },
+                    HttpRequestSpec { url, headers: vec![], body: RequestBody::new(&json!({"input": "private"})) },
                     NativeDecoderSpec::Responses { quota_bucket_id: "test".into(), read_openai_cache_writes: false },
                 )
             };
@@ -1680,7 +1686,11 @@ mod tests {
             NativeRequest {
                 timeouts: idle_after(30),
                 ..NativeRequest::new(
-                    HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
+                    HttpRequestSpec {
+                        url: "http://example.invalid/stream".into(),
+                        headers: vec![],
+                        body: RequestBody::new(&json!({})),
+                    },
                     NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
                 )
             },
@@ -1791,7 +1801,11 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
             NativeRequest {
                 timeouts: idle_after(30),
                 ..NativeRequest::new(
-                    HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
+                    HttpRequestSpec {
+                        url: "http://example.invalid/stream".into(),
+                        headers: vec![],
+                        body: RequestBody::new(&json!({})),
+                    },
                     NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
                 )
             },
@@ -1863,7 +1877,11 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
             NativeRequest {
                 timeouts: idle_after(30),
                 ..NativeRequest::new(
-                    HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
+                    HttpRequestSpec {
+                        url: "http://example.invalid/stream".into(),
+                        headers: vec![],
+                        body: RequestBody::new(&json!({})),
+                    },
                     NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
                 )
             },
@@ -1970,7 +1988,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                     HttpRequestSpec {
                         url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".into(),
                         headers: vec![],
-                        body: json!({}),
+                        body: RequestBody::new(&json!({})),
                     },
                     NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
                 )
@@ -2053,7 +2071,11 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                     ..RetryPolicy::default()
                 },
                 ..NativeRequest::new(
-                    HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
+                    HttpRequestSpec {
+                        url: "http://127.0.0.1:8790/stream".into(),
+                        headers: vec![],
+                        body: RequestBody::new(&json!({})),
+                    },
                     NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
                 )
             },
@@ -2118,7 +2140,11 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                     ..RetryPolicy::default()
                 },
                 ..NativeRequest::new(
-                    HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
+                    HttpRequestSpec {
+                        url: "http://127.0.0.1:8790/stream".into(),
+                        headers: vec![],
+                        body: RequestBody::new(&json!({})),
+                    },
                     NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
                 )
             },
@@ -2182,7 +2208,11 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 },
                 retry_observer: Some(Arc::new(move |notice| seen.lock().unwrap().push(notice))),
                 ..NativeRequest::new(
-                    HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) },
+                    HttpRequestSpec {
+                        url: "https://upstream.test/v1".into(),
+                        headers: vec![],
+                        body: RequestBody::new(&json!({})),
+                    },
                     decoder,
                 )
             },
@@ -2366,7 +2396,11 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 NativeRequest {
                     timeouts: idle_after(30),
                     ..NativeRequest::new(
-                        HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) },
+                        HttpRequestSpec {
+                            url: "https://upstream.test/v1".into(),
+                            headers: vec![],
+                            body: RequestBody::new(&json!({})),
+                        },
                         NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() },
                     )
                 },
@@ -2441,7 +2475,11 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                     ..RetryPolicy::default()
                 },
                 ..NativeRequest::new(
-                    HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
+                    HttpRequestSpec {
+                        url: "http://127.0.0.1:8790/stream".into(),
+                        headers: vec![],
+                        body: RequestBody::new(&json!({})),
+                    },
                     NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
                 )
             },

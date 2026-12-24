@@ -29,7 +29,9 @@ use crate::stream::{
     classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
     SseEvent, SseEventDecoder,
 };
-use crate::{active_turn_start_index, extract_tool_definitions, resolve_image_base64, BoxFuture, ImageResolver};
+use crate::{
+    active_turn_start_index, extract_tool_definitions, resolve_image_base64, BoxFuture, ImageResolver, RequestBody,
+};
 
 /// Normalize a service root, a version root, or a full Anthropic endpoint.
 pub(crate) fn endpoint(base_url: &str, resource: &str) -> String {
@@ -157,7 +159,11 @@ impl NativeProtocol for AnthropicMessages {
     ) -> BoxFuture<Result<NativeRequest, ProviderError>> {
         let config = &self.config;
         let request = config.headers(&wire.payload).map(|headers| {
-            let spec = HttpRequestSpec { url: endpoint(&config.base_url, "messages"), headers, body: wire.payload };
+            let spec = HttpRequestSpec {
+                url: endpoint(&config.base_url, "messages"),
+                headers,
+                body: RequestBody::new(&wire.payload),
+            };
             NativeRequest {
                 timeouts: config.http_timeouts,
                 retry_policy: config.retry_policy.clone(),

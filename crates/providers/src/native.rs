@@ -15,7 +15,7 @@ use crate::gemini_native::open_gemini_stream;
 use crate::keeper_http::{
     current_native_stream_context, open_keeper_model_stream, NativeDecoderSpec, NativeStreamContext,
 };
-use crate::optional_part::OptionalPart;
+use crate::optional_part::WithoutPart;
 use crate::stream::{
     current_retry_observer, open_model_stream, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, HttpTransport,
     ReqwestTransport, RetryObserver, RetryPolicy, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
@@ -181,8 +181,8 @@ pub struct NativeRequest {
     pub max_header_wait: Duration,
     /// Off: a redirect is an error, so that the request cannot reach another host.
     pub follow_redirects: bool,
-    /// A part of the body that is left out once the endpoint refused it.
-    pub(crate) optional_part: Option<OptionalPart>,
+    /// What to send when the endpoint refuses a part of the body.
+    pub(crate) without_part: Option<WithoutPart>,
     /// Another AGY account takes over when this one is used up.
     pub agy_accounts: Option<Arc<AgyAccountSession>>,
     /// The gateway process the address belongs to. The keeper does not stop it while the answer comes in.
@@ -199,7 +199,7 @@ impl NativeRequest {
             retry_policy: RetryPolicy::default(),
             max_header_wait: MAX_HEADER_TIMEOUT_RETRY_TOTAL,
             follow_redirects: true,
-            optional_part: None,
+            without_part: None,
             agy_accounts: None,
             agy_gen_id: None,
             retry_observer: None,
@@ -214,16 +214,16 @@ impl NativeRequest {
     ) -> Result<ModelStream, ProviderError> {
         let keeper = current_native_stream_context();
         self.retry_observer = current_retry_observer();
-        let Some(part) = self.optional_part.take() else {
+        let Some(without_part) = self.without_part.take() else {
             return self.send(keeper, transport, cancel).await;
         };
-        let body = std::mem::take(&mut self.spec.body);
-        let send = move |body: Value| -> BoxFuture<Result<ModelStream, ProviderError>> {
+        let whole = self.spec.body.clone();
+        let send = move |body| -> BoxFuture<Result<ModelStream, ProviderError>> {
             let mut request = self.clone();
             request.spec.body = body;
             Box::pin(request.send(keeper.clone(), Arc::clone(&transport), cancel.clone()))
         };
-        part.open(body, send).await
+        without_part.open_after(whole, send).await
     }
 
     async fn send(

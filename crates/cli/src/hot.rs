@@ -6,6 +6,7 @@ use crate::{
 use harness_cli::config::AppConfig;
 use harness_providers::{ClaudeBridgeRunner, SpawnedClaudeBridge};
 use harness_types::ProviderError;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -210,15 +211,17 @@ pub(crate) async fn queue_deploy(endpoint: &str, release: &Path, session: Option
     request(endpoint, &json!({"op":"keeper_deploy","release":release,"session":session})).await
 }
 
-pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
+pub(crate) async fn request(endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
     tokio::time::timeout(std::time::Duration::from_secs(20), request_inner(endpoint, msg))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
 
-pub(crate) async fn request_inner(endpoint: &str, msg: &Value) -> io::Result<Value> {
+pub(crate) async fn request_inner(endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
     let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-    link.get_mut().write_all(format!("{msg}\n").as_bytes()).await?;
+    let mut command = serde_json::to_vec(msg)?;
+    command.push(b'\n');
+    link.get_mut().write_all(&command).await?;
     let mut line = String::new();
     link.read_line(&mut line).await?;
     checked_response(&line)

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::{BoxFuture, ModelStream};
+use crate::{BoxFuture, ModelStream, RequestBody};
 
 /// 默认连接超时（秒）/ Default HTTP TCP+TLS connect timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -330,7 +330,7 @@ pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError
 pub struct HttpRequestSpec {
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Value,
+    pub body: RequestBody,
 }
 
 impl HttpRequestSpec {
@@ -830,11 +830,7 @@ impl HttpTransport for ReqwestTransport {
                 return Err(HttpTransportError::Cancelled);
             }
 
-            let body_bytes = serde_json::to_vec(&req.body).map_err(|err| HttpTransportError::Transport {
-                message: format!("failed to serialize request JSON: {err}"),
-                retryable: false,
-            })?;
-            let mut builder = client.post(&req.url).body(body_bytes);
+            let mut builder = client.post(&req.url).body(req.body.bytes());
             for (k, v) in &req.headers {
                 builder = builder.header(k.as_str(), v.as_str());
             }
@@ -1593,7 +1589,11 @@ mod stream_hardening_tests {
         }
         let hits = Arc::new(AtomicUsize::new(0));
         let transport: Arc<dyn HttpTransport> = Arc::new(HangingHeaderTransport(Arc::clone(&hits)));
-        let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+        let spec = HttpRequestSpec {
+            url: "http://127.0.0.1/sse".into(),
+            headers: vec![],
+            body: RequestBody::new(&Value::Null),
+        };
         let budget = Mutex::new(RetryBudget::new(RetryPolicy::default(), MAX_HEADER_TIMEOUT_RETRY_TOTAL));
         let classify = HttpTransportError::into_retry_parts;
         let res = post_within_budget(&transport, &spec, &budget, &CancellationToken::new(), classify).await;
@@ -1659,7 +1659,10 @@ mod stream_hardening_tests {
         });
         let post = |port: u16| {
             let url = format!("http://127.0.0.1:{port}/v1/messages?key=secret-in-query");
-            transport.post_sse(HttpRequestSpec { url, headers: vec![], body: json!({}) }, CancellationToken::new())
+            transport.post_sse(
+                HttpRequestSpec { url, headers: vec![], body: RequestBody::new(&json!({})) },
+                CancellationToken::new(),
+            )
         };
 
         let Err(HttpTransportError::Transport { message, retryable: true }) = post(refused).await else {
@@ -1721,7 +1724,11 @@ mod stream_hardening_tests {
             let notices = Arc::new(Mutex::new(Vec::new()));
             let observed = Arc::clone(&notices);
             let observer: RetryObserver = Arc::new(move |notice| observed.lock().unwrap().push(notice.attempt));
-            let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+            let spec = HttpRequestSpec {
+                url: "http://127.0.0.1/sse".into(),
+                headers: vec![],
+                body: RequestBody::new(&Value::Null),
+            };
             let opened = with_retry_observer(
                 observer,
                 open_model_stream(
@@ -1816,7 +1823,11 @@ mod stream_hardening_tests {
         // Standard API / ChatGPT policy retries pre-output body decode errors transparently.
         let hits = Arc::new(AtomicUsize::new(0));
         let transport: Arc<dyn HttpTransport> = Arc::new(DecodeErrorThenOkTransport { hits: Arc::clone(&hits) });
-        let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+        let spec = HttpRequestSpec {
+            url: "http://127.0.0.1/sse".into(),
+            headers: vec![],
+            body: RequestBody::new(&Value::Null),
+        };
         let mut stream = open_model_stream(
             Arc::clone(&transport),
             spec.clone(),
