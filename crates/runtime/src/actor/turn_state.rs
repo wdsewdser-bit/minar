@@ -320,6 +320,9 @@ active_turn! {
     tool_boundary: bool,
     closed_for_steer: bool,
     provider_failed: bool,
+    /// The provider failed for a reason that can pass, like a lost connection.
+    #[serde(default)]
+    failure_can_pass: bool,
     quota_recovery_scheduled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end_reason: Option<String>,
@@ -486,6 +489,7 @@ impl ActiveTurn {
             closed_for_steer: false,
             dispatching: None,
             provider_failed: false,
+            failure_can_pass: false,
             quota_recovery_scheduled: false,
             cache_observations: None,
             assistant_text: String::new(),

@@ -492,6 +492,7 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
                 reverted_to_baseline_tier: None,
                 usage: None,
                 truncation: None,
+                retry_at_ms: None,
             }],
         )
         .unwrap()
@@ -554,6 +555,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
             reverted_to_baseline_tier: None,
             usage: None,
             truncation: None,
+            retry_at_ms: None,
         }],
     )
     .unwrap();

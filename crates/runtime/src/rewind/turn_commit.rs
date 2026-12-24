@@ -13,7 +13,7 @@ pub(crate) struct NotificationTurnCommit {
     pub ids: Vec<String>,
     pub started: PersistentEvent,
     pub finished: PersistentEvent,
-    pub pause_wakes: bool,
+    pub pause: Option<job_notifications::WakePause>,
     pub quota_recovery_scheduled: bool,
 }
 
@@ -316,11 +316,13 @@ fn settle_job_notifications(
     deferred: Option<&(MessageId, Vec<String>)>,
 ) -> Result<bool, StoreError> {
     let (tx, sid, at_ms) = (session.tx, session.session_id.as_str(), session.at_ms);
-    let pause_wakes = wake.is_some_and(|wake| wake.pause_wakes);
+    let pause = wake.and_then(|wake| wake.pause);
     let pause_key = format!("job_wake_paused:{sid}");
-    if pause_wakes {
+    if let Some(pause) = pause {
         // A fresh provider-fault pause re-arms a pause that quota recovery had taken over ('"quota"').
-        meta::set(tx, &pause_key, &true)?;
+        job_notifications::pause_wakes_in_tx(tx, sid, pause)?;
+    } else if wake.is_some() {
+        job_notifications::forget_wake_failures_in_tx(tx, sid)?;
     }
 
     let automatic = wake.into_iter().flat_map(|wake| wake.ids.iter().map(|id| (None, id)));
@@ -329,7 +331,7 @@ fn settle_job_notifications(
         // A failed wake still establishes the file checkpoint, but must not
         // acknowledge model delivery. Later delivery does not move that cutoff.
         attribute_job_changes(session, id, sealed)?;
-        if pause_wakes {
+        if pause.is_some() {
             continue;
         }
         if let Some(message_id) = message_id {
@@ -351,6 +353,7 @@ fn settle_job_notifications(
 
     let resumed = deferred.is_some() && meta::delete(tx, &pause_key)?;
     if resumed {
+        job_notifications::forget_wake_failures_in_tx(tx, sid)?;
         job_notifications::settle_consumed_quota_resumes_in_tx(tx, sid, at_ms)?;
         // Rows left over from the paused backlog stay queued for the next real input.
         // A new result enqueued after this transaction can use the normal wake path.

@@ -369,6 +369,9 @@ pub enum PersistentEvent {
         /// Provider stop reason ("length", "max_tokens", ...) when the final reply was cut off by an output limit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         truncation: Option<String>,
+        /// The run reported a background result and failed. The session is woken for it again at this time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at_ms: Option<i64>,
     },
     #[serde(rename = "message.finalized")]
     MessageFinalized {
