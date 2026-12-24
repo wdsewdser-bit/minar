@@ -53,13 +53,8 @@ async fn approve_with_keeper(
                     .await?
             } else {
                 let (id, rx, deadline) = permissions
-                    .request_permission_details(
-                        session,
-                        call,
-                        &action,
-                        json!([domain]),
-                        json!({"domain":domain,"tool":"browser"}),
-                    )
+                    .open_request(session, call, &action, json!([domain]), json!({"domain":domain,"tool":"browser"}))
+                    .await
                     .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
                 permissions
                     .await_decision(&id, rx, deadline, cancel, None)

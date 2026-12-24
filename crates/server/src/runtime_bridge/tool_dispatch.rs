@@ -1359,16 +1359,16 @@ impl SessionToolRunner {
                     };
                 }
 
-                let resources = approval_res;
-                let Ok((perm_id, rx, deadline)) = old_approval.map(Ok).unwrap_or_else(|| {
-                    permissions.request_permission_details(
-                        &permission_session,
-                        call_id.as_str(),
-                        &name,
-                        resources,
-                        tool_permission_preview(&workspace_root, &name, &input),
-                    )
-                }) else {
+                let opened = match old_approval {
+                    Some(approval) => Ok(approval),
+                    None => {
+                        let preview = tool_permission_preview(&workspace_root, &name, &input);
+                        permissions
+                            .open_request(&permission_session, call_id.as_str(), &name, approval_res, preview)
+                            .await
+                    }
+                };
+                let Ok((perm_id, rx, deadline)) = opened else {
                     return ToolExecResult {
                         images: Vec::new(),
                         output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
@@ -1826,13 +1826,12 @@ async fn execute_mcp_tool(
             if policy == "deny_unapproved" {
                 return fail(format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{qualified_name}'"));
             }
-            let Ok((perm_id, rx, deadline)) = runner.permissions.request_permission_details(
-                permission_session,
-                call_id.as_str(),
-                qualified_name,
-                json!([server_name, remote_tool]),
-                input.clone(),
-            ) else {
+            let resources = json!([server_name, remote_tool]);
+            let opened = runner
+                .permissions
+                .open_request(permission_session, call_id.as_str(), qualified_name, resources, input.clone())
+                .await;
+            let Ok((perm_id, rx, deadline)) = opened else {
                 return fail("PERMISSION_DENIED: failed to open permission request".to_owned());
             };
             let decision = match runner.permissions.await_decision(&perm_id, rx, deadline, &cancel, None).await {

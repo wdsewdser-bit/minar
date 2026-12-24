@@ -1516,19 +1516,7 @@ impl RuntimeService {
             let permissions = self.permissions.clone();
             let sid = session_id.clone();
             crate::blocking(move || {
-                let ids: Vec<String> = permissions
-                    .entries
-                    .lock()
-                    .expect("permissions")
-                    .iter()
-                    .filter(|(_, p)| {
-                        p.session_id == sid && p.background_child.is_none() && p.resolved_decision.is_none()
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in ids {
-                    permissions.resolve_cancelled(&id);
-                }
+                permissions.cancel_turn(&sid);
                 Ok(())
             })
             .await?;
