@@ -89,7 +89,7 @@ pub(crate) fn bind(
         })?);
         key = Some(need.key.as_str());
         for path in &need.paths {
-            paths.insert(crate::writer::normalize_workspace_path_key(path)?, path);
+            paths.insert(crate::file_changes::normalize_workspace_path_key(path)?, path);
         }
         if key.is_some_and(|k| k.trim().is_empty()) {
             return Err(StoreError::InvalidArgument("needs.key cannot be empty".into()));

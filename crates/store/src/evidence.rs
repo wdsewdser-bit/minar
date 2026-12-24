@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blobs::{get_blob_meta_with_conn, get_blob_with_conn, is_bare_blake3_hex, BlobStorageKind};
-use crate::{CachedSql, StoreError};
+use crate::cached_sql::CachedSql;
+use crate::writer::Store;
+use crate::StoreError;
 
 pub const MAX_EVIDENCE_SLICE_BYTES: usize = 8192;
 pub const DEFAULT_MAX_HANDLE_READ_BYTES: usize = 32 * 1024;
@@ -681,30 +683,6 @@ fn evidence_window(
     Ok(Some((bytes, base)))
 }
 
-#[test]
-fn evidence_windows_keep_absolute_offsets_and_check_cached_pages() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("evidence");
-    let text = "甲😀乙".repeat(14_000);
-    let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-    fs::write(&path, &text).unwrap();
-    for offset in [0, 16_384, 54_322, 100_000, text.len() - 1] {
-        for anchor in [EvidenceAnchor::Head, EvidenceAnchor::Tail] {
-            let (window, base) = evidence_window(&path, text.len(), &hash, anchor, offset).unwrap().unwrap();
-            assert!(window.len() < text.len());
-            let local = match anchor {
-                EvidenceAnchor::Head => offset - base,
-                EvidenceAnchor::Tail => offset - (text.len() - base - window.len()),
-            };
-            let (s, e, t, _, _) = slice_utf8_safe_anchored(&window, anchor, local, 8192);
-            let (a, b, expected, _, _) = slice_utf8_safe_anchored(text.as_bytes(), anchor, offset, 8192);
-            assert_eq!((s + base, e + base, t), (a, b, expected));
-        }
-    }
-    fs::write(&path, vec![b'x'; text.len()]).unwrap();
-    assert!(evidence_window(&path, text.len(), &hash, EvidenceAnchor::Head, 0).unwrap().is_none());
-}
-
 fn slice_utf8_safe(bytes: &[u8], offset: usize, effective_limit: usize) -> (usize, String, usize, bool) {
     let total_len = bytes.len();
     if total_len == 0 {
@@ -943,5 +921,126 @@ fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
         end
     } else {
         lead_idx
+    }
+}
+
+impl Store {
+    pub fn issue_evidence_handle(
+        &self,
+        session_id: &str,
+        blob_hash: &str,
+        meta: EvidenceHandleMeta,
+    ) -> Result<String, StoreError> {
+        let sid = session_id.to_owned();
+        let hash = blob_hash.to_owned();
+        self.write_with(move |tx, _| issue_evidence_handle_in_tx(tx, &sid, &hash, &meta))
+    }
+
+    pub fn read_evidence_slice_metered(
+        &self,
+        session_id: &str,
+        blob_hash: &str,
+        offset: usize,
+        limit: Option<usize>,
+        caller: &str,
+        max_session_bytes: Option<usize>,
+    ) -> Result<EvidenceSlice, StoreError> {
+        let root_dir = self.root_dir().to_path_buf();
+        let sid = session_id.to_owned();
+        let hash = blob_hash.to_owned();
+        let caller = caller.to_owned();
+        self.read_with(|conn| {
+            verify_evidence_file(conn, &root_dir, hash.trim());
+            Ok(())
+        })?;
+        self.write_with(move |tx, _| {
+            read_evidence_slice_in_tx(tx, &root_dir, &sid, &hash, offset, limit, &caller, max_session_bytes)
+        })
+    }
+
+    pub fn read_evidence_slice_by_handle(
+        &self,
+        req: EvidenceSliceRequest<'_>,
+    ) -> Result<HandleEvidenceSlice, StoreError> {
+        let root_dir = self.root_dir().to_path_buf();
+        let session_id = req.session_id.to_owned();
+        let handle = req.handle.to_owned();
+        let anchor = req.anchor;
+        let offset = req.offset;
+        let limit = req.limit;
+        let caller = req.caller.to_owned();
+        let max_handle_bytes = req.max_handle_bytes;
+        let max_session_bytes = req.max_session_bytes;
+        self.read_with(|conn| {
+            let hash: Option<String> = conn
+                .query_row_cached(
+                    "SELECT blob_hash FROM evidence_handle WHERE handle = ?1 AND session_id = ?2",
+                    params![handle.trim(), session_id.trim()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(hash) = hash {
+                verify_evidence_file(conn, &root_dir, &hash);
+            }
+            Ok(())
+        })?;
+        self.write_with(move |tx, _| {
+            read_evidence_slice_by_handle_in_tx(
+                tx,
+                &root_dir,
+                &EvidenceSliceRequest {
+                    session_id: &session_id,
+                    handle: &handle,
+                    anchor,
+                    offset,
+                    limit,
+                    caller: &caller,
+                    max_handle_bytes,
+                    max_session_bytes,
+                },
+            )
+        })
+    }
+
+    pub fn evidence_read_meter(&self, session_id: &str) -> Result<Option<Value>, StoreError> {
+        let key = format!("evidence_read_meter:{}", session_id.trim());
+        self.read_with(|conn| {
+            let raw: Option<String> = conn
+                .query_row_cached("SELECT value_json FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+                .optional()?;
+            match raw {
+                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_windows_keep_absolute_offsets_and_check_cached_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence");
+        let text = "甲😀乙".repeat(14_000);
+        let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+        fs::write(&path, &text).unwrap();
+        for offset in [0, 16_384, 54_322, 100_000, text.len() - 1] {
+            for anchor in [EvidenceAnchor::Head, EvidenceAnchor::Tail] {
+                let (window, base) = evidence_window(&path, text.len(), &hash, anchor, offset).unwrap().unwrap();
+                assert!(window.len() < text.len());
+                let local = match anchor {
+                    EvidenceAnchor::Head => offset - base,
+                    EvidenceAnchor::Tail => offset - (text.len() - base - window.len()),
+                };
+                let (s, e, t, _, _) = slice_utf8_safe_anchored(&window, anchor, local, 8192);
+                let (a, b, expected, _, _) = slice_utf8_safe_anchored(text.as_bytes(), anchor, offset, 8192);
+                assert_eq!((s + base, e + base, t), (a, b, expected));
+            }
+        }
+        fs::write(&path, vec![b'x'; text.len()]).unwrap();
+        assert!(evidence_window(&path, text.len(), &hash, EvidenceAnchor::Head, 0).unwrap().is_none());
     }
 }
