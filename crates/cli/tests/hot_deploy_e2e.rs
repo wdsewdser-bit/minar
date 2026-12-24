@@ -968,8 +968,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
             events
                 .iter()
                 .enumerate()
-                .filter(|&(idx, (kind, _, raw))| (kind == name))
-                .map(|(idx, (kind, _, raw))| (idx, serde_json::from_str::<Value>(raw).unwrap()))
+                .filter(|(_, (kind, _, _))| kind == name)
+                .map(|(idx, (_, _, raw))| (idx, serde_json::from_str::<Value>(raw).unwrap()))
                 .collect::<Vec<_>>()
         };
         let asked = events_of("permission.requested");
