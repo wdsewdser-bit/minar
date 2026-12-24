@@ -20,6 +20,7 @@ mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
 pub mod prefetch_cost;
+mod private_file;
 pub(crate) mod process_job;
 mod response_observation;
 pub mod responses;

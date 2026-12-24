@@ -22,6 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::private_file;
+
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const BROWSER_URL_WAIT: Duration = Duration::from_millis(1800);
 const MANUAL_URL_WAIT: Duration = Duration::from_secs(6);
@@ -356,15 +358,16 @@ impl AgyAccountSession {
     /// Writes the index as it is once the previous write is done, so that an older one never replaces a newer one.
     fn save(&self) -> Result<(), AgyAccountError> {
         let _saving = self.saving.lock().unwrap();
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
         let payload = serde_json::to_vec_pretty(&self.state.lock().unwrap().index)
             .map_err(|e| AgyAccountError::Storage(format!("serializing index: {e}")))?;
         let tmp = self.root.join(format!("index.json.tmp.{}.{}", std::process::id(), random_hex(4)));
-        fs::write(&tmp, &payload).map_err(|e| AgyAccountError::Storage(format!("writing index tmp: {e}")))?;
+        private_file::write(&tmp, &payload).map_err(|e| AgyAccountError::Storage(format!("writing index tmp: {e}")))?;
         let dest = self.index_path();
         if let Err(err) = fs::rename(&tmp, &dest) {
             // Windows fallback if rename hits a transient lock.
-            if fs::write(&dest, &payload).is_ok() {
+            if private_file::write(&dest, &payload).is_ok() {
                 let _ = fs::remove_file(&tmp);
             } else {
                 let _ = fs::remove_file(&tmp);
@@ -660,10 +663,12 @@ impl AgyAccountSession {
         let _ = self.ensure_loaded();
         let parsed = parse_imported_credentials(raw_json)?;
 
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
         let staging_dir = self.root.join(format!("_staging-{}", random_hex(8)));
         let cli_dir = staging_dir.join("antigravity-cli");
-        fs::create_dir_all(&cli_dir).map_err(|e| AgyAccountError::Storage(format!("creating staging cli dir: {e}")))?;
+        private_file::create_dir_all(&cli_dir)
+            .map_err(|e| AgyAccountError::Storage(format!("creating staging cli dir: {e}")))?;
 
         let write_res = write_imported_credentials_to_cli_dir(&cli_dir, &parsed);
         if let Err(err) = write_res {
@@ -783,11 +788,13 @@ impl AgyAccountSession {
 
     async fn begin_login(self: &Arc<Self>, kind: LoginKind) -> Result<Value, AgyAccountError> {
         let _ = self.ensure_loaded();
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
 
         let login_id = self.next_login_id.fetch_add(1, Ordering::Relaxed);
         let staging_dir = self.root.join(format!("_staging-{}", random_hex(8)));
-        fs::create_dir_all(&staging_dir).map_err(|e| AgyAccountError::Storage(format!("creating staging dir: {e}")))?;
+        private_file::create_dir_all(&staging_dir)
+            .map_err(|e| AgyAccountError::Storage(format!("creating staging dir: {e}")))?;
 
         let mut command = self.login_command(&staging_dir);
         command.stdin(Stdio::piped());
@@ -1168,12 +1175,12 @@ fn write_imported_credentials_to_cli_dir(cli_dir: &Path, cred: &ImportedAgyCrede
         .map_err(|e| AgyAccountError::Storage(format!("serializing imported credential: {e}")))?;
 
     if cred.unified {
-        fs::write(cli_dir.join("antigravity-oauth-token-unified"), bytes)
+        private_file::write(&cli_dir.join("antigravity-oauth-token-unified"), &bytes)
             .map_err(|e| AgyAccountError::Storage(format!("writing unified token: {e}")))?;
-        fs::write(cli_dir.join("antigravity-oauth-token-unified-session"), [])
+        private_file::write(&cli_dir.join("antigravity-oauth-token-unified-session"), &[])
             .map_err(|e| AgyAccountError::Storage(format!("writing unified session marker: {e}")))?;
     } else {
-        fs::write(cli_dir.join("antigravity-oauth-token"), bytes)
+        private_file::write(&cli_dir.join("antigravity-oauth-token"), &bytes)
             .map_err(|e| AgyAccountError::Storage(format!("writing oauth token: {e}")))?;
     }
     Ok(())
@@ -1265,7 +1272,7 @@ fn move_dir_with_fallback(src: &Path, dst: &Path) -> Result<(), AgyAccountError>
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
+    private_file::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -2056,5 +2063,12 @@ process.stdout.write('Signed in as ' + data.id_token_email + ' (Google OAuth).\\
         let raw_tok =
             fs::read_to_string(root.join(&slot1).join("antigravity-cli").join("antigravity-oauth-token")).unwrap();
         assert!(raw_tok.contains("1//0good2"));
+
+        #[cfg(unix)]
+        for path in ["index.json", &slot1, &format!("{slot1}/antigravity-cli/antigravity-oauth-token")] {
+            use std::os::unix::fs::PermissionsExt;
+            let rights = fs::metadata(root.join(path)).unwrap().permissions().mode();
+            assert_eq!(rights & 0o077, 0, "{path} is open to others: {rights:o}");
+        }
     }
 }
