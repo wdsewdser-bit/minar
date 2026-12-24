@@ -94,7 +94,7 @@ test("sendComposerDraft retries transient WebSocket disconnect keeping the exact
   let waited = 0;
   const ok = await sendComposerDraft(
     fakeClient,
-    { session_id: "s1", expected_seq: "1", text: "hello studio v2", delivery: "queue" },
+    { session_id: "s1", text: "hello studio v2", delivery: "queue" },
     () => {
       cleared = true;
     },
@@ -128,13 +128,10 @@ test("sendComposerDraft does NOT retry WebSocket disconnect after manual disconn
 
   await assert.rejects(
     () =>
-      sendComposerDraft(
-        fakeClient,
-        { session_id: "s1", expected_seq: "1", text: "bye", delivery: "queue" },
-        () => {},
-        "cmd-manual-disc",
-        { maxMs: 5000, sleep: async () => {} },
-      ),
+      sendComposerDraft(fakeClient, { session_id: "s1", text: "bye", delivery: "queue" }, () => {}, "cmd-manual-disc", {
+        maxMs: 5000,
+        sleep: async () => {},
+      }),
     /WebSocket is not open/,
   );
   assert.equal(calls, 1);

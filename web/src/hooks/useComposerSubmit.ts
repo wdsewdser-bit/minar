@@ -44,6 +44,8 @@ import { randomUuid } from "../uuid.ts";
 export type PendingSend = {
   draft: SubmittedDraft;
   params: ComposerSendParams;
+  /** The last event known when the message left; a later one answers it. */
+  afterSeq: string;
   commandId: string;
   deviceId: string;
 };
@@ -305,14 +307,13 @@ export function useComposerSubmit(opts: {
         }
       }
       const sid = sendSessionKey;
-      const expectedSeq = s?.lastSeq ?? opts.sessionRevisions.next(sid, opts.state().sessions[sid]?.lastSeq ?? "0");
       const attempt: PendingSend = retry ?? {
         draft,
         deviceId: connection.device.id,
         commandId: randomUuid(),
+        afterSeq: s?.lastSeq ?? opts.sessionRevisions.next(sid, opts.state().sessions[sid]?.lastSeq ?? "0"),
         params: {
           session_id: sid,
-          expected_seq: expectedSeq,
           text: draft.text,
           attachments: attachmentIds,
           delivery: submittedDelivery,
@@ -320,7 +321,7 @@ export function useComposerSubmit(opts: {
       };
       const forget = () => forgetUnconfirmed(sid);
       opts.setActionFeedback("");
-      setSendingSince((v) => ({ ...v, [sid]: { atMs: Date.now(), afterSeq: attempt.params.expected_seq } }));
+      setSendingSince((v) => ({ ...v, [sid]: { atMs: Date.now(), afterSeq: attempt.afterSeq } }));
       composerDrafts.submitting(draft);
       try {
         await sendComposerDraft(
@@ -411,9 +412,9 @@ export function useComposerSubmit(opts: {
       draft: { session: sid, text: CONTINUE_TEXT, version: 0, attachmentKeys: [] },
       deviceId: opts.client.initResult?.device.id ?? "",
       commandId: randomUuid(),
+      afterSeq: s.lastSeq ?? opts.sessionRevisions.next(sid, "0"),
       params: {
         session_id: sid,
-        expected_seq: s.lastSeq ?? opts.sessionRevisions.next(sid, "0"),
         text: CONTINUE_TEXT,
         attachments: [],
         delivery: "queue",

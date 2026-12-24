@@ -64,7 +64,7 @@ const session = {
       tool("c3", "bash", "failed", "跑测试", { error: "1 failed" }),
       tool("c4", "edit", "completed", "修正断言"),
       ["message.part", { message_id: "a299", kind: "text", text: "已经改好大部分，剩下的说明写到一半" }],
-      ["run.finished", { status: "completed", stop_reason: "max_tokens" }],
+      ["run.finished", { status: "succeeded", reason: "truncated", truncation: "max_tokens" }],
     ]),
   ],
 } as unknown as SessionView;

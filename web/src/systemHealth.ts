@@ -48,10 +48,6 @@ export interface SystemHealthResponse {
 
 export interface SystemHealthVolumeView {
   label: string;
-  role: string;
-  roleLabel: string;
-  freeBytes: number;
-  totalBytes: number;
   freeLabel: string;
   totalLabel: string;
   usedPercent: number | null;
@@ -59,28 +55,19 @@ export interface SystemHealthVolumeView {
 }
 
 export interface SystemHealthInfo {
-  ok: boolean;
-  observedAtMs: number | null;
   backendCommit: string | null;
-  frontendCommit: string | null;
   volumes: SystemHealthVolumeView[];
-  warningBelowThreshold: boolean;
-  failClosed: boolean;
-  dbBytes: number | null;
-  walBytes: number | null;
   dbLabel: string | null;
   schemaVersion: number | null;
   readPoolSize: number | null;
   rpcReadSlotsAvailable: number | null;
   hotDeployReady: boolean;
   hotDraining: boolean;
-  hotDeployBlockers: string[];
   blockingReason: string | null;
   runningBackgroundJobs: number;
   runningDaemons: number;
   runningSubagents: number;
   activeTurns: number;
-  activeSessions: number;
   /** Compact summary line for the sidebar dock. */
   dockSummary: string;
   dockSeverity: "ok" | "warn" | "critical";
@@ -130,10 +117,6 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
     const roleLabel = formatRoleLabel(v.role ?? "");
     return {
       label: v.label ? `${v.label} (${roleLabel})` : roleLabel,
-      role: v.role ?? "",
-      roleLabel,
-      freeBytes,
-      totalBytes,
       freeLabel: formatBytes(freeBytes),
       totalLabel: totalBytes > 0 ? formatBytes(totalBytes) : "",
       usedPercent: pct,
@@ -182,28 +165,19 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
   const dockSummary = [volPart, schemaPart, hotPart].filter(Boolean).join(" · ") || "系统状态正常";
 
   return {
-    ok: raw.ok !== false && !failClosed,
-    observedAtMs: typeof raw.observed_at_ms === "number" ? raw.observed_at_ms : null,
     backendCommit: typeof raw.backend_commit === "string" && raw.backend_commit ? raw.backend_commit : null,
-    frontendCommit: typeof raw.frontend_commit === "string" && raw.frontend_commit ? raw.frontend_commit : null,
     volumes,
-    warningBelowThreshold,
-    failClosed,
-    dbBytes,
-    walBytes,
     dbLabel,
     schemaVersion,
     readPoolSize,
     rpcReadSlotsAvailable,
     hotDeployReady,
     hotDraining,
-    hotDeployBlockers,
     blockingReason,
     runningBackgroundJobs: Number(raw.running_background_jobs ?? 0) || 0,
     runningDaemons: Number(raw.running_daemons ?? 0) || 0,
     runningSubagents: Number(raw.running_subagents ?? 0) || 0,
     activeTurns: Number(raw.active_turns ?? 0) || 0,
-    activeSessions: Number(raw.active_sessions ?? 0) || 0,
     dockSummary,
     dockSeverity,
   };

@@ -787,55 +787,6 @@ details.raw pre {
 }
 
 /* 选择器胶囊 */
-.pill-select {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 30px;
-  padding: 0 6px 0 8px;
-  border-radius: 6px;
-  color: var(--sub);
-  font-size: var(--fs-sm);
-  white-space: nowrap;
-  min-width: 0;
-  max-width: 100%;
-}
-.pill-select:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-.pill-select:focus-within {
-  background: var(--hover);
-  color: var(--text);
-}
-.pill-k {
-  color: var(--mute);
-}
-.pill-select select {
-  appearance: none;
-  -webkit-appearance: none;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  padding: 0 14px 0 0;
-  min-height: 0;
-  height: 28px;
-  color: var(--text);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-  max-width: 220px;
-  text-overflow: ellipsis;
-}
-.pill-select select:focus {
-  box-shadow: none;
-}
-.pill-caret {
-  position: absolute;
-  right: 6px;
-  pointer-events: none;
-  color: var(--mute);
-}
 .mc {
   display: inline-flex;
   align-items: center;
@@ -1013,22 +964,6 @@ fieldset[data-region="main"] > .empty-state {
   background: var(--hover);
   color: var(--text);
 }
-.chip {
-  font-size: var(--fs-xs);
-  padding: 3px 10px;
-  border-radius: 999px;
-  color: var(--sub);
-}
-.chip:hover {
-  color: var(--text);
-}
-.chip.on {
-  background: var(--hover);
-  color: var(--text);
-}
-.chip .count {
-  margin-left: 2px;
-}
 .session-list {
   flex: 1;
   overflow-y: auto;
@@ -1173,12 +1108,6 @@ fieldset[data-region="main"] > .empty-state {
   border-radius: var(--r1);
   color: var(--sub);
   font-size: var(--fs-ui);
-}
-.logout-divider {
-  border: 0;
-  border-top: 1px solid var(--line);
-  width: 100%;
-  margin: 6px 0;
 }
 .nav-item:hover:not(:disabled) {
   background: var(--hover);
@@ -1546,19 +1475,6 @@ fieldset[data-region="main"] > .empty-state {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.live-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--ac-text);
-}
-.pulse {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ac);
-  animation: blink 1s infinite;
 }
 .msg-body,
 .markdown-body {
@@ -2069,9 +1985,6 @@ pre.fold-body {
   font-size: var(--fs-xs);
   color: var(--mute);
   letter-spacing: 0.04em;
-}
-.settings-more {
-  margin-top: var(--s3);
 }
 .team-card dl {
   display: grid;
@@ -3167,10 +3080,6 @@ details.nested > summary {
   .menu-item {
     min-height: 44px;
   }
-  .chip {
-    min-height: 36px;
-    padding: 0 14px;
-  }
   .archived-toggle,
   .archived-back {
     min-height: 44px;
@@ -3239,9 +3148,6 @@ details.nested > summary {
   .tier-v .mc-model {
     flex-basis: 100%;
   }
-  .sheet-row .pill-k {
-    display: none;
-  }
   .banner {
     padding: var(--s2) var(--s3);
   }
@@ -3270,18 +3176,6 @@ details.nested > summary {
   .controls {
     display: none;
   }
-  .mobile-summary {
-    display: inline-flex;
-    flex: 1;
-    min-width: 0;
-    height: 44px;
-    padding: 0 10px;
-    color: var(--sub);
-  }
-  .mobile-summary .truncate {
-    flex: 1;
-    text-align: left;
-  }
   .stop-btn {
     height: 44px;
     padding: 0 12px;
@@ -3300,14 +3194,6 @@ details.nested > summary {
   .sheet-row .stop-btn {
     width: auto;
     padding: 0 14px;
-  }
-  .sheet .pill-select {
-    height: 44px;
-    border: 1px solid var(--line);
-  }
-  .sheet .pill-select select {
-    height: 42px;
-    max-width: 200px;
   }
   .sheet .mc {
     gap: 6px;
@@ -3540,8 +3426,7 @@ details.nested > summary {
 .menu-item .menu-hint {
   white-space: nowrap;
 }
-.row > .select-trigger,
-.row > .popover-wrap {
+.row > .select-trigger {
   min-width: 180px;
   max-width: 320px;
 }

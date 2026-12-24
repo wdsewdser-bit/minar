@@ -512,23 +512,21 @@ test("offline timeline: a session whose history never loaded explains instead of
 });
 
 // ---- 截断 / Truncation
-test("truncation is decided in one place and accepts the candidate field names", () => {
-  assert.equal(runTruncationReason({ stop_reason: "max_tokens" }), "max_tokens");
-  assert.equal(runTruncationReason({ finish_reason: "length" }), "length");
-  assert.equal(runTruncationReason({ truncated: true }), "truncated");
-  assert.equal(runTruncationReason({ stop_reason: "end_turn" }), null);
-  assert.equal(runTruncationReason({ status: "completed" }), null);
+test("the last finished run of a turn says whether it was cut off", () => {
+  assert.equal(runTruncationReason({ reason: "truncated", truncation: "max_tokens" }), "max_tokens");
+  assert.equal(runTruncationReason({ reason: "truncated" }), "truncated", "a log from before the field");
+  assert.equal(runTruncationReason({ reason: "succeeded", truncation: null }), null);
   assert.deepEqual(
     turnTruncation([
-      ev(1, "run.finished", { stop_reason: "end_turn" }, "r0"),
-      ev(2, "run.finished", { finish_reason: "max_tokens" }, "r1"),
+      ev(1, "run.finished", { reason: "succeeded" }, "r0"),
+      ev(2, "run.finished", { reason: "truncated", truncation: "max_tokens" }, "r1"),
     ]),
     { runId: "r1", reason: "max_tokens" },
   );
   assert.equal(
     turnTruncation([
-      ev(1, "run.finished", { finish_reason: "max_tokens" }, "r0"),
-      ev(2, "run.finished", { status: "completed" }, "r1"),
+      ev(1, "run.finished", { reason: "truncated", truncation: "max_tokens" }, "r0"),
+      ev(2, "run.finished", { reason: "succeeded" }, "r1"),
     ]),
     null,
     "only the last finish counts",
@@ -540,7 +538,7 @@ test("truncated last turn shows the Continue notice", () => {
     ev(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
     ev(2, "run.started", { input_ids: ["i1"] }),
     ev(3, "message.part", { message_id: "m1", kind: "text", text: "写到一半" }),
-    ev(4, "run.finished", { status: "completed", stop_reason: "max_tokens" }),
+    ev(4, "run.finished", { status: "succeeded", reason: "truncated", truncation: "max_tokens" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: session(events) }));
   assert.match(html, /class="turn-truncated"/);

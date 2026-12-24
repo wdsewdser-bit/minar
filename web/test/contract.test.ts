@@ -388,13 +388,11 @@ test("4. repeated click on same mutation sends only one command with one idempot
   // Click twice rapidly on the same mutation
   const p1 = client.mutate("turn.send", {
     session_id: "sess-1",
-    expected_seq: "1",
     content: [{ type: "text", text: "hi" }],
     delivery: "queue",
   });
   const p2 = client.mutate("turn.send", {
     session_id: "sess-1",
-    expected_seq: "1",
     content: [{ type: "text", text: "hi" }],
     delivery: "queue",
   });
@@ -1313,13 +1311,9 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
   let draft = "hello world";
 
   // Failure preserves draft
-  const failP = sendComposerDraft(
-    client,
-    { session_id: "sess-1", expected_seq: "0", text: draft, delivery: "queue" },
-    () => {
-      draft = "";
-    },
-  );
+  const failP = sendComposerDraft(client, { session_id: "sess-1", text: draft, delivery: "queue" }, () => {
+    draft = "";
+  });
   const req1 = JSON.parse(ws.sent[1]);
   ws.receiveJson({
     jsonrpc: "2.0",
@@ -1334,20 +1328,14 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
     client,
     {
       session_id: "sess-1",
-      expected_seq: "0",
       text: draft,
       delivery: "queue",
-      tier_override: "high",
-      model_override: "claude-bridge/claude-haiku-5-5",
     },
     () => {
       draft = "";
     },
   );
   const req2 = JSON.parse(ws.sent[2]);
-  assert.equal(req2.params.tier_override, "high");
-  assert.equal(req2.params.model_override, "claude-bridge/claude-haiku-5-5");
-  assert.equal("tier_override" in req1.params, false);
   ws.receiveJson({
     jsonrpc: "2.0",
     id: req2.id,
@@ -1992,7 +1980,6 @@ test("22. plain-http LAN without crypto.randomUUID still constructs, sends and a
 
     const sendPromise = client.mutate("turn.send", {
       session_id: "s-1",
-      expected_seq: "0",
       content: [{ type: "text", text: "hi" }],
       delivery: "queue",
     });

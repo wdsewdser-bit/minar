@@ -366,8 +366,6 @@ test("system.health normalizes volumes, warning/critical thresholds, SQLite/WAL,
     hot_deploy_blockers: ["1 foreground bash running"],
   };
   const info = normalizeSystemHealth(lowDisk)!;
-  assert.equal(info.ok, false);
-  assert.equal(info.failClosed, true);
   assert.equal(info.dockSeverity, "critical");
   assert.equal(info.hotDeployReady, false);
   assert.equal(info.schemaVersion, 35);

@@ -84,7 +84,6 @@ export function forkSessionRpc(
   params: {
     session_id: string;
     from_seq?: string;
-    from_checkpoint_id?: string;
     title?: string;
   },
 ): Promise<SessionForkResponse> {
@@ -106,10 +105,7 @@ export function deleteAutomationRpc(client: HarnessRpcClient, id: string): Promi
   return client.mutate<AutomationDeleteResponse>("automation.delete", { id });
 }
 
-export function runAutomationRpc(
-  client: HarnessRpcClient,
-  params: { id: string; prompt_override?: string },
-): Promise<AutomationRunResponse> {
+export function runAutomationRpc(client: HarnessRpcClient, params: { id: string }): Promise<AutomationRunResponse> {
   return client.mutate<AutomationRunResponse>("automation.run", params);
 }
 

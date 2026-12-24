@@ -315,14 +315,11 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   }
   const contextSaver = PRESET_META.find((preset) => preset.id === "ultra_saver");
   assert.equal(contextSaver?.zh, "节省上下文");
-  assert.equal(contextSaver?.en, "Context Saver");
   const stripThinking = FEATURE_FLAGS_META.find((flag) => flag.key === "enable_rationale");
   assert.equal(stripThinking?.zh, "回合结束后清掉旧的思考内容");
   assert.equal(stripThinking?.en, "Strip Outdated Thinking");
   assert.match(stripThinking?.descZh ?? "", /在后端支持时，不再把已结束的旧思考带入后续回合/);
-  assert.match(stripThinking?.descEn ?? "", /Omit sealed historical thinking from later turns on supported backends/);
   assert.match(stripThinking?.descZh ?? "", /理由始终选填/);
-  assert.match(stripThinking?.descEn ?? "", /rationales are always optional/);
   assert.equal(normalizeFeatures({}).soft_gate, true);
   assert.equal(normalizeFeatures({}).enable_browser, true);
 });

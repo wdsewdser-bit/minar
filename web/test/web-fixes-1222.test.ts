@@ -620,7 +620,7 @@ test("B6. a code block keeps its coloured part while it streams and recolours ev
 
 test("B8. holding Enter or Esc answers one approval, not the queue behind it", () => {
   const [items, setItems] = solidReactive.createSignal(
-    ["p1", "p2", "p3"].map((permission_id) => ({ permission_id, action: "shell.exec", resources: ["git push"] })),
+    ["p1", "p2", "p3"].map((permission_id) => ({ permission_id, action: "bash", resources: ["git push"] })),
   );
   const replies: string[] = [];
   const { root, dispose } = mountWith(nodes, ApprovalCards, {
