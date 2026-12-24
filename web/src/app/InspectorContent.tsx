@@ -17,16 +17,7 @@ import { effectiveHandoffPercent } from "../state/features.ts";
 import { useApp } from "./context.ts";
 
 function DiffView() {
-  const {
-    activeSession,
-    inspectorData,
-    isUnsupported,
-    resetRevertReview,
-    setActionFeedback,
-    setRevertMode,
-    setRevertProblem,
-    setRevertTarget,
-  } = useApp();
+  const { activeSession, inspectorData, isUnsupported, revert, setActionFeedback } = useApp();
   const openLatestRevertPreview = () => {
     const s = activeSession();
     if (!s) return;
@@ -36,15 +27,10 @@ function DiffView() {
       setActionFeedback("当前会话暂无可回退的用户回合");
       return;
     }
-    resetRevertReview();
-    setRevertMode("both");
-    setRevertProblem("");
-    setRevertTarget({
-      sessionId: s.session_id,
-      messageId: lastUser.message_id,
-      turn: users.length,
-      text: lastUser.text,
-    });
+    revert.open(
+      { sessionId: s.session_id, messageId: lastUser.message_id, turn: users.length, text: lastUser.text },
+      "both",
+    );
   };
   return (
     <DiffTab
