@@ -444,6 +444,87 @@ pub(super) struct SessionActor<B, T> {
 }
 
 impl ActiveTurn {
+    /// A turn that has done nothing yet.
+    pub(super) fn new(
+        run_id: RunId,
+        request: TurnRequest,
+        reply: Reply<TurnOutcome>,
+        target: ResolvedModelTarget,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        Self {
+            run_id,
+            explicit_squash_requested: request.explicit_squash_requested,
+            request,
+            reply: Some(reply),
+            phase: InFlightPhase::BeforeNextStep(cancel.clone()),
+            cancel,
+            step_provider_id: target.provider_id,
+            step_model_id: target.model_id,
+            step_routing_mode: RoutingMode::InPlace,
+            step_ran_with_once: false,
+            steps_executed: 0,
+            deferred_job_receipts: None,
+            messages: Vec::new(),
+            events: Vec::new(),
+            override_outcomes: Vec::new(),
+            slump_borrowed: false,
+            safety_retries: 0,
+            applied_file_changes: 0,
+            window_start_changes: 0,
+            window_start_notes: 0,
+            fence: FenceSlot::default(),
+            native_arm: None,
+            pending_verdict: None,
+            tool_boundary: false,
+            input_control: Default::default(),
+            end_reason: None,
+            truncation: None,
+            auto_continues: 0,
+            cancel_deadline: None,
+            interrupted_text: String::new(),
+            closed_for_steer: false,
+            dispatching: None,
+            provider_failed: false,
+            quota_recovery_scheduled: false,
+            cache_observations: None,
+            assistant_text: String::new(),
+            final_assistant_text: String::new(),
+            reasoning_text: String::new(),
+            last_usage: None,
+            context_sample: Default::default(),
+            last_reported_sample: 0,
+            rollovers: 0,
+            stalled_windows: 0,
+            note_only_without_rollover: false,
+            last_assembled: None,
+            prepared_input_estimate: None,
+            pre_request_handoff_decision: None,
+            preflight_status: None,
+            reverted_in_turn: false,
+            reverted_tier_name: None,
+            shadowed_target: None,
+            last_executed_target: None,
+            slump_escalations: Vec::new(),
+            cache_downgrades: Vec::new(),
+            warnings: Vec::new(),
+            rejections: Vec::new(),
+            tool_outputs: Vec::new(),
+            tool_failure_streak: None,
+            slump_fallback_used: false,
+            early_stop_resumed: false,
+        }
+    }
+
+    /// Books a change of the model for the rest of the turn.
+    pub(super) fn note_override(&mut self, outcome: OverrideOutcome) {
+        if outcome.previous != outcome.active {
+            self.events.push(outcome.event.clone());
+        }
+        self.shadowed_target = None;
+        self.override_outcomes.push(outcome);
+    }
+
     /// Tells the user now and keeps it in the history of the session.
     pub(super) fn warn(&mut self, code: &str, message: String) {
         self.events.push(PersistentEvent::ProviderWarning { code: code.to_owned(), message: message.clone() });

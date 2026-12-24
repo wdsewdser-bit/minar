@@ -56,11 +56,7 @@ where
             match self.tier_router.apply_override(pending_once, &caps, self.estimated_window_tokens) {
                 Ok(outcome) => {
                     self.next_step_routing_mode = outcome.routing_mode;
-                    if outcome.previous != outcome.active {
-                        turn.events.push(outcome.event.clone());
-                    }
-                    turn.shadowed_target = None;
-                    turn.override_outcomes.push(outcome);
+                    turn.note_override(outcome);
                 }
                 Err(rej) => {
                     turn.rejections.push(rej);
