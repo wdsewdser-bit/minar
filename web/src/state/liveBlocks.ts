@@ -1,5 +1,5 @@
+import { compareSeq } from "../lib/seq.ts";
 import type { LiveBlock, SessionLiveBlock, SessionView } from "../types.ts";
-import { compareDecimal } from "./cache.ts";
 
 // Blocks arrive many times per second and the message list rarely changes, so its finished ids are kept per list.
 const finishedIds = new WeakMap<SessionView["messages"], Set<string>>();
@@ -25,7 +25,7 @@ export function nextLiveBlock(
 ): SessionLiveBlock | undefined {
   if (isFinished(session.messages, block.message_id)) return undefined;
   const prev = session.liveBlocks[block.message_id];
-  const order = prev ? compareDecimal(block.rev, prev.rev) : 1;
+  const order = prev ? compareSeq(block.rev, prev.rev) : 1;
   if (order < 0) return undefined;
   // The server leaves out a count that no longer applies, so an earlier value must not survive the merge.
   const thinkingTokens = positive(block.thinking_tokens);

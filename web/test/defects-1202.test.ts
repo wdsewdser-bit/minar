@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { compareSeq, isChoiceOverrideActive } from "../src/interactionCore.ts";
+import { isChoiceOverrideActive } from "../src/interactionCore.ts";
+import { compareSeq, laterSeq } from "../src/lib/seq.ts";
 import { directoryReplyIsCurrent, HarnessRpcClient } from "../src/rpcCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { SubagentRefreshGate } from "../src/subagentCore.ts";
@@ -50,6 +51,11 @@ test("W3: session choice override expires once view lastSeq catches up", () => {
   assert.equal(compareSeq("9007199254740994", "9007199254740995"), -1);
   assert.equal(compareSeq("9007199254740995", "9007199254740995"), 0);
   assert.equal(compareSeq("9007199254740996", "9007199254740995"), 1);
+  assert.equal(compareSeq("10", "9"), 1);
+  assert.equal(compareSeq("007", "7"), 0);
+  assert.equal(compareSeq(undefined, "0"), 0);
+  assert.equal(compareSeq("no number", "1"), -1);
+  assert.equal(laterSeq("9", "10"), "10");
 
   assert.equal(isChoiceOverrideActive(undefined, "10"), false);
   assert.equal(isChoiceOverrideActive(override, undefined), true);

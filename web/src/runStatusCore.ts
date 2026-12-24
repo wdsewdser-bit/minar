@@ -1,4 +1,5 @@
-import { type AppendCacheEntry, compareDecimal, runAppendCache } from "./stateCore.ts";
+import { compareSeq } from "./lib/seq.ts";
+import { type AppendCacheEntry, runAppendCache } from "./stateCore.ts";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import type { DurableEvent } from "./types.ts";
 
@@ -24,7 +25,7 @@ export function waitingSinceMs(
     const e = events[i];
     if (e.type !== "run.started" && e.type !== "run.finished") continue;
     if (runId && e.type === "run.started" && e.run_id === runId) return e.at_ms;
-    if (sent && compareDecimal(e.seq, sent.afterSeq) > 0) answered = true;
+    if (sent && compareSeq(e.seq, sent.afterSeq) > 0) answered = true;
     if (!runId) break;
   }
   return sent && !answered ? sent.atMs : null;
@@ -63,7 +64,7 @@ const runActivityCaches = new Map<string, AppendCacheEntry<RunActivityState>[]>(
 const BOOKKEEPING_EVENTS = new Set(["cache.keepalive", "usage.recorded", "context.usage"]);
 
 function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
-  if (st.startSeq === null || compareDecimal(e.seq ?? "0", st.startSeq) <= 0) return;
+  if (st.startSeq === null || compareSeq(e.seq, st.startSeq) <= 0) return;
   if (
     typeof e.at_ms === "number" &&
     !BOOKKEEPING_EVENTS.has(e.type) &&
@@ -133,19 +134,17 @@ export function runActivity(
         return;
       }
       const seq = e.seq ?? "0";
-      if (state.startSeq !== null && compareDecimal(seq, state.lastSeq) < 0) {
+      if (state.startSeq !== null && compareSeq(seq, state.lastSeq) < 0) {
         state.outOfOrder = true;
         return;
       }
-      if (compareDecimal(seq, state.lastSeq) > 0) state.lastSeq = seq;
+      if (compareSeq(seq, state.lastSeq) > 0) state.lastSeq = seq;
       applyRunActivityEvent(state, e);
     },
   );
   if (st.outOfOrder && st.startSeq !== null) {
     // Fallback for out-of-order seq relative to gseq
-    const after = events
-      .filter((e) => compareDecimal(e.seq ?? "0", st.startSeq!) > 0)
-      .sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    const after = events.filter((e) => compareSeq(e.seq, st.startSeq!) > 0).sort((a, b) => compareSeq(a.seq, b.seq));
     st.tools.clear();
     st.jobs.clear();
     st.lastPart = undefined;
@@ -164,7 +163,7 @@ export function runActivity(
   else if (foreground.length > 0) {
     const name = String(foreground.at(-1)!.data.name ?? "");
     activity = `执行工具（${name ? toolDisplayName(name) : "工具"}）`;
-  } else if (st.lastPart && compareDecimal(st.lastPart.seq, st.lastToolSeq) > 0) {
+  } else if (st.lastPart && compareSeq(st.lastPart.seq, st.lastToolSeq) > 0) {
     activity = st.lastPart.data?.kind === "reasoning" ? "思考中" : "输出正文";
   } else {
     let runningJobs = 0;
