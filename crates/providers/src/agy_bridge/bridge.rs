@@ -69,13 +69,15 @@ struct AgyLaunch {
 }
 struct ProbeProcessGuard {
     pid: u32,
-    kill: Box<dyn Fn(u32) + Send + Sync>,
+    kill: KillTree,
     armed: bool,
 }
 impl Drop for ProbeProcessGuard {
     fn drop(&mut self) {
         if self.armed {
-            (self.kill)(self.pid);
+            // Dropped together with the request future, on an async worker that must not wait.
+            let (kill, pid) = (KillTree::clone(&self.kill), self.pid);
+            std::thread::spawn(move || kill(pid));
         }
     }
 }
@@ -432,8 +434,9 @@ impl AgyBridge {
             }
         }
         let remaining = self.live_child_pids();
+        let kill: KillTree = Arc::new(kill_process_tree);
         for pid in &remaining {
-            kill_process_tree(*pid);
+            kill_off_worker(&kill, *pid).await;
         }
         let sids: Vec<String> = self.sessions.lock().expect("sessions").keys().cloned().collect();
         for sid in &sids {
@@ -582,7 +585,7 @@ impl AgyBridge {
                 .await
                 .map_err(|_| ProviderError::Protocol { message: "AGY fork spawn deadline".into() })?
                 .map_err(|e| ProviderError::Protocol { message: e.to_string() })??;
-            let mut guard = ProbeProcessGuard { pid: process.pid, kill: process.kill_fn, armed: true };
+            let mut guard = ProbeProcessGuard { pid: process.pid, kill: process.kill_fn.into(), armed: true };
             let mut parser = AgyStreamParser::new(model, launch.version, config.brain_dir.clone());
             parser.conversation_id = Some(fork.id.clone());
             let deadline = tokio::time::sleep(Duration::from_secs(55));
@@ -591,7 +594,7 @@ impl AgyBridge {
             let mut error = None;
             let mut cache_metric_reported = false;
             loop {
-                tokio::select! {line=process.stdout_lines.recv()=>match line{Some(line)=>{if let Ok(raw)=serde_json::from_str::<Value>(&line){cache_metric_reported|=raw.pointer("/result/usage/cache_read_tokens").and_then(Value::as_u64).is_some();}for e in parser.feed_line(&line){match e{Ok(BackendEvent::Model(ModelEvent::Usage{usage:u}))=>usage=Some(u),Err(e)=>error=Some(e),_=>{}}}},None=>break},_=&mut deadline=>{error=Some(ProviderError::Protocol{message:"AGY fork deadline exceeded".into()});(guard.kill)(guard.pid);break;},_=cancel.cancelled()=>{error=Some(ProviderError::Cancelled);(guard.kill)(guard.pid);break;}}
+                tokio::select! {line=process.stdout_lines.recv()=>match line{Some(line)=>{if let Ok(raw)=serde_json::from_str::<Value>(&line){cache_metric_reported|=raw.pointer("/result/usage/cache_read_tokens").and_then(Value::as_u64).is_some();}for e in parser.feed_line(&line){match e{Ok(BackendEvent::Model(ModelEvent::Usage{usage:u}))=>usage=Some(u),Err(e)=>error=Some(e),_=>{}}}},None=>break},_=&mut deadline=>{error=Some(ProviderError::Protocol{message:"AGY fork deadline exceeded".into()});kill_off_worker(&guard.kill,guard.pid).await;break;},_=cancel.cancelled()=>{error=Some(ProviderError::Cancelled);kill_off_worker(&guard.kill,guard.pid).await;break;}}
             }
             let exit = tokio::task::spawn_blocking(move || {
                 let code = process.wait_handle.join().ok().flatten();
@@ -1002,6 +1005,7 @@ impl AgyBridge {
                     };
 
                     let SpawnedAgyTurn { pid, mut stdout_lines, stderr_handle, wait_handle, kill_fn } = spawned;
+                    let kill_fn: KillTree = kill_fn.into();
 
                     live_pids.lock().expect("live_pids").insert(pid);
 
@@ -1050,7 +1054,7 @@ impl AgyBridge {
                             }
                             _ = activity.idle_until(turn_deadline.min(idle_deadline), idle_timeout),
                                 if !timed_out && !we_killed && cancel_signal_count == 0 => {
-                                timed_out=true;we_killed=true;turn_tool_cancel.cancel();kill_fn(pid);
+                                timed_out=true;we_killed=true;turn_tool_cancel.cancel();kill_off_worker(&kill_fn,pid).await;
                                 reap_deadline=Some(tokio::time::Instant::now()+Duration::from_secs(2));
                                 let _=ev_tx.send(Err(ProviderError::Transport{message:"AGY_TIMEOUT: no output or turn deadline exceeded，回合失败，可重试".into(),retryable:true}));
                             }
@@ -1078,7 +1082,7 @@ impl AgyBridge {
                                                     tc.cancel();
                                                 }
                                             }
-                                            kill_fn(pid);
+                                            kill_off_worker(&kill_fn, pid).await;
                                             reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                         }
                                         if parser.emitted_finished {
@@ -1138,7 +1142,7 @@ impl AgyBridge {
                                             tc.cancel();
                                         }
                                     }
-                                    kill_fn(pid);
+                                    kill_off_worker(&kill_fn, pid).await;
                                     reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                 } else {
                                     grace_deadline = Some(Box::pin(tokio::time::sleep(config.tool_grace_period)));
@@ -1155,7 +1159,7 @@ impl AgyBridge {
                                             tc.cancel();
                                         }
                                     }
-                                    kill_fn(pid);
+                                    kill_off_worker(&kill_fn, pid).await;
                                     reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                 } else if grace_deadline.is_none() {
                                     grace_deadline = Some(Box::pin(tokio::time::sleep(config.tool_grace_period)));
@@ -1175,7 +1179,7 @@ impl AgyBridge {
                                             tc.cancel();
                                         }
                                     }
-                                    kill_fn(pid);
+                                    kill_off_worker(&kill_fn, pid).await;
                                     reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                 }
                             }

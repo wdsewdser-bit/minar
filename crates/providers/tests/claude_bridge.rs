@@ -1913,6 +1913,40 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
     bridge.close_session("hard-cancel");
 }
 
+/// Polls for something that a background thread does.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn second_cancel_kills_a_bridge_that_does_not_answer_the_interrupt() {
+    let interrupted = Arc::new(tokio::sync::Notify::new());
+    let signal = interrupted.clone();
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| match req["op"].as_str() {
+        Some("initialize") => regression_init(req, emit),
+        Some("interrupt") => signal.notify_one(),
+        _ => regression_ack(req, emit),
+    })));
+    let mut cfg = regression_config();
+    cfg.rpc_timeout = std::time::Duration::from_secs(30);
+    cfg.shutdown_timeout = std::time::Duration::from_secs(30);
+    let bridge = ClaudeBridge::with_runner(cfg, runner.clone());
+    let (session, run, cancel) = ("deaf", "run", CancellationToken::new());
+    let turn = bridge.run_turn(session, run, "haiku", ".", vec![], "wait", None, ThinkingLevel::Low, cancel);
+    let stream = turn.await.unwrap();
+    assert!(bridge.signal_session_cancel(session));
+    interrupted.notified().await;
+    assert!(bridge.signal_session_cancel(session));
+    let items = tokio::time::timeout(std::time::Duration::from_secs(5), regression_drain(stream)).await;
+    let items = items.expect("the second cancel must not wait for the interrupt");
+    assert!(matches!(items.last(), Some(Err(ProviderError::Cancelled))), "{items:?}");
+    assert!(runner.killed.load(Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() {
     let accepted = Arc::new(tokio::sync::Notify::new());
@@ -1954,7 +1988,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
         _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("send_turn not received"),
     }
     drop(start);
-    assert!(runner.killed.load(Ordering::Acquire), "drop must stop the accepted query");
+    until("drop must stop the accepted query", || runner.killed.load(Ordering::Acquire)).await;
     assert!(token.lock().unwrap().as_ref().unwrap().is_cancelled());
     assert!(!bridge.has_active_turn("drop-start"));
     let recovered = tokio::time::timeout(

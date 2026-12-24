@@ -441,8 +441,13 @@ async fn transient_stream_rejections_retry_only_before_content() {
         let provider = AnthropicProvider::with_transport(config, transport.clone());
         let wire = provider.prepare(base_prepared_request("anthropic", "claude-opus-5-5")).unwrap();
         let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
-        assert_eq!(events.iter().any(Result::is_err), partial);
         assert_eq!(transport.request_count(), if partial { 1 } else { 2 });
+        if partial {
+            // The turn drops the partial answer and sends the request again, but only for a retryable error.
+            assert!(matches!(events.last(), Some(Err(ProviderError::Transport { retryable: true, .. }))), "{events:?}");
+        } else {
+            assert!(events.iter().all(Result::is_ok), "{events:?}");
+        }
     }
     for code in ["server_error", "server_is_overloaded", "slow_down"] {
         let error =
@@ -458,6 +463,20 @@ async fn transient_stream_rejections_retry_only_before_content() {
         assert!(events.iter().all(Result::is_ok), "{code}");
         assert_eq!(transport.request_count(), 2);
     }
+
+    let error = "data: {\"error\":{\"code\":502,\"message\":\"upstream unavailable\"}}\n\n";
+    let transport = MockTransport::with_outcomes(vec![
+        chunk(error.as_bytes().to_vec()),
+        chunk(fixture_bytes("chat_completions_openai.sse")),
+    ]);
+    let mut config = openai_chat_test_config();
+    config.retry_policy.initial_backoff_ms = 0;
+    config.retry_policy.max_retries = 1;
+    let provider = ChatCompletionsProvider::with_transport(config, transport.clone());
+    let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
+    let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    assert_eq!(transport.request_count(), 2);
 }
 
 #[tokio::test]
@@ -1642,28 +1661,39 @@ fn o1_image_resolver_native_blocks_and_explicit_errors() {
 }
 
 #[tokio::test]
-async fn edge_empty_stream_returns_clean_empty_model_stream() {
-    let empty = fixture_bytes("edge_empty.sse");
-    let ant = sse_bytes_to_model_stream(
-        chunked_byte_stream(empty.clone(), 16),
-        AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api")),
-        CancellationToken::new(),
-    );
-    assert!(collect_model_events(ant).await.is_empty());
-
-    let rsp = sse_bytes_to_model_stream(
-        chunked_byte_stream(empty.clone(), 8),
-        harness_providers::ResponsesStreamDecoder::new(QuotaBucketId::new("openai:api")),
-        CancellationToken::new(),
-    );
-    assert!(collect_model_events(rsp).await.is_empty());
-
-    let cc = sse_bytes_to_model_stream(
-        chunked_byte_stream(empty, 8),
-        harness_providers::ChatCompletionsStreamDecoder::new(QuotaBucketId::new("deepseek:free_daily")),
-        CancellationToken::new(),
-    );
-    assert!(collect_model_events(cc).await.is_empty());
+async fn a_response_without_sse_events_is_an_error_that_quotes_the_body_without_credentials() {
+    let start = |provider: &dyn RequestProvider, id: &str, model: &str| {
+        provider.start(provider.prepare(base_prepared_request(id, model)).unwrap(), CancellationToken::new())
+    };
+    let key = "sk-test-key-that-must-not-leak";
+    for body in [fixture_bytes("edge_empty.sse"), format!("{{\"error\":\"key {key} is not known here\"}}").into_bytes()]
+    {
+        let transport = || MockTransport::single_stream(body.clone(), 8);
+        let mut anthropic = anthropic_test_config();
+        let mut responses = responses_test_config();
+        let mut chat = openai_chat_test_config();
+        for (api_key, retry) in [
+            (&mut anthropic.api_key, &mut anthropic.retry_policy),
+            (&mut responses.api_key, &mut responses.retry_policy),
+            (&mut chat.api_key, &mut chat.retry_policy),
+        ] {
+            *api_key = Some(key.to_owned());
+            retry.max_retries = 0;
+        }
+        let streams = [
+            start(&AnthropicProvider::with_transport(anthropic, transport()), "anthropic", "claude-opus-5-5").await,
+            start(&ResponsesProvider::with_transport(responses, transport()), "openai", "gpt-6-sol").await,
+            start(&ChatCompletionsProvider::with_transport(chat, transport()), "openai", "gpt-6-sol").await,
+        ];
+        for stream in streams {
+            let events = collect_model_events(stream.unwrap()).await;
+            let [Err(ProviderError::Transport { message, retryable: true })] = events.as_slice() else {
+                panic!("{events:?}")
+            };
+            assert!(!message.contains(key), "{message}");
+            assert_eq!(message.contains("is not known here"), !body.is_empty(), "{message}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2178,8 +2208,12 @@ async fn responses_error_events_report_the_message_and_code() {
         ))
         .await;
         match events.iter().find_map(|r| r.as_ref().err()) {
-            Some(ProviderError::Protocol { message }) => message.clone(),
-            other => panic!("expected a protocol error, got {other:?}"),
+            Some(
+                ProviderError::Protocol { message }
+                | ProviderError::RateLimited { message, .. }
+                | ProviderError::Transport { message, retryable: true },
+            ) => message.clone(),
+            other => panic!("expected an upstream error, got {other:?}"),
         }
     }
     // Top-level error event: message and code sit on the event itself.

@@ -189,28 +189,45 @@ fn adopted_legacy_bridge_requires_terminal_sdk_work() {
 }
 
 impl ClaudeSessionState {
-    pub(super) fn cleanup_process_and_files(&mut self) {
+    /// Stops the process, waits until its tree is gone and removes its temporary files.
+    pub(super) async fn cleanup_process_and_files(&mut self) {
+        if let Some(cleanup) = self.take_cleanup() {
+            let _ = tokio::task::spawn_blocking(cleanup).await;
+        }
+    }
+
+    /// Forgets the process and hands back the work that stops it. The work blocks for up to two seconds.
+    pub(super) fn take_cleanup(&mut self) -> Option<impl FnOnce() + Send + 'static> {
         self.adopted_bridge = None;
         // Only the live observation cache is reset; a reserved transcript anchor survives.
         self.safe_rewind_anchors.clear();
         self.last_safe_rewind_anchor = None;
-        if let Some(proc_client) = self.process.take() {
-            if proc_client.detached.load(Ordering::Acquire) {
-                // The running SDK still references this file. Its adopter becomes the cleanup owner.
-                self.mcp_config_file.take();
-                return;
+        let process = self.process.take();
+        let mcp_config = self.mcp_config_file.take();
+        if process.as_ref().is_some_and(|client| client.detached.load(Ordering::Acquire)) {
+            // The running SDK still references this file. Its adopter becomes the cleanup owner.
+            return None;
+        }
+        if let Some(client) = &process {
+            client.closed.store(true, Ordering::Release);
+        }
+        (process.is_some() || mcp_config.is_some()).then_some(move || {
+            if let Some(client) = process {
+                client.kill_blocking();
             }
-            proc_client.kill();
-        }
-        if let Some(p) = self.mcp_config_file.take() {
-            let _ = std::fs::remove_file(p);
-        }
+            if let Some(path) = mcp_config {
+                let _ = std::fs::remove_file(path);
+            }
+        })
     }
 }
 
 impl Drop for ClaudeSessionState {
     fn drop(&mut self) {
-        self.cleanup_process_and_files();
+        // Usually runs on an async worker, which must not wait for the process tree.
+        if let Some(cleanup) = self.take_cleanup() {
+            std::thread::spawn(cleanup);
+        }
     }
 }
 

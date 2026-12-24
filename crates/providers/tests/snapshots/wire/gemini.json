@@ -1,0 +1,527 @@
+{
+  "active_tool_loop": {
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "Fix the build."
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "[earlier reasoning: reasoning 2]"
+            },
+            {
+              "text": "Reading two files."
+            },
+            {
+              "text": "[earlier tool call read_file({\"limit\":20,\"path\":\"src/main.rs\"})]"
+            },
+            {
+              "text": "[earlier tool call read_file({\"path\":\"missing.rs\"})]"
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "text": "[earlier tool result read_file (ok): fn main() {}]"
+            },
+            {
+              "inlineData": {
+                "data": "AQID",
+                "mimeType": "image/png"
+              }
+            },
+            {
+              "text": "[earlier tool result read_file (error): {\"error\":\"NOT_FOUND\"}]"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "thinkingConfig": {
+          "includeThoughts": true,
+          "thinkingLevel": "HIGH"
+        }
+      },
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "Rules."
+          },
+          {
+            "text": "Project."
+          },
+          {
+            "text": "Handoff."
+          }
+        ]
+      },
+      "toolConfig": {
+        "functionCallingConfig": {
+          "mode": "AUTO"
+        }
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "description": "Read a file.",
+              "name": "read_file",
+              "parametersJsonSchema": {
+                "properties": {
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "description": "Report progress.",
+              "name": "report",
+              "parametersJsonSchema": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "body_blake3": "8aebd8847a9440297b37b032d3ac806f71b000c24fccbcb74f8179e96c181bab",
+    "bytes": 1091,
+    "headers": [
+      "content-type: application/json",
+      "x-goog-api-key: <key>"
+    ],
+    "url": "http://127.0.0.1:8790/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+  },
+  "finished_turn_then_question": {
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "Fix the build."
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "[earlier reasoning: reasoning 2]"
+            },
+            {
+              "text": "Reading two files."
+            },
+            {
+              "text": "[earlier tool call read_file({\"limit\":20,\"path\":\"src/main.rs\"})]"
+            },
+            {
+              "text": "[earlier tool call read_file({\"path\":\"missing.rs\"})]"
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "text": "[earlier tool result read_file (ok): fn main() {}]"
+            },
+            {
+              "text": "[earlier tool result read_file (error): {\"error\":\"NOT_FOUND\"}]"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "Done."
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "text": "Thanks. What next?"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "thinkingConfig": {
+          "includeThoughts": true,
+          "thinkingLevel": "HIGH"
+        }
+      },
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "Rules."
+          },
+          {
+            "text": "Project."
+          },
+          {
+            "text": "Handoff."
+          }
+        ]
+      },
+      "toolConfig": {
+        "functionCallingConfig": {
+          "mode": "AUTO"
+        }
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "description": "Read a file.",
+              "name": "read_file",
+              "parametersJsonSchema": {
+                "properties": {
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "description": "Report progress.",
+              "name": "report",
+              "parametersJsonSchema": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "body_blake3": "bbdf3644b51c139ec6e07aeeacbd009a55e278d18180943a477093578ebb3397",
+    "bytes": 1137,
+    "headers": [
+      "content-type: application/json",
+      "x-goog-api-key: <key>"
+    ],
+    "url": "http://127.0.0.1:8790/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+  },
+  "first_turn_with_image": {
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "Look at this."
+            },
+            {
+              "inlineData": {
+                "data": "AQID",
+                "mimeType": "image/png"
+              }
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "thinkingConfig": {
+          "includeThoughts": true,
+          "thinkingLevel": "HIGH"
+        }
+      },
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "Rules."
+          },
+          {
+            "text": "Project."
+          },
+          {
+            "text": "Handoff."
+          }
+        ]
+      },
+      "toolConfig": {
+        "functionCallingConfig": {
+          "mode": "AUTO"
+        }
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "description": "Read a file.",
+              "name": "read_file",
+              "parametersJsonSchema": {
+                "properties": {
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "description": "Report progress.",
+              "name": "report",
+              "parametersJsonSchema": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "body_blake3": "ad0368b766f5c616dcf697243f7929ba8c10fa7bec7fa8b40648577ac907f40c",
+    "bytes": 673,
+    "headers": [
+      "content-type: application/json",
+      "x-goog-api-key: <key>"
+    ],
+    "url": "http://127.0.0.1:8790/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+  },
+  "history_without_native_items": {
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "Fix the build."
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "[earlier reasoning: reasoning 2]"
+            },
+            {
+              "text": "Reading two files."
+            },
+            {
+              "text": "[earlier tool call read_file({\"limit\":20,\"path\":\"src/main.rs\"})]"
+            },
+            {
+              "text": "[earlier tool call read_file({\"path\":\"missing.rs\"})]"
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "text": "[earlier tool result read_file (ok): fn main() {}]"
+            },
+            {
+              "text": "[earlier tool result read_file (error): {\"error\":\"NOT_FOUND\"}]"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "Done."
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "text": "Again."
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "thinkingConfig": {
+          "includeThoughts": true,
+          "thinkingLevel": "HIGH"
+        }
+      },
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "Rules."
+          },
+          {
+            "text": "Project."
+          },
+          {
+            "text": "Handoff."
+          }
+        ]
+      },
+      "toolConfig": {
+        "functionCallingConfig": {
+          "mode": "AUTO"
+        }
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "description": "Read a file.",
+              "name": "read_file",
+              "parametersJsonSchema": {
+                "properties": {
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "description": "Report progress.",
+              "name": "report",
+              "parametersJsonSchema": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "body_blake3": "d8b3add2d3a84552f71c718077986d707cd8a928f0635c62f701e8c82e291702",
+    "bytes": 1125,
+    "headers": [
+      "content-type: application/json",
+      "x-goog-api-key: <key>"
+    ],
+    "url": "http://127.0.0.1:8790/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+  },
+  "squash_prefetch_and_notes": {
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "[prefetch src/lib.rs:3..4 @ abcd1234]\n3: a\n4: b"
+            },
+            {
+              "text": "Continue."
+            },
+            {
+              "text": "<harness_note source=\"clock\">\nIt is noon.\n</harness_note>"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "thinkingConfig": {
+          "includeThoughts": true,
+          "thinkingLevel": "HIGH"
+        }
+      },
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "Rules."
+          },
+          {
+            "text": "Project."
+          },
+          {
+            "text": "Handoff."
+          },
+          {
+            "text": "Summary of 40 messages."
+          },
+          {
+            "text": "Extra system text."
+          }
+        ]
+      },
+      "toolConfig": {
+        "functionCallingConfig": {
+          "mode": "AUTO"
+        }
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "description": "Read a file.",
+              "name": "read_file",
+              "parametersJsonSchema": {
+                "properties": {
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "description": "Report progress.",
+              "name": "report",
+              "parametersJsonSchema": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "body_blake3": "d4a60b836a8aeff5f4817590a87ce48f2f24fe0b50bfaf55e40c0c0bc2b707a5",
+    "bytes": 814,
+    "headers": [
+      "content-type: application/json",
+      "x-goog-api-key: <key>"
+    ],
+    "url": "http://127.0.0.1:8790/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+  }
+}
