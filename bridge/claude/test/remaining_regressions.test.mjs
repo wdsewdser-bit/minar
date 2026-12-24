@@ -449,17 +449,21 @@ test("tail_strip_idle_alone_does_not_authorize_a_live_cli_process_or_query", () 
   assert.equal(fs.readFileSync(file, "utf8"), original);
 });
 
+// The page is wrapped, so line breaks count as spaces.
+const protocolPage = () =>
+  fs
+    .readFileSync(new URL("../../../docs/development/claude-bridge-protocol.md", import.meta.url), "utf8")
+    .replace(/\s+/g, " ");
+
 test("tail_strip_protocol_documents_idle_exited_process_and_bridge_only_lock_constraint", () => {
-  const doc = fs.readFileSync(new URL("../PROTOCOL.md", import.meta.url), "utf8");
-  assert.match(doc, /只在 .Idle. 且该会话 CLI 进程已退出/);
-  assert.match(doc, /锁文件仅互斥本桥接自身的剥离器/);
+  const doc = protocolPage();
   assert.match(doc, /only in .Idle. after the session's CLI process has exited/);
   assert.match(doc, /only serializes this bridge's own strippers/);
   assert.match(doc, /CLI appenders do not hold it/);
 });
 
 test("tail_strip_protocol_does_not_claim_off_by_default_while_host_presets_enable_it", () => {
-  const doc = fs.readFileSync(new URL("../PROTOCOL.md", import.meta.url), "utf8");
+  const doc = protocolPage();
   const features = fs.readFileSync(new URL("../../../crates/types/src/features.rs", import.meta.url), "utf8");
   const preset = (name) =>
     features.match(new RegExp(`fn ${name}\\(\\)[\\s\\S]*?enable_thinking_tail_strip: (true|false)`))?.[1];
@@ -467,7 +471,7 @@ test("tail_strip_protocol_does_not_claim_off_by_default_while_host_presets_enabl
   assert.equal(preset("balanced"), "true");
   assert.equal(preset("vanilla_classic"), "false");
   assert.match(features, /impl Default for HarnessFeatures[\s\S]*?Self::ultra_saver\(\)/);
-  assert.doesNotMatch(doc, /默认关闭，需显式开启|opt-in `\.jsonl` tail stripping|off by default per/);
+  assert.doesNotMatch(doc, /opt-in `\.jsonl` tail stripping|off by default per/);
   assert.match(doc, /on in the default `ultra_saver` preset and in `balanced`, off in `vanilla_classic`/);
 });
 
