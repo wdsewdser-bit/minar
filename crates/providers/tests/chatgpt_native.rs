@@ -34,6 +34,8 @@ impl TokenKeyring for Memory {
 fn jwt(value: Value) -> String {
     format!("e30.{}.signature", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap()))
 }
+/// Instead of a status: the server closes the connection.
+const NO_ANSWER: u16 = 0;
 fn server(replies: Vec<(u16, String, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -67,6 +69,9 @@ fn server(replies: Vec<(u16, String, String)>) -> (String, std::thread::JoinHand
                 }
             }
             requests.push(String::from_utf8(bytes).unwrap());
+            if status == NO_ANSWER {
+                continue;
+            }
             write!(
                 socket,
                 "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
@@ -130,6 +135,48 @@ async fn device_pending_then_code_exchange_uses_hosted_redirect() {
     assert!(req[1].contains("device-secret"));
     assert!(req[3].contains("deviceauth%2Fcallback"));
     assert!(req[3].contains("grant_type=authorization_code"));
+}
+#[tokio::test]
+async fn a_passing_network_or_server_error_does_not_end_a_device_login() {
+    let id = jwt(json!({"chatgpt_account_id":"alice"}));
+    let (base, requests) = server(vec![
+        response(NO_ANSWER, json!({})),
+        response(429, json!({})),
+        response(403, json!({"error":"pending"})),
+        response(502, json!({})),
+        response(200, json!({"authorization_code":"device-code","code_verifier":"v".repeat(43)})),
+        response(200, json!({"id_token":id,"access_token":"access-a","refresh_token":"refresh-a","expires_in":3600})),
+    ]);
+    let oauth = NativeOAuth::new(&base);
+    let tokens = oauth.device_approval("device", "CODE", std::time::Duration::from_millis(1)).await.unwrap();
+    assert_eq!(tokens.account_id, "alice");
+    assert_eq!(requests.join().unwrap().len(), 6);
+
+    let (base, _) = server(vec![response(400, json!({"error":"denied"}))]);
+    let denied = NativeOAuth::new(&base).device_approval("device", "CODE", std::time::Duration::from_millis(1)).await;
+    assert_eq!(denied.unwrap_err(), AuthError::AuthorizationDenied);
+}
+#[tokio::test]
+async fn only_an_unclear_answer_to_a_refresh_costs_the_login() {
+    let tokens = |base: &str| TokenSet {
+        issuer: base.to_owned(),
+        account_id: "alice".into(),
+        chatgpt_account_user_id: None,
+        email: None,
+        display_name: None,
+        plan_type: None,
+        workspace_id: None,
+        workspace_name: None,
+        access_token: "access-a".into(),
+        refresh_token: "refresh-a".into(),
+        expires_at_secs: 0,
+    };
+    for (status, expected) in
+        [(429, AuthError::Temporary), (503, AuthError::Temporary), (500, AuthError::RefreshUncertain)]
+    {
+        let (base, _) = server(vec![response(status, json!({}))]);
+        assert_eq!(NativeOAuth::new(&base).refresh(tokens(&base)).await.unwrap_err(), expected, "{status}");
+    }
 }
 #[tokio::test]
 async fn permanent_refresh_errors_are_sanitized_and_not_replayed() {
