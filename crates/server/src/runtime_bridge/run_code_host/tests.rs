@@ -467,7 +467,7 @@ fn model_view_drops_diff_keeps_revs_and_hunks() {
         "change_id": "c1", "path": "a.py", "operation": "replace",
         "before_rev_short": "r0", "before_blake3": "b0",
         "after_rev_short": "r1", "after_blake3": "b1",
-        "unified_diff": "--- a/a.py\n+++ b/a.py\n@@ -3,2 +3,3 @@\n x\n-y\n+y2\n+z\n"
+        "unified_diff": "--- a/a.py\n+++ b/a.py\n@@ -3,2 +3,3 @@\n x\n--- y\n+y2\n+z\n"
     }))
     .unwrap();
     let changes = [c];

@@ -123,11 +123,10 @@ fn load_change(tx: &Transaction<'_>, id: &str) -> Result<Option<ChangeRow>, Stor
 /// Lets a client list a change without the tool result, which may be truncated or not replayed:
 /// the path as the user spells it (path_key is lower case on Windows) and the size of the edit.
 fn describe_applied_change(payload: &mut Value, path_display: &str, unified_diff: &str) {
-    // Everything before the first hunk is a file header, not an edit.
-    let hunks = || unified_diff.lines().skip_while(|line| !line.starts_with("@@ "));
+    let (added, removed) = harness_types::text::diff_line_counts(unified_diff);
     payload["path"] = path_display.into();
-    payload["lines_added"] = hunks().filter(|line| line.starts_with('+')).count().into();
-    payload["lines_removed"] = hunks().filter(|line| line.starts_with('-')).count().into();
+    payload["lines_added"] = added.into();
+    payload["lines_removed"] = removed.into();
 }
 
 fn append_change_event(

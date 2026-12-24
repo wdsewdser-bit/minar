@@ -14,9 +14,30 @@ pub fn tail_chars(text: &str, max: usize) -> &str {
     &text[after.unwrap_or(0)..]
 }
 
+/// How many lines the unified diff of one file adds and removes. What comes before the first hunk is the header.
+pub fn diff_line_counts(unified_diff: &str) -> (usize, usize) {
+    let (mut added, mut removed) = (0, 0);
+    for line in unified_diff.lines().skip_while(|line| !line.starts_with("@@ ")) {
+        match line.as_bytes().first() {
+            Some(b'+') => added += 1,
+            Some(b'-') => removed += 1,
+            _ => {}
+        }
+    }
+    (added, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_header_of_a_diff_is_not_counted() {
+        let hunk = "@@ -1,3 +1,4 @@\n a\n--- old\n+++ new\n+x\n z\n";
+        assert_eq!(diff_line_counts(&format!("--- a/f\n+++ b/f\n{hunk}")), (2, 1));
+        assert_eq!(diff_line_counts(hunk), (2, 1));
+        assert_eq!(diff_line_counts(""), (0, 0));
+    }
 
     #[test]
     fn the_end_of_a_text_starts_at_a_character() {
