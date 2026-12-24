@@ -238,7 +238,12 @@ fn shell_command(cmd_str: &str, cwd: &Path, shell: BashShell, pipefail: bool) ->
         }
         BashShell::PowerShell => {
             let mut c = harness_process::command(if cfg!(windows) { "powershell.exe" } else { "pwsh" });
-            let script = format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {cmd_str}");
+            // PowerShell ends with 1 for any failure of the last command: pass on the code of the program instead.
+            // Get-Variable, because under strict mode reading a variable that was never set is an error of its own.
+            let script = format!(
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {cmd_str}
+if (-not $?) {{ $code = Get-Variable LASTEXITCODE -ValueOnly -ErrorAction Ignore; if ($code) {{ exit $code }}; exit 1 }}"
+            );
             c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
             c
         }

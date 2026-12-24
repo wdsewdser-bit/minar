@@ -15,7 +15,6 @@ use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use similar::TextDiff;
 
 use crate::journal::ChangeOperation;
 use crate::{CancelToken, ToolsError};
@@ -490,27 +489,6 @@ pub fn read_file_with_cancel(
     opts: ReadOptions,
     cancel: Option<&CancelToken>,
 ) -> Result<ReadResult, ToolsError> {
-    read_file_inner(workspace_root, user_path, opts, cancel, true)
-}
-
-/// Fast slice reader that stops reading from disk immediately once `opts.end` is reached.
-/// Skips full-file BLAKE3 hashing and tail line counting when `opts.end` is set and `!opts.outline_only`.
-pub fn read_file_slice_without_hash(
-    workspace_root: &Path,
-    user_path: &str,
-    opts: ReadOptions,
-    cancel: Option<&CancelToken>,
-) -> Result<ReadResult, ToolsError> {
-    read_file_inner(workspace_root, user_path, opts, cancel, false)
-}
-
-fn read_file_inner(
-    workspace_root: &Path,
-    user_path: &str,
-    opts: ReadOptions,
-    cancel: Option<&CancelToken>,
-    require_full_hash: bool,
-) -> Result<ReadResult, ToolsError> {
     check_cancelled(cancel, "read cancelled before execution")?;
     let wp = resolve_workspace_path(workspace_root, user_path)?;
     if !wp.abs.exists() {
@@ -524,78 +502,6 @@ fn read_file_inner(
     if end < start {
         return Err(ToolsError::InvalidArgument(format!("end line ({end}) must be >= start line ({start})")));
     }
-    let stream_stop_io = !require_full_hash && !opts.outline_only && opts.end.is_some();
-    if stream_stop_io {
-        let file = fs::File::open(&wp.abs)?;
-        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut decoded = None;
-        let mut total_lines = 0;
-        let mut raw = Vec::new();
-        const LIMIT: usize = 1024 * 1024;
-        let mut content = crate::output_limit::Capture::default();
-        let mut numbered_content = crate::output_limit::Capture::default();
-        let mut numbered = false;
-        loop {
-            let input: &mut dyn BufRead = match &mut decoded {
-                Some(text) => text,
-                None => &mut reader,
-            };
-            if input.read_until(b'\n', &mut raw)? == 0 {
-                break;
-            }
-            total_lines += 1;
-            if total_lines & 0xff == 0 {
-                check_cancelled(cancel, "read cancelled during line scan")?;
-            }
-            let Ok(line) = std::str::from_utf8(&raw) else {
-                decoded = Some(decode_plain_again(&mut reader)?);
-                raw.clear();
-                total_lines = 0;
-                content = Default::default();
-                numbered_content = Default::default();
-                numbered = false;
-                continue;
-            };
-            if (start..=end).contains(&total_lines) {
-                let body = strip_line_ending(line);
-                if numbered {
-                    numbered_content.push(b"\n", LIMIT);
-                }
-                numbered = true;
-                numbered_content.push(format!("{total_lines}: ").as_bytes(), LIMIT);
-                numbered_content.push(body.as_bytes(), LIMIT);
-                content.push(line.as_bytes(), LIMIT);
-            }
-            raw.clear();
-            if total_lines >= end {
-                fire_test_cancel_hook("read_stream_stopped");
-                break;
-            }
-        }
-        check_cancelled(cancel, "read cancelled after line scan")?;
-        if start > total_lines && (total_lines != 0 || opts.start.is_some()) {
-            return Err(ToolsError::InvalidArgument(format!(
-                "start line ({start}) is past EOF ({} has {total_lines} lines)",
-                wp.display
-            )));
-        }
-        let content = String::from_utf8_lossy(&content.finish(LIMIT).0).into_owned();
-        let numbered_content = String::from_utf8_lossy(&numbered_content.finish(LIMIT).0).into_owned();
-        return Ok(ReadResult {
-            path: wp.display,
-            rev_short: String::new(),
-            blake3: String::new(),
-            bytes: file_bytes,
-            total_lines,
-            start_line: if total_lines == 0 { 0 } else { start },
-            end_line: end.min(total_lines),
-            content,
-            numbered_content,
-            outline: Vec::new(),
-        });
-    }
-
     let mut reader = HashReader::open(&wp.abs)?;
     let mut decoded = None;
     let mut total_lines = 0;
@@ -606,6 +512,7 @@ fn read_file_inner(
     let mut content = crate::output_limit::Capture::default();
     let mut numbered_content = crate::output_limit::Capture::default();
     let mut outline = Vec::new();
+    let mut symbols = crate::outline::Outline::of(&wp.abs);
     let mut numbered = false;
     let mut stopped_at_end = false;
     loop {
@@ -628,10 +535,11 @@ fn read_file_inner(
             numbered_content = Default::default();
             numbered = false;
             outline.clear();
+            symbols = crate::outline::Outline::of(&wp.abs);
             continue;
         };
-        let selected =
-            if opts.outline_only { is_outline_symbol(line.trim()) } else { (start..=end).contains(&total_lines) };
+        let line = without_bom(total_lines, line);
+        let selected = if opts.outline_only { symbols.takes(line) } else { (start..=end).contains(&total_lines) };
         if selected {
             let body = strip_line_ending(line);
             if numbered {
@@ -719,36 +627,13 @@ fn read_file_inner(
     })
 }
 
-fn is_outline_symbol(trimmed: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "pub fn ",
-        "pub async fn ",
-        "pub const fn ",
-        "fn ",
-        "async fn ",
-        "pub struct ",
-        "struct ",
-        "pub enum ",
-        "enum ",
-        "pub trait ",
-        "trait ",
-        "impl ",
-        "impl<",
-        "pub mod ",
-        "mod ",
-        "pub type ",
-        "type ",
-        "export function ",
-        "export async function ",
-        "export class ",
-        "export interface ",
-        "export type ",
-        "function ",
-        "async function ",
-        "class ",
-        "interface ",
-    ];
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+/// A byte order mark says how the file is stored and is no part of its first line; edit and write keep it.
+fn without_bom(line: usize, text: &str) -> &str {
+    if line == 1 {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    } else {
+        text
+    }
 }
 
 /// h.grep 调用参数 / Parameters for h.grep.
@@ -981,7 +866,7 @@ pub fn grep_workspace_with_cancel(
                 if raw.contains(&0) {
                     return Ok(Err("binary file"));
                 }
-                let text = strip_line_ending(text);
+                let text = strip_line_ending(without_bom(line, text));
                 while pending.front().is_some_and(|&i| line - found[i].line > opts.context_lines) {
                     pending.pop_front();
                 }
@@ -1632,7 +1517,7 @@ pub(crate) fn prepare_write_bytes(
 
 /// 使用 similar crate 在内存中生成统一 Diff / Generate in-memory unified diff with similar crate.
 pub fn build_unified_diff(path_display: &str, before: &str, after: &str) -> String {
-    TextDiff::from_lines(before, after)
+    crate::text_codec::diff_lines(before, after)
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{path_display}"), &format!("b/{path_display}"))
@@ -2916,7 +2801,18 @@ mod tests {
     }
 
     #[test]
-    fn read_stream_stops_at_end_line_for_fast_and_hashed_modes() {
+    fn the_diff_of_a_complete_rewrite_takes_bounded_time_and_keeps_every_line() {
+        let text = |tag: &str| (0..20_000).map(|i| format!("{tag} {i}\n")).collect::<String>();
+        let started = std::time::Instant::now();
+        let diff = build_unified_diff("lock.json", &text("old"), &text("new"));
+        // The exact diff takes half a minute in a release build, several times that in a debug build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+        assert_eq!(diff.lines().filter(|line| line.starts_with("-old ")).count(), 20_000);
+        assert_eq!(diff.lines().filter(|line| line.starts_with("+new ")).count(), 20_000);
+    }
+
+    #[test]
+    fn a_read_stops_parsing_at_the_end_line_but_hashes_the_whole_file() {
         let tmp = TempDir::new().expect("tempdir");
         let mut body = String::new();
         for i in 1..=500 {
@@ -2926,22 +2822,16 @@ mod tests {
         let (expected_full, expected_short) = compute_blake3(body.as_bytes());
 
         let parse_stopped = Arc::new(AtomicUsize::new(0));
-        let io_stopped = Arc::new(AtomicUsize::new(0));
         let p_clone = Arc::clone(&parse_stopped);
-        let i_clone = Arc::clone(&io_stopped);
         TEST_CANCEL_HOOK.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |stage| {
                 if stage == "read_line_parse_stopped" {
                     p_clone.fetch_add(1, AtomicOrdering::SeqCst);
                 }
-                if stage == "read_stream_stopped" {
-                    i_clone.fetch_add(1, AtomicOrdering::SeqCst);
-                }
             }));
         });
         let _reset = HookReset;
 
-        // 1. Standard read_file_with_cancel stops line parsing at end=4 while preserving full blake3 & total_lines.
         let hashed = read_file_with_cancel(
             tmp.path(),
             "many.txt",
@@ -2955,21 +2845,5 @@ mod tests {
         assert_eq!(hashed.total_lines, 500);
         assert_eq!(hashed.blake3, expected_full);
         assert_eq!(hashed.rev_short, expected_short);
-
-        // 2. read_file_slice_without_hash stops disk I/O immediately at end=4.
-        let fast = read_file_slice_without_hash(
-            tmp.path(),
-            "many.txt",
-            ReadOptions { start: Some(2), end: Some(4), outline_only: false },
-            None,
-        )
-        .unwrap();
-        assert_eq!(io_stopped.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(fast.content, "line 002\nline 003\nline 004\n");
-        assert_eq!(fast.numbered_content, "2: line 002\n3: line 003\n4: line 004");
-        assert_eq!(fast.total_lines, 4);
-        assert_eq!(fast.bytes, body.len() as u64);
-        assert!(fast.blake3.is_empty());
-        assert!(fast.rev_short.is_empty());
     }
 }

@@ -47,6 +47,39 @@ impl<'a> RunCodeHost for RecordingHost<'a> {
     }
 }
 
+/// A runner that runs `first` before it becomes the real one.
+fn runner_after(dir: &TempDir, first: &str) -> RunCodeConfig {
+    let real = harness_tools::run_code::resolve_runner_script(None).unwrap();
+    let real = serde_json::to_string(&harness_process::path_for_node(&real)).unwrap();
+    let script = dir.path().join("runner-after.mjs");
+    let code =
+        format!("import {{ pathToFileURL }} from \"node:url\";\n{first}\nawait import(pathToFileURL({real}).href);\n");
+    fs::write(&script, code).unwrap();
+    RunCodeConfig { runner_script: Some(script), ..RunCodeConfig::default() }
+}
+
+#[test]
+fn a_slow_start_does_not_count_against_the_time_of_the_program() {
+    let (dir, _ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(runner_after(&dir, "await new Promise(r => setTimeout(r, 4000));"));
+    let res = runner.exec("slow-start", "return 'ran'", Some(2_000), None, &mut gw).unwrap();
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(res.value, Value::from("ran"));
+}
+
+#[test]
+fn a_runner_that_never_starts_says_that_nothing_ran() {
+    let (dir, ws, mut gw) = new_gateway_harness();
+    let config = runner_after(&dir, "await new Promise(() => setInterval(() => {}, 1000));");
+    let mut runner = RunCodeRunner::new(RunCodeConfig { startup_timeout: Duration::from_secs(1), ..config });
+    let code = "await h.write('ran.txt', 'x')";
+    let error = runner.exec("no-start", code, Some(30_000), None, &mut gw).unwrap_err().to_string();
+    // "TIMEOUT" would let the caller add its advice for programs that take too long.
+    assert!(error.starts_with("RUNNER_NOT_STARTED: ") && !error.contains("TIMEOUT"), "{error}");
+    assert!(error.contains("nothing of this program ran") && error.contains("send the same call again"), "{error}");
+    assert!(!ws.join("ran.txt").exists());
+}
+
 #[test]
 fn half_an_emoji_in_logs_value_or_arguments_does_not_lose_the_result() {
     let (_dir, ws, mut gw) = new_gateway_harness();

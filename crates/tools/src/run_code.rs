@@ -36,7 +36,8 @@ pub struct RunCodeConfig {
     pub runner_script: Option<PathBuf>,
     /// 单次 `run_code` 默认执行超时 / Default execution timeout.
     pub default_timeout: Duration,
-    /// 启动等待 `ready` 握手超时 / Startup timeout awaiting `ready` handshake.
+    /// How long the runner may take until it is ready. This is no part of the time of a program: a slow machine must
+    /// not look like a slow program.
     pub startup_timeout: Duration,
     /// 杀进程树与回收子进程的有界等待 / Bounded cleanup timeout for tree teardown.
     pub cleanup_timeout: Duration,
@@ -54,11 +55,21 @@ impl Default for RunCodeConfig {
             node_binary,
             runner_script: None,
             default_timeout: Duration::from_secs(30),
-            // Node starts in a fraction of a second, but on a machine under full load it can take half a minute.
             startup_timeout: Duration::from_secs(60),
             cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
             extra_grace_timeout: Duration::from_millis(1500),
         }
+    }
+}
+
+/// The runner was not ready within its limit. No program was sent to it, so the call can simply be repeated.
+pub fn runner_not_started(limit: Duration) -> ToolsError {
+    ToolsError::RunCode {
+        code: "RUNNER_NOT_STARTED".to_owned(),
+        message: format!(
+            "the script runner did not start within {} s, so nothing of this program ran. The machine is probably overloaded: wait a moment, then send the same call again.",
+            limit.as_secs()
+        ),
     }
 }
 
@@ -735,10 +746,7 @@ impl RunCodeRunner {
             let rem = ready_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 active.terminate_and_reap();
-                return Err(ToolsError::RunCode {
-                    code: "STARTUP_TIMEOUT".to_owned(),
-                    message: "timed out waiting for node run_code runner ready handshake".to_owned(),
-                });
+                return Err(runner_not_started(self.config.startup_timeout));
             }
             match active.event_rx.recv_timeout(rem) {
                 Ok(RunnerEvent::Message(msg)) => {
@@ -761,10 +769,7 @@ impl RunCodeRunner {
                 }
                 Err(_) => {
                     active.terminate_and_reap();
-                    return Err(ToolsError::RunCode {
-                        code: "STARTUP_TIMEOUT".to_owned(),
-                        message: "timed out waiting for node run_code runner ready handshake".to_owned(),
-                    });
+                    return Err(runner_not_started(self.config.startup_timeout));
                 }
             }
         }

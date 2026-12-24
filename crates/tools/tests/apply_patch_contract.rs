@@ -129,6 +129,30 @@ fn update_with_multiple_hunks_and_context() {
 }
 
 #[test]
+fn blank_lines_between_sections_are_no_part_of_a_hunk() {
+    let mut f = fx();
+    fs::write(f.ws.join("a.txt"), "a\nb\n\nc\n").unwrap();
+    fs::write(f.ws.join("b.txt"), "x\ny\n").unwrap();
+    let first = "*** Update File: a.txt\n\n@@\n a\n-b\n+B\n\n-c\n+C\n\n";
+    let second = "*** Update File: b.txt\n@@\n-x\n+X\n\n@@\n-y\n+Y\n\n";
+    run(&mut f, &format!("*** Begin Patch\n{first}{second}*** End Patch")).unwrap();
+    // The one inside the hunk stands for a blank line of the file.
+    assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "a\nB\n\nC\n");
+    assert_eq!(fs::read_to_string(f.ws.join("b.txt")).unwrap(), "X\nY\n");
+}
+
+#[test]
+fn the_note_of_git_about_a_missing_last_newline_is_accepted() {
+    let mut f = fx();
+    fs::write(f.ws.join("a.txt"), "a\nb").unwrap();
+    let note = "\\ No newline at end of file\n";
+    let update = format!("*** Update File: a.txt\n@@ -1,2 +1,2 @@\n a\n-b\n{note}+c\n{note}");
+    run(&mut f, &format!("*** Begin Patch\n{update}*** Add File: new.txt\n+one\n+two\n{note}*** End Patch")).unwrap();
+    assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "a\nc");
+    assert_eq!(fs::read_to_string(f.ws.join("new.txt")).unwrap(), "one\ntwo");
+}
+
+#[test]
 fn crlf_file_stays_crlf() {
     let mut f = fx();
     fs::write(f.ws.join("w.txt"), b"a\r\nb\r\nc\r\n").unwrap();
