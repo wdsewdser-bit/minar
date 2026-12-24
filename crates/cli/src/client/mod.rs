@@ -490,6 +490,9 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
 struct WakeWatch {
     ledger_seen: bool,
     notices: Vec<String>,
+    /// Other runs already started while ours was open, with their inputs: the next
+    /// run's start can be logged just before the end of the one it continues.
+    started: Vec<(String, Value)>,
     deadline: Option<tokio::time::Instant>,
 }
 impl WakeWatch {
@@ -508,6 +511,10 @@ impl WakeWatch {
         if data["reason"] != "batch_boundary" { return; }
         self.notices = data["pending_input_ids"].as_array().into_iter().flatten().filter_map(Value::as_str)
             .filter(|id| id.starts_with("jinp_notif-")).map(str::to_owned).collect();
+    }
+    /// The run that already continues the finished one, if its start came first.
+    fn already_continued(&self) -> Option<String> {
+        self.started.iter().find(|(_, inputs)| self.continues(inputs)).map(|(run, _)| run.clone())
     }
     /// True when a run started with these inputs continues the finished one.
     fn continues(&self, input_ids: &Value) -> bool {
@@ -848,11 +855,15 @@ async fn turn(
                     if kind == "input.rejected" && data["input_id"] == input_id { return Err(Error::client(format!("Input rejected: {}", one_line(&string(data,"reason"))))); }
                     if kind == "input.cancelled" && data["input_id"] == input_id { return Ok(130); }
                     if kind == "input.uncertain" && data["input_id"] == input_id { return Err(Error::client("Input delivery was not confirmed; it was not retried")); }
-                    if kind == "run.started" && output.run.as_deref() != data["run_id"].as_str() && output.wake.continues(&data["input_ids"]) {
-                        // The server's automatic continuation: follow it as the same task.
-                        output.run = Some(string(data,"run_id"));
-                        output.wake.resumed();
-                        output.terminal = None;
+                    if kind == "run.started" && output.run.as_deref() != data["run_id"].as_str() {
+                        if output.wake.continues(&data["input_ids"]) {
+                            // The server's automatic continuation: follow it as the same task.
+                            output.run = Some(string(data,"run_id"));
+                            output.wake.resumed();
+                            output.terminal = None;
+                        } else if output.run.is_some() {
+                            output.wake.started.push((string(data,"run_id"), data["input_ids"].clone()));
+                        }
                     }
                     if output.run.is_none() { continue; }
                     // Durable events carry run_id at the top level; permission events do not.
@@ -887,6 +898,11 @@ async fn turn(
                             }
                             output.wake.note_finish(data);
                             if !output.wake.finished(code == 0, tokio::time::Instant::now()) { break; }
+                            if let Some(run) = output.wake.already_continued() {
+                                output.run = Some(run);
+                                output.wake.resumed();
+                                output.terminal = None;
+                            }
                         }
                         "error" if data["terminal"] == true => return Err(Error::client("Terminal server error")),
                         _ => {}
@@ -964,6 +980,14 @@ fn wake_watch_follows_queued_job_notices() {
     assert!(w.continues(&json!(["jinp_notif-job-1"])));
     w.resumed();
     assert!(!w.continues(&json!(["jinp_notif-job-1"])) && !w.finished(true, now));
+    // The next run may be logged as started before the finished one ends.
+    let mut w = WakeWatch::default();
+    w.started.push(("run-x".into(), json!(["jinp_someone-else"])));
+    w.started.push(("run-2".into(), json!(["jinp_notif-job-1"])));
+    assert_eq!(w.already_continued(), None);
+    w.note_finish(&boundary);
+    assert!(w.finished(true, now));
+    assert_eq!(w.already_continued().as_deref(), Some("run-2"));
     // Stopped or failed runs, other inputs and other reasons still exit at once.
     let mut w = WakeWatch::default();
     w.note_finish(&boundary);
