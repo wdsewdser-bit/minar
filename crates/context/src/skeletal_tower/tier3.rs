@@ -3,6 +3,7 @@
 use harness_types::message::{Block, Message, Role};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+use super::image_fold::folded_image_text;
 use super::tier1::format_extracted_note;
 use super::LineTokenTracker;
 use crate::{estimate_tokens, normalize_newlines, truncate_to_token_budget};
@@ -212,8 +213,7 @@ pub(super) fn skeletonize_message(msg: &Message) -> Option<String> {
                     .push(format!("[已执行 #{}: {}{} -> 查详情调 h.history({{seq:{}}})]", msg.seq, name, rat, msg.seq));
             }
             Block::Image { blob, alt_text } => {
-                let summary = alt_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("已归档图像");
-                parts.push(format!("[图片附件 #{}: 已在第 #{} 轮识别 -> {}]", blob.rev_short, msg.seq, summary));
+                parts.push(folded_image_text(blob, alt_text.as_deref(), msg.seq));
             }
             Block::SystemSquash { summary, .. } => {
                 let s = normalize_newlines(summary.trim());

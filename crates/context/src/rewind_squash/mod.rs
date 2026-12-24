@@ -1,7 +1,4 @@
-//! 基于写前快照的事务级 Rewind-Squash 组装器（SPEC 4.4 & DESIGN 5.6）。
-//! Transaction-level Rewind-Squash assembler with readonly guard & batch preflight gate (SPEC 4.4 & DESIGN 5.6).
-
-use std::collections::BTreeSet;
+//! Rewind-Squash: replaces the messages of a finished micro-transaction by one summary.
 
 use harness_types::backend::{BackendCommand, RequestCapabilities, SquashStrategy};
 use harness_types::errors::{RejectionCode, RejectionError};
@@ -10,20 +7,24 @@ use harness_types::ids::{CheckpointId, MessageId};
 use harness_types::message::{Block, Message, NoteTag, Provenance, Role};
 use serde::{Deserialize, Serialize};
 
-use self::pairing::{compute_pairing_safe_prefix_cut, compute_pairing_safe_suffix_cut};
-use self::summary::{format_system_squash_summary, note_priority};
+use self::pairing::{keep_tool_partners, pairing_safe_cut};
+use self::summary::format_system_squash_summary;
 use crate::normalize_message;
+use crate::note_parser::strip_thinking_from_message;
+use crate::note_text::open_work_first;
 use crate::skeletal_tower::fold_expired_images;
 
-pub use self::gate::{should_mark_tx_start, PreflightGateStatus, DEFAULT_TX_START_THRESHOLD_TOKENS};
+pub use self::gate::{
+    should_mark_tx_start, squash_veto, PreflightGateStatus, SquashVeto, DEFAULT_TX_START_THRESHOLD_TOKENS,
+};
 pub use self::summary::{SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS};
 
 mod gate;
 mod pairing;
 mod summary;
 
-/// 单个文件的 BLAKE3 快照变更摘要 / Per-file BLAKE3 snapshot diff summary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One change of one file, as it is listed in the summary. The order of the fields is the order of the list.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SquashedFileDiff {
     pub path: String,
     pub operation: String,
@@ -35,7 +36,7 @@ pub struct SquashedFileDiff {
     pub unified_diff_excerpt: String,
 }
 
-/// Rewind-Squash 纯函数输入 / Pure input for Rewind-Squash assembly.
+/// Everything a squash is assembled from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RewindSquashInput {
     pub features: HarnessFeatures,
@@ -59,21 +60,17 @@ pub struct RewindSquashInput {
     pub window_messages: Vec<Message>,
 }
 
-/// Rewind-Squash 决策与组装结果 / Rewind-Squash outcome.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SquashOutcome {
-    /// enable_rewind_squash == false，跳过折叠 / Feature disabled.
+    /// The feature is switched off.
     SkippedDisabled,
-    /// 当前无活跃 tx_start_checkpoint_id / No active micro-transaction checkpoint.
+    /// No transaction is open, or its messages cannot be cut out.
     NoActiveTransaction,
-    /// 命中反向拒绝门禁（READONLY_TX_NO_AUTO_SQUASH 或 PREFLIGHT_FAILED_NO_SQUASH）。
-    /// Rejected by deterministic guard (READONLY_TX_NO_AUTO_SQUASH or PREFLIGHT_FAILED_NO_SQUASH).
+    /// One of the rules of [`squash_veto`] applies.
     Rejected(RejectionError),
-    /// agy-bridge 或自检失败（rewind_available == false）：退化为仅换窗瘦身并发出告警。
-    /// Degraded to handoff-only compaction with explicit warning (never silent failure).
+    /// The backend cannot rewind: only a handoff can shorten the window.
     DegradeToHandoffOnly { warning: String },
-    /// 成功生成 Rewind-Squash 闪回命令与折叠块 / Successfully assembled Rewind-Squash.
     Executed {
         command: BackendCommand,
         system_squash_block: Block,
@@ -83,208 +80,65 @@ pub enum SquashOutcome {
     },
 }
 
-/// 组装事务级 Rewind-Squash 折叠结果（纯函数，字节确定性）。
-/// Pure, byte-deterministic Rewind-Squash assembler.
+/// The messages a squash replaces: those after `after` (`None`: from the start of the window) up to `through`.
+struct SquashSpan {
+    after: Option<u64>,
+    through: u64,
+}
+
+impl SquashSpan {
+    fn find(messages: &[Message], tx_start_through_seq: u64, through_seq: u64) -> Option<Self> {
+        let through = pairing_safe_cut(messages, through_seq, u64::MAX).filter(|seq| *seq > 0)?;
+        let after = pairing_safe_cut(messages, tx_start_through_seq.min(through), through);
+        Some(Self { after, through })
+    }
+
+    fn starts_after(&self, message: &Message) -> bool {
+        self.after.is_some_and(|after| message.seq <= after)
+    }
+
+    fn contains(&self, message: &Message) -> bool {
+        !self.starts_after(message) && message.seq <= self.through
+    }
+}
+
+/// Builds the window after a squash. Pure: the same input always gives the same bytes.
 ///
-/// 边界与安全规则：
-/// 1. 仅折叠 `(effective_cut_seq, through_seq]` 区间，`seq > through_seq` 的消息原样保留；
-/// 2. 边界处严格校验 `ToolUse` / `ToolResult` `call_id` 配对，若被切断则自动前移边界至配对完整处；
-/// 3. 区间内 `is_pinned == true` 的消息、用户说过的每句话与最后一条 `Role::User` 输入必须保留；
-/// 4. 被折叠消息中的 `extracted_notes`（尤其 todo/active/blocked）完整汇入 `SystemSquash`。
+/// - Messages after `through_seq` stay as they are.
+/// - No edge of the squashed part separates a tool call from its result; an edge that would moves to the front.
+/// - Pinned messages, everything the user said and the last user message stay in the window.
+/// - The notes of the squashed messages move into the summary.
 pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     if !input.features.enable_rewind_squash {
         return SquashOutcome::SkippedDisabled;
     }
-
-    let Some(ref checkpoint_id) = input.tx_start_checkpoint_id else {
+    let Some(checkpoint_id) = input.tx_start_checkpoint_id.clone() else {
         return SquashOutcome::NoActiveTransaction;
     };
-
-    // 1. 只读探查保护铁律（SPEC 4.4(2) & 1.8 READONLY_TX_NO_AUTO_SQUASH）
-    // 1. Readonly protection: never auto-squash when no writes applied unless explicitly requested.
-    if !input.has_applied_file_writes && !input.explicit_squash_requested {
-        return SquashOutcome::Rejected(RejectionError::new(
-            RejectionCode::ReadonlyTxNoAutoSquash,
-            "no applied file writes since tx_start_checkpoint_id and squash_transaction is false; keeping hot cache intact",
-        ));
+    if let Some(error) = rejection(input) {
+        return SquashOutcome::Rejected(error);
+    }
+    if let Some(warning) = missing_rewind(&input.capabilities) {
+        return SquashOutcome::DegradeToHandoffOnly { warning: warning.to_string() };
     }
 
-    // 2. 批次级双层静默预检门禁（SPEC 4.4(3) & 1.8 PREFLIGHT_FAILED_NO_SQUASH）
-    // 2. Batch two-tier preflight gate when enable_silent_preflight is enabled.
-    let mut preflight_skipped_timeout = false;
-    if input.features.enable_silent_preflight {
-        match &input.preflight_status {
-            PreflightGateStatus::Failed { diagnostics } => {
-                return SquashOutcome::Rejected(
-                    RejectionError::new(
-                        RejectionCode::PreflightFailedNoSquash,
-                        "batch preflight reported syntax/type errors; disallowing Rewind-Squash so hot cache stays available",
-                    )
-                    .with_detail(serde_json::json!({ "diagnostics": diagnostics })),
-                );
-            }
-            PreflightGateStatus::SkippedTimeout => {
-                preflight_skipped_timeout = true;
-            }
-            PreflightGateStatus::Passed | PreflightGateStatus::NotRun => {}
-        }
-    } else if matches!(input.preflight_status, PreflightGateStatus::SkippedTimeout) {
-        preflight_skipped_timeout = true;
-    }
-
-    // 3. 三轨执行策略与退化保护（SPEC 4.4(4)）
-    // 3. Three-track execution & explicit degradation warning when rewind is unavailable.
-    if input.capabilities.squash_strategy == SquashStrategy::MicroWindowRebuild {
-        return SquashOutcome::DegradeToHandoffOnly {
-            warning: "agy-bridge does not support in-window Rewind-Squash; degrading to skeletal handoff compaction"
-                .to_string(),
-        };
-    }
-    if !input.capabilities.rewind_available {
-        return SquashOutcome::DegradeToHandoffOnly {
-            warning:
-                "backend rewind_available is false after self-check; degrading Rewind-Squash to handoff-only compaction"
-                    .to_string(),
-        };
-    }
-
-    let backend_checkpoint_ref = match input.capabilities.squash_strategy {
-        SquashStrategy::ResumeSessionAt => input.tx_start_native_ref.clone(),
-        SquashStrategy::NativeArrayRewind | SquashStrategy::MicroWindowRebuild => None,
-    };
-
-    let mut normalized_msgs = input.window_messages.clone();
-    normalized_msgs.iter_mut().for_each(normalize_message);
-
-    // 4. 先计算不割裂尾部 ToolUse/ToolResult 配对的后置边界，再计算前置边界，确保 SystemSquash 绝不插在配对中间
-    // 4. Compute pairing-safe suffix cut first, then prefix cut, so SystemSquash never splits ToolUse/ToolResult.
-    let suffix_cut_limit = compute_pairing_safe_suffix_cut(&normalized_msgs, input.through_seq);
-    let Some(effective_through_seq) = suffix_cut_limit.filter(|&seq| seq > 0) else {
+    let mut messages = input.window_messages.clone();
+    messages.iter_mut().for_each(normalize_message);
+    let Some(span) = SquashSpan::find(&messages, input.tx_start_through_seq, input.through_seq) else {
         return SquashOutcome::NoActiveTransaction;
     };
-    let cut_limit = compute_pairing_safe_prefix_cut(
-        &normalized_msgs,
-        input.tx_start_through_seq.min(effective_through_seq),
-        effective_through_seq,
-    );
-
-    let is_in_prefix = |m: &Message| -> bool {
-        match cut_limit {
-            Some(cut) => m.seq <= cut,
-            None => false,
-        }
-    };
-    let is_in_suffix = |m: &Message| -> bool {
-        match suffix_cut_limit {
-            Some(t) => m.seq > t,
-            None => true,
-        }
-    };
-    let is_in_interval = |m: &Message| -> bool { !is_in_prefix(m) && !is_in_suffix(m) };
-
-    // 5. 确定区间内必须保留的消息（Pin 永驻消息、用户说过的每句话、最后一条 Role::User、以及与保留消息配对的工具消息）
-    // 5. Preserve pinned messages, everything the user said, the last user-role message, and call_id pairing partners.
-    let mut keep_flags: Vec<bool> = normalized_msgs
-        .iter()
-        .map(|m| is_in_prefix(m) || is_in_suffix(m) || m.is_pinned || m.is_real_user_input())
-        .collect();
-
-    if let Some(last_user_idx) = normalized_msgs.iter().rposition(|m| is_in_interval(m) && m.role == Role::User) {
-        keep_flags[last_user_idx] = true;
-    }
-
-    // 闭环补全任何已保留消息的 ToolUse / ToolResult 配对伙伴，避免留下孤立 call_id
-    // Fixed-point closure on call_id so no kept ToolUse or ToolResult is ever orphaned.
-    loop {
-        let mut kept_uses: BTreeSet<String> = BTreeSet::new();
-        let mut kept_results: BTreeSet<String> = BTreeSet::new();
-        for (idx, m) in normalized_msgs.iter().enumerate() {
-            if !keep_flags[idx] {
-                continue;
-            }
-            for b in &m.blocks {
-                match b {
-                    Block::ToolUse { call_id, .. } => {
-                        kept_uses.insert(call_id.0.clone());
-                    }
-                    Block::ToolResult { call_id, .. } => {
-                        kept_results.insert(call_id.0.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let unmatched: BTreeSet<String> = kept_uses.symmetric_difference(&kept_results).cloned().collect();
-        if unmatched.is_empty() {
-            break;
-        }
-
-        let mut added = false;
-        for (idx, m) in normalized_msgs.iter().enumerate() {
-            if keep_flags[idx] || !is_in_interval(m) {
-                continue;
-            }
-            let carries_partner = m.blocks.iter().any(|b| match b {
-                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => unmatched.contains(&call_id.0),
-                _ => false,
-            });
-            if carries_partner {
-                keep_flags[idx] = true;
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-
-    // 6. 汇总被折叠消息的 extracted_notes（未闭合任务 todo/active/blocked 优先）汇入 SystemSquash
-    // 6. Collect extracted_notes from squashed interval messages (unresolved tasks first) into SystemSquash.
-    let mut squashed_notes: Vec<NoteTag> = Vec::new();
-    for (idx, m) in normalized_msgs.iter().enumerate() {
-        if is_in_interval(m) && !keep_flags[idx] {
-            for note in &m.extracted_notes {
-                squashed_notes.push(note.clone());
-            }
-        }
-    }
-    squashed_notes.sort_by(|a, b| {
-        note_priority(a)
-            .cmp(&note_priority(b))
-            .then_with(|| a.evidence_seq.cmp(&b.evidence_seq))
-            .then_with(|| a.kind.cmp(&b.kind))
-            .then_with(|| a.task_key.cmp(&b.task_key))
-            .then_with(|| a.status.cmp(&b.status))
-            .then_with(|| a.content.cmp(&b.content))
-    });
-    squashed_notes.dedup();
-
-    // 7. 确定性生成 system_squash 折叠文本（DESIGN 5.6 标准格式 + 笔记结晶）
-    // 7. Deterministically format system_squash summary.
-    let squash_seq = effective_through_seq.max(input.from_seq.min(effective_through_seq));
-    let summary =
-        format_system_squash_summary(input, effective_through_seq, preflight_skipped_timeout, &squashed_notes);
-    let system_squash_block = Block::SystemSquash { summary: summary.clone(), squashed_through_seq: squash_seq };
-
-    let command = BackendCommand::RewindTo {
-        checkpoint_id: checkpoint_id.clone(),
-        backend_checkpoint_ref,
-        system_squash: summary.clone(),
-    };
-
-    // 8. 组装最终消息流：[前缀] + [区间内保留消息] + [SystemSquash] + [后缀消息]
-    // 8. Assemble rewound message sequence, clearing stale canonical_bytes_ref on modified messages.
-    let mut rewound_messages: Vec<Message> = Vec::new();
-    let mut inserted_squash = false;
-
-    // 使用 Role::User 原位保留折叠块在 tx_start 之后，避免被 Anthropic/Responses 上提至顶层 system/instructions 打穿前缀缓存。
-    let synth_squash = Message {
-        id: MessageId(format!("squash_{}_{}", input.from_seq, squash_seq)),
-        seq: squash_seq,
+    let keep = messages_to_keep(&messages, &span);
+    let notes = notes_of_squashed(&messages, &keep);
+    let summary = format_system_squash_summary(input, span.through, &notes);
+    let system_squash_block = Block::SystemSquash { summary: summary.clone(), squashed_through_seq: span.through };
+    // A user message, not a system one: adapters lift system text to the top of the request, which would break
+    // the cached prefix.
+    let squash = Message {
+        id: MessageId(format!("squash_{}_{}", input.from_seq, span.through)),
+        seq: span.through,
         role: Role::User,
         blocks: vec![system_squash_block.clone()],
-        extracted_notes: squashed_notes,
+        extracted_notes: notes,
         skeletal_summary: summary.clone(),
         canonical_bytes_ref: None,
         source: Provenance::CoreSynthetic,
@@ -292,44 +146,121 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         complete: true,
         native_items: Vec::new(),
     };
+    let backend_checkpoint_ref = match input.capabilities.squash_strategy {
+        SquashStrategy::ResumeSessionAt => input.tx_start_native_ref.clone(),
+        SquashStrategy::NativeArrayRewind | SquashStrategy::MicroWindowRebuild => None,
+    };
+    SquashOutcome::Executed {
+        command: BackendCommand::RewindTo { checkpoint_id, backend_checkpoint_ref, system_squash: summary.clone() },
+        system_squash_block,
+        summary,
+        rewound_messages: rebuild_window(input, messages, &keep, &span, squash),
+        preflight_skipped_timeout: input.preflight_status == PreflightGateStatus::SkippedTimeout,
+    }
+}
 
-    for (idx, m) in normalized_msgs.into_iter().enumerate() {
-        if is_in_suffix(&m) && !inserted_squash {
-            rewound_messages.push(synth_squash.clone());
-            inserted_squash = true;
+fn rejection(input: &RewindSquashInput) -> Option<RejectionError> {
+    let diagnostics = match &input.preflight_status {
+        PreflightGateStatus::Failed { diagnostics } => Some(diagnostics),
+        _ => None,
+    };
+    let veto = squash_veto(
+        &input.features,
+        input.has_applied_file_writes,
+        input.explicit_squash_requested,
+        diagnostics.is_some(),
+    )?;
+    Some(match veto {
+        SquashVeto::ReadOnly => RejectionError::new(
+            RejectionCode::ReadonlyTxNoAutoSquash,
+            "no applied file writes since tx_start_checkpoint_id and squash_transaction is false; keeping hot cache intact",
+        ),
+        SquashVeto::PreflightFailed => RejectionError::new(
+            RejectionCode::PreflightFailedNoSquash,
+            "batch preflight reported syntax/type errors; disallowing Rewind-Squash so hot cache stays available",
+        )
+        .with_detail(serde_json::json!({ "diagnostics": diagnostics })),
+    })
+}
+
+fn missing_rewind(capabilities: &RequestCapabilities) -> Option<&'static str> {
+    if capabilities.squash_strategy == SquashStrategy::MicroWindowRebuild {
+        Some("agy-bridge does not support in-window Rewind-Squash; degrading to skeletal handoff compaction")
+    } else if !capabilities.rewind_available {
+        Some("backend rewind_available is false after self-check; degrading Rewind-Squash to handoff-only compaction")
+    } else {
+        None
+    }
+}
+
+fn messages_to_keep(messages: &[Message], span: &SquashSpan) -> Vec<bool> {
+    let mut keep: Vec<bool> =
+        messages.iter().map(|m| !span.contains(m) || m.is_pinned || m.is_real_user_input()).collect();
+    if let Some(last_user) = messages.iter().rposition(|m| span.contains(m) && m.role == Role::User) {
+        keep[last_user] = true;
+    }
+    keep_tool_partners(messages, &mut keep);
+    keep
+}
+
+/// The notes of the messages that go away: open work first, then by evidence number.
+fn notes_of_squashed(messages: &[Message], keep: &[bool]) -> Vec<NoteTag> {
+    let mut notes: Vec<NoteTag> = messages
+        .iter()
+        .zip(keep)
+        .filter(|(_, keep)| !**keep)
+        .flat_map(|(message, _)| message.extracted_notes.iter().cloned())
+        .collect();
+    let key = |n: &NoteTag| {
+        (
+            open_work_first(n.status.as_deref()),
+            n.evidence_seq,
+            n.kind.clone(),
+            n.task_key.clone(),
+            n.status.clone(),
+            n.content.clone(),
+        )
+    };
+    notes.sort_by_cached_key(key);
+    notes.dedup();
+    notes
+}
+
+/// Messages before the squashed part, the kept messages of that part, the summary, everything after it.
+fn rebuild_window(
+    input: &RewindSquashInput,
+    messages: Vec<Message>,
+    keep: &[bool],
+    span: &SquashSpan,
+    squash: Message,
+) -> Vec<Message> {
+    let strip_thinking = input.features.enable_rationale && input.capabilities.can_strip_thinking_in_window;
+    let mut window = Vec::with_capacity(messages.len() + 1);
+    let mut squash = Some(squash);
+    for (mut message, keep) in messages.into_iter().zip(keep) {
+        if message.seq > span.through {
+            window.extend(squash.take());
         }
-        if !keep_flags[idx] {
+        if !keep {
             continue;
         }
-        let mut msg = m;
-        // Never mutate frozen `is_in_prefix` messages (preserves prompt cache prefix stability);
-        // only strip historical thinking from kept messages inside the squashed interval.
-        if is_in_interval(&msg)
-            && input.features.enable_rationale
-            && input.capabilities.can_strip_thinking_in_window
-            && msg.complete
-        {
-            crate::note_parser::strip_thinking_from_message(&mut msg);
-            if msg.blocks.is_empty() {
+        if strip_thinking && message.complete && span.contains(&message) {
+            strip_thinking_from_message(&mut message);
+            if message.blocks.is_empty() {
                 continue;
             }
         }
-        rewound_messages.push(msg);
+        window.push(message);
     }
+    window.extend(squash);
 
-    if !inserted_squash {
-        rewound_messages.push(synth_squash);
-    }
-
-    // At compaction boundary (Rewind-Squash), fold expired unpinned images strictly outside the
-    // frozen `is_in_prefix` segment so prompt-cache prefix bytes stay intact while reclaimed
-    // interval/suffix messages still honor `image_ttl_turns`.
-    let folded_snapshot = fold_expired_images(&rewound_messages, input.features.image_ttl_turns);
-    for (msg, folded) in rewound_messages.iter_mut().zip(folded_snapshot) {
-        if !is_in_prefix(msg) {
-            *msg = folded;
+    // Old images can go now, because the cache behind the squashed part is lost anyway. The part before it keeps
+    // its bytes, so its cache stays valid.
+    let folded = fold_expired_images(&window, input.features.image_ttl_turns);
+    for (message, folded) in window.iter_mut().zip(folded) {
+        if !span.starts_after(message) {
+            *message = folded;
         }
     }
-
-    SquashOutcome::Executed { command, system_squash_block, summary, rewound_messages, preflight_skipped_timeout }
+    window
 }

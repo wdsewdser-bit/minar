@@ -433,11 +433,7 @@ where
                     || !self.features.enable_skeletal_handoff
                     || !self.tower_engine.as_ref().is_some_and(|t| t.config().auto_handoff_on_force));
             if !idle_squash_enabled {
-                SquashDecision::Skip {
-                    reason: SquashSkipReason::FeatureDisabled,
-                    keep_hot_cache: true,
-                    rejection: None,
-                }
+                SquashDecision::skip(SquashSkipReason::FeatureDisabled)
             } else {
                 evaluate_idle_squash_policy(&IdleSquashContext {
                     features: self.features.clone(),
@@ -453,7 +449,7 @@ where
                 })
             }
         } else {
-            SquashDecision::Skip { reason: SquashSkipReason::TurnNotSucceeded, keep_hot_cache: true, rejection: None }
+            SquashDecision::skip(SquashSkipReason::TurnNotSucceeded)
         };
 
         if let SquashDecision::Skip { rejection: Some(ref rej), .. } = squash_decision {

@@ -7,6 +7,7 @@ use harness_types::MessageId;
 
 use super::types::{HotFileEntry, LedgerNoteEntry, SkeletalTowerInput};
 use super::LineTokenTracker;
+use crate::note_text::{note_label, open_work_first};
 use crate::{count_token_chars, estimate_tokens, normalize_newlines, truncate_to_token_budget};
 
 pub(super) const TIER1_HEADER: &str = "[L3.1 核心账本与 Pin 永驻]";
@@ -184,8 +185,8 @@ pub(super) fn build_tier1(
         .filter(|(n, old)| legacy.is_some() || !*old || n.kind != "progress")
         .collect();
     notes.sort_by(|(a, _), (b, _)| {
-        note_task_priority(a)
-            .cmp(&note_task_priority(b))
+        open_work_first(a.status.as_deref())
+            .cmp(&open_work_first(b.status.as_deref()))
             .then_with(|| b.evidence_seq.cmp(&a.evidence_seq))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.content.cmp(&b.content))
@@ -346,7 +347,7 @@ fn push_budgeted_bridge_notes(
             continue;
         }
         let bridge = note.id.starts_with("bridge-ledger-") && note.task_key.is_some();
-        let current = bridge && !old && note_task_priority(note) == 0;
+        let current = bridge && !old && open_work_first(note.status.as_deref()) == 0;
         let protected = bridge && note.kind != "progress" && legacy_kept;
         let full = if old { format_note_line(note, true) } else { original };
         candidates.push((note, Candidate { full, compact: None, current, protected, legacy_kept, chosen: false }));
@@ -416,13 +417,6 @@ fn compact_bridge_progress(note: &LedgerNoteEntry) -> Option<String> {
     Some(format_note_line_with_content(note, false, &serde_json::to_string(entry).ok()?))
 }
 
-fn note_task_priority(n: &LedgerNoteEntry) -> u8 {
-    match n.status.as_deref() {
-        Some("todo" | "active" | "blocked") => 0,
-        _ => 1,
-    }
-}
-
 fn render_pinned_message(msg: &Message) -> Option<String> {
     let mut parts = Vec::new();
     for block in &msg.blocks {
@@ -462,14 +456,6 @@ fn render_pinned_message(msg: &Message) -> Option<String> {
     }
 }
 
-/// Model-facing label only; persisted note kinds and their parsers stay unchanged.
-pub fn note_display_kind(kind: &str) -> &str {
-    match kind {
-        "reasoning" => "rationale",
-        _ => kind,
-    }
-}
-
 fn has_standing_rules(content: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(content)
         .ok()
@@ -506,25 +492,10 @@ fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
 
 fn format_note_line_with_content(n: &LedgerNoteEntry, historical: bool, content: &str) -> String {
     let pin_prefix = if n.is_pinned { "📌 " } else { "" };
-    let task = n.task_key.as_deref().map(|t| format!(" task={}", normalize_newlines(t))).unwrap_or_default();
-    let status = (if historical { Some("historical") } else { n.status.as_deref() })
-        .map(|s| format!(" status={}", normalize_newlines(s)))
-        .unwrap_or_default();
-    let ev = n.evidence_seq.map(|e| format!(" evidence=#{}", e)).unwrap_or_default();
-    format!(
-        "- {}[note:{}{}{}{}] {}",
-        pin_prefix,
-        normalize_newlines(note_display_kind(&n.kind)),
-        task,
-        status,
-        ev,
-        content
-    )
+    let status = if historical { Some("historical") } else { n.status.as_deref() };
+    format!("- {pin_prefix}[{}] {content}", note_label(&n.kind, n.task_key.as_deref(), status, n.evidence_seq))
 }
 
 pub(super) fn format_extracted_note(n: &NoteTag) -> String {
-    let task = n.task_key.as_deref().map(|t| format!(" task={}", t)).unwrap_or_default();
-    let status = n.status.as_deref().map(|s| format!(" status={}", s)).unwrap_or_default();
-    let ev = n.evidence_seq.map(|e| format!(" evidence=#{}", e)).unwrap_or_default();
-    format!("[note:{}{}{}{}] {}", note_display_kind(&n.kind), task, status, ev, n.content)
+    format!("[{}] {}", note_label(&n.kind, n.task_key.as_deref(), n.status.as_deref(), n.evidence_seq), n.content)
 }

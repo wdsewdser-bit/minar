@@ -4,138 +4,68 @@ use std::collections::BTreeSet;
 
 use harness_types::message::{Block, Message};
 
-/// 计算不破坏 `ToolUse` / `ToolResult` 配对的后置截断 seq；返回 `None` 表示全部消息均归入后缀。
-/// Find largest `t <= initial_through_seq` such that no message in `<= t` pairs with `> t`.
-pub(super) fn compute_pairing_safe_suffix_cut(messages: &[Message], initial_through_seq: u64) -> Option<u64> {
-    let mut through = Some(initial_through_seq);
-    while let Some(t) = through {
-        let mut pre_uses: BTreeSet<String> = BTreeSet::new();
-        let mut pre_results: BTreeSet<String> = BTreeSet::new();
-        for m in messages.iter().filter(|m| m.seq <= t) {
-            for b in &m.blocks {
-                match b {
-                    Block::ToolUse { call_id, .. } => {
-                        pre_uses.insert(call_id.0.clone());
-                    }
-                    Block::ToolResult { call_id, .. } => {
-                        pre_results.insert(call_id.0.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut suffix_uses: BTreeSet<String> = BTreeSet::new();
-        let mut suffix_results: BTreeSet<String> = BTreeSet::new();
-        for m in messages.iter().filter(|m| m.seq > t) {
-            for b in &m.blocks {
-                match b {
-                    Block::ToolUse { call_id, .. } => {
-                        suffix_uses.insert(call_id.0.clone());
-                    }
-                    Block::ToolResult { call_id, .. } => {
-                        suffix_results.insert(call_id.0.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let split_ids: BTreeSet<String> =
-            pre_uses.intersection(&suffix_results).chain(pre_results.intersection(&suffix_uses)).cloned().collect();
-
-        if split_ids.is_empty() {
-            return Some(t);
-        }
-
-        let earliest_bad_seq = messages
-            .iter()
-            .filter(|m| m.seq <= t)
-            .filter(|m| {
-                m.blocks.iter().any(|b| match b {
-                    Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
-                        split_ids.contains(&call_id.0)
-                    }
-                    _ => false,
-                })
-            })
-            .map(|m| m.seq)
-            .min();
-
-        match earliest_bad_seq {
-            Some(0) | None => return None,
-            Some(seq) => through = Some(seq - 1),
-        }
-    }
-    None
+/// The tool calls and the tool results of some messages, by call id.
+struct ToolIds<'a> {
+    calls: BTreeSet<&'a str>,
+    results: BTreeSet<&'a str>,
 }
 
-/// 计算不破坏 `ToolUse` / `ToolResult` 配对的前置截断 seq；返回 `None` 表示前缀需为空（全部入折叠区间配对处理）。
-/// Find largest `cut <= initial_cut` such that no ToolUse/ToolResult in `<= cut` has its partner in `(cut, through_seq]`.
-pub(super) fn compute_pairing_safe_prefix_cut(messages: &[Message], initial_cut: u64, through_seq: u64) -> Option<u64> {
-    let mut cut = Some(initial_cut);
-    while let Some(c) = cut {
-        let mut prefix_uses: BTreeSet<String> = BTreeSet::new();
-        let mut prefix_results: BTreeSet<String> = BTreeSet::new();
-        for m in messages.iter().filter(|m| m.seq <= c) {
-            for b in &m.blocks {
-                match b {
-                    Block::ToolUse { call_id, .. } => {
-                        prefix_uses.insert(call_id.0.clone());
-                    }
-                    Block::ToolResult { call_id, .. } => {
-                        prefix_results.insert(call_id.0.clone());
-                    }
-                    _ => {}
-                }
-            }
+impl<'a> ToolIds<'a> {
+    fn of(messages: impl Iterator<Item = &'a Message>) -> Self {
+        let mut ids = Self { calls: BTreeSet::new(), results: BTreeSet::new() };
+        for block in messages.flat_map(|m| &m.blocks) {
+            match block {
+                Block::ToolUse { call_id, .. } => ids.calls.insert(&call_id.0),
+                Block::ToolResult { call_id, .. } => ids.results.insert(&call_id.0),
+                _ => continue,
+            };
         }
+        ids
+    }
+}
 
-        let mut interval_uses: BTreeSet<String> = BTreeSet::new();
-        let mut interval_results: BTreeSet<String> = BTreeSet::new();
-        for m in messages.iter().filter(|m| m.seq > c && m.seq <= through_seq) {
-            for b in &m.blocks {
-                match b {
-                    Block::ToolUse { call_id, .. } => {
-                        interval_uses.insert(call_id.0.clone());
-                    }
-                    Block::ToolResult { call_id, .. } => {
-                        interval_results.insert(call_id.0.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
+fn has_call_id(message: &Message, ids: &BTreeSet<&str>) -> bool {
+    message.blocks.iter().any(|block| match block {
+        Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => ids.contains(call_id.0.as_str()),
+        _ => false,
+    })
+}
 
-        // 若前缀中的 ToolUse 在折叠区间有 ToolResult（或反之），则前缀边界割裂了工具配对
-        let split_ids: BTreeSet<String> = prefix_uses
-            .intersection(&interval_results)
-            .chain(prefix_results.intersection(&interval_uses))
-            .cloned()
+/// The last cut at or before `from` with no tool call on one side and its result on the other. Messages after
+/// `through_seq` do not count. `None`: even the first message belongs to such a pair.
+pub(super) fn pairing_safe_cut(messages: &[Message], from: u64, through_seq: u64) -> Option<u64> {
+    let mut cut = from;
+    loop {
+        let before = ToolIds::of(messages.iter().filter(|m| m.seq <= cut));
+        let after = ToolIds::of(messages.iter().filter(|m| m.seq > cut && m.seq <= through_seq));
+        let split: BTreeSet<&str> = before
+            .calls
+            .intersection(&after.results)
+            .chain(before.results.intersection(&after.calls))
+            .copied()
             .collect();
-
-        if split_ids.is_empty() {
-            return Some(c);
-        }
-
-        let earliest_bad_seq = messages
-            .iter()
-            .filter(|m| m.seq <= c)
-            .filter(|m| {
-                m.blocks.iter().any(|b| match b {
-                    Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
-                        split_ids.contains(&call_id.0)
-                    }
-                    _ => false,
-                })
-            })
-            .map(|m| m.seq)
-            .min();
-
-        match earliest_bad_seq {
-            Some(0) | None => return None,
-            Some(seq) => cut = Some(seq - 1),
+        match messages.iter().filter(|m| m.seq <= cut && has_call_id(m, &split)).map(|m| m.seq).min() {
+            None => return Some(cut),
+            Some(0) => return None,
+            Some(first_split) => cut = first_split - 1,
         }
     }
-    None
+}
+
+/// Keeps the partner of every tool call or result that is already kept.
+pub(super) fn keep_tool_partners(messages: &[Message], keep: &mut [bool]) {
+    loop {
+        let kept = ToolIds::of(messages.iter().zip(keep.iter()).filter(|(_, keep)| **keep).map(|(m, _)| m));
+        let unmatched: BTreeSet<&str> = kept.calls.symmetric_difference(&kept.results).copied().collect();
+        let mut found = false;
+        for (message, keep) in messages.iter().zip(keep.iter_mut()) {
+            if !*keep && has_call_id(message, &unmatched) {
+                *keep = true;
+                found = true;
+            }
+        }
+        if !found {
+            return;
+        }
+    }
 }

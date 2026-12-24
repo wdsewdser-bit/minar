@@ -1,19 +1,14 @@
 //! Replaces images that are too old to stay in the window by their description.
 
-use harness_types::message::{Block, Message, Role};
+use harness_types::message::{BlobRef, Block, Message, Role};
 
 use crate::normalize_message;
 
-/// 默认图片活跃窗口保留轮数（DESIGN 5.x：保留 3 轮后自动折叠）。
-/// Default active-window retention turns for images before TTL folding.
+/// User turns an image stays in the window.
 pub const DEFAULT_IMAGE_TTL_TURNS: u64 = 3;
 
-/// 图片 TTL 折叠（纯函数）：截图在活跃窗口保留 `image_ttl_turns`（默认 3）轮后，
-/// 自动替换为 `[图片附件 #rev_short: 已在第 #seq 轮识别 -> 摘要]`；
-/// `is_pinned == true` 的消息永不折叠图片，且折叠后同步清理失效的 `canonical_bytes_ref`。
-///
-/// Pure image TTL folding: images aged >= `image_ttl_turns` user turns on non-pinned messages
-/// are replaced with `[图片附件 #rev_short: 已在第 #seq 轮识别 -> summary]` and clear `canonical_bytes_ref`.
+/// Replaces every image that is at least `image_ttl_turns` user turns old by a line of text. Pinned messages keep
+/// their images. A changed message loses `canonical_bytes_ref`, because it no longer matches those bytes.
 pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Message> {
     if messages.is_empty() {
         return Vec::new();
@@ -52,21 +47,16 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
                 .map(|b| match b {
                     Block::Image { blob, alt_text } => {
                         folded_any = true;
-                        let summary =
-                            alt_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("已归档图像");
-                        Block::Text {
-                            text: format!("[图片附件 #{}: 已在第 #{} 轮识别 -> {}]", blob.rev_short, msg.seq, summary),
-                        }
+                        Block::Text { text: folded_image_text(&blob, alt_text.as_deref(), msg.seq) }
                     }
-                    Block::ToolResult { call_id, content, is_error, artifact_ref, images } if !images.is_empty() => {
+                    Block::ToolResult { call_id, mut content, is_error, artifact_ref, images }
+                        if !images.is_empty() =>
+                    {
                         folded_any = true;
-                        Block::ToolResult {
-                            call_id,
-                            content: crate::tool_images::folded(content, images),
-                            is_error,
-                            artifact_ref,
-                            images: Vec::new(),
+                        for image in images {
+                            content.push_str(&format!("\n[截图已归档] {}", image.placeholder()));
                         }
+                        Block::ToolResult { call_id, content, is_error, artifact_ref, images: Vec::new() }
                     }
                     other => other,
                 })
@@ -77,4 +67,10 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
             cloned
         })
         .collect()
+}
+
+/// What stays of an image that left the window.
+pub(super) fn folded_image_text(blob: &BlobRef, alt_text: Option<&str>, seq: u64) -> String {
+    let summary = alt_text.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("已归档图像");
+    format!("[图片附件 #{}: 已在第 #{} 轮识别 -> {}]", blob.rev_short, seq, summary)
 }

@@ -10,8 +10,10 @@ use self::tier2::build_tier2;
 use self::tier3::{build_tier3, skeletonize_message, RenderedTier3Msg, TIER3_HEADER};
 use crate::{count_token_chars, estimate_tokens};
 
+pub use crate::note_text::note_display_kind;
+
 pub use self::image_fold::{fold_expired_images, DEFAULT_IMAGE_TTL_TURNS};
-pub use self::tier1::{note_display_kind, STANDING_LABEL};
+pub use self::tier1::STANDING_LABEL;
 pub use self::tier2::compress_messages_to_chapter_card;
 pub use self::tier3::{dehydrate_long_code_blocks, has_skeleton};
 pub use self::types::{

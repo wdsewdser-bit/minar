@@ -13,10 +13,10 @@
 
 mod handoff_policy;
 pub mod note_parser;
+mod note_text;
 pub mod rewind_squash;
 pub mod sandwich;
 pub mod skeletal_tower;
-mod tool_images;
 pub mod ultra_review;
 
 use harness_types::message::{Block, Message};
@@ -27,9 +27,9 @@ pub use handoff_policy::{
 };
 pub use note_parser::{extract_notes, extract_notes_with_seqs, strip_historical_thinking, NoteExtractionResult};
 pub use rewind_squash::{
-    assemble_rewind_squash, should_mark_tx_start, PreflightGateStatus, RewindSquashInput, SquashOutcome,
-    SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES,
-    SQUASH_SUMMARY_MAX_CHARS,
+    assemble_rewind_squash, should_mark_tx_start, squash_veto, PreflightGateStatus, RewindSquashInput, SquashOutcome,
+    SquashVeto, SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS,
+    SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 pub use sandwich::{
     apply_bridge_tool_surface, assemble_sandwich, assemble_sandwich_with_prefix_and_patch, AssembledContext,
