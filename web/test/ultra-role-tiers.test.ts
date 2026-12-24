@@ -41,7 +41,7 @@ const render = (roles: UltraDefaultTiers) =>
     }),
   ).replace(/<!--.*?-->/gs, "");
 
-test("settings: each Ultra dropdown resolves its own tier's model and default thinking, beside the four bindings", () => {
+test("settings: each Ultra picker shows its own tier with that tier's model and default thinking", () => {
   const html = render(defaults);
   const marker = 'aria-label="Ultra 角色默认档位"';
   assert.ok(html.indexOf('data-tier="xhigh"') >= 0 && html.indexOf(marker) > html.indexOf('data-tier="xhigh"'));
@@ -53,8 +53,7 @@ test("settings: each Ultra dropdown resolves its own tier's model and default th
     assert.ok(
       row.includes(`demo/model-${tier} · 默认思考：${{ high: "高", med: "低", low: "关闭", xhigh: "最高" }[tier]}`),
     );
-    assert.match(row, /aria-haspopup="listbox"/);
-    assert.match(row, new RegExp('aria-selected="true"[^>]*data-value="' + tier + '"'));
+    assert.match(row, new RegExp(`aria-haspopup="listbox".*? class="select-v truncate">[^<]*\\(${tier}\\)<`));
   }
 });
 

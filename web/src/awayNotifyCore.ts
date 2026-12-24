@@ -1,7 +1,7 @@
 import { wasInterrupted } from "./state/selectors.ts";
 import type { DurableEvent } from "./types.ts";
 
-export type AwayEventKind = "completed" | "failed" | "permission";
+export type AwayEventKind = "completed" | "failed" | "permission" | "quota";
 
 export type NotifyPermissionState = NotificationPermission | "unsupported";
 
@@ -33,6 +33,7 @@ function truncateText(text: string, maxLen: number): string {
  * - 回合完成（run.finished 且非 cancelled）
  * - 回合出错/中断（run.finished 且 status 为 failed/uncertain/error，或被服务重启、会话异常退出打断）
  * - 需要用户确认权限（permission.requested）
+ * - 订阅额度快用完（provider.warning 且 code 为 QUOTA_HIGH）
  */
 export function classifyAwayEvent(
   event: DurableEvent,
@@ -67,6 +68,10 @@ export function classifyAwayEvent(
       sessionId,
       body: `需要确认权限：${truncateText(action, 48)}`,
     };
+  }
+
+  if (event.type === "provider.warning" && event.data?.code === "QUOTA_HIGH") {
+    return { kind: "quota", sessionId, body: truncateText(String(event.data.message ?? "订阅额度快用完了"), 80) };
   }
 
   return null;

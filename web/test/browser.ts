@@ -11,8 +11,10 @@ import { createServer } from "./viteServer.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const FIXTURE = "browser-fixture";
+/** Only a browser that hangs may run into this: a busy machine needs seconds for a single step. */
+const STEP_MS = 30_000;
 const fixturePage = (entry: string) =>
-  `<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="${entry}"></script>`;
+  `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><div id="root"></div><script type="module" src="${entry}"></script>`;
 
 async function browserPath() {
   if (process.env.HARNESS_REPLAY_BROWSER) {
@@ -43,8 +45,8 @@ async function browserPath() {
       return path;
 }
 
-export async function until<T>(probe: () => Promise<T>, label: string): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 8000;
+export async function until<T>(probe: () => Promise<T>, label: string, timeoutMs = STEP_MS): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
   do {
     const value = await probe();
     if (value) return value;
@@ -53,11 +55,39 @@ export async function until<T>(probe: () => Promise<T>, label: string): Promise<
   throw new Error("Timed out: " + label);
 }
 
+const VIRTUAL_KEYS = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Escape: 27,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+};
+
+/** Key events that go through the browser's own text editing, unlike a scripted `input.value = …`. */
+export interface Keyboard {
+  type(text: string): Promise<void>;
+  press(key: keyof typeof VIRTUAL_KEYS, options?: { shift?: boolean }): Promise<void>;
+}
+
+export interface Tab {
+  /** Loads the page again, with nothing left from before. */
+  reload(): Promise<void>;
+  /** Sizes the page. Below 500 px it also behaves like a phone. */
+  resize(width: number, height: number): Promise<void>;
+  /** A PNG of what the page shows now. */
+  screenshot(): Promise<Buffer>;
+}
+
 /** Runs `run` in an isolated headless browser. `source` is a page of the web root, or a .tsx module that gets a bare page with #root. */
 export async function inBrowser(
-  t: TestContext,
+  t: Pick<TestContext, "after" | "skip">,
   source: string,
-  run: (evaluate: (expression: string) => Promise<any>) => Promise<void>,
+  run: (evaluate: (expression: string) => Promise<any>, keyboard: Keyboard, tab: Tab) => Promise<void>,
 ) {
   const exe = await browserPath();
   if (!exe) {
@@ -65,17 +95,19 @@ export async function inBrowser(
     return;
   }
   const profile = await mkdtemp(join(tmpdir(), "harness-web-browser-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 5 }));
+  // The last processes of the browser can hold their lock files for some seconds after it closed.
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
   const server = await createServer({
     root,
     configFile: false,
+    define: { __HARNESS_WEB_COMMIT__: '"dev"' },
     plugins: [
       solid(),
       {
         name: "browser-fixture",
         configureServer(vite) {
           vite.middlewares.use((req, res, next) => {
-            if (req.url !== "/" + FIXTURE) return next();
+            if (req.url?.split("?")[0] !== "/" + FIXTURE) return next();
             res.setHeader("Content-Type", "text/html; charset=utf-8");
             res.end(fixturePage("/" + source));
           });
@@ -94,7 +126,7 @@ export async function inBrowser(
       const timer = setTimeout(() => {
         cleanup();
         reject(new Error("DevTools timed out: " + method));
-      }, 7000);
+      }, STEP_MS);
       const cleanup = () => {
         clearTimeout(timer);
         socket.removeEventListener("message", response);
@@ -151,9 +183,9 @@ export async function inBrowser(
       }
       return (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split(/\r?\n/)[0];
     }, "browser debugging port");
-    const targets = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: AbortSignal.timeout(5000) }).then(
-      (r) => r.json(),
-    );
+    const targets = await fetch("http://127.0.0.1:" + port + "/json/list", {
+      signal: AbortSignal.timeout(STEP_MS),
+    }).then((r) => r.json());
     const target = targets.find((p: { type: string; url: string }) => p.type === "page" && p.url === "about:blank");
     assert.ok(target?.webSocketDebuggerUrl, "isolated browser tab");
     const socket = (ws = new WebSocket(target.webSocketDebuggerUrl));
@@ -163,19 +195,57 @@ export async function inBrowser(
     });
     await Promise.race([
       connection,
-      delay(6000, undefined, { ref: false }).then(() => {
+      delay(STEP_MS, undefined, { ref: false }).then(() => {
         throw new Error("DevTools connection timed out");
       }),
     ]);
-    const navigation = await command("Page.navigate", { url });
-    assert.equal(navigation.errorText, undefined);
     await command("Page.bringToFront");
     const evaluate = async (expression: string) => {
       const result = await command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
       if (result.exceptionDetails) throw new Error(result.result.description ?? result.exceptionDetails.text);
       return result.result.value;
     };
-    await run(evaluate);
+    const key = async (event: object) => {
+      await command("Input.dispatchKeyEvent", { type: "keyDown", ...event });
+      await command("Input.dispatchKeyEvent", { type: "keyUp", ...event, text: undefined });
+    };
+    let visit = 0;
+    const load = async () => {
+      await command("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "all" });
+      const navigation = await command("Page.navigate", { url: `${url}?visit=${++visit}` });
+      assert.equal(navigation.errorText, undefined);
+      // The first page load compiles the fixture and all its imports, which takes long when other test files run too.
+      await until(
+        () =>
+          evaluate(`location.search === "?visit=${visit}" && document.readyState === "complete"`).catch(() => false),
+        "page load",
+        40_000,
+      );
+    };
+    await load();
+    const keyboard: Keyboard = {
+      type: async (text) => {
+        for (const char of text) await key({ key: char, text: char });
+      },
+      press: (name, { shift = false } = {}) =>
+        key({
+          key: name,
+          code: name,
+          windowsVirtualKeyCode: VIRTUAL_KEYS[name],
+          modifiers: shift ? 8 : 0,
+          ...(name === "Enter" ? { text: "\r" } : {}),
+        }),
+    };
+    const tab: Tab = {
+      reload: load,
+      resize: async (width, height) => {
+        const mobile = width < 500;
+        await command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
+        await command("Emulation.setTouchEmulationEnabled", { enabled: mobile });
+      },
+      screenshot: async () => Buffer.from((await command("Page.captureScreenshot", { format: "png" })).data, "base64"),
+    };
+    await run(evaluate, keyboard, tab);
   } finally {
     if (ws?.readyState === WebSocket.OPEN) await command("Browser.close").catch(() => undefined);
     try {

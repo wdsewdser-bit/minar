@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import type { createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
+import { LoadError } from "../components/LoadError.tsx";
 import { ModelChoice, thinkingLabel } from "../ModelChoice.tsx";
 import { ModelPoolDropdown } from "../ModelPool.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
@@ -114,12 +115,7 @@ export function ModelsSection(props: ModelsSectionProps) {
           </p>
         </Show>
         <Show when={props.scope === "project" && props.projectTierStatus === "error"}>
-          <p class="inline-alert">
-            无法读取项目档位。
-            <button type="button" class="btn-link" onClick={props.onRetryProjectTiers}>
-              重试
-            </button>
-          </p>
+          <LoadError message="无法读取项目档位。" onRetry={props.onRetryProjectTiers} />
         </Show>
 
         <div class="tier-grid sv2-tier-grid">

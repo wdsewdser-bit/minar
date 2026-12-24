@@ -254,18 +254,6 @@ export interface LiveBlockDelta {
   updated_at_ms?: number;
 }
 
-export interface StreamDelta {
-  reasoning?: string;
-  session_id: string;
-  message_id: string;
-  rev: string;
-  delta?: string;
-  text?: string;
-  role?: string;
-  thinking_tokens?: number;
-  updated_at_ms?: number;
-}
-
 export interface DurableEvent {
   event_id: string;
   stream_id: string;

@@ -73,7 +73,7 @@ export function PresetsSection(props: {
           <span class="muted">需要微调单项开关、换窗阈值、图片留存或缓存保活？</span>
           <button type="button" class="btn-link" onClick={props.onOpenAdvanced}>
             <span>前往「功能与上下文」</span>
-            <Icon name="right" size={14} />
+            <Icon name="chevron" size={14} />
           </button>
         </div>
       </section>

@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs } from "./ChatImagePreview.tsx";
+import { LoadError } from "./components/LoadError.tsx";
 import { LedgerTasks } from "./Ledger.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
 import { Markdown } from "./Markdown.tsx";
@@ -291,18 +292,11 @@ export function SubagentListStatus(props: {
       </Show>
       <Show when={props.error}>
         {(error) => (
-          <p class="inline-note" role="alert">
-            列表加载失败：{error()}
-            {props.hasItems ? "。下面只显示本地已知的子代理。" : ""}{" "}
-            <button
-              type="button"
-              class="btn-secondary btn-sm"
-              disabled={props.loading || !props.onRetry}
-              onClick={() => props.onRetry?.()}
-            >
-              重试
-            </button>
-          </p>
+          <LoadError
+            message={`列表加载失败：${error()}${props.hasItems ? "。下面只显示本地已知的子代理。" : ""}`}
+            busy={props.loading || !props.onRetry}
+            onRetry={() => props.onRetry?.()}
+          />
         )}
       </Show>
     </>

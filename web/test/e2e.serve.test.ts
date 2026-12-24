@@ -277,7 +277,8 @@ function createAuthWebSocketImpl(origin: string, cookie: string, onInstance?: (w
 }
 
 async function waitForServerReady(child: ChildProcess, port: number, stderrBuf: string[]): Promise<void> {
-  const deadline = Date.now() + 10_000;
+  // A start takes about a second, and far longer while a build keeps every core busy.
+  const deadline = Date.now() + 40_000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
       throw new Error(`harness serve exited early with code ${child.exitCode}: ${stderrBuf.join("")}`);

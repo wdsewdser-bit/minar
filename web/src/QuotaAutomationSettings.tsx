@@ -1,4 +1,5 @@
 import { onMount, Show } from "solid-js";
+import { DraftPending } from "./components/LoadError.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
 import { Toggle } from "./ui.tsx";
 
@@ -57,14 +58,7 @@ export function QuotaAutomationSettings(props: {
   return (
     <section>
       <h3 class="group-h">额度收尾与自动唤醒</h3>
-      <Show
-        when={config()}
-        fallback={
-          <Show when={!error()}>
-            <p class="muted">正在读取服务端设置…</p>
-          </Show>
-        }
-      >
+      <Show when={config()} fallback={<DraftPending state={s} />}>
         {(draft) => (
           <div class="settings-group">
             <div class="row">
@@ -125,13 +119,13 @@ export function QuotaAutomationSettings(props: {
                 {busy() ? "保存中…" : "保存额度设置"}
               </button>
             </div>
+            <Show when={error()}>
+              <p class="inline-alert" role="alert">
+                {error()}
+              </p>
+            </Show>
           </div>
         )}
-      </Show>
-      <Show when={error()}>
-        <p class="inline-alert" role="alert">
-          {error()}
-        </p>
       </Show>
     </section>
   );

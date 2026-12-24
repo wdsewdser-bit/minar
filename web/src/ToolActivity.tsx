@@ -5,7 +5,6 @@ import { ChatImageThumbs, chatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { formatElapsed } from "./runStatusCore.ts";
 import { formatDurationMs, subagentEventState } from "./subagentCore.ts";
-import { ToolImages } from "./ToolImages.tsx";
 import { formatToolDisplay, formatToolOutput, toolDisplayName, toolVerb } from "./toolOutputCore";
 import { prefetchReasonLabel } from "./turnCore.ts";
 import type { DurableEvent, SubagentItem } from "./types.ts";
@@ -673,7 +672,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
                   </div>
                 </Show>
                 <Show when={!chatImagePreviewOn()}>
-                  <ToolImages images={tool().images} />
+                  <ChatImageThumbs name={chatName} images={tool().images} grid />
                 </Show>
                 <Show when={tool().output_truncated}>
                   <p class="muted">显示摘要，完整输出保存在工具记录中</p>

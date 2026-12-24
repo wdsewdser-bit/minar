@@ -143,25 +143,47 @@ export async function readOlderTimeline(
   }
 }
 
+type ContentChunk = { text: string; next_offset: number | null };
+
+/** Reads a long text part by part. An offset that does not advance would repeat the same request forever. */
+async function readChunks(read: (offset: number) => Promise<ContentChunk>): Promise<string> {
+  let offset = 0;
+  let text = "";
+  for (;;) {
+    const chunk = await read(offset);
+    text += chunk.text;
+    if (chunk.next_offset === null) return text;
+    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset)
+      throw new Error("Invalid content offset");
+    offset = chunk.next_offset;
+  }
+}
+
 export async function readToolContent(
   client: Pick<HarnessRpcClient, "call">,
   sessionId: string,
   seq: string,
 ): Promise<Record<string, unknown>> {
-  let offset = 0;
-  let text = "";
-  for (;;) {
-    const chunk = await client.call<{ text: string; next_offset: number | null }>("tool.content", {
+  return JSON.parse(await readChunks((offset) => client.call("tool.content", { session_id: sessionId, seq, offset })));
+}
+
+export type MessageField = "text" | "reasoning";
+
+export function readMessageContent(
+  client: Pick<HarnessRpcClient, "call">,
+  sessionId: string,
+  messageId: string,
+  field: MessageField,
+): Promise<string> {
+  return readChunks((offset) =>
+    client.call("message.content", {
       session_id: sessionId,
-      seq,
+      message_id: messageId,
       offset,
-    });
-    text += chunk.text;
-    if (chunk.next_offset === null) return JSON.parse(text);
-    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset)
-      throw new Error("Invalid tool content offset");
-    offset = chunk.next_offset;
-  }
+      // Servers without the field only know the text.
+      ...(field === "reasoning" ? { field } : {}),
+    }),
+  );
 }
 
 /** Read a session newest-first: the latest window arrives first, older windows are prepended afterwards. */

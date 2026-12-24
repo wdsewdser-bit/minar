@@ -150,6 +150,8 @@ export interface DiffFileSummary {
   rev?: string;
   status?: "modified" | "added" | "deleted";
   lines: DiffLine[];
+  /** Lines of the last diff that are not in `lines`. */
+  hiddenLines: number;
 }
 
 export interface CommandPaletteItem {

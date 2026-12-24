@@ -19,6 +19,8 @@ interface ModalOptions {
   root: () => HTMLElement | undefined;
   close: () => void;
   busy?: () => boolean;
+  /** Undoes one step inside the layer; Escape closes the layer only when this returns false. */
+  back?: () => boolean;
   initial?: string;
 }
 interface Entry extends ModalOptions {
@@ -73,7 +75,7 @@ function onKey(event: KeyboardEvent) {
     event.preventDefault();
     event.stopImmediatePropagation();
     // Holding Esc must not dismiss successive layers.
-    if (!event.repeat && !entry.busy?.()) entry.close();
+    if (!event.repeat && !entry.busy?.() && !entry.back?.()) entry.close();
   } else if (event.key === "Tab") {
     const root = entry.root();
     if (!root || isOwnedPopoverTarget(document.activeElement, root)) return;

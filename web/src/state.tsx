@@ -1,7 +1,8 @@
 import { batch, createComputed, createMemo, createSignal } from "solid-js";
-import { $RAW, createStore, unwrap } from "solid-js/store";
-import { compareDecimal, createEmptySession, createInitialState, reduceState, type StateAction } from "./stateCore.ts";
-import type { AppState, SessionLiveBlock, SessionView } from "./types.ts";
+import { $RAW, createStore, produce, unwrap } from "solid-js/store";
+import { nextLiveBlock } from "./state/liveBlocks.ts";
+import { createInitialState, reduceState, type StateAction } from "./stateCore.ts";
+import type { AppState, SessionView } from "./types.ts";
 
 export * from "./stateCore.ts";
 
@@ -57,8 +58,6 @@ const SESSION_KEYS: ReadonlyArray<keyof SessionView> = [
   "explicit_model",
   "thinkingByModel",
   "historyBeforeSeq",
-  "seenGseqs",
-  "seenEventIds",
   "foldedMessageIds",
   "liveBlocks",
   "messages",
@@ -98,116 +97,42 @@ export function createAppStore(initial?: AppState) {
     } else {
       setStore("sessions", sid, "events", next.events);
     }
+    // The dedupe tables hold thousands of keys and nothing on the page reads them. Replace them: merged with the old
+    // table, a baseline of a restored database would still know its reused numbers and drop new events.
+    if (prev.seenGseqs !== next.seenGseqs || prev.seenEventIds !== next.seenEventIds) {
+      setStore(
+        "sessions",
+        sid,
+        produce((session: SessionView) => {
+          session.seenGseqs = next.seenGseqs;
+          session.seenEventIds = next.seenEventIds;
+        }),
+      );
+    }
     // The typed overloads cannot express a path of computed keys.
     const setPath = setStore as (...path: unknown[]) => void;
     for (const key of SESSION_KEYS) {
       const before = prev[key],
         after = next[key];
       if (before === after) continue;
-      // setStore 对对象只合并、不删旧键，先清掉新值里没有的键。去重表有上万个键，多留无害，不逐个比对。
-      // setStore merges objects and never drops keys, so remove the ones the new value lost. The dedupe tables are huge and safe to over-keep.
-      if (key !== "seenGseqs" && key !== "seenEventIds" && isKeyed(before) && isKeyed(after)) {
+      // setStore merges objects and never drops keys, so remove the ones the new value lost.
+      if (isKeyed(before) && isKeyed(after)) {
         for (const old of Object.keys(before)) if (!(old in after)) setPath("sessions", sid, key, old, undefined);
       }
       setPath("sessions", sid, key, after);
     }
   };
 
-  const finalizedIdsCache = new WeakMap<readonly { message_id: string; finalized: boolean }[], Set<string>>();
-  const isFinalizedMessage = (
-    messages: readonly { message_id: string; finalized: boolean }[],
-    messageId: string,
-  ): boolean => {
-    let ids = finalizedIdsCache.get(messages);
-    if (!ids) {
-      ids = new Set<string>();
-      for (let i = 0; i < messages.length; i++) {
-        if (messages[i].finalized) ids.add(messages[i].message_id);
-      }
-      finalizedIdsCache.set(messages, ids);
-    }
-    return ids.has(messageId);
-  };
-
   const dispatch = (action: StateAction) => {
-    // Fast-path streaming updates: update ONLY the active live block path.
-    if (action.type === "stream.delta") {
-      const d = action.delta;
-      const raw = unwrap(store);
-      const existing = raw.sessions[d.session_id];
-      if (!existing) {
-        const created = createEmptySession(d.session_id);
-        const text = typeof d.text === "string" ? d.text : (d.delta ?? "");
-        const hasContent = text.length > 0 || (d.reasoning ?? "").length > 0;
-        const block: SessionLiveBlock = {
-          session_id: d.session_id,
-          message_id: d.message_id,
-          rev: d.rev,
-          text,
-          reasoning: d.reasoning,
-          role: d.role ?? "assistant",
-          lastEventSeq: hasContent ? created.lastSeq : undefined,
-        };
-        created.liveBlocks[d.message_id] = block;
-        setStore("sessions", d.session_id, created);
-        return;
-      }
-      if (isFinalizedMessage(existing.messages, d.message_id)) return;
-      const prev = existing.liveBlocks[d.message_id];
-      if (prev && compareDecimal(d.rev, prev.rev) < 0) return;
-      const nextText = typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
-      const nextReasoning = d.reasoning ?? prev?.reasoning;
-      const changed =
-        !prev ||
-        compareDecimal(d.rev, prev.rev) > 0 ||
-        prev.text !== nextText ||
-        (d.reasoning !== undefined && d.reasoning !== prev.reasoning);
-      const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0;
-      const updated: SessionLiveBlock = {
-        session_id: d.session_id,
-        message_id: d.message_id,
-        rev: d.rev,
-        text: nextText,
-        reasoning: nextReasoning,
-        role: d.role ?? prev?.role ?? "assistant",
-        lastEventSeq: changed && hasContent ? existing.lastSeq : prev?.lastEventSeq,
-      };
-      setStore("sessions", d.session_id, "liveBlocks", d.message_id, updated);
-      return;
-    }
-
+    // Streaming output touches only the block it belongs to, so nothing else on the page runs again.
     if (action.type === "stream.snapshot") {
-      const b = action.block;
-      const raw = unwrap(store);
-      const existing = raw.sessions[b.session_id];
-      if (!existing) {
-        const created = createEmptySession(b.session_id);
-        const hasContent = b.text.length > 0 || (b.reasoning ?? "").length > 0;
-        created.liveBlocks[b.message_id] = {
-          ...b,
-          role: b.role ?? "assistant",
-          lastEventSeq: hasContent ? created.lastSeq : undefined,
-        };
-        setStore("sessions", b.session_id, created);
+      const { block } = action;
+      const session = unwrap(store).sessions[block.session_id];
+      if (session) {
+        const next = nextLiveBlock(session, block);
+        if (next) setStore("sessions", block.session_id, "liveBlocks", block.message_id, next);
         return;
       }
-      if (isFinalizedMessage(existing.messages, b.message_id)) return;
-      const prev = existing.liveBlocks[b.message_id];
-      if (prev && compareDecimal(b.rev, prev.rev) < 0) return;
-      const nextReasoning = b.reasoning ?? prev?.reasoning;
-      const changed =
-        !prev ||
-        compareDecimal(b.rev, prev.rev) > 0 ||
-        b.text !== prev.text ||
-        (b.reasoning !== undefined && b.reasoning !== prev.reasoning);
-      const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0;
-      setStore("sessions", b.session_id, "liveBlocks", b.message_id, {
-        ...prev,
-        ...b,
-        role: b.role ?? prev?.role ?? "assistant",
-        lastEventSeq: changed && hasContent ? existing.lastSeq : prev?.lastEventSeq,
-      });
-      return;
     }
 
     // General path: run pure reducer on unwrapped snapshot and apply only changed paths inside batch().

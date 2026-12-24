@@ -1,4 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
+import { LoadError } from "./components/LoadError.tsx";
+import { NumberField } from "./components/NumberField.tsx";
 import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
@@ -36,17 +38,13 @@ export function DecisionSection(props: {
       setKeyBusy("");
     }
   };
-  const num = (fn: (n: number) => void) => (e: InputEvent & { currentTarget: HTMLInputElement }) =>
-    fn(Number(e.currentTarget.value));
   return (
     <>
       <div class="note-box">
         使用 Gemini 做决策时，可能按请求发送相关对话、账本或代码片段。开启前请确认允许将这些数据发给 Google。
       </div>
       <Show when={props.loadError}>
-        <p class="warn-text" role="alert">
-          {props.loadError}
-        </p>
+        <LoadError message={props.loadError} busy={props.busy} onRetry={props.onRefresh} />
       </Show>
       <Show when={props.settings}>
         {(s) => (
@@ -177,15 +175,13 @@ export function DecisionSection(props: {
                     <div>续跑阈值</div>
                     <div class="row-d">至少 0.85</div>
                   </div>
-                  <input
-                    class="num"
-                    aria-label="自动续跑概率阈值"
-                    type="number"
-                    min="0.85"
-                    max="1"
-                    step="0.01"
+                  <NumberField
+                    label="自动续跑概率阈值"
+                    min={0.85}
+                    max={1}
+                    step={0.01}
                     value={s().early_stop_threshold ?? 0.9}
-                    onInput={num((n) => props.patch({ early_stop_threshold: n }))}
+                    onChange={(n) => props.patch({ early_stop_threshold: n })}
                   />
                 </div>
                 <div class="row">
@@ -193,15 +189,13 @@ export function DecisionSection(props: {
                     <div>回合末决策超时</div>
                     <div class="row-d">毫秒</div>
                   </div>
-                  <input
-                    class="num"
-                    aria-label="回合末决策超时"
-                    type="number"
-                    min="100"
-                    max="8000"
-                    step="100"
+                  <NumberField
+                    label="回合末决策超时"
+                    min={100}
+                    max={8000}
+                    step={100}
                     value={s().early_stop_timeout_ms ?? 6000}
-                    onInput={num((n) => props.patch({ early_stop_timeout_ms: n }))}
+                    onChange={(n) => props.patch({ early_stop_timeout_ms: n })}
                   />
                 </div>
               </Show>
@@ -368,44 +362,38 @@ export function DecisionSection(props: {
                   <div class="row-l">
                     <div>升档置信门槛</div>
                   </div>
-                  <input
-                    class="num"
-                    aria-label="升档置信门槛"
-                    type="number"
-                    min="0"
-                    max="1"
-                    step="0.01"
+                  <NumberField
+                    label="升档置信门槛"
+                    min={0}
+                    max={1}
+                    step={0.01}
                     value={s().tier_upgrade_threshold ?? 0.6}
-                    onInput={num((n) => props.patch({ tier_upgrade_threshold: n }))}
+                    onChange={(n) => props.patch({ tier_upgrade_threshold: n })}
                   />
                 </div>
                 <div class="row">
                   <div class="row-l">
                     <div>降档置信门槛</div>
                   </div>
-                  <input
-                    class="num"
-                    aria-label="降档置信门槛"
-                    type="number"
-                    min="0"
-                    max="1"
-                    step="0.01"
+                  <NumberField
+                    label="降档置信门槛"
+                    min={0}
+                    max={1}
+                    step={0.01}
                     value={s().tier_downgrade_threshold ?? 0.85}
-                    onInput={num((n) => props.patch({ tier_downgrade_threshold: n }))}
+                    onChange={(n) => props.patch({ tier_downgrade_threshold: n })}
                   />
                 </div>
                 <div class="row">
                   <div class="row-l">
                     <div>防滑坡保护轮数</div>
                   </div>
-                  <input
-                    class="num"
-                    aria-label="防滑坡保护轮数"
-                    type="number"
-                    min="0"
-                    max="20"
+                  <NumberField
+                    label="防滑坡保护轮数"
+                    min={0}
+                    max={20}
                     value={s().tier_slump_protection_turns ?? 3}
-                    onInput={num((n) => props.patch({ tier_slump_protection_turns: n }))}
+                    onChange={(n) => props.patch({ tier_slump_protection_turns: n })}
                   />
                 </div>
                 <div class="row">
@@ -413,15 +401,12 @@ export function DecisionSection(props: {
                     <div>净收益自动关统计窗口</div>
                     <div class="row-d">统计近 N 轮 prefetch.outcome（0 表示不自动关闭，默认 50）</div>
                   </div>
-                  <input
-                    class="num"
-                    aria-label="净收益自动关统计窗口"
-                    type="number"
-                    min="0"
-                    max="500"
-                    step="1"
+                  <NumberField
+                    label="净收益自动关统计窗口"
+                    min={0}
+                    max={500}
                     value={s().prefetch_auto_off_window ?? 50}
-                    onInput={num((n) => props.patch({ prefetch_auto_off_window: n }))}
+                    onChange={(n) => props.patch({ prefetch_auto_off_window: n })}
                   />
                 </div>
                 <Show when={s().prefetch_backend === "gemini" || s().early_stop || s().auto_tier}>
@@ -430,15 +415,13 @@ export function DecisionSection(props: {
                       <div>预取阈值</div>
                       <div class="row-d mono">prefetch_threshold</div>
                     </div>
-                    <input
-                      class="num"
-                      aria-label="预取阈值"
-                      type="number"
-                      min="0"
-                      max="1"
-                      step="0.05"
+                    <NumberField
+                      label="预取阈值"
+                      min={0}
+                      max={1}
+                      step={0.05}
                       value={s().prefetch_threshold}
-                      onInput={num((n) => props.patch({ prefetch_threshold: n }))}
+                      onChange={(n) => props.patch({ prefetch_threshold: n })}
                     />
                   </div>
                   <div class="row">
@@ -446,15 +429,13 @@ export function DecisionSection(props: {
                       <div>文件相关性阈值</div>
                       <div class="row-d mono">relevance_threshold</div>
                     </div>
-                    <input
-                      class="num"
-                      aria-label="文件相关性阈值"
-                      type="number"
-                      min="0"
-                      max="1"
-                      step="0.05"
+                    <NumberField
+                      label="文件相关性阈值"
+                      min={0}
+                      max={1}
+                      step={0.05}
                       value={s().relevance_threshold}
-                      onInput={num((n) => props.patch({ relevance_threshold: n }))}
+                      onChange={(n) => props.patch({ relevance_threshold: n })}
                     />
                   </div>
                   <Show when={(s().prefetch_mode ?? "agent") === "agent"}>
@@ -463,15 +444,13 @@ export function DecisionSection(props: {
                         <div>子代理超时</div>
                         <div class="row-d">毫秒</div>
                       </div>
-                      <input
-                        class="num"
-                        aria-label="子代理超时"
-                        type="number"
-                        min="100"
-                        max="120000"
-                        step="1000"
+                      <NumberField
+                        label="子代理超时"
+                        min={100}
+                        max={120000}
+                        step={1000}
                         value={s().prefetch_subagent_timeout_ms ?? 30000}
-                        onInput={num((n) => props.patch({ prefetch_subagent_timeout_ms: n }))}
+                        onChange={(n) => props.patch({ prefetch_subagent_timeout_ms: n })}
                       />
                     </div>
                   </Show>

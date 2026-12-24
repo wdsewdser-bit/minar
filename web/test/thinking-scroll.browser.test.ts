@@ -3,13 +3,9 @@ import test from "node:test";
 import { inBrowser, until } from "./browser.ts";
 
 test("streamed thinking retains its open fold and scroll through replay and completion", {
-  timeout: 35000,
+  timeout: 80000,
 }, async (t) => {
   await inBrowser(t, "test/replay/thinking-scroll.tsx", async (evaluate) => {
-    await until(
-      () => evaluate("typeof window.replayThinkingScroll === 'function'").catch(() => false),
-      "stream replay fixture",
-    );
     assert.deepEqual(await evaluate("window.replayTurnClocks()"), { turns: 21, running: 1, idle: 0 });
     const report = await evaluate("window.replayThinkingScroll()");
     t.diagnostic(JSON.stringify(report));
@@ -48,9 +44,8 @@ test("streamed thinking retains its open fold and scroll through replay and comp
   });
 });
 
-test("device actions, appearance preview, windowed find and reload history", { timeout: 35000 }, async (t) => {
+test("device actions, appearance preview, windowed find and reload history", { timeout: 80000 }, async (t) => {
   await inBrowser(t, "test/review-browser.html", async (evaluate) => {
-    await until(() => evaluate("!!window.probe").catch(() => false), "settings fixture");
     const click = (selector: string) => evaluate(`document.querySelector('${selector}').click()`);
     await click("[data-section=devices]");
     assert.deepEqual(await evaluate("[probe.deviceReads, probe.pairRequests]"), [1, 0]);

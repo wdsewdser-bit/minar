@@ -1,4 +1,5 @@
 import { For, Show } from "solid-js";
+import { shortcut } from "./shortcut.ts";
 import { Icon } from "./ui.tsx";
 import type { WorkbenchTab } from "./workbenchTypes.ts";
 
@@ -50,7 +51,7 @@ export function InspectorTabs(props: InspectorTabsProps) {
         type="button"
         class="icon-btn insp-close"
         aria-label="收起检查器"
-        title="收起检查器 (Ctrl+J)"
+        title={`收起检查器 (${shortcut("Ctrl+J")})`}
         onClick={props.onClose}
       >
         <Icon name="close" size={15} />

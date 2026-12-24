@@ -340,6 +340,27 @@ test("modal history: Back closes the top layer only, and a UI close pops its own
   assert.equal(modalSerial(h.port.state, "t"), 0);
 });
 
+test("modal history: a layer opened while the previous one still steps back stays open", () => {
+  const h = fakeHistory();
+  const deferred: (() => void)[] = [];
+  const mh = createModalHistory({ history: h.port, token: "t", defer: (fn) => deferred.push(fn) });
+  h.listeners.push((state) => mh.popstate(state));
+  mh.open(() => {})();
+  for (const fn of deferred.splice(0)) fn();
+  let closed = 0;
+  const release = mh.open(() => {
+    closed++;
+    release();
+  });
+  // Only now does the browser finish the step back that the first layer asked for.
+  h.flush();
+  assert.equal(closed, 0);
+  assert.equal(mh.depth(), 1);
+  h.userBack();
+  assert.equal(closed, 1);
+  assert.equal(h.index, 0);
+});
+
 test("modal history: close-then-open in one tick leaves an orphan that Back skips; busy layers re-push", () => {
   const h = fakeHistory();
   const deferred: (() => void)[] = [];

@@ -5,6 +5,8 @@ import {
   mergeKeepalive,
   parseDurationInput,
 } from "./cacheKeepaliveCore.ts";
+import { DraftPending } from "./components/LoadError.tsx";
+import { NumberField } from "./components/NumberField.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
 import { Toggle } from "./ui.tsx";
 
@@ -89,7 +91,7 @@ export function CacheKeepaliveSettings(props: {
   return (
     <section class="keepalive">
       <h3 class="group-h">提示缓存保活</h3>
-      <Show when={draft()} fallback={<p class="muted">{error() || "正在读取服务端设置…"}</p>}>
+      <Show when={draft()} fallback={<DraftPending state={s} />}>
         {(c) => (
           <div class="settings-group">
             <div class="row">
@@ -111,17 +113,13 @@ export function CacheKeepaliveSettings(props: {
                 <div>主会话次数上限</div>
                 <div class="row-d">默认 1，0 = 关闭</div>
               </div>
-              <input
-                class="num"
-                aria-label="主会话次数上限"
-                type="number"
-                min="0"
-                max="10000"
+              <NumberField
+                label="主会话次数上限"
+                min={0}
+                max={10000}
                 value={c().config.max_idle_keepalives}
                 disabled={disabled()}
-                onInput={(e) =>
-                  s.edit({ config: { ...c().config, max_idle_keepalives: Number(e.currentTarget.value) } })
-                }
+                onChange={(n) => s.edit({ config: { ...c().config, max_idle_keepalives: n } })}
               />
             </div>
             <div class="row">
@@ -129,17 +127,13 @@ export function CacheKeepaliveSettings(props: {
                 <div>每个子代理次数上限</div>
                 <div class="row-d">默认 1</div>
               </div>
-              <input
-                class="num"
-                aria-label="每个子代理次数上限"
-                type="number"
-                min="0"
-                max="10000"
+              <NumberField
+                label="每个子代理次数上限"
+                min={0}
+                max={10000}
                 value={c().config.subagent_max_idle_keepalives}
                 disabled={disabled()}
-                onInput={(e) =>
-                  s.edit({ config: { ...c().config, subagent_max_idle_keepalives: Number(e.currentTarget.value) } })
-                }
+                onChange={(n) => s.edit({ config: { ...c().config, subagent_max_idle_keepalives: n } })}
               />
             </div>
             <div class="row">

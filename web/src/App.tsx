@@ -59,6 +59,8 @@ import {
   zhReason,
 } from "./prefs.ts";
 import { displayTarget, explainError, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
+import { QuotaBanners } from "./QuotaBanner.tsx";
+import { quotaWarnings } from "./quotaWarning.ts";
 import { RunReceiptDialog } from "./RunReceipt.tsx";
 import {
   bootstrapSessionSubscription,
@@ -68,7 +70,13 @@ import {
   type SessionDirectory,
 } from "./rpc.tsx";
 import { receiptAvailable } from "./runReceiptCore.ts";
-import { formatElapsed, idleBackgroundNote, liveThinkingProgress, runActivity } from "./runStatusCore.ts";
+import {
+  formatElapsed,
+  idleBackgroundNote,
+  liveThinkingProgress,
+  runActivity,
+  waitingSinceMs,
+} from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
 import { createDocked } from "./SidePanel.tsx";
@@ -77,6 +85,7 @@ import { type ListMemory, SubagentDetail, SubagentList, TeamCards } from "./Suba
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { SettingsNav, type SettingsSection } from "./settings/SettingsNav.tsx";
 import { buildTierSetParams, effectiveHandoffPercent } from "./settingsCore.ts";
+import { shortcut } from "./shortcut.ts";
 import {
   createAppStore,
   createLogMemo,
@@ -344,8 +353,7 @@ export function App() {
                 } catch {
                   /* ignore */
                 }
-                dispatch({ type: "session.select", sessionId: awayDecision.sessionId });
-                setSheet(null);
+                openSession(awayDecision.sessionId);
                 notification.close();
               };
             } catch {
@@ -400,10 +408,6 @@ export function App() {
           usage.noteStreamActivity(note.block.session_id);
           dispatch({ type: "stream.snapshot", block: note.block });
           break;
-        case "stream.delta":
-          usage.noteStreamActivity(note.delta.session_id);
-          dispatch({ type: "stream.delta", delta: note.delta });
-          break;
         case "watermark":
         case "resume.synced":
           scheduleDirectoryRefresh(note.gseq);
@@ -444,6 +448,8 @@ export function App() {
     setPairError,
     pairBusy,
     restoreCookie,
+    restoreLogin,
+    retryRestore,
     refreshAuth,
     pairWith,
     handlePair,
@@ -957,12 +963,18 @@ export function App() {
       return restoreCookie();
     });
     const authTimer = visibleTimer(() => void refreshAuth(), 12 * 60 * 60 * 1000);
+    const wake = () => {
+      client.wake();
+      retryRestore();
+    };
     const visible = () => {
       if (document.visibilityState === "visible" || !document.hidden) {
         setUnreadCount(nextUnreadCount(unreadCount, { hidden: false, decision: null }));
+        wake();
       }
     };
     document.addEventListener("visibilitychange", visible);
+    window.addEventListener("online", wake);
 
     onCleanup(() => {
       client.disconnect();
@@ -978,15 +990,11 @@ export function App() {
       fragments.dispose();
       authTimer();
       document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("online", wake);
       setUnreadCount(0);
     });
 
-    if (await fragments.initial) return;
-    try {
-      await restoreCookie();
-    } catch {
-      /* Not authenticated yet or offline. */
-    }
+    if (!(await fragments.initial)) void restoreLogin();
   });
 
   let lastPending = 0;
@@ -1021,16 +1029,19 @@ export function App() {
     approvalInboxOpen,
     currentApprovalCount,
   });
-  const openInboxSession = (item: InboxSession) => {
-    if (!ready() || !approvalInboxSupported() || (view() === "settings" && !leaveSettings())) return;
-    if (!state().sessions[item.session_id]) {
-      dispatch({ type: "session.directory_synced", items: [{ session_id: item.session_id, title: item.title }] });
+  /** Shows a session from wherever the user is, for example from a notification while the settings page is open. */
+  function openSession(sessionId: string, title?: string) {
+    if (!state().sessions[sessionId] && title !== undefined) {
+      dispatch({ type: "session.directory_synced", items: [{ session_id: sessionId, title }] });
     }
-    const session = state().sessions[item.session_id];
-    if (!session || session.archived) return;
+    const session = state().sessions[sessionId];
+    if (!session || (view() === "settings" && !leaveSettings())) return;
     selectSession(session);
     if (panelView()) panelNav.close();
     setApprovalInboxOpen(false);
+  }
+  const openInboxSession = (item: InboxSession) => {
+    if (ready() && approvalInboxSupported()) openSession(item.session_id, item.title);
   };
   createEffect(() => {
     if (!authSession() || (ready() && !approvalInboxSupported())) setApprovalInboxOpen(false);
@@ -1047,19 +1058,7 @@ export function App() {
 
   const waitingSince = createMemo(() => {
     const sid = activeSessionId();
-    if (!sid) return null;
-    const evs = activeEvents();
-    const rid = activeRunId();
-    let startedAt: number | undefined;
-    let endedAt = 0;
-    for (let i = evs.length - 1; i >= 0; i--) {
-      const e = evs[i];
-      if (startedAt === undefined && rid && e.type === "run.started" && e.run_id === rid) startedAt = e.at_ms;
-      if (endedAt === 0 && e.type === "run.finished") endedAt = e.at_ms ?? 0;
-      if ((startedAt !== undefined || !rid) && endedAt !== 0) break;
-    }
-    const optimistic = composer.sendingSince()[sid];
-    return startedAt ?? (optimistic && optimistic > endedAt ? optimistic : null);
+    return sid ? waitingSinceMs(activeEvents(), activeRunId(), composer.sendingSince()[sid]) : null;
   });
 
   const waitingMeta = createMemo(() => {
@@ -1362,7 +1361,7 @@ export function App() {
         id: "new-session",
         category: "操作",
         label: "新建会话",
-        hint: "Ctrl+Shift+O",
+        hint: shortcut("Ctrl+Shift+O"),
         keywords: "new create session",
         onSelect: () => {
           if (view() === "settings" && !leaveSettings()) return;
@@ -1383,7 +1382,7 @@ export function App() {
         id: "toggle-sidebar",
         category: "操作",
         label: sidebarCollapsed() ? "展开左侧会话栏" : "收起左侧会话栏",
-        hint: "Ctrl+B",
+        hint: shortcut("Ctrl+B"),
         keywords: "sidebar left",
         onSelect: () => setSidebarCollapsed(!sidebarCollapsed()),
       },
@@ -1391,7 +1390,7 @@ export function App() {
         id: "toggle-inspector",
         category: "操作",
         label: inspectorOpenPref() ? "收起右侧检查器" : "展开右侧工作台检查器",
-        hint: "Ctrl+J",
+        hint: shortcut("Ctrl+J"),
         keywords: "inspector panel right",
         onSelect: () => setInspectorOpenPref(!inspectorOpenPref()),
       },
@@ -1481,7 +1480,7 @@ export function App() {
         id: "history-search",
         category: "操作",
         label: "全局历史消息搜索",
-        hint: "Ctrl+Shift+F",
+        hint: shortcut("Ctrl+Shift+F"),
         keywords: "history search",
         onSelect: openHistorySearch,
       });
@@ -1606,6 +1605,12 @@ export function App() {
           </span>
         </div>
       </Show>
+      <QuotaBanners
+        warnings={quotaWarnings(activeEvents())}
+        buckets={state().quotaBuckets}
+        current={usage.currentProvider()}
+        nowMs={usage.nowMs()}
+      />
       <Show when={!authSession() && !showLogin()}>
         <div class="banner info" role="status">
           <Icon name="info" size={15} />
@@ -1779,7 +1784,7 @@ export function App() {
                   type="button"
                   class="icon-btn"
                   aria-label="全局命令面板"
-                  title="全局命令面板（Ctrl+K）"
+                  title={`全局命令面板（${shortcut("Ctrl+K")}）`}
                   onClick={() => setCmdOpen(true)}
                 >
                   <Icon name="search" size={15} />
@@ -1788,7 +1793,7 @@ export function App() {
                   type="button"
                   class="icon-btn"
                   aria-label="收起侧栏"
-                  title="收起侧栏（Ctrl+B）"
+                  title={`收起侧栏（${shortcut("Ctrl+B")}）`}
                   onClick={() => setSidebarCollapsed(true)}
                 >
                   <Icon name="sidebar" size={15} />
@@ -1828,7 +1833,7 @@ export function App() {
                 type="button"
                 class="icon-btn desktop-only side-expand"
                 aria-label="展开侧栏"
-                title="展开侧栏（Ctrl+B）"
+                title={`展开侧栏（${shortcut("Ctrl+B")}）`}
                 onClick={() => setSidebarCollapsed(false)}
               >
                 <Icon name="sidebar" />
@@ -1907,13 +1912,15 @@ export function App() {
               <button
                 type="button"
                 class="top-pill desktop-only"
-                title="全局命令面板（Ctrl+K）"
+                title={`全局命令面板（${shortcut("Ctrl+K")}）`}
                 onClick={() => setCmdOpen(true)}
               >
-                <span class="mono" style={{ "font-size": "11px" }}>
-                  ⌘K
+                <span>
+                  <span class="mono" style={{ "font-size": "11px" }}>
+                    {shortcut("Ctrl+K")}
+                  </span>{" "}
+                  命令
                 </span>
-                <span>命令</span>
               </button>
               <Show when={activeSession()}>
                 <button
@@ -1932,7 +1939,7 @@ export function App() {
                   type="button"
                   class="icon-btn touch"
                   aria-label="搜索会话历史"
-                  title="搜索会话历史（Ctrl+Shift+F）"
+                  title={`搜索会话历史（${shortcut("Ctrl+Shift+F")}）`}
                   aria-keyshortcuts="Control+Shift+F Meta+Shift+F"
                   disabled={!ready()}
                   onClick={openHistorySearch}
@@ -1953,7 +1960,7 @@ export function App() {
                 class={`top-pill desktop-only insp-toggle${inspectorOpenPref() ? " active" : ""}`}
                 aria-pressed={inspectorOpenPref()}
                 aria-label="切换右侧工作台检查器"
-                title="工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（Ctrl+J）"
+                title={`工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（${shortcut("Ctrl+J")}）`}
                 onClick={() => setInspectorOpenPref(!inspectorOpenPref())}
               >
                 <Show when={inspectorData.totalDiffStats().count > 0}>
@@ -2514,7 +2521,7 @@ export function App() {
                         type="button"
                         class="status-link"
                         aria-pressed={subagentListOpen()}
-                        title="打开子代理面板（Ctrl+J）"
+                        title={`打开子代理面板（${shortcut("Ctrl+J")}）`}
                         onClick={toggleSubagentList}
                       >
                         {subagents.runningSubagents() > 0

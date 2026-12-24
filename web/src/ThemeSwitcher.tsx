@@ -1,5 +1,5 @@
 import { For } from "solid-js";
-import { setThemePref, type ThemePref, themePref } from "./prefs.ts";
+import { setThemePref, shownTheme, type ThemePref } from "./prefs.ts";
 
 const STUDIO_THEMES: ReadonlyArray<{ id: ThemePref; label: string; bg: string; dot: string }> = [
   { id: "dark", label: "曜石暗 (Obsidian)", bg: "#0f1117", dot: "#2dd4bf" },
@@ -12,7 +12,7 @@ export function ThemeSwitcher() {
     <div class="theme-switch" role="radiogroup" aria-label="切换配色主题" title="切换配色主题">
       <For each={STUDIO_THEMES}>
         {(t) => {
-          const active = () => themePref() === t.id || (t.id === "dark" && themePref() === "system");
+          const active = () => shownTheme() === t.id;
           return (
             <button
               type="button"

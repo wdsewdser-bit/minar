@@ -27,6 +27,7 @@ import {
   RpcUnconfirmedError,
   sendComposerDraft,
 } from "../rpc.tsx";
+import type { SentMark } from "../runStatusCore.ts";
 import type { StateAction } from "../state.tsx";
 import { CONTINUE_TEXT } from "../truncationCore.ts";
 import type {
@@ -84,7 +85,7 @@ export function useComposerSubmit(opts: {
   const [composerComposing, setComposerComposing] = createSignal(false);
   const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
   const [sendingSessions, setSendingSessions] = createSignal<Record<string, number>>({});
-  const [sendingSince, setSendingSince] = createSignal<Record<string, number>>({});
+  const [sendingSince, setSendingSince] = createSignal<Record<string, SentMark>>({});
   const [unconfirmedSends, setUnconfirmedSends] = createSignal(new Map<string, PendingSend>());
   const [stopInFlight, setStopInFlight] = createSignal<{ sessionId: string; runId: string }>();
   const [continuing, setContinuing] = createSignal(false);
@@ -321,7 +322,7 @@ export function useComposerSubmit(opts: {
           return next;
         });
       opts.setActionFeedback("");
-      setSendingSince((v) => ({ ...v, [sid]: Date.now() }));
+      setSendingSince((v) => ({ ...v, [sid]: { atMs: Date.now(), afterSeq: attempt.params.expected_seq } }));
       composerDrafts.submitting(draft);
       try {
         await sendComposerDraft(

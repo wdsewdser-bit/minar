@@ -1,4 +1,6 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
+import { LoadError } from "./components/LoadError.tsx";
+import { NumberField } from "./components/NumberField.tsx";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
@@ -277,7 +279,7 @@ export function McpSettings(props: {
 
   return (
     <section class="mcp-settings">
-      <Show when={error()}>
+      <Show when={state() && error()}>
         <p class="inline-alert" role="alert">
           {error()}
         </p>
@@ -290,7 +292,14 @@ export function McpSettings(props: {
 
       <Show
         when={state()}
-        fallback={<p class="muted">{props.load ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}
+        fallback={
+          <Show
+            when={error()}
+            fallback={<p class="muted">{props.load ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}
+          >
+            {(text) => <LoadError message={"MCP 配置读取失败：" + text()} onRetry={() => void refresh()} />}
+          </Show>
+        }
       >
         <h3 class="group-h">工具目录</h3>
         <div class="settings-group">
@@ -324,6 +333,7 @@ export function McpSettings(props: {
           {(name) => {
             const srv = () => draft().servers[name]!;
             const st = () => statusOf(name);
+            const timeoutId = createUniqueId();
             return (
               <div class="card" data-mcp-server={name}>
                 <div class="row">
@@ -436,18 +446,17 @@ export function McpSettings(props: {
                       onInput={(e) => patchServer(name, { blocked_tools: parseCommaList(e.currentTarget.value) })}
                     />
                   </label>
-                  <label class="row">
+                  <label class="row" for={timeoutId}>
                     <span class="row-l">
                       超时秒数<span class="row-d">建议至少 120 秒。</span>
                     </span>
-                    <input
-                      class="num"
-                      type="number"
-                      min="1"
-                      max="3600"
+                    <NumberField
+                      id={timeoutId}
+                      min={1}
+                      max={3600}
                       value={srv().timeout_secs}
                       disabled={busy() || props.canManage === false}
-                      onInput={(e) => patchServer(name, { timeout_secs: Number(e.currentTarget.value) || 120 })}
+                      onChange={(n) => patchServer(name, { timeout_secs: n })}
                     />
                   </label>
                   <div class="row stack">

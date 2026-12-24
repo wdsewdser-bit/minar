@@ -7,6 +7,7 @@ import {
   parseKeepaliveCountInput,
   thresholdSecs,
 } from "./cacheKeepaliveCore.ts";
+import { LoadError } from "./components/LoadError.tsx";
 import {
   DEFAULT_OUTPUT_TOKENS,
   formatOutputLimit,
@@ -316,7 +317,11 @@ export function ModelPoolDropdown(props: {
         label={
           <>
             <span class="select-v">
-              {items() ? `已启用 ${enabledCount()} / ${items()!.length} 个模型` : "正在读取模型…"}
+              {items()
+                ? `已启用 ${enabledCount()} / ${items()!.length} 个模型`
+                : loadError()
+                  ? "模型读取失败"
+                  : "正在读取模型…"}
             </span>
             <Icon name="down" size={13} class="select-caret" />
           </>
@@ -364,12 +369,17 @@ export function ModelPoolDropdown(props: {
               </p>
             </Show>
             <Show when={loadError()}>
-              <p class="inline-alert" role="alert">
-                读取失败：{loadError()}
-              </p>
+              <LoadError message={"读取失败：" + loadError()} onRetry={() => void reload()} />
             </Show>
             <div class="pool-list">
-              <For each={groups()} fallback={<p class="empty-hint">{items() ? "没有匹配的模型" : "正在读取…"}</p>}>
+              <For
+                each={groups()}
+                fallback={
+                  <Show when={items() || !loadError()}>
+                    <p class="empty-hint">{items() ? "没有匹配的模型" : "正在读取…"}</p>
+                  </Show>
+                }
+              >
                 {([provider, list]) => (
                   <>
                     <div class="select-group">

@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import { type SessionGroupPref, sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
+import { shortcut } from "./shortcut.ts";
 import { shortWorkspaceLabel } from "./state.tsx";
 import { sessionSortAtMs } from "./stateCore.ts";
 import { ThemeSwitcher } from "./ThemeSwitcher.tsx";
@@ -144,7 +145,7 @@ export function SessionPanel(props: SessionPanelProps) {
             ? OFFLINE_HINT
             : props.createUnsupported
               ? "当前服务不支持新建会话（session.create 不可用）"
-              : "新建会话（Ctrl+Shift+O）"
+              : `新建会话（${shortcut("Ctrl+Shift+O")}）`
         }
         onClick={props.onCreate}
       >
@@ -152,7 +153,7 @@ export function SessionPanel(props: SessionPanelProps) {
           <Icon name="plus" size={14} />
           <span>{props.creating ? "新建中…" : "新建会话"}</span>
         </span>
-        <span class="kbd mono">⇧⌘O</span>
+        <span class="kbd mono">{shortcut("Ctrl+Shift+O")}</span>
       </button>
       <Show when={props.createUnsupported}>
         <p class="hint warn-text">当前服务不支持新建会话</p>

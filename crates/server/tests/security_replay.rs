@@ -1799,6 +1799,12 @@ async fn compact_baseline_is_opt_in_and_preserves_used_payloads_and_order() {
         }
     }
     f.append(sid, "note.recorded", note.clone());
+    f.append(
+        sid,
+        "file.change",
+        json!({"change_id":"c1","workspace_id":"w","path_key":"src/app.tsx","path":"src/App.tsx","phase":"applied",
+            "before_blake3":null,"after_blake3":"ab12","call_id":"call-1","lines_added":3,"lines_removed":1}),
+    );
     f.append(sid, "job.changed", json!({"job_id":"bg","background":true,"kind":"exec","state":"running","command_summary":"command","internal":"unused"}));
     f.append(
         sid,
@@ -1851,6 +1857,14 @@ async fn compact_baseline_is_opt_in_and_preserves_used_payloads_and_order() {
                 assert!(new["data"].get("internal").is_none());
                 for key in ["job_id", "kind", "state", "command_summary", "output_summary"] {
                     assert_eq!(old["data"][key], new["data"][key]);
+                }
+            }
+            "file.change" if old["data"]["phase"] == "applied" => {
+                assert!(new["data"].get("workspace_id").is_none() && new["data"].get("call_id").is_none());
+                for key in
+                    ["change_id", "path", "phase", "before_blake3", "after_blake3", "lines_added", "lines_removed"]
+                {
+                    assert_eq!(old["data"][key], new["data"][key], "{key}");
                 }
             }
             "job.changed" | "decision.completed" | "file.change" => assert_eq!(new["data"], json!({})),

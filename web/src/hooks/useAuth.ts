@@ -1,9 +1,12 @@
 import { createSignal } from "solid-js";
 import { AuthGeneration, requireCookie } from "../interactionCore.ts";
 import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "../pairingCore.ts";
+import { createPoll } from "../poll.ts";
 import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpc.tsx";
 import type { SettingsSection } from "../settings/SettingsNav.tsx";
 import type { AuthSessionInfo } from "../types.ts";
+
+const RESTORE_RETRY_MS = 5000;
 
 export function useAuth(opts: {
   client: HarnessRpcClient;
@@ -33,6 +36,10 @@ export function useAuth(opts: {
     if (session && !opts.client.isConnected) await opts.connectAndBootstrap();
     return !!session;
   };
+
+  const restore = createPoll({ load: restoreCookie, apply: () => null });
+  /** Restores the login from the cookie. While the server cannot be reached, asks again until it answers. */
+  const restoreLogin = () => restore.refresh(RESTORE_RETRY_MS);
 
   const refreshAuth = async () => {
     try {
@@ -138,6 +145,8 @@ export function useAuth(opts: {
     setPairError,
     pairBusy,
     restoreCookie,
+    restoreLogin,
+    retryRestore: restore.wake,
     refreshAuth,
     pairWith,
     handlePair,

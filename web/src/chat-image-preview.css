@@ -7,7 +7,7 @@
 }
 .chat-img-thumb {
   padding: 0;
-  border: 1px solid var(--border, #ccc);
+  border: 1px solid var(--line);
   border-radius: 4px;
   background: none;
   cursor: zoom-in;
@@ -26,8 +26,8 @@
   z-index: 1000;
   width: 330px;
   padding: 6px;
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, #ccc);
+  background: var(--surface);
+  border: 1px solid var(--line);
   border-radius: 6px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
   pointer-events: none;
@@ -72,7 +72,7 @@
   color: #fff;
   justify-content: center;
 }
-.chat-lightbox-bar button {
+.chat-lightbox-bar :is(button, a) {
   font-size: 20px;
   line-height: 1;
   padding: 4px 10px;
@@ -81,6 +81,11 @@
   border: 0;
   border-radius: 4px;
   cursor: pointer;
+}
+.chat-lightbox-bar a {
+  font-size: 13px;
+  line-height: 20px;
+  text-decoration: none;
 }
 /* report 附图：网格自适应，缩略图尺寸受控，只按需加载可见项 / Report images: adaptive grid, bounded thumbs, lazy-loaded. */
 .chat-img-strip.chat-img-grid {

@@ -209,7 +209,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     d.epoch_id === st.window.epoch &&
     (d.reason === "force" || d.reason === "requested")
   ) {
-    st.window = { ...st.window, detail: windowDetailFromHandoff(e) };
+    st.window = { ...st.window, detail: handoffDetail(e) };
   }
   const dismissed = dismissedQuotaMessage(e);
   if (dismissed && !st.dismissedQuotaMessages.has(dismissed)) {
@@ -362,8 +362,8 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       if (!bucketList) bucket.set(noticeAnchor, [notice]);
       else if (!bucketList.includes(notice)) bucketList.push(notice);
     } else if (!st.orphanNotices.includes(notice)) {
-      st.orphanNotices.push(notice);
-      if (st.orphanNotices.length > NOTICE_LIMIT) st.orphanNotices.splice(0, st.orphanNotices.length - NOTICE_LIMIT);
+      // A new array: the page reads this one through a memo, which compares by identity.
+      st.orphanNotices = [...st.orphanNotices, notice].slice(-NOTICE_LIMIT);
     }
   }
   if (e.type === "run.finished" && explicitRun === st.openRun) {
@@ -600,7 +600,7 @@ export type FlowSegment =
   | { kind: "text"; key: string; text: string; messageId: string }
   | { kind: "report"; key: string; callId: string; text: string; images?: unknown[] }
   | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
-  | { kind: "window"; key: string; detail: string };
+  | { kind: "window"; key: string; epochId?: string; detail: string };
 
 /** A controlled quota wrap ends the model turn, not its background work. */
 export const isQuotaWrapFinish = (e: DurableEvent) =>
@@ -609,15 +609,18 @@ export const isQuotaWrapFinish = (e: DurableEvent) =>
 export const isWindowSwitch = (e: DurableEvent) =>
   e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
 
-/** 换窗卡片的说明；桥接换窗带有原因和换窗前用量 / Card detail; bridge switches carry reason and prior usage. */
-export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {
-  const bridge = events.find(
-    (e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id,
-  );
+/** The text of a window card: a bridge handoff carries the reason and the usage before the switch. */
+function handoffDetail(bridge: DurableEvent | undefined): string {
   if (!bridge) return "";
   const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
   const tokens = Number(bridge.data.input_tokens);
   return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${Math.round(tokens / 1000)}k tokens` : why;
+}
+
+export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {
+  return handoffDetail(
+    events.find((e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id),
+  );
 }
 
 /** 正文里的 <note> 是账本记录，不展示；代码里的原样保留 / Inline notes are ledger records; keep ones quoted in code. */
@@ -722,39 +725,29 @@ function createTurnFlowAcc(): TurnFlowAcc {
   };
 }
 
-function windowDetailFromHandoff(bridge: DurableEvent | undefined): string {
-  if (!bridge) return "";
-  const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
-  const tokens = Number(bridge.data.input_tokens);
-  return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${Math.round(tokens / 1000)}k tokens` : why;
-}
-
 function stepTurnFlowAcc(st: TurnFlowAcc, e: DurableEvent): void {
   const d = (e.data ?? {}) as Record<string, unknown>;
   if (e.type === "context.bridge_handoff" && typeof d.epoch_id === "string") {
     st.handoffsByEpoch.set(d.epoch_id, e);
-    // Update any earlier window switch card referencing this epoch
-    for (let i = 0; i < st.rawOut.length; i++) {
-      const seg = st.rawOut[i];
-      if (seg.kind === "window") {
-        // Recompute detail if it was empty
-        if (!seg.detail) {
-          const detail = windowDetailFromHandoff(e);
-          if (detail) {
-            const updated: FlowSegment = { ...seg, detail };
-            st.rawOut[i] = updated;
-            st.cleanedByRaw[i] = updated;
-            st.dirtyCleaned = true;
-          }
-        }
-      }
+    // The reason can arrive after its card. Only the card of the same epoch takes it.
+    const i = st.rawOut.findIndex((seg) => seg.kind === "window" && seg.epochId === d.epoch_id && !seg.detail);
+    if (i >= 0) {
+      const card: FlowSegment = {
+        kind: "window",
+        key: st.rawOut[i].key,
+        epochId: d.epoch_id,
+        detail: handoffDetail(e),
+      };
+      st.rawOut[i] = card;
+      st.cleanedByRaw[i] = card;
+      st.dirtyCleaned = true;
     }
     return;
   }
   if (isWindowSwitch(e)) {
     const epochId = typeof d.epoch_id === "string" ? d.epoch_id : undefined;
-    const detail = epochId ? windowDetailFromHandoff(st.handoffsByEpoch.get(epochId)) : "";
-    const seg: FlowSegment = { kind: "window", key: e.seq, detail };
+    const detail = epochId ? handoffDetail(st.handoffsByEpoch.get(epochId)) : "";
+    const seg: FlowSegment = { kind: "window", key: e.seq, epochId, detail };
     st.rawOut.push(seg);
     st.cleanedByRaw.push(seg);
     st.dirtyCleaned = true;

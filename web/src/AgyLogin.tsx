@@ -1,12 +1,17 @@
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { type AgyAccount, agyAuthorizationUrl } from "./agyCore.ts";
-import { visibleTimer } from "./visibility.ts";
+import { LoadError } from "./components/LoadError.tsx";
+import { createPoll } from "./poll.ts";
+import { errorText } from "./settingsSave.ts";
 
 export type AgyAction = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+const PENDING_POLL_MS = 2000;
 
 export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   const [busy, setBusy] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
+  const [loadError, setLoadError] = createSignal("");
   const [accounts, setAccounts] = createSignal<AgyAccount[]>([]);
   const [autoRotate, setAutoRotate] = createSignal(true);
   const [loginState, setLoginState] = createSignal("idle");
@@ -19,7 +24,6 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   const [importJson, setImportJson] = createSignal("");
   const [notice, setNotice] = createSignal("");
   let fileInputRef: HTMLInputElement | undefined;
-  let stopPoll: (() => void) | undefined;
 
   const isPendingState = (st: string) => st === "pending_browser" || st === "pending_manual" || st === "pending_plan";
   const isPending = () => isPendingState(loginState());
@@ -51,42 +55,25 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
     }
   };
 
-  const stopPolling = () => {
-    stopPoll?.();
-    stopPoll = undefined;
-  };
-
-  const poll = () => {
-    stopPolling();
-    stopPoll = visibleTimer(() => {
-      void props
-        .action("agy.status")
-        .then((v) => {
-          apply(v);
-          const st = typeof v.login_state === "string" ? v.login_state : "idle";
-          if (!isPendingState(st)) stopPolling();
-        })
-        .catch(() => {});
-    }, 2000);
-  };
-
-  const refresh = async () => {
-    if (!props.canManage) return;
-    try {
-      const value = await props.action("agy.status");
+  const poll = createPoll({
+    load: () => props.action("agy.status"),
+    apply: (value) => {
       apply(value);
       setLoaded(true);
-      const st = typeof value.login_state === "string" ? value.login_state : "idle";
-      if (isPendingState(st)) poll();
-    } catch {
-      setLoaded(false);
-    }
-  };
-
-  createEffect(() => {
-    if (props.canManage) void refresh();
+      setLoadError("");
+      return isPending() ? PENDING_POLL_MS : null;
+    },
+    failed: (error) => setLoadError(errorText(error)),
   });
-  onCleanup(stopPolling);
+
+  createEffect(
+    on(
+      () => props.canManage,
+      (canManage) => {
+        if (canManage) void poll.refresh();
+      },
+    ),
+  );
 
   const importFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -128,13 +115,13 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
         const res = await props.action("agy.add", { method: "browser" });
         apply(res);
         setNotice("已启动 AGY 浏览器登录，请在弹出的 Google 登录页完成授权。");
-        poll();
+        poll.resume(PENDING_POLL_MS);
       } else if (kind === "manual") {
         const res = await props.action("agy.add", { method: "manual" });
         apply(res);
         setManualCode("");
         setNotice("请打开下方 Google 授权页完成登录，并将回调授权码粘贴到输入框提交。");
-        poll();
+        poll.resume(PENDING_POLL_MS);
       } else if (kind === "import_paste") {
         const raw = importJson().trim();
         if (!raw) {
@@ -154,14 +141,14 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
         const res = await props.action("agy.submit_code", { code });
         apply(res);
         setNotice("已提交授权码，正在等待 AGY 完成凭据落盘…");
-        poll();
+        poll.resume(PENDING_POLL_MS);
       } else if (kind === "plan" && typeof arg === "string") {
         const res = await props.action("agy.submit_code", { code: arg });
         apply(res);
         setNotice("已选择订阅计划，正在完成登录…");
-        poll();
+        poll.resume(PENDING_POLL_MS);
       } else if (kind === "cancel") {
-        stopPolling();
+        poll.stop();
         const res = await props.action("agy.cancel_login");
         apply(res);
         setManualCode("");
@@ -175,6 +162,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
       }
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
+      poll.resume();
     } finally {
       setBusy(false);
     }
@@ -193,6 +181,9 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
       <Show when={!props.canManage}>
         <p class="row-d">需要管理权限才能管理 AGY 账号。</p>
       </Show>
+      <Show when={props.canManage && loadError()}>
+        {(error) => <LoadError message={"AGY 账号读取失败：" + error()} onRetry={() => void poll.refresh()} />}
+      </Show>
       <Show when={props.canManage && loaded()}>
         <div class="row">
           <div class="row-l">
@@ -203,7 +194,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
                 : "429 配额耗尽或 401 失效时自动无缝切换到下一个可用账号（保留全部会话历史）。"}
             </div>
           </div>
-          <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => void refresh()}>
+          <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => void poll.refresh()}>
             刷新
           </button>
         </div>
