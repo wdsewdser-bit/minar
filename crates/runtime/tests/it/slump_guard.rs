@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::{
-    evaluate_idle_squash_policy, FakeBackend, FakeStepScript, FakeToolRunner, IdleSquashContext, RoutingMode,
-    RuntimeBackend, SessionActorConfig, SessionActorHandle, SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason,
-    TierRouterConfig, ToolExecResult, TurnRequest, SLUMP_HEADER,
+    evaluate_idle_squash_policy, IdleSquashContext, RoutingMode, RuntimeBackend, SessionActorConfig,
+    SessionActorHandle, SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouterConfig, ToolExecResult,
+    TurnRequest, SLUMP_HEADER,
 };
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::features::AntiSlumpMode;
@@ -17,6 +17,7 @@ use harness_types::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, shared_opus_router};
 use crate::support::scripted::{spawn_actor, ConsultBackend};
 use crate::support::stored_config;

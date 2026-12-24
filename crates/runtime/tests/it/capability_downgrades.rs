@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use harness_runtime::{
-    load_downgrades, FakeStepScript, FakeToolRunner, ManualClock, RoutingMode, SessionActorHandle, TurnRequest,
+    load_downgrades, ManualClock, RoutingMode, SessionActorHandle, TurnRequest,
     CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_TABLE_VERSION,
 };
 use harness_store::{meta, Store};
@@ -12,6 +12,7 @@ use harness_types::live::EphemeralNotification;
 use harness_types::{ModelSelector, OverrideDuration, SessionId, ThinkingLevel, WorkspaceId};
 
 use crate::cache_guard::lossless_backend_with_opus_baseline;
+use crate::fake::{FakeStepScript, FakeToolRunner};
 use crate::support;
 
 const NOW: i64 = 1_700_000_000_000;

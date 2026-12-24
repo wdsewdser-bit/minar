@@ -10,6 +10,7 @@ use harness_types::*;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::agy_claude_router;
 use crate::support::stored_config;
 

@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use harness_runtime::{
-    ActorCompactRequest, ContextAssemblyConfig, FakeBackend, FakeStepScript, FakeToolRunner, ModelChannelKey,
-    RoutingMode, SessionActorConfig, SessionActorHandle, TierRouter, TurnRequest, CACHE_INVALIDATION_WARNING_CODE,
-    CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH,
+    ActorCompactRequest, ContextAssemblyConfig, ModelChannelKey, RoutingMode, SessionActorConfig, SessionActorHandle,
+    TierRouter, TurnRequest, CACHE_INVALIDATION_WARNING_CODE, CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH,
 };
 use harness_types::events::PersistentEvent;
 use harness_types::live::EphemeralNotification;
@@ -15,6 +14,7 @@ use harness_types::{
     ThinkingLevel, Tier,
 };
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, shared_opus_router};
 use crate::support::scripted::spawn_actor;
 use crate::support::stored_config;

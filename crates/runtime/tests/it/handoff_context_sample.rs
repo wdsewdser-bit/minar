@@ -5,6 +5,7 @@ use std::sync::Arc;
 use harness_runtime::*;
 use harness_types::*;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::stored_config;
 
 fn router() -> TierRouterConfig {

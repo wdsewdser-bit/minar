@@ -20,8 +20,8 @@ use crate::support::config::{one_provider_router, test_context_config};
 use crate::support::scripted::{RecordingBackend, ScriptedStep, ScriptedToolRunner};
 use crate::support::{open_store_with_session, stored_config};
 
-fn interrupted_attempt(text: &str, error: ProviderError) -> harness_runtime::FakeStepScript {
-    harness_runtime::FakeStepScript::from_events(vec![
+fn interrupted_attempt(text: &str, error: ProviderError) -> crate::fake::FakeStepScript {
+    crate::fake::FakeStepScript::from_events(vec![
         Ok(ModelEvent::TextDelta { text: text.into() }),
         Ok(ModelEvent::ToolCall { call_id: CallId::new("unfinished"), name: "write".into(), input: json!({}) }),
         Err(error),
@@ -34,7 +34,7 @@ fn stream_reset() -> ProviderError {
 
 #[tokio::test(start_paused = true)]
 async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_request() {
-    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner};
+    use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
     for status in [RunStatus::Failed, RunStatus::Cancelled] {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("workspace");
@@ -116,7 +116,8 @@ async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_reques
 
 #[tokio::test(start_paused = true)]
 async fn interrupted_api_step_retries_without_repeating_tools_or_replaying_bridge() {
-    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, InputBoundary};
+    use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
+    use harness_runtime::InputBoundary;
     for boundary in [InputBoundary::Api, InputBoundary::ClaudeSdk, InputBoundary::NextTurn] {
         let sid = SessionId::new("stream-retry");
         let backend =
@@ -157,11 +158,11 @@ async fn cancelled_turn_keeps_user_input_in_context_online_and_after_restart() {
     let session_id = SessionId("sess-cancelled-input".to_string());
     let workspace_id = WorkspaceId("ws-cancelled-input".to_string());
     let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
-    let backend = Arc::new(harness_runtime::FakeBackend::new(RequestCapabilities::native_api(200_000)));
+    let backend = Arc::new(crate::fake::FakeBackend::new(RequestCapabilities::native_api(200_000)));
     backend.push_scripts([
-        harness_runtime::FakeStepScript::text_with_cache_read("seed reply", 10_000),
-        harness_runtime::FakeStepScript::error(ProviderError::Cancelled),
-        harness_runtime::FakeStepScript::text("done"),
+        crate::fake::FakeStepScript::text_with_cache_read("seed reply", 10_000),
+        crate::fake::FakeStepScript::error(ProviderError::Cancelled),
+        crate::fake::FakeStepScript::text("done"),
     ]);
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), one_provider_router(&session_id))

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use harness_context::LedgerNoteEntry;
 use harness_runtime::{
     execute_store_revert_with_hook, reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest,
-    ContextAssemblyConfig, ContextRevertMode, FakeBackend, FakeStepScript, FakeToolRunner, RestoreApplyHook,
-    RevertRequest, RevertTarget, SessionActorConfig, SessionActorHandle, TurnRequest,
+    ContextAssemblyConfig, ContextRevertMode, RestoreApplyHook, RevertRequest, RevertTarget, SessionActorConfig,
+    SessionActorHandle, TurnRequest,
 };
 use harness_store::{CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest};
 use harness_types::events::{FileChangePhase, PersistentEvent};
@@ -23,6 +23,7 @@ use harness_types::{
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::revert_recovery::recorded_file_phases;
 use crate::support::config::{one_provider_router, shared_opus_router, test_context_config};
 use crate::support::files::{record_disk_and_store_write, with_workspace_actor, WorkspaceActor};

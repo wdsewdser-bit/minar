@@ -4,13 +4,11 @@ use std::fs;
 use std::sync::Arc;
 
 use harness_context::LedgerNoteEntry;
-use harness_runtime::{
-    ContextAssemblyConfig, FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle,
-    TurnRequest,
-};
+use harness_runtime::{ContextAssemblyConfig, SessionActorConfig, SessionActorHandle, TurnRequest};
 use harness_types::{HarnessFeatures, RequestCapabilities, SessionId, Tier, WorkspaceId};
 use tempfile::TempDir;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::shared_opus_router;
 use crate::support::open_store_with_session;
 

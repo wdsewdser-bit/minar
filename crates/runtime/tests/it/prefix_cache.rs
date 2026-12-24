@@ -5,8 +5,8 @@ use std::sync::Arc;
 use harness_context::{HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry};
 use harness_runtime::actor::BoxFuture;
 use harness_runtime::{
-    ContextAssemblyConfig, FakeBackend, FakeStepScript, FakeToolRunner, InputDisposition, InputPolicy,
-    SessionActorConfig, SessionActorHandle, ToolExecResult, ToolRunner, TowerEngine, TurnRequest,
+    ContextAssemblyConfig, InputDisposition, InputPolicy, SessionActorConfig, SessionActorHandle, ToolExecResult,
+    ToolRunner, TowerEngine, TurnRequest,
 };
 use harness_types::events::{PinTargetKind, RunStatus};
 use harness_types::message::Block;
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::shared_opus_router;
 use crate::support::{open_store_with_session, stored_config};
 

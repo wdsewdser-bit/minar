@@ -2,15 +2,14 @@
 
 use std::sync::Arc;
 
-use harness_runtime::{
-    ContextAssemblyConfig, FakeBackend, FakeStepScript, FakeToolRunner, SessionActorHandle, TurnRequest,
-};
+use harness_runtime::{ContextAssemblyConfig, SessionActorHandle, TurnRequest};
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::{
     CallId, HarnessFeatures, ModelSelector, OverrideDuration, ProviderError, SessionId, ThinkingLevel, Tier,
 };
 use serde_json::json;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::agy_claude_router;
 use crate::support::scripted::ConsultBackend;
 use crate::support::stored_config;
