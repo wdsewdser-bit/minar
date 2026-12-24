@@ -60,9 +60,7 @@ fn stage(root: &Path, repo: &Path, label: &str, link_only: bool) -> PathBuf {
             fs::copy(HARNESS, &exe).unwrap();
         }
     }
-    for part in ["claude", "mcp"] {
-        copy_tree(&repo.join("bridge").join(part), &release.join("bridge").join(part));
-    }
+    copy_tree(&repo.join("bridge"), &release.join("bridge"));
     copy_tree(&repo.join("runners/run-code"), &release.join("runners/run-code"));
     release
 }

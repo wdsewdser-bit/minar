@@ -3,8 +3,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { isMain } from "../../bridge/is-main.mjs";
 import { analyzeSamples, distribution } from "./eval-analysis.mjs";
 
 const VERSION = 1;
@@ -444,7 +444,7 @@ export async function main(argv) {
       });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta.url)) {
   try {
     const result = await main(process.argv.slice(2));
     console.log(JSON.stringify(result, null, 2));
