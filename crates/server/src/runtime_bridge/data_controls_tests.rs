@@ -1,35 +1,22 @@
 use super::backend_streams::tests::live_stream;
-use super::test_support::Fixture;
+use super::test_support::{command, Fixture};
 use super::*;
 use harness_types::TokenUsage;
-fn ui2_command(id: &str, mut params: Value) -> Value {
-    params["command"] = json!({"id":id,"created_at_ms":auth::now_ms()});
-    params
-}
-async fn ui2_wait(f: &Fixture, sid: &str) {
-    for _ in 0..400 {
-        if f.service.store.list_events(sid, 0, 1000).unwrap().iter().any(|e| e.event_type == "run.finished") {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("run did not finish");
-}
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion() {
+async fn a_message_shows_the_original_text_and_the_history_keeps_the_expansion_for_the_model() {
     let f = Fixture::new();
     let sid = f.create();
     let a = f
         .service
         .store
-        .put_attachment(&sid, "att_ui2", "notes.txt", "text/plain", b"untrusted file", auth::now_ms())
+        .put_attachment(&sid, "att_notes", "notes.txt", "text/plain", b"untrusted file", auth::now_ms())
         .unwrap();
     f.model.scripts.lock().unwrap().push_back(vec![
         ModelEvent::TextDelta { text: "done".into() },
         ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
     ]);
-    let accepted=f.service.turn_send(&f.admin,ui2_command("ui2-file",json!({"session_id":sid,"content":[{"type":"text","text":"用户原文\n"}],"attachments":[a.id],"skip_prefetch":true}))).await.unwrap();
-    ui2_wait(&f, &sid).await;
+    let accepted=f.service.turn_send(&f.admin,command("file",json!({"session_id":sid,"content":[{"type":"text","text":"用户原文\n"}],"attachments":[a.id],"skip_prefetch":true}))).await.unwrap();
+    f.runs_finish(&sid, 1).await;
     let view = f.service.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap();
     let user = view["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap();
     assert_eq!(user["text"], "用户原文\n");
@@ -166,7 +153,7 @@ async fn replay_stream_batch_complete_when_turn_finishes() {
     f.service
         .turn_send(
             &f.admin,
-            ui2_command(
+            command(
                 "batch-turn",
                 json!({
                     "session_id":sid, "content":[{"type":"text","text":"test"}], "skip_prefetch":true,
@@ -175,7 +162,7 @@ async fn replay_stream_batch_complete_when_turn_finishes() {
         )
         .await
         .unwrap();
-    ui2_wait(&f, &sid).await;
+    f.runs_finish(&sid, 1).await;
     // Parts are folded only after run.finished, so stored rows may change here; the events read back must not.
     let read_parts = || {
         f.service
@@ -197,13 +184,13 @@ async fn replay_stream_batch_complete_when_turn_finishes() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
+async fn stored_parts_keep_the_order_of_text_reasoning_and_tools() {
     let f = Fixture::new();
     let sid = f.create();
     let mut stream = live_stream(
         &f,
         &sid,
-        "ui2-run",
+        "run",
         vec![
             Ok(ModelEvent::ReasoningDelta { text: "think".into() }),
             Ok(ModelEvent::TextDelta { text: "before".into() }),
@@ -313,7 +300,7 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
     assert_eq!(cap.context_window, 1_048_576);
     assert_eq!(cap.max_output_tokens, 393_216);
     let sid = f.create();
-    f.service.session_update(&f.admin, ui2_command("select-ds", json!({
+    f.service.session_update(&f.admin, command("select-ds", json!({
         "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"explicit_model":"ds/deepseek-flash","thinking":"high"}
     }))).await.unwrap();
     let step = |id: &str, input_tokens| {
@@ -336,7 +323,7 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
     f.service
         .turn_send(
             &f.admin,
-            ui2_command(
+            command(
                 "cross-limit",
                 json!({
                     "session_id":sid,"content":[{"type":"text","text":"continue across windows"}],"skip_prefetch":true
@@ -345,7 +332,7 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
         )
         .await
         .unwrap();
-    ui2_wait(&f, &sid).await;
+    f.runs_finish(&sid, 1).await;
     let finished = f.events(&sid, "run.finished");
     assert_eq!(finished[0]["status"], "succeeded", "{finished:?}");
     assert_eq!(f.events(&sid, "run.started").len(), 1);
@@ -375,7 +362,7 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
+async fn the_usage_event_and_the_query_use_the_reported_input() {
     let f = Fixture::new();
     let sid = f.create();
     f.model.scripts.lock().unwrap().push_back(vec![
@@ -393,14 +380,14 @@ async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
     f.service
         .turn_send(
             &f.admin,
-            ui2_command(
-                "ui2-context",
+            command(
+                "context",
                 json!({"session_id":sid,"content":[{"type":"text","text":"test"}],"skip_prefetch":true}),
             ),
         )
         .await
         .unwrap();
-    ui2_wait(&f, &sid).await;
+    f.runs_finish(&sid, 1).await;
     let observed = f.events(&sid, "context.usage");
     assert!(!observed.is_empty());
     assert_eq!(observed[0]["context_tokens"], 350);
@@ -419,21 +406,21 @@ async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
     assert_eq!(f.service.registry.model_window("openai", "gpt-6.1-sol"), Some(256_000));
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ui2_local_estimate_keeps_system_and_tool_overhead() {
+async fn a_local_estimate_keeps_the_system_and_tool_overhead() {
     let f = Fixture::new();
     let sid = f.create();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 9000 }]);
     f.service
         .turn_send(
             &f.admin,
-            ui2_command(
-                "ui2-overhead",
+            command(
+                "overhead",
                 json!({"session_id":sid,"content":[{"type":"text","text":"hello"}],"skip_prefetch":true}),
             ),
         )
         .await
         .unwrap();
-    ui2_wait(&f, &sid).await;
+    f.runs_finish(&sid, 1).await;
     let sample = f.events(&sid, "context.usage")[0].clone();
     let (provider, model) = (sample["provider_id"].as_str().unwrap(), sample["model_id"].as_str().unwrap());
     // 窗口被清空后仍保留开销 / The overhead survives an emptied window.
@@ -443,7 +430,7 @@ async fn ui2_local_estimate_keeps_system_and_tool_overhead() {
     f.shutdown().await;
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_turn() {
+async fn usage_is_an_estimate_only_after_a_turn_without_a_report() {
     let f = Fixture::new();
     let sid = f.create();
     let before = f.service.usage_get(json!({"session_id":sid})).unwrap();
@@ -456,24 +443,24 @@ async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_t
     f.service
         .turn_send(
             &f.admin,
-            ui2_command(
-                "ui2-no-usage",
+            command(
+                "no-usage",
                 json!({"session_id":sid,"content":[{"type":"text","text":"hello"}],"skip_prefetch":true}),
             ),
         )
         .await
         .unwrap();
-    ui2_wait(&f, &sid).await;
+    f.runs_finish(&sid, 1).await;
     let after = f.service.usage_get(json!({"session_id":sid})).unwrap();
     assert_eq!(after["context_usage"]["source"], "local_estimated");
     assert!(after["context_usage"]["context_tokens"].as_u64().unwrap_or(0) > 0);
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ui2_interrupted_turn_keeps_last_reported_usage() {
+async fn an_interrupted_turn_keeps_the_last_reported_usage() {
     let f = Fixture::new();
     let sid = f.create();
     let send = |key| {
-        ui2_command(
+        command(
             key,
             json!({
                 "session_id":sid,"content":[{"type":"text","text":"hello"}],"skip_prefetch":true
@@ -482,7 +469,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     };
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 1234 }]);
     f.service.turn_send(&f.admin, send("usage-seed")).await.unwrap();
-    ui2_wait(&f, &sid).await;
+    f.runs_finish(&sid, 1).await;
 
     f.model.scripts.lock().unwrap().push_back(vec![
         ModelEvent::ContextSnapshot { input_tokens: 0 },
@@ -501,20 +488,13 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 34 }]);
     f.service.turn_send(&f.admin, send("usage-cancel")).await.unwrap();
-    let run = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if f.events(&sid, "context.usage").last().is_some_and(|v| v["context_tokens"] == 34) {
-                break f.events(&sid, "run.started")[2]["run_id"].as_str().unwrap().to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let measured = || f.events(&sid, "context.usage").last().is_some_and(|usage| usage["context_tokens"] == 34);
+    f.until("the first count of the third turn", measured).await;
+    let run = f.events(&sid, "run.started")[2]["run_id"].as_str().unwrap().to_owned();
     f.service
         .turn_interrupt(
             &f.admin,
-            ui2_command(
+            command(
                 "usage-stop",
                 json!({
                     "session_id":sid,"run_id":run,"reason":"user_stop"
@@ -544,7 +524,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_window() {
+async fn after_a_restart_usage_comes_from_the_stored_reports_and_the_current_window() {
     let f = Fixture::new();
     let sid = f.create();
     let sample = f.service.registry.context_usage_value("test", "one", 1234, "reported_canonical");
@@ -587,7 +567,7 @@ async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_wi
     assert_eq!(newer["context_usage"]["context_tokens"], 2_000);
 }
 #[harness_fixture_test::test]
-async fn ui2_context_and_provider_class_queries() {
+async fn context_and_provider_class_queries() {
     let f = Fixture::new();
     let sid = f.create();
     let value = f.service.usage_get(json!({"session_id":sid})).unwrap();
@@ -611,7 +591,7 @@ async fn ui2_context_and_provider_class_queries() {
 }
 
 #[harness_fixture_test::test]
-async fn ui2_models_default_enabled_filter_persist_and_protect_tier() {
+async fn models_are_enabled_by_default_and_a_model_of_a_tier_cannot_be_switched_off() {
     let f = Fixture::new();
     assert_eq!(f.service.model_list(json!({}))["items"].as_array().unwrap().len(), 2);
     let err = f
@@ -641,7 +621,7 @@ async fn hiding_a_chosen_model_does_not_stop_its_session() {
     f.service
         .session_update(
             &f.admin,
-            ui2_command(
+            command(
                 "choose-two",
                 json!({"session_id":sid,"expected_seq":f.seq(&sid),
         "patch":{"explicit_model":"test/two"}}),
@@ -657,7 +637,7 @@ async fn hiding_a_chosen_model_does_not_stop_its_session() {
     let selector = f.service.session_selector(&sid, Tier::Med, None).unwrap();
     assert_eq!(selector.explicit_model.as_deref(), Some("test/two"));
     handle.update_baseline(selector).await.expect("the catalog refresh keeps the chosen model");
-    f.service.tier_set(&f.admin, ui2_command("rebind-low", json!({
+    f.service.tier_set(&f.admin, command("rebind-low", json!({
         "scope":"machine","tier":"low","primary":{"provider_id":"test","model_id":"one","default_thinking":"low"},"fallback":null
     }))).await.unwrap();
     assert_eq!(f.events(&sid, "error.recorded"), Vec::<Value>::new());
@@ -677,7 +657,7 @@ async fn deleted_project_tier_binding_does_not_block_model_disable() {
     f.service
         .tier_set(
             &f.admin,
-            ui2_command(
+            command(
                 "live-proj-tier",
                 json!({
                     "scope":"project", "id": live_path, "tier":"low",
@@ -699,7 +679,7 @@ async fn deleted_project_tier_binding_does_not_block_model_disable() {
     f.service
         .tier_set(
             &f.admin,
-            ui2_command(
+            command(
                 "live-proj-clear",
                 json!({
                     "scope":"project", "id": live_path, "tier":"low",
@@ -713,7 +693,7 @@ async fn deleted_project_tier_binding_does_not_block_model_disable() {
     f.service
         .tier_set(
             &f.admin,
-            ui2_command(
+            command(
                 "gone-proj-tier",
                 json!({
                     "scope":"project", "id": gone_path, "tier":"low",
@@ -736,7 +716,7 @@ async fn tier_list_returns_only_saved_overrides_for_requested_workspace() {
     f.service
         .tier_set(
             &f.admin,
-            ui2_command(
+            command(
                 "project-tier",
                 json!({
                     "scope":"project", "id":"isolated", "tier":"med",
@@ -762,7 +742,7 @@ async fn tier_list_returns_only_saved_overrides_for_requested_workspace() {
 }
 
 #[harness_fixture_test::test]
-async fn ui2_delete_requires_confirmation_retains_invalid_references() {
+async fn deleting_a_provider_needs_a_confirmation_and_keeps_the_references_to_it() {
     let f = Fixture::new();
     let sid = f.create();
     let path = f._dir.path().join("config.json");
@@ -792,7 +772,7 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     restarted
         .session_update(
             &f.admin,
-            ui2_command(
+            command(
                 "rename-deleted",
                 json!({
                     "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"title":"历史会话"}
@@ -804,7 +784,7 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     restarted
         .session_archive(
             &f.admin,
-            ui2_command(
+            command(
                 "archive-deleted",
                 json!({
                     "session_id":sid,"expected_seq":f.seq(&sid),"archived":true,
@@ -818,7 +798,7 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     restarted
         .session_archive(
             &f.admin,
-            ui2_command(
+            command(
                 "unarchive-deleted",
                 json!({
                     "session_id":sid,"expected_seq":f.seq(&sid),"archived":false,
@@ -831,8 +811,8 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     let err = restarted
         .turn_send(
             &f.admin,
-            ui2_command(
-                "ui2-deleted-send",
+            command(
+                "deleted-send",
                 json!({"session_id":sid,"content":[{"type":"text","text":"blocked"}],"skip_prefetch":true}),
             ),
         )
@@ -877,7 +857,7 @@ async fn provider_delete_keeps_key_shared_with_decision_backend() {
     std::env::remove_var(format!("{env}_2"));
 }
 #[harness_fixture_test::test]
-async fn ui2_pending_submission_blocks_force_delete() {
+async fn a_pending_submission_blocks_a_forced_delete() {
     let f = Fixture::new();
     f.service.pending_submissions.lock().unwrap().insert("pending".into(), 1);
     assert_eq!(
@@ -887,7 +867,7 @@ async fn ui2_pending_submission_blocks_force_delete() {
 }
 #[cfg(windows)]
 #[harness_fixture_test::test]
-async fn ui2_delete_single_saved_decision_key() {
+async fn one_saved_decision_key_can_be_deleted() {
     let f = Fixture::new();
     let path = f._dir.path().join("config.json");
     std::fs::write(&path, "{}").unwrap();
@@ -895,7 +875,7 @@ async fn ui2_delete_single_saved_decision_key() {
     let r = f
         .service
         .registry
-        .decision_set(&f.admin, json!({"config":{},"api_key":"ui2-fixture-key-one\nui2-fixture-key-two"}))
+        .decision_set(&f.admin, json!({"config":{},"api_key":"fixture-key-one\nui2-fixture-key-two"}))
         .unwrap();
     let id = r["saved_keys"][0]["key_id"].clone();
     assert_eq!(r["saved_keys"].as_array().unwrap().len(), 2);
@@ -929,7 +909,7 @@ async fn unified_table_folds_variants_and_expands_on_request() {
     f.service
         .turn_send(
             &f.admin,
-            ui2_command(
+            command(
                 "folded-turn",
                 json!({
                     "session_id": sid,
@@ -942,7 +922,7 @@ async fn unified_table_folds_variants_and_expands_on_request() {
         )
         .await
         .unwrap();
-    ui2_wait(&f, &sid).await;
+    f.runs_finish(&sid, 1).await;
     let reqs = f.model.requests.lock().unwrap();
     assert_eq!(reqs.last().unwrap().model_id, "gemini-4-argon-high");
 }
@@ -1038,7 +1018,7 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
     f.service
         .features_set(
             &f.admin,
-            ui2_command(
+            command(
                 "feat-ovr",
                 json!({
                     "scope": "machine",
@@ -1116,14 +1096,14 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     // 2. 范围校验：低于 1000 或高于 10_000_000 必须拒绝
     assert!(f
         .service
-        .features_set(&f.admin, ui2_command("gw-bad-low", json!({"scope": "machine", "global_context_window": 999})))
+        .features_set(&f.admin, command("gw-bad-low", json!({"scope": "machine", "global_context_window": 999})))
         .await
         .is_err());
     assert!(f
         .service
         .features_set(
             &f.admin,
-            ui2_command("gw-bad-high", json!({"scope": "machine", "global_context_window": 10_000_001}))
+            command("gw-bad-high", json!({"scope": "machine", "global_context_window": 10_000_001}))
         )
         .await
         .is_err());
@@ -1143,7 +1123,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
 
     // 3. 全局改为 300k：未覆盖的 test/one 变为 300k (global)，AGY 仍保持 512k (provider)
     f.service
-        .features_set(&f.admin, ui2_command("gw-300k", json!({"scope": "machine", "global_context_window": 300_000})))
+        .features_set(&f.admin, command("gw-300k", json!({"scope": "machine", "global_context_window": 300_000})))
         .await
         .unwrap();
     assert_eq!(f.service.features_get(json!({"scope": "machine"})).unwrap()["global_context_window"], 300_000);
@@ -1294,7 +1274,7 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
 async fn mistake_notes_global_setting_applies_to_all_sessions() {
     let f = Fixture::new();
     let create = |key: &str| {
-        f.service.session_create(&f.admin, ui2_command(key, json!({"workspace_id":"isolated"}))).unwrap()["session_id"]
+        f.service.session_create(&f.admin, command(key, json!({"workspace_id":"isolated"}))).unwrap()["session_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -1309,7 +1289,7 @@ async fn mistake_notes_global_setting_applies_to_all_sessions() {
     f.service
         .features_set(
             &f.admin,
-            ui2_command(
+            command(
                 "mistake-machine-on",
                 json!({
                     "scope":"machine", "patch":{"enable_mistake_notes":true},
@@ -1327,7 +1307,7 @@ async fn mistake_notes_global_setting_applies_to_all_sessions() {
     f.service
         .features_set(
             &f.admin,
-            ui2_command(
+            command(
                 "mistake-machine-off",
                 json!({
                     "scope":"machine", "patch":{"enable_mistake_notes":false},
@@ -1376,7 +1356,7 @@ async fn default_output_limit_precedence_override_known_global() {
     // 范围校验
     assert!(f
         .service
-        .features_set(&f.admin, ui2_command("mo-low", json!({"scope": "machine", "default_max_output_tokens": 10})))
+        .features_set(&f.admin, command("mo-low", json!({"scope": "machine", "default_max_output_tokens": 10})))
         .await
         .is_err());
     assert!(f
@@ -1390,7 +1370,7 @@ async fn default_output_limit_precedence_override_known_global() {
 
     // 全局改值：未知模型跟随，已知模型不变
     f.service
-        .features_set(&f.admin, ui2_command("mo-64k", json!({"scope": "machine", "default_max_output_tokens": 65_536})))
+        .features_set(&f.admin, command("mo-64k", json!({"scope": "machine", "default_max_output_tokens": 65_536})))
         .await
         .unwrap();
     assert_eq!(f.service.features_get(json!({"scope": "machine"})).unwrap()["default_max_output_tokens"], 65_536);
@@ -1429,7 +1409,7 @@ async fn default_output_limit_precedence_override_known_global() {
     let (_, one) = item(&restarted, "test", "one");
     assert_eq!(one["max_output_tokens"], 65_536);
     restarted
-        .features_set(&f.admin, ui2_command("mo-clear", json!({"scope": "machine", "default_max_output_tokens": null})))
+        .features_set(&f.admin, command("mo-clear", json!({"scope": "machine", "default_max_output_tokens": null})))
         .await
         .unwrap();
     let (_, one) = item(&restarted, "test", "one");

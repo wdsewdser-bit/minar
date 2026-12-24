@@ -3,7 +3,7 @@
 use super::*;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w12_run_code_permission_denied_and_cancel() {
+async fn run_code_reports_a_denied_permission_and_a_cancel() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -76,7 +76,7 @@ async fn run_into_timeout(
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w12_review_timeout_cancels_permission_wait_and_blocks_late_approval() {
+async fn a_timeout_ends_the_wait_for_a_permission_and_blocks_a_late_approval() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -108,7 +108,7 @@ async fn w12_review_timeout_cancels_permission_wait_and_blocks_late_approval() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w12_review_unawaited_write_is_drained_on_approve_and_reject() {
+async fn a_write_nobody_awaits_is_drained_on_approval_and_rejection() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -194,7 +194,7 @@ async fn w12_review_unawaited_write_is_drained_on_approve_and_reject() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w12_review_failure_preserves_batch_report_preflight_and_structured_error_detail() {
+async fn a_failure_keeps_the_batch_report_the_preflight_and_the_error_detail() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();

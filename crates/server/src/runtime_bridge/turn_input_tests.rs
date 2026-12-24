@@ -6,11 +6,11 @@ use super::*;
 // 接受与定稿共用一条用户消息；幂等重试也不能再创建一条。
 // Acceptance and finalization share one user message, including idempotent retries.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r2_successful_turn_has_one_canonical_user_message_even_after_retry() {
+async fn a_successful_turn_has_one_user_message_even_after_a_retry() {
     let f = Fixture::new();
     let sid = f.create();
     let params = command(
-        "r2-one-input",
+        "one-input",
         json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"one canonical message"}]}),
     );
     let first = f.service.turn_send(&f.admin, params.clone()).await.unwrap();
@@ -37,14 +37,14 @@ async fn r2_successful_turn_has_one_canonical_user_message_even_after_retry() {
 // 相同文本不是幂等键；并发工具及进程重启共享同一持久会话。
 // Identical text is not an idempotency key; concurrent tools and restarted processes share one session.
 #[test]
-fn r2_repeated_input_concurrent_write_child() {
-    let Ok(root) = std::env::var("HARNESS_R2_COMBINED_ROOT") else {
+fn repeated_input_concurrent_write_child() {
+    let Ok(root) = std::env::var("HARNESS_REPEATED_INPUT_ROOT") else {
         return;
     };
     let root = PathBuf::from(root);
     let store = Store::open(harness_store::StoreConfig::new(root.join("data"))).unwrap();
-    let sid = std::env::var("HARNESS_R2_COMBINED_SID").unwrap();
-    let round = std::env::var("HARNESS_R2_COMBINED_ROUND").unwrap();
+    let sid = std::env::var("HARNESS_REPEATED_INPUT_SID").unwrap();
+    let round = std::env::var("HARNESS_REPEATED_INPUT_ROUND").unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(4));
     let workers: Vec<_> = (0..4)
         .map(|index| {
@@ -68,7 +68,7 @@ fn r2_repeated_input_concurrent_write_child() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once() {
+async fn repeated_text_of_distinct_commands_with_concurrent_writes_is_stored_once() {
     const SENDS: usize = 4;
     let f = Fixture::new();
     let sid = f.create();
@@ -80,7 +80,7 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "pending tools".into() }]);
     let send = |index| {
         command(
-            &format!("r2-identical-{index}"),
+            &format!("identical-{index}"),
             json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"same repeated input"}]}),
         )
     };
@@ -94,12 +94,12 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
                 let output = harness_process::command(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
-                        "runtime_bridge::turn_input_tests::r2_repeated_input_concurrent_write_child",
+                        "runtime_bridge::turn_input_tests::repeated_input_concurrent_write_child",
                         "--nocapture",
                     ])
-                    .env("HARNESS_R2_COMBINED_ROOT", &root)
-                    .env("HARNESS_R2_COMBINED_SID", &child_sid)
-                    .env("HARNESS_R2_COMBINED_ROUND", round.to_string())
+                    .env("HARNESS_REPEATED_INPUT_ROOT", &root)
+                    .env("HARNESS_REPEATED_INPUT_SID", &child_sid)
+                    .env("HARNESS_REPEATED_INPUT_ROUND", round.to_string())
                     .output()
                     .unwrap();
                 (
@@ -177,11 +177,11 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
 
 // The durable idempotency key is (device_id, command_id), never message text.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
+async fn one_idempotency_key_used_at_the_same_time_stores_one_row() {
     let f = Fixture::new();
     let sid = f.create();
     let params = command(
-        "r2-same-key",
+        "same-key",
         json!({
             "session_id": sid, "skip_prefetch": true,
             "content": [{"type": "text", "text": "one accepted input"}]
@@ -197,7 +197,7 @@ async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
     assert_eq!(f.events(&sid, "input.enqueued").len(), 1);
     assert_eq!(f.events(&sid, "run.finished").len(), 1);
     let enqueued = &f.events(&sid, "input.enqueued")[0];
-    assert_eq!(enqueued["command_id"], "r2-same-key");
+    assert_eq!(enqueued["command_id"], "same-key");
     assert_eq!(enqueued["device_id"], f.admin.id);
     let accepted = enqueued["message_id"].clone();
     let (rows, dedupe): (i64, i64) = f
@@ -206,7 +206,7 @@ async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
         .read_with(|c| {
             Ok((
                 c.query_row("SELECT COUNT(*) FROM message WHERE session_id=?1 AND role='user'", [&sid], |r| r.get(0))?,
-                c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id='r2-same-key'", [], |r| r.get(0))?,
+                c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id='same-key'", [], |r| r.get(0))?,
             ))
         })
         .unwrap();
@@ -217,7 +217,7 @@ async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r2_user_message_upsert_by_canonical_id_is_idempotent() {
+async fn storing_a_user_message_again_under_its_id_changes_nothing() {
     use harness_runtime::{persist_turn_commit, StoreTurnCommitRequest, TowerStateSnapshot};
     let f = Fixture::new();
     let sid = f.create();

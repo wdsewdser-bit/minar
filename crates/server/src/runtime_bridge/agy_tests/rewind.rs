@@ -4,7 +4,7 @@ use super::*;
 
 // 取消后立即回退：终态前正文和笔记已完成 / Finalize partial text and notes before an immediate post-cancel revert.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
+async fn a_revert_right_after_a_cancel_waits_for_the_partial_answer() {
     let f = Fixture::new();
     let sid = f.create();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "seed".into() }]);
@@ -87,9 +87,9 @@ async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
     assert_eq!(f.restart().session_get(json!({"session_id":sid,"include":"timeline"})).unwrap(), before);
 }
 
-// W17: 后端发件箱失败不确认；重启仍可重试 / Failed backend streams never acknowledge the durable outbox.
+/// A failed stream does not acknowledge what waits for the backend, so it is sent again after a restart.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart() {
+async fn backend_context_is_acknowledged_only_after_the_turn_and_survives_a_restart() {
     let f = Fixture::new();
     let sid = f.create();
     f.service
@@ -151,7 +151,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
 
 // RPC 省略目标时也必须解析最近 squash，并在提交前拒绝不可交付锚点 / Validate the fallback squash boundary before an implicit RPC commit.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
+async fn an_implicit_squash_checks_that_the_fallback_can_deliver_it() {
     let f = Fixture::new();
     let sid = f.create();
     *f.model.caps.lock().unwrap() = Some(RequestCapabilities::native_api(200_000));
@@ -212,7 +212,7 @@ async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
 
 // 不安全的订阅检查点必须在 RPC 变更之前拒绝 / Reject unsafe subscription checkpoints before RPC mutation.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w17_unsafe_native_checkpoint_rpc_has_no_side_effects() {
+async fn a_refused_native_checkpoint_changes_nothing() {
     let f = Fixture::new();
     let sid = f.create();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "checkpoint seed".into() }]);
@@ -268,7 +268,7 @@ async fn w17_unsafe_native_checkpoint_rpc_has_no_side_effects() {
 
 // 白名单丢失必须作为持久失败暴露，不能悄悄继续 / Whitelist loss must be a durable failure, never silent continuation.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w17_rewind_whitelist_loss_is_a_durable_user_visible_failure() {
+async fn a_rewind_that_loses_the_whitelist_is_a_stored_failure_the_user_sees() {
     let f = Fixture::new();
     let sid = f.create();
     *f.model.failure.lock().unwrap() = Some(ProviderError::Protocol {
@@ -315,23 +315,23 @@ async fn w17_rewind_whitelist_loss_is_a_durable_user_visible_failure() {
 // AGY 明确退化为抽骨换窗，新 conversation 必须携带前缀并告警。
 // AGY explicitly degrades to skeletal handoff, with a prefixed new conversation and warnings.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
+async fn a_squash_becomes_a_handoff_with_a_warning_and_a_new_conversation() {
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
     let initial = install_agy(&f.service.registry, mock.clone());
-    let agents = f._dir.path().join("agents-w17");
+    let agents = f._dir.path().join("agents");
     let mut config = initial.config().clone();
     config.agents_dir = Some(agents.clone());
     let bridge = Arc::new(AgyBridge::with_runner(config, mock.clone()));
     f.service.registry.set_agy_bridge(bridge.clone());
     let sid = create_agy_session(&f).await;
-    mock.push(vec![agy_init_line("conv-old"), agy_result_line("conv-old", "W17_AGY_T1")], Duration::ZERO);
+    mock.push(vec![agy_init_line("conv-old"), agy_result_line("conv-old", "AGY_T1")], Duration::ZERO);
     f.service
         .turn_send(
             &f.admin,
             command(
                 "agy-first",
-                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"remember W17_AGY_T1"}]}),
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"remember AGY_T1"}]}),
             ),
         )
         .await
@@ -344,7 +344,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     // regression is reported by the cancellation assertion rather than a hanging test.
     child_done.cancel();
     f.service.registry.subagent_runs.lock().unwrap().insert(
-        "w17-live-child".into(),
+        "live-child".into(),
         subagent_background::LiveRun {
             hot: None,
             parent: sid.clone(),
@@ -358,7 +358,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     );
     let result=f.service.session_context_mutate(&f.admin,"session.compact",command("agy-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":tower["active_checkpoint_id"],"mode":"rewind_squash"}))).await.unwrap();
     assert_eq!(result["squash_outcome"]["outcome"], "degrade_to_handoff_only");
-    f.service.registry.subagent_runs.lock().unwrap().remove("w17-live-child");
+    f.service.registry.subagent_runs.lock().unwrap().remove("live-child");
     assert!(!child_cancel.is_cancelled(), "rotate-only compact must not cancel a live child");
     let after = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
     assert_eq!(result["epoch_id"], after["tower_summary"]["epoch_id"]);
@@ -377,7 +377,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     f.runs_finish(&sid, 2).await;
     assert!(!mock.last_argv().contains("--conversation conv-old"));
     let agent = std::fs::read_to_string(agents.join(format!("harness-{sid}")).join("agent.md")).unwrap();
-    assert!(agent.contains("W17_AGY_T1"), "{agent}");
+    assert!(agent.contains("AGY_T1"), "{agent}");
     let warnings = f.events(&sid, "provider.warning");
     assert!(warnings.iter().any(|w| w["code"] == "SQUASH_HANDOFF_ONLY"));
     assert!(warnings.iter().any(|w| w["code"] == "AGY_HANDOFF_REBUILD"));

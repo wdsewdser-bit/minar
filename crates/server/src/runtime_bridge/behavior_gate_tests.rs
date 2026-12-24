@@ -52,7 +52,7 @@ fn find_tool_result_content(req: &PreparedRequest, call_id: &str) -> String {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_soft_gate_off_is_byte_for_byte_identical_and_never_constructs_gate() {
+async fn without_the_soft_gate_no_byte_changes_and_no_gate_is_built() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(
@@ -65,13 +65,13 @@ line 3
     .unwrap();
 
     // Baseline sessions with soft_gate=false vs soft_gate=false + other defaults, plus default (soft_gate=true)
-    let sid_off = create_isolated_session(&f, "d4-off-1", false, "auto_approve", false, false);
+    let sid_off = create_isolated_session(&f, "off-1", false, "auto_approve", false, false);
     let sid_off_defaults = f
         .service
         .session_create(
             &f.admin,
             command(
-                "d4-off-defaults",
+                "off-defaults",
                 json!({
                     "workspace_id": "isolated",
                     "policy_id": "auto_approve",
@@ -88,7 +88,7 @@ line 3
         .session_create(
             &f.admin,
             command(
-                "d4-default-on",
+                "default-on",
                 json!({
                     "workspace_id": "isolated",
                     "policy_id": "auto_approve",
@@ -167,7 +167,7 @@ line 3
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_soft_gate_on_consecutive_micro_hint_only_run_code_attaches_hint_only_to_model_view() {
+async fn consecutive_micro_calls_of_run_code_get_a_hint_that_only_the_model_sees() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(
@@ -180,7 +180,7 @@ delta
     )
     .unwrap();
 
-    let sid = create_isolated_session(&f, "d4-micro", true, "auto_approve", false, false);
+    let sid = create_isolated_session(&f, "micro", true, "auto_approve", false, false);
 
     // Three consecutive MicroHintOnly-triggering run_code calls:
     // 1) single h.grep without context_lines
@@ -255,7 +255,7 @@ delta
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
+async fn a_stall_in_a_full_context_executes_without_retry_and_isolates_the_slump() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(
@@ -265,7 +265,7 @@ async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
     )
     .unwrap();
 
-    let sid = create_isolated_session(&f, "d4-stall-session", true, "auto_approve", false, false);
+    let sid = create_isolated_session(&f, "stall-session", true, "auto_approve", false, false);
     let mut features = HarnessFeatures::ultra_saver();
     features.soft_gate = true;
     features.enable_rationale = false;
@@ -351,7 +351,7 @@ async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but_invalid_argsionale_does_not() {
+async fn permission_path_and_argument_errors_come_before_the_gate() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(
@@ -361,7 +361,7 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
     )
     .unwrap();
 
-    let sid = create_isolated_session(&f, "d4-perm", true, "deny_unapproved", true, true);
+    let sid = create_isolated_session(&f, "perm", true, "deny_unapproved", true, true);
     let runner = {
         let sessions = f.service.sessions.lock().unwrap();
         Arc::clone(&sessions.get(&sid).unwrap().session_tool_runner)
@@ -460,7 +460,7 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_mcp_bridge_path_run_code_shares_behavior_gate_and_isolates_slump() {
+async fn run_code_through_the_bridge_shares_the_gate_and_isolates_the_slump() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(
@@ -471,7 +471,7 @@ bridge line 2
     )
     .unwrap();
 
-    let sid = create_isolated_session(&f, "d4-mcp-bridge", true, "auto_approve", false, false);
+    let sid = create_isolated_session(&f, "mcp-bridge", true, "auto_approve", false, false);
     let (endpoint, token, _ws) = f.service.registry.agy_mcp().session_env(&sid).unwrap();
     let runner = {
         let sessions = f.service.sessions.lock().unwrap();
@@ -560,7 +560,7 @@ bridge line 2
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_micro_hint_only_capped_at_three_per_session_and_stall_unaffected() {
+async fn micro_hints_stop_after_three_per_session_and_leave_the_stall_hint_alone() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(
@@ -572,7 +572,7 @@ line3
     )
     .unwrap();
 
-    let sid = create_isolated_session(&f, "d4-micro-cap", true, "auto_approve", false, false);
+    let sid = create_isolated_session(&f, "micro-cap", true, "auto_approve", false, false);
 
     // Phase 1: 10 consecutive run_code calls that trigger MicroHintOnly (whole-file h.read without start/end).
     // Only the first MICRO_HINT_MAX_PER_SESSION (3) should inject _harness_hint into model_view.
@@ -655,7 +655,7 @@ line3
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_soft_gate_whole_file_read_only_hints_for_large_files() {
+async fn only_large_files_get_the_hint_about_whole_file_reads() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(
@@ -683,7 +683,7 @@ line 4
         .session_create(
             &f.admin,
             command(
-                "d4-classic-read-size",
+                "classic-read-size",
                 json!({
                     "workspace_id": "isolated",
                     "policy_id": "auto_approve",
@@ -726,7 +726,7 @@ line 4
     );
 
     // 2) run_code h.read: small file should NOT hint, large file SHOULD hint
-    let sid_rc = create_isolated_session(&f, "d4-rc-read-size", true, "auto_approve", false, false);
+    let sid_rc = create_isolated_session(&f, "rc-read-size", true, "auto_approve", false, false);
     let rc_runner = {
         let sessions = f.service.sessions.lock().unwrap();
         sessions.get(&sid_rc).unwrap().session_tool_runner.clone()
@@ -778,7 +778,7 @@ line 4
 }
 
 #[harness_fixture_test::test]
-async fn d4_report_exempts_rationale_ignores_behavior_gate_and_persists_text() {
+async fn a_report_needs_no_rationale_passes_the_gate_and_is_stored() {
     let f = Fixture::new();
     let sid = create_isolated_session(&f, "c-report", true, "auto_approve", true, false);
     let runner = {
@@ -823,11 +823,11 @@ async fn d4_report_exempts_rationale_ignores_behavior_gate_and_persists_text() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_single_write_patch_and_error_calls_never_emit_micro_hint_only() {
+async fn single_writes_patches_and_errors_get_no_micro_hint() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("app.js"), "const v = 1;\n").unwrap();
-    let sid = create_isolated_session(&f, "d4-no-micro-on-write", true, "auto_approve", false, false);
+    let sid = create_isolated_session(&f, "no-micro-on-write", true, "auto_approve", false, false);
     let runner = {
         let sessions = f.service.sessions.lock().unwrap();
         sessions.get(&sid).unwrap().session_tool_runner.clone()

@@ -213,7 +213,7 @@ fn permission_preview_shows_the_real_change_and_says_when_it_is_cut() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r2_permission_request_includes_file_path_and_bounded_preview() {
+async fn a_permission_request_includes_the_file_path_and_a_bounded_preview() {
     let f = Fixture::new();
     let sid = f.create();
     let details =
@@ -221,7 +221,7 @@ async fn r2_permission_request_includes_file_path_and_bounded_preview() {
     let (id, _rx, _deadline) = f
         .service
         .permissions
-        .request_permission_details(&sid, "r2-call", "write", json!(["preview.txt"]), details)
+        .request_permission_details(&sid, "call", "write", json!(["preview.txt"]), details)
         .unwrap();
     let event = &f.events(&sid, "permission.requested")[0];
     assert_eq!(event["resources"][0], "preview.txt");

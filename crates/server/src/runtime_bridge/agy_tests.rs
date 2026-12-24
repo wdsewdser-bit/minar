@@ -10,8 +10,6 @@ mod conversation;
 mod gateway;
 mod rewind;
 
-// ── W14 r1 回归：重启续接 / 取消归档 / 旧 run 停止（P1/P2） ──
-
 struct AgyScript {
     lines: Vec<String>,
     hold: Duration,

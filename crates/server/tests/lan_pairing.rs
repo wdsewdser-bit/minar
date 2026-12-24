@@ -1,4 +1,4 @@
-//! W16a：局域网入口、一次性配对与设备撤销 / LAN ingress, one-shot pairing and device revocation.
+//! The entry from the local network, the pairing that works once, and the revocation of devices.
 use axum::{
     body::Body,
     http::{HeaderMap, Request, StatusCode},

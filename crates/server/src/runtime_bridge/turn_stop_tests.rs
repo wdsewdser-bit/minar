@@ -43,7 +43,7 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
 
 /// The first stop cancels the turn it names and keeps what the model has said and measured so far.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
+async fn the_first_stop_cancels_a_streaming_turn_and_keeps_its_partial_text() {
     let raw = r#"partial output <note kind="progress" status="active">keep this note</note>"#;
     for partial in [Some(raw), None] {
         let f = Fixture::new();
@@ -58,7 +58,7 @@ async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
             .turn_send(
                 &f.admin,
                 command(
-                    "r2-stop-send",
+                    "stop-send",
                     json!({
                         "session_id": sid, "skip_prefetch": true,
                         "content": [{"type": "text", "text": "long turn"}],
@@ -79,7 +79,7 @@ async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
             .turn_interrupt(
                 &f.admin,
                 command(
-                    "r2-first-stop",
+                    "first-stop",
                     json!({
                         "session_id": sid, "run_id": run, "reason": "user_stop",
                     }),

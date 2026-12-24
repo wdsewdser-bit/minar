@@ -1,5 +1,5 @@
-//! W14 共享 MCP 工具 loopback 端点（仅供 `bridge/mcp/harness-tools.mjs` 经本机回环调用）。
-//! 普通工具复用 `SessionToolRunner`；有能力的桥接可通过会话 Actor 设置 `effort`。
+//! The MCP server on loopback. The bridge processes call the tools of their session here (`bridge/mcp/harness-tools.mjs`), and
+//! the windows of API sessions use its context tools. Tools run in the `SessionToolRunner` of the session.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
