@@ -223,16 +223,6 @@ pub fn execute_store_record_note(
         .map_err(RuntimeError::from)
 }
 
-/// 在 Store 单写事务中同步落盘热文件工作集条目的更新（返回前即可重放）。
-/// Persist a hot-file workset entry in Store before returning to caller.
-pub fn execute_store_upsert_hot_file(
-    store: &Store,
-    session_id: &SessionId,
-    file: &HotFileEntry,
-) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
-    execute_store_upsert_hot_files(store, session_id, std::slice::from_ref(file))
-}
-
 /// 在 Store 单写事务中批量落盘热文件工作集条目更新（合并为单事务写入）。
 /// Persist a batch of hot-file workset entries in Store in a single write transaction.
 pub fn execute_store_upsert_hot_files(

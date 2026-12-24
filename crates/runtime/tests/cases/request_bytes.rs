@@ -76,9 +76,8 @@ async fn record_session(caps: RequestCapabilities, boundary: InputBoundary) -> V
     let mut first = TurnRequest::new("Check the parser.");
     first.system_layers = vec!["Project rule: keep it small.".into()];
     first.harness_notes = vec![("env".into(), "Windows".into())];
-    let mut second = TurnRequest::new("Go on.");
-    second.user_steer_notes = vec!["Mind the tests.".into()];
-    let mut outcomes = vec![actor.submit_turn(first).await.unwrap(), actor.submit_turn(second).await.unwrap()];
+    let mut outcomes =
+        vec![actor.submit_turn(first).await.unwrap(), actor.submit_turn(TurnRequest::new("Go on.")).await.unwrap()];
     actor
         .compact(ActorCompactRequest {
             mode: CompactMode::SkeletalHandoff,

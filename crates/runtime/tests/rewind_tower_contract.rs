@@ -7,11 +7,10 @@ use futures_core::Stream;
 use harness_context::{estimate_tokens, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, SquashOutcome};
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::{
-    execute_store_pin_toggle, execute_store_revert_with_hook, execute_store_rewind_squash,
-    execute_store_skeletal_handoff, reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest,
-    ContextAssemblyConfig, ContextRevertMode, ManualClock, RestoreApplyHook, RevertRequest, RevertTarget,
-    RuntimeBackend, SessionActorConfig, SessionActorHandle, StoreRewindSquashRequest, TierRouterConfig, ToolExecResult,
-    ToolRunner, TowerEngine, TurnRequest, WindowUsageSource,
+    execute_store_pin_toggle, execute_store_revert_with_hook, execute_store_skeletal_handoff,
+    reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest, ContextAssemblyConfig,
+    ContextRevertMode, ManualClock, RestoreApplyHook, RevertRequest, RevertTarget, RuntimeBackend, SessionActorConfig,
+    SessionActorHandle, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine, TurnRequest, WindowUsageSource,
 };
 use harness_store::{
     CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreConfig, StoreError,
@@ -400,15 +399,15 @@ fn tower_prefix_and_catalog_are_locked_until_next_epoch() {
     let mut engine = TowerEngine::new(Default::default());
     let features = HarnessFeatures::default();
     let caps = RequestCapabilities::native_api(300);
-    let first = engine.assemble_request(&features, &caps, &[], &[], &[], true);
+    let first = engine.assemble_request(&features, &caps, &[], &[], true);
     let tools = [json!({"name":"new_tool","input_schema":{"type":"object"}})];
     let skills = ["new_skill".to_owned()];
-    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], false, &tools, &skills);
     // Standing layers are locked within an epoch; the live tool catalog is not.
     assert_eq!(first.system_layers, second.system_layers);
     assert_ne!(first.tools_schema, second.tools_schema);
     engine.state_mut().epoch_no += 1;
-    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], false, &tools, &skills);
     assert_ne!(first.prefix_blob, next.prefix_blob);
 }
 
@@ -1472,16 +1471,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     )
     .unwrap();
 
-    // 写入高活跃度热文件与永久 Pin（FileSlice + Note）
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "crates/runtime/src/actor.rs".to_string(),
-            rev_short: "abcd1234".to_string(),
-            last_touched_seq: 1,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
+    // Permanent pins: a file slice and a note.
     handle.toggle_pin(PinTargetKind::FileSlice, "crates/runtime/src/rewind.rs:1-40", true).await.unwrap();
     handle
         .record_note(LedgerNoteEntry {
@@ -1502,22 +1492,18 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     let msg1_id = handle.context_snapshot().await.unwrap().window_messages[0].id.0.clone();
     handle.toggle_pin(PinTargetKind::Message, &msg1_id, true).await.unwrap();
 
-    // 同输入多次 assemble_current_context：100% 字节确定性
-    let a1 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    let a2 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert_eq!(a1.canonical_blob, a2.canonical_blob);
-    assert_eq!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
-    assert!(a1.budget.layer3_within_cap);
-    assert!(a1.budget.layer3_cap_tokens <= 15_000);
-    assert!(
-        estimate_tokens(a1.system_layers.get(2).map(String::as_str).unwrap_or("")) <= 15_000,
-        "Layer 3 skeletal tower must respect 15k ceiling"
-    );
-
-    // Turn 2（同纪元）：前缀缓存 BLAKE3 必须与 Turn 1 完全一致！
+    // Turn 2 (same epoch): the cached prefix must be the one Turn 1 sent.
     let t2 = handle.submit_turn(TurnRequest::new("Second question in same epoch")).await.unwrap();
     assert_eq!(t1.epoch_no, t2.epoch_no);
+    assert!(t1.prefix_blake3.is_some());
     assert_eq!(t1.prefix_blake3, t2.prefix_blake3, "within an epoch, prefix_blake3 must remain byte-identical");
+    let requests = backend.requests();
+    assert_eq!(requests[0].system_layers, requests[1].system_layers);
+    assert_eq!(requests[0].tools_schema, requests[1].tools_schema);
+    assert!(
+        estimate_tokens(&requests[1].system_layers[2]) <= 15_000,
+        "Layer 3 skeletal tower must respect 15k ceiling"
+    );
 
     // 再追加超过 Tier 3（10k tokens）窗口的增量消息，驱动抽骨换窗生成 ChapterCard 并保持 Layer 3 <= 15k
     handle
@@ -1545,8 +1531,10 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
         .await
         .unwrap();
     assert_eq!(handoff.epoch_no, 2);
-    let post_handoff_assembled = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    let layer3 = post_handoff_assembled.system_layers.get(2).expect("layer3 must exist");
+    handle.submit_turn(TurnRequest::new("First question of the next epoch")).await.unwrap();
+    let after_handoff = backend.requests().pop().unwrap();
+    let layer3 = after_handoff.system_layers.get(2).expect("layer3 must exist");
+    assert!(estimate_tokens(layer3) <= 15_000);
     assert!(layer3.contains("First question with locked epoch prefix"));
     assert!(layer3.contains("crates/runtime/src/rewind.rs:1-40"));
     assert!(layer3.contains("Always check external BLAKE3 before restore"));
@@ -2643,25 +2631,28 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
 
     let backend1 = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(200_000),
-        vec![ScriptedStep {
-            events: vec![
-                ModelEvent::TextDelta {
-                    text: r#"Implemented parser.
+        vec![
+            tool_call_step("c1"),
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta {
+                        text: r#"Implemented parser.
 <note kind="progress" task="t1" status="active">Parser done</note>"#
-                        .to_string(),
-                },
-                ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
-            ],
-        }],
+                            .to_string(),
+                    },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
+                ],
+            },
+        ],
     ));
-    let tools1 = Arc::new(ScriptedToolRunner::new(vec![]));
+    let tools1 = Arc::new(ScriptedToolRunner::new(vec![touching("src/lib.rs", "abc12345")]));
     let cfg1 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
         .with_workspace(workspace_id.clone(), ws_root.clone())
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let h1 = SessionActorHandle::spawn(cfg1, backend1, tools1).unwrap();
+    let h1 = SessionActorHandle::spawn(cfg1, Arc::clone(&backend1), tools1).unwrap();
 
-    h1.submit_turn(TurnRequest::new("Turn 1 normal")).await.unwrap();
+    let online = h1.submit_turn(TurnRequest::new("Turn 1 normal")).await.unwrap();
     h1.record_note(LedgerNoteEntry {
         id: "rpc-note-1".to_string(),
         kind: "decision".to_string(),
@@ -2673,17 +2664,9 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
     })
     .await
     .unwrap();
-    h1.upsert_hot_file(HotFileEntry {
-        path_display: "src/lib.rs".to_string(),
-        rev_short: "abc12345".to_string(),
-        last_touched_seq: 1,
-        is_pinned: false,
-    })
-    .await
-    .unwrap();
 
-    let online_assembled = h1.assemble_current_context(vec![], vec![]).await.unwrap();
     let online_snap = h1.context_snapshot().await.unwrap();
+    assert_eq!(online_snap.tower_state.hot_files.len(), 1);
     h1.shutdown().await.unwrap();
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
@@ -2694,15 +2677,25 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
         .with_workspace(workspace_id, ws_root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()))
         .with_reconstructed_context(reconstructed);
-    let h2 = SessionActorHandle::spawn(cfg2, backend2, tools2).unwrap();
+    let h2 = SessionActorHandle::spawn(cfg2, Arc::clone(&backend2), tools2).unwrap();
 
-    let restarted_assembled = h2.assemble_current_context(vec![], vec![]).await.unwrap();
     let restarted_snap = h2.context_snapshot().await.unwrap();
-    assert_eq!(restarted_assembled.prefix_blob.blake3, online_assembled.prefix_blob.blake3);
-    assert_eq!(restarted_assembled.canonical_blob.blake3, online_assembled.canonical_blob.blake3);
     assert_eq!(restarted_snap.tower_state.notes, online_snap.tower_state.notes);
     assert_eq!(restarted_snap.tower_state.hot_files, online_snap.tower_state.hot_files);
     assert_eq!(restarted_snap.tower_state.sealed_layer3_text, online_snap.tower_state.sealed_layer3_text);
+
+    // The next request extends the last one of the old process, so the provider cache still matches.
+    let restarted = h2.submit_turn(TurnRequest::new("Turn 2 after the restart")).await.unwrap();
+    assert!(online.prefix_blake3.is_some());
+    assert_eq!(restarted.prefix_blake3, online.prefix_blake3);
+    let sent_before = backend1.requests().pop().unwrap();
+    let sent_after = backend2.requests().remove(0);
+    assert_eq!(sent_after.system_layers, sent_before.system_layers);
+    assert_eq!(sent_after.tools_schema, sent_before.tools_schema);
+    // seq is not sent: it is provisional until the turn is stored.
+    let content =
+        |messages: &[harness_types::Message]| messages.iter().map(|m| (m.role, m.blocks.clone())).collect::<Vec<_>>();
+    assert_eq!(content(&sent_after.messages[..sent_before.messages.len()]), content(&sent_before.messages));
 
     h2.shutdown().await.unwrap();
 }
@@ -2893,12 +2886,11 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
-    handle.submit_turn(TurnRequest::new("Pinned baseline")).await.unwrap();
+    let baseline = handle.submit_turn(TurnRequest::new("Pinned baseline")).await.unwrap();
     let snap1 = handle.context_snapshot().await.unwrap();
     let cp1 = snap1.active_checkpoint_id.clone().unwrap();
     handle.toggle_pin(PinTargetKind::Message, snap1.window_messages[0].id.0.clone(), true).await.unwrap();
 
-    let assembled_before = handle.assemble_current_context(vec![], vec![]).await.unwrap();
     let snap_before = handle.context_snapshot().await.unwrap();
 
     record_disk_and_store_write(
@@ -2926,45 +2918,15 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     assert!(matches!(compact_out.squash_outcome, Some(SquashOutcome::Executed { .. })));
 
     let snap_after = handle.context_snapshot().await.unwrap();
-    let assembled_after = handle.assemble_current_context(vec![], vec![]).await.unwrap();
 
     assert_eq!(snap_after.epoch_no, snap_before.epoch_no);
     assert_eq!(snap_after.tower_state.sealed_layer3_text, snap_before.tower_state.sealed_layer3_text);
-    assert_eq!(assembled_after.prefix_blob.blake3, assembled_before.prefix_blob.blake3);
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(reconstructed.tower_state, snap_after.tower_state);
-
-    // 若明确请求 rebuild_layer3 = true，则推进新 epoch 并原子持久化同一状态
-    let rebuilt_out = execute_store_rewind_squash(
-        &store,
-        &StoreRewindSquashRequest {
-            session_id: session_id.clone(),
-            squash_input: harness_context::RewindSquashInput {
-                features: HarnessFeatures::default(),
-                capabilities: RequestCapabilities::native_api(200_000),
-                tx_start_checkpoint_id: Some(cp1.clone()),
-                tx_start_through_seq: snap1.checkpoints[0].through_seq,
-                tx_start_native_ref: None,
-                from_seq: snap1.checkpoints[0].through_seq + 1,
-                through_seq: snap_after.window_messages.last().map(|m| m.seq).unwrap_or(0),
-                has_applied_file_writes: true,
-                explicit_squash_requested: true,
-                preflight_status: harness_context::PreflightGateStatus::Passed,
-                rationales: vec![],
-                file_diffs: vec![],
-                window_messages: snap_after.window_messages.clone(),
-            },
-            tower_state: snap_after.tower_state.clone(),
-            file_change_cut: 0,
-            rebuild_layer3: true,
-            features: HarnessFeatures::default(),
-        },
-    )
-    .unwrap();
-    let after_rebuild = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    assert_eq!(after_rebuild.tower_state.epoch_no, snap_before.epoch_no + 1);
-    assert_eq!(Some(after_rebuild.tower_state), rebuilt_out.new_tower_state);
+    let after_squash = handle.submit_turn(TurnRequest::new("Continue after the squash")).await.unwrap();
+    assert!(baseline.prefix_blake3.is_some());
+    assert_eq!(after_squash.prefix_blake3, baseline.prefix_blake3);
 
     handle.shutdown().await.unwrap();
 }
@@ -4282,74 +4244,6 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
 }
 
 #[tokio::test]
-async fn upsert_hot_file_preserves_pin_and_matches_replay_on_immediate_restart() {
-    let tmp = TempDir::new().unwrap();
-    let ws_root = tmp.path().join("workspace");
-    fs::create_dir_all(&ws_root).unwrap();
-    let session_id = SessionId("sess-hotfile-pin-parity".to_string());
-    let workspace_id = WorkspaceId("ws-hotfile-pin-parity".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
-
-    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-        .with_store(Arc::clone(&store))
-        .with_workspace(workspace_id.clone(), ws_root.clone())
-        .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let handle = SessionActorHandle::spawn(
-        cfg,
-        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
-
-    // 1. 写入已 Pin 的热文件
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/lib.rs".to_string(),
-            rev_short: "rev1".to_string(),
-            last_touched_seq: 1,
-            is_pinned: true,
-        })
-        .await
-        .unwrap();
-
-    // 2. 更新同一热文件时传 is_pinned = false，在线与 Store 都必须保留原 Pin
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/lib.rs".to_string(),
-            rev_short: "rev2".to_string(),
-            last_touched_seq: 5,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
-
-    let online_snap = handle.context_snapshot().await.unwrap();
-    assert_eq!(online_snap.tower_state.hot_files.len(), 1);
-    assert_eq!(online_snap.tower_state.hot_files[0].rev_short, "rev2");
-    assert!(online_snap.tower_state.hot_files[0].is_pinned);
-
-    // 3. 立即关闭并重启重建，事件重放与重建后的在线状态必须与重启前完全一致
-    handle.shutdown().await.unwrap();
-    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    assert_eq!(reconstructed.tower_state.hot_files, online_snap.tower_state.hot_files);
-
-    let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-        .with_store(Arc::clone(&store))
-        .with_workspace(workspace_id, ws_root)
-        .with_context_config(test_context_config(200_000, ContextLimits::default()))
-        .with_reconstructed_context(reconstructed);
-    let handle2 = SessionActorHandle::spawn(
-        cfg2,
-        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
-    let restarted_snap = handle2.context_snapshot().await.unwrap();
-    assert_eq!(restarted_snap.tower_state, online_snap.tower_state);
-    handle2.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
@@ -4743,34 +4637,29 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         .with_store(Arc::clone(&store))
         .with_workspace(workspace_id.clone(), ws_root.clone())
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let handle = SessionActorHandle::spawn(
-        cfg,
-        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![])),
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
+    let backend = RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![
+            tool_call_step("c1"),
+            usage_step("touched"),
+            usage_step("after pin"),
+            tool_call_step("c2"),
+            usage_step("touched again"),
+        ],
+    );
+    let tools = ScriptedToolRunner::new(vec![touching("src/pinned.rs", "rev1"), touching("src/pinned.rs", "rev2")]);
+    let handle = SessionActorHandle::spawn(cfg, Arc::new(backend), Arc::new(tools)).unwrap();
 
-    // 1. 先登记一个未 Pin 的热文件
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/pinned.rs".to_string(),
-            rev_short: "rev1".to_string(),
-            last_touched_seq: 1,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
-
-    // 2. 建 checkpoint（快照里该热文件仍未 Pin）
+    // 1. A turn touches the file; its checkpoint holds the file without a pin.
     handle.submit_turn(TurnRequest::new("Checkpoint before pin")).await.unwrap();
     let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
-    // 3. Pin 该热文件（此时库内 file_workset.is_pinned = 1）
+    // 2. Pin the file (file_workset.is_pinned is now 1).
     let pin = handle.toggle_pin(PinTargetKind::FileSlice, "src/pinned.rs".to_string(), true).await.unwrap();
     assert!(pin.changed);
     assert!(handle.context_snapshot().await.unwrap().tower_state.hot_files[0].is_pinned);
 
-    // 4. 再走一个回合，然后 ContextOnly 回退到该 checkpoint：在线 Pin 必须消失
+    // 3. One more turn, then a context-only revert to that checkpoint: the pin must be gone online.
     handle.submit_turn(TurnRequest::new("After pin")).await.unwrap();
     handle
         .revert(ActorRevertRequest {
@@ -4789,16 +4678,8 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         "revert to the pre-pin checkpoint must drop the Pin online"
     );
 
-    // 5. 回退后以 is_pinned = false 更新同一热文件
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/pinned.rs".to_string(),
-            rev_short: "rev2".to_string(),
-            last_touched_seq: 5,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
+    // 4. A later turn touches the same file again, still without a pin.
+    handle.submit_turn(TurnRequest::new("Touch it again")).await.unwrap();
 
     let online = handle.context_snapshot().await.unwrap();
     assert_eq!(online.tower_state.hot_files.len(), 1);
@@ -4808,7 +4689,7 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         "Store must not resurrect the stale DB pin over the online state"
     );
 
-    // 6. 立即重启重放：热文件 Pin 状态必须与在线完全一致
+    // 5. Restart at once: the replayed pin state must match the online one.
     handle.shutdown().await.unwrap();
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(
@@ -4830,6 +4711,26 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
     let restarted = handle2.context_snapshot().await.unwrap();
     assert_eq!(restarted.tower_state.hot_files, online.tower_state.hot_files);
     handle2.shutdown().await.unwrap();
+}
+
+fn tool_call_step(call_id: &str) -> ScriptedStep {
+    ScriptedStep {
+        events: vec![ModelEvent::ToolCall {
+            call_id: CallId::new(call_id),
+            name: "run_code".to_string(),
+            input: json!({}),
+        }],
+    }
+}
+
+/// A read-only tool result that reports `path` as touched, which is how files enter the hot list.
+fn touching(path: &str, rev_short: &str) -> ToolExecResult {
+    ToolExecResult::ok_readonly("ok").with_hot_files(vec![HotFileEntry {
+        path_display: path.to_string(),
+        rev_short: rev_short.to_string(),
+        last_touched_seq: 0,
+        is_pinned: false,
+    }])
 }
 
 fn usage_step(text: &str) -> ScriptedStep {

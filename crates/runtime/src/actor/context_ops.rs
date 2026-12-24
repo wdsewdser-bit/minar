@@ -98,7 +98,7 @@ where
         let mut preview = engine.clone();
         let handoff = preview.execute_handoff(&self.features, &self.window_messages, HandoffReason::UrgeThreshold);
         Ok(serde_json::json!({"epoch_id": engine.state().epoch_id, "tower": handoff.tower.rendered_text,
-            "user_request": turn.request.user_input, "has_steer": !turn.request.user_steer_notes.is_empty()}))
+            "user_request": turn.request.user_input}))
     }
 
     pub(super) fn is_lead_member_wake(&self, request: &TurnRequest) -> bool {
@@ -165,22 +165,7 @@ where
     }
 
     pub(super) fn build_context_snapshot(&self) -> ContextStateSnapshot {
-        let tower_state = self.tower_engine.as_ref().map(|e| e.state().clone()).unwrap_or_else(|| TowerStateSnapshot {
-            legacy_prompt_prefix: None,
-            handoff_advice_level: 0,
-            handoff_advice_prompt: None,
-            epoch_no: 1,
-            epoch_id: EpochId("epoch-1".to_string()),
-            sealed_layer3_text: None,
-            core_ledger_summary: String::new(),
-            pinned_items: Vec::new(),
-            notes: Vec::new(),
-            hot_files: Vec::new(),
-            chapter_cards: Vec::new(),
-            recent_skeletal_history: Vec::new(),
-            last_prefix_blake3: None,
-            last_canonical_blake3: None,
-        });
+        let tower_state = self.tower_engine.as_ref().map(|e| e.state().clone()).unwrap_or_default();
         let (effective_window_tokens, window_usage_source) = self.effective_window_input_tokens();
         ContextStateSnapshot {
             epoch_no: tower_state.epoch_no,
@@ -307,24 +292,6 @@ where
                 .find(|c| &c.checkpoint_id == cp_id)
                 .map(|c| c.through_seq)
                 .ok_or_else(|| RuntimeError::NotFound(format!("checkpoint: {}", cp_id.0)))?,
-            RevertTarget::Turn(turn_idx) => {
-                let mut seen_turns = 0u64;
-                let mut resolved = 0u64;
-                for m in &self.window_messages {
-                    if m.role == Role::User {
-                        seen_turns += 1;
-                    }
-                    if seen_turns <= *turn_idx {
-                        resolved = m.seq;
-                    } else {
-                        break;
-                    }
-                }
-                if seen_turns == 0 || *turn_idx > seen_turns {
-                    return Err(RuntimeError::NotFound(format!("turn: {turn_idx}")));
-                }
-                resolved
-            }
         };
 
         let mut kept = Vec::new();
@@ -539,8 +506,6 @@ where
                             squash_input,
                             tower_state: snapshot,
                             file_change_cut: self.last_file_change_cut,
-                            rebuild_layer3: false,
-                            features: self.features.clone(),
                         },
                         tx_through,
                     )?;
@@ -552,9 +517,6 @@ where
                             &mut self.tx_start_checkpoint,
                             entry,
                         );
-                    }
-                    if let (Some(engine), Some(new_state)) = (self.tower_engine.as_mut(), s_out.new_tower_state) {
-                        engine.replace_state(new_state);
                     }
                     s_out.outcome
                 } else {
@@ -680,58 +642,6 @@ where
                 persisted_events: Vec::new(),
             })
         }
-    }
-
-    pub(super) async fn handle_restore_from_events_command(&mut self) -> Result<ContextStateSnapshot, RuntimeError> {
-        if self.active_turn.is_some() {
-            return Err(RuntimeError::SessionBusy);
-        }
-        let Some(store) = self.store.clone() else {
-            return Err(RuntimeError::InvalidArgument("store is required for restore_from_store_events".to_string()));
-        };
-        let sid = self.session_id.clone();
-        let reconstructed = tokio::task::spawn_blocking(move || reconstruct_session_context_from_events(&store, &sid))
-            .await
-            .map_err(|e| RuntimeError::Store(format!("restore task failed: {e}")))??;
-        if self.cache_probe.is_some() {
-            self.invalidate_cache("context_changed");
-        }
-        let max_msg_seq = reconstructed.window_messages.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
-        self.next_msg_seq = self.next_msg_seq.max(max_msg_seq);
-        self.completed_turns = reconstructed.completed_turns;
-        self.last_cache_activity_ms = reconstructed.last_cache_activity_ms;
-        self.exploration_basis_checkpoint = None;
-        self.window_messages = reconstructed.window_messages;
-        self.checkpoints = reconstructed.checkpoints;
-        self.active_checkpoint = reconstructed
-            .active_checkpoint_id
-            .as_ref()
-            .and_then(|id| self.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
-        self.tx_start_checkpoint = reconstructed
-            .tx_start_checkpoint_id
-            .as_ref()
-            .and_then(|id| self.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
-        self.last_file_change_cut = self
-            .active_checkpoint
-            .as_ref()
-            .map(|c| c.file_change_cut)
-            .or_else(|| self.checkpoints.last().map(|c| c.file_change_cut))
-            .unwrap_or(0);
-        if let Some(engine) = self.tower_engine.as_mut() {
-            engine.replace_state(reconstructed.tower_state);
-        }
-        if let Some(u) = reconstructed.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
-            self.last_canonical_input_usage = Some(u);
-            self.estimated_window_tokens = u.total_input_tokens;
-            self.window_usage_source = WindowUsageSource::ReportedCanonical;
-        } else {
-            self.last_canonical_input_usage = None;
-            self.estimated_window_tokens =
-                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-            self.window_usage_source = WindowUsageSource::LocalEstimated;
-        }
-        self.last_assembled = None;
-        Ok(self.build_context_snapshot())
     }
 
     pub(super) fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {

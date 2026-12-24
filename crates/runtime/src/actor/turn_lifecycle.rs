@@ -384,13 +384,6 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::NotifyContextCompacted { reply } => {
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
-                self.tier_router.notify_all_context_compacted();
-                let _ = reply.send(Ok(()));
-                None
-            }
             ActorCommand::UpdateFeatures { features, reply } => {
                 if !features.enable_anti_slump {
                     self.slump_guard.reset();
@@ -498,22 +491,6 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::ClearCapabilityDowngrade { provider_id, model_id, reply } => {
-                let result = self
-                    .tier_router
-                    .clear_capability_downgrade(&provider_id, &model_id)
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(result);
-                None
-            }
-            ActorCommand::ClearAllCapabilityDowngrades { reply } => {
-                let result = self
-                    .tier_router
-                    .clear_all_capability_downgrades()
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(result);
-                None
-            }
             ActorCommand::Revert { request, reply } => {
                 let res = self.handle_revert_command(request).await;
                 let _ = reply.send(res);
@@ -570,68 +547,8 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::UpsertHotFile { file, reply } => {
-                let res = if let Some(engine) = self.tower_engine.as_mut() {
-                    // Merge into a copy of the list, which keeps existing pins; the live state only
-                    // changes once the entry is stored.
-                    let mut hot_files = engine.state().hot_files.clone();
-                    let merged_file = TowerEngine::merge_hot_file_entry(&mut hot_files, file);
-                    let stored = match self.store.clone() {
-                        Some(store) => {
-                            let sid = self.session_id.clone();
-                            tokio::task::spawn_blocking(move || {
-                                execute_store_upsert_hot_file(&store, &sid, &merged_file)
-                            })
-                            .await
-                            .unwrap_or_else(|err| {
-                                Err(RuntimeError::Store(format!("upsert_hot_file task failed: {err}")))
-                            })
-                            .map(|_| ())
-                        }
-                        None => Ok(()),
-                    };
-                    if stored.is_ok() {
-                        engine.state_mut().hot_files = hot_files;
-                    }
-                    stored
-                } else {
-                    Err(RuntimeError::InvalidArgument("context_config is required for upsert_hot_file".to_string()))
-                };
-                let _ = reply.send(res);
-                None
-            }
             ActorCommand::ContextSnapshot { reply } => {
                 let _ = reply.send(Ok(self.build_context_snapshot()));
-                None
-            }
-            ActorCommand::AssembleCurrentContext { prefetched_slices, user_steer_notes, reply } => {
-                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
-                let is_first = self.completed_turns == 0;
-                let mcp_tools = self.tools.mcp_tools_schema();
-                let mcp_skills = self.tools.mcp_skills_entries();
-                if let Some(engine) = self.tower_engine.as_mut() {
-                    let assembled = engine.assemble_request_with_mcp(
-                        &self.features,
-                        &caps,
-                        &self.window_messages,
-                        &prefetched_slices,
-                        &user_steer_notes,
-                        is_first,
-                        &mcp_tools,
-                        &mcp_skills,
-                    );
-                    self.last_assembled = Some(assembled.clone());
-                    let _ = reply.send(Ok(assembled));
-                } else {
-                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
-                        "context_config is required for assemble_current_context".to_string(),
-                    )));
-                }
-                None
-            }
-            ActorCommand::RestoreFromStoreEvents { reply } => {
-                let res = self.handle_restore_from_events_command().await;
-                let _ = reply.send(res);
                 None
             }
             ActorCommand::DropReadReports { reply } => {
@@ -1385,26 +1302,18 @@ where
         let measure_native_finalization = deploy_schema.is_some();
         let (system_layers, mut req_messages, tools_schema, stable_prefix) =
             if let Some(engine) = self.tower_engine.as_mut() {
-                if engine.should_hydrate_legacy_prompt() {
-                    if let (Some(store), Some(hash)) = (&self.store, &engine.state().last_canonical_blake3) {
-                        if let Ok(Some(bytes)) = store.get_blob(hash) {
-                            engine.retain_legacy_prompt_from_canonical(&bytes);
-                        }
-                    }
-                }
                 // The only copy of the prompt in this step; the request owns it from here on.
                 let mut combined_window = Vec::with_capacity(self.window_messages.len() + turn.messages.len());
                 combined_window.extend_from_slice(&self.window_messages);
                 combined_window.extend_from_slice(&turn.messages);
                 let mcp_skills = self.tools.mcp_skills_entries();
-                // An epoch retained from an unmanaged (or managed) restart has the old
-                // catalog, so this one host tool is patched in.
+                // An inherited prompt keeps the tool catalog of its own run, so this one host
+                // tool is patched in afterwards.
                 let mut assembled = engine.assemble_request_with_mcp_and_tools_patch(
                     &self.features,
                     &caps,
                     combined_window,
                     &turn.request.prefetched_slices,
-                    &turn.request.user_steer_notes,
                     self.completed_turns == 0,
                     &mcp_tools,
                     &mcp_skills,
@@ -1414,9 +1323,9 @@ where
                         }
                     },
                 );
-                // Only freshly assembled standing layers are classified. A retained
-                // handoff can carry a flattened legacy prompt of unknown provenance.
-                let stable_prefix = (engine.state().legacy_prompt_prefix.is_none()
+                // Only freshly assembled standing layers are classified. An inherited
+                // prompt can be one flattened layer of unknown provenance.
+                let stable_prefix = (engine.state().inherited_prompt_prefix.is_none()
                     && route_kind == "responses"
                     && self.in_turn_rollover_limit.is_none())
                 .then(|| StableDeveloperPrefix::capture(&assembled.system_layers))
@@ -2270,7 +2179,7 @@ where
                     input_tokens: input,
                     forced,
                     hard,
-                    has_steer: !turn.request.user_steer_notes.is_empty(),
+                    has_steer: false,
                     blocked: spent
                         .then(|| "the rollover budget is used up or recent windows recorded no progress".into()),
                 };

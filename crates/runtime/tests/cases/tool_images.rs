@@ -26,7 +26,7 @@ async fn typed_tool_images_reach_followup_request_and_remain_blob_refs() {
         HarnessFeatures::ultra_saver(),
         test_router_config(Tier::Med),
     )
-    .with_context_config(harness_runtime::ContextAssemblyConfig::default());
+    .with_context_config(ContextAssemblyConfig::default());
     let actor = SessionActorHandle::spawn(config, backend.clone(), tools).unwrap();
     actor.submit_turn(TurnRequest::new("take screenshot")).await.unwrap();
     actor.submit_turn(TurnRequest::new("next turn")).await.unwrap();

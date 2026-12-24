@@ -220,7 +220,7 @@ fn execute_store_revert_inner(
                         path.path_key,
                         path.abs_path.to_string_lossy(),
                         path.change_ids,
-                        path.before_exists,
+                        path.before_bytes.is_some(),
                         path.before_blake3,
                         path.sampled_disk_blake3,
                     ])
@@ -256,7 +256,7 @@ fn execute_store_revert_inner(
                     .take(MAX_DISPLAY)
                     .map(|path| RevertPreviewPath {
                         path: path.path_display.clone(),
-                        action: if path.before_exists { "restore" } else { "remove" },
+                        action: if path.before_bytes.is_some() { "restore" } else { "remove" },
                     })
                     .collect(),
                 conflicts: blocked
@@ -361,9 +361,7 @@ fn execute_store_revert_inner(
         let mut events_out: Vec<(u64, PersistentEvent)> = Vec::new();
 
         for plan in planned_restores {
-            let change_ids =
-                if plan.change_ids.is_empty() { vec![plan.last_change_id.clone()] } else { plan.change_ids.clone() };
-            for cid in &change_ids {
+            for cid in &plan.change_ids {
                 next_seq += 1;
                 let ev_id = next_uid("ev-fc-restore");
                 let ev = PersistentEvent::FileChange {
@@ -392,7 +390,6 @@ fn execute_store_revert_inner(
                     (gseq as i64, cid.as_str()),
                 )?;
             }
-            let _ = (&plan.abs_path, plan.before_exists, &plan.before_bytes, &plan.path_display);
         }
 
         if let Some(ref detail_bytes) = rejection_detail_bytes {

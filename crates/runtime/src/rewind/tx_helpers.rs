@@ -234,69 +234,6 @@ pub(super) fn resolve_target_from_store(
                         workspace_id,
                     })
                 }
-                RevertTarget::Turn(turn_no) => {
-                    if turn_no == 0 {
-                        return Ok(ResolvedTargetInfo {
-                            checkpoint_id: None,
-                            through_seq: 0,
-                            file_change_cut: 0,
-                            through_gseq: Some(0),
-                            workspace_id,
-                        });
-                    }
-                    let mut turn_stmt = conn.prepare(
-                        "SELECT seq, gseq
-                         FROM event
-                         WHERE stream_id = ?1 AND type = 'run.finished'
-                         ORDER BY seq ASC",
-                    )?;
-                    let mut rows = turn_stmt.query((sid.as_str(),))?;
-                    let mut cuts: Vec<(u64, u64)> = Vec::new();
-                    while let Some(r) = rows.next()? {
-                        cuts.push((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64));
-                    }
-                    drop(rows);
-                    drop(turn_stmt);
-
-                    let idx = (turn_no as usize) - 1;
-                    let Some(&(through_seq, cut_gseq)) = cuts.get(idx) else {
-                        return Err(StoreError::NotFound { entity: "turn", id: turn_no.to_string() });
-                    };
-
-                    // 注意：目前没有生产调用方构造 Turn 目标（session.revert 只用 Seq/Checkpoint）。
-                    // 这里取 through_seq >= 回合结束 的第一个检查点；若该回合结束后没建检查点，
-                    // 会拿到后面回合的，文件切点随之偏后。接入前先确认检查点相对 run.finished 的位置并补测试。
-                    // No production caller builds a Turn target yet. This picks the first checkpoint at or after
-                    // the turn's end, which may belong to a later turn; verify and test before wiring it up.
-                    let mut cp_stmt = conn.prepare(
-                        "SELECT id, file_change_cut, through_gseq
-                         FROM checkpoint
-                         WHERE session_id = ?1 AND through_seq >= ?2
-                         ORDER BY through_seq ASC, through_gseq ASC
-                         LIMIT 1",
-                    )?;
-                    let mut cp_rows = cp_stmt.query((sid.as_str(), through_seq as i64))?;
-                    if let Some(cp) = cp_rows.next()? {
-                        let cp_id = CheckpointId(cp.get::<_, String>(0)?);
-                        let cp_cut = cp.get::<_, i64>(1)? as u64;
-                        let cp_gseq = cp.get::<_, i64>(2)? as u64;
-                        return Ok(ResolvedTargetInfo {
-                            checkpoint_id: Some(cp_id),
-                            through_seq,
-                            file_change_cut: cp_cut.max(cut_gseq),
-                            through_gseq: Some(cp_gseq.max(cut_gseq)),
-                            workspace_id,
-                        });
-                    }
-
-                    Ok(ResolvedTargetInfo {
-                        checkpoint_id: None,
-                        through_seq,
-                        file_change_cut: cut_gseq,
-                        through_gseq: Some(cut_gseq),
-                        workspace_id,
-                    })
-                }
             }
         })
         .map_err(RuntimeError::from)

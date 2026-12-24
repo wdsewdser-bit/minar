@@ -381,6 +381,7 @@ pub struct WindowBoundary {
     pub forced: bool,
     /// No room to wait for another step.
     pub hard: bool,
+    /// Always false: a running turn takes no new input. The server still reads it.
     pub has_steer: bool,
     /// Why a voluntary switch cannot be taken now.
     pub blocked: Option<String>,
@@ -521,8 +522,6 @@ pub enum RuntimeError {
     ActorClosed,
     #[error("rejected: {0}")]
     Rejected(#[from] RejectionError),
-    #[error("max steps per turn ({0}) exceeded")]
-    MaxStepsExceeded(usize),
     #[error("capability downgrade store i/o error: {0}")]
     DowngradeStoreIo(String),
     #[error("automatic job notification is deferred")]
@@ -766,8 +765,6 @@ pub struct TurnRequest {
     #[serde(default)]
     pub prefetched_slices: Vec<PrefetchedSlice>,
     #[serde(default)]
-    pub user_steer_notes: Vec<String>,
-    #[serde(default)]
     pub harness_notes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_notification_meta: Option<Value>,
@@ -794,7 +791,6 @@ impl TurnRequest {
             system_layers: Vec::new(),
             max_output_tokens: 4096,
             prefetched_slices: Vec::new(),
-            user_steer_notes: Vec::new(),
             harness_notes: Vec::new(),
             job_notification_meta: None,
             job_notification_ids: Vec::new(),
@@ -817,18 +813,6 @@ impl TurnRequest {
     /// 显式声明在回合结束时折叠 / Request explicit `squash_transaction: true`.
     pub fn with_explicit_squash(mut self, squash: bool) -> Self {
         self.explicit_squash_requested = squash;
-        self
-    }
-
-    /// 附带本轮预取源码切片 / Attach prefetched source slices for Layer 4.
-    pub fn with_prefetched_slices(mut self, slices: Vec<PrefetchedSlice>) -> Self {
-        self.prefetched_slices = slices;
-        self
-    }
-
-    /// 附带本轮用户实时 Steer 插话 / Attach real-time [USER STEER] notes for Layer 4.
-    pub fn with_user_steer_notes(mut self, notes: Vec<String>) -> Self {
-        self.user_steer_notes = notes;
         self
     }
 
@@ -1026,9 +1010,6 @@ pub(super) enum ActorCommand {
         selector: ModelSelector,
         reply: oneshot::Sender<Result<OverrideOutcome, RuntimeError>>,
     },
-    NotifyContextCompacted {
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
     UpdateFeatures {
         features: HarnessFeatures,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
@@ -1048,14 +1029,6 @@ pub(super) enum ActorCommand {
     RefreshTierBindings {
         tier_bindings: Vec<harness_types::TierBindingInfo>,
         enabled_pool: Vec<harness_types::ModelPoolItem>,
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
-    ClearCapabilityDowngrade {
-        provider_id: ProviderId,
-        model_id: String,
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
-    ClearAllCapabilityDowngrades {
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Revert {
@@ -1088,19 +1061,7 @@ pub(super) enum ActorCommand {
         note: LedgerNoteEntry,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
-    UpsertHotFile {
-        file: HotFileEntry,
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
     ContextSnapshot {
-        reply: oneshot::Sender<Result<ContextStateSnapshot, RuntimeError>>,
-    },
-    AssembleCurrentContext {
-        prefetched_slices: Vec<PrefetchedSlice>,
-        user_steer_notes: Vec<String>,
-        reply: oneshot::Sender<Result<AssembledContext, RuntimeError>>,
-    },
-    RestoreFromStoreEvents {
         reply: oneshot::Sender<Result<ContextStateSnapshot, RuntimeError>>,
     },
     Snapshot {

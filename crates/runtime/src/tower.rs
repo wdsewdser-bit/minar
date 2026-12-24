@@ -128,8 +128,9 @@ impl ContextAssemblyConfig {
 /// 抽骨记忆塔与纪元运行时快照 / Runtime snapshot of the 15k skeletal tower and active epoch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TowerStateSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_prompt_prefix: Option<(u64, Vec<String>, serde_json::Value)>,
+    /// Epoch, system layers and tool catalog of the run that this delegation continues.
+    #[serde(rename = "legacy_prompt_prefix", default, skip_serializing_if = "Option::is_none")]
+    pub inherited_prompt_prefix: Option<(u64, Vec<String>, serde_json::Value)>,
     pub epoch_no: u64,
     pub epoch_id: EpochId,
     /// Historical advice level (retained for status/replay).
@@ -161,7 +162,7 @@ pub struct TowerStateSnapshot {
 impl Default for TowerStateSnapshot {
     fn default() -> Self {
         Self {
-            legacy_prompt_prefix: None,
+            inherited_prompt_prefix: None,
             handoff_advice_level: 0,
             handoff_advice_prompt: None,
             epoch_no: 1,
@@ -197,9 +198,8 @@ pub struct SkeletalHandoffResult {
 #[derive(Clone, Debug)]
 struct EpochPrefixCache {
     epoch_no: u64,
-    prefix_version: u64,
-    features_hash: Option<String>,
-    sealed_layer3_hash: Option<Option<String>>,
+    features_hash: String,
+    sealed_layer3_hash: Option<String>,
     system_layers: Vec<String>,
 }
 
@@ -412,10 +412,7 @@ pub struct TowerEngine {
     feature_handoff_thresholds: (Option<u8>, Option<u8>),
     local_data_bytes: u64,
     resolved_window: Option<u64>,
-    prefix_version: u64,
-    allow_canonical_prefix_hydration: bool,
-    // Retain standing layers and the matching tool catalog together. The canonical
-    // request restores this cache after restart without a second copy in snapshots.
+    /// Standing layers of the current epoch, so that their bytes cannot drift between two turns.
     epoch_prefix: Option<EpochPrefixCache>,
     delegation_tools_schema: Option<serde_json::Value>,
     /// Set for a handoff whose first message already carries the ledger's standing rules.
@@ -425,21 +422,7 @@ pub struct TowerEngine {
 
 impl TowerEngine {
     pub fn new(config: ContextAssemblyConfig) -> Self {
-        let routed_base_thresholds = config.limits.thresholds.clone();
-        Self {
-            base_config: config.clone(),
-            config,
-            routed_base_thresholds,
-            feature_handoff_thresholds: (None, None),
-            local_data_bytes: 0,
-            resolved_window: None,
-            prefix_version: 0,
-            allow_canonical_prefix_hydration: true,
-            epoch_prefix: None,
-            delegation_tools_schema: None,
-            omit_standing_notes: false,
-            state: TowerStateSnapshot::default(),
-        }
+        Self::from_snapshot(config, TowerStateSnapshot::default())
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, mut state: TowerStateSnapshot) -> Self {
@@ -454,8 +437,6 @@ impl TowerEngine {
             feature_handoff_thresholds: (None, None),
             local_data_bytes: 0,
             resolved_window: None,
-            prefix_version: 0,
-            allow_canonical_prefix_hydration: true,
             state,
             epoch_prefix: None,
             delegation_tools_schema: None,
@@ -526,12 +507,10 @@ impl TowerEngine {
     }
 
     /// 失效缓存的纪元系统前缀，确保开关变更、Pin/Layer 3 重建、RewindSquash 或回退立即生效。
-    /// Invalidate cached epoch prefix so subsequent assembly rebuilds cleanly without re-hydrating stale blobs.
+    /// Drop the cached epoch prefix, so that the next request builds its standing layers from current state.
     pub fn invalidate_epoch_prefix(&mut self) {
         self.epoch_prefix = None;
-        self.state.legacy_prompt_prefix = None;
-        self.allow_canonical_prefix_hydration = false;
-        self.prefix_version = self.prefix_version.wrapping_add(1);
+        self.state.inherited_prompt_prefix = None;
     }
 
     /// 替换全部塔快照状态（用于 `RestoreFromStoreEvents`），同步清除旧内存 `epoch_prefix` 缓存。
@@ -539,14 +518,6 @@ impl TowerEngine {
     pub fn replace_state(&mut self, state: TowerStateSnapshot) {
         self.state = state;
         self.epoch_prefix = None;
-        self.allow_canonical_prefix_hydration = true;
-        self.prefix_version = self.prefix_version.wrapping_add(1);
-    }
-
-    pub(crate) fn should_hydrate_legacy_prompt(&self) -> bool {
-        self.allow_canonical_prefix_hydration
-            && self.epoch_prefix.is_none()
-            && self.state.legacy_prompt_prefix.is_none()
     }
 
     pub(crate) fn configure_delegation(&mut self, schema: serde_json::Value) {
@@ -572,39 +543,6 @@ impl TowerEngine {
         TowerBudget::for_effective_limit(effective_limit)
     }
 
-    /// Upgrade compatibility: old epochs reuse their actual persisted prefix, never reconstructed literals.
-    pub fn retain_legacy_prompt_from_canonical(&mut self, bytes: &[u8]) {
-        if self.state.legacy_prompt_prefix.is_some() {
-            return;
-        }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-            return;
-        };
-        if value["epoch_no"].as_u64() != Some(self.state.epoch_no) {
-            return;
-        }
-        let Ok(layers) = serde_json::from_value::<Vec<String>>(value["system_layers"].clone()) else {
-            return;
-        };
-        // Only freeze upgraded prefixes containing the prior contract. Fresh epochs use current text.
-        if layers.iter().any(|s| {
-            s.contains("已排除死胡同")
-                || s.contains("decision|progress|constraint|reasoning")
-                || s.contains("写清为什么执行这一步、已排除的方案和预期结果")
-        }) || value["tools_schema"].to_string().contains("alternatives already ruled out")
-        {
-            self.state.legacy_prompt_prefix = Some((self.state.epoch_no, layers, value["tools_schema"].clone()));
-        } else if value["tools_schema"].is_object() && self.epoch_prefix.is_none() {
-            self.epoch_prefix = Some(EpochPrefixCache {
-                epoch_no: self.state.epoch_no,
-                prefix_version: self.prefix_version,
-                features_hash: None,
-                sealed_layer3_hash: None,
-                system_layers: layers,
-            });
-        }
-    }
-
     /// 在请求组装时按 15k 预算锁定 Layer 3 并生成四层三明治（同 epoch 内前缀字节严格一致）。
     /// Assemble 4-layer sandwich request with epoch-locked 15k Layer 3 and byte-stable prefix.
     pub fn assemble_request(
@@ -613,7 +551,6 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         window_messages: &[Message],
         prefetched_slices: &[PrefetchedSlice],
-        user_steer_notes: &[String],
         is_first_turn_in_session: bool,
     ) -> AssembledContext {
         self.assemble_request_with_mcp(
@@ -621,7 +558,6 @@ impl TowerEngine {
             capabilities,
             window_messages,
             prefetched_slices,
-            user_steer_notes,
             is_first_turn_in_session,
             &[],
             &[],
@@ -634,7 +570,6 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         window_messages: &[Message],
         prefetched_slices: &[PrefetchedSlice],
-        user_steer_notes: &[String],
         is_first_turn_in_session: bool,
         mcp_tools: &[serde_json::Value],
         mcp_skills: &[String],
@@ -644,7 +579,6 @@ impl TowerEngine {
             capabilities,
             window_messages.to_vec(),
             prefetched_slices,
-            user_steer_notes,
             is_first_turn_in_session,
             mcp_tools,
             mcp_skills,
@@ -660,7 +594,6 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         window_messages: Vec<Message>,
         prefetched_slices: &[PrefetchedSlice],
-        user_steer_notes: &[String],
         is_first_turn_in_session: bool,
         mcp_tools: &[serde_json::Value],
         mcp_skills: &[String],
@@ -714,54 +647,42 @@ impl TowerEngine {
             skeletal_tower: tower_input,
             window_messages,
             prefetched_slices: prefetched_slices.to_vec(),
-            user_steer_notes: user_steer_notes.to_vec(),
+            user_steer_notes: Vec::new(),
             is_first_turn_in_session,
             image_ttl_turns,
             extra_tools: mcp_tools.to_vec(),
         };
 
-        if self.state.legacy_prompt_prefix.as_ref().is_some_and(|(epoch, _, _)| *epoch != self.state.epoch_no) {
-            self.state.legacy_prompt_prefix = None;
+        if self.state.inherited_prompt_prefix.as_ref().is_some_and(|(epoch, _, _)| *epoch != self.state.epoch_no) {
+            self.state.inherited_prompt_prefix = None;
         }
 
         let features_hash = hash_features_for_prefix(features);
         let sealed_layer3_hash = hash_sealed_layer3(features, self.state.sealed_layer3_text.as_deref());
+        let cached = self.epoch_prefix.as_ref().filter(|p| {
+            p.epoch_no == self.state.epoch_no
+                && p.features_hash == features_hash
+                && p.sealed_layer3_hash == sealed_layer3_hash
+        });
+        let (layers, schema) = match (&self.state.inherited_prompt_prefix, cached) {
+            (Some((_, layers, schema)), _) => (Some(layers.clone()), Some(schema.clone())),
+            // Layers stay byte-stable within an epoch; the tool catalog must follow live
+            // MCP changes (reconnect adding a tool has to reach the model immediately).
+            // A delegated child keeps its dispatch catalog: the session surface would drop
+            // run_code and expose subagent/effort from the second step on.
+            (None, cached) => (cached.map(|p| p.system_layers.clone()), self.delegation_tools_schema.clone()),
+        };
+        let is_new_prefix = layers.is_none();
 
-        let (layers_override, schema_override, cache_hit) =
-            if let Some((_, layers, schema)) = &self.state.legacy_prompt_prefix {
-                (Some(layers.clone()), Some(schema.clone()), true)
-            } else if let Some(cached) = self.epoch_prefix.as_ref().filter(|p| {
-                p.epoch_no == self.state.epoch_no
-                    && p.prefix_version == self.prefix_version
-                    && p.features_hash.as_ref().is_none_or(|h| *h == features_hash)
-                    && p.sealed_layer3_hash.as_ref().is_none_or(|h| *h == sealed_layer3_hash)
-            }) {
-                // Layers stay byte-stable within an epoch; the tool catalog must follow live
-                // MCP changes (reconnect adding a tool has to reach the model immediately).
-                // A delegated child keeps its dispatch catalog: the session surface would drop
-                // run_code and expose subagent/effort from the second step on.
-                (Some(cached.system_layers.clone()), self.delegation_tools_schema.clone(), true)
-            } else {
-                (None, self.delegation_tools_schema.clone(), false)
-            };
+        let assembled = assemble_sandwich_with_prefix_and_patch(input, layers, schema, patch_tools);
 
-        let assembled = assemble_sandwich_with_prefix_and_patch(input, layers_override, schema_override, patch_tools);
-
-        if self.state.legacy_prompt_prefix.is_none() {
-            let needs_store = !cache_hit
-                || self
-                    .epoch_prefix
-                    .as_ref()
-                    .is_none_or(|p| p.features_hash.is_none() || p.sealed_layer3_hash.is_none());
-            if needs_store {
-                self.epoch_prefix = Some(EpochPrefixCache {
-                    epoch_no: self.state.epoch_no,
-                    prefix_version: self.prefix_version,
-                    features_hash: Some(features_hash),
-                    sealed_layer3_hash: Some(sealed_layer3_hash),
-                    system_layers: assembled.system_layers.clone(),
-                });
-            }
+        if is_new_prefix {
+            self.epoch_prefix = Some(EpochPrefixCache {
+                epoch_no: self.state.epoch_no,
+                features_hash,
+                sealed_layer3_hash,
+                system_layers: assembled.system_layers.clone(),
+            });
         }
         self.state.last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
         self.state.last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
@@ -1147,7 +1068,6 @@ impl TowerEngine {
             self.rebuild_sealed_layer3(features, window_messages);
         } else if !features.enable_skeletal_handoff && changed {
             self.epoch_prefix = None;
-            self.prefix_version = self.prefix_version.wrapping_add(1);
         }
         changed
     }
@@ -1187,12 +1107,6 @@ impl TowerEngine {
         } else {
             hot_files.push(file);
         }
-    }
-
-    /// 新增或更新热文件工作集条目（按 path_display 幂等更新，保留已有 is_pinned）。
-    /// Insert or update a hot file workset entry by path_display, preserving existing Pin.
-    pub fn upsert_hot_file(&mut self, file: HotFileEntry) {
-        let _ = Self::merge_hot_file_entry(&mut self.state.hot_files, file);
     }
 
     /// 重新构建并锁定当前 epoch 的 Layer 3 抽骨文本（在 Pin 变更或回退后调用）。
