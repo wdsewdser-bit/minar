@@ -42,15 +42,13 @@ use self::commands::{ActorCommand, DeferredInput, TurnReply};
 use self::consult::consult_prefix;
 use self::contracts::MAX_AUTO_CONTINUES;
 use self::effort::parse_effort_selector;
+use self::finish_reason::{is_safety_block, is_safety_block_error, truncation_reason};
 use self::hot::{FenceSlot, HotCommand};
 use self::stream_runner::{
     collect_step, execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation,
 };
 use self::tool_batch::prune_read_reports;
-use self::turn_finish::{
-    compute_exploration_tokens, estimate_local_window_tokens, estimate_serialized_window_bytes, is_safety_block,
-    is_safety_block_error, stored_message_seqs, truncation_reason,
-};
+use self::turn_finish::compute_exploration_tokens;
 use self::turn_state::{
     parse_tool_loop_diagnosis, partial_usage_gate_context, render_deferred_job, reply_closed_to_command, AbortOnDrop,
     ActiveProgress, ActiveTurn, CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase,
@@ -58,6 +56,7 @@ use self::turn_state::{
     DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT,
     TOOL_LOOP_NUDGE,
 };
+use self::window_size::{estimate_local_window_tokens, estimate_serialized_window_bytes};
 use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock, SystemClock};
 use crate::early_stop::{EarlyStopContext, EarlyStopDecision, CONTINUE_NOTE};
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason};
@@ -100,6 +99,7 @@ mod tool_runner;
 mod turn_finish;
 mod turn_start;
 mod window;
+mod window_size;
 
 pub use self::backend::{BoxFuture, ModelStream, RuntimeBackend};
 pub use self::config::{SessionActorConfig, DEFAULT_MAX_PENDING_TURNS};
