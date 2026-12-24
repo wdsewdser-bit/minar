@@ -696,6 +696,30 @@ async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {
     assert_eq!(prefetch_stack_seeds(&inputs.tool_outputs, &paths).len(), 1);
 }
 
+#[test]
+fn prefetch_reads_a_candidate_again_only_after_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    let write = |text: &str, time| {
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    };
+    let hash = || collect_prefetch_candidates(dir.path(), &["a.txt".into()], 1).remove(0).current_blob_hash;
+    let now = std::time::SystemTime::now();
+    let hour_ago = now - Duration::from_secs(3600);
+    write("one", hour_ago);
+    let one = hash();
+    write("two", hour_ago);
+    assert_eq!(hash(), one, "the same size and time: the file is not read");
+    write("two", hour_ago + Duration::from_secs(1));
+    assert_ne!(hash(), one);
+
+    write("one", now);
+    assert_eq!(hash(), one);
+    write("two", now);
+    assert_ne!(hash(), one, "a file that has just changed can change again within one tick of the file clock");
+}
+
 /// Reading the candidates can take long, and every session shares the async workers.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_explicit_lookup_reads_files_off_the_async_worker() {

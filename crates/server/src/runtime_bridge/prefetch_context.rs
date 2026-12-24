@@ -89,13 +89,42 @@ pub(super) fn collect_prefetch_candidates(
     collect_prefetch_candidates_from_tracked(workspace_root, session_files, tracked, limit)
 }
 
+/// The hash of a file, read again only after a change: a session offers the same files on every turn.
+fn file_hash(path: &Path, meta: &std::fs::Metadata) -> Option<String> {
+    use std::io::Read;
+    use std::time::SystemTime;
+    const MAX_KNOWN: usize = 4096;
+    static KNOWN: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, SystemTime, String)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let modified = meta.modified().ok()?;
+    if let Some((len, time, hash)) = KNOWN.lock().expect("file hashes").get(path) {
+        if (*len, *time) == (meta.len(), modified) {
+            return Some(hash.clone());
+        }
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_PREFETCH_CANDIDATE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_PREFETCH_CANDIDATE_BYTES {
+        return None;
+    }
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    // Two writes within one tick of the file clock look the same, so a file that has just changed is not remembered.
+    if modified.elapsed().is_ok_and(|age| age > Duration::from_secs(2)) {
+        let mut known = KNOWN.lock().expect("file hashes");
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        known.insert(path.to_owned(), (meta.len(), modified, hash.clone()));
+    }
+    Some(hash)
+}
+
 fn collect_prefetch_candidates_from_tracked(
     workspace_root: &Path,
     session_files: &[String],
     tracked: Vec<String>,
     limit: usize,
 ) -> Vec<HotFile> {
-    use std::io::Read;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut hot_files = Vec::new();
     for rel in session_files.iter().map(|path| normalize_candidate_path(path)).chain(tracked) {
@@ -114,17 +143,8 @@ fn collect_prefetch_candidates_from_tracked(
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_PREFETCH_CANDIDATE_BYTES {
             continue;
         }
-        let read_bounded = || -> std::io::Result<Vec<u8>> {
-            let file = std::fs::File::open(&wp.abs)?;
-            let mut bytes = Vec::new();
-            file.take(MAX_PREFETCH_CANDIDATE_BYTES + 1).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        if let Ok(bytes) = read_bounded() {
-            if bytes.len() as u64 <= MAX_PREFETCH_CANDIDATE_BYTES {
-                let hash = blake3::hash(&bytes).to_hex().to_string();
-                hot_files.push(HotFile { path: wp.key, current_blob_hash: hash });
-            }
+        if let Some(hash) = file_hash(&wp.abs, &meta) {
+            hot_files.push(HotFile { path: wp.key, current_blob_hash: hash });
         }
     }
     hot_files
