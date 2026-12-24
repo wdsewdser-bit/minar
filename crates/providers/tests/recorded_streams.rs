@@ -1066,6 +1066,45 @@ async fn responses_answers_although_the_endpoint_cannot_read_the_reasoning() {
 }
 
 #[tokio::test]
+async fn chat_answers_although_the_model_takes_no_pictures() {
+    let blob = BlobRef::from_bytes(b"pixels", "image/png");
+    let resolver = MapImageResolver::with_blob(&blob, b"pixels");
+    let screenshot = harness_types::ToolImage { blob, path: "shot.png".into(), width: 8, height: 4 };
+    let mut result = tool_result(3, Role::Tool);
+    if let Block::ToolResult { images, .. } = &mut result.blocks[0] {
+        images.push(screenshot);
+    }
+    let mut req = base_prepared_request("custom", "some-model");
+    req.messages = vec![user_text(1), reasoning_step(2, "custom"), result];
+
+    let refusal = r#"{"error":{"message":"messages[4].content must be a string","type":"invalid_request_error"}}"#;
+    let refusal = HttpStatusFailure { status: 400, retry_after_ms: None, body: refusal.into() };
+    let answer =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let transport = MockTransport::with_outcomes(vec![
+        MockOutcome::Error(HttpTransportError::Status(refusal)),
+        MockOutcome::StreamChunks { bytes: answer.into(), chunk_size: 64 },
+    ]);
+    let provider = ChatCompletionsProvider::with_transport(openai_chat_test_config(), transport.clone())
+        .with_image_resolver(resolver);
+    let wire = provider.prepare(req.clone()).unwrap();
+    let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
+    assert_eq!(events.first(), Some(&Ok(ModelEvent::TextDelta { text: "answer".into() })));
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let roles = |body: &Value| -> Vec<String> {
+        let messages = body["messages"].as_array().unwrap().iter();
+        messages.map(|message| message["role"].as_str().unwrap().to_owned()).collect()
+    };
+    let sent: Vec<_> = transport.seen_requests.lock().unwrap().iter().map(|request| roles(&request.body)).collect();
+    let text_only = vec!["system", "user", "assistant", "tool"];
+    assert_eq!(sent, [[text_only.clone(), vec!["user"]].concat(), text_only.clone()]);
+    assert_eq!(roles(&provider.prepare(req.clone()).unwrap().payload), text_only, "remembered for this model");
+    req.model_id = "other-model".into();
+    assert_eq!(roles(&provider.prepare(req).unwrap().payload).len(), 5, "another model is asked first");
+}
+
+#[tokio::test]
 async fn responses_reasoning_summary_parts_are_separated() {
     let sse = concat!(
         "event: response.reasoning_summary_part.added

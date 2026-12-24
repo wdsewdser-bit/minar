@@ -386,8 +386,14 @@ pub fn build_anthropic_payload_with_options(
         .collect();
 
     let active_turn_start = active_turn_start_index(&req.messages);
-    let mut wire_messages =
-        convert_anthropic_messages(&req.messages, active_turn_start, strip_client_before_active, image_resolver)?;
+    let vision = table.supports_vision(req.provider_id.as_str(), "anthropic", &req.model_id);
+    let mut wire_messages = convert_anthropic_messages(
+        &req.messages,
+        active_turn_start,
+        strip_client_before_active,
+        vision,
+        image_resolver,
+    )?;
 
     // A5 + A6 + N2: 在稳定层边界注入 cache_control（<= 4 个断点，绝不落在 thinking 块，最后一个断点在请求尾部，3600s 带 ttl:"1h"）。
     inject_anthropic_cache_breakpoints(
@@ -546,6 +552,7 @@ fn convert_anthropic_messages(
     messages: &[Message],
     active_turn_start: usize,
     strip_client_before_active: bool,
+    vision: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut wire: Vec<Value> = Vec::new();
@@ -628,7 +635,7 @@ fn convert_anthropic_messages(
                     blocks_out.push(json!({
                         "type": "tool_result",
                         "tool_use_id": call_id.as_str(),
-                        "content": crate::tool_images::anthropic(content,images,image_resolver)?,
+                        "content": crate::tool_images::anthropic(content, images, vision, image_resolver)?,
                         "is_error": is_error,
                     }));
                 }

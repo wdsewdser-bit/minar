@@ -869,6 +869,11 @@ impl CapabilityTable {
         self.get_by_model_id(model_id)
     }
 
+    /// Whether a model takes pictures. One that is not in the table is asked.
+    pub(crate) fn supports_vision(&self, provider_id: &str, provider_kind: &str, model_id: &str) -> bool {
+        self.resolve(provider_id, provider_kind, model_id).is_none_or(|model| model.supports_vision())
+    }
+
     /// 仅按 `model_id`（含折叠基础名或别名）查询能力项。
     pub fn get_by_model_id(&self, model_id: &str) -> Option<&ModelCapabilityEntry> {
         self.entries.iter().find(|e| e.model_id == model_id).or_else(|| {
