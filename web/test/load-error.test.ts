@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { button, click, findAll, mountServer, mountWith, textOf } from "./mountNodes.ts";
 
 const { load, nodes } = await mountServer();
-const { createRoot, createSignal } = await load("solid-js");
+const { createRoot } = await load("solid-js");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -141,44 +141,4 @@ test("the decision settings offer a retry and tell a lost connection from an old
   assert.match(alerts(root).join("|"), /连接断开.*重试$/);
   click(button(root, "重试"));
   assert.equal(retried, 1);
-});
-
-test("the automation list shows a failed refresh above the rows it still has", async (t) => {
-  const { AutomationsSection } = await load("/src/settings/AutomationsSection.tsx");
-  const [rows, setRows] = createSignal([] as object[]);
-  const [error, setError] = createSignal("连接断开");
-  let retried = 0;
-  const { root, dispose } = mountWith(nodes, AutomationsSection, {
-    get automations() {
-      return rows();
-    },
-    get loadError() {
-      return error();
-    },
-    loading: false,
-    busyAction: "",
-    providers: [],
-    pool: [],
-    onRefresh: () => retried++,
-  });
-  t.after(dispose);
-  assert.match(alerts(root).join("|"), /自动化任务读取失败：连接断开.*重试$/);
-  assert.doesNotMatch(textOf(root), /暂无定时自动化任务/, "a failed read does not say that there are no tasks");
-
-  setRows([
-    {
-      id: "a",
-      name: "夜间巡检",
-      enabled: true,
-      schedule: { kind: "hourly" },
-      concurrency_limit: 1,
-      prompt_template: "",
-    },
-  ]);
-  assert.match(textOf(root), /夜间巡检/);
-  assert.match(alerts(root).join("|"), /自动化任务读取失败：连接断开.*重试$/, "with rows on the page");
-  click(button(root, "重试"));
-  assert.equal(retried, 1);
-  setError("");
-  assert.deepEqual(alerts(root), []);
 });

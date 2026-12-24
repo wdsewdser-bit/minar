@@ -47,9 +47,7 @@ function jobsTab(t: TestContext, jobs: object[] = []) {
       activeSession: session,
       activeEvents: events,
       can: () => true,
-      autoMakefun: () => undefined,
       setActionFeedback: () => {},
-      refreshSessionDirectory: async () => true,
     }),
   }));
   onEnd(dispose);
@@ -132,7 +130,7 @@ function inspector(t: TestContext, props: object) {
     handoffUrgePercent: 65,
     handoffForcePercent: 75,
     daemonLogs: null,
-    automations: [],
+    autoCount: 0,
     ledgerCount: 0,
     subagentCount: 0,
     runningSubagents: 0,

@@ -25,6 +25,8 @@ import {
 import { ConfirmHost, confirmDialog } from "./components/ConfirmDialog.tsx";
 import { ComposerDrafts } from "./composerDraftCore.ts";
 import { type DecisionSettings, makeDecisionWarmer } from "./decisionCore.ts";
+import { AutomationsTab } from "./features/automations/AutomationList.tsx";
+import { createAutomations } from "./features/automations/createAutomations.ts";
 import { FirstSession } from "./firstSessionCore.ts";
 import { followTimeline, resetTimelineFollow } from "./followScroll.ts";
 import { HistorySearchDialog } from "./HistorySearch.tsx";
@@ -1261,10 +1263,21 @@ export function App() {
     activeSession,
     activeEvents,
     can,
-    autoMakefun: bootstrap.autoMakefun,
     setActionFeedback,
-    refreshSessionDirectory: () => refreshSessionDirectory(false),
   });
+  const automations = createAutomations({
+    client,
+    safeRpc,
+    ready,
+    can,
+    feedback: setActionFeedback,
+    onRun: () => void refreshSessionDirectory(false),
+  });
+
+  const recheckProvider = async (id: string) => {
+    await client.call("provider.check", { provider_id: id });
+    await bootstrap.refreshProviders();
+  };
 
   const commandItems = createMemo<CommandPaletteItem[]>(() => {
     const items: CommandPaletteItem[] = [
@@ -1894,10 +1907,7 @@ export function App() {
                       providers={bootstrap.providers()}
                       accountAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
                       onAccountsChanged={() => safeRpc(bootstrap.refreshProviders)}
-                      onRecheck={async (id) => {
-                        await client.call("provider.check", { provider_id: id });
-                        await bootstrap.refreshProviders();
-                      }}
+                      onRecheck={recheckProvider}
                       onSaveProvider={async (provider) => {
                         await client.call("provider.save", { provider });
                         await bootstrap.refreshProviders();
@@ -1907,19 +1917,8 @@ export function App() {
                           : "已保存；尚未取得检测结果";
                       }}
                       tiers={state().tiers}
-                      autoMakefun={bootstrap.autoMakefun()}
-                      automations={inspectorData.automations()}
-                      automationsLoading={inspectorData.autoLoading()}
-                      automationsError={inspectorData.autoError()}
-                      canSaveAutomation={can("automation.save")}
-                      canDeleteAutomation={can("automation.delete")}
-                      canRunAutomation={can("automation.run")}
-                      automationBusyAction={inspectorData.busyAction()}
+                      automations={automations}
                       defaultWorkspaceRoot={activeSession()?.workspacePath}
-                      onRefreshAutomations={() => void inspectorData.refreshAutomations()}
-                      onSaveAutomation={(input) => inspectorData.saveAutomation(input)}
-                      onDeleteAutomation={(id) => void inspectorData.deleteAutomation(id)}
-                      onRunAutomation={(id) => void inspectorData.runAutomation(id)}
                       ultraDefaultTiers={bootstrap.ultraDefaultTiers()}
                       onSaveUltraDefaultTiers={async (tiers) => {
                         await client.mutate("features.set", { scope: "machine", ultra_default_tiers: tiers });
@@ -2554,17 +2553,18 @@ export function App() {
                 canUpdateLedger={can("ledger.update")}
                 onAddLedgerNote={(kind, content, pin) => inspectorData.addLedgerNote(kind, content, pin)}
                 ledgerView={ledgerPanel()}
-                automations={inspectorData.automations()}
-                autoLoading={inspectorData.autoLoading()}
-                autoError={inspectorData.autoError()}
-                canSaveAutomation={can("automation.save")}
-                canDeleteAutomation={can("automation.delete")}
-                canRunAutomation={can("automation.run")}
-                onRefreshAutomations={() => void inspectorData.refreshAutomations()}
-                onSaveAutomation={(input) => inspectorData.saveAutomation(input)}
-                onDeleteAutomation={(id) => void inspectorData.deleteAutomation(id)}
-                onRunAutomation={(id) => void inspectorData.runAutomation(id)}
-                onOpenAutomationSettings={() => openSettings("decision")}
+                autoCount={automations.enabledCount()}
+                automationsView={
+                  <AutomationsTab
+                    tasks={automations}
+                    workspaceRoot={activeSession()?.workspacePath}
+                    providers={bootstrap.providers()}
+                    pool={state().availableModels}
+                    onConfigureProviders={() => openSettings("providers")}
+                    onRecheckProvider={recheckProvider}
+                    onOpenSettings={() => openSettings("decision")}
+                  />
+                }
                 busyAction={inspectorData.busyAction()}
               />
             </div>

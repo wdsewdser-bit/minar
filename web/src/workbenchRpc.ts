@@ -1,6 +1,6 @@
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import { backgroundJobsFromEvents } from "./stateCore.ts";
-import type { AutoMakefunSettings, DurableEvent } from "./types.ts";
+import type { DurableEvent } from "./types.ts";
 import type {
   AutomationDeleteResponse,
   AutomationInput,
@@ -119,38 +119,4 @@ export function displayAutomationName(a: Pick<AutomationRecord, "name" | "templa
   const raw = (a.name ?? "").trim();
   if (!raw || /^(auto[\s_-]*make\.?fun|make\.?fun.*)$/i.test(raw)) return "定时自动化任务";
   return raw;
-}
-
-/** Fallback projection for older backends without `automation.list`. */
-export function fallbackAutomationsFromMakefun(settings?: AutoMakefunSettings): AutomationRecord[] {
-  if (!settings) return [];
-  const ext = settings as AutoMakefunSettings & {
-    running?: number;
-    next_hour_ms?: number;
-    latest?: { id: string; title: string; at: number };
-  };
-  return [
-    {
-      id: "auto_makefun",
-      name: "定时自动化任务",
-      template: "auto_makefun",
-      enabled: Boolean(settings.enabled),
-      schedule: { kind: "hourly" },
-      concurrency_limit: settings.limit ?? 3,
-      workspace_root: settings.root ?? null,
-      effective_root: settings.effective_root ?? settings.root ?? null,
-      prompt_template: ".auto/prompt.md",
-      completion_markers: [],
-      main_model: settings.main_model ?? null,
-      main_effort: settings.main_effort ?? null,
-      subagent_model: settings.subagent_model ?? null,
-      subagent_effort: settings.subagent_effort ?? null,
-      status: {
-        running: ext.running ?? 0,
-        next_run_at_ms: ext.next_hour_ms ?? null,
-        latest_session: ext.latest ?? null,
-        last_error: settings.last_skip ?? null,
-      },
-    },
-  ];
 }

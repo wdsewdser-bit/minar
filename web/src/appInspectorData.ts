@@ -2,28 +2,20 @@ import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
 import type { SafeRpc } from "./appRpc.ts";
 import { extractDiffFilesFromEvents } from "./diffFiles.ts";
 import { createBusy } from "./lib/busy.ts";
-import { explainError } from "./lib/errors.ts";
 import { createPoll } from "./poll.ts";
 import type { Can } from "./rpc/can.ts";
-import { type HarnessRpcClient, RpcError } from "./rpcCore.ts";
-import type { AutoMakefunSettings, DurableEvent, SessionView } from "./types.ts";
+import { readError } from "./rpc/can.ts";
+import type { HarnessRpcClient } from "./rpcCore.ts";
+import type { DurableEvent, SessionView } from "./types.ts";
 import {
   cancelJobRpc,
   controlDaemonRpc,
-  deleteAutomationRpc,
-  fallbackAutomationsFromMakefun,
   fallbackJobsFromEvents,
-  listAutomationsRpc,
   listDaemonsRpc,
   listJobsRpc,
-  runAutomationRpc,
-  saveAutomationRpc,
   updateLedgerRpc,
 } from "./workbenchRpc.ts";
-import type { AutomationInput, AutomationRecord, DaemonRecord, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
-
-/** 读取失败的说明；服务端没有这个方法不算失败 / Why a read failed; a missing method is not a failure. */
-const readError = (err: unknown) => (err instanceof RpcError && err.isCapabilityUnsupported ? "" : explainError(err));
+import type { DaemonRecord, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
 
 type LedgerChange = Omit<Parameters<typeof updateLedgerRpc>[1], "session_id">;
 
@@ -38,18 +30,13 @@ export function createInspectorData(opts: {
   activeSession: () => SessionView | null;
   activeEvents: () => DurableEvent[];
   can: Can;
-  autoMakefun: () => AutoMakefunSettings | undefined;
   setActionFeedback: (msg: string) => void;
-  refreshSessionDirectory: () => Promise<boolean>;
 }) {
   const [serverJobs, setServerJobs] = createSignal<JobRecord[] | null>(null);
   const [daemons, setDaemons] = createSignal<DaemonRecord[]>([]);
   const [daemonLogs, setDaemonLogs] = createSignal<{ id: string; lines: string[] } | null>(null);
   const [jobsLoading, setJobsLoading] = createSignal(false);
   const [jobsError, setJobsError] = createSignal("");
-  const [serverAutomations, setServerAutomations] = createSignal<AutomationRecord[] | null>(null);
-  const [autoLoading, setAutoLoading] = createSignal(false);
-  const [autoError, setAutoError] = createSignal("");
   const { busy: busyAction, runBusy } = createBusy();
 
   const diffFiles = createMemo(() => extractDiffFilesFromEvents(opts.activeEvents()));
@@ -69,17 +56,10 @@ export function createInspectorData(opts: {
     return fallbackJobsFromEvents(opts.activeEvents());
   });
 
-  const automations = createMemo<AutomationRecord[]>(() => {
-    const rpcAutos = serverAutomations();
-    if (rpcAutos !== null) return rpcAutos;
-    return fallbackAutomationsFromMakefun(opts.autoMakefun());
-  });
-
   // The session object changes with every event; only another session is a reason to ask again.
   const sessionId = createMemo(() => opts.activeSession()?.session_id);
   const showsTab = (tab: WorkbenchTab) => opts.ready() && opts.inspectorOpen() && opts.inspectorTab() === tab;
   const showsJobs = createMemo(() => showsTab("jobs"));
-  const showsAutomations = createMemo(() => showsTab("auto"));
 
   const jobsPoll = createPoll({
     load: () => {
@@ -105,24 +85,6 @@ export function createInspectorData(opts: {
     if (showsJobs()) await jobsPoll.refresh();
   };
 
-  const refreshAutomations = async () => {
-    if (!opts.ready() || !opts.can("automation.list")) {
-      setServerAutomations(null);
-      setAutoError("");
-      return;
-    }
-    setAutoLoading(true);
-    try {
-      const res = await listAutomationsRpc(opts.client);
-      setServerAutomations(Array.isArray(res?.automations) ? res.automations : []);
-      setAutoError("");
-    } catch (err) {
-      setAutoError(readError(err));
-    } finally {
-      setAutoLoading(false);
-    }
-  };
-
   createEffect(
     on(
       () => [showsJobs(), sessionId(), opts.can("job.list"), opts.can("daemon.list")] as const,
@@ -141,9 +103,6 @@ export function createInspectorData(opts: {
       },
     ),
   );
-  createEffect(() => {
-    if (showsAutomations()) void refreshAutomations();
-  });
 
   const cancelJob = (jobId: string) =>
     runBusy(`job:${jobId}`, async () => {
@@ -201,33 +160,6 @@ export function createInspectorData(opts: {
         }
       : undefined;
 
-  const saveAutomation = async (input: AutomationInput) => {
-    const res = await runBusy(`auto:save:${input.id ?? "new"}`, () =>
-      opts.safeRpc(() => saveAutomationRpc(opts.client, input)),
-    );
-    if (!res?.ok) return false;
-    opts.setActionFeedback(`自动化「${res.value.automation.name}」已保存`);
-    void refreshAutomations();
-    return true;
-  };
-
-  const deleteAutomation = (id: string) =>
-    runBusy(`auto:del:${id}`, async () => {
-      const res = await opts.safeRpc(() => deleteAutomationRpc(opts.client, id));
-      if (!res.ok) return;
-      opts.setActionFeedback("自动化模板已删除");
-      void refreshAutomations();
-    });
-
-  const runAutomation = (id: string) =>
-    runBusy(`auto:run:${id}`, async () => {
-      const res = await opts.safeRpc(() => runAutomationRpc(opts.client, { id }));
-      if (!res.ok) return;
-      opts.setActionFeedback(`已触发自动化任务（会话 ${res.value.session_id.slice(0, 8)}）`);
-      void opts.refreshSessionDirectory();
-      void refreshAutomations();
-    });
-
   return {
     diffFiles,
     totalDiffStats,
@@ -237,18 +169,11 @@ export function createInspectorData(opts: {
     setDaemonLogs,
     jobsLoading,
     jobsError,
-    automations,
-    autoLoading,
-    autoError,
     busyAction,
     refreshJobsAndDaemons,
-    refreshAutomations,
     cancelJob,
     controlDaemon,
     addLedgerNote,
     ledgerNoteActions,
-    saveAutomation,
-    deleteAutomation,
-    runAutomation,
   };
 }

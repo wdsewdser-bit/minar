@@ -24,7 +24,6 @@ const { Markdown } = await load("/src/Markdown.tsx");
 const { ApprovalCards } = await load("/src/Composer.tsx");
 const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
 const { FeaturesSection } = await load("/src/settings/FeaturesSection.tsx");
-const { AutomationsSection } = await load("/src/settings/AutomationsSection.tsx");
 const { CommandPalette } = await load("/src/CommandPalette.tsx");
 const { SessionPanel } = await load("/src/Sidebar.tsx");
 const { ChatImageThumbs, sessionImages } = await load("/src/ChatImagePreview.tsx");
@@ -279,9 +278,7 @@ const inspectorData = (client: unknown, overrides: Record<string, unknown> = {})
     activeSession: () => ({ session_id: "s1" }),
     activeEvents: () => [],
     can: () => true,
-    autoMakefun: () => undefined,
     setActionFeedback: () => {},
-    refreshSessionDirectory: async () => true,
     ...overrides,
   });
 
@@ -470,23 +467,6 @@ test("B15/B17. the jobs tab never shows another session's jobs, and a failed rea
     await settled();
     assert.match(data.jobsError(), /STORE_BUSY/);
     assert.deepEqual(seen(), ["job-b", "d-b"], "a failed read keeps the last known rows");
-  });
-});
-
-test("B17. a failed automation read is reported instead of looking empty", async () => {
-  await inRoot(async () => {
-    let fail = true;
-    const data = inspectorData({
-      call: async () => {
-        if (fail) throw new PageRpcError(-32000, "STORE_BUSY", "automation.list", "STORE_BUSY");
-        return { automations: [] };
-      },
-    });
-    await data.refreshAutomations();
-    assert.match(data.autoError(), /STORE_BUSY/);
-    fail = false;
-    await data.refreshAutomations();
-    assert.equal(data.autoError(), "");
   });
 });
 
@@ -758,7 +738,7 @@ const inspector = (props: object) => {
     jobs: [],
     daemons: [],
     daemonLogs: null,
-    automations: [],
+    autoCount: 0,
     ledgerCount: 0,
     subagentCount: 0,
     runningSubagents: 0,
@@ -834,46 +814,6 @@ test("B12. the revert badge follows real checkpoints and server support", () => 
   assert.deepEqual(badge({ session: session([]) }), ["还没有检查点", false]);
   assert.deepEqual(badge({ session: null }), ["还没有检查点", false]);
   assert.deepEqual(badge({ session: session(["cp-1"]), revertPreviewAvailable: false }), ["当前服务不支持", false]);
-});
-
-test("B17. a switch whose save failed goes back, and one that saved stays", async () => {
-  const auto = {
-    id: "a1",
-    name: "夜间整理",
-    template: "generic",
-    enabled: true,
-    schedule: { kind: "manual" },
-    concurrency_limit: 1,
-    prompt_template: "",
-    completion_markers: [],
-  };
-  const flip = async (saved: boolean) => {
-    const noop = () => {};
-    const { root, dispose } = mountWith(nodes, AutomationsSection, {
-      automations: [auto],
-      loading: false,
-      canSave: true,
-      canDelete: true,
-      canRun: true,
-      busyAction: "",
-      providers: [],
-      pool: [],
-      onRefresh: noop,
-      onSave: async () => saved,
-      onDelete: noop,
-      onRun: noop,
-      onConfigureProviders: noop,
-      onRecheckProvider: async () => {},
-    });
-    const input = findAll(root, (node) => node.props.role === "switch")[0];
-    const el = { checked: false };
-    input.props.onChange({ currentTarget: el });
-    await new Promise((done) => setTimeout(done));
-    dispose();
-    return el.checked;
-  };
-  assert.equal(await flip(false), true, "still enabled on the server, so shown as enabled");
-  assert.equal(await flip(true), false);
 });
 
 test("B17. the arrow keys keep the chosen command in view", () => {
