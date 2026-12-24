@@ -303,12 +303,7 @@ impl Browser {
                     return Err("Previous browser process tree did not exit; refusing to reuse its profile".into());
                 }
                 // Process RAII must release the old job/profile before spawning the replacement.
-                let profile = self.profile.clone();
-                let replacement =
-                    tokio::time::timeout(Duration::from_secs(6), Self::start(profile, headed, self.process.keeper()))
-                        .await
-                        .map_err(|_| "show_window startup phase timed out")??;
-                *self = replacement;
+                *self = Self::start(self.profile.clone(), headed, self.process.keeper()).await?;
                 for url in urls {
                     let t = self.cdp.call(None, "Target.createTarget", json!({"url":"about:blank"})).await?;
                     let id = t["targetId"].as_str().ok_or("Missing restored tab")?.to_owned();
@@ -463,7 +458,7 @@ impl Browser {
                 if let Some(text) = s["text"].as_str() {
                     let query = serde_json::to_string(text).unwrap();
                     loop {
-                        if self.eval(&sid, &format!("document.body.innerText.includes({query})")).await? == true {
+                        if self.eval(&sid, &format!("document.body?.innerText.includes({query})")).await? == true {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(30)).await;

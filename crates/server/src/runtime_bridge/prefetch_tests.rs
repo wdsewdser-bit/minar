@@ -661,6 +661,19 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     assert!(fallback_collected.iter().any(|h| h.path == "sub/dir/target.rs"));
 }
 
+/// Without git nothing else keeps the libraries of a virtual environment out of the list.
+#[test]
+fn installed_packages_and_build_output_are_no_candidates_without_git() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in ["src/main.py", ".venv/lib/site.py", "node_modules/pkg/index.js", "target/build.rs", "dist/app.js"] {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+    }
+    let found = collect_prefetch_candidates(dir.path(), &[], 64).into_iter().map(|f| f.path);
+    assert_eq!(found.collect::<Vec<_>>(), ["src/main.py"]);
+}
+
 /// `git ls-files` is sorted, so the file of a traceback can be anywhere in the list.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {

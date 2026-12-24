@@ -13,16 +13,20 @@ const ENDPOINT: &str = "DevToolsActivePort";
 /// Chromium keeps this file open on Windows for as long as it uses the profile.
 const LOCK: &str = "lockfile";
 
-/// Wait until the browser that was just stopped has let go of `profile`, for at most `patience`.
+/// Wait until the browser that was just stopped has let go of `profile`, for at most `patience`. Returns whether it has.
 ///
 /// Windows reports a process as gone slightly before it closes the files of that process. A new browser that finds
 /// the lock file still open exits at once.
-pub fn wait_until_free(profile: &Path, patience: Duration) {
+pub fn wait_until_free(profile: &Path, patience: Duration) -> bool {
     let deadline = Instant::now() + patience;
     // An open lock file cannot be removed. One that a power cut left behind can.
-    while remove(&profile.join(LOCK)).is_err() && Instant::now() < deadline {
+    while remove(&profile.join(LOCK)).is_err() {
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
+    true
 }
 
 /// Make `profile` ready for a new browser. Returns the file for its stderr.
@@ -93,8 +97,8 @@ mod tests {
         let lock = profile.0.join(LOCK);
         let held =
             File::options().write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ).open(&lock).unwrap();
-        wait_until_free(&profile.0, Duration::ZERO);
-        assert!(lock.exists(), "a browser that is running keeps its lock");
+        assert!(!wait_until_free(&profile.0, Duration::ZERO), "a browser that is running keeps its lock");
+        assert!(lock.exists());
 
         let released = AtomicBool::new(false);
         std::thread::scope(|threads| {
@@ -103,7 +107,7 @@ mod tests {
                 released.store(true, Ordering::SeqCst);
                 drop(held);
             });
-            wait_until_free(&profile.0, Duration::from_secs(60));
+            assert!(wait_until_free(&profile.0, Duration::from_secs(60)));
             assert!(released.load(Ordering::SeqCst));
         });
     }
