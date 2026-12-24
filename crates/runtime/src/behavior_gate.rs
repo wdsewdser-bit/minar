@@ -128,6 +128,64 @@ pub struct RuleState {
     pub hint_emit_count: u32,
 }
 
+impl RuleState {
+    /// Ends a retry grant and a grace period whose time is over.
+    fn expire(&mut self, now_ms: u64) {
+        if self.pending_retry.as_ref().is_some_and(|grant| now_ms >= grant.expires_at_ms) {
+            self.pending_retry = None;
+        }
+        if self.phase == GatePhase::PendingRetry && self.pending_retry.is_none() {
+            self.phase = GatePhase::Warned;
+        }
+        // After the grace period old hits no longer count, so the next one only warns again.
+        if self.phase == GatePhase::Grace && self.grace_until_ms.is_some_and(|until| now_ms >= until) {
+            self.phase = GatePhase::Normal;
+            self.grace_until_ms = None;
+            self.forget_hits();
+        }
+    }
+
+    /// The model repeated the call after a reject, so it means it.
+    fn start_grace(&mut self, now_ms: u64) {
+        self.pending_retry = None;
+        self.phase = GatePhase::Grace;
+        self.grace_until_ms = Some(now_ms.saturating_add(DEFAULT_GRACE_DURATION_MS));
+        self.forget_hits();
+    }
+
+    fn forget_hits(&mut self) {
+        self.streak = 0;
+        self.recent_hits.clear();
+    }
+
+    fn count_hit(&mut self, now_ms: u64) {
+        let window_start = now_ms.saturating_sub(DEFAULT_ROLLING_WINDOW_MS);
+        while self.recent_hits.front().is_some_and(|hit| *hit < window_start) {
+            self.recent_hits.pop_front();
+        }
+        // No hit left in the window (a new task the next day): start again with a warning.
+        if self.recent_hits.is_empty() && self.phase == GatePhase::Warned {
+            self.phase = GatePhase::Normal;
+            self.streak = 0;
+        }
+        self.recent_hits.push_back(now_ms);
+        self.streak = self.streak.saturating_add(1);
+    }
+
+    /// Recent hits that nothing better came between.
+    fn hits_in_a_row(&self) -> u32 {
+        self.streak.min(self.recent_hits.len() as u32)
+    }
+
+    fn take_hint_slot(&mut self, rule: &RuleId) -> bool {
+        if *rule == RuleId::MicroHintOnly && self.hint_emit_count >= MICRO_HINT_MAX_PER_SESSION {
+            return false;
+        }
+        self.hint_emit_count = self.hint_emit_count.saturating_add(1);
+        true
+    }
+}
+
 /// Brief actionable hint attached to tool result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoftGateHint {
@@ -303,139 +361,61 @@ impl BehaviorGate {
         if !ctx.params_and_rationale_ok {
             return PreExecDecision::BlockedByParamsOrRationale;
         }
+        let allow = |pending_hint| PreExecDecision::Allow { consumed_retry_grant: false, pending_hint };
         // An `h.*` call inside a running `run_code` program is never rejected half way.
         if ctx.in_ptc_inner {
-            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
+            return allow(None);
         }
 
-        let key = (session_id.to_owned(), rule_id.clone());
-        let state = self.states.entry(key).or_default();
-
-        if let Some(grant) = &state.pending_retry {
-            if ctx.now_ms >= grant.expires_at_ms {
-                state.pending_retry = None;
-                if state.phase == GatePhase::PendingRetry {
-                    state.phase = GatePhase::Warned;
-                }
+        let state = self.states.entry((session_id.to_owned(), rule_id.clone())).or_default();
+        state.expire(ctx.now_ms);
+        if let Some(grant) = state.pending_retry.as_ref().filter(|_| state.phase == GatePhase::PendingRetry) {
+            // Only a matching call spends the grant; an unrelated parallel call leaves it in place.
+            if !grant.signature.matches(&signature) {
+                return allow(None);
             }
+            state.start_grace(ctx.now_ms);
+            return PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None };
         }
-
-        // After the grace period old hits no longer count, so the next one only warns again.
-        if state.phase == GatePhase::Grace {
-            if let Some(until) = state.grace_until_ms {
-                if ctx.now_ms >= until {
-                    state.phase = GatePhase::Normal;
-                    state.grace_until_ms = None;
-                    state.streak = 0;
-                    state.recent_hits.clear();
-                }
-            }
-        }
-
-        // Only a matching call spends the grant; an unrelated parallel call leaves it in place.
-        if state.phase == GatePhase::PendingRetry {
-            if let Some(grant) = state.pending_retry.as_ref() {
-                if grant.signature.matches(&signature) {
-                    let _consumed = state.pending_retry.take();
-                    state.phase = GatePhase::Grace;
-                    state.grace_until_ms = Some(ctx.now_ms.saturating_add(DEFAULT_GRACE_DURATION_MS));
-                    state.streak = 0;
-                    state.recent_hits.clear();
-                    return PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None };
-                } else {
-                    return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
-                }
-            } else {
-                state.phase = GatePhase::Warned;
-            }
-        }
-
-        if ctx.user_forbids_delegation && rule_id == RuleId::SubagentDelegation {
-            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
-        }
-
-        // A read-only task has nothing to write, so steps without a write are not a stall.
-        if ctx.user_readonly_intent && rule_id == RuleId::HighContextStall {
-            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
-        }
-
-        if !hit_detected {
-            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
-        }
-
-        let window_start = ctx.now_ms.saturating_sub(DEFAULT_ROLLING_WINDOW_MS);
-        while let Some(&front) = state.recent_hits.front() {
-            if front < window_start {
-                state.recent_hits.pop_front();
-            } else {
-                break;
-            }
-        }
-        // No hit left in the window (a new task the next day): start again with a warning.
-        if state.recent_hits.is_empty() && state.phase == GatePhase::Warned {
-            state.phase = GatePhase::Normal;
-            state.streak = 0;
-        }
-        state.recent_hits.push_back(ctx.now_ms);
-        state.streak = state.streak.saturating_add(1);
-
-        let hint_msg = hint_message.into();
-        let make_hint = |phase: GatePhase| SoftGateHint {
-            rule_id: rule_id.clone(),
-            phase,
-            message: hint_msg.clone(),
-            suggested_api: suggested_api.clone(),
+        let exempt = match rule_id {
+            RuleId::SubagentDelegation => ctx.user_forbids_delegation,
+            // A read-only task has nothing to write, so steps without a write are not a stall.
+            RuleId::HighContextStall => ctx.user_readonly_intent,
+            _ => false,
         };
-
-        let take_hint_slot = |rule: &RuleId, st: &mut RuleState| -> bool {
-            if *rule == RuleId::MicroHintOnly && st.hint_emit_count >= MICRO_HINT_MAX_PER_SESSION {
-                return false;
-            }
-            st.hint_emit_count = st.hint_emit_count.saturating_add(1);
-            true
-        };
-
-        match state.phase {
-            GatePhase::Grace => {
-                // Hints stay possible during the grace period, a second reject does not.
-                let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Grace));
-                PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
-            }
-            GatePhase::Normal => {
-                state.phase = GatePhase::Warned;
-                state.last_warned_ms = Some(ctx.now_ms);
-                let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Warned));
-                PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
-            }
-            GatePhase::Warned => {
-                if rule_id.allows_soft_reject()
-                    && state.streak >= SOFT_REJECT_HITS
-                    && state.recent_hits.len() as u32 >= SOFT_REJECT_HITS
-                {
-                    self.next_grant_id = self.next_grant_id.saturating_add(1);
-                    let grant_id = self.next_grant_id;
-                    state.phase = GatePhase::PendingRetry;
-                    state.pending_retry = Some(PendingRetryGrant {
-                        grant_id,
-                        rule_id: rule_id.clone(),
-                        signature: signature.clone(),
-                        expires_at_ms: ctx.now_ms.saturating_add(DEFAULT_RETRY_GRANT_TTL_MS),
-                    });
-                    PreExecDecision::BehaviorSoftReject(BehaviorSoftReject {
-                        code: BEHAVIOR_SOFT_REJECT_CODE.to_owned(),
-                        rule_id,
-                        message: hint_msg,
-                        retry_hint: "如需继续原操作，请直接重试同类调用即可放行并进入 30 分钟宽限期。".to_owned(),
-                        signature,
-                        grant_id,
-                    })
-                } else {
-                    let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Warned));
-                    PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
-                }
-            }
-            GatePhase::PendingRetry => unreachable!("handled above"),
+        if exempt || !hit_detected {
+            return allow(None);
         }
+
+        state.count_hit(ctx.now_ms);
+        let message = hint_message.into();
+        if state.phase == GatePhase::Warned && state.hits_in_a_row() >= SOFT_REJECT_HITS && rule_id.allows_soft_reject()
+        {
+            self.next_grant_id = self.next_grant_id.saturating_add(1);
+            let grant_id = self.next_grant_id;
+            state.phase = GatePhase::PendingRetry;
+            state.pending_retry = Some(PendingRetryGrant {
+                grant_id,
+                rule_id: rule_id.clone(),
+                signature: signature.clone(),
+                expires_at_ms: ctx.now_ms.saturating_add(DEFAULT_RETRY_GRANT_TTL_MS),
+            });
+            return PreExecDecision::BehaviorSoftReject(BehaviorSoftReject {
+                code: BEHAVIOR_SOFT_REJECT_CODE.to_owned(),
+                rule_id,
+                message,
+                retry_hint: "如需继续原操作，请直接重试同类调用即可放行并进入 30 分钟宽限期。".to_owned(),
+                signature,
+                grant_id,
+            });
+        }
+        if state.phase == GatePhase::Normal {
+            state.phase = GatePhase::Warned;
+            state.last_warned_ms = Some(ctx.now_ms);
+        }
+        // Hints stay possible during the grace period, a second reject does not.
+        let phase = state.phase;
+        allow(state.take_hint_slot(&rule_id).then_some(SoftGateHint { rule_id, phase, message, suggested_api }))
     }
 
     /// The model switched to the better way: its streak for this rule starts over.
