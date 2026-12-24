@@ -17,6 +17,7 @@ pub mod metering;
 pub mod migrate;
 pub mod part_compaction;
 pub mod queries;
+mod request_meter;
 pub mod response_observations;
 pub mod session_cleanup;
 mod sessions;
