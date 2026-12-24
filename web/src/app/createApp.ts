@@ -13,6 +13,7 @@ import { createInspectorData } from "../features/inspector/createInspectorData.t
 import { createLedgerReader } from "../features/ledger/createLedger.ts";
 import { createRevert } from "../features/revert/createRevert.ts";
 import { createRunReceipt } from "../features/runs/createRunReceipt.ts";
+import { createRunStop } from "../features/runs/createRunStop.ts";
 import { createNewSession } from "../features/sessions/createNewSession.ts";
 import { createSessionActions } from "../features/sessions/createSessionActions.ts";
 import { createSessionChoice } from "../features/sessions/createSessionChoice.ts";
@@ -93,14 +94,13 @@ export function createApp() {
       composer.composerComposing() ||
       composerDrafts.hasDraft() ||
       composer.attachmentDrafts.hasDraft() ||
-      Object.keys(composer.sendingSessions()).length ||
-      composer.unconfirmedSends().size ||
+      composer.hasPendingSends() ||
       newSession.creating() ||
       running() ||
       pendingPermissions().length ||
       Object.values(permissionReplies.submittingPermissions()).some(Boolean) ||
       choice.updatingSession() ||
-      composer.stopInFlight()
+      runStop.stopInFlight()
     );
   const build = createBuildReload(idle);
 
@@ -214,6 +214,7 @@ export function createApp() {
     setComposerText: composer.setComposerText,
   });
   const receipt = createRunReceipt(page);
+  const runStop = createRunStop(page);
 
   const queueWithdrawalEnabled = createMemo(() => ready() && !activeArchived() && can("input.cancel", "send"));
   const cancelQueuedInput = async (sessionId: string, inputId: string): Promise<InputWithdrawal> =>
@@ -337,6 +338,7 @@ export function createApp() {
     recheckProvider,
     refreshTower,
     revert,
+    runStop,
     safeRpc,
     selectSession,
     sessionActions,
