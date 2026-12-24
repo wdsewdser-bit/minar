@@ -2,40 +2,45 @@
 name = "harness-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
-base64 = "0.22"
-blake3 = { version = "1", default-features = false, features = ["std"] }
-flate2 = "1"
-getrandom = "0.2"
-futures-util = { version = "0.3" }
-harness-context = { path = "../context" }
-harness-providers = { path = "../providers", features = ["chatgpt-experimental"] }
-harness-runtime = { path = "../runtime" }
-harness-server-core = { path = "../server-core" }
-harness-server-export = { path = "../server-export" }
-harness-store = { path = "../store" }
-harness-tools = { path = "../tools" }
-harness-types = { path = "../types" }
-harness-process = { path = "../process" }
-rusqlite = { version = "0.32", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "process", "io-util"] }
-tokio-util = { version = "0.7", default-features = false }
+harness-context.workspace = true
+harness-process.workspace = true
+harness-providers = { workspace = true, features = ["chatgpt-experimental"] }
+harness-runtime.workspace = true
+harness-server-core.workspace = true
+harness-server-export.workspace = true
+harness-store.workspace = true
+harness-tools.workspace = true
+harness-types.workspace = true
+axum = { workspace = true, features = ["ws"] }
+base64.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
-harness-providers = { path = "../providers", features = ["test-support"] }
-harness-fixture-test = { path = "../server-fixture-test" }
-harness-process = { path = "../process" }
-tokio = { version = "1", features = ["test-util"] }
-tempfile = "3"
-tokio-tungstenite = "0.29"
-futures-util = { version = "0.3", features = ["sink"] }
-tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
+harness-fixture-test.workspace = true
+harness-providers = { workspace = true, features = ["test-support"] }
+futures-util = { workspace = true, features = ["sink"] }
+http-body-util.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
+tower.workspace = true

@@ -2,40 +2,44 @@
 name = "harness-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
 
 [[bin]]
 name = "harness"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-tempfile = "3"
-harness-context = { path = "../context" }
-harness-process = { path = "../process" }
-harness-tools = { path = "../tools" }
-ratatui = { workspace = true }
-crossterm = { workspace = true }
-futures-util = { version = "0.3", features = ["sink"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tokio-tungstenite = { workspace = true }
-harness-providers = { path = "../providers" }
-harness-runtime = { path = "../runtime" }
-harness-server = { path = "../server" }
-harness-store = { path = "../store" }
-harness-types = { path = "../types" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "time", "process", "sync"] }
+harness-context.workspace = true
+harness-process.workspace = true
+harness-providers.workspace = true
+harness-runtime.workspace = true
+harness-server.workspace = true
+harness-store.workspace = true
+harness-tools.workspace = true
+harness-types.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+ratatui.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-harness-tools = { path = "../tools" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
 
 [dev-dependencies]
-futures-core = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
-tokio-util = { version = "0.7", default-features = false }
+futures-core.workspace = true
+tokio-util.workspace = true

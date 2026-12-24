@@ -2,11 +2,17 @@
 name = "harness-context"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
-blake3 = { version = "1", default-features = false, features = ["std"] }
-harness-types = { path = "../types" }
-pulldown-cmark = { version = "0.13", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+harness-types.workspace = true
+blake3.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true

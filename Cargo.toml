@@ -2,18 +2,79 @@
 resolver = "2"
 members = ["crates/*"]
 
-[workspace.dependencies]
-ratatui = { version = "0.29", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
-crossterm = { version = "0.28", features = ["event-stream"] }
-# Shared native WebSocket transport for CLI and future tools/CDP clients.
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
-
 [workspace.package]
-edition = "2021"
 version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
 license = "MIT"
+repository = "https://github.com/wdsewdser-bit/minar"
 
-# 磁盘红线 / Disk budget: no debuginfo, no incremental.
+# Every dependency is declared once here. Crates opt in with `workspace = true` and add only the features they need.
+[workspace.dependencies]
+harness-context = { path = "crates/context" }
+harness-fixture-test = { path = "crates/server-fixture-test" }
+harness-process = { path = "crates/process" }
+harness-providers = { path = "crates/providers" }
+harness-runtime = { path = "crates/runtime" }
+harness-server = { path = "crates/server" }
+harness-server-core = { path = "crates/server-core" }
+harness-server-export = { path = "crates/server-export" }
+harness-store = { path = "crates/store" }
+harness-tools = { path = "crates/tools" }
+harness-types = { path = "crates/types" }
+
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+blake3 = { version = "1", default-features = false, features = ["std"] }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono-tz = "0.10"
+crossterm = { version = "0.28", features = ["event-stream"] }
+flate2 = "1"
+futures-core = "0.3"
+futures-util = "0.3"
+getrandom = "0.2"
+http-body-util = "0.1"
+ignore = "0.4"
+keyring = { version = "3", default-features = false }
+libc = "0.2"
+pulldown-cmark = { version = "0.13", default-features = false }
+quote = "1"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+similar = "2"
+syn = { version = "2", features = ["full"] }
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+tokio-tungstenite = "0.29"
+tokio-util = { version = "0.7", default-features = false }
+tower = { version = "0.5", features = ["util"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+url = "2"
+windows-sys = "0.61"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Argument lists and enum sizes are reviewed case by case; the lints only produced local allows.
+large_enum_variant = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+# Disk budget: no debuginfo and no incremental state outside the hot profile.
 [profile.dev]
 debug = 0
 strip = "debuginfo"
