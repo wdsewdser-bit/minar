@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
-import { errorText } from "../../lib/errors.ts";
-import type { SaveItem } from "../../lib/fieldDrafts.ts";
+import { errorText } from "../../../lib/errors.ts";
+import type { SaveItem } from "../../../lib/fieldDrafts.ts";
 
 /** State belongs to the settings shell, not the section that happens to render it. */
 export function createSettingsDraft<T extends object>(options: {

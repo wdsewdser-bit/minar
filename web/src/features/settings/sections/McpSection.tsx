@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import type { McpStateResponse } from "../../../rpc/wire.ts";
-import { type createMcpDraft, McpSettings } from "../cards/McpCard.tsx";
+import { McpSettings } from "../cards/McpCard.tsx";
+import type { createMcpDraft } from "../drafts/createMcpDraft.ts";
 
 export function McpSettingsSection(props: {
   canManage: boolean;

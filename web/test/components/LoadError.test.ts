@@ -59,7 +59,8 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
   "MCP servers": {
     loaded: /已配置服务器/,
     mount: async () => {
-      const { createMcpDraft, McpSettings } = await load("/src/features/settings/cards/McpCard.tsx");
+      const { createMcpDraft } = await load("/src/features/settings/drafts/createMcpDraft.ts");
+      const { McpSettings } = await load("/src/features/settings/cards/McpCard.tsx");
       const read = flaky({
         config: { servers: {} },
         runtime: { servers: [], tools: [], catalog_fingerprint: "0123456789abcdef0123" },
@@ -71,9 +72,8 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
   "cache keepalive": {
     loaded: /开启空闲保活/,
     mount: async () => {
-      const { createKeepaliveDraft, CacheKeepaliveSettings } = await load(
-        "/src/features/settings/cards/CacheKeepaliveCard.tsx",
-      );
+      const { createKeepaliveDraft } = await load("/src/features/settings/drafts/createKeepaliveDraft.ts");
+      const { CacheKeepaliveSettings } = await load("/src/features/settings/cards/CacheKeepaliveCard.tsx");
       const read = flaky(keepalive);
       const state = owned(() =>
         createKeepaliveDraft(
@@ -87,9 +87,8 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
   "quota automation": {
     loaded: /开启额度自动化/,
     mount: async () => {
-      const { createQuotaDraft, QuotaAutomationSettings } = await load(
-        "/src/features/settings/cards/QuotaAutomationCard.tsx",
-      );
+      const { createQuotaDraft } = await load("/src/features/settings/drafts/createQuotaDraft.ts");
+      const { QuotaAutomationSettings } = await load("/src/features/settings/cards/QuotaAutomationCard.tsx");
       const read = flaky({ enabled: true, threshold_percent: 90, credits_fallback: false });
       const state = owned(() =>
         createQuotaDraft(
@@ -111,9 +110,8 @@ for (const [name, card] of Object.entries(cards)) {
 }
 
 test("the Claude channel can be chosen after a failed first load", async (t) => {
-  const { createChannelDraft, ClaudeChannelSettings } = await load(
-    "/src/features/settings/cards/ClaudeChannelCard.tsx",
-  );
+  const { createChannelDraft } = await load("/src/features/settings/drafts/createChannelDraft.ts");
+  const { ClaudeChannelSettings } = await load("/src/features/settings/cards/ClaudeChannelCard.tsx");
   const state = owned(() => createChannelDraft(flaky("sdk_harness"), async (channel: string) => channel));
   const { root, dispose } = mountWith(nodes, ClaudeChannelSettings, { state, canManage: true, saving: false });
   t.after(dispose);

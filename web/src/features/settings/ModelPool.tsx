@@ -16,7 +16,7 @@ import type { CacheKeepaliveConfig } from "../../rpc/wire.ts";
 import type { ModelListResponse, ModelPoolItem, ProviderWindowInfo } from "../../types.ts";
 import { modelLabel } from "../providers/providerStatus.ts";
 import { formatDurationInput } from "../usage/cacheKeepalive.ts";
-import type { createKeepaliveDraft } from "./cards/CacheKeepaliveCard.tsx";
+import type { createKeepaliveDraft } from "./drafts/createKeepaliveDraft.ts";
 import {
   editOverride,
   type KeepaliveField,

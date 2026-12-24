@@ -6,16 +6,11 @@ import { Select, Toggle } from "../../../components/ui.tsx";
 import { parseContextWindowInput, parseOutputLimitInput } from "../../../lib/format/tokens.ts";
 import { detectPreset, validateHandoffThresholds } from "../../../state/features.ts";
 import type { FeaturePreset, HarnessFeatures } from "../../../types.ts";
-import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../cards/CacheKeepaliveCard.tsx";
+import { CacheKeepaliveSettings } from "../cards/CacheKeepaliveCard.tsx";
+import type { createKeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
+import type { SessionExperimentFlags } from "../drafts/createSessionOverrideDraft.ts";
 import { FEATURE_CATEGORIES, FEATURE_FLAGS_META, type FeatureCategory, type FeatureFlagMeta } from "../featureMeta.ts";
 import { showsFlag, showsRow } from "../settingsIndex.ts";
-
-export type SessionExperimentFlags = {
-  enable_mistake_notes?: boolean;
-  enable_subagents?: boolean;
-  enable_claude_in_turn_handoff?: boolean;
-  enable_skeletal_handoff?: boolean;
-};
 
 export interface FeaturesSectionProps {
   query: string;

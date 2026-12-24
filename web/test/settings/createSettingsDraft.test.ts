@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadConfigFromFile } from "vite";
-import { createSettingsDraft } from "../../src/features/settings/settingsDraft.ts";
+import { createSettingsDraft } from "../../src/features/settings/drafts/createSettingsDraft.ts";
 import { createServer } from "../helpers/viteServer.ts";
 
 test("saving a settings snapshot advances the baseline without losing newer edits", async () => {

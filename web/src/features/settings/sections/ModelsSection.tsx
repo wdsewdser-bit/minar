@@ -15,7 +15,7 @@ import type {
   UltraDefaultTiers,
 } from "../../../types.ts";
 import { ModelChoice, thinkingLabel } from "../../models/ModelChoice.tsx";
-import type { createKeepaliveDraft } from "../cards/CacheKeepaliveCard.tsx";
+import type { createKeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
 import { TIER_ORDER, ULTRA_ROLES } from "../featureMeta.ts";
 import { ModelPoolDropdown } from "../ModelPool.tsx";
 
