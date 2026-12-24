@@ -8,19 +8,15 @@ import { createQuiet } from "../../state/store.ts";
 import type { DurableEvent } from "../../types.ts";
 import { Thinking } from "./Thinking.tsx";
 import { ToolCard } from "./ToolCard.tsx";
-import { toolActivity } from "./toolCalls.ts";
+import { isToolRunning, type ToolData, toolActivity } from "./toolCalls.ts";
 import { cleanRationale, firstLine, isInteractiveTool } from "./toolText.ts";
 import { groupTimeline } from "./toolTimeline.ts";
 import type { GroupChildSegment } from "./turnFlow.ts";
 
-type ToolView = Record<string, unknown>;
-
-const isRunning = (tool: ToolView) => (tool.state ?? "running") === "running";
-
 /** Once its run is over, a tool that still says it runs was interrupted, unless it was handed to the background and
  *  its job goes on. */
-export const settledTool = (tool: ToolView, settled: boolean, inBackground = false) => {
-  if (!isRunning(tool)) return tool;
+export const settledTool = (tool: ToolData, settled: boolean, inBackground = false) => {
+  if (!isToolRunning(tool)) return tool;
   if (inBackground) return tool.background === true ? tool : { ...tool, background: true };
   return settled && tool.background !== true ? { ...tool, state: "interrupted" } : tool;
 };
@@ -87,7 +83,7 @@ function followSteps(el: HTMLDivElement, foldId: () => string) {
 }
 
 /** The group in one line. One mark per step and the total time show the progress while the group is closed. */
-function GroupSummary(props: { tools: ToolView[]; running: ToolView[]; failed: number; now: number }) {
+function GroupSummary(props: { tools: ToolData[]; running: ToolData[]; failed: number; now: number }) {
   const agents = () => props.running.filter((t) => t.name === "subagent").length;
   const timeline = createMemo(() => groupTimeline(props.tools, props.now));
   const action = () => {
@@ -142,13 +138,13 @@ export function ToolGroup(props: {
 }) {
   const open = createMemo(() => isFoldOpen(props.foldId));
   const tools = createMemo(() =>
-    props.items.flatMap((item): ToolView[] => {
+    props.items.flatMap((item): ToolData[] => {
       if (item.kind !== "tool") return [];
       const tool = toolActivity(props.callData.get(item.callId) ?? [])[0] ?? { call_id: item.callId };
       return [settledTool(tool, props.settled(item.callId), props.inBackground(item.callId))];
     }),
   );
-  const running = () => tools().filter(isRunning);
+  const running = () => tools().filter(isToolRunning);
   const failed = () => tools().filter((t) => t.state === "failed").length;
   const waiting = () => tools().filter(isInteractiveTool);
   return (

@@ -1,5 +1,6 @@
+import { formatDuration } from "../../lib/format/time.ts";
 import { stateLabel } from "../../lib/labels.ts";
-import type { ToolData } from "./toolCalls.ts";
+import { isToolRunning, type ToolData } from "./toolCalls.ts";
 
 /** A tool that did not report a state yet is at work. */
 export const toolStateLabel = (state: unknown) => {
@@ -75,7 +76,16 @@ export function usageLabel(usage: unknown): string | null {
   return `用量：输入 ${input ?? 0} · 输出 ${output ?? 0} tokens`;
 }
 
-/** 摘要行只取首个非空行 / One-line preview from the first non-empty line. */
+/** How long a call has been at work, or took. Empty while nothing says so. */
+export function toolTime(tool: ToolData, now: number): string {
+  const running = isToolRunning(tool);
+  const began = running && typeof tool.started_at_ms === "number" ? tool.started_at_ms : undefined;
+  if (began === undefined && typeof tool.duration_ms !== "number") return "";
+  const ms = Math.max(Number(tool.duration_ms ?? 0), began === undefined ? 0 : now - began);
+  return running && ms >= 60_000 ? `已 ${Math.floor(ms / 60_000)} 分钟` : formatDuration(ms);
+}
+
+/** The first line that is not blank, short enough for a row. */
 export function firstLine(value: unknown): string {
   const line =
     String(value ?? "")
@@ -85,7 +95,7 @@ export function firstLine(value: unknown): string {
   return line.length > 90 ? line.slice(0, 90) + "…" : line;
 }
 
-/** 摘要行里的 **粗体** 只留文字 / Drop bold markers from a one-line preview. */
+/** A row shows no Markdown: bold text loses its markers. */
 export const plainLine = (line: string) =>
   line
     .replace(/\*\*([^*]+?)\*\*/g, "$1")
@@ -96,10 +106,7 @@ export const RATIONALE_PREFIX = /^\s*操作说明\s*[:：]\s*/;
 
 export const cleanRationale = (value: unknown): string => firstLine(value).replace(RATIONALE_PREFIX, "");
 
-/**
- * 单个工具 / 预取 / 子代理卡：默认折叠成一行，状态、耗时、失败在摘要可见，展开保留全部细节 /
- * One collapsed card; running, failure and timing stay visible, details on expand.
- */
+/** A call that waits for the user. */
 export function isInteractiveTool(tool: ToolData): boolean {
   return (
     tool.state === "pending" || tool.skippable === true || tool.requires_action === true || tool.needs_input === true
