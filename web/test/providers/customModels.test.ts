@@ -9,7 +9,7 @@ import {
   savedProviderDraft,
   validateProviderDraft,
 } from "../../src/features/providers/providerDraft.ts";
-import type { ProviderStatus } from "../../src/rpc/wire.ts";
+import { provider } from "../helpers/provider.ts";
 
 const base = {
   id: "or",
@@ -19,19 +19,6 @@ const base = {
   key: "k",
   kind: "chat_completions",
 };
-
-/** What the server says about a provider that is set up. */
-const provider = (fields: Partial<ProviderStatus>): ProviderStatus => ({
-  provider_id: "or",
-  kind: "chat_completions",
-  base_url: "https://openrouter.ai/api/v1",
-  api_key_env: "OR_KEY",
-  key_set: true,
-  available: true,
-  models: [],
-  models_source: "api",
-  ...fields,
-});
 
 test("model ids allow @ / : . and reject whitespace, control chars and over-long ids", () => {
   for (const ok of ["@preset/dsk", "deepseek/deepseek-v4:floor", "a.b-c_d", "x".repeat(200)])
@@ -82,7 +69,7 @@ test("payload carries custom fields; invalid JSON blocks save; empty fields are 
 });
 
 test("discovery switch: default on, off drops discovered models and needs a manual id", () => {
-  assert.equal(savedProviderDraft(provider({})).discoverModels, true);
+  assert.equal(savedProviderDraft(provider()).discoverModels, true);
   assert.equal(savedProviderDraft(provider({ discover_models: false })).discoverModels, false);
   const on = providerPayload({ ...base, customModels: ["m"] }, ["api-a"]) as any;
   assert.equal("discover_models" in on, false);
@@ -95,7 +82,9 @@ test("discovery switch: default on, off drops discovered models and needs a manu
 });
 
 test("the form of a saved provider starts with what the server knows, without the key", () => {
-  const f = savedProviderDraft(provider({ custom_models: ["m"], extra_body: { a: 1 }, model_extra_body: {} }));
+  const f = savedProviderDraft(
+    provider({ api_key_env: "OR_KEY", custom_models: ["m"], extra_body: { a: 1 }, model_extra_body: {} }),
+  );
   assert.deepEqual(f.customModels, ["m"]);
   assert.deepEqual(JSON.parse(f.extraBodyText ?? ""), { a: 1 });
   assert.equal(f.modelExtraText, "");

@@ -102,6 +102,11 @@ test("the models of a provider that cannot be used stay in the list, but cannot 
   assert.deepEqual(chosen, []);
 });
 
+test("a provider that works is not called unavailable, whatever text the server sent", (t) => {
+  const root = openPanel(t, { providers: [provider({ models: ["x-0"], reason: "HTTP 200" })] });
+  assert.equal(labelled(root, "重新检测 x").props.title, "重新检测（当前：可用）");
+});
+
 test("a saved thinking level that the model does not offer is named", (t) => {
   const note = (levels: string[], default_thinking: string) =>
     textOf(
