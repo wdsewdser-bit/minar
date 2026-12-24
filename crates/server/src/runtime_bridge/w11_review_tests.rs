@@ -375,7 +375,14 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     update(f.service.clone(), "ultra-on", json!({"ultra":true})).await.unwrap();
     assert_eq!(f.events(&sid, "session.changed").last().unwrap()["patch"], json!({"ultra":true}));
     let on = submit(f.service.clone(), 2).await;
-    assert_eq!(&on.system_layers[..off.system_layers.len()], off.system_layers.as_slice());
+    // The prompt's tool list names the added team tool; nothing else in the prefix may change.
+    let without_team = |layers: &[String]| {
+        let mut layers = layers.to_vec();
+        assert!(layers[0].contains(", team]"));
+        layers[0] = layers[0].replacen(", team]", "]", 1);
+        layers
+    };
+    assert_eq!(without_team(&on.system_layers[..off.system_layers.len()]), off.system_layers);
     assert_eq!(&on.system_layers[off.system_layers.len()..], &[expected_suffix.as_str()]);
     assert!(on.system_layers.last().unwrap().contains("Ultra 模式 · 审查视角库"));
     assert_eq!((&on.provider_id, &on.model_id, on.thinking, on.tier), (&off.provider_id, &off.model_id, off.thinking, off.tier));
@@ -406,7 +413,7 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     assert_eq!(after_restart.system_layers.last().map(String::as_str), Some(expected_suffix.as_str()));
     update(restarted.clone(), "ultra-off", json!({"ultra":false})).await.unwrap();
     let disabled = submit(restarted.clone(), 5).await;
-    assert_eq!(disabled.system_layers, after_restart.system_layers[..after_restart.system_layers.len() - 1]);
+    assert_eq!(disabled.system_layers, without_team(&after_restart.system_layers[..after_restart.system_layers.len() - 1]));
     assert_eq!(disabled.tools_schema, off.tools_schema);
     assert_eq!(get(&restarted)["summary"]["ultra"], false);
 }

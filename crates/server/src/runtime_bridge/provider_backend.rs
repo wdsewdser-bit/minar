@@ -101,6 +101,20 @@ mod wire_prompt_tests {
     }
 }
 
+/// Name the tools bound after the prompt was assembled (window, jobs, team), as the bridges do.
+/// API children keep their inherited prefix untouched.
+/// The stable developer prefix is verified by content, so recapture it over the same layers.
+fn sync_native_tool_surface(request: &mut PreparedRequest, stable_prefix: &mut Option<StableDeveloperPrefix>) {
+    let Some(tools) = request.tools_schema["tools"].as_array() else { return };
+    let standing = stable_prefix.as_ref()
+        .and_then(|prefix| prefix.split_verified(&request.system_layers))
+        .map(|(standing, _)| standing.len());
+    harness_context::apply_bridge_tool_surface(&mut request.system_layers, tools);
+    if let Some(count) = standing {
+        *stable_prefix = StableDeveloperPrefix::capture(&request.system_layers[..count]);
+    }
+}
+
 fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     let classic = request.tools_schema["mode"] == "classic_tools";
     if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
@@ -709,7 +723,7 @@ impl ProviderRegistry {
         child: Option<Arc<subagent::api::Execution>>,
         dispatch: Option<Arc<harness_runtime::StepDispatch>>,
         input_control: Arc<harness_runtime::TurnInputControl>,
-        stable_prefix: Option<StableDeveloperPrefix>,
+        mut stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let api_child = child.is_some();
         let persistent = request.thinking == ThinkingLevel::Persistent;
@@ -1372,6 +1386,9 @@ impl ProviderRegistry {
                         .with_mistake_trial(machine_mistake_notes_enabled(store));
                     agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn);
                 }
+                if !api_child {
+                    sync_native_tool_surface(&mut request, &mut stable_prefix);
+                }
             }
             if entry.kind == "agy" && agy_gateway_enabled {
                 let prev_route =
@@ -1762,6 +1779,9 @@ impl ProviderRegistry {
             let team_lead = child.as_ref().is_some_and(|c| c.team_lead);
             agy_mcp.set_team_access(&session_id, team_root, team_child, team_lead);
             crate::agy_mcp::team::extend_native_schema(&mut request.tools_schema, team_root, team_child, team_lead);
+            if !api_child {
+                sync_native_tool_surface(&mut request, &mut stable_prefix);
+            }
             let pending_team = if team_root || team_child {
                 if let Some(store) = resume_store.as_ref() {
                     // This may be the only API send after a handoff. Do not leave item 9 behind.

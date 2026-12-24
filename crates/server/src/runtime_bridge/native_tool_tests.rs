@@ -75,6 +75,12 @@ async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
     assert!(f.events(&sid, "context.activated").iter().any(|e| e["reason"] == "skeletal_handoff"));
     let requests = f.model.requests.lock().unwrap();
     assert!(requests[2].system_layers.join("\n").contains("CHECK_NEXT_WINDOW"));
+    // The prompt's tool list must match the schema actually sent, window tools included.
+    for request in requests.iter() {
+        let names: Vec<_> = request.tools_schema["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"ledger_append"));
+        assert!(request.system_layers[0].contains(&format!("[{}]", names.join(", "))), "{}", request.system_layers[0]);
+    }
     let anthropic = harness_providers::anthropic::build_anthropic_payload(&requests[0], &Default::default()).unwrap();
     let responses = harness_providers::ResponsesProvider::new(Default::default()).build_payload(&requests[0]).unwrap();
     let chat = harness_providers::chat_completions::build_chat_completions_payload(&requests[0], &Default::default()).unwrap();
