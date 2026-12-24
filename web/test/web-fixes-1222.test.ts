@@ -1007,17 +1007,6 @@ test("C18. text growing in the chat lays out only the chat", () => {
   );
 });
 
-test("C18. image layers opened from a tool card are placed against the page, not the message that holds the card", () => {
-  // A message slot has layout containment, which makes it the origin of any fixed layer left inside it.
-  for (const [file, layer] of [
-    ["ChatImagePreview.tsx", "chat-img-hover"],
-    ["ToolImages.tsx", "tool-image-backdrop"],
-  ]) {
-    const before = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8").split(`class="${layer}"`)[0];
-    assert.ok(before.lastIndexOf("<Portal>") > before.lastIndexOf("</Portal>"), `${layer} is mounted on the page`);
-  }
-});
-
 test("C19. a log memo hands out the plain list and wakes its readers only when the log changes", () => {
   const { state, dispatch } = createAppStore();
   const start = event(1, "session.created", { session_id: "s1", title: "t" });

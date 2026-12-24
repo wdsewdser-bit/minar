@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { inBrowser, until } from "./browser.ts";
 
 test("the App in a browser", { timeout: 110_000 }, async (t) => {
-  await inBrowser(t, "test/replay/app.tsx", async (evaluate, _keyboard, tab) => {
+  await inBrowser(t, "test/replay/app.tsx", async (evaluate, keyboard, tab) => {
     const seen = (expression: string, label: string, ms?: number) => until(() => evaluate(expression), label, ms);
     /** Prepares the server, starts the App and waits for its first subscription. Compiling the App takes long. */
     const start = async (
@@ -49,6 +49,51 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
       await seen(`${open} === "one"`, "the session of the notification");
       assert.equal(await evaluate("!document.querySelector('.back-link')"), true, "the settings page is left");
     });
+
+    for (const previews of [true, false]) {
+      await t.test(
+        `tool images open in a viewer over the whole page, previews ${previews ? "on" : "off"}`,
+        async () => {
+          await tab.resize(1440, 900);
+          await start(`
+          backend.replies["features.get"] = () => ({ features: { enable_chat_image_preview: ${previews} } });
+          backend.addSession("one", "Screenshots");
+          backend.emit("one", "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "Look" });
+          backend.emit("one", "run.started", { input_ids: ["i1"] }, "r1");
+          backend.emit("one", "tool.state", {
+            call_id: "c1", name: "browser", state: "completed", output: "ok",
+            images: [{ url: "/api/sessions/one/attachments/att_tool_" + "a".repeat(64), width: 640, height: 480 }],
+          }, "r1");`);
+          await seen("document.querySelector('.tool-card')", "the tool card");
+          // Without previews the images are part of the opened card.
+          if (!previews) await evaluate("document.querySelector('.tool-card summary').click()");
+          await seen("document.querySelectorAll('.tool-card .chat-img-thumb').length === 1", "one thumbnail");
+          assert.equal(
+            await evaluate("!!document.querySelector('.tool-card summary .chat-img-thumb')"),
+            previews,
+            "a thumbnail in the summary",
+          );
+          await evaluate("document.querySelector('.chat-img-thumb').focus()");
+          // A message slot is the origin of any fixed layer inside it, so the layers have to sit next to the App.
+          if (previews) {
+            await keyboard.press("Tab", { shift: true });
+            await keyboard.press("Tab");
+            await seen("document.querySelector('.chat-img-hover')", "the preview of the focused thumbnail");
+            assert.equal(await evaluate("!document.querySelector('#root .chat-img-hover')"), true);
+          }
+          await keyboard.press("Enter");
+          await seen("document.activeElement.closest('.chat-lightbox')", "focus moves into the viewer");
+          assert.deepEqual(
+            await evaluate(`(({ left, top, width, height }) => [left, top, width, height])(
+            document.querySelector('.chat-lightbox').getBoundingClientRect())`),
+            [0, 0, 1440, 900],
+          );
+          await keyboard.press("Escape");
+          await seen("!document.querySelector('.chat-lightbox')", "Escape closes the viewer");
+          await seen("document.activeElement.matches('.chat-img-thumb')", "focus returns to the thumbnail");
+        },
+      );
+    }
 
     for (const [width, height] of [
       [1440, 900],
