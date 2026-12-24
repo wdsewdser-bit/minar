@@ -1,0 +1,453 @@
+//! Gemini contents built from native and foreign history.
+
+use super::*;
+
+#[test]
+fn route_switch_off_to_on_converts_pre_switch_history_to_text_while_preserving_gateway_turns() {
+    // 切换前（非 Gemini 原生，带异源 signature 与旧 ToolUse/ToolResult）
+    let pre_user =
+        sample_message("u_pre", 1, Role::User, vec![Block::Text { text: "Read config first".to_owned() }], Vec::new());
+    let pre_assistant = sample_message(
+        "a_pre",
+        2,
+        Role::Assistant,
+        vec![
+            Block::Reasoning {
+                text: "Anthropic internal thought".to_owned(),
+                signature: Some("anthropic_foreign_sig_do_not_send".to_owned()),
+            },
+            Block::ToolUse {
+                call_id: CallId::new("legacy_call_1"),
+                name: "read_file".to_owned(),
+                input: json!({ "path": "Cargo.toml" }),
+                rationale: None,
+            },
+        ],
+        // 带有非 gemini_native 的 native_items
+        vec![NativeItem {
+            backend: "anthropic".to_owned(),
+            kind: "thinking".to_owned(),
+            payload: json!({ "signature": "anthropic_foreign_sig_do_not_send" }),
+        }],
+    );
+    let pre_tool_res = sample_message(
+        "t_pre",
+        3,
+        Role::Tool,
+        vec![Block::ToolResult {
+            images: Vec::new(),
+            call_id: CallId::new("legacy_call_1"),
+            content: "[workspace]".to_owned(),
+            is_error: false,
+            artifact_ref: None,
+        }],
+        Vec::new(),
+    );
+
+    // 切换到 agy_gateway 之后产生的原生 Gemini 轮次（必须原样重放 functionCall + thoughtSignature + functionResponse）
+    let gw_user =
+        sample_message("u_gw", 4, Role::User, vec![Block::Text { text: "Now run probe".to_owned() }], Vec::new());
+    let gw_part_thought = json!({
+        "text": "Gemini native thought",
+        "thought": true,
+        "thoughtSignature": "gemini_sig_t1"
+    });
+    let gw_part_fc = json!({
+        "functionCall": {
+            "id": "gw_fc_1",
+            "name": "probe",
+            "args": { "value": 7 }
+        },
+        "thoughtSignature": "gemini_sig_fc1"
+    });
+    let gw_assistant = sample_message(
+        "a_gw",
+        5,
+        Role::Assistant,
+        vec![
+            Block::Reasoning { text: "Gemini native thought".to_owned(), signature: None },
+            Block::ToolUse {
+                call_id: CallId::new("gw_fc_1"),
+                name: "probe".to_owned(),
+                input: json!({ "value": 7 }),
+                rationale: None,
+            },
+        ],
+        vec![
+            NativeItem {
+                backend: GEMINI_NATIVE_BACKEND.to_owned(),
+                kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+                payload: gw_part_thought.clone(),
+            },
+            NativeItem {
+                backend: GEMINI_NATIVE_BACKEND.to_owned(),
+                kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+                payload: gw_part_fc.clone(),
+            },
+        ],
+    );
+    let gw_tool_res = sample_message(
+        "t_gw",
+        6,
+        Role::Tool,
+        vec![Block::ToolResult {
+            images: Vec::new(),
+            call_id: CallId::new("gw_fc_1"),
+            content: "{\"ok\":true}".to_owned(),
+            is_error: false,
+            artifact_ref: None,
+        }],
+        Vec::new(),
+    );
+
+    let req = sample_prepared(
+        "gemini-4-hydrogen",
+        ThinkingLevel::Low,
+        vec![pre_user, pre_assistant, pre_tool_res, gw_user, gw_assistant, gw_tool_res],
+        json!([]),
+    );
+    let payload = build_gemini_native_payload(&req, &GeminiNativeConfig::agy_gateway()).unwrap();
+    let contents = payload["contents"].as_array().unwrap();
+
+    // contents[0]: u_pre ("user")
+    // contents[1]: a_pre ("model") -> 仅普通文本 part，无 functionCall、无 thought:true、无异源 signature
+    let pre_model_parts = contents[1]["parts"].as_array().unwrap();
+    let serialized_pre_model = serde_json::to_string(pre_model_parts).unwrap();
+    assert!(!serialized_pre_model.contains("functionCall"));
+    assert!(!serialized_pre_model.contains("thoughtSignature"));
+    assert!(!serialized_pre_model.contains("anthropic_foreign_sig_do_not_send"));
+    assert!(pre_model_parts.iter().all(|p| p.get("thought").is_none()));
+    assert!(serialized_pre_model.contains("[earlier tool call read_file("));
+
+    // contents[2]: t_pre + u_gw 合并为同一 "user" Content，t_pre 为普通文本而非 functionResponse
+    let merged_user_parts = contents[2]["parts"].as_array().unwrap();
+    assert!(merged_user_parts[0].get("functionResponse").is_none());
+    assert!(merged_user_parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[earlier tool result read_file (ok): [workspace]]"));
+    assert_eq!(merged_user_parts[1]["text"], "Now run probe");
+
+    // contents[3] & contents[4]: 网关期间产生的历史 100% 原样重放
+    assert_eq!(contents[3]["role"], "model");
+    assert_eq!(contents[3]["parts"], json!([gw_part_thought, gw_part_fc]));
+    assert_eq!(contents[4]["role"], "user");
+    assert_eq!(
+        contents[4]["parts"][0],
+        json!({
+            "functionResponse": {
+                "id": "gw_fc_1",
+                "name": "probe",
+                "response": { "ok": true }
+            }
+        })
+    );
+}
+
+#[test]
+fn synthetic_cancellation_keeps_earlier_gemini_native_parts() {
+    let native_part = json!({ "text": "signed thought", "thought": true, "thoughtSignature": "opaque" });
+    let native = sample_message(
+        "native",
+        1,
+        Role::Assistant,
+        vec![],
+        vec![NativeItem {
+            backend: GEMINI_NATIVE_BACKEND.into(),
+            kind: GEMINI_CONTENT_PART_KIND.into(),
+            payload: native_part.clone(),
+        }],
+    );
+    let user = sample_message("cancel-user", 2, Role::User, vec![Block::Text { text: "cancel me".into() }], vec![]);
+    for text in ["（上一回合已被取消，未完成。）", "part of the reply"] {
+        let mut closing =
+            sample_message("cancel-assistant", 3, Role::Assistant, vec![Block::Text { text: text.into() }], vec![]);
+        closing.source = Provenance::CoreSynthetic;
+        closing.complete = false;
+        let (_, contents, stats) =
+            convert_gemini_messages(&[], &[native.clone(), user.clone(), closing], None).unwrap();
+        assert_eq!(stats, HistoryConversionStats::default());
+        assert_eq!(contents[0]["parts"], json!([native_part]));
+        assert_eq!(contents[2]["parts"], json!([{ "text": text }]));
+    }
+}
+
+#[tokio::test]
+async fn idless_function_calls_get_unique_local_ids_without_wire_id_and_orphan_responses_become_text() {
+    let sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"probe\",\"args\":{\"n\":1}},\"thoughtSignature\":\"sig_no_id\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+
+    let collect_once = || async {
+        let stream: crate::stream::ByteChunkStream =
+            Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));
+        let mut ms = sse_bytes_to_model_stream_with_idle_timeout(
+            stream,
+            GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        let mut call_id = None;
+        let mut native = Vec::new();
+        while let Some(ev) = next_event(&mut ms).await {
+            match ev.unwrap() {
+                ModelEvent::ToolCall { call_id: cid, .. } => call_id = Some(cid),
+                ModelEvent::NativeItemCaptured { item } => native.push(item),
+                _ => {}
+            }
+        }
+        (call_id.expect("tool call"), native)
+    };
+
+    let (cid1, native1) = collect_once().await;
+    let (cid2, _native2) = collect_once().await;
+    assert!(cid1.as_str().starts_with("gemini_call_"));
+    assert!(cid2.as_str().starts_with("gemini_call_"));
+    assert_ne!(cid1, cid2, "synthetic call IDs across separate streams must never collide");
+
+    // 重放无 id 的原 Part + 配对结果 + 一个找不到对应 functionCall 的孤儿 ToolResult
+    let orphan_tool = sample_message(
+        "t_orphan",
+        1,
+        Role::Tool,
+        vec![Block::ToolResult {
+            images: Vec::new(),
+            call_id: CallId::new("missing_call_999"),
+            content: "stale result".to_owned(),
+            is_error: false,
+            artifact_ref: None,
+        }],
+        Vec::new(),
+    );
+    let user_msg = sample_message("u1", 2, Role::User, vec![Block::Text { text: "go".to_owned() }], Vec::new());
+    let assistant_no_id = sample_message(
+        "a1",
+        3,
+        Role::Assistant,
+        vec![Block::ToolUse {
+            call_id: cid1.clone(),
+            name: "probe".to_owned(),
+            input: json!({ "n": 1 }),
+            rationale: None,
+        }],
+        native1,
+    );
+    let paired_tool = sample_message(
+        "t1",
+        4,
+        Role::Tool,
+        vec![Block::ToolResult {
+            images: Vec::new(),
+            call_id: cid1,
+            content: "{\"val\":1}".to_owned(),
+            is_error: false,
+            artifact_ref: None,
+        }],
+        Vec::new(),
+    );
+
+    let req = sample_prepared(
+        "gemini-4-hydrogen",
+        ThinkingLevel::Low,
+        vec![orphan_tool, user_msg, assistant_no_id, paired_tool],
+        json!([]),
+    );
+    let payload = build_gemini_native_payload(&req, &GeminiNativeConfig::agy_gateway()).unwrap();
+    let contents = payload["contents"].as_array().unwrap();
+
+    // 1) 孤儿 ToolResult 被安全编码成文本 part，绝不发成无配对 functionResponse
+    assert!(contents[0]["parts"][0].get("functionResponse").is_none());
+    assert!(contents[0]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[earlier tool result missing_call_999 (ok): stale result]"));
+
+    // 2) 原 Part 没有 id：线上重放的 functionCall 与配对 functionResponse 均不带 id
+    let replayed_fc = &contents[1]["parts"][0]["functionCall"];
+    assert!(replayed_fc.get("id").is_none(), "{replayed_fc:?}");
+    assert_eq!(replayed_fc["name"], "probe");
+
+    let replayed_fr = &contents[2]["parts"][0]["functionResponse"];
+    assert!(replayed_fr.get("id").is_none(), "{replayed_fr:?}");
+    assert_eq!(replayed_fr["name"], "probe");
+    assert_eq!(replayed_fr["response"], json!({ "val": 1 }));
+}
+
+#[tokio::test]
+async fn coalesces_adjacent_same_kind_parts_and_protects_echoed_api_key() {
+    // 1) Adjacent plain text and unsigned thought parts coalesce while preserving signed boundaries.
+    let sse = concat!(
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think A \",\"thought\":true}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think B\",\"thought\":true,\"thoughtSignature\":\"sig_t\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world!\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[]}}]}\n\n"
+        );
+    let stream: crate::stream::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));
+    let mut model_stream = sse_bytes_to_model_stream_with_idle_timeout(
+        stream,
+        GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
+        CancellationToken::new(),
+        Duration::from_secs(5),
+    );
+    let mut captured = Vec::new();
+    while let Some(ev) = next_event(&mut model_stream).await {
+        if let ModelEvent::NativeItemCaptured { item } = ev.unwrap() {
+            if item.kind == GEMINI_CONTENT_PART_KIND {
+                captured.push(item.payload);
+            }
+        }
+    }
+    assert_eq!(
+        captured,
+        vec![
+            json!({ "text": "Think A Think B", "thought": true, "thoughtSignature": "sig_t" }),
+            json!({ "text": "Hello world!" }),
+        ]
+    );
+
+    // 2) GeminiNativeProvider::start wraps decoder with ProtectedDecoder so echoed x-goog-api-key is suppressed.
+    struct EchoKeyTransport;
+    impl HttpTransport for EchoKeyTransport {
+        fn post_sse(
+            &self,
+            _req: HttpRequestSpec,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+            let body = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"leaked super-secret-gemini-key\"}]}}]}\n\n";
+            Box::pin(async move {
+                Ok(crate::stream::HttpSseResponse {
+                    status: 200,
+                    stream: Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(body))]))),
+                })
+            })
+        }
+    }
+    let mut cfg = GeminiNativeConfig::agy_gateway();
+    cfg.api_key = Some("super-secret-gemini-key".to_owned());
+    let provider = GeminiNativeProvider::with_transport(cfg, Arc::new(EchoKeyTransport));
+    let req = sample_prepared(
+        "gemini-4-hydrogen",
+        ThinkingLevel::Low,
+        vec![sample_message("u", 1, Role::User, vec![Block::Text { text: "hi".into() }], vec![])],
+        json!([]),
+    );
+    let wire = provider.prepare(req).unwrap();
+    let mut st = provider.start(wire, CancellationToken::new()).await.unwrap();
+    let first = next_event(&mut st).await.expect("error event");
+    assert!(matches!(first, Err(ProviderError::Protocol { message }) if message.contains("echoed a credential")));
+}
+
+#[test]
+fn function_response_turn_stays_isolated_from_user_notes_and_nests_tool_images() {
+    struct StubImageResolver;
+    impl ImageResolver for StubImageResolver {
+        fn resolve(&self, _blob: &harness_types::BlobRef) -> Result<Vec<u8>, ProviderError> {
+            Ok(vec![1, 2, 3])
+        }
+    }
+    let u1 = sample_message("u1", 1, Role::User, vec![Block::Text { text: "inspect".into() }], vec![]);
+    let a1 = sample_message(
+        "a1",
+        2,
+        Role::Assistant,
+        vec![
+            Block::ToolUse {
+                call_id: CallId::new("fc_1"),
+                name: "run_code".into(),
+                input: json!({"code": "1"}),
+                rationale: None,
+            },
+            Block::ToolUse {
+                call_id: CallId::new("fc_2"),
+                name: "run_code".into(),
+                input: json!({"code": "2"}),
+                rationale: None,
+            },
+        ],
+        vec![
+            NativeItem {
+                backend: GEMINI_NATIVE_BACKEND.to_owned(),
+                kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+                payload: json!({
+                    "functionCall": { "id": "fc_1", "name": "run_code", "args": {"code": "1"} },
+                    "thoughtSignature": "sig_1"
+                }),
+            },
+            NativeItem {
+                backend: GEMINI_NATIVE_BACKEND.to_owned(),
+                kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+                payload: json!({
+                    "functionCall": { "id": "fc_2", "name": "run_code", "args": {"code": "2"} },
+                    "thoughtSignature": "sig_2"
+                }),
+            },
+        ],
+    );
+    let t1 = sample_message(
+        "t1",
+        3,
+        Role::Tool,
+        vec![Block::ToolResult {
+            call_id: CallId::new("fc_1"),
+            content: r#"{"ok":true}"#.into(),
+            is_error: false,
+            images: vec![harness_types::ToolImage {
+                blob: harness_types::BlobRef {
+                    blake3: "deadbeef".into(),
+                    rev_short: "deadbeef".into(),
+                    bytes: 3,
+                    media_type: "image/png".into(),
+                },
+                path: "shot.png".into(),
+                width: 1,
+                height: 1,
+            }],
+            artifact_ref: None,
+        }],
+        vec![],
+    );
+    let t2 = sample_message(
+        "t2",
+        4,
+        Role::Tool,
+        vec![Block::ToolResult {
+            call_id: CallId::new("fc_2"),
+            content: r#"{"ok":true}"#.into(),
+            is_error: false,
+            images: vec![],
+            artifact_ref: None,
+        }],
+        vec![],
+    );
+    let note = sample_message(
+        "n1",
+        5,
+        Role::User,
+        vec![Block::HarnessNote { source: "history".into(), text: "run_code [#68896]".into() }],
+        vec![],
+    );
+    let queued = sample_message("u2", 6, Role::User, vec![Block::Text { text: "also check tests".into() }], vec![]);
+
+    let req = sample_prepared("gemini-4-neon", ThinkingLevel::High, vec![u1, a1, t1, t2, note, queued], json!([]));
+    let payload =
+        build_gemini_native_payload_with_options(&req, &GeminiNativeConfig::agy_gateway(), Some(&StubImageResolver))
+            .unwrap();
+    let contents = payload["contents"].as_array().unwrap();
+    // [0] u1 (user), [1] a1 (model), [2] t1+t2 (pure functionResponse user), [3] note+queued (plain user)
+    assert_eq!(contents.len(), 4, "contents: {contents:?}");
+    assert_eq!(contents[2]["role"], "user");
+    let fr_parts = contents[2]["parts"].as_array().unwrap();
+    assert_eq!(fr_parts.len(), 2, "two parallel tool responses must merge into one pure functionResponse turn");
+    assert!(
+        fr_parts.iter().all(|p| p.get("functionResponse").is_some()),
+        "no non-functionResponse parts allowed: {fr_parts:?}"
+    );
+    assert_eq!(
+        fr_parts[0]["functionResponse"]["parts"],
+        json!([{ "inlineData": { "mimeType": "image/png", "data": "AQID" } }])
+    );
+    assert_eq!(contents[3]["role"], "user");
+    let user_parts = contents[3]["parts"].as_array().unwrap();
+    assert_eq!(user_parts.len(), 2, "adjacent harness note + queued user text merge into separate user turn");
+    assert!(user_parts[0]["text"].as_str().unwrap().contains("run_code [#68896]"));
+    assert_eq!(user_parts[1]["text"], "also check tests");
+}
