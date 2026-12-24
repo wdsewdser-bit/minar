@@ -47,7 +47,6 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         let f = Fixture::new();
         let sid = f.create();
         let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
-        // 目标行在文件后半部：本地定位必须围绕它取窗口，而不是固定 1..200。
         // The target sits in the second half of the file: local locate must center on it, not 1..200.
         let source = (1..=300)
             .map(|i| {

@@ -22,50 +22,31 @@ async fn exercise_claude_bridge_subagent(background: bool, team: bool) {
     let ws = f._dir.path().join("data/workspaces/isolated");
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join("clue.txt"), "CLUE_42").unwrap();
-    let script = f._dir.path().join("claude-subagent-mock.mjs");
-    std::fs::write(
-        &script,
-        r#"
-import readline from 'node:readline';
-const emit = (x) => console.log(JSON.stringify(x));
-readline.createInterface({ input: process.stdin }).on('line', async (line) => {
-  const r = JSON.parse(line), p = r.params ?? {};
-  if (r.op === 'initialize') {
-    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
-    return;
-  }
-  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
-  if (r.op !== 'send_turn') return;
-  const env = Object.values(p.mcp_servers)[0].env;
+    let turn = r#"
+async function turn(p, env) {
   const team = __TEAM__;
   if (p.model === 'claude-low') {
     if (team !== !!p.team_updates_endpoint) throw Error('wrong team delivery scope at root');
     const prompt = JSON.stringify(p.prompt ?? '');
     if (team && prompt.includes('<task-notification>')) {
-      const auth = {'Content-Type':'application/json', 'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN};
-      const post = args => fetch(env.HARNESS_MCP_ENDPOINT, {method:'POST', headers:auth,
-        body:JSON.stringify({tool:'team',arguments:args})}).then(r=>r.json());
-      const board = await post({action:'read'});
+      const onBoard = args => call(env, 'team', args);
+      const board = await onBoard({action:'read'});
       if (!board.ok) throw Error(board.output);
       const card = JSON.parse(board.output).cards[0];
       if (card.card_state !== 'ready_to_verify' || card.job_state !== 'succeeded' || card.artifacts.length !== 1)
         throw Error('finished card was not ready for judgment: '+JSON.stringify(card));
-      const decision = await post({action:'decide',question:card.open_questions[0].id,text:'Use the stable fixture'});
+      const decision = await onBoard({action:'decide',question:card.open_questions[0].id,text:'Use the stable fixture'});
       if (!decision.ok) throw Error(decision.output);
-      const artifact = await post({action:'read',card:card.label,evidence:card.artifacts[0]});
+      const artifact = await onBoard({action:'read',card:card.label,evidence:card.artifacts[0]});
       if (!artifact.ok || !artifact.output.includes('CLUE_42')) throw Error('owner cannot inspect the cited artifact');
-      const accepted = await post({action:'accept',card:card.label,evidence:card.artifacts[0]});
+      const accepted = await onBoard({action:'accept',card:card.label,evidence:card.artifacts[0]});
       if (!accepted.ok || !JSON.parse(accepted.output).accepted) throw Error('judgment was not accepted: '+accepted.output);
     }
-    const out = prompt.includes('<task-notification>') ? { ok: true, output: 'NOTIFIED:' + prompt } : await (await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false, ...(team ? {tier:'med', team_card:{}} : {}) } }),
-    })).json();
-    const reply = out.ok ? 'PARENT_GOT:' + out.output : 'PARENT_ERR:' + out.output;
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'u1', message: { content: [{ type: 'text', text: reply }] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-parent', is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    const out = prompt.includes('<task-notification>') ? { ok: true, output: 'NOTIFIED:' + prompt } : await call(env, 'subagent', {
+      ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false,
+      ...(team ? {tier:'med', team_card:{}} : {}),
+    }, 'cb-sub-1');
+    reply('cb-parent', 'u1', (out.ok ? 'PARENT_GOT:' : 'PARENT_ERR:') + out.output);
   } else {
     if (env.HARNESS_READONLY !== 'true' || env.HARNESS_DISABLE_SUBAGENT !== 'true') {
       throw new Error('child MCP env missing readonly/disable_subagent');
@@ -84,11 +65,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       throw Error('invalid readonly run_code schema: '+JSON.stringify(runTool));
     }
     const runCode = async (code) => {
-      const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
-        method: 'POST',
-        headers: {'Content-Type':'application/json', 'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN},
-        body: JSON.stringify({tool:'run_code', arguments:{code}}),
-      });
+      const res = await post(env, 'run_code', {code});
       if (res.status !== 200) throw Error('readonly run_code was not dispatched: '+await res.text());
       return res.json();
     };
@@ -100,98 +77,29 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     if (!readFromCode.ok || JSON.parse(readFromCode.output).value !== 'CLUE_42') throw Error('readonly run_code read failed: '+JSON.stringify(readFromCode));
     const logsFromCode = await runCode("return (await h.session_logs({limit:1})).count;");
     if (!logsFromCode.ok || !Number.isInteger(JSON.parse(logsFromCode.output).value)) throw Error('readonly run_code logs failed: '+JSON.stringify(logsFromCode));
-    const readRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-child-r', tool: 'read', arguments: { path: 'clue.txt' } }),
-    });
-    const readJson = await readRes.json();
+    const readJson = await call(env, 'read', { path: 'clue.txt' }, 'cb-child-r');
     if (team) {
-      const auth = {'Content-Type':'application/json', 'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN};
-      const post = args => fetch(env.HARNESS_MCP_ENDPOINT, {method:'POST', headers:auth,
-        body:JSON.stringify({tool:'team',arguments:args})}).then(r=>r.json());
+      const onBoard = args => call(env, 'team', args);
       const evidence = readJson.content.find(b => b.text?.startsWith('Evidence handle: '))?.text.split(' ').at(-1);
       if (!evidence) throw Error('read did not publish a host handle');
-      if ((await post({action:'post_fact',text:'not bound',evidence:'e999999'})).ok) throw Error('forged evidence accepted');
-      const bound = await post({action:'post_fact',text:'fixture interface',evidence});
+      if ((await onBoard({action:'post_fact',text:'not bound',evidence:'e999999'})).ok) throw Error('forged evidence accepted');
+      const bound = await onBoard({action:'post_fact',text:'fixture interface',evidence});
       if (!bound.ok) throw Error('fact did not bind to admitted card: '+bound.output);
-      const question = await post({action:'ask',owner:'owner',text:'Which fixture should be used?'});
+      const question = await onBoard({action:'ask',owner:'owner',text:'Which fixture should be used?'});
       if (!question.ok) throw Error('child could not ask owner: '+question.output);
-      if ((await post({action:'accept',evidence})).ok) throw Error('child self-accepted');
-      const empty = await fetch(p.team_updates_endpoint, {method:'POST',headers:auth,body:JSON.stringify({op:'offer'})}).then(r=>r.json());
+      if ((await onBoard({action:'accept',evidence})).ok) throw Error('child self-accepted');
+      const empty = await fetch(p.team_updates_endpoint, {method:'POST',headers:headers(env),body:JSON.stringify({op:'offer'})}).then(r=>r.json());
       if (empty.through !== null) throw Error('publisher received its own unmatched fact');
     }
-    const blockedWrite = await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-child-w', tool: 'write', arguments: { path: 'nope.txt', content: 'x' } }),
-    });
+    const blockedWrite = await post(env, 'write', { path: 'nope.txt', content: 'x' }, 'cb-child-w');
     if (blockedWrite.status !== 400) throw new Error('readonly child write must be blocked at MCP boundary');
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-child', uuid: 'u2', message: { content: [{ type: 'text', text: 'CHILD_FOUND:' + readJson.output }] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-child', is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    reply('cb-child', 'u2', 'CHILD_FOUND:' + readJson.output);
   }
-});
-"#.replace("__BACKGROUND__", if background { "true" } else { "false" })
-   .replace("__TEAM__", if team { "true" } else { "false" }),
-    )
-    .unwrap();
-
-    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-        bridge_script: Some(script),
-        auto_strip_tail_on_idle: false,
-        ..Default::default()
-    }));
-    bridge.startup_self_check().await;
-    f.service.registry.set_claude_bridge(bridge.clone());
-    f.service.registry.register(ProviderEntry {
-        id: "cb".into(),
-        kind: "claude-bridge".into(),
-        base_url: "cli://cb".into(),
-        models: vec!["claude-low".into(), "claude-med".into()],
-        has_key: true,
-        provider: None,
-    });
-    for (tier_s, model, thinking) in
-        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
-    {
-        f.service
-            .tier_set(
-                &f.admin,
-                command(
-                    &format!("cb-tier-{tier_s}"),
-                    json!({
-                        "scope": "machine",
-                        "tier": tier_s,
-                        "primary": {
-                            "provider_id": "cb",
-                            "model_id": model,
-                            "default_thinking": thinking,
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-    }
-    let sid = f
-        .service
-        .session_create(
-            &f.admin,
-            command(
-                "cb-create",
-                json!({
-                    "workspace_id": "isolated",
-                    "baseline_tier": "low",
-                    "policy_id": "auto_approve",
-                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
-                }),
-            ),
-        )
-        .unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+}
+"#
+    .replace("__BACKGROUND__", if background { "true" } else { "false" })
+    .replace("__TEAM__", if team { "true" } else { "false" });
+    let (bridge, sid) = scripted_claude_bridge(&f, &turn).await;
 
     if team {
         let team_sid = sid.clone();
@@ -273,120 +181,35 @@ async fn claude_bridge_subagent_child_session_lifecycle_list_readonly_and_cleanu
     let ws = f._dir.path().join("data/workspaces/isolated");
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join("clue.txt"), "CLUE_99").unwrap();
-    let script = f._dir.path().join("claude-child-session-mock.mjs");
-    std::fs::write(
-        &script,
+    let (bridge, sid) = scripted_claude_bridge(
+        &f,
         r#"
-import readline from 'node:readline';
-const emit = (x) => console.log(JSON.stringify(x));
-readline.createInterface({ input: process.stdin }).on('line', async (line) => {
-  const r = JSON.parse(line), p = r.params ?? {};
-  if (r.op === 'initialize') {
-    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
-    return;
-  }
-  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
-  if (r.op !== 'send_turn') return;
-  const env = Object.values(p.mcp_servers)[0].env;
+async function turn(p, env) {
   if (p.model === 'claude-low') {
     const mode = String(p.prompt ?? '').includes('FAIL_CHILD') ? 'fail' : 'ok';
-    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({
-        call_id: mode === 'fail' ? 'cb-sub-fail' : 'cb-sub-ok',
-        tool: 'subagent',
-        arguments: {
-          background: false, brief: mode === 'fail' ? 'FAIL_TASK_BRIEF' : 'OK_TASK_BRIEF',
-          trigger_reason: mode === 'fail' ? '测试失败子会话' : '测试成功子会话',
-          context: 'fresh',
-          allow_write: false,
-        },
-      }),
-    });
-    const out = await res.json();
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'p-' + mode, message: { content: [{ type: 'text', text: (out.ok ? 'PARENT_OK:' : 'PARENT_ERR:') + out.output }] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-parent', is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    const out = await call(env, 'subagent', {
+      background: false, brief: mode === 'fail' ? 'FAIL_TASK_BRIEF' : 'OK_TASK_BRIEF',
+      trigger_reason: mode === 'fail' ? '测试失败子会话' : '测试成功子会话', context: 'fresh', allow_write: false,
+    }, mode === 'fail' ? 'cb-sub-fail' : 'cb-sub-ok');
+    reply('cb-parent', 'p-' + mode, (out.ok ? 'PARENT_OK:' : 'PARENT_ERR:') + out.output);
   } else {
-    const readRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-child-read', tool: 'read', arguments: { path: 'clue.txt' } }),
-    });
-    const readJson = await readRes.json();
+    const readJson = await call(env, 'read', { path: 'clue.txt' }, 'cb-child-read');
     if (String(p.prompt ?? '').includes('FAIL_TASK_BRIEF')) {
-      emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-child-fail', uuid: 'cf-1', message: { content: [
+      reply('cb-child-fail', 'cf-1', [
         { type: 'thinking', thinking: 'THINK_PARTIAL' },
         { type: 'text', text: 'PARTIAL_BEFORE_FAIL' },
-      ] } } });
-      emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-child-fail', is_error: true, result: 'mock child boom' } });
-      emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+      ], { is_error: true, result: 'mock child boom' });
       return;
     }
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-child-ok', uuid: 'co-1', message: { content: [
+    reply('cb-child-ok', 'co-1', [
       { type: 'thinking', thinking: 'THINK_OK' },
       { type: 'text', text: 'CHILD_OK:' + readJson.output },
-    ] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-child-ok', is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    ]);
   }
-});
+}
 "#,
     )
-    .unwrap();
-
-    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-        bridge_script: Some(script),
-        auto_strip_tail_on_idle: false,
-        ..Default::default()
-    }));
-    bridge.startup_self_check().await;
-    f.service.registry.set_claude_bridge(bridge.clone());
-    f.service.registry.register(ProviderEntry {
-        id: "cb".into(),
-        kind: "claude-bridge".into(),
-        base_url: "cli://cb".into(),
-        models: vec!["claude-low".into(), "claude-med".into()],
-        has_key: true,
-        provider: None,
-    });
-    for (tier_s, model, thinking) in
-        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
-    {
-        f.service
-            .tier_set(
-                &f.admin,
-                command(
-                    &format!("cb-cs-tier-{tier_s}"),
-                    json!({
-                        "scope": "machine",
-                        "tier": tier_s,
-                        "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-    }
-    let sid = f
-        .service
-        .session_create(
-            &f.admin,
-            command(
-                "cb-cs-create",
-                json!({
-                    "workspace_id": "isolated",
-                    "baseline_tier": "low",
-                    "policy_id": "auto_approve",
-                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
-                }),
-            ),
-        )
-        .unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    .await;
 
     // 1. Success turn
     f.service
@@ -603,78 +426,35 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
     ];
     std::fs::write(ws.join("pixel.png"), png_bytes).unwrap();
 
-    let script = f._dir.path().join("claude-vision-parity-mock.mjs");
-    std::fs::write(&script, r#"
-import readline from 'node:readline';
-const emit = (x) => console.log(JSON.stringify(x));
-readline.createInterface({ input: process.stdin }).on('line', async (line) => {
-  const r = JSON.parse(line), p = r.params ?? {};
-  if (r.op === 'initialize') {
-    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
-    return;
-  }
-  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
-  if (r.op !== 'send_turn') return;
-  const env = Object.values(p.mcp_servers)[0].env;
+    let (bridge, sid) = scripted_claude_bridge(
+        &f,
+        r#"
+async function turn(p, env) {
   const prompt = String(p.prompt ?? '');
   if (p.model === 'claude-low') {
     const mode = prompt.includes('NO_VISION') ? 'novision' : 'vision';
     const args = mode === 'vision'
       ? { background: false, brief: 'CHILD_VISION_PNG', context: 'fresh', allow_write: true }
       : { background: false, brief: 'CHILD_NOVISION_PNG', context: 'fresh', model: 'cb_novision/custom-novision', allow_write: false };
-    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'call-' + mode, tool: 'subagent', arguments: args }),
-    });
-    const out = await res.json();
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'p-' + mode, uuid: 'p-' + mode, message: { content: [{ type: 'text', text: out.output }] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'p-' + mode, is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    const out = await call(env, 'subagent', args, 'call-' + mode);
+    reply('p-' + mode, 'p-' + mode, out.output);
   } else {
-    const headers = { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN };
-    if (env.HARNESS_MCP_CATALOG) headers['X-Harness-Mcp-Catalog'] = env.HARNESS_MCP_CATALOG;
-    const pngRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ call_id: 'img-read', tool: 'read', arguments: { path: 'pixel.png' } }),
-    });
-    const pngJson = await pngRes.json();
-    const content = Array.isArray(pngJson.content) ? pngJson.content : [];
+    const catalog = env.HARNESS_MCP_CATALOG ? { 'X-Harness-Mcp-Catalog': env.HARNESS_MCP_CATALOG } : {};
+    const png = await call(env, 'read', { path: 'pixel.png' }, 'img-read', catalog);
+    const content = Array.isArray(png.content) ? png.content : [];
     const hasImage = content.some((b) => b.type === 'image' && b.mimeType === 'image/png' && typeof b.data === 'string' && b.data.length > 0);
     const hasPlaceholder = content.some((b) => b.type === 'text' && String(b.text).includes('模型不可见'));
     let runCodeText = 'SKIP';
     if (prompt.includes('CHILD_VISION_PNG')) {
-      const rcRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ call_id: 'rc-1', tool: 'run_code', arguments: { code: "return await h.read('clue.txt')" } }),
-      });
-      const rcJson = await rcRes.json();
-      runCodeText = rcJson.ok ? rcJson.output : ('RC_ERR:' + rcJson.output);
+      const ran = await call(env, 'run_code', { code: "return await h.read('clue.txt')" }, 'rc-1', catalog);
+      runCodeText = ran.ok ? ran.output : ('RC_ERR:' + ran.output);
     }
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'c-' + p.model, uuid: 'c-1', message: { content: [{ type: 'text', text: JSON.stringify({ hasImage, hasPlaceholder, runCodeText }) }] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'c-' + p.model, is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    reply('c-' + p.model, 'c-1', JSON.stringify({ hasImage, hasPlaceholder, runCodeText }));
   }
-});
-"#).unwrap();
-
-    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-        bridge_script: Some(script),
-        auto_strip_tail_on_idle: false,
-        ..Default::default()
-    }));
-    bridge.startup_self_check().await;
-    f.service.registry.set_claude_bridge(bridge.clone());
-    f.service.registry.register(ProviderEntry {
-        id: "cb".into(),
-        kind: "claude-bridge".into(),
-        base_url: "cli://cb".into(),
-        models: vec!["claude-low".into(), "claude-med".into()],
-        has_key: true,
-        provider: None,
-    });
+}
+"#,
+    )
+    .await;
     f.service.registry.register(ProviderEntry {
         id: "cb_novision".into(),
         kind: "claude-bridge".into(),
@@ -683,42 +463,6 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         has_key: true,
         provider: Some(Arc::new(NoVisionProvider)),
     });
-    for (tier_s, model, thinking) in
-        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
-    {
-        f.service
-            .tier_set(
-                &f.admin,
-                command(
-                    &format!("vis-tier-{tier_s}"),
-                    json!({
-                        "scope": "machine",
-                        "tier": tier_s,
-                        "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-    }
-    let sid = f
-        .service
-        .session_create(
-            &f.admin,
-            command(
-                "vis-create",
-                json!({
-                    "workspace_id": "isolated",
-                    "baseline_tier": "low",
-                    "policy_id": "auto_approve",
-                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
-                }),
-            ),
-        )
-        .unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
 
     // Verify ToolGateway parent attachment fallback reads parent attachment cleanly
     let att_blob = f.service.store.put_blob(png_bytes, "image/png").unwrap();

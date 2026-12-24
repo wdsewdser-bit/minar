@@ -254,3 +254,80 @@ fn override_child_window(f: &Fixture, model: &str) {
 fn initialize_rollover_file(f: &Fixture) {
     std::fs::write(f._dir.path().join("data/workspaces/isolated/rollover.txt"), "RECENT_TOOL_EVIDENCE").unwrap();
 }
+
+/// The start of a scripted Claude bridge: the answers to `initialize` and to every other request, a tool call through
+/// the MCP endpoint, and the end of a turn. The script behind it defines `turn(p, env)`, which runs for every
+/// `send_turn` with its parameters and the environment of the MCP server; `resumed` is the session that `initialize`
+/// asked for.
+const CLAUDE_BRIDGE_PRELUDE: &str = r#"
+import readline from 'node:readline';
+const emit = (x) => console.log(JSON.stringify(x));
+const event = (event, data) => emit({ type: 'event', event, data });
+let resumed = null;
+const headers = (env) => ({ 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN });
+// post gives the HTTP response of a tool call, call its body.
+const post = (env, tool, args, call_id, extra = {}) => fetch(env.HARNESS_MCP_ENDPOINT, {
+  method: 'POST',
+  headers: { ...headers(env), ...extra },
+  body: JSON.stringify({ call_id, tool, arguments: args }),
+});
+const call = async (...request) => (await post(...request)).json();
+const reply = (session_id, uuid, content, end = {}) => {
+  if (typeof content === 'string') content = [{ type: 'text', text: content }];
+  event('stream_message', { type: 'assistant', session_id, uuid, message: { content } });
+  event('turn_completed', { session_id, is_error: false, ...end });
+  event('state_changed', { to: 'Idle' });
+};
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+    resumed = p.session_id ?? null;
+    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
+    return;
+  }
+  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
+  if (r.op === 'send_turn') await turn(p, Object.values(p.mcp_servers)[0].env);
+});
+"#;
+
+/// A session on a Claude bridge that runs `turn` after [`CLAUDE_BRIDGE_PRELUDE`]: tier low is claude-low and tier med
+/// is claude-med, so a script tells the parent from the child by `p.model`.
+async fn scripted_claude_bridge(f: &Fixture, turn: &str) -> (Arc<ClaudeBridge>, String) {
+    std::fs::write(f._dir.path().join("claude-bridge.mjs"), format!("{CLAUDE_BRIDGE_PRELUDE}{turn}")).unwrap();
+    let bridge = connect_claude_bridge(&f.service, f).await;
+    for (tier, model, thinking) in
+        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
+    {
+        let primary = json!({"provider_id": "cb", "model_id": model, "default_thinking": thinking});
+        let binding = json!({"scope": "machine", "tier": tier, "primary": primary});
+        f.service.tier_set(&f.admin, command(&format!("cb-tier-{tier}"), binding)).await.unwrap();
+    }
+    let settings = json!({
+        "workspace_id": "isolated",
+        "baseline_tier": "low",
+        "policy_id": "auto_approve",
+        "features_override": {"enable_rationale": false, "enable_prefetch": false}
+    });
+    let created = f.service.session_create(&f.admin, command("cb-create", settings)).unwrap();
+    (bridge, created["session_id"].as_str().unwrap().to_owned())
+}
+
+/// Starts the script of [`scripted_claude_bridge`] and registers it in `service` as the provider cb.
+async fn connect_claude_bridge(service: &RuntimeService, f: &Fixture) -> Arc<ClaudeBridge> {
+    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script: Some(f._dir.path().join("claude-bridge.mjs")),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    }));
+    bridge.startup_self_check().await;
+    service.registry.set_claude_bridge(bridge.clone());
+    service.registry.register(ProviderEntry {
+        id: "cb".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://cb".into(),
+        models: vec!["claude-low".into(), "claude-med".into()],
+        has_key: true,
+        provider: None,
+    });
+    bridge
+}

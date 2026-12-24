@@ -134,7 +134,6 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
             .unwrap()
     };
 
-    // 第一次：h.write 的审批必须出现在父会话上；回“始终允许”记在父会话。
     // First run: the h.write approval must appear on the parent session; "always" is recorded there.
     provider.push_high(tool_call_events("rc-1", "run_code", json!({"code": "await h.write('rc1.txt', 'one')"})));
     provider.push_high(vec![ModelEvent::TextDelta { text: "wrote rc1".into() }]);
@@ -175,7 +174,6 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
     assert_eq!(f.finalized(&sid).await["text"], "parent-1");
     assert_eq!(std::fs::read_to_string(ws.join("rc1.txt")).unwrap(), "one");
 
-    // 第二次：父会话上的“始终允许”对新的前台 API 子代理生效，不再弹审批。
     // Second run: the parent's always rule covers a new foreground API child, with no new prompt.
     provider.push_high(tool_call_events("rc-2", "run_code", json!({"code": "await h.write('rc2.txt', 'two')"})));
     provider.push_high(vec![ModelEvent::TextDelta { text: "wrote rc2".into() }]);
@@ -225,7 +223,6 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
         "subagent",
         json!({ "background": false, "brief": "check repo layout", "allow_write": false }),
     ));
-    // 子代理现在可以 report（含附图），但仍不能嵌套 subagent；汇报只进子会话，不进父会话 tool.state。
     // Children may now report (with images) but still cannot nest subagents; reports stay in the child stream.
     provider.push_low(vec![
         ModelEvent::ToolCall {

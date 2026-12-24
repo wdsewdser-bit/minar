@@ -708,7 +708,6 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
     f.shutdown().await;
 }
 
-/// 以前作业页的“停止”只改了库：子代理照常运行，跑完的结果反而送不到父会话。
 /// Stop on the jobs page used to change only the row: the child kept running and its result was then dropped.
 #[harness_fixture_test::test]
 async fn stopping_a_subagent_job_stops_the_child_and_reports_to_the_parent() {
