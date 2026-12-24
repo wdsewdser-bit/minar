@@ -1,0 +1,373 @@
+/* Small parts */
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mute);
+  flex: none;
+}
+
+.status-connected {
+  background: var(--ac);
+}
+
+.status-connecting {
+  background: var(--warn);
+  animation: blink 1.2s infinite;
+}
+
+.status-disconnected,
+.status-error {
+  background: var(--danger);
+}
+
+.meter {
+  display: inline-block;
+  width: 36px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.meter i {
+  display: block;
+  height: 100%;
+  background: var(--ac);
+}
+
+/* The quota row at the sidebar foot. */
+.quota-pill {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  min-height: 30px;
+  padding: 0 8px;
+  text-align: left;
+  border-radius: var(--r1);
+  font-size: var(--fs-xs);
+  color: var(--sub);
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.quota-pill:hover,
+.quota-pill[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.quota-pill .status-dot {
+  display: none;
+}
+
+.quota-pill .meter {
+  flex: 1;
+  min-width: 24px;
+}
+
+.quota-pill .sep {
+  width: 1px;
+  height: 12px;
+  background: var(--line-strong);
+}
+
+.quota-pill .mono {
+  font-size: var(--fs-xs);
+  font-family: var(--font);
+  color: var(--text);
+}
+
+.banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: var(--s2) var(--s5);
+  font-size: var(--fs-sm);
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.banner > .icon,
+.banner > .spinner {
+  margin-top: 2px;
+  color: var(--sub);
+}
+
+/* Keep the spinner from stretching like text spans. */
+.banner > .spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.banner.warn {
+  background: var(--warn-soft);
+}
+
+.banner.warn > .icon {
+  color: var(--warn-text);
+}
+
+.banner.info {
+  color: var(--sub);
+}
+
+.banner-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.banner > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.banner .icon-btn {
+  width: 24px;
+  height: 24px;
+  margin: -2px -6px 0 0;
+}
+
+.quota-expiry {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--sub);
+}
+
+.status-live {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--sub);
+}
+
+.status-live:empty {
+  display: none;
+}
+
+.status-live.run::before,
+.status-live.attn::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 8px 1px 3px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--ac);
+  box-shadow: 0 0 0 3px var(--ac-soft);
+}
+
+.status-live.attn {
+  color: var(--attn);
+  font-weight: 500;
+}
+
+.status-live.attn::before {
+  background: var(--attn);
+  box-shadow: 0 0 0 3px var(--attn-soft);
+}
+
+@media (max-width: 767px) {
+  .banner {
+    padding: var(--s2) var(--s3);
+  }
+
+  .quota-expiry {
+    display: none;
+  }
+}
+
+/* Context ring */
+.ctx-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 6px 0 3px;
+  margin-left: -3px;
+  border-radius: 6px;
+  flex: none;
+  cursor: default;
+  color: var(--sub);
+}
+
+.ctx-pct {
+  font-size: var(--fs-xs);
+}
+
+.ctx-ring:hover,
+.ctx-ring:focus-visible {
+  background: var(--hover);
+}
+
+.ctx-ring::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: max-content;
+  max-width: min(280px, 80vw);
+  padding: 6px 10px;
+  border-radius: var(--r1);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: normal;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity 0.12s,
+    transform 0.12s;
+  z-index: 30;
+}
+
+.ctx-ring:hover::after,
+.ctx-ring:focus::after {
+  opacity: 1;
+  transform: none;
+}
+
+/* Thin banner (connection lost) */
+.banner.thin {
+  align-items: center;
+  padding: 3px var(--s5);
+  min-height: 26px;
+  font-size: var(--fs-xs);
+  color: var(--sub);
+  background: var(--panel);
+}
+
+.banner > .status-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin: 0;
+}
+
+/* Quota: show all */
+.quota-all {
+  margin: 2px 0 4px;
+}
+
+.quota-all > summary {
+  padding: 6px 8px;
+  font-size: var(--fs-xs);
+  color: var(--sub);
+}
+
+@media (max-width: 767px) {
+  .banner.thin {
+    padding: 3px var(--s3);
+  }
+}
+
+/* Context meter: number of the window, thin bar, percentage, tokens of this call */
+.ctx-meter {
+  gap: 6px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+
+.ctx-win {
+  font-size: var(--fs-xs);
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-win.is-later {
+  color: var(--sub);
+}
+
+.ctx-bar {
+  position: relative;
+  flex: none;
+  width: 56px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+.ctx-bar.unknown {
+  background: repeating-linear-gradient(90deg, var(--line-strong) 0 3px, transparent 3px 6px);
+}
+
+.ctx-bar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 2px;
+  background: var(--sub);
+  transition: width 0.3s ease;
+}
+
+.ctx-meter.tone-warn .ctx-bar-fill {
+  background: var(--warn);
+}
+
+.ctx-meter.tone-danger .ctx-bar-fill {
+  background: var(--danger);
+}
+
+.ctx-bar-mark {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--text);
+  opacity: 0.7;
+}
+
+.ctx-run {
+  font-size: var(--fs-xs);
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ctx-bar-fill {
+    transition: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .ctx-run {
+    display: none;
+  }
+
+  .ctx-bar {
+    width: 40px;
+  }
+}
+
+.ctx-meter:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0.35;
+  }
+}

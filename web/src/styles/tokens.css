@@ -1,0 +1,240 @@
+/*
+ * Design tokens of the Minar web UI: a nearly neutral warm grey and four colours with a meaning.
+ * - teal --ac: what runs, the button to press next, the current item
+ * - amber --attn: waits for you (approvals, reviews, blocked tasks, "allow everything")
+ * - red --danger: failed, rejected, delete, stop
+ * - green and red --add, --del: only in diffs
+ * System fonts only, the page loads none. Spacing goes in steps of 4px.
+ */
+:root {
+  --font:
+    "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "Cascadia Code", "Cascadia Mono", Consolas, "SF Mono", ui-monospace, Menlo, monospace;
+  --fs-ui: 14px;
+  --fs-body: 15px;
+  --fs-mono: 13px;
+  --fs-sm: 13px;
+  --fs-xs: 12px;
+  --lh-body: 1.7;
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --s8: 32px;
+  --r1: 7px;
+  --r2: 10px;
+  --r3: 16px;
+  --topbar-h: 46px;
+  --sidebar-w: 268px;
+  --col-w: 760px;
+  --panel-w: clamp(380px, 30vw, 520px);
+  color-scheme: dark;
+}
+
+@media (min-width: 1600px) {
+  /* Wider reading column on very wide screens. */
+  :root {
+    --col-w: 860px;
+  }
+}
+
+@media (min-width: 1960px) {
+  :root {
+    --col-w: 960px;
+  }
+}
+
+/* Obsidian Dark, the default */
+:root,
+[data-theme="dark"] {
+  --bg: #0f1117;
+  --side: #0a0c10;
+  --surface: #161922;
+  --sunken: #0b0d12;
+  --hover: #1c202c;
+  --inspector: #0c0e13;
+  --bg-elevated-2: #1c202c;
+  --bg-user-bubble: #1b2232;
+  --panel: var(--sunken);
+  --raised: #1c202c;
+  --line: #232836;
+  --line-strong: #32394c;
+  --text: #eceff6;
+  --sub: #a3adc0;
+  --mute: #8a94a6;
+  --text-user: #e6eeff;
+  --ac: #2dd4bf;
+  --ac-hover: #5eead4;
+  --ac-text: #2dd4bf;
+  --on-ac: #042f2e;
+  --ac-soft: rgba(45, 212, 191, 0.12);
+  --ac-border: rgba(45, 212, 191, 0.3);
+  --attn: #fbbf24;
+  --attn-soft: rgba(251, 191, 36, 0.11);
+  --attn-line: rgba(251, 191, 36, 0.34);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.12);
+  --on-danger: #450a0a;
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --add: #6ee7b7;
+  --del: #fca5a5;
+  --add-bg: rgba(52, 211, 153, 0.11);
+  --del-bg: rgba(248, 113, 113, 0.12);
+  --syn-kw: #c084fc;
+  --syn-str: #86efac;
+  --syn-num: #fbbf24;
+  --syn-com: #64748b;
+  --syn-add: var(--add);
+  --syn-del: var(--del);
+  --inset-shine: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow: 0 12px 36px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --shadow-modal: 0 24px 70px rgba(0, 0, 0, 0.72);
+  --scrim: rgba(4, 6, 10, 0.68);
+  color-scheme: dark;
+}
+
+/* Charcoal Dark */
+[data-theme="charcoal"] {
+  --bg: #161615;
+  --side: #111110;
+  --surface: #1e1e1c;
+  --sunken: #10100f;
+  --hover: #262623;
+  --inspector: #131312;
+  --bg-elevated-2: #262623;
+  --bg-user-bubble: #262320;
+  --panel: var(--sunken);
+  --raised: #262623;
+  --line: #2b2a27;
+  --line-strong: #3e3c37;
+  --text: #efede8;
+  --sub: #b0aca4;
+  --mute: #949088;
+  --text-user: #f7f4ee;
+  --ac: #e88b5a;
+  --ac-hover: #f2a276;
+  --ac-text: #f2a276;
+  --on-ac: #241005;
+  --ac-soft: rgba(232, 139, 90, 0.14);
+  --ac-border: rgba(232, 139, 90, 0.35);
+  color-scheme: dark;
+}
+
+/* Ivory Light */
+[data-theme="light"] {
+  --bg: #fafaf9;
+  --side: #f3f3f1;
+  --surface: #ffffff;
+  --sunken: #f0f0ed;
+  --hover: #e8e8e4;
+  --inspector: #f6f6f4;
+  --bg-elevated-2: #f0f0ed;
+  --bg-user-bubble: #eaf2f1;
+  --panel: var(--sunken);
+  --raised: #ffffff;
+  --line: #e4e4e0;
+  --line-strong: #d1d1cc;
+  --text: #16181d;
+  --sub: #4b5260;
+  --mute: #5d6472;
+  --text-user: #102a27;
+  --ac: #0f766e;
+  --ac-hover: #115e59;
+  --ac-text: #0f766e;
+  --on-ac: #ffffff;
+  --ac-soft: rgba(13, 148, 136, 0.1);
+  --ac-border: rgba(13, 148, 136, 0.28);
+  --attn: #b45309;
+  --attn-soft: rgba(180, 83, 9, 0.1);
+  --attn-line: rgba(180, 83, 9, 0.28);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --on-danger: #ffffff;
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.1);
+  --add: #15803d;
+  --del: #b91c1c;
+  --add-bg: rgba(22, 163, 74, 0.1);
+  --del-bg: rgba(220, 38, 38, 0.1);
+  --syn-kw: #7c3aed;
+  --syn-str: #15803d;
+  --syn-num: #b45309;
+  --syn-com: #64748b;
+  --syn-add: var(--add);
+  --syn-del: var(--del);
+  --inset-shine: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --shadow: 0 8px 28px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-modal: 0 24px 60px rgba(15, 23, 42, 0.22);
+  --scrim: rgba(15, 23, 42, 0.35);
+  color-scheme: light;
+}
+
+/* Accent presets; teal is the default. */
+[data-accent="indigo"] {
+  --ac: #8b93f8;
+  --ac-hover: #a3aaff;
+  --ac-text: #a5acff;
+  --on-ac: #0d1030;
+}
+
+[data-accent="terra"] {
+  --ac: #e08a5f;
+  --ac-hover: #eba07a;
+  --ac-text: #eba07a;
+  --on-ac: #2a1206;
+}
+
+[data-accent="graphite"] {
+  --ac: #c9c7c0;
+  --ac-hover: #dedcd6;
+  --ac-text: #dedcd6;
+  --on-ac: #171716;
+}
+
+[data-theme="light"][data-accent="indigo"] {
+  --ac: #4b57d6;
+  --ac-hover: #3c47bd;
+  --ac-text: #4350cc;
+  --on-ac: #ffffff;
+}
+
+[data-theme="light"][data-accent="terra"] {
+  --ac: #b4532a;
+  --ac-hover: #98441f;
+  --ac-text: #a84a22;
+  --on-ac: #ffffff;
+}
+
+[data-theme="light"][data-accent="graphite"] {
+  --ac: #3f3f3b;
+  --ac-hover: #2b2b28;
+  --ac-text: #3f3f3b;
+  --on-ac: #ffffff;
+}
+
+/* Aliases for names the rest of the sheet still uses. */
+:root,
+[data-theme] {
+  --ac-on: var(--on-ac);
+  --warn: var(--attn);
+  --warn-text: var(--attn);
+  --warn-soft: var(--attn-soft);
+}
+
+@media (max-width: 767px) {
+  /* Phone: top bar, messages and composer; everything else opens in a bottom sheet. */
+  :root {
+    --topbar-h: 48px;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1179px) {
+  /* Tablets keep a narrower sidebar; the right panel is a drawer. */
+  :root {
+    --sidebar-w: 232px;
+  }
+}

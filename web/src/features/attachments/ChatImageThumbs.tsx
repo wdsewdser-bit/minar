@@ -3,7 +3,6 @@ import { Portal } from "solid-js/web";
 import { openChatLightbox } from "./ChatLightbox.tsx";
 import { galleryPos, sessionImages, setOwners } from "./gallery.ts";
 import { toolPreviews } from "./toolPreviews.ts";
-import "./chat-image-preview.css";
 
 let seq = 0;
 

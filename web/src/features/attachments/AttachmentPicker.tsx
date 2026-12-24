@@ -3,7 +3,6 @@ import { Icon } from "../../components/Icon.tsx";
 import { formatBytes } from "../../lib/format/bytes.ts";
 import { DRAINING_NOTICE } from "../../rpc/hotRetry.ts";
 import type { AttachmentDraft } from "./attachments.ts";
-import "./attachments.css";
 
 /** The attachment button (bottom left of the composer) and the drafts (above the field) are rendered apart. */
 export function AttachmentPicker(props: {

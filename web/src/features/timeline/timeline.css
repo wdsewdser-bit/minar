@@ -1,0 +1,1252 @@
+.history-jump-focus {
+  outline: 2px solid var(--ac);
+  outline-offset: 2px;
+}
+
+.session-find {
+  position: sticky;
+  top: var(--s2);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  width: min(100%, 26rem);
+  margin-left: auto;
+  padding: var(--s1);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 2px 12px #0003;
+}
+
+.session-find input {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-find [role="status"] {
+  font-variant-numeric: tabular-nums;
+  color: var(--sub);
+}
+
+.ac-text {
+  color: var(--ac-text);
+}
+
+.window-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  align-items: baseline;
+  padding: var(--s2) var(--s3);
+  margin: var(--s2) 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  font-size: var(--fs-sm);
+  color: var(--sub);
+}
+
+.queue-cancel-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  flex-wrap: wrap;
+}
+
+.queue-cancel-button {
+  min-height: 32px;
+}
+
+@media (pointer: coarse) {
+  .queue-cancel-button {
+    min-height: 44px;
+  }
+}
+
+.msg {
+  position: relative;
+  margin-bottom: var(--s2);
+  min-width: 0;
+}
+
+.msg-user {
+  margin-top: var(--s5);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.msg-user > .msg-time {
+  margin-top: 3px;
+}
+
+.job-notification {
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  overflow-wrap: anywhere;
+}
+
+.job-notification .msg-meta {
+  margin-bottom: 4px;
+}
+
+.job-notification .raw pre {
+  overflow: auto;
+}
+
+/* Clean Timeline & Canvas Prose (No Box-in-Box Clutter) */
+.bubble {
+  max-width: min(85%, 640px);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  background: var(--bg-user-bubble, var(--surface));
+  color: var(--text-user, var(--text));
+  border: 1px solid var(--line);
+  border-radius: 16px 16px 4px 16px;
+  padding: 10px 15px;
+}
+
+.bubble .markdown-body > :first-child {
+  margin-top: 0;
+}
+
+.bubble .markdown-body > :last-child {
+  margin-bottom: 0;
+}
+
+.msg-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  font-size: var(--fs-xs);
+  color: var(--mute);
+  margin-bottom: 2px;
+  min-width: 0;
+}
+
+.msg-meta .role {
+  color: var(--sub);
+  font-weight: 600;
+}
+
+.msg-meta > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-body,
+.markdown-body {
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.msg.is-failed .bubble {
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--line));
+}
+
+/* Message actions: on hover or focus on the desktop, a menu on touch screens. */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  gap: 2px;
+}
+
+.msg-user .msg-actions {
+  justify-content: flex-end;
+}
+
+.hover-ops {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.msg:hover .hover-ops,
+.msg:focus-within .hover-ops {
+  opacity: 1;
+}
+
+.op {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+}
+
+.op:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.touch-ops {
+  display: none;
+}
+
+/* Activity rows: a two-character verb, the object, then time or result; the chevron sits at the far right and shows on hover or when open. */
+.tool-activity {
+  margin: 0 0 var(--s2);
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.tool-activity:empty {
+  display: none;
+}
+
+.fold-wrap {
+  position: relative;
+}
+
+.fold .tool-summary-copy {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fold:not(.subagent-card) .st.has-rest::after,
+.subagent-card .st.has-rest::before {
+  content: " · ";
+}
+
+.fold.is-failed > summary .st {
+  color: var(--danger);
+}
+
+.fold.is-running > summary .k {
+  color: var(--ac-text);
+}
+
+.fold.is-running > summary .chev::after {
+  content: "";
+}
+
+/* Own summary only; groups rely on the badge. */
+.fold.is-failed:not(.flow-group) > summary .k,
+.fold.is-failed:not(.flow-group) > summary .s {
+  color: var(--danger);
+}
+
+/* Expanded content lines up with the object column. */
+.fold-body {
+  margin: 2px 0 var(--s2) calc(2em + 10px);
+  font-size: var(--fs-sm);
+  color: var(--sub);
+}
+
+.fold-body p {
+  margin: 4px 0;
+}
+
+.fold-body pre,
+pre.fold-body {
+  max-height: 320px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre.fold-body {
+  margin-left: calc(2em + 10px);
+}
+
+.fold-line {
+  margin: 0;
+  padding: 3px 0;
+  font-size: var(--fs-sm);
+  color: var(--mute);
+  padding-left: calc(var(--s2) + 14px);
+}
+
+.fold-line .k {
+  color: var(--sub);
+  font-weight: 500;
+  margin-right: 6px;
+}
+
+.fold-wrap.has-fold-action .fold > summary {
+  padding-right: 158px;
+}
+
+.fold-action {
+  position: absolute;
+  right: 6px;
+  top: 3px;
+  height: 26px;
+}
+
+.subagent-section {
+  margin: var(--s2) 0;
+}
+
+.subagent-section strong {
+  display: block;
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.subagent-meta {
+  color: var(--mute);
+  font-size: var(--fs-xs);
+}
+
+details.nested > summary {
+  color: var(--sub);
+  font-size: var(--fs-xs);
+}
+
+.thinking-fold {
+  margin: 2px 0 var(--s1);
+}
+
+/* Run status: a pill with the activity first and timings receding. */
+.run-status {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 6px 0;
+  padding: 4px 12px 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: var(--fs-sm);
+  color: var(--sub);
+}
+
+.run-status .t {
+  margin-left: auto;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+}
+
+/* Reading order: prose, then intent; verbs, reasoning and success recede. */
+.tool-card:not(.subagent-card):not(.prefetch-card) > summary .s {
+  color: var(--text);
+}
+
+.tool-card:not(.subagent-card):not(.prefetch-card).is-running > summary > .k {
+  color: var(--ac-text);
+}
+
+.tool-card:not(.subagent-card):not(.prefetch-card).is-failed > summary > .k,
+.tool-card:not(.subagent-card):not(.prefetch-card).is-failed > summary .s {
+  color: var(--danger);
+}
+
+.tool-card:not(.subagent-card) > summary .st-completed {
+  display: none;
+}
+
+.fold.thinking-fold > summary .s {
+  color: var(--sub);
+}
+
+.flow-group > summary .k {
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-group > summary .s {
+  color: var(--text);
+}
+
+.fold .group-agents {
+  color: var(--ac-text);
+  white-space: nowrap;
+}
+
+.fold .group-agents + .group-fail-badge {
+  margin-left: 0;
+}
+
+/* Report dots share the status-dot column. */
+.flow-report {
+  display: flex;
+  align-items: baseline;
+  margin: 4px 0;
+  padding: 3px 0;
+  font-size: var(--fs-sm);
+  color: var(--sub);
+  line-height: 1.5;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  gap: 12px;
+  padding-left: 4px;
+}
+
+/* Subagent rows: no card; verb, name, state, latest progress, time and Open on one line. */
+.subagent-wrap {
+  margin: 0;
+}
+
+.fold.subagent-card > summary {
+  column-gap: 8px;
+}
+
+.subagent-card > summary .tool-summary-copy {
+  display: contents;
+}
+
+/* The avatar and the name read as one unit. */
+.subagent-card > summary > .agent-avatar {
+  order: 1;
+  margin-right: -2px;
+}
+
+.subagent-card > summary .sa-name {
+  order: 1;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.subagent-card > summary .st {
+  order: 2;
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+}
+
+/* The enclosing group's separators don't apply here. */
+.fold.subagent-card > summary .st.has-rest::before,
+.fold.subagent-card > summary .st.has-rest::after {
+  content: none;
+}
+
+.fold.subagent-card > summary .st-running {
+  color: var(--ac-text);
+}
+
+.fold.subagent-card > summary .st-failed,
+.fold.subagent-card > summary .st-interrupted {
+  color: var(--danger);
+}
+
+.subagent-card > summary .sa-latest {
+  order: 3;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sub);
+}
+
+.subagent-card.is-failed > summary .sa-latest {
+  color: var(--danger);
+}
+
+/* The task summary only shows when there is no progress line. */
+.fold.subagent-card > summary .s {
+  order: 3;
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--sub);
+}
+
+.subagent-card.has-sa-latest > summary .s {
+  display: none;
+}
+
+.fold.subagent-card > summary .t {
+  order: 4;
+  margin-left: 0;
+}
+
+.subagent-card > summary .chat-img-strip {
+  order: 5;
+}
+
+.subagent-wrap.has-sa-open > .subagent-card > summary {
+  padding-right: 60px;
+}
+
+.sa-open {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.subagent-wrap:hover > .sa-open,
+.sa-open:focus-visible,
+.subagent-card.is-running + .sa-open {
+  opacity: 1;
+}
+
+.sa-open:hover {
+  color: var(--ac-text);
+  border-color: var(--line-strong);
+  background: var(--surface);
+}
+
+@media (pointer: coarse) {
+  .sa-open {
+    top: -4px;
+    min-height: 34px;
+    opacity: 1;
+  }
+}
+
+@media (max-width: 767px) {
+  /* Phones: name, state and time, then the progress line. */
+  .fold.subagent-card > summary {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .subagent-card.has-sa-name > summary > .k {
+    display: none;
+  }
+
+  .subagent-card.has-sa-name > summary .sa-name {
+    max-width: calc(100% - 170px);
+  }
+
+  .fold.subagent-card > summary .t {
+    order: 2;
+    margin-left: auto;
+  }
+
+  .fold.subagent-card > summary .chev {
+    order: 2;
+  }
+
+  .subagent-card > summary .sa-latest,
+  .fold.subagent-card > summary .s {
+    order: 6;
+    flex: 0 0 100%;
+  }
+
+  .sa-open {
+    opacity: 1;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  /* Touch: hover actions become permanent, targets are at least 44px. */
+  .hover-ops {
+    display: none;
+  }
+
+  .touch-ops {
+    display: inline-grid;
+    width: 44px;
+    height: 44px;
+    color: var(--mute);
+  }
+}
+
+@media (max-width: 767px) {
+  .bubble {
+    max-width: 92%;
+  }
+
+  .fold-wrap.has-fold-action .fold > summary {
+    padding-right: 10px;
+  }
+
+  .fold-action {
+    position: static;
+    margin: 2px 0 4px 30px;
+    height: 36px;
+  }
+
+  .fold-body,
+  pre.fold-body {
+    margin-left: 12px;
+  }
+}
+
+/* Interleaved timeline */
+.turn-flow {
+  margin-bottom: 0;
+}
+
+.turn-flow > .msg-body {
+  margin: 6px 0 8px;
+}
+
+.flow-tool {
+  margin: 0;
+  min-width: 0;
+}
+
+.flow-group-wrap {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+}
+
+.flow-group > summary {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.flow-group-body {
+  margin: 2px 0 4px 3px;
+  padding-left: 19px;
+  border-left: 1px solid var(--line);
+  min-width: 0;
+}
+
+.flow-group-alerts {
+  margin: 2px 0 4px 3px;
+  min-width: 0;
+  margin-left: 0;
+  padding-left: 0;
+}
+
+@media (max-width: 640px) {
+  .flow-group-body,
+  .flow-group-alerts {
+    margin-left: 3px;
+    padding-left: 13px;
+  }
+}
+
+.msg-footer {
+  margin-top: -4px;
+}
+
+.msg-time {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+  flex: none;
+}
+
+.msg-foot-meta {
+  display: inline-flex;
+  gap: 8px;
+  margin-right: 6px;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+}
+
+/* Usage metrics bar — never glued together */
+.turn-usage {
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding-top: 6px;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--mute);
+}
+
+.turn-usage .usage-metrics {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.turn-usage .usage-hi {
+  color: var(--ok);
+  font-weight: 500;
+}
+
+.turn-usage .usage-sep {
+  opacity: 0.45;
+}
+
+.turn-usage .usage-detail-link {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  margin-left: auto;
+}
+
+.prefetch-slices {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prefetch-slices li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.prefetch-slices .icon {
+  color: var(--mute);
+}
+
+.prefetch-body .facts {
+  margin-top: 6px;
+}
+
+.msg .tool-result {
+  margin: 0 0 var(--s1);
+}
+
+.fold.act.is-failed[open] {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--line));
+}
+
+.act-dot.is-running::before {
+  background: var(--ac);
+  animation: act-breathe 1.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.act-dot.is-failed::before {
+  background: var(--danger);
+}
+
+/* Expanded body */
+.fold.act > .fold-body {
+  margin: 0;
+  padding: 8px 12px 12px var(--act-indent);
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  color: var(--sub);
+  min-width: 0;
+}
+
+.fold.act > .fold-body > :first-child {
+  margin-top: 0;
+}
+
+.fold.act > .fold-body > :last-child {
+  margin-bottom: 0;
+}
+
+.fold.act > .fold-body > p {
+  margin: 6px 0;
+}
+
+.fold.act > .fold-body .btn-secondary {
+  margin: 2px 0 6px;
+}
+
+/* Tool output: monospace, sunken, scrollable. */
+/* Only the card's own <pre>; Markdown code blocks keep theirs. */
+.fold.act > .fold-body > pre,
+.fold.act .subagent-section > pre,
+.fold.act details.nested > pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  max-height: min(50vh, 360px);
+  overflow: auto;
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  font: 12.5px / 1.55 var(--mono);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Whole-body <pre> fills the card bottom. */
+.fold.act > pre.fold-body {
+  padding: 10px 12px 12px var(--act-indent);
+  max-height: min(55vh, 420px);
+  overflow: auto;
+  background: var(--sunken);
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 calc(var(--r2) - 1px) calc(var(--r2) - 1px);
+  font: 12.5px / 1.6 var(--mono);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Reasoning is prose: UI font, one bold title per part. */
+.fold.act > pre.thinking-body {
+  background: transparent;
+  color: var(--sub);
+  font: var(--fs-sm) / 1.7 var(--font);
+  max-height: min(55vh, 440px);
+}
+
+.thinking-h {
+  display: block;
+  margin: 12px 0 2px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.thinking-h:first-child {
+  margin-top: 0;
+}
+
+.thinking-p {
+  display: block;
+  white-space: pre-wrap;
+}
+
+.thinking-p + .thinking-p {
+  margin-top: 8px;
+}
+
+.thinking-note {
+  display: block;
+  margin-top: 8px;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+}
+
+.fold.thinking-fold.is-running > summary .k {
+  color: var(--ac-text);
+}
+
+/* Skeleton while a running block has nothing to show yet. */
+.act-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 4px 0 2px;
+}
+
+.act-skeleton i {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--line-strong);
+  animation: act-shimmer 1.4s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.act-skeleton i:nth-child(1) {
+  width: 72%;
+}
+
+.act-skeleton i:nth-child(2) {
+  width: 90%;
+}
+
+.act-skeleton i:nth-child(3) {
+  width: 46%;
+}
+
+/* Step groups open into a timeline with a guide line. */
+.fold.act > .flow-group-body {
+  position: relative;
+  isolation: isolate;
+  margin: 0;
+  padding: 4px 6px 6px;
+  border-left: 0;
+  border-top: 1px solid var(--line);
+  max-height: 60vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.fold.act > .flow-group-body::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: calc(6px + 1px + var(--act-pad-x) + var(--act-dot-col) / 2 - 0.5px);
+  top: 16px;
+  bottom: 16px;
+  width: 1px;
+  background: var(--line);
+}
+
+/* When open the header sticks and steps scroll inside a bounded area. */
+.fold.act.flow-group[open] > summary {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+}
+
+.fold.act .fold.act.flow-group[open] > summary {
+  background: var(--bg);
+}
+
+.fold.act.flow-group[open] > summary:hover {
+  background: linear-gradient(var(--hover), var(--hover)), var(--surface);
+}
+
+.fold.act .fold.act.flow-group[open] > summary:hover {
+  background: linear-gradient(var(--hover), var(--hover)), var(--bg);
+}
+
+.fold.act > .flow-group-body .act-dot.is-stopped::before {
+  background: var(--bg);
+}
+
+/* Subagent body: small labels, prose conclusion with a max height. */
+.fold.act .subagent-section {
+  margin: 10px 0;
+}
+
+.fold.act .subagent-section:first-child {
+  margin-top: 0;
+}
+
+.fold.act .subagent-section > strong {
+  margin-bottom: 4px;
+  color: var(--mute);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.fold.act .subagent-section > p {
+  margin: 0 0 4px;
+  color: var(--text);
+}
+
+.fold.act .subagent-meta {
+  margin: 6px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.subagent-prose {
+  max-height: min(50vh, 380px);
+  overflow: auto;
+  padding: 8px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+}
+
+.subagent-prose .markdown-body {
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  color: var(--text);
+}
+
+.subagent-prose .markdown-body > :last-child {
+  margin-bottom: 0;
+}
+
+.fold.act details.nested {
+  margin-top: 4px;
+}
+
+.fold.act details.nested > summary {
+  width: fit-content;
+  padding: 2px 0;
+}
+
+.fold.act details.nested > summary:hover {
+  color: var(--text);
+}
+
+@media not (pointer: coarse) {
+  /* Absolute buttons follow the new row height. */
+  .subagent-wrap > .sa-open {
+    top: 4px;
+  }
+}
+
+.fold-wrap.has-fold-action > .fold-action {
+  top: 3px;
+}
+
+.run-status .run-activity {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.run-status .run-elapsed,
+.run-status .t {
+  margin-left: 0;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.run-status .run-elapsed::before,
+.run-status .t::before {
+  content: "·";
+  margin-right: 8px;
+  color: var(--line-strong);
+}
+
+.run-status.run-idle {
+  padding-left: 12px;
+}
+
+@media (max-width: 640px) {
+  .run-status {
+    border-radius: var(--r2);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Without motion, a soft halo still marks a running dot. */
+  .act-dot.is-running::before {
+    animation: none;
+    box-shadow: 0 0 0 3px var(--ac-soft);
+  }
+
+  .act-skeleton i {
+    animation: none;
+    background: var(--hover);
+  }
+}
+
+/* Tool timeline, truncation hints, context meter, drag and drop, bottom navigation of the phone */
+/* One mark per step in a collapsed tool group. */
+.tl-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding-left: 4px;
+}
+
+.tl-mark {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex: none;
+}
+
+.tl-mark.is-done {
+  background: var(--mute);
+  opacity: 0.55;
+}
+
+.tl-mark.is-running {
+  background: var(--ac);
+  animation: tl-pulse 1.2s ease-in-out infinite;
+}
+
+.tl-mark.is-failed {
+  background: var(--danger);
+}
+
+.tl-mark.is-stopped {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--mute);
+}
+
+.tl-more {
+  font-size: 11px;
+  color: var(--mute);
+  margin-right: 1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-group > summary .tl-total {
+  margin-left: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tl-mark.is-running {
+    animation: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .tl-strip {
+    display: none;
+  }
+}
+
+/* Truncated turn notice. */
+.turn-truncated {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 10px;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--r1);
+  background: var(--attn-soft);
+  color: var(--attn);
+  font-size: var(--fs-sm);
+}
+
+.turn-truncated .btn-sm {
+  margin-left: auto;
+}
+
+/* Slots contain their margins so measured heights are exact. */
+.msg-slot {
+  display: flow-root;
+  contain: layout style;
+}
+
+/* Margins no longer collapse across slots; trim the user gap to keep the rhythm. */
+.msg-slot > .msg-user:first-child {
+  margin-top: var(--s3);
+}
+
+.msg-slot-idle {
+  contain: size layout paint;
+}
+
+.msg-assistant {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+.msg-assistant .markdown-body code:not(pre code) {
+  background: var(--bg-elevated-2, var(--hover));
+  color: var(--ac-text);
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  font-size: 0.87em;
+}
+
+/* Handoff / Context Window Divider */
+.window-switch.handoff-sep {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 0;
+  margin: 14px 0;
+  border: 0;
+  background: transparent;
+}
+
+.handoff-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.handoff-line::before,
+.handoff-line::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--line-strong), transparent);
+}
+
+.handoff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  color: var(--sub);
+  transition:
+    border-color 0.14s,
+    color 0.14s;
+}
+
+.handoff-pill:hover {
+  border-color: var(--ac-border);
+  color: var(--text);
+}
+
+.handoff-pill b {
+  color: var(--ac-text);
+  font-weight: 600;
+}
+
+.handoff-detail {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.hd-k {
+  color: var(--mute);
+  font-size: 11px;
+  margin-bottom: 2px;
+}
+
+.hd-v {
+  color: var(--text);
+  font-weight: 500;
+}
+
+@media (max-width: 640px) {
+  .handoff-detail {
+    grid-template-columns: 1fr;
+  }
+}
+
+.usage-metrics {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.usage-sep {
+  opacity: 0.4;
+}
+
+@keyframes act-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.42);
+    opacity: 0.45;
+  }
+}
+
+@keyframes act-shimmer {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.78;
+  }
+}
+
+@keyframes tl-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}

@@ -1,0 +1,22 @@
+.codex-companion-prompt,
+.codex-companion-output {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+  padding: 8px;
+}
+
+.codex-companion-prompt {
+  resize: vertical;
+  font: inherit;
+}
+
+.codex-companion-output {
+  margin: 0;
+  max-height: 38vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
