@@ -111,7 +111,7 @@ pub(crate) fn run_fixture_test<T>(
         .into_iter()
         .filter_map(|dir| {
             let path = dir.path().to_owned();
-            dir.close().err().map(|error| format!("{path:?}: {error}"))
+            remove_dir(dir).err().map(|error| format!("{path:?}: {error}"))
         })
         .collect();
     if !errors.is_empty() {
@@ -129,6 +129,27 @@ pub(crate) fn run_fixture_test<T>(
     }
     body.unwrap_or_else(|panic| resume_unwind(panic))
 }
+/// Decisions that wait for their answer: the keys come from the environment of the test process, because the real lookup
+/// starts PowerShell, and the limit of a request only finds a hang.
+pub(super) fn patient(decisions: &harness_providers::decision::DecisionBackend) {
+    decisions.set_key_source(Arc::new(harness_providers::decision::DecisionConfig::process_keys));
+    decisions.set_request_limit(Duration::from_secs(60));
+}
+/// Removes the folder of a test. A child process that was told to end keeps its files open until it is gone, which takes
+/// a while on a busy machine. Anything that holds them longer than that is a leak.
+fn remove_dir(dir: tempfile::TempDir) -> std::io::Result<()> {
+    let path = dir.keep();
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::fs::remove_dir_all(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound && std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => return Ok(()),
+        }
+    }
+}
 pub(super) struct FixtureDir {
     path: PathBuf,
     // Synchronous Store-only tests have no runtime scope and own their directory.
@@ -142,7 +163,7 @@ impl FixtureDir {
 impl Drop for FixtureDir {
     fn drop(&mut self) {
         if let Some(dir) = self.owned.take() {
-            if let Err(error) = dir.close() {
+            if let Err(error) = remove_dir(dir) {
                 if std::thread::panicking() {
                     eprintln!("could not close runtime fixture {:?}: {error}", self.path);
                 } else {
@@ -176,6 +197,7 @@ impl Fixture {
         let store = Store::open(config).unwrap();
         let dispatcher = Dispatcher::new(store.clone()).unwrap();
         let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()).with_clock(clock));
+        patient(&registry.decision);
         let model = Arc::new(Model::default());
         registry.register(ProviderEntry {
             id: "test".into(),

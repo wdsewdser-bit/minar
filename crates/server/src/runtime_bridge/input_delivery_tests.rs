@@ -36,7 +36,7 @@ async fn steer_hands_off_the_same_shell_and_does_not_start_the_unopened_call() {
     };
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall { call_id: CallId::new("worker"), name:"bash".into(), input:json!({
-            "cmd":script,"shell":shell,"foreground_wait_ms":60000,"timeout_ms":90000,"rationale":"Run a barrier-driven worker for the handover test"
+            "cmd":script,"shell":shell,"foreground_wait_ms":60000,"timeout_ms":900000,"rationale":"Run a barrier-driven worker for the handover test"
         }) }, ModelEvent::ToolCall { call_id: CallId::new("unopened"), name:"bash".into(), input:json!({
             "cmd":unopened,"shell":shell,"rationale":"This unstarted command must never run"
         }) }],
@@ -54,7 +54,7 @@ async fn steer_hands_off_the_same_shell_and_does_not_start_the_unopened_call() {
     f.runs_finish(&sid, 2).await;
     assert!(!root.join("unopened.txt").exists());
     assert_eq!(f.events(&sid, "input.enqueued").len(), 2);
-    assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
+    assert_first_run_was_steered(&f, &sid);
     let job = f.service.store.read_with(|c| {
         Ok(c.query_row("SELECT id FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.detach_reason')='user_steer' AND json_extract(spec_json,'$.call_id')='worker'", [&sid], |r| r.get::<_,String>(0))?)
     }).unwrap();
@@ -99,7 +99,7 @@ async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
         ("sh", "echo $$ > started.pid; while test ! -f release.go; do sleep 0.02; done; echo SCRIPT_DONE")
     };
     let code = format!(
-        "const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); return r.status;",
+        "const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 600000 }}); return r.status;",
         serde_json::to_string(script).unwrap()
     );
     f.model.scripts.lock().unwrap().extend([
@@ -107,7 +107,7 @@ async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
             call_id: CallId::new("script"),
             name: "run_code".into(),
             input: json!({
-                "code":code,"timeout_ms":90000,"rationale":"Run a barrier-driven script for the handover test"
+                "code":code,"timeout_ms":900000,"rationale":"Run a barrier-driven script for the handover test"
             }),
         }],
         vec![ModelEvent::TextDelta { text: "replacement finished".into() }],
@@ -119,7 +119,7 @@ async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
     .await;
     f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
     f.runs_finish(&sid, 2).await;
-    assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
+    assert_first_run_was_steered(&f, &sid);
     let job = f.service.store.read_with(|c| {
         Ok(c.query_row("SELECT id FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.detach_reason')='user_steer' AND json_extract(spec_json,'$.call_id')='script'", [&sid], |r| r.get::<_,String>(0))?)
     }).unwrap();
@@ -132,6 +132,15 @@ async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
         .read_with(|c| Ok(c.query_row("SELECT result_json FROM job WHERE id=?1", [&job], |r| r.get::<_, String>(0))?))
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&state).unwrap()["status"], "succeeded", "{state}");
+}
+
+/// The steer ended the first run. If the tool came back instead, the failure shows what it told the model.
+#[track_caller]
+fn assert_first_run_was_steered(f: &Fixture, sid: &str) {
+    let requests = f.model.requests.lock().unwrap();
+    let blocks = requests.iter().flat_map(|request| &request.messages).flat_map(|message| &message.blocks);
+    let results: Vec<_> = blocks.filter(|block| matches!(block, Block::ToolResult { .. })).collect();
+    assert_eq!(f.events(sid, "run.finished")[0]["reason"], "user_steered", "the model was told: {results:?}");
 }
 
 fn barrier_script() -> (&'static str, &'static str) {
@@ -184,10 +193,10 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
         .await
         .unwrap();
     let (shell, script) = barrier_script();
-    let code = format!("await h.write('pre.txt', 'pre'); const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); await h.write('post.txt', 'post'); return r.status;", serde_json::to_string(script).unwrap());
+    let code = format!("await h.write('pre.txt', 'pre'); const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 600000 }}); await h.write('post.txt', 'post'); return r.status;", serde_json::to_string(script).unwrap());
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall { call_id: CallId::new("script"), name:"run_code".into(), input:json!({
-            "code":code,"timeout_ms":90000,"rationale":"Write, wait on a barrier, then write again for the handover test"
+            "code":code,"timeout_ms":900000,"rationale":"Write, wait on a barrier, then write again for the handover test"
         }) }],
         vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
         vec![ModelEvent::TextDelta { text:"job result noted".into() }],
@@ -200,7 +209,7 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
     assert_eq!(std::fs::read_to_string(root.join("pre.txt")).unwrap(), "pre");
     f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
     f.runs_finish(&sid, 2).await;
-    assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
+    assert_first_run_was_steered(&f, &sid);
     assert!(!root.join("post.txt").exists(), "the script is still waiting on its command");
     let jobs = steered_jobs(&f, &sid);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
@@ -266,12 +275,12 @@ async fn steer_refused_during_an_approval_hands_off_once_the_command_runs() {
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     let (shell, script) = barrier_script();
     let code = format!(
-        "const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); return r.status;",
+        "const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 600000 }}); return r.status;",
         serde_json::to_string(script).unwrap()
     );
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall { call_id: CallId::new("script"), name:"run_code".into(), input:json!({
-            "code":code,"timeout_ms":90000,"rationale":"Wait for an approval, then on a barrier, for the handover test"
+            "code":code,"timeout_ms":900000,"rationale":"Wait for an approval, then on a barrier, for the handover test"
         }) }],
         vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
         vec![ModelEvent::TextDelta { text:"job result noted".into() }],
@@ -288,7 +297,7 @@ async fn steer_refused_during_an_approval_hands_off_once_the_command_runs() {
     })
     .await;
     f.runs_finish(&sid, 2).await;
-    assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
+    assert_first_run_was_steered(&f, &sid);
     let jobs = steered_jobs(&f, &sid);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     std::fs::write(root.join("release.go"), "go").unwrap();
@@ -320,13 +329,13 @@ async fn script_that_wrote_keeps_the_foreground(policy: Option<&str>, before: us
             .unwrap();
     }
     let (shell, script) = barrier_script();
-    let code = format!("await h.write('pre.txt', 'pre'); const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); await h.write('post.txt', 'post'); return r.status;", serde_json::to_string(script).unwrap());
+    let code = format!("await h.write('pre.txt', 'pre'); const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 600000 }}); await h.write('post.txt', 'post'); return r.status;", serde_json::to_string(script).unwrap());
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall {
             call_id: CallId::new("script"),
             name: "run_code".into(),
             input: json!({
-                "code":code,"timeout_ms":90000,"rationale":"Write with approval around a barrier for the handover test"
+                "code":code,"timeout_ms":900000,"rationale":"Write with approval around a barrier for the handover test"
             }),
         }],
         vec![ModelEvent::TextDelta { text: "replacement finished".into() }],

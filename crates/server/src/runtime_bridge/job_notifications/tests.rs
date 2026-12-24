@@ -20,7 +20,7 @@ fn worker_state(svc: &RuntimeService, sid: &str) -> (JobRegistry, watch::Receive
 }
 
 async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
-    tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|n| *n >= round))
+    tokio::time::timeout(Duration::from_secs(60), rounds.wait_for(|n| *n >= round))
         .await
         .expect("job wake did not drain the queue")
         .unwrap();

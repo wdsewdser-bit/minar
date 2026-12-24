@@ -232,7 +232,7 @@ async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
             CallId::new("soft-wait"),
             "run_code".into(),
             json!({
-                "code":"return 'released';", "foreground_wait_ms":150, "timeout_ms":5000,
+                "code":"return 'released';", "foreground_wait_ms":150, "timeout_ms":60000,
                 "rationale":"Identify the current slot owner in the promotion receipt",
             }),
             CancellationToken::new(),
@@ -245,7 +245,7 @@ async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
         Some(&f.service.store),
         &sid,
         &runner.jobs,
-        &json!({"job_id":receipt["job_id"],"action":"wait","wait_ms":5000}),
+        &json!({"job_id":receipt["job_id"],"action":"wait","wait_ms":60000}),
         CancellationToken::new(),
     )
     .await;

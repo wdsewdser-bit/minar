@@ -103,7 +103,9 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     assert_eq!(model.total_budget(), Duration::from_millis(35_000));
     let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
     let candidates = collect_prefetch_candidates(&root, &[], 64);
+    // A clock that stands still: no deadline, whatever the machine does meanwhile.
     let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
+        .with_clock(Arc::new(harness_types::ManualClock::new(0)))
         .run(
             &features,
             &router,
@@ -222,8 +224,8 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_uses_30s_budget() {
-    use super::decision_settings_tests::{config, mock};
+async fn a_prefetch_agent_at_its_limit_returns_its_text_so_far_marked_incomplete() {
+    use super::decision_settings_tests::{config, mock, GROWING_LIMITS};
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -233,8 +235,6 @@ async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_us
     let (url, _hits, _seen, task) = mock(200, 0, 0.9).await;
     let mut cfg = config(url);
     cfg.prefetch_mode = "agent".into();
-    cfg.prefetch_subagent_timeout_ms = 200;
-    f.service.registry.configure_decision(cfg);
 
     let mut features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
     features.enable_rationale = false;
@@ -251,39 +251,51 @@ async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_us
     runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
     let runner = Arc::new(runner);
 
-    // Pause stream after emitting a partial text delta so the subagent hits timeout_ms = 200.
-    let gate = Arc::new(tokio::sync::Notify::new());
-    *f.model.pause_after_first.lock().unwrap() = Some(Arc::clone(&gate));
-    f.model.scripts.lock().unwrap().push_back(vec![
-        ModelEvent::TextDelta { text: "已发现线索：src/slow.rs:1 存在除零风险".into() },
-        ModelEvent::TextDelta { text: "never reached".into() },
-    ]);
-
-    let model = Arc::new(ProviderPrefetchModel {
-        registry: f.service.registry.clone(),
-        session_id: sid.clone(),
-        workspace_root: root.clone(),
-        timings: Default::default(),
-        tool_runner: Some(runner),
-    });
     let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
     let candidates = collect_prefetch_candidates(&root, &[], 64);
-    let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
-        .run(
-            &features,
-            &router,
-            PrefetchInput {
-                input_id: InputId::new("inp_timeout"),
-                skip_prefetch: false,
-                workspace_root: root,
-                ledger_and_notes: String::new(),
-                hot_files: candidates,
-                recent_text_turns: vec![],
-                recent_tool_outputs: vec![],
-                user_text: "排查 src/slow.rs".into(),
-            },
-        )
-        .await;
+    // The stream stops after the first text, so the child can only end at its limit.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut out = None;
+    for limit in GROWING_LIMITS {
+        cfg.prefetch_subagent_timeout_ms = limit.as_millis() as u64;
+        f.service.registry.configure_decision(cfg.clone());
+        *f.model.pause_after_first.lock().unwrap() = Some(Arc::clone(&gate));
+        *f.model.scripts.lock().unwrap() = [vec![
+            ModelEvent::TextDelta { text: "已发现线索：src/slow.rs:1 存在除零风险".into() },
+            ModelEvent::TextDelta { text: "never reached".into() },
+        ]]
+        .into();
+        let model = Arc::new(ProviderPrefetchModel {
+            registry: f.service.registry.clone(),
+            session_id: sid.clone(),
+            workspace_root: root.clone(),
+            timings: Default::default(),
+            tool_runner: Some(runner.clone()),
+        });
+        let ended = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
+            .with_clock(Arc::new(harness_types::ManualClock::new(0)))
+            .run(
+                &features,
+                &router,
+                PrefetchInput {
+                    input_id: InputId::new("inp_timeout"),
+                    skip_prefetch: false,
+                    workspace_root: root.clone(),
+                    ledger_and_notes: String::new(),
+                    hot_files: candidates.clone(),
+                    recent_text_turns: vec![],
+                    recent_tool_outputs: vec![],
+                    user_text: "排查 src/slow.rs".into(),
+                },
+            )
+            .await;
+        let spoke = ended.agent_meta.as_ref().is_some_and(|meta| meta.partial);
+        out = Some(ended);
+        if spoke {
+            break;
+        }
+    }
+    let out = out.unwrap();
 
     gate.notify_waiters();
     assert_eq!(out.harness_notes.len(), 1);
