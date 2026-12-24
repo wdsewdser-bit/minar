@@ -1226,33 +1226,43 @@ fn read_slot_token_info(dir: &Path) -> Option<SlotTokenInfo> {
     None
 }
 
+/// Puts the login in `staging` in place of the one in `target`. The old one stays until every file of the new one is there.
 fn copy_credentials_into_slot(staging: &Path, target: &Path) -> Result<(), AgyAccountError> {
-    let target_cli = target.join("antigravity-cli");
-    fs::create_dir_all(&target_cli).map_err(|e| AgyAccountError::Storage(format!("creating slot cli dir: {e}")))?;
-    // Remove stale token files so only the newly minted credentials remain.
-    for old_name in
+    let storage =
+        |e: std::io::Error| AgyAccountError::Storage(format!("copying the login into {}: {e}", target.display()));
+    let (from, to) = (staging.join("antigravity-cli"), target.join("antigravity-cli"));
+    private_file::create_dir_all(&to).map_err(storage)?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&from).map_err(storage)? {
+        let entry = entry.map_err(storage)?;
+        let name = entry.file_name();
+        if entry.path().is_file() && !name.to_string_lossy().ends_with(".log") {
+            files.push((entry.path(), to.join(name)));
+        }
+    }
+    let marker = "antigravity-unified-session";
+    if staging.join(marker).is_file() {
+        files.push((staging.join(marker), target.join(marker)));
+    }
+
+    let incoming = |path: &Path| path.with_added_extension("new");
+    let placed = files
+        .iter()
+        .try_for_each(|(from, to)| fs::copy(from, incoming(to)).map(drop))
+        .and_then(|()| files.iter().try_for_each(|(_, to)| fs::rename(incoming(to), to)));
+    if let Err(e) = placed {
+        for (_, to) in &files {
+            let _ = fs::remove_file(incoming(to));
+        }
+        return Err(storage(e));
+    }
+    // AGY must not find a token of the login before.
+    for name in
         ["antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session", "antigravity-oauth-token"]
     {
-        let _ = fs::remove_file(target_cli.join(old_name));
-    }
-    let marker = staging.join("antigravity-unified-session");
-    if marker.is_file() {
-        let _ = fs::copy(&marker, target.join("antigravity-unified-session"));
-    }
-    let src_cli = staging.join("antigravity-cli");
-    if let Ok(entries) = fs::read_dir(&src_cli) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            if !src.is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            if name.to_string_lossy().ends_with(".log") {
-                continue;
-            }
-            fs::copy(&src, target_cli.join(&name)).map_err(|e| {
-                AgyAccountError::Storage(format!("copying credential file {}: {e}", name.to_string_lossy()))
-            })?;
+        let token = to.join(name);
+        if !files.iter().any(|(_, to)| *to == token) {
+            let _ = fs::remove_file(token);
         }
     }
     Ok(())
@@ -1714,6 +1724,34 @@ mod tests {
         session.handle_rate_limit_at(&key_a, Some(9_000_000), "HTTP 429", 400_500);
         session.handle_rate_limit_at(&key_a, None, "HTTP 429", 401_000);
         assert_eq!(until(401_000), 9_000_000);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_login_that_cannot_be_stored_leaves_the_old_one_usable() {
+        let (root, session, _, key_b) = two_accounts("failed-copy");
+        let cli_dir =
+            |status: &Value| root.join(account(status, &key_b)["slot"].as_str().unwrap()).join("antigravity-cli");
+        let slot = cli_dir(&session.status());
+        let old = fs::read(slot.join("antigravity-oauth-token-unified")).unwrap();
+        // The second file cannot be copied: a folder is in its way.
+        let staging = seed_staging(&root, "b@team.com", "tok-new");
+        fs::write(staging.join("antigravity-cli/state"), "new").unwrap();
+        for name in ["antigravity-oauth-token-unified.new", "state.new"] {
+            let blocked = slot.join(name);
+            fs::create_dir_all(&blocked).unwrap();
+            assert!(session.commit_staging_dir(None, &staging, Some("b@team.com".into()), 20_000).is_err());
+            assert_eq!(fs::read(slot.join("antigravity-oauth-token-unified")).unwrap(), old, "{name}");
+            fs::remove_dir(&blocked).unwrap();
+        }
+        let left: Vec<_> = fs::read_dir(&slot).unwrap().flatten().map(|file| file.file_name()).collect();
+        assert_eq!(left, ["antigravity-oauth-token-unified"]);
+
+        // The next try works, and the token of the old kind of login goes.
+        fs::write(slot.join("antigravity-oauth-token"), "old").unwrap();
+        session.commit_staging_dir(None, &staging, Some("b@team.com".into()), 30_000).unwrap();
+        assert!(fs::read_to_string(slot.join("antigravity-oauth-token-unified")).unwrap().contains("tok-new"));
+        assert!(slot.join("state").is_file() && !slot.join("antigravity-oauth-token").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
