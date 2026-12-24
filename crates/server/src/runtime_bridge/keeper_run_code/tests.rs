@@ -105,12 +105,10 @@ impl KeeperProcesses for Wire {
     }
 }
 
-#[test]
-fn an_unanswered_poll_does_not_end_the_script() {
-    let wire = Wire { unanswered: 2.into(), ..Default::default() };
-    let ready = b"{\"type\":\"ready\"}\n".to_vec();
-    wire.streams.lock().unwrap().insert("guest".into(), ready);
-    let mut guest = Guest {
+/// A guest that has already printed `output`.
+fn guest(wire: &Wire, output: &[u8]) -> Guest {
+    wire.streams.lock().unwrap().insert("guest".into(), output.to_vec());
+    Guest {
         id: "guest".into(),
         pid: 42,
         started_ms: 0,
@@ -118,9 +116,34 @@ fn an_unanswered_poll_does_not_end_the_script() {
         offset: 0,
         pending: vec![],
         silence: Silence::default(),
-    };
+        idle: Pause::default(),
+    }
+}
+
+#[test]
+fn an_unanswered_poll_does_not_end_the_script() {
+    let wire = Wire { unanswered: 2.into(), ..Default::default() };
+    let mut guest = guest(&wire, b"{\"type\":\"ready\"}\n");
     let frame = (0..8).find_map(|_| guest.next(&wire).unwrap());
     assert_eq!(frame.unwrap()["type"], "ready");
+}
+
+#[test]
+fn the_waits_for_a_script_grow_while_it_is_silent_and_start_short_again_after_its_answer() {
+    let mut pause = Pause::default();
+    assert_eq!([0; 6].map(|_| pause.next(15).as_millis()), [1, 2, 4, 8, 15, 15]);
+    let mut pause = Pause::default();
+    assert_eq!([0; 8].map(|_| pause.next(50).as_millis()), [1, 2, 4, 8, 16, 32, 50, 50]);
+
+    let wire = Wire::default();
+    let mut guest = guest(&wire, b"");
+    for _ in 0..4 {
+        assert!(guest.next(&wire).unwrap().is_none());
+    }
+    assert_eq!(guest.idle.next(15).as_millis(), 15);
+    wire.streams.lock().unwrap().insert("guest".into(), b"{\"type\":\"ready\"}\n".to_vec());
+    assert!(guest.next(&wire).unwrap().is_none() && guest.next(&wire).unwrap().is_some());
+    assert_eq!(guest.idle.next(15).as_millis(), 1);
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
