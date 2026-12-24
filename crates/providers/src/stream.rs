@@ -1043,8 +1043,11 @@ impl Stream for OpeningStream {
     }
 }
 
-fn is_idle_timeout(err: &ProviderError) -> bool {
-    matches!(err, ProviderError::Transport { message, .. } if message.starts_with("SSE stream read idle timeout after "))
+/// A stall is reported and never replayed here: the next attempt would wait just as long.
+pub(crate) fn is_idle_timeout(err: &ProviderError) -> bool {
+    // The second text is what a keeper sends, which may be older than this server.
+    const TEXTS: [&str; 2] = ["SSE stream read idle timeout after ", "SSE stream idle timeout after "];
+    matches!(err, ProviderError::Transport { message, .. } if TEXTS.iter().any(|text| message.starts_with(text)))
 }
 
 pub(crate) async fn open_model_stream_with_opener<D, F>(

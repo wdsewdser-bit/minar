@@ -21,18 +21,19 @@ use futures_core::Stream;
 use harness_types::{ModelEvent, NativeItem, ProviderError, QuotaBucketId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use crate::agy_accounts::AgyRotateOutcome;
 use crate::anthropic::AnthropicStreamDecoder;
 use crate::chat_completions::ChatCompletionsStreamDecoder;
 use crate::gemini_native::GeminiNativeStreamDecoder;
 use crate::responses::ResponsesStreamDecoder;
 use crate::stream::{
-    classify_http_failure, commits_output, compact_retry_reason, event_contains, is_retryable, notify_retry,
-    HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport,
-    RetryNotice, RetryObserver, RetryPolicy, SseDecoding, SseEventDecoder, SseParser, DEFAULT_ERROR_BODY_TIMEOUT,
-    DEFAULT_RESPONSE_HEADER_TIMEOUT,
+    classify_http_failure, commits_output, compact_retry_reason, event_contains, is_idle_timeout, is_retryable,
+    notify_retry, HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
+    ReqwestTransport, RetryNotice, RetryObserver, RetryPolicy, SseDecoding, SseEventDecoder, SseParser,
+    DEFAULT_ERROR_BODY_TIMEOUT, DEFAULT_RESPONSE_HEADER_TIMEOUT,
 };
 use crate::{BoxFuture, ModelStream};
 
@@ -1026,10 +1027,9 @@ enum KeeperStreamPhase {
     },
     SleepingRetry {
         sleep: Pin<Box<tokio::time::Sleep>>,
-        reopen_prev_id: String,
     },
     Reopening {
-        fut: BoxFuture<Result<(String, mpsc::Receiver<KeeperHttpFrame>), ProviderError>>,
+        fut: BoxFuture<Result<AttachedStream, ProviderError>>,
     },
     /// 先交出同一批里已解出的事件，再报错 / Hand out the events already decoded from the same batch, then the error.
     Failed {
@@ -1077,16 +1077,82 @@ impl Drop for KeeperModelStream {
         if let Some(reg) = self.registration.take() {
             reg.tracker.unregister(&reg.session_id, &reg.stream_id_slot);
         }
-        if !self.preserved.load(Ordering::Acquire) && !self.stream_id.is_empty() {
-            let client = Arc::clone(&self.client);
-            let sid = self.stream_id.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = client.cancel(sid).await;
-                });
-            }
+        if !self.preserved.load(Ordering::Acquire) {
+            cancel_in_background(&self.client, std::mem::take(&mut self.stream_id));
         }
     }
+}
+
+fn cancel_in_background(client: &Arc<dyn KeeperHttpClient>, stream_id: String) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    if !stream_id.is_empty() {
+        let client = Arc::clone(client);
+        runtime.spawn(async move {
+            let _ = client.cancel(stream_id).await;
+        });
+    }
+}
+
+enum StreamRequest {
+    Open(KeeperHttpOpen),
+    /// Send the request of this stream again; the keeper still has it, credentials included.
+    Reopen(String),
+}
+
+type AttachedStream = (String, mpsc::Receiver<KeeperHttpFrame>);
+
+/// A stream that exists in the keeper but has no owner yet; dropping it cancels the request.
+struct UnclaimedStream {
+    client: Arc<dyn KeeperHttpClient>,
+    id: String,
+}
+
+impl Drop for UnclaimedStream {
+    fn drop(&mut self) {
+        cancel_in_background(&self.client, std::mem::take(&mut self.id));
+    }
+}
+
+/// Starts a request in the keeper and attaches to it. `previous` is given up once the new one exists.
+///
+/// The keeper reads an answer to its end even when nobody listens, and that output is paid for. So the work runs in
+/// its own task: a caller that gives up halfway cannot leave a stream behind whose id it never learned.
+fn open_and_attach(
+    client: Arc<dyn KeeperHttpClient>,
+    request: StreamRequest,
+    previous: Option<String>,
+) -> BoxFuture<Result<AttachedStream, ProviderError>> {
+    let (answer, attached) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = async {
+            let id = match request {
+                StreamRequest::Open(open) => client.open(open).await?,
+                StreamRequest::Reopen(previous) => client.reopen(previous).await?,
+            };
+            let opened = UnclaimedStream { client: Arc::clone(&client), id };
+            if let Some(previous) = previous {
+                let _ = client.cancel(previous).await;
+            }
+            let rx = client.attach(opened.id.clone(), 0).await?;
+            Ok((opened, rx))
+        };
+        let _ = answer.send(result.await);
+    });
+    Box::pin(async move {
+        let gone =
+            || ProviderError::Transport { message: "keeper http open was interrupted".to_owned(), retryable: true };
+        let (mut opened, rx) = attached.await.map_err(|_| gone())??;
+        Ok((std::mem::take(&mut opened.id), rx))
+    })
+}
+
+/// The request as one AGY account sends it.
+fn open_as_account(base: &KeeperHttpOpen, slot: &str) -> KeeperHttpOpen {
+    const ACCOUNT_HEADER: &str = "x-harness-agy-account";
+    let mut open = base.clone();
+    open.headers.retain(|(name, _)| !name.eq_ignore_ascii_case(ACCOUNT_HEADER));
+    open.headers.push((ACCOUNT_HEADER.to_owned(), slot.to_owned()));
+    open
 }
 
 impl KeeperModelStream {
@@ -1129,7 +1195,8 @@ impl KeeperModelStream {
         is_header_timeout: bool,
         attempt_started: Option<tokio::time::Instant>,
     ) {
-        let outcome = if self.committed || self.pending_events.iter().any(commits_output) {
+        let used = self.committed || self.pending_events.iter().any(commits_output);
+        let outcome = if used || is_idle_timeout(&err) {
             Err(err)
         } else {
             self.handle_retryable_failure(err, retryable, retry_after_ms, is_header_timeout, attempt_started)
@@ -1157,79 +1224,39 @@ impl KeeperModelStream {
     fn handle_retryable_failure(
         &mut self,
         mapped: ProviderError,
-        mut retryable: bool,
+        retryable: bool,
         retry_after_ms: Option<u64>,
         is_header_timeout: bool,
         attempt_started: Option<tokio::time::Instant>,
     ) -> Result<(), ProviderError> {
         if let Some(rotator) = &mut self.agy_rotator {
-            match &mapped {
-                ProviderError::RateLimited { message, retry_after_ms } if !message.contains("[BUSY]") => {
+            let outcome = match &mapped {
+                // The gateway itself is busy: another account would not help, a normal retry does.
+                ProviderError::RateLimited { message, .. } if message.contains("[BUSY]") => None,
+                ProviderError::RateLimited { message, retry_after_ms } => {
                     let now = chrono::Utc::now().timestamp_millis();
                     let reset_at_ms = crate::quota_reset::quota_reset_from_message(message, now)
                         .or_else(|| retry_after_ms.map(|ms| now.saturating_add(ms.min(i64::MAX as u64) as i64)));
-                    match rotator.accounts.handle_rate_limit(&rotator.current_key, reset_at_ms, message) {
-                        crate::agy_accounts::AgyRotateOutcome::Rotated(next)
-                            if rotator.attempted.insert(next.key.clone()) =>
-                        {
-                            rotator.current_key = next.key;
-                            let mut next_open = rotator.base_open.clone();
-                            next_open.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
-                            next_open.headers.push(("x-harness-agy-account".to_owned(), next.slot));
-                            self.retry_spec.attempt = 0;
-                            self.retry_spec.header_timeout_elapsed_ms = 0;
-                            self.pending_events.clear();
-                            let prev = self.stream_id.clone();
-                            let client = Arc::clone(&self.client);
-                            let fut: BoxFuture<Result<(String, mpsc::Receiver<KeeperHttpFrame>), ProviderError>> =
-                                Box::pin(async move {
-                                    let new_id = client.open(next_open).await?;
-                                    let _ = client.cancel(prev).await;
-                                    let rx = client.attach(new_id.clone(), 0).await?;
-                                    Ok((new_id, rx))
-                                });
-                            self.phase = KeeperStreamPhase::Reopening { fut };
-                            return Ok(());
-                        }
-                        crate::agy_accounts::AgyRotateOutcome::Rotated(_) => return Err(mapped),
-                        crate::agy_accounts::AgyRotateOutcome::NoAlternate(err) => return Err(err),
-                    }
+                    Some(rotator.accounts.handle_rate_limit(&rotator.current_key, reset_at_ms, message))
                 }
                 ProviderError::AuthRequired { message } => {
-                    match rotator.accounts.handle_auth_failure(&rotator.current_key, message) {
-                        crate::agy_accounts::AgyRotateOutcome::Rotated(next)
-                            if rotator.attempted.insert(next.key.clone()) =>
-                        {
-                            rotator.current_key = next.key;
-                            let mut next_open = rotator.base_open.clone();
-                            next_open.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
-                            next_open.headers.push(("x-harness-agy-account".to_owned(), next.slot));
-                            self.retry_spec.attempt = 0;
-                            self.retry_spec.header_timeout_elapsed_ms = 0;
-                            self.pending_events.clear();
-                            let prev = self.stream_id.clone();
-                            let client = Arc::clone(&self.client);
-                            let fut: BoxFuture<Result<(String, mpsc::Receiver<KeeperHttpFrame>), ProviderError>> =
-                                Box::pin(async move {
-                                    let new_id = client.open(next_open).await?;
-                                    let _ = client.cancel(prev).await;
-                                    let rx = client.attach(new_id.clone(), 0).await?;
-                                    Ok((new_id, rx))
-                                });
-                            self.phase = KeeperStreamPhase::Reopening { fut };
-                            return Ok(());
-                        }
-                        crate::agy_accounts::AgyRotateOutcome::Rotated(_) => return Err(mapped),
-                        crate::agy_accounts::AgyRotateOutcome::NoAlternate(err) => return Err(err),
-                    }
+                    Some(rotator.accounts.handle_auth_failure(&rotator.current_key, message))
                 }
-                ProviderError::RateLimited { message, .. } if message.contains("[BUSY]") => {
-                    // Never rotate away on local gateway BUSY; allow normal backoff retry.
+                _ => None,
+            };
+            match outcome {
+                Some(AgyRotateOutcome::Rotated(next)) if rotator.attempted.insert(next.key.clone()) => {
+                    rotator.current_key = next.key;
+                    let request = StreamRequest::Open(open_as_account(&rotator.base_open, &next.slot));
+                    self.retry_spec.attempt = 0;
+                    self.retry_spec.header_timeout_elapsed_ms = 0;
+                    self.pending_events.clear();
+                    self.phase = KeeperStreamPhase::Reopening { fut: self.replace_stream(request) };
+                    return Ok(());
                 }
-                _ => {}
-            }
-            if matches!(mapped, ProviderError::RateLimited { ref message, .. } if !message.contains("[BUSY]")) {
-                retryable = false;
+                Some(AgyRotateOutcome::Rotated(_)) => return Err(mapped),
+                Some(AgyRotateOutcome::NoAlternate(err)) => return Err(err),
+                None => {}
             }
         }
         if is_header_timeout {
@@ -1261,10 +1288,12 @@ impl KeeperModelStream {
             notify_retry(notice);
         }
         self.pending_events.clear();
-        let prev_id = self.stream_id.clone();
-        self.phase =
-            KeeperStreamPhase::SleepingRetry { sleep: Box::pin(tokio::time::sleep(delay)), reopen_prev_id: prev_id };
+        self.phase = KeeperStreamPhase::SleepingRetry { sleep: Box::pin(tokio::time::sleep(delay)) };
         Ok(())
+    }
+
+    fn replace_stream(&self, request: StreamRequest) -> BoxFuture<Result<AttachedStream, ProviderError>> {
+        open_and_attach(Arc::clone(&self.client), request, Some(self.stream_id.clone()))
     }
 }
 
@@ -1292,19 +1321,11 @@ impl Stream for KeeperModelStream {
                     this.phase = KeeperStreamPhase::Done;
                     return Poll::Ready(err.map(Err));
                 }
-                KeeperStreamPhase::SleepingRetry { sleep, reopen_prev_id } => match sleep.as_mut().poll(cx) {
+                KeeperStreamPhase::SleepingRetry { sleep } => match sleep.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(()) => {
-                        let prev = reopen_prev_id.clone();
-                        let client = Arc::clone(&this.client);
-                        let fut: BoxFuture<Result<(String, mpsc::Receiver<KeeperHttpFrame>), ProviderError>> =
-                            Box::pin(async move {
-                                let new_id = client.reopen(prev.clone()).await?;
-                                let _ = client.cancel(prev).await;
-                                let rx = client.attach(new_id.clone(), 0).await?;
-                                Ok((new_id, rx))
-                            });
-                        this.phase = KeeperStreamPhase::Reopening { fut };
+                        let request = StreamRequest::Reopen(this.stream_id.clone());
+                        this.phase = KeeperStreamPhase::Reopening { fut: this.replace_stream(request) };
                     }
                 },
                 KeeperStreamPhase::Reopening { fut } => match fut.as_mut().poll(cx) {
@@ -1549,9 +1570,7 @@ pub async fn open_keeper_model_stream_with_agy_accounts(
     }
     let (open, agy_rotator) = if let Some(accounts) = agy_accounts {
         if let Some(account) = accounts.select_account()? {
-            let mut open = base_open.clone();
-            open.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
-            open.headers.push(("x-harness-agy-account".to_owned(), account.slot.clone()));
+            let open = open_as_account(&base_open, &account.slot);
             let mut attempted = std::collections::HashSet::new();
             attempted.insert(account.key.clone());
             (open, Some(AgyAccountRotator { accounts, current_key: account.key, attempted, base_open }))
@@ -1561,8 +1580,7 @@ pub async fn open_keeper_model_stream_with_agy_accounts(
     } else {
         (base_open, None)
     };
-    let stream_id = ctx.client.open(open).await?;
-    let rx = ctx.client.attach(stream_id.clone(), 0).await?;
+    let (stream_id, rx) = open_and_attach(Arc::clone(&ctx.client), StreamRequest::Open(open), None).await?;
     let stream_id_slot = Arc::new(Mutex::new(stream_id.clone()));
     let preserved = Arc::new(AtomicBool::new(false));
     ctx.tracker.register(
@@ -1794,7 +1812,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
 
     #[tokio::test]
     async fn fence_while_awaiting_headers_survives_handoff_and_delivers_on_new_brain() {
-        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<()>();
+        let (head_tx, head_rx) = oneshot::channel::<()>();
         let head_rx = Arc::new(Mutex::new(Some(head_rx)));
         let transport: Arc<dyn HttpTransport> = Arc::new(ScriptedTransport {
             on_post: Arc::new(move |_req, _cancel| {
@@ -2321,6 +2339,102 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
             assert_eq!(attempts.load(Ordering::SeqCst), 3);
             assert_eq!(notices.iter().map(|n| n.attempt).collect::<Vec<_>>(), [1, 2]);
         }
+    }
+
+    /// Opens one stream after another; `gate` holds back the answer to an open.
+    struct RecordingClient {
+        gate: tokio::sync::Semaphore,
+        attach_fails: bool,
+        cancelled: Mutex<Vec<String>>,
+    }
+
+    impl KeeperHttpClient for Arc<RecordingClient> {
+        fn open(&self, _: KeeperHttpOpen) -> BoxFuture<Result<String, ProviderError>> {
+            let this = Arc::clone(self);
+            Box::pin(async move {
+                this.gate.acquire().await.unwrap().forget();
+                Ok("opened".to_owned())
+            })
+        }
+        fn reopen(&self, _: String) -> BoxFuture<Result<String, ProviderError>> {
+            unreachable!("no retry in these tests")
+        }
+        fn attach(&self, _: String, _: u64) -> BoxFuture<Result<mpsc::Receiver<KeeperHttpFrame>, ProviderError>> {
+            let lost = ProviderError::Transport { message: "keeper connection lost".into(), retryable: true };
+            let result = if self.attach_fails { Err(lost) } else { Ok(mpsc::channel(1).1) };
+            Box::pin(async move { result })
+        }
+        fn fence(&self, _: String, _: u64) -> BoxFuture<Result<bool, ProviderError>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn resume(&self, _: String, _: u64) -> BoxFuture<Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn cancel(&self, stream_id: String) -> BoxFuture<Result<(), ProviderError>> {
+            self.cancelled.lock().unwrap().push(stream_id);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_opened_for_a_caller_that_is_gone_is_cancelled() {
+        for attach_fails in [false, true] {
+            let client = Arc::new(RecordingClient {
+                gate: tokio::sync::Semaphore::new(0),
+                attach_fails,
+                cancelled: Mutex::default(),
+            });
+            let opening = open_keeper_model_stream(
+                NativeStreamContext {
+                    session_id: "ses_gone".into(),
+                    run_id: "run_gone".into(),
+                    client: Arc::new(Arc::clone(&client)),
+                    tracker: Arc::new(NativeStreamTracker::new()),
+                    agy_gen_id: None,
+                },
+                HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) },
+                HttpTimeoutConfig::default(),
+                Duration::from_secs(30),
+                RetryPolicy::default(),
+                Duration::from_secs(420),
+                NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() },
+                None,
+                CancellationToken::new(),
+            );
+            if attach_fails {
+                client.gate.add_permits(1);
+                assert!(matches!(opening.await, Err(ProviderError::Transport { .. })));
+            } else {
+                // The caller gives up while the keeper is still answering.
+                assert!(tokio::time::timeout(Duration::from_secs(1), opening).await.is_err());
+                client.gate.add_permits(1);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(*client.cancelled.lock().unwrap(), ["opened"], "attach fails: {attach_fails}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_stall_is_reported_and_not_replayed() {
+        let attempts = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&attempts);
+        let transport = Arc::new(ScriptedTransport {
+            on_post: Arc::new(move |_req, _cancel| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    let (silent, rx) = mpsc::channel(1);
+                    tokio::spawn(async move { silent.closed().await });
+                    Ok(HttpSseResponse { status: 200, stream: Box::pin(ChannelBytes(rx)) })
+                })
+            }),
+        });
+        let decoder = NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() };
+        let (events, notices) = collect_with_retries(transport, decoder, 4).await;
+        assert!(
+            matches!(&events[..], [Err(ProviderError::Transport { message, retryable: true })] if message.contains("idle timeout")),
+            "{events:?}"
+        );
+        assert_eq!((attempts.load(Ordering::SeqCst), notices.len()), (1, 0));
     }
 
     #[tokio::test]
