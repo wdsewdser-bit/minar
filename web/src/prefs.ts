@@ -143,6 +143,11 @@ export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "
   return pref;
 }
 
+const prefersLight = () => typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
+
+/** The theme on the page: with the "system" preference it is the one the system asks for. */
+export const [shownTheme, setShownTheme] = createSignal(resolveTheme(themePref(), prefersLight()));
+
 let preview: { theme: ThemePref; accent: AccentPref } | undefined;
 
 /** Preview changes only the document, never the saved preferences. */
@@ -153,8 +158,7 @@ export function previewAppearance(draft?: { theme: ThemePref; accent: AccentPref
 
 export function applyTheme(pref: ThemePref = preview?.theme ?? themePref()): void {
   if (typeof document === "undefined") return;
-  const light = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
-  document.documentElement.dataset.theme = resolveTheme(pref, light);
+  document.documentElement.dataset.theme = setShownTheme(resolveTheme(pref, prefersLight()));
   document.documentElement.dataset.accent = preview?.accent ?? accentPref();
 }
 

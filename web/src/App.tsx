@@ -85,6 +85,7 @@ import { type ListMemory, SubagentDetail, SubagentList, TeamCards } from "./Suba
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { SettingsNav, type SettingsSection } from "./settings/SettingsNav.tsx";
 import { buildTierSetParams, effectiveHandoffPercent } from "./settingsCore.ts";
+import { shortcut } from "./shortcut.ts";
 import {
   createAppStore,
   createLogMemo,
@@ -1360,7 +1361,7 @@ export function App() {
         id: "new-session",
         category: "操作",
         label: "新建会话",
-        hint: "Ctrl+Shift+O",
+        hint: shortcut("Ctrl+Shift+O"),
         keywords: "new create session",
         onSelect: () => {
           if (view() === "settings" && !leaveSettings()) return;
@@ -1381,7 +1382,7 @@ export function App() {
         id: "toggle-sidebar",
         category: "操作",
         label: sidebarCollapsed() ? "展开左侧会话栏" : "收起左侧会话栏",
-        hint: "Ctrl+B",
+        hint: shortcut("Ctrl+B"),
         keywords: "sidebar left",
         onSelect: () => setSidebarCollapsed(!sidebarCollapsed()),
       },
@@ -1389,7 +1390,7 @@ export function App() {
         id: "toggle-inspector",
         category: "操作",
         label: inspectorOpenPref() ? "收起右侧检查器" : "展开右侧工作台检查器",
-        hint: "Ctrl+J",
+        hint: shortcut("Ctrl+J"),
         keywords: "inspector panel right",
         onSelect: () => setInspectorOpenPref(!inspectorOpenPref()),
       },
@@ -1479,7 +1480,7 @@ export function App() {
         id: "history-search",
         category: "操作",
         label: "全局历史消息搜索",
-        hint: "Ctrl+Shift+F",
+        hint: shortcut("Ctrl+Shift+F"),
         keywords: "history search",
         onSelect: openHistorySearch,
       });
@@ -1783,7 +1784,7 @@ export function App() {
                   type="button"
                   class="icon-btn"
                   aria-label="全局命令面板"
-                  title="全局命令面板（Ctrl+K）"
+                  title={`全局命令面板（${shortcut("Ctrl+K")}）`}
                   onClick={() => setCmdOpen(true)}
                 >
                   <Icon name="search" size={15} />
@@ -1792,7 +1793,7 @@ export function App() {
                   type="button"
                   class="icon-btn"
                   aria-label="收起侧栏"
-                  title="收起侧栏（Ctrl+B）"
+                  title={`收起侧栏（${shortcut("Ctrl+B")}）`}
                   onClick={() => setSidebarCollapsed(true)}
                 >
                   <Icon name="sidebar" size={15} />
@@ -1832,7 +1833,7 @@ export function App() {
                 type="button"
                 class="icon-btn desktop-only side-expand"
                 aria-label="展开侧栏"
-                title="展开侧栏（Ctrl+B）"
+                title={`展开侧栏（${shortcut("Ctrl+B")}）`}
                 onClick={() => setSidebarCollapsed(false)}
               >
                 <Icon name="sidebar" />
@@ -1911,13 +1912,15 @@ export function App() {
               <button
                 type="button"
                 class="top-pill desktop-only"
-                title="全局命令面板（Ctrl+K）"
+                title={`全局命令面板（${shortcut("Ctrl+K")}）`}
                 onClick={() => setCmdOpen(true)}
               >
-                <span class="mono" style={{ "font-size": "11px" }}>
-                  ⌘K
+                <span>
+                  <span class="mono" style={{ "font-size": "11px" }}>
+                    {shortcut("Ctrl+K")}
+                  </span>{" "}
+                  命令
                 </span>
-                <span>命令</span>
               </button>
               <Show when={activeSession()}>
                 <button
@@ -1936,7 +1939,7 @@ export function App() {
                   type="button"
                   class="icon-btn touch"
                   aria-label="搜索会话历史"
-                  title="搜索会话历史（Ctrl+Shift+F）"
+                  title={`搜索会话历史（${shortcut("Ctrl+Shift+F")}）`}
                   aria-keyshortcuts="Control+Shift+F Meta+Shift+F"
                   disabled={!ready()}
                   onClick={openHistorySearch}
@@ -1957,7 +1960,7 @@ export function App() {
                 class={`top-pill desktop-only insp-toggle${inspectorOpenPref() ? " active" : ""}`}
                 aria-pressed={inspectorOpenPref()}
                 aria-label="切换右侧工作台检查器"
-                title="工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（Ctrl+J）"
+                title={`工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（${shortcut("Ctrl+J")}）`}
                 onClick={() => setInspectorOpenPref(!inspectorOpenPref())}
               >
                 <Show when={inspectorData.totalDiffStats().count > 0}>
@@ -2518,7 +2521,7 @@ export function App() {
                         type="button"
                         class="status-link"
                         aria-pressed={subagentListOpen()}
-                        title="打开子代理面板（Ctrl+J）"
+                        title={`打开子代理面板（${shortcut("Ctrl+J")}）`}
                         onClick={toggleSubagentList}
                       >
                         {subagents.runningSubagents() > 0
