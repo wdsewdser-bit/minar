@@ -4,7 +4,7 @@ use super::*;
 use harness_providers::{BoxFuture as ProviderFuture, ModelStream as ProviderStream};
 use harness_store::StoreConfig;
 use harness_types::WireRequest;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::atomic::AtomicUsize};
 #[derive(Default)]
 pub(super) struct Model {
     pub(super) requests: Mutex<Vec<PreparedRequest>>,
@@ -13,6 +13,8 @@ pub(super) struct Model {
     pub(super) failure: Mutex<Option<ProviderError>>,
     pub(super) failure_after_script: Mutex<Option<ProviderError>>,
     pub(super) pause_after_first: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// How many streams have paused so far. The runtime has taken their first event.
+    pub(super) paused_streams: Arc<AtomicUsize>,
     pub(super) caps: Mutex<Option<RequestCapabilities>>,
 }
 impl RequestProvider for Model {
@@ -44,12 +46,13 @@ impl RequestProvider for Model {
             None => Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
         };
         let events = events.into_iter().map(Ok).chain(std::iter::once(terminal));
-        let gate = self.pause_after_first.lock().unwrap().take();
+        let gate = self.pause_after_first.lock().unwrap().take().map(|gate| (gate, self.paused_streams.clone()));
         Box::pin(async move {
             let stream =
                 futures_util::stream::unfold((events, gate, false), |(mut events, gate, yielded)| async move {
                     if yielded {
-                        if let Some(gate) = &gate {
+                        if let Some((gate, paused)) = &gate {
+                            paused.fetch_add(1, Ordering::SeqCst);
                             gate.notified().await;
                         }
                     }
@@ -111,7 +114,7 @@ pub(crate) fn run_fixture_test<T>(
         .into_iter()
         .filter_map(|dir| {
             let path = dir.path().to_owned();
-            dir.close().err().map(|error| format!("{path:?}: {error}"))
+            remove_dir(dir).err().map(|error| format!("{path:?}: {error}"))
         })
         .collect();
     if !errors.is_empty() {
@@ -129,6 +132,27 @@ pub(crate) fn run_fixture_test<T>(
     }
     body.unwrap_or_else(|panic| resume_unwind(panic))
 }
+/// Decisions that wait for their answer: the keys come from the environment of the test process, because the real lookup
+/// starts PowerShell, and the limit of a request only finds a hang.
+pub(super) fn patient(decisions: &harness_providers::decision::DecisionBackend) {
+    decisions.set_key_source(Arc::new(harness_providers::decision::DecisionConfig::process_keys));
+    decisions.set_request_limit(Duration::from_secs(60));
+}
+/// Removes the folder of a test. A child process that was told to end keeps its files open until it is gone, which takes
+/// a while on a busy machine. Anything that holds them longer than that is a leak.
+fn remove_dir(dir: tempfile::TempDir) -> std::io::Result<()> {
+    let path = dir.keep();
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::fs::remove_dir_all(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound && std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => return Ok(()),
+        }
+    }
+}
 pub(super) struct FixtureDir {
     path: PathBuf,
     // Synchronous Store-only tests have no runtime scope and own their directory.
@@ -142,7 +166,7 @@ impl FixtureDir {
 impl Drop for FixtureDir {
     fn drop(&mut self) {
         if let Some(dir) = self.owned.take() {
-            if let Err(error) = dir.close() {
+            if let Err(error) = remove_dir(dir) {
                 if std::thread::panicking() {
                     eprintln!("could not close runtime fixture {:?}: {error}", self.path);
                 } else {
@@ -176,6 +200,7 @@ impl Fixture {
         let store = Store::open(config).unwrap();
         let dispatcher = Dispatcher::new(store.clone()).unwrap();
         let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()).with_clock(clock));
+        patient(&registry.decision);
         let model = Arc::new(Model::default());
         registry.register(ProviderEntry {
             id: "test".into(),
@@ -258,26 +283,87 @@ impl Fixture {
             .unwrap()
             .to_string()
     }
+    /// The last answer, once its turn is over.
     pub(super) async fn finalized(&self, sid: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                // run.finished 是回合的最后一个事件（收尾屏障），等它到齐再返回，避免与后续断言竞争。
-                // run.finished is the last event of a turn (finalization fence); wait for it so later assertions do not race.
-                if let Some(event) = self
-                    .events(sid, "message.finalized")
-                    .iter()
-                    .rev()
-                    .find(|e| e["role"] == "assistant" && e["text"].as_str().is_some())
-                {
-                    if self.events(sid, "run.finished").len() >= self.events(sid, "run.started").len() {
-                        break event.clone();
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        let answered = |event: &Value| event["role"] == "assistant" && event["text"].as_str().is_some();
+        self.until("the answer of a finished turn", || {
+            // run.finished is the last event of a turn. Before it, more events could come between two assertions.
+            let over = self.events(sid, "run.finished").len() >= self.events(sid, "run.started").len();
+            over.then(|| self.events(sid, "message.finalized").into_iter().rfind(answered)).flatten()
         })
         .await
-        .unwrap()
+    }
+    /// Waits until the session has finished `count` turns since it was created.
+    #[track_caller]
+    pub(super) fn runs_finish<'a>(&'a self, sid: &'a str, count: usize) -> impl std::future::Future<Output = ()> + 'a {
+        self.until("the end of a turn", move || self.events(sid, "run.finished").len() >= count)
+    }
+    /// Like the function `until`. A failure also shows the last events of every session.
+    #[track_caller]
+    pub(super) fn until<'a, T: Awaited + 'a>(
+        &'a self,
+        what: &'a str,
+        ready: impl FnMut() -> T + 'a,
+    ) -> impl std::future::Future<Output = T::Value> + 'a {
+        until_or(what, ready, || self.last_events())
+    }
+    fn last_events(&self) -> String {
+        let last = "SELECT group_concat(line, ' <- ') FROM (SELECT type || substr(payload_json, 1, 120) AS line
+            FROM event WHERE stream_id = session.id ORDER BY seq DESC LIMIT 8)";
+        let sessions = self.service.store.read_with(|conn| {
+            let mut query = conn.prepare(&format!("SELECT id, state, ({last}) FROM session"))?;
+            let line = |row: &rusqlite::Row| {
+                let (id, state, events): (String, String, Option<String>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                Ok(format!("\n{id} {state}: {}", events.unwrap_or_default()))
+            };
+            let lines = query.query_map([], line)?.collect::<rusqlite::Result<String>>();
+            Ok(lines?)
+        });
+        sessions.unwrap()
+    }
+}
+/// What a test waits for: a condition, or a value that is there at some point.
+pub(super) trait Awaited {
+    type Value;
+    fn value(self) -> Option<Self::Value>;
+}
+impl Awaited for bool {
+    type Value = ();
+    fn value(self) -> Option<()> {
+        self.then_some(())
+    }
+}
+impl<T> Awaited for Option<T> {
+    type Value = T;
+    fn value(self) -> Option<T> {
+        self
+    }
+}
+/// Waits for something that has to happen. The limit only ends a test that hangs, so it is long, and it counts
+/// real time even where the clock of the runtime stands still.
+#[track_caller]
+pub(super) fn until<'a, T: Awaited + 'a>(
+    what: &'a str,
+    ready: impl FnMut() -> T + 'a,
+) -> impl std::future::Future<Output = T::Value> + 'a {
+    until_or(what, ready, String::new)
+}
+#[track_caller]
+fn until_or<'a, T: Awaited + 'a>(
+    what: &'a str,
+    mut ready: impl FnMut() -> T + 'a,
+    state: impl Fn() -> String + 'a,
+) -> impl std::future::Future<Output = T::Value> + 'a {
+    let caller = std::panic::Location::caller();
+    async move {
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(value) = ready().value() {
+                return value;
+            }
+            assert!(std::time::Instant::now() < limit, "{caller}: still waiting for {what}{}", state());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
 #[test]
@@ -339,13 +425,4 @@ fn fixture_teardown_preserves_the_body_panic_and_deletes_directory() {
 pub(super) fn command(id: &str, mut value: Value) -> Value {
     value["command"] = json!({"id": id, "created_at_ms": auth::now_ms()});
     value
-}
-
-/// Waits for something that has to happen. The limit only ends a test that hangs.
-pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let limit = std::time::Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(std::time::Instant::now() < limit, "still waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }

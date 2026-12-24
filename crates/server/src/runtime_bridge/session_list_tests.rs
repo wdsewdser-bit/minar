@@ -23,7 +23,7 @@ async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
     let sid = created["session_id"].as_str().unwrap();
     let workspace_id = &created["workspace_id"];
     let recent = auth::now_ms() + 60_000;
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "message.part",
@@ -45,7 +45,7 @@ async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
         })
         .unwrap();
     let before = f.service.session_list(json!({})).unwrap();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "job.changed",
@@ -270,13 +270,7 @@ async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&s1, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&s1, 1).await;
     gate.notify_waiters();
 
     // Non-manage device must be rejected with FORBIDDEN (-32002).

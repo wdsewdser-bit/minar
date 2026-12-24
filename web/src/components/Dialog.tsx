@@ -2,7 +2,7 @@ import { type JSX, onCleanup, Show } from "solid-js";
 import { registerModal } from "../lib/modalStack.ts";
 import { Backdrop } from "./Backdrop.tsx";
 
-/** 模态对话框：由顶层处理焦点与 Esc / The active modal owns focus and Escape. */
+/** Esc / The active modal owns focus and Escape. */
 export function Dialog(props: {
   title: string;
   onClose: () => void;

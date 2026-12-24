@@ -42,25 +42,13 @@ async fn run_finished_keeps_the_shell_group_until_session_close() {
         "session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "start a background command"}]
     }))).await.unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "background started");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("run.finished");
+    f.runs_finish(&sid, 1).await;
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     let pid: u32 = std::fs::read_to_string(root.join("background.pid")).unwrap().trim().parse().unwrap();
     assert!(harness_tools::is_process_alive(pid));
 
     f.service.session_delete(&f.admin, command("delete-background-session", json!({"session_id": sid}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while harness_tools::is_process_alive(pid) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("close must stop the recorded process group");
+    f.until("the end of the recorded process group after the close", || !harness_tools::is_process_alive(pid)).await;
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -100,13 +88,7 @@ async fn run_code_daemon_persist_reaches_daemon_manager() {
         "session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "start a persistent daemon"}]
     }))).await.unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "launch finished");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("run.finished");
+    f.runs_finish(&sid, 1).await;
     let state = f
         .events(&sid, "tool.state")
         .into_iter()
@@ -148,11 +130,6 @@ async fn run_code_daemon_persist_reaches_daemon_manager() {
         .await
         .unwrap();
     #[cfg(target_os = "linux")]
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while harness_tools::is_process_alive(delete_pid) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("deletion must not strand a persistent service");
+    f.until("the end of the persistent service after the deletion", || !harness_tools::is_process_alive(delete_pid))
+        .await;
 }

@@ -48,6 +48,7 @@ function DiffView() {
 
 function ContextView() {
   const {
+    cacheState,
     activeSession,
     bootstrap,
     currentWindow,
@@ -58,6 +59,7 @@ function ContextView() {
     currentTarget,
     shortModel,
     state,
+    systemHealth,
     usage,
   } = useApp();
   const handoffPercent = createMemo(() => {
@@ -82,13 +84,13 @@ function ContextView() {
       lastRunUsage={lastRunUsage()}
       isLiveRunUsage={!!liveActiveTurnUsage()}
       sessionUsage={usage.sessionUsage()}
-      cacheState={usage.promptCacheState()}
+      cacheState={cacheState()}
       cacheKeepalive={usage.cacheKeepalive()}
       turnRunning={running()}
       activeModelLabel={modelLabel()}
       handoffUrgePercent={handoffPercent().urge}
       handoffForcePercent={handoffPercent().force}
-      systemHealth={usage.systemHealth()}
+      systemHealth={systemHealth()}
     />
   );
 }

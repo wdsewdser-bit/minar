@@ -7,24 +7,11 @@ import {
   nextUnreadCount,
 } from "../../src/app/awayNotify.ts";
 import { notifyPref, setNotifyPref } from "../../src/lib/prefs.ts";
-import type { DurableEvent } from "../../src/types.ts";
-
-function evt(gseq: number, streamId: string, type: string, data: Record<string, unknown> = {}): DurableEvent {
-  return {
-    event_id: `evt-${gseq}`,
-    stream_id: streamId,
-    seq: String(gseq),
-    gseq: String(gseq),
-    type,
-    event_version: 1,
-    at_ms: 1000 + gseq,
-    data,
-  };
-}
+import { streamEvent } from "../helpers/events.ts";
 
 test("away notification evaluates completed, failed, permission and quota events when hidden", () => {
   const completed = evaluateAwayNotification({
-    event: evt(1, "s1", "run.finished", { status: "succeeded" }),
+    event: streamEvent(1, "s1", "run.finished", { status: "succeeded" }),
     hidden: true,
     notifyEnabled: true,
     permission: "granted",
@@ -40,7 +27,7 @@ test("away notification evaluates completed, failed, permission and quota events
   });
 
   const failed = evaluateAwayNotification({
-    event: evt(2, "s1", "run.finished", { status: "failed", reason: "网络超时" }),
+    event: streamEvent(2, "s1", "run.finished", { status: "failed", reason: "网络超时" }),
     hidden: true,
     notifyEnabled: true,
     permission: "granted",
@@ -51,7 +38,7 @@ test("away notification evaluates completed, failed, permission and quota events
   assert.equal(failed?.body, "回合出错：网络超时");
 
   const permission = evaluateAwayNotification({
-    event: evt(3, "s2", "permission.requested", { permission_id: "p1", action: "bash" }),
+    event: streamEvent(3, "s2", "permission.requested", { permission_id: "p1", action: "bash" }),
     hidden: true,
     notifyEnabled: true,
     permission: "granted",
@@ -63,7 +50,7 @@ test("away notification evaluates completed, failed, permission and quota events
 
   const message = "订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。";
   const quota = evaluateAwayNotification({
-    event: evt(4, "s1", "provider.warning", { code: "QUOTA_HIGH", message }),
+    event: streamEvent(4, "s1", "provider.warning", { code: "QUOTA_HIGH", message }),
     hidden: true,
     notifyEnabled: true,
     permission: "granted",
@@ -73,15 +60,20 @@ test("away notification evaluates completed, failed, permission and quota events
 });
 
 test("cancelled, global and non-terminal events do not notify or increment unread", () => {
-  assert.equal(classifyAwayEvent(evt(1, "s1", "run.finished", { status: "cancelled" })), null);
-  assert.equal(classifyAwayEvent(evt(2, "global", "run.finished", { status: "succeeded" })), null);
-  assert.equal(classifyAwayEvent(evt(3, "s1", "message.started", { role: "assistant" })), null);
-  assert.equal(classifyAwayEvent(evt(4, "s1", "provider.warning", { code: "PROVIDER_RETRYING" })), null);
+  assert.equal(classifyAwayEvent(streamEvent(1, "s1", "run.finished", { status: "cancelled" })), null);
+  assert.equal(
+    classifyAwayEvent(streamEvent(1, "s1", "run.finished", { status: "failed", retry_at_ms: 2 })),
+    null,
+    "the session tries it again without the user",
+  );
+  assert.equal(classifyAwayEvent(streamEvent(2, "global", "run.finished", { status: "succeeded" })), null);
+  assert.equal(classifyAwayEvent(streamEvent(3, "s1", "message.started", { role: "assistant" })), null);
+  assert.equal(classifyAwayEvent(streamEvent(4, "s1", "provider.warning", { code: "PROVIDER_RETRYING" })), null);
 });
 
 test("visible page suppresses unread and notification; disabled or denied suppresses notification only", () => {
   const visible = evaluateAwayNotification({
-    event: evt(1, "s1", "run.finished", { status: "succeeded" }),
+    event: streamEvent(1, "s1", "run.finished", { status: "succeeded" }),
     hidden: false,
     notifyEnabled: true,
     permission: "granted",
@@ -91,7 +83,7 @@ test("visible page suppresses unread and notification; disabled or denied suppre
   assert.equal(visible?.shouldNotify, false);
 
   const switchOff = evaluateAwayNotification({
-    event: evt(2, "s1", "run.finished", { status: "succeeded" }),
+    event: streamEvent(2, "s1", "run.finished", { status: "succeeded" }),
     hidden: true,
     notifyEnabled: false,
     permission: "granted",
@@ -101,7 +93,7 @@ test("visible page suppresses unread and notification; disabled or denied suppre
   assert.equal(switchOff?.shouldNotify, false);
 
   const denied = evaluateAwayNotification({
-    event: evt(3, "s1", "permission.requested", { action: "write_file" }),
+    event: streamEvent(3, "s1", "permission.requested", { action: "write_file" }),
     hidden: true,
     notifyEnabled: true,
     permission: "denied",
@@ -113,7 +105,7 @@ test("visible page suppresses unread and notification; disabled or denied suppre
 
 test("unread count accumulates while hidden, resets on visible, and formats title cleanly", () => {
   const d1 = evaluateAwayNotification({
-    event: evt(1, "s1", "run.finished", { status: "succeeded" }),
+    event: streamEvent(1, "s1", "run.finished", { status: "succeeded" }),
     hidden: true,
     notifyEnabled: false,
     permission: "default",

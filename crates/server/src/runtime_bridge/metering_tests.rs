@@ -41,13 +41,7 @@ async fn metering_every_round_has_usage_and_terminal_run() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < i + 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, i + 1).await;
     }
     f.service.store.read_with(|c| {
         assert_eq!(c.query_row("SELECT count(*) FROM run WHERE session_id=?1 AND state='succeeded' AND ended_at_ms IS NOT NULL",[&sid],|r|r.get::<_,i64>(0))?,3);
@@ -80,13 +74,7 @@ async fn failed_run_persists_partial_usage_without_a_context_sample() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     let (state, source, input, output, partial) = f.service.store.read_with(|c| Ok(c.query_row(
         "SELECT r.state,u.source,u.input_uncached,u.output_total,json_extract(u.native_json,'$.partial') FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1", [&sid],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, bool>(4)?)),
@@ -374,22 +362,13 @@ createInterface({input:process.stdin}).on('line', async line => {
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while cache_status()["reason"] != "awaiting_baseline" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("cold keeper before first model request");
+    f.until("the cold keeper before the first model request", || cache_status()["reason"] == "awaiting_baseline").await;
     clock.advance_ms(60_000);
     std::fs::write(f._dir.path().join("allow-start"), b"").unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while cache_status()["expires_at_ms"] != clock.now_ms() + TTL_MS {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the baseline of the first request, before any assistant text or final usage", || {
+        cache_status()["expires_at_ms"] == clock.now_ms() + TTL_MS
     })
-    .await
-    .expect("first request establishes baseline before assistant or final usage");
+    .await;
     assert!(f.events(&sid, "usage.recorded").is_empty());
     std::fs::write(f._dir.path().join("allow-assistant"), b"").unwrap();
 
@@ -492,11 +471,10 @@ async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
         let p = json!({"call_id":"reused-tool-call-id","usage_request_key":call,"trigger":trigger,"tier":"low","provider":"claude-bridge","model":"haiku","duration_ms":5,"usage":TokenUsage{input_tokens:2,output_tokens:4,cache_write_tokens:12,cache_write_known:true,..Default::default()}});
         // Duplicate delivery and tool/outcome mirrors must not create extra cost rows.
         for _ in 0..2 {
-            append_internal_event(&f.service.dispatcher, &sid, kind, None, p.clone(), None, auth::now_ms()).unwrap();
+            commit_event(&f.service.dispatcher, &sid, kind, None, p.clone(), None, auth::now_ms()).unwrap();
         }
-        append_internal_event(&f.service.dispatcher, &sid, "tool.state", None, p.clone(), None, auth::now_ms())
-            .unwrap();
-        append_internal_event(&f.service.dispatcher, &sid, "prefetch.outcome", None, p, None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &sid, "tool.state", None, p.clone(), None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &sid, "prefetch.outcome", None, p, None, auth::now_ms()).unwrap();
     }
     f.service.store.read_with(|c| {
         let mut q=c.prepare("SELECT purpose,count(*),sum(input_uncached),sum(cache_write_total),cache_write_5m,cache_write_1h FROM usage GROUP BY purpose ORDER BY purpose")?;
@@ -531,7 +509,7 @@ async fn metering_dropped_request_keeps_partial_usage_idempotently() {
         meter.usage = Some(TokenUsage { input_tokens: 19, output_tokens: 8, ..Default::default() });
         // Dropping a cancelled/erroring stream runs the same finalization guard.
     }
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.finished",
@@ -562,7 +540,7 @@ async fn metering_sql_errors_roll_back_event_and_are_logged() {
     let f = Fixture::new();
     let sid = f.create();
     f.service.store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_meter BEFORE INSERT ON run BEGIN SELECT RAISE(ABORT,'meter injected failure'); END;")?;Ok(())}).unwrap();
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "run.started",
@@ -616,8 +594,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
             ..Default::default()
         }
     });
-    append_internal_event(&f.service.dispatcher, &sid, "cache.keepalive", None, ka_payload, None, auth::now_ms())
-        .unwrap();
+    commit_event(&f.service.dispatcher, &sid, "cache.keepalive", None, ka_payload, None, auth::now_ms()).unwrap();
 
     // Step 1: tool call read + usage
     f.model.scripts.lock().unwrap().push_back(vec![
@@ -669,13 +646,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let tool_ev = f
         .events(&sid, "tool.state")
@@ -817,13 +788,7 @@ async fn tool_state_meta_records_edit_success_and_stale_failure() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let events = f.events(&sid, "tool.state");
     let stale_ev = events

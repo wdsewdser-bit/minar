@@ -8,7 +8,6 @@ import type { AutomationRecord } from "../../rpc/wire.ts";
 import { AutomationEditor, type ModelSource } from "./AutomationEditor.tsx";
 import { displayAutomationName } from "./automationName.ts";
 import type { Automations } from "./createAutomations.ts";
-import "./automations.css";
 
 export interface AutomationViewProps extends ModelSource {
   tasks: Automations;

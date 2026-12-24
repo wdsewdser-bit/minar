@@ -1,6 +1,6 @@
 import { Choices } from "../../components/Choices.tsx";
 
-/** 回合运行中才出现：排队 / 插话 / Queue-or-steer switch, only while a run is active. */
+/** Queue-or-steer switch, only while a run is active. */
 export function DeliveryToggle(props: { value: "queue" | "steer"; onChange: (v: "queue" | "steer") => void }) {
   return (
     <Choices

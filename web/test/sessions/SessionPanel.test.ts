@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
+import { partitionSessions } from "../../src/state/selectors.ts";
 import {
   click,
   findAll,
@@ -11,13 +12,18 @@ import {
   textOf,
   type,
 } from "../helpers/mountNodes.ts";
+import { reactiveServer } from "../helpers/viteServer.ts";
 
 const { load, nodes } = await mountServer();
+
 const { createStore } = await load("solid-js/store");
+
 const { SessionPanel } = await load("/src/features/sessions/SessionPanel.tsx");
 
 const DAY = 86_400_000;
+
 const NOW = new Date(2030, 5, 15, 12).getTime();
+
 /** A session that was used today, in the default folder. */
 const session = (session_id: string, fields: object = {}) => ({
   session_id,
@@ -29,6 +35,7 @@ const session = (session_id: string, fields: object = {}) => ({
   lastActivityAtMs: NOW,
   ...fields,
 });
+
 type Session = ReturnType<typeof session>;
 
 /** The sidebar with these active sessions; `set` changes its props as the app would. */
@@ -62,14 +69,18 @@ function openPanel(t: TestContext, active: Session[], props: object = {}) {
 }
 
 const rows = (root: MountedNode) => findAll(root, (node) => node.props["data-session-id"] !== undefined);
+
 const ids = (root: MountedNode) => rows(root).map((row) => row.props["data-session-id"]);
+
 /** The headings and the rows, from top to bottom. */
 const outline = (root: MountedNode) =>
   findAll(root, (node) => node.props.class === "group-label" || node.props["data-session-id"] !== undefined).map(
     (node) => node.props["data-session-id"] ?? `# ${textOf(node)}`,
   );
+
 const choose = (root: MountedNode, group: string, text: string) =>
   findAll(labelled(root, group), (node) => node.props.role === "radio" && textOf(node) === text)[0].props.onClick();
+
 /** Opens the menu of a session and returns what it offers. */
 function menu(root: MountedNode, title: string) {
   click(labelled(root, `会话操作：${title}`));
@@ -172,4 +183,54 @@ test("without a connection the list can be read and searched, but nothing can be
   assert.deepEqual(calls, [["select", "a"]]);
   set({ offline: false });
   assert.equal(create.props.disabled, undefined);
+});
+
+test("live text does not rebuild the list of sessions", async () => {
+  const { load } = await reactiveServer();
+  const solid = (await load("solid-js")) as typeof import("solid-js");
+  const stateMod = (await load("/src/state/store.ts")) as typeof import("../../src/state/store.ts");
+  solid.createRoot((dispose) => {
+    try {
+      const { state, dispatch } = stateMod.createAppStore();
+      // Populate 120 sessions to simulate real sidebar workload.
+      const items = Array.from({ length: 120 }, (_, i) => ({
+        session_id: `s-${i}`,
+        title: `Session ${i}`,
+        last_activity_at_ms: 1_700_000_000_000 + i * 1000,
+        archived: false,
+      }));
+      dispatch({ type: "session.directory_synced", items });
+      dispatch({ type: "session.select", sessionId: "s-0" });
+
+      let sidebarComputes = 0;
+      const sidebarParts = solid.createMemo(() => {
+        sidebarComputes++;
+        return partitionSessions(state().sessions);
+      });
+      assert.equal(sidebarParts().active.length, 120);
+      const before = sidebarComputes;
+
+      let liveComputes = 0;
+      const activeLiveText = solid.createMemo(() => {
+        liveComputes++;
+        return state().sessions["s-0"]?.liveBlocks["m-live"]?.text ?? "";
+      });
+      assert.equal(activeLiveText(), "");
+
+      let text = "";
+      for (let i = 1; i <= 50; i++) {
+        text += `tok${i} `;
+        dispatch({
+          type: "stream.snapshot",
+          block: { session_id: "s-0", message_id: "m-live", rev: String(i), text },
+        });
+      }
+      assert.equal(activeLiveText().includes("tok50"), true);
+      assert.equal(sidebarParts().active.length, 120);
+      assert.equal(sidebarComputes, before, "live output must NOT recompute sidebar session partitions");
+      assert.ok(liveComputes >= 2, "active streaming block memo must react to deltas");
+    } finally {
+      dispose();
+    }
+  });
 });

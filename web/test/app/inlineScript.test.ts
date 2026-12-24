@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 
-// 服务端 CSP 为 script-src 'self'，首页不得有内联脚本 / Server CSP is script-src 'self': no inline scripts in index.html.
+// Server CSP is script-src 'self': no inline scripts in index.html.
 test("index.html has no inline script and loads theme-init.js", () => {
   const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8");
   const tags = html.match(/<script\b[^>]*>/g) ?? [];

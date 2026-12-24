@@ -32,7 +32,7 @@ function start(session: object | null = {}, unavailable: string[] = []) {
           answer = resolve;
         });
       },
-      setUsageRefreshPending: () => log.push("usage"),
+      readUsageSoon: () => log.push("usage"),
       setActionFeedback: (message: string) => log.push(message),
     }),
   );

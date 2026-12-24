@@ -78,7 +78,7 @@ impl Default for AgyBridgeConfig {
             usage_timeout: Duration::from_secs(20),
             // 每次探测约 200 MB；保活只认 5 分钟内的样本，留出刷新时间 / A probe takes about 200 MB; cache keepalive trusts samples of up to 5 minutes, so leave time to refresh.
             usage_cache_ttl: Duration::from_secs(180),
-            startup_timeout: Duration::from_secs(20),
+            startup_timeout: crate::process_job::START_LIMIT,
             idle_timeout: Duration::from_secs(30 * 60),
             turn_timeout: Duration::from_secs(30 * 60),
             agy_bin: None,

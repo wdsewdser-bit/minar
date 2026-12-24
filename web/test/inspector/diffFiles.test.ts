@@ -2,27 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { extractDiffFilesFromEvents } from "../../src/features/inspector/diffFiles.ts";
 import type { DurableEvent } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 
 let seq = 0;
-const event = (type: string, data: Record<string, unknown>): DurableEvent => {
-  seq++;
-  return {
-    event_id: `e${seq}`,
-    stream_id: "s1",
-    seq: String(seq),
-    gseq: String(seq),
-    type,
-    event_version: 1,
-    at_ms: seq,
-    data,
-  } as DurableEvent;
-};
+const nextEvent = (type: string, data: Record<string, unknown>) => event(++seq, type, data);
 
 const hash = (digit: string) => digit.repeat(64);
 
 /** The applied event written by describe_applied_change in crates/store/src/file_changes.rs. */
 const applied = (id: string, path: string, add: number, del: number, extra: Record<string, unknown> = {}) =>
-  event("file.change", {
+  nextEvent("file.change", {
     change_id: id,
     workspace_id: "w1",
     path_key: path.toLowerCase(),
@@ -39,7 +28,7 @@ const applied = (id: string, path: string, add: number, del: number, extra: Reco
 /** What servers before 1.0 stored: no spelling, no counts. */
 const appliedBefore10 = (id: string, path: string, extra: Record<string, unknown> = {}) => {
   const { path: _, lines_added: __, lines_removed: ___, ...data } = applied(id, path, 0, 0, extra).data;
-  return event("file.change", data);
+  return nextEvent("file.change", data);
 };
 
 /** FileMutationResult in crates/tools/src/gateway.rs. */
@@ -55,7 +44,7 @@ const mutation = (id: string, path: string, diff: string, operation = "replace")
 });
 
 const finished = (name: string, output: unknown) =>
-  event("tool.state", {
+  nextEvent("tool.state", {
     call_id: `call-${seq}`,
     state: "completed",
     name,
@@ -71,7 +60,7 @@ const summary = (events: DurableEvent[]) =>
   extractDiffFilesFromEvents(events).map((file) => [file.path, file.add, file.del, file.status]);
 
 test("a direct edit shows its counts at once and its lines when the tool finishes", () => {
-  const events = [event("file.change", { change_id: "c1", path_key: "src/app.tsx", phase: "prepared" })];
+  const events = [nextEvent("file.change", { change_id: "c1", path_key: "src/app.tsx", phase: "prepared" })];
   assert.deepEqual(summary(events), []);
 
   events.push(applied("c1", "src/App.tsx", 2, 1));
@@ -122,20 +111,20 @@ test("a change is counted once, whether its event, its tool result or both are p
 });
 
 test("a large change keeps its real counts when the tool result was cut or not replayed", () => {
-  const cut = event("tool.state", {
+  const cut = nextEvent("tool.state", {
     state: "completed",
     name: "write",
     output: JSON.stringify(mutation("c1", "big.txt", "x")).slice(0, 80),
     output_truncated: true,
   });
-  const deferred = event("tool.state", { state: "completed", name: "write", replay_content_deferred: true });
+  const deferred = nextEvent("tool.state", { state: "completed", name: "write", replay_content_deferred: true });
   assert.deepEqual(summary([applied("c1", "big.txt", 5000, 0, { before_blake3: null }), cut, deferred]), [
     ["big.txt", 5000, 0, "added"],
   ]);
 });
 
 test("a failed run_code still lists the files it had written", () => {
-  const failed = event("tool.state", { state: "failed", name: "run_code", error: "EXEC_ERROR: boom" });
+  const failed = nextEvent("tool.state", { state: "failed", name: "run_code", error: "EXEC_ERROR: boom" });
   assert.deepEqual(summary([applied("c1", "a.ts", 3, 0), failed]), [["a.ts", 3, 0, "modified"]]);
 });
 
@@ -156,7 +145,7 @@ test("changes stored before 1.0 get spelling and counts from the tool result", (
     [["src/App.tsx", 4, 2, "modified"]],
   );
   // A compact replay from such a server has empty payloads.
-  assert.deepEqual(summary([event("file.change", {})]), []);
+  assert.deepEqual(summary([nextEvent("file.change", {})]), []);
 });
 
 test("the status follows the whole history of a file", () => {
@@ -192,9 +181,9 @@ test("edited lines that look like file headers are counted and shown", () => {
 });
 
 test("the list on screen is kept across unrelated events and extended by new changes", () => {
-  const log = [applied("c1", "a.ts", 1, 0), event("tool.state", { name: "read", state: "completed" })];
+  const log = [applied("c1", "a.ts", 1, 0), nextEvent("tool.state", { name: "read", state: "completed" })];
   const first = extractDiffFilesFromEvents(log);
-  log.push(event("tool.state", { name: "read", state: "completed" }));
+  log.push(nextEvent("tool.state", { name: "read", state: "completed" }));
   assert.ok(extractDiffFilesFromEvents(log) === first, "an event without file changes must not rebuild the list");
   log.push(applied("c2", "b.ts", 2, 0), applied("c3", "a.ts", 0, 1));
   assert.deepEqual(summary(log), [

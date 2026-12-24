@@ -10,8 +10,6 @@ mod conversation;
 mod gateway;
 mod rewind;
 
-// ── W14 r1 回归：重启续接 / 取消归档 / 旧 run 停止（P1/P2） ──
-
 struct AgyScript {
     lines: Vec<String>,
     hold: Duration,
@@ -209,7 +207,7 @@ pub(super) fn user_message(text: &str) -> Message {
 
 /// Raw run_step bypasses the actor, which would otherwise close each run.
 fn finish_raw_run(f: &Fixture, sid: &str, run: &str) {
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "run.finished",

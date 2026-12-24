@@ -2,9 +2,8 @@ import { Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 
 /**
- * 顶栏子代理入口。徽标只数运行中的子代理，没有运行中就不显示数字：
- * 一个数字只表达一种意思，和列表顶部的"运行中"一致 / Top-bar entry; the badge counts running
- * children only and hides at zero so it always matches the list's "running" group.
+ * Top-bar entry; the badge counts running children only and hides at zero so it always matches the list's
+ * "running" group.
  */
 export function SubagentButtons(props: { running: number; total: number; active?: boolean; onOpen: () => void }) {
   const label = () => `子代理：${props.running} 个运行中，共 ${props.total} 个`;

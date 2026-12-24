@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
+import { windowLabel } from "../../src/features/usage/contextUsage.ts";
 import { explainError } from "../../src/lib/errors.ts";
 import { backendNotices } from "../../src/state/selectors.ts";
+import type { DurableEvent } from "../../src/types.ts";
 
 test("shows the automatic handoff grace notice until input, cancellation, or the next run", () => {
   const event = (type: string, data: Record<string, unknown> = {}) =>
@@ -74,4 +76,32 @@ test("a session notice that arrives while the session is open reaches the page",
   const next = getSessionTimelineProjection(log).orphanNotices;
   assert.notEqual(next, shown);
   assert.deepEqual([shown.length, next.length], [1, 2]);
+});
+
+test("the number of the window counts handoffs of this session only and never borrows a reason", () => {
+  const ev = (seq: number, type: string, data: Record<string, unknown> = {}) =>
+    ({ type, seq: String(seq), data }) as DurableEvent;
+  const start = ev(1, "session.created");
+  const handoff = ev(2, "context.activated", { reason: "skeletal_handoff", epoch_id: "a" });
+  const same = ev(3, "context.bridge_handoff", { reason: "force", epoch_id: "a", input_tokens: 498000 });
+  const revert = ev(4, "context.activated", { reason: "revert" });
+  const next = ev(5, "context.activated", { reason: "skeletal_handoff", epoch_id: "b" });
+  const late = ev(6, "context.bridge_handoff", { reason: "requested", epoch_id: "a" });
+  const get = (events: DurableEvent[]) => windowLabel(getSessionTimelineProjection(events).window);
+  assert.equal(get([start]), "第 1 窗");
+  assert.match(get([handoff, same]), /至少第 2 窗/);
+  assert.match(get([start, handoff, same, revert]), /第 2 窗.*自动换窗.*498k/);
+  assert.match(get([start, handoff, same, revert, next, late]), /第 3 窗.*未记录/);
+  assert.match(
+    get([
+      start,
+      handoff,
+      same,
+      revert,
+      next,
+      late,
+      ev(7, "context.bridge_handoff", { reason: "requested", epoch_id: "b" }),
+    ]),
+    /第 3 窗.*主动换窗/,
+  );
 });

@@ -80,7 +80,7 @@ fn store_events(dispatcher: &Dispatcher, sid: &str, run: &str, outcome: &harness
         if let harness_types::events::EphemeralNotification::ServerWarning { code, message } = warning {
             if code == "TURN_PERSIST_SKIPPED" {
                 let payload = json!({"code":code,"message":message});
-                append_observed_event(dispatcher, sid, "provider.warning", Some(run), payload, None, auth::now_ms());
+                observe_event(dispatcher, sid, "provider.warning", Some(run), payload, None, auth::now_ms());
             }
         }
     }
@@ -170,7 +170,7 @@ fn store_answer(
         let payload = json!({"message_id": message_id, "role": "assistant", "text": text,
             "complete": false, "finish": "error", "error": "FINALIZATION_FAILED"});
         let kind = "message.finalized";
-        if let Err(error) = append_internal_event(dispatcher, sid, kind, Some(run), payload, None, auth::now_ms()) {
+        if let Err(error) = commit_event(dispatcher, sid, kind, Some(run), payload, None, auth::now_ms()) {
             eprintln!("failed to persist finalization failure: {error}");
         }
     }

@@ -3,7 +3,7 @@ import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { errorText } from "../../lib/errors.ts";
 
-/** 注销当前设备：在「设置 › 设备与配对」里 / Sign this device out; lives under Settings › Devices. */
+/** Sign this device out; lives under Settings › Devices. */
 export function LogoutButton(props: { ready: boolean; unsaved: boolean; onLogout: () => Promise<void> | void }) {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");

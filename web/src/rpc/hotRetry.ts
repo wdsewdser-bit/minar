@@ -1,4 +1,4 @@
-/** 热部署排空期间的自动退避重试 / Backoff retry while a hot deploy drains ingress. */
+/** Backoff retry while a hot deploy drains ingress. */
 export const HOT_RETRY_MAX_MS = 180_000;
 export const HOT_DRAINING_CODE = "HOT_DEPLOY_DRAINING";
 export const DRAINING_NOTICE = "服务更新中，稍后自动重试";
@@ -10,7 +10,7 @@ export class HotDrainingError extends Error {
     this.name = "HotDrainingError";
   }
 }
-/** 503 或正文带 HOT_DEPLOY_DRAINING 即视为排空 / A 503, or a body naming HOT_DEPLOY_DRAINING, means draining. */
+/** A 503, or a body naming HOT_DEPLOY_DRAINING, means draining. */
 export function isDrainingStatus(status: number, body: string): boolean {
   return status === 503 || body.includes(HOT_DRAINING_CODE);
 }
@@ -33,7 +33,7 @@ export interface DrainRetryOptions {
   cancelled?: () => boolean;
 }
 
-/** 只重试“排空”类错误，总等待不超过 maxMs；其它错误原样抛出 / Retries only draining errors within maxMs. */
+/** Tries again only while the server drains, for at most maxMs in all; other errors are thrown as they are. */
 export async function retryWhileDraining<T>(
   run: () => Promise<T>,
   isDraining: (err: unknown) => boolean = isDrainingError,

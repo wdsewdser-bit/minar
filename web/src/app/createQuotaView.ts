@@ -1,6 +1,7 @@
 import { createMemo } from "solid-js";
 import { getSessionTimelineProjection } from "../features/timeline/projection.ts";
 import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
+import type { PromptCacheState } from "../features/usage/promptCache.ts";
 import { latestChatGptFast, selectExpiringQuotaWindow } from "../features/usage/quota.ts";
 import type { AppState, DurableEvent, SessionView, TierBindingTarget, TurnUsageSummary } from "../types.ts";
 
@@ -14,6 +15,7 @@ export function createQuotaView(deps: {
   activeEvents: () => DurableEvent[];
   currentTarget: () => TierBindingTarget;
   usage: ReturnType<typeof createUsagePolling>;
+  cacheState: () => PromptCacheState;
 }) {
   const { state, running, activeSession, activeEvents, currentTarget, usage } = deps;
   const completedRunUsage = createMemo(() => {
@@ -30,7 +32,7 @@ export function createQuotaView(deps: {
     order: QUOTA_ORDER,
     chatGptFast: latestChatGptFast(activeEvents()),
     buckets: state().quotaBuckets,
-    cacheState: usage.promptCacheState(),
+    cacheState: deps.cacheState(),
     cacheKeepalive: usage.cacheKeepalive(),
     cacheEvents: activeEvents(),
     turnRunning: running(),

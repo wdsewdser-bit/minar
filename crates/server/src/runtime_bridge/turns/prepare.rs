@@ -379,6 +379,6 @@ impl Preparation {
     }
 
     fn note(&self, kind: &str, payload: Value) {
-        append_observed_event(&self.service.dispatcher, &self.sid, kind, None, payload, None, auth::now_ms());
+        observe_event(&self.service.dispatcher, &self.sid, kind, None, payload, None, auth::now_ms());
     }
 }

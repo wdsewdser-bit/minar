@@ -35,7 +35,7 @@ impl SessionToolRunner {
         mcp.set_is_subagent(child_id, true);
         let activity = mcp.tool_activity(child_id);
         let (started, now) = (dispatch.started_event(), auth::now_ms());
-        append_observed_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
+        observe_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
         if let Some(bg) = dispatch.background.as_deref_mut() {
             let receipt = self.makefun_receipt(dispatch.route.context);
             bg.admit(&dispatch.terminal.child_name, &plan.request.task_summary, receipt);
@@ -199,7 +199,7 @@ impl SessionToolRunner {
             "finish": "stop",
             "complete": true,
         });
-        let _ = append_internal_event(&self.dispatcher, child_id, "message.finalized", None, task, None, now);
+        let _ = commit_event(&self.dispatcher, child_id, "message.finalized", None, task, None, now);
         let run = json!({
             "run_id": run_id,
             "input_ids": [],
@@ -211,7 +211,7 @@ impl SessionToolRunner {
             "budget_ref": harness_types::BlobRef::from_bytes(b"{}", "application/json"),
             "authorization_ref": "local",
         });
-        let _ = append_internal_event(&self.dispatcher, child_id, "run.started", Some(run_id), run, None, now);
+        let _ = commit_event(&self.dispatcher, child_id, "run.started", Some(run_id), run, None, now);
     }
 
     fn record_agy_end(
@@ -226,7 +226,7 @@ impl SessionToolRunner {
         let now = auth::now_ms();
         let complete = output.is_ok() && !timed_out;
         let record = |kind: &str, payload: Value| {
-            let _ = append_internal_event(&self.dispatcher, child_id, kind, Some(run_id), payload, None, now);
+            let _ = commit_event(&self.dispatcher, child_id, kind, Some(run_id), payload, None, now);
         };
         let text = output.as_deref().unwrap_or(streamed);
         if !text.trim().is_empty() {
@@ -280,7 +280,7 @@ impl SessionToolRunner {
             "succeeded"
         };
         let end = json!({"run_id": run_id, "status": status, "reason": reason, "pending_input_ids": []});
-        let _ = persistence::append_finished_event(&self.dispatcher, child_id, run_id, end, now);
+        let _ = persistence::commit_run_finished(&self.dispatcher, child_id, run_id, end, now);
     }
 
     /// Talks to the CLI until the child has its report. An input that arrives meanwhile starts another turn.

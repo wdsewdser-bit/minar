@@ -23,7 +23,7 @@ export function AutomationSection(props: {
   onRecheckProvider: (id: string) => Promise<void>;
 }) {
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <Show when={props.automations}>
         {(tasks) => (
           <AutomationsCard
@@ -37,7 +37,7 @@ export function AutomationSection(props: {
         )}
       </Show>
       <Show when={props.quota.available()}>
-        <section class="sv2-card sv2-card-embed">
+        <section class="settings-card settings-card-embed">
           <QuotaAutomationCard state={props.quota} saving={props.saving} />
         </section>
       </Show>

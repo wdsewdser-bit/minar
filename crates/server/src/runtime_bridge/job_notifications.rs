@@ -10,7 +10,7 @@ use harness_types::{
 };
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicI64, AtomicU32};
 use tokio::sync::mpsc;
 
 mod accept;
@@ -126,6 +126,8 @@ struct Drain {
     /// A delayed re-wake for a skipped resume cue is pending (at most one per session).
     retry_armed: Arc<AtomicBool>,
     retry_attempt: AtomicU32,
+    /// The end of the pause after a failed wake for which a timer runs, else 0.
+    pause_timer: Arc<AtomicI64>,
 }
 
 pub(super) fn backoff(attempt: u32, base_ms: u64, cap_ms: u64) -> Duration {

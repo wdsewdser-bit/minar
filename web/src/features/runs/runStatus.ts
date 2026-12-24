@@ -32,9 +32,9 @@ export function waitingSinceMs(
 }
 
 export interface RunActivity {
-  /** 当前在做什么 / What the run is doing now. */
+  /** What the run is doing now. */
   activity: string;
-  /** 本回合最近一条输出的时间，不含后台记账 / at_ms of the newest output in this run, bookkeeping excluded. */
+  /** at_ms of the newest output in this run, bookkeeping excluded. */
   lastOutputAtMs: number | null;
 }
 
@@ -43,9 +43,8 @@ const isChildTool = (d: Record<string, unknown>) =>
   (typeof d.subagent_call_id === "string" && !!d.subagent_call_id);
 
 /**
- * 按 run.started 之后的事件推断回合当前动作。tool.state、job.changed 常不带 run_id，
- * 所以按 seq 截取而不是按 run_id 过滤 / Infer the run's current activity from events after
- * its run.started; tool and job events often lack run_id, so slice by seq.
+ * Infer the run's current activity from events after its run.started; tool and job events often lack run_id,
+ * so slice by seq.
  */
 interface RunActivityState {
   started: boolean;
@@ -67,7 +66,7 @@ const beforeStart = (): RunActivityState => ({
 
 const runActivityCaches = new Map<string, FoldCache<RunActivityState>>();
 
-/** 后台记账事件，不算回合输出 / Bookkeeping that keeps arriving while a run only waits; not run output. */
+/** Bookkeeping that keeps arriving while a run only waits; not run output. */
 const BOOKKEEPING_EVENTS = new Set(["cache.keepalive", "usage.recorded", "context.usage"]);
 
 function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
@@ -136,7 +135,7 @@ export interface LiveThinkingProgress {
   lastLiveAtMs: number | null;
 }
 
-/** 提取实时流中的思考 token 估算与最新活跃时间戳 / Extract live thinking token estimate and heartbeat time. */
+/** Extract live thinking token estimate and heartbeat time. */
 export function liveThinkingProgress(
   liveBlocks: readonly { thinking_tokens?: number; updated_at_ms?: number }[],
 ): LiveThinkingProgress {
@@ -153,7 +152,7 @@ export function liveThinkingProgress(
   return { thinkingTokens, lastLiveAtMs };
 }
 
-/** 格式化状态栏中的实时思考 token 提示 / Format live thinking token hint for the status bar. */
+/** Format live thinking token hint for the status bar. */
 export function formatThinkingTokensHint(
   activity: string | undefined,
   thinkingTokens: number | null | undefined,
@@ -162,7 +161,7 @@ export function formatThinkingTokensHint(
   return ` · 约 ${thinkingTokens.toLocaleString("en-US")} tokens`;
 }
 
-/** 主会话空闲但子代理还在跑 / Idle main session with background children. */
+/** Idle main session with background children. */
 export function idleBackgroundNote(running: boolean, runningSubagents: number): string | null {
   return !running && runningSubagents > 0 ? `空闲 · ${runningSubagents} 个子代理在后台运行` : null;
 }

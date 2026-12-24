@@ -6,6 +6,7 @@ import { reactiveServer } from "../helpers/viteServer.ts";
 const { load } = await reactiveServer();
 const { createRoot, createSignal } = await load("solid-js");
 const { createAppStore } = await load("/src/state/store.ts");
+const { createPromptCache } = await load("/src/features/usage/createPromptCache.ts");
 const { createUsagePolling } = await load("/src/features/usage/createUsagePolling.ts");
 
 const NOW = Date.UTC(2030, 0, 1);
@@ -37,11 +38,7 @@ function start(t: TestContext, model: object = { default_cache_ttl_secs: 3600 })
       currentTarget: () => TARGET,
     };
     const usage = createUsagePolling(deps);
-    const cache = {
-      state: usage.promptCacheState,
-      noteStreamActivity: usage.noteStreamActivity,
-      forget: usage.purgeUsageCaches,
-    };
+    const cache = createPromptCache({ ...deps, usage });
     return {
       cache,
       setRunning,
@@ -56,45 +53,45 @@ function start(t: TestContext, model: object = { default_cache_ttl_secs: 3600 })
 
 test("without any activity the state of the cache is unknown", (t) => {
   const { cache } = start(t);
-  assert.equal(cache.state().status, "unknown");
-  assert.equal(cache.state().remainingMs, null);
+  assert.equal(cache.cacheState().status, "unknown");
+  assert.equal(cache.cacheState().remainingMs, null);
 });
 
 test("what the server says is left is counted down until the next answer", async (t) => {
   const { cache, read, wait } = start(t);
   await read({ cache_ttl_remaining_ms: 90_000 });
-  assert.deepEqual([cache.state().status, cache.state().remainingMs], ["warm", 90_000]);
+  assert.deepEqual([cache.cacheState().status, cache.cacheState().remainingMs], ["warm", 90_000]);
   wait(60);
-  assert.equal(cache.state().remainingMs, 30_000);
+  assert.equal(cache.cacheState().remainingMs, 30_000);
   wait(60);
-  assert.deepEqual([cache.state().status, cache.state().remainingMs], ["expired", 0]);
+  assert.deepEqual([cache.cacheState().status, cache.cacheState().remainingMs], ["expired", 0]);
 });
 
 test("the last request and the TTL of the model give the time when the server sends none", async (t) => {
   const { cache, read, wait } = start(t);
   await read({ context_usage: { context_tokens: 1, source: "reported_canonical", observed_at_ms: NOW - 600_000 } });
-  assert.equal(cache.state().remainingMs, 3_000_000);
+  assert.equal(cache.cacheState().remainingMs, 3_000_000);
   wait(60);
-  assert.equal(cache.state().remainingMs, 2_940_000);
+  assert.equal(cache.cacheState().remainingMs, 2_940_000);
 });
 
 test("a model without a TTL of its own keeps the cache for five minutes", async (t) => {
   const { cache, read } = start(t, { default_cache_ttl_secs: 0 });
   await read({ context_usage: { context_tokens: 1, source: "reported_canonical", observed_at_ms: NOW } });
-  assert.equal(cache.state().remainingMs, 300_000);
+  assert.equal(cache.cacheState().remainingMs, 300_000);
 });
 
 test("text that still arrives keeps the cache of a running turn warm", (t) => {
   const { cache, setRunning, wait } = start(t);
   setRunning(true);
-  assert.deepEqual([cache.state().status, cache.state().remainingMs], ["active_turn", null]);
+  assert.deepEqual([cache.cacheState().status, cache.cacheState().remainingMs], ["active_turn", null]);
   cache.noteStreamActivity("s-one");
   wait(1);
-  assert.equal(cache.state().remainingMs, 3_599_000);
+  assert.equal(cache.cacheState().remainingMs, 3_599_000);
   cache.noteStreamActivity("s-one");
   wait(1);
-  assert.equal(cache.state().remainingMs, 3_599_000);
+  assert.equal(cache.cacheState().remainingMs, 3_599_000);
   cache.noteStreamActivity("s-two");
-  cache.forget("s-one");
-  assert.equal(cache.state().remainingMs, null);
+  cache.forgetSession("s-one");
+  assert.equal(cache.cacheState().remainingMs, null);
 });

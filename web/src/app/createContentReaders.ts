@@ -38,7 +38,7 @@ export function createContentReaders({
     return request;
   };
 
-  // 子会话的事件不在主状态里，点开工具时把完整内容合回子会话视图 / Child events live in childView, so merge loaded tool content there.
+  // Child events live in childView, so merge loaded tool content there.
   const loadChildToolContent = (sessionId: string, seq: string): Promise<void> => {
     const key = JSON.stringify(["child", sessionId, seq]);
     const existing = toolReads.get(key);

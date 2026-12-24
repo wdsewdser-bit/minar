@@ -3,9 +3,8 @@ import { Icon } from "../../components/Icon.tsx";
 import { formatBytes } from "../../lib/format/bytes.ts";
 import { DRAINING_NOTICE } from "../../rpc/hotRetry.ts";
 import type { AttachmentDraft } from "./attachments.ts";
-import "./attachments.css";
 
-/** 附件入口：按钮（放在输入栏左下）与草稿卡（放在输入框上方）分开渲染 / Button and draft cards render separately. */
+/** The attachment button (bottom left of the composer) and the drafts (above the field) are rendered apart. */
 export function AttachmentPicker(props: {
   items: AttachmentDraft[];
   onFiles: (f: File[]) => void;

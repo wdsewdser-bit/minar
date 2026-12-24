@@ -1,4 +1,5 @@
-import type { DurableEvent, ProviderStatus, SessionDirectoryItem } from "../../src/types.ts";
+import type { ProviderStatus } from "../../src/rpc/wire.ts";
+import type { DurableEvent, SessionDirectoryItem } from "../../src/types.ts";
 
 /** Every method has its own parameters. */
 type Params = Record<string, any>;

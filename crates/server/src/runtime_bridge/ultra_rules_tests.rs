@@ -29,13 +29,7 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while f.events(sid, "run.finished").len() < n {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            f.runs_finish(sid, n).await;
             f.model.requests.lock().unwrap().last().unwrap().clone()
         }
     };

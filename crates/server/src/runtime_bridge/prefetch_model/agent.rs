@@ -115,7 +115,7 @@ impl ProviderPrefetchModel {
         };
         let child = format!("{}/{}", prompt.target.provider_id, prompt.target.model_id);
         let estimate = harness_providers::prefetch_cost::estimate(&config.prefetch_prices, &main, &child, probability);
-        append_observed_event(
+        observe_event(
             &self.registry.dispatcher,
             &self.session_id,
             "prefetch.cost_estimate",
@@ -157,7 +157,7 @@ impl ProviderPrefetchModel {
             .await;
         if let Some(progress) = &mut progress {
             let input_id = self.timings().input_id.clone();
-            append_observed_event(
+            observe_event(
                 &self.registry.dispatcher,
                 &self.session_id,
                 "prefetch.child_link",

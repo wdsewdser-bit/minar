@@ -204,8 +204,7 @@ impl Watch<'_> {
             "message_key": error, "retryable": false, "terminal": true,
         });
         let now = auth::now_ms();
-        let _ =
-            append_internal_event(&self.host.dispatcher, child_id, "error.recorded", Some(run_id), payload, None, now);
+        let _ = commit_event(&self.host.dispatcher, child_id, "error.recorded", Some(run_id), payload, None, now);
     }
 
     /// The next message of a lead. None ends its work: every member has reported, or the lead has to stop.

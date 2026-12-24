@@ -59,7 +59,7 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     let traceback = "Traceback (most recent call last):\n  File \"C:\\work\\demo\\src\\jobs\\worker.py\", line 252, in dispatch\n    raise RuntimeError('quota exceeded')\nRuntimeError: quota exceeded: total=12 limit=2";
     // Session A gseq 1210: approved execution persists as bash/completed,
     // with failure status and stderr nested inside the output JSON (not state=failed).
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",
@@ -70,7 +70,7 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     );
     // Also cover API-provider compact tool surfaces which wrap the same result in run_code.
     for (state, output) in [("running", "".to_string()), ("completed", json!({"results":[{"name":"bash","output":{"stdout":"","stderr":traceback,"status":"failed","exit_code":1}}]}).to_string())] {
-        append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
+        observe_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
     }
     let prefetch_context::PrefetchInputs { hot_files: files, recent_turns: turns, tool_outputs: outputs, .. } =
         collect_prefetch_context(&f.service.store, &sid, &root, &[], false, recent_turns);
@@ -390,7 +390,7 @@ async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {
         assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let traceback = "Traceback (most recent call last):\n  File \"/srv/app/web/jobs/worker.py\", line 252, in run\nRuntimeError: quota exceeded";
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",
@@ -509,7 +509,7 @@ async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",

@@ -44,7 +44,7 @@ export function popoverInteractions(options: {
   close: (restoreFocus: boolean) => void;
   contains: (target: EventTarget | null) => boolean;
   isInPanel: (target: EventTarget | null) => boolean;
-  /** 这次滚动或缩放会不会让触发按钮挪位置 / Whether this scroll or resize moves the trigger. */
+  /** Whether this scroll or resize moves the trigger. */
   movesTrigger: (target: EventTarget | null) => boolean;
   reposition: () => void;
   explicitDismissal: () => boolean;
@@ -70,7 +70,7 @@ export function popoverInteractions(options: {
   };
 }
 
-/** 方向键在菜单和列表里能走到的项 / Item roles the arrow keys move between in menus and listboxes. */
+/** Item roles the arrow keys move between in menus and listboxes. */
 export const MENU_NAV_ROLES = ["menuitem", "menuitemradio", "menuitemcheckbox", "option"] as const;
 
 export const MENU_NAV_SELECTOR = MENU_NAV_ROLES.map((role) => "[role=" + role + "]:not([disabled])").join(",");

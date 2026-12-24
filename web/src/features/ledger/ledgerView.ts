@@ -1,10 +1,10 @@
-/** 账本给人看的整理：按任务归并、决定与标记不藏、长文分段 / Reader-facing ledger model: grouped by task, long text segmented. */
+/** Reader-facing ledger model: grouped by task, long text segmented. */
 
 import type { ChildNote, LedgerNote } from "../../types.ts";
 import { groupLedger, type LedgerUpdate } from "./ledgerGroups.ts";
 
 export interface LedgerItem extends ChildNote {
-  /** 主会话笔记才有，用来钉住 / Only main-session notes can be pinned. */
+  /** Only main-session notes can be pinned. */
   noteId?: string;
   evidenceSeq?: string;
   source?: string;
@@ -19,26 +19,26 @@ export interface LedgerCard {
   title: string;
   status: string;
   latest: LedgerRecord;
-  /** 该任务最新一条非空的长期硬性约束（去重后每张卡只展示一次） / Latest non-empty standing requirements, shown once per task. */
+  /** The newest non-empty standing requirements of a task, shown once per card. */
   standing?: string;
-  /** 该任务最新一条非空的跨换窗工作习惯 / Latest non-empty work_style notes, shown once per task. */
+  /** Latest non-empty work_style notes, shown once per task. */
   workStyle?: string;
-  /** 旧记录，最新的在前 / Older records, newest first. */
+  /** Older records, newest first. */
   history: LedgerRecord[];
-  /** 旧记录里的决定：折叠进历史会丢，单独列出 / Decisions from older records stay on the card. */
+  /** Decisions from older records stay on the card. */
   decisions: LedgerRecord[];
-  /** 旧记录里钉住的或证据未验证的 / Pinned or unverified older records. */
+  /** Pinned or unverified older records. */
   flagged: LedgerRecord[];
 }
 
 export interface LedgerModel {
   open: LedgerCard[];
   closed: LedgerCard[];
-  /** 没有任务编号的笔记逐条列出，最新在前 / Notes without a task, one by one, newest first. */
+  /** Notes without a task, one by one, newest first. */
   loose: LedgerRecord[];
 }
 
-/** 主会话笔记没有序号，用到达顺序排新旧 / Main-session notes carry no seq; arrival order stands in. */
+/** Main-session notes carry no seq; arrival order stands in. */
 export function ledgerItems(notes: readonly LedgerNote[]): LedgerItem[] {
   return notes.map((note, index) => ({
     seq: String(index + 1),
@@ -89,14 +89,14 @@ export function buildLedgerModel(items: LedgerItem[]): LedgerModel {
 
 export interface TextBlock {
   kind: "p" | "decision";
-  /** 段首的“架构:”一类小标题（含冒号），渲染时加粗 / Leading "label:" including its colon. */
+  /** Leading "label:" including its colon. */
   label?: string;
   text: string;
 }
 
 const PARAGRAPH_TARGET = 56;
 const SENTENCE_BREAK = /(?<=[。！？；])(?![”’）」』)\]。！？；])|(?<=[.!?])\s+(?=[A-Z一-鿿])/;
-// 时间（06:55）、地址端口（127.0.0.1:8787、localhost:5173）和盘符、网址都不是小标题 / Times, ports, drive letters and URLs are not labels.
+// Times, ports, drive letters and URLs are not labels.
 const LABEL =
   /^(?![\d.]+\s*[:：])([^\s:：，。,;；()（）]{1,12}(?:[(（][^()（）]{0,12}[)）])?\s*[:：])(?![\\/]|(?<=:)\d)\s*/;
 
@@ -108,10 +108,7 @@ function block(kind: TextBlock["kind"], raw: string): TextBlock {
     : { kind, text };
 }
 
-/**
- * 一长条记录按换行、句末标点、决定和小标题切段；只重排空白，不丢任何字 /
- * Split a wall of text at newlines, sentence ends, decisions and labels; only whitespace changes.
- */
+/** Split a wall of text at newlines, sentence ends, decisions and labels; only whitespace changes. */
 export function segmentText(source: string): TextBlock[] {
   const blocks: TextBlock[] = [];
   for (const line of source.split(/\r?\n/)) {
@@ -131,9 +128,9 @@ export function segmentText(source: string): TextBlock[] {
         paragraph = "";
       };
       for (const sentence of sentences) {
-        // 带小标题的句子另起一段 / A labelled sentence opens its own paragraph.
+        // A labelled sentence opens its own paragraph.
         if (LABEL.test(sentence)) flush();
-        // 用 → 串起来的阶段清单逐步换行 / Arrow-chained plans break at each step.
+        // Arrow-chained plans break at each step.
         const steps = sentence.split(/(?=→)/);
         if (steps.length > 2) {
           flush();
@@ -149,7 +146,7 @@ export function segmentText(source: string): TextBlock[] {
   return blocks;
 }
 
-/** 折叠时先显示的段落数，约 limit 个字 / Blocks shown while collapsed, about `limit` characters. */
+/** Blocks shown while collapsed, about `limit` characters. */
 export function previewCount(blocks: readonly TextBlock[], limit: number): number {
   let total = 0;
   for (let i = 0; i < blocks.length; i += 1) {
@@ -159,7 +156,7 @@ export function previewCount(blocks: readonly TextBlock[], limit: number): numbe
   return blocks.length;
 }
 
-/** 历史行与钉住项用的一句话 / One line for history rows and pinned entries. */
+/** One line for history rows and pinned entries. */
 export function recordLine(record: LedgerRecord): string {
   const text = (record.text || record.entry?.next_step || record.content).replace(/\s+/g, " ").trim();
   return text.replace(/^Decision\s*[:：]\s*/i, "决定：");

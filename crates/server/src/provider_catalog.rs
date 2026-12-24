@@ -681,7 +681,7 @@ impl Catalog {
                 } else {
                     format!("{} 登录已失效，请重新登录后再试：{}", p.id, message.chars().take(600).collect::<String>())
                 };
-                crate::runtime_bridge::append_observed_event(
+                crate::runtime_bridge::observe_event(
                     dispatcher,
                     session,
                     "provider.warning",
@@ -717,7 +717,7 @@ impl Catalog {
                 let v = failure.to_string();
                 let _=store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(k,v))?;Ok(())});
             }
-            crate::runtime_bridge::append_observed_event(
+            crate::runtime_bridge::observe_event(
                 dispatcher,
                 session,
                 "provider.warning",

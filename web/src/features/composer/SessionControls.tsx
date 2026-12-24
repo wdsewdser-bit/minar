@@ -31,7 +31,10 @@ export interface SessionControlsProps {
   onConfigure: () => void;
 }
 
-/** 手机“会话设置”弹层里的完整控件：档位、模型与思考、自动基准、权限、运行中发送 / Full session controls for the mobile sheet. */
+/**
+ * All controls of a session in the sheet on the phone: tier, model and thinking, automatic baseline,
+ * permissions, sending while a turn runs.
+ */
 export function SessionControls(props: SessionControlsProps) {
   const tierMode = () => !!props.autoConfig?.auto_tier && props.autoConfig?.auto_tier_mode === "tier";
   const effortMode = () => !!props.autoConfig?.auto_tier && (props.autoConfig?.auto_tier_mode ?? "effort") === "effort";

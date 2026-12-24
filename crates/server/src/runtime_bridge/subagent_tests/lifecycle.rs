@@ -107,13 +107,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert!(cancel_flag.load(Ordering::SeqCst), "cancelling parent turn must cancel child subagent");
 }
 
@@ -193,13 +187,7 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert_eq!(std::fs::read_to_string(ws.join("rc2.txt")).unwrap(), "two");
     assert_eq!(f.events(&sid, "permission.requested").len(), 1);
     assert_eq!(child_permission_requests(), 0);

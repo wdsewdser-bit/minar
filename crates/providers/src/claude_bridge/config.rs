@@ -8,8 +8,6 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
-/// 初始化与自检超时 / Default timeout for initialize + selfcheck RPC.
-pub const DEFAULT_CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 控制 RPC 默认超时 / Default timeout for control RPCs (strip_tail, interrupt, steer, shutdown).
 pub const DEFAULT_CLAUDE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// 单回合流式等待默认超时 / Default turn stream timeout.
@@ -82,7 +80,7 @@ impl Default for ClaudeBridgeConfig {
             claude_config_dir: None,
             enable_thinking_tail_strip: true,
             auto_strip_tail_on_idle: true,
-            init_timeout: DEFAULT_CLAUDE_INIT_TIMEOUT,
+            init_timeout: crate::process_job::START_LIMIT,
             rpc_timeout: DEFAULT_CLAUDE_RPC_TIMEOUT,
             turn_timeout: DEFAULT_CLAUDE_TURN_TIMEOUT,
             shutdown_timeout: DEFAULT_CLAUDE_SHUTDOWN_TIMEOUT,

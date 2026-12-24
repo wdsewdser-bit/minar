@@ -50,7 +50,8 @@ impl Default for RunCodeConfig {
             node_binary: harness_process::node_bin(),
             runner_script: None,
             default_timeout: Duration::from_secs(30),
-            startup_timeout: Duration::from_secs(10),
+            // Node starts in a fraction of a second, but on a machine under full load it can take half a minute.
+            startup_timeout: Duration::from_secs(60),
             cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
             extra_grace_timeout: Duration::from_millis(1500),
         }

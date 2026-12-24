@@ -1,11 +1,5 @@
-//! 运行时与供应商桥接层（W11）/ Runtime & provider bridge for harness-server (W11).
-//!
-//! 负责将 P1a 业务 RPC 连接到 SessionActorHandle、TierRouter、SmartSlicePrefetcher、
-//! ToolGateway、crates/context 笔记/rationale 校验与 RequestProvider，
-//! 并将流式活块与持久事件写入 harness-store 并经 Dispatcher 下发。
-//! Bridges P1a business RPCs to SessionActorHandle, TierRouter, SmartSlicePrefetcher,
-//! ToolGateway, crates/context extractors, and RequestProvider, persisting events and
-//! streaming live/finalized updates via Dispatcher.
+//! The sessions behind the RPC: it connects the business methods to the session actors, the providers, the tools and the
+//! context, stores what a turn does and sends it to the clients through the dispatcher.
 
 #[path = "tool_images.rs"]
 pub(crate) mod tool_images;
@@ -139,11 +133,11 @@ mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
-pub(crate) use persistence::append_internal_event;
-pub(crate) use persistence::append_observed_event;
+pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
 use persistence::lookup_dedupe;
+pub(crate) use persistence::observe_event;
 use persistence::parse_idempotent_command;
 use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;
@@ -536,6 +530,7 @@ impl RuntimeService {
     }
 
     pub async fn shutdown(&self) {
+        self.resume_frozen_commands();
         self.registry.stop_child_keepers();
         let sessions: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
@@ -562,6 +557,9 @@ impl RuntimeService {
     /// Shut down both backend bridges and their child processes when the service ends, bounded by the timeout.
     /// Returns how many sessions of AGY and of Claude it closed.
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
+        // The keeper may be gone in the middle of a switch. A command that waits for its verdict would keep
+        // the process alive for ever.
+        self.resume_frozen_commands();
         if let Some(sidecar) = &self.registry.agy_gateway_sidecar {
             sidecar.shutdown(timeout).await;
         }
@@ -611,6 +609,8 @@ mod chatgpt_tests;
 pub(crate) mod tool_display;
 
 #[cfg(test)]
+mod behavior_gate_tests;
+#[cfg(test)]
 mod claude_channel_tests;
 #[cfg(test)]
 mod claude_rewind_tests;
@@ -618,8 +618,6 @@ mod claude_rewind_tests;
 mod claude_window_tests;
 #[cfg(test)]
 mod context_advice_tests;
-#[cfg(test)]
-mod d4_behavior_gate_tests;
 #[cfg(test)]
 mod decision_settings_tests;
 #[cfg(test)]

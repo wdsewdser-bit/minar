@@ -229,7 +229,7 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
   return { ...t, model_id: model, default_thinking: levels.includes(level) ? level : fallback };
 }
 
-/** 记住的档位在目标模型上可用就沿用，否则保持归一化结果 / Reuse a remembered level when the target offers it. */
+/** Reuse a remembered level when the target offers it. */
 export function restoreThinking(
   t: TierBindingTarget,
   remembered: string | undefined,
@@ -241,7 +241,7 @@ export function restoreThinking(
   return candidate.default_thinking === remembered ? candidate : t;
 }
 
-/** 删除接口的错误码转中文 / Chinese text for provider.delete errors. */
+/** Chinese text for provider.delete errors. */
 export function providerDeleteError(err: unknown): string {
   const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;

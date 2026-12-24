@@ -20,9 +20,9 @@ export interface SessionTimelineProjection {
   runOwners: Map<string, string>;
   firstPartAnchor: Map<string, string>;
   runningAnchorByRun: Map<string, string>;
-  /** 工具调用所属的回合。tool.state 自己不带回合号，取它出现时正在进行的回合 / The run each tool call belongs to; tool.state carries no run id, so it is the run open when it appeared. */
+  /** The run each tool call belongs to; tool.state carries no run id, so it is the run open when it appeared. */
   callRuns: Map<string, string>;
-  /** 已转入后台的工具调用及其作业的最新状态 / Tool calls handed to the background, with their job's latest state. */
+  /** Tool calls handed to the background, with their job's latest state. */
   backgroundCalls: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
@@ -35,14 +35,16 @@ export interface SessionTimelineProjection {
   partTurns: Set<string>;
   partMessageIds: Set<string>;
   partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
-  /** 按回合锚点归属的后端告警，随各自回合展示而非堆在历史最顶部 / Backend notices grouped by turn anchor. */
-  /** 非终态回合告警（展示在 turn-flow 上方，不随工具输出一直挂在底部）/ Non-terminal turn notices shown above turn-flow. */
+  /** Backend notices by the turn they belong to, so they show there and not at the top of the history. */
+  /** Notices of a running turn, shown above its flow, so they do not trail behind the tool output. */
   leadingNoticesByAnchor: Map<string, string[]>;
-  /** 终态回合失败告警（run.finished 失败等，展示在 turn-flow 末尾）/ Terminal turn failure notices shown after turn-flow. */
+  /** Terminal turn failure notices shown after turn-flow. */
   tailNoticesByAnchor: Map<string, string[]>;
-  /** 尚未归属到任何回合的会话级告警 / Session-level notices not tied to any loaded turn. */
+  /** The report of a background result failed in the turn of `anchor`; the session tries it again at this time. */
+  nextTry: { anchor: string; atMs: number } | undefined;
+  /** Session-level notices not tied to any loaded turn. */
   orphanNotices: string[];
-  /** 当前待触发的自动换窗提醒（发送消息或取消后自动消失）/ Active auto-handoff countdown notice. */
+  /** The countdown to an automatic handoff; it goes when a message is sent or the handoff is cancelled. */
   pendingAutoHandoffNotice: string | null;
 }
 
@@ -50,7 +52,7 @@ interface ProjectionAcc extends SessionTimelineProjection {
   inputs: Map<string, string>;
   calls: Map<string, { owner: string; anchor: string }>;
   latestCallById: Map<string, { owner: string; anchor: string }>;
-  /** 有工具被转入后台的回合 / Runs that handed a tool to the background. */
+  /** Runs that handed a tool to the background. */
   backgroundRuns: Set<string>;
   owner: string;
   openRun: string | undefined;
@@ -82,6 +84,7 @@ function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
     partOffsets: new Map(),
     leadingNoticesByAnchor: new Map(),
     tailNoticesByAnchor: new Map(),
+    nextTry: undefined,
     orphanNotices: [],
     pendingAutoHandoffNotice: null,
     inputs: new Map(),
@@ -150,6 +153,9 @@ function stepRunStart(st: ProjectionAcc, d: DurableEvent["data"], runId: string 
   const owner = ids.map((id) => st.inputs.get(id)).find(Boolean) ?? st.owner;
   st.openRun = runId;
   st.continuation = st.textPart = undefined;
+  // The next try takes the place of the one that failed.
+  if (st.nextTry?.anchor === owner) st.tailNoticesByAnchor.delete(owner);
+  st.nextTry = undefined;
   if (!runId || !owner) return;
   st.runOwners.set(runId, owner);
   st.runIdsByUserTurn.set(owner, runId);
@@ -171,6 +177,7 @@ function stepNotice(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
   const known = byAnchor.get(anchor);
   if (!known) byAnchor.set(anchor, [notice]);
   else if (!known.includes(notice)) known.push(notice);
+  if (typeof d.retry_at_ms === "number") st.nextTry = { anchor, atMs: d.retry_at_ms };
 }
 
 function stepBackgroundJob(st: ProjectionAcc, d: DurableEvent["data"]): void {
@@ -323,6 +330,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     partOffsets: st.partOffsets,
     leadingNoticesByAnchor: st.leadingNoticesByAnchor,
     tailNoticesByAnchor: st.tailNoticesByAnchor,
+    nextTry: st.nextTry,
     orphanNotices: st.orphanNotices,
     pendingAutoHandoffNotice: st.pendingAutoHandoffNotice,
   };

@@ -38,7 +38,6 @@ export function AppSidebar() {
             M
           </span>
           <span class="brand-name">Minar</span>
-          <span class="brand-ver mono">Studio v2</span>
           <span
             class={`status-dot status-${state().connection.status}`}
             role="img"

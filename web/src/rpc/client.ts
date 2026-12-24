@@ -54,7 +54,7 @@ export interface RpcClientOptions {
   onRecoveryPaused?: () => void;
   onNotification?: (note: RpcNotification) => void;
   onCapabilityUnsupported?: (method: string, err: RpcError) => void;
-  /** 握手失败后的会话探测；默认请求 /auth/session / Session probe used when the handshake never opens. */
+  /** Asks for the session when the handshake fails; /auth/session by default. */
   authProbe?: () => Promise<AuthProbeResult>;
 }
 
@@ -179,7 +179,6 @@ export class HarnessRpcClient {
 
     return new Promise<InitializeResult>((resolve, reject) => {
       let settled = false;
-      // 握手是否真的打开过：没打开就 close 通常是升级阶段被 401 拒绝
       // Whether the socket ever opened: a close before open is usually an upgrade-stage 401.
       let opened = false;
       const ws = new this.WsImpl(this.url, [RPC_SUBPROTOCOL]);
@@ -286,8 +285,8 @@ export class HarnessRpcClient {
           settled = true;
           reject(new Error(`WebSocket closed before initialize (${ev?.code ?? 1006})`));
         }
-        // 4401 = 设备被撤销 / Token 过期：不重连，并通知界面回到配对态。
-        // 4401 means revoked or expired: never reconnect, and tell the UI to return to pairing.
+        // 4401: the device was revoked or its token expired. Never reconnect, and tell the page to go back to
+        // pairing.
         if (ev?.code === 4401) {
           this.emitSessionRevoked();
         } else if (!this.manualClose && this.feed.replayFailures >= 3) {
@@ -295,8 +294,7 @@ export class HarnessRpcClient {
           this.feed.discardPartialBaseline();
           this.opts.onRecoveryPaused?.();
         } else if (!this.manualClose) {
-          // 浏览器不暴露握手阶段的 HTTP 状态：没打开就失败时探一次 /auth/session
-          // Browsers hide the upgrade status: probe /auth/session when the socket never opened.
+          // Browsers hide the HTTP status of the handshake: ask /auth/session once when the socket never opened.
           if (!opened) {
             this.probeAndMaybeReconnect();
           } else {
@@ -348,8 +346,7 @@ export class HarnessRpcClient {
     });
   }
 
-  /** 握手失败后探测会话：401/403 停重连回配对，网络错误继续退避。
-   *  Probe the session after a failed handshake: 401/403 stops retries, network errors keep backing off. */
+  /** Probe the session after a failed handshake: 401/403 stops retries, network errors keep backing off. */
   private probeAndMaybeReconnect(): void {
     if (this.sessionProbe || this.manualClose) return;
     this.sessionProbe = this.authProbe()

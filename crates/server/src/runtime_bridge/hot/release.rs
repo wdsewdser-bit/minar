@@ -3,6 +3,14 @@
 use super::*;
 
 impl RuntimeService {
+    /// Let the commands that were frozen for a switch go on in this process. Until then nothing can end them.
+    pub(in crate::runtime_bridge) fn resume_frozen_commands(&self) {
+        for (_, _, runner) in self.hot_sessions() {
+            runner.jobs.resume_keeper_bash();
+            runner.release_keeper_programs(false);
+        }
+    }
+
     pub async fn hot_abort(&self, id: u64, deployer: Option<&str>, line: &str) -> Hot<()> {
         let mut errors = Vec::new();
         // Old RPC drivers must not resume against detached browser/daemon state.
@@ -12,17 +20,14 @@ impl RuntimeService {
                 errors.push(format!("restore keeper tools: {e}"));
             }
         }
-        let sessions = self.hot_sessions();
-        for (_, _, runner) in &sessions {
-            runner.jobs.resume_keeper_bash();
-            runner.release_keeper_programs(false);
-        }
+        self.resume_frozen_commands();
         self.registry.agy_mcp().hot_set_admission(true);
         self.registry.hot_release_children();
 
         // Release is the same actor command for native arms and Claude fences.
         // Send it once per actor with the deployer's verdict. Never serialize
         // independent bridge RPC deadlines or wait on an actor to open its gate.
+        let sessions = self.hot_sessions();
         let actors = futures_util::future::join_all(sessions.iter().map(|(sid, handle, _)| async move {
             let verdict = (deployer == Some(sid.as_str())).then(|| line.to_owned());
             // Stay inside the keeper's abort grace even for a wedged mailbox.

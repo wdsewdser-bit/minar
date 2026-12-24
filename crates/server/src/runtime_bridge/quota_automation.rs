@@ -1048,20 +1048,3 @@ impl RuntimeService {
         }
     }
 }
-
-#[cfg(test)]
-#[test]
-fn resume_summary_names_subagents_when_only_they_paused() {
-    let names = vec!["art12".to_owned()];
-    let child_only = resume_summary(false, &names);
-    assert!(
-        child_only.starts_with("子代理 art12")
-            && child_only.contains("本会话自身没有暂停")
-            && child_only.contains("resume"),
-        "{child_only}"
-    );
-    assert!(!child_only.contains("请读账本继续"));
-    let own = resume_summary(true, &names);
-    assert!(own.starts_with(RESUME) && own.contains("以下子代理因额度收尾暂停：art12"));
-    assert_eq!(resume_summary(false, &[]), RESUME);
-}

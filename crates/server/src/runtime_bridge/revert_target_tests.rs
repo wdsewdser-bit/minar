@@ -10,13 +10,7 @@ pub(super) async fn send(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() == count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, count + 1).await;
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn decision_request_and_prefetch_history_exclude_reverted_reply() {
@@ -429,13 +423,7 @@ async fn send_failing(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() == count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, count + 1).await;
 }
 fn user_ids(f: &Fixture, sid: &str) -> Vec<String> {
     f.service
@@ -657,14 +645,14 @@ async fn revert_before_user_message_of_failed_run_after_window_change_succeeds()
 // 配对设备确实没有 exec；仅文件/双回退拒绝不是供应商问题，不能放宽安全边界。
 // Paired phone scopes lack exec; file revert denial is real authorization, not provider health.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r2_file_revert_requires_exec_but_context_revert_does_not() {
+async fn reverting_files_requires_exec_but_reverting_the_context_does_not() {
     let f = Fixture::new();
     let sid = f.create();
     f.service
         .turn_send(
             &f.admin,
             command(
-                "r2-revert-seed",
+                "revert-seed",
                 json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}),
             ),
         )
@@ -695,7 +683,7 @@ async fn r2_file_revert_requires_exec_but_context_revert_does_not() {
             &paired,
             "session.revert",
             command(
-                "r2-context",
+                "context",
                 json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}),
             ),
         )
@@ -704,7 +692,7 @@ async fn r2_file_revert_requires_exec_but_context_revert_does_not() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r2_paired_single_user_device_can_revert_files_and_both() {
+async fn a_paired_device_can_revert_the_files_and_both() {
     let f = Fixture::new();
     let sid = f.create();
     let now = auth::now_ms();

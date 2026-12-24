@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import {
   changedDecisionLabels,
   createDecisionWarmer,
@@ -8,6 +8,7 @@ import {
   decisionPatch,
   prefetchAutoOffNotice,
 } from "../../src/features/settings/cards/decision.ts";
+import { saveWithSecret } from "../../src/features/settings/settingsSave.ts";
 import type { DecisionSettings } from "../../src/rpc/wire.ts";
 
 const base: DecisionSettings = {
@@ -23,6 +24,7 @@ const base: DecisionSettings = {
   configured: false,
   reason: "未配置 key",
 };
+
 test("early stop is opt-in and independent of prefetch; unavailable API warns", () => {
   assert.equal(decisionPatch(base).early_stop, false);
   assert.equal(decisionPatch(base).early_stop_threshold, 0.9);
@@ -31,7 +33,9 @@ test("early stop is opt-in and independent of prefetch; unavailable API warns", 
   assert.equal(decisionPatch({ ...base, early_stop: true }).early_stop, true);
   assert.match(decisionNotice({ ...base, early_stop: true })!, /未配置/);
 });
+
 test("default low backend never warns about an optional missing key", () => assert.equal(decisionNotice(base), null));
+
 test("selected decision backend reports missing, invalid and successful key states", () => {
   assert.match(decisionNotice({ ...base, prefetch_backend: "gemini" })!, /未配置/);
   assert.match(
@@ -41,6 +45,7 @@ test("selected decision backend reports missing, invalid and successful key stat
   assert.equal(decisionNotice({ ...base, prefetch_backend: "gemini", configured: true, reason: null }), null);
   assert.match(decisionNotice({ ...base, prefetch_backend: "gemini", reason: "调用超时" })!, /超时/);
 });
+
 test("composer focus warms the decision backend at most once per throttle window", async () => {
   let calls = 0;
   let clock = 1_000;
@@ -60,6 +65,7 @@ test("composer focus warms the decision backend at most once per throttle window
   await Promise.resolve();
   assert.equal(calls, 2);
 });
+
 test("warm failures are swallowed so focusing never breaks sending", async () => {
   const warm = createDecisionWarmer(
     () => Promise.reject(new Error("offline")),
@@ -70,6 +76,7 @@ test("warm failures are swallowed so focusing never breaks sending", async () =>
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.ok(true);
 });
+
 test("settings updates persist only allowed fields, never echo keys or status", () => {
   assert.equal(decisionPatch(base).prefetch_next, false);
   assert.equal(decisionPatch(base).prefetch_cost_gate, true);
@@ -83,6 +90,7 @@ test("settings updates persist only allowed fields, never echo keys or status", 
   assert.equal("configured" in p, false);
   assert.equal("reason" in p, false);
 });
+
 test("auto tier is opt-in, persists conservative policy and warns without API", () => {
   assert.equal(decisionPatch(base).auto_tier, false);
   assert.equal(decisionPatch(base).tier_downgrade_confirmations, 2);
@@ -102,6 +110,7 @@ test("relative decision defaults are effort, opt-in shadow and asymmetric confid
   assert.equal(p.tier_slump_protection_turns, 3);
   assert.equal(p.prefetch_auto_off_window, 50);
 });
+
 test("prefetch auto-off exposes status notice and persists window setting", () => {
   assert.equal(prefetchAutoOffNotice(base), null);
   const autoOffBase: DecisionSettings = {
@@ -130,4 +139,40 @@ test("the unsaved changes are named after the settings that differ, not after de
     "提前停止时自动续跑一次",
     "自动化",
   ]);
+});
+
+test("a key stays after a failed save, goes after a saved one, and a newer edit survives", async () => {
+  let field = "retry";
+  const update = (fn: (value: string) => string) => {
+    field = fn(field);
+  };
+  await assert.rejects(
+    saveWithSecret(
+      field,
+      async (key) => {
+        assert.equal(field, key);
+        throw new Error("offline");
+      },
+      update,
+    ),
+    /offline/,
+  );
+  assert.equal(field, "retry");
+  await saveWithSecret(
+    field,
+    async (key) => {
+      assert.equal(key, "retry");
+      field = "new";
+    },
+    update,
+  );
+  assert.equal(field, "new");
+  await saveWithSecret(
+    field,
+    async (key) => {
+      assert.equal(key, "new");
+    },
+    update,
+  );
+  assert.equal(field, "");
 });

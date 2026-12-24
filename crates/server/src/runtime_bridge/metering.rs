@@ -644,7 +644,7 @@ mod active_cache_tests {
 
         // Simulate a live context.usage event arriving during the active turn -> remaining_ms refreshes!
         let fresh_ms = auth::now_ms();
-        append_observed_event(
+        observe_event(
             &f.service.dispatcher,
             &sid,
             "context.usage",
