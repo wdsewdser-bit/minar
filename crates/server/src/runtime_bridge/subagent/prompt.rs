@@ -1,36 +1,25 @@
 //! The first user message of a forked child: the parent's new ledger notes, the child's identity and its task.
 use super::*;
 
+/// The parent's latest ledger notes that the inherited prefix does not have yet, oldest first.
 pub(super) fn post_seal_ledger_notes(store: &Store, session_id: &str, sealed_at_ms: i64) -> String {
-    let rows = store.read_with(|c| {
-        let mut q = c.prepare(
-            "SELECT kind, COALESCE(status, ''), content FROM ledger_note WHERE session_id = ?1 AND updated_at_ms > ?2 ORDER BY created_at_ms ASC LIMIT 20",
-        )?;
-        let iter = q.query_map((session_id, sealed_at_ms), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })?;
-        let mut out = Vec::new();
-        for row in iter {
-            out.push(row?);
-        }
-        Ok(out)
-    }).unwrap_or_default();
-    if rows.is_empty() {
-        return String::new();
-    }
-    let mut lines = Vec::new();
-    for (kind, status, content) in rows {
-        let kind = harness_context::skeletal_tower::note_display_kind(&kind);
-        let tag = if status.is_empty() { kind.to_owned() } else { format!("{kind}/{status}") };
-        lines.push(format!("- [{tag}] {}", content.trim()));
-    }
-    bounded(
-        &lines.join(
-            "
-",
-        ),
-        4000,
-    )
+    let mut lines = store
+        .read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT kind, COALESCE(status, ''), content FROM ledger_note
+                 WHERE session_id = ?1 AND updated_at_ms > ?2 ORDER BY updated_at_ms DESC, rowid DESC LIMIT 20",
+            )?;
+            let rows = q.query_map((session_id, sealed_at_ms), |r| {
+                let (kind, status, content): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                let kind = harness_context::skeletal_tower::note_display_kind(&kind);
+                let tag = if status.is_empty() { kind.to_owned() } else { format!("{kind}/{status}") };
+                Ok(format!("- [{tag}] {}", content.trim()))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+        .unwrap_or_default();
+    lines.reverse();
+    newest_within(lines.iter().map(String::as_str), "\n", 4000)
 }
 
 pub(super) fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
@@ -60,6 +49,61 @@ pub(super) fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_bridge::w11_review_tests::Fixture;
+
+    /// One active decision per entry of `(text, created, updated)`.
+    fn add_notes(f: &Fixture, session: &str, notes: &[(String, i64, i64)]) {
+        let (session, notes) = (session.to_owned(), notes.to_vec());
+        f.service
+            .store
+            .write_with(move |tx, _| {
+                for (index, (text, created, updated)) in notes.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO ledger_note(id, session_id, kind, status, content, source_event_id, created_at_ms, updated_at_ms)
+                         SELECT ?1, ?2, 'decision', 'active', ?3, event_id, ?4, ?5 FROM event WHERE stream_id = ?2 LIMIT 1",
+                        (format!("note-{index}"), &session, text, created, updated),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[harness_fixture_test::test]
+    async fn a_fork_gets_the_newest_parent_notes_oldest_first() {
+        let f = Fixture::new();
+        let session = f.create();
+        let mut notes: Vec<_> = (0..25).map(|i| (format!("decision {i}."), 1_000 + i, 1_000 + i)).collect();
+        notes[0].2 = 5_000; // an old note that was changed last
+        add_notes(&f, &session, &notes);
+
+        let text = post_seal_ledger_notes(&f.service.store, &session, 900);
+
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 20, "{text}");
+        assert!(lines[0].ends_with("decision 6."), "{text}");
+        assert!(lines[18].ends_with("decision 24."), "{text}");
+        assert!(lines[19].ends_with("decision 0."), "{text}");
+        assert_eq!(
+            post_seal_ledger_notes(&f.service.store, &session, 5_000),
+            "",
+            "notes before the seal are already in the prefix"
+        );
+    }
+
+    #[harness_fixture_test::test]
+    async fn long_parent_notes_drop_the_oldest_first_and_are_never_cut_in_between() {
+        let f = Fixture::new();
+        let session = f.create();
+        let long = "x".repeat(1_500);
+        let notes: Vec<_> = (0..5).map(|i| (format!("start {i} {long} end {i}"), 1_000 + i, 1_000 + i)).collect();
+        add_notes(&f, &session, &notes);
+
+        let text = post_seal_ledger_notes(&f.service.store, &session, 0);
+
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("start 3") && text.contains("end 3") && text.ends_with("end 4"), "{text}");
+    }
 
     #[test]
     fn fork_prompt_separates_parent_notes_from_child_progress() {
