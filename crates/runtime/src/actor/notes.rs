@@ -7,6 +7,20 @@ where
     B: RuntimeBackend,
     T: ToolRunner,
 {
+    pub(super) async fn record_note(&mut self, note: LedgerNoteEntry) -> Result<(), RuntimeError> {
+        if self.tower_engine.is_none() {
+            return Err(RuntimeError::InvalidArgument("context_config is required for record_note".to_string()));
+        }
+        let (store, sid, stored) = (Arc::clone(&self.store), self.session_id.clone(), note.clone());
+        tokio::task::spawn_blocking(move || execute_store_record_note(&store, &sid, &stored))
+            .await
+            .map_err(|err| RuntimeError::Store(format!("record_note task failed: {err}")))??;
+        if let Some(engine) = self.tower_engine.as_mut() {
+            engine.upsert_note(note);
+        }
+        Ok(())
+    }
+
     pub(super) fn extract_turn_notes(
         &self,
         turn_messages: &mut [Message],

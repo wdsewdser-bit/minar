@@ -447,16 +447,19 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 );
                 let sink = self.features.soft_gate.then(|| self.tools.behavior_gate_context_sink()).flatten();
                 // Intentionally no on_turn_start, dispatch.begin, cache probe, or backend.run_step.
+                let links = StepLinks {
+                    cancel: cancel.child_token(),
+                    store,
+                    gate_context: sink,
+                    context_sample: sample.clone(),
+                    clock: self.clock.clone(),
+                    cache_observations: observations,
+                    fence: fence.clone(),
+                };
                 let phase = InFlightPhase::RunningStep(tokio::spawn(collect_step(
                     stream,
-                    cancel.child_token(),
                     StepMeter { meter, native_fence: None },
-                    store,
-                    sink,
-                    sample.clone(),
-                    self.clock.clone(),
-                    observations,
-                    fence.clone(),
+                    links,
                     step.output,
                     step.has_usage_checkpoints,
                 )));

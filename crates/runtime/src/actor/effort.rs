@@ -1,4 +1,4 @@
-//! Changes of the model tier during a turn: slumps, and the effort the model asks for itself.
+//! Changes of the model and its effort: by the user, after a slump, and by the model itself.
 
 use super::*;
 
@@ -7,6 +7,57 @@ where
     B: RuntimeBackend,
     T: ToolRunner,
 {
+    /// Applies a choice of the user. During a turn, a choice for a single turn or request is kept for the next one:
+    /// the running step has its model already.
+    pub(super) fn set_effort(&mut self, selector: ModelSelector) -> Result<OverrideOutcome, RuntimeError> {
+        self.include_discovered_model(&selector);
+        let caps = self.switch_capabilities(&selector);
+        let window_tokens = self.estimated_window_tokens;
+        if self.active_turn.is_some() {
+            match (selector.duration, self.pending_turns.front_mut()) {
+                (OverrideDuration::Turn, Some(next)) => {
+                    if next.request.override_selector.is_some() {
+                        return Err(RuntimeError::EffortOverrideConflict { input_id: next.input_id.0.clone() });
+                    }
+                    let preview = self.tier_router.preview_override(&selector, &caps, window_tokens);
+                    let preview = preview.map_err(RuntimeError::Rejected)?;
+                    next.request.override_selector = Some(selector);
+                    return Ok(preview);
+                }
+                // The running turn may end without another request, which would return the override unused.
+                (OverrideDuration::Once, _) => {
+                    let preview = self.tier_router.preview_override(&selector, &caps, window_tokens);
+                    let preview = preview.map_err(RuntimeError::Rejected)?;
+                    self.pending_once_override = Some(selector);
+                    return Ok(preview);
+                }
+                (OverrideDuration::Turn | OverrideDuration::Pinned, _) => {}
+            }
+        }
+
+        let outcome = self
+            .retarget(|router| router.apply_override(selector, &caps, window_tokens))
+            .map_err(RuntimeError::Rejected)?;
+        self.next_step_routing_mode = outcome.routing_mode;
+        if let Some(turn) = self.active_turn.as_mut() {
+            turn.note_override(outcome.clone());
+        }
+        Ok(outcome)
+    }
+
+    /// Changes what the session returns to when no override is active.
+    pub(super) fn update_baseline(&mut self, selector: ModelSelector) -> Result<OverrideOutcome, RuntimeError> {
+        self.include_discovered_model(&selector);
+        let outcome = self.retarget(|router| router.update_baseline(selector)).map_err(RuntimeError::Rejected)?;
+        if self.tier_router.active_override_duration().is_none() && outcome.previous != outcome.active {
+            self.next_step_routing_mode = RoutingMode::InPlace;
+            if let Some(turn) = self.active_turn.as_mut() {
+                turn.events.push(outcome.event.clone());
+            }
+        }
+        Ok(outcome)
+    }
+
     pub(super) fn set_auto_slump_protection(&mut self, n: u8) {
         // Every turn start counts this down, and it is almost always zero already.
         if self.auto_slump_protection == n {
@@ -108,12 +159,10 @@ where
             Ok(outcome) => {
                 self.next_step_routing_mode = outcome.routing_mode;
                 if outcome.previous != outcome.active {
-                    turn.events.push(outcome.event.clone());
                     self.tools.on_turn_context(turn.request.user_input.clone(), outcome.active.tier);
                 }
-                turn.shadowed_target = None;
                 let result = effort_result(&outcome);
-                turn.override_outcomes.push(outcome);
+                turn.note_override(outcome);
                 result
             }
             Err(rejection) => {
