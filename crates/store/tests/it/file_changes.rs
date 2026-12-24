@@ -234,175 +234,135 @@ fn delete_prepared_file_change_collects_unreferenced_before_blob() {
     assert!(tmp.path().join("blobs").join(&shared_hash).exists());
 }
 
+fn change(
+    id: &str,
+    workspace: &WorkspaceId,
+    session: &SessionId,
+    operation: &str,
+    phase: &str,
+) -> RecordFileChangeRequest {
+    RecordFileChangeRequest {
+        change_id: ChangeId::new(format!("fc-{id}")),
+        workspace_id: workspace.clone(),
+        session_id: session.clone(),
+        call_id: None,
+        source_checkpoint_id: None,
+        path_display: "src/a.rs".to_owned(),
+        path_key: "src/a.rs".to_owned(),
+        operation: operation.to_owned(),
+        before_bytes: None,
+        after_bytes: None,
+        unified_diff: String::new(),
+        phase: phase.to_owned(),
+        event_id: EventId::new(format!("ev-fc-{id}")),
+        at_ms: 2_000,
+    }
+}
+
+/// Reverts read the sequence number of the completion: an unfinished change must not have one.
 #[test]
-fn a_file_change_is_checked_for_its_event_workspace_and_operation() {
+fn only_a_finished_change_has_a_completion_number() {
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
-    let (_dev, ws1, sess1) = setup_base(&store);
-
-    let ws2 = WorkspaceId::new("ws-2");
-    store.create_workspace(ws2.clone(), "D:/Other", "d:/other", 1_000).expect("create ws2");
-
-    // 1. prepared & uncertain must have completed_gseq = NULL; applied & restored must have Some(gseq).
-    let g_prep = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-prep"),
-            workspace_id: ws1.clone(),
-            session_id: sess1.clone(),
-            call_id: None,
-            source_checkpoint_id: None,
-            path_display: "src/a.rs".to_owned(),
-            path_key: "src/a.rs".to_owned(),
-            operation: "create".to_owned(),
-            before_bytes: None,
-            after_bytes: None,
-            unified_diff: String::new(),
-            phase: "prepared".to_owned(),
-            event_id: EventId::new("ev-fc-prep"),
-            at_ms: 2_000,
-        })
-        .expect("prepared change");
-
-    let g_unc = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-unc"),
-            workspace_id: ws1.clone(),
-            session_id: sess1.clone(),
-            call_id: None,
-            source_checkpoint_id: None,
-            path_display: "src/a.rs".to_owned(),
-            path_key: "src/a.rs".to_owned(),
-            operation: "replace".to_owned(),
-            before_bytes: Some(b"old".to_vec()),
-            after_bytes: None,
-            unified_diff: String::new(),
-            phase: "uncertain".to_owned(),
-            event_id: EventId::new("ev-fc-unc"),
-            at_ms: 2_001,
-        })
-        .expect("uncertain change");
-
-    let g_app = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-app"),
-            workspace_id: ws1.clone(),
-            session_id: sess1.clone(),
-            call_id: None,
-            source_checkpoint_id: None,
-            path_display: "src/a.rs".to_owned(),
-            path_key: "src/a.rs".to_owned(),
-            operation: "create".to_owned(),
-            before_bytes: None,
-            after_bytes: Some(b"new".to_vec()),
-            unified_diff: "+new".to_owned(),
-            phase: "applied".to_owned(),
-            event_id: EventId::new("ev-fc-app"),
-            at_ms: 2_002,
-        })
-        .expect("applied change");
-
-    let g_res = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-res"),
-            workspace_id: ws1.clone(),
-            session_id: sess1.clone(),
-            call_id: None,
-            source_checkpoint_id: None,
-            path_display: "src/a.rs".to_owned(),
-            path_key: "src/a.rs".to_owned(),
-            operation: "delete".to_owned(),
-            before_bytes: Some(b"new".to_vec()),
-            after_bytes: None,
-            unified_diff: String::new(),
-            phase: "restored".to_owned(),
-            event_id: EventId::new("ev-fc-res"),
-            at_ms: 2_003,
-        })
-        .expect("restored change");
-
-    let phases: Vec<(String, i64, Option<i64>)> = store
+    let (_dev, ws, sess) = setup_base(&store);
+    let (old, new) = (Some(b"old".to_vec()), Some(b"new".to_vec()));
+    let mut expected = Vec::new();
+    for (request, finished) in [
+        (change("prep", &ws, &sess, "create", "prepared"), false),
+        (RecordFileChangeRequest { before_bytes: old, ..change("unc", &ws, &sess, "replace", "uncertain") }, false),
+        (
+            RecordFileChangeRequest {
+                after_bytes: new.clone(),
+                unified_diff: "+new".to_owned(),
+                ..change("app", &ws, &sess, "create", "applied")
+            },
+            true,
+        ),
+        (RecordFileChangeRequest { before_bytes: new, ..change("res", &ws, &sess, "delete", "restored") }, true),
+    ] {
+        let id = request.change_id.as_str().to_owned();
+        let gseq = store.record_file_change(request).expect("valid change") as i64;
+        expected.push((id, gseq, finished.then_some(gseq)));
+    }
+    let rows: Vec<(String, i64, Option<i64>)> = store
         .read_with(|conn| {
             let mut stmt =
                 conn.prepare("SELECT id, prepared_gseq, completed_gseq FROM file_change ORDER BY prepared_gseq ASC")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
-        .expect("query phases");
-    assert_eq!(
-        phases,
-        vec![
-            ("fc-prep".to_owned(), g_prep as i64, None),
-            ("fc-unc".to_owned(), g_unc as i64, None),
-            ("fc-app".to_owned(), g_app as i64, Some(g_app as i64)),
-            ("fc-res".to_owned(), g_res as i64, Some(g_res as i64)),
-        ]
-    );
+        .expect("query changes");
+    assert_eq!(rows, expected);
+}
 
-    // 2. Cross-workspace session mismatch must fail with InvalidArgument.
-    let cross_err = store
+#[test]
+fn a_change_in_a_workspace_the_session_does_not_belong_to_is_rejected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, _ws, sess) = setup_base(&store);
+    let other = WorkspaceId::new("ws-2");
+    store.create_workspace(other.clone(), "D:/Other", "d:/other", 1_000).expect("create the other workspace");
+    let error = store
         .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-cross"),
-            workspace_id: ws2,
-            session_id: sess1.clone(),
-            call_id: None,
-            source_checkpoint_id: None,
-            path_display: "src/x.rs".to_owned(),
-            path_key: "src/x.rs".to_owned(),
-            operation: "create".to_owned(),
-            before_bytes: None,
             after_bytes: Some(b"x".to_vec()),
-            unified_diff: String::new(),
-            phase: "applied".to_owned(),
-            event_id: EventId::new("ev-fc-cross"),
-            at_ms: 2_004,
+            ..change("cross", &other, &sess, "create", "applied")
         })
-        .expect_err("session belonging to ws1 must reject ws2");
-    assert!(matches!(cross_err, StoreError::InvalidArgument(_)));
+        .expect_err("the session belongs to ws-1");
+    assert!(matches!(error, StoreError::InvalidArgument(_)));
+}
 
-    // 3. Invalid operation + before/after combinations must fail with InvalidArgument.
-    let invalid_cases = [
-        ("create", "applied", Some(b"old".as_slice()), None),
-        ("replace", "applied", None, Some(b"new".as_slice())),
-        ("delete", "applied", Some(b"old".as_slice()), Some(b"new".as_slice())),
-        ("create", "prepared", Some(b"old".as_slice()), None),
-        ("replace", "prepared", Some(b"old".as_slice()), Some(b"new".as_slice())),
-        ("rename", "applied", Some(b"old".as_slice()), Some(b"new".as_slice())),
-        ("create", "bogus", None, Some(b"new".as_slice())),
-    ];
-    for (idx, (op, phase, before, after)) in invalid_cases.iter().enumerate() {
-        let err = store
+#[test]
+fn a_change_whose_operation_phase_and_contents_do_not_fit_is_rejected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, ws, sess) = setup_base(&store);
+    for (index, (operation, phase, before, after)) in [
+        ("create", "applied", Some("old"), None),
+        ("replace", "applied", None, Some("new")),
+        ("delete", "applied", Some("old"), Some("new")),
+        ("create", "prepared", Some("old"), None),
+        ("replace", "prepared", Some("old"), Some("new")),
+        ("rename", "applied", Some("old"), Some("new")),
+        ("create", "bogus", None, Some("new")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = |text: Option<&str>| text.map(|text| text.as_bytes().to_vec());
+        let error = store
             .record_file_change(RecordFileChangeRequest {
-                change_id: ChangeId::new(format!("fc-bad-{idx}")),
-                workspace_id: ws1.clone(),
-                session_id: sess1.clone(),
-                call_id: None,
-                source_checkpoint_id: None,
-                path_display: "src/bad.rs".to_owned(),
-                path_key: "src/bad.rs".to_owned(),
-                operation: (*op).to_owned(),
-                before_bytes: before.map(|b| b.to_vec()),
-                after_bytes: after.map(|b| b.to_vec()),
-                unified_diff: String::new(),
-                phase: (*phase).to_owned(),
-                event_id: EventId::new(format!("ev-bad-{idx}")),
-                at_ms: 2_010 + idx as i64,
+                before_bytes: bytes(before),
+                after_bytes: bytes(after),
+                ..change(&format!("bad-{index}"), &ws, &sess, operation, phase)
             })
-            .expect_err("invalid operation/phase/before/after must be rejected");
-        assert!(matches!(err, StoreError::InvalidArgument(_)));
+            .expect_err("the combination makes no sense");
+        assert!(matches!(error, StoreError::InvalidArgument(_)), "case {index}: {error:?}");
     }
+}
 
-    // 4. DDL CHECK must also reject raw SQL insert with after_exists=1 and after_blob_hash=NULL.
+/// The table itself is the last guard: a change that claims content needs the blob of it.
+#[test]
+fn the_table_rejects_a_change_with_content_but_without_a_blob() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    setup_base(&store);
+    let blob = store.put_blob(b"new", "text/plain").expect("put blob");
     store.shutdown().expect("shutdown");
     let raw = Connection::open(tmp.path().join("database.sqlite")).expect("raw open");
-    let ddl_err = raw.execute(
-        "INSERT INTO file_change (
-            id, workspace_id, path_display, path_key, operation,
-            before_exists, after_exists, after_blob_hash, after_blake3,
-            metadata_json, phase, prepared_gseq, completed_gseq
-         ) VALUES ('raw-1', 'ws-1', 'a', 'a', 'create', 0, 1, NULL, 'deadbeef', '{}', 'applied', 1, 1)",
-        [],
-    );
-    assert!(ddl_err.is_err(), "DDL CHECK must reject after_blob_hash IS NULL");
+    let insert = |blob: &str| {
+        raw.execute(
+            &format!(
+                "INSERT INTO file_change (
+                    id, workspace_id, path_display, path_key, operation,
+                    before_exists, after_exists, after_blob_hash, after_blake3,
+                    metadata_json, phase, prepared_gseq, completed_gseq
+                 ) VALUES ('raw-1', 'ws-1', 'a', 'a', 'create', 0, 1, {blob}, 'deadbeef', '{{}}', 'applied', 1, 1)"
+            ),
+            [],
+        )
+    };
+    assert!(insert("NULL").is_err(), "after_blob_hash is missing");
+    insert(&format!("'{}'", blob.blake3)).expect("the missing blob is the only thing wrong");
 }
 
 #[test]

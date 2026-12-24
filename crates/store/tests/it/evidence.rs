@@ -1,548 +1,398 @@
-//! Slices of stored tool output.
+//! Slices of stored tool output, by content hash and by handle.
 
 use harness_store::{
-    AppendEventRequest, CreateSessionRequest, EvidenceSlice, IdempotentCommand, Store, StoreConfig, StoreError,
+    AppendEventRequest, CreateSessionRequest, EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest,
+    HandleEvidenceSlice, IdempotentCommand, Store, StoreConfig, StoreError,
 };
-use harness_types::{CommandId, EventId, SessionId, StreamId, Tier};
-use serde_json::json;
+use harness_types::{BlobRef, CommandId, DeviceId, EventId, SessionId, StreamId, Tier};
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use crate::support::setup_base;
 
-fn read_slice(
-    store: &Store,
-    session: &str,
-    hash: &str,
-    offset: usize,
-    limit: Option<usize>,
-) -> Result<EvidenceSlice, StoreError> {
-    store.read_evidence_slice_metered(session, hash, offset, limit, "ref", None)
+/// "prefix:" is bytes 0..7, 你 7..10, 好 10..13, 世 13..16, 界 16..19, 🚀 19..23, "suffix" 23..29.
+const UTF8_BODY: &str = "prefix:你好世界🚀suffix";
+/// Above 32 KiB a blob is a file and not a row.
+const FILE_BODY_BYTES: usize = 40_000;
+
+/// Two sessions of one workspace.
+struct Fixture {
+    tmp: TempDir,
+    store: Store,
+    device: DeviceId,
+    owner: SessionId,
+    stranger: SessionId,
 }
 
-#[test]
-fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8() {
-    let tmp = TempDir::new().expect("tempdir");
-    let mut cfg = StoreConfig::new(tmp.path());
-    cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
-    let store = Store::open(cfg).expect("open store");
-    let (dev, ws, sess_a) = setup_base(&store);
-
-    // Create second session B in the same workspace
-    let sess_b = SessionId::new("sess-contract-b");
-    store
-        .create_session(CreateSessionRequest {
-            session_id: sess_b.clone(),
-            workspace_id: ws.clone(),
-            title: "Session B".to_owned(),
-            baseline_tier: Tier::Med,
-            backend_id: "claude".to_owned(),
-            model_id: "claude-opus".to_owned(),
-            features_json: json!({}),
-            policy_json: json!({}),
-            settings_json: json!({}),
-            created_at_ms: 1005,
-            event_id: EventId::new("ev-sess-b-created"),
-            command: None,
-        })
-        .expect("create session B");
-
-    // Same output bytes cannot confer provenance on a different session's JSON metadata.
-    let shared = store.put_blob(b"same output", "text/plain").unwrap();
-    let other_meta = store
-        .put_blob(
-            &serde_json::to_vec(&json!({
-                "output_ref": shared, "truncated": true,
-            }))
-            .unwrap(),
-            "application/json",
-        )
-        .unwrap();
-    for (suffix, session, refs) in [("a", &sess_a, json!([shared])), ("b", &sess_b, json!([shared, other_meta]))] {
+impl Fixture {
+    fn new() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut cfg = StoreConfig::new(tmp.path());
+        cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
+        let store = Store::open(cfg).expect("open store");
+        let (device, workspace, owner) = setup_base(&store);
+        let stranger = SessionId::new("sess-stranger");
         store
+            .create_session(CreateSessionRequest {
+                session_id: stranger.clone(),
+                workspace_id: workspace,
+                title: "Session B".to_owned(),
+                baseline_tier: Tier::Med,
+                backend_id: "claude".to_owned(),
+                model_id: "claude-opus".to_owned(),
+                features_json: json!({}),
+                policy_json: json!({}),
+                settings_json: json!({}),
+                created_at_ms: 1005,
+                event_id: EventId::new("ev-stranger-created"),
+                command: None,
+            })
+            .expect("create the second session");
+        Self { tmp, store, device, owner, stranger }
+    }
+
+    fn text(&self, body: &str) -> BlobRef {
+        self.store.put_blob(body.as_bytes(), "text/plain; charset=utf-8").expect("put text")
+    }
+
+    fn json(&self, value: &Value) -> BlobRef {
+        self.store.put_blob(&serde_json::to_vec(value).unwrap(), "application/json").expect("put metadata")
+    }
+
+    /// Records a finished job whose output is `refs`. A session may read what its own jobs name.
+    fn job_output(&self, session: &SessionId, name: &str, refs: &[&BlobRef]) {
+        self.store
             .append_event_idempotent(
                 IdempotentCommand {
-                    device_id: dev.clone(),
-                    command_id: CommandId::new(format!("cmd-shared-{suffix}")),
-                    method: "job.changed".into(),
-                    params_hash: format!("shared-{suffix}"),
+                    device_id: self.device.clone(),
+                    command_id: CommandId::new(format!("cmd-{name}")),
+                    method: "job.changed".to_owned(),
+                    params_hash: format!("hash-{name}"),
                     expected_seq: None,
-                    created_at_ms: 1006,
+                    created_at_ms: 1010,
                 },
                 AppendEventRequest {
-                    event_id: EventId::new(format!("ev-shared-{suffix}")),
+                    event_id: EventId::new(format!("ev-{name}")),
                     stream_id: StreamId::new(session.as_str()),
-                    event_type: "job.changed".into(),
+                    event_type: "job.changed".to_owned(),
                     event_version: 1,
-                    at_ms: 1006,
+                    at_ms: 1010,
                     operation_id: None,
                     run_id: None,
-                    payload_json: json!({"output_refs":refs}),
+                    payload_json: json!({"job_id": name, "kind": "exec", "state": "succeeded", "output_refs": refs}),
                 },
             )
-            .unwrap();
+            .expect("append job.changed");
     }
-    assert!(!read_slice(&store, sess_a.as_str(), &shared.blake3, 0, None).unwrap().truncated);
-    assert!(read_slice(&store, sess_b.as_str(), &shared.blake3, 0, None).unwrap().truncated);
 
-    // 1. Exact range, multi-byte UTF-8 boundary, and truncated=false via output_meta
-    let utf8_body = "prefix:你好世界🚀suffix";
-    let body_ref = store.put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8").expect("put utf8 blob");
-    let meta_clean = json!({
-        "job_id": "job-utf8-1",
-        "output_ref": body_ref,
-        "max_capture_bytes": 1048576,
-        "stdout_truncated": false,
-        "stderr_truncated": false,
-    });
-    let meta_clean_ref =
-        store.put_blob(&serde_json::to_vec(&meta_clean).unwrap(), "application/json").expect("put clean meta");
+    /// The UTF-8 text as the complete output of a job of `owner`.
+    fn utf8_output(&self) -> BlobRef {
+        let body = self.text(UTF8_BODY);
+        let meta = self.json(&json!({
+            "job_id": "job-utf8",
+            "output_ref": body,
+            "max_capture_bytes": 1_048_576,
+            "stdout_truncated": false,
+            "stderr_truncated": false,
+        }));
+        self.job_output(&self.owner, "job-utf8", &[&body, &meta]);
+        body
+    }
 
-    store
-        .append_event_idempotent(
-            IdempotentCommand {
-                device_id: dev.clone(),
-                command_id: CommandId::new("cmd-ev-utf8-1"),
-                method: "job.changed".to_owned(),
-                params_hash: "h-utf8-1".to_owned(),
-                expected_seq: None,
-                created_at_ms: 1010,
-            },
-            AppendEventRequest {
-                event_id: EventId::new("ev-job-utf8-1"),
-                stream_id: StreamId::new(sess_a.as_str()),
-                event_type: "job.changed".to_owned(),
-                event_version: 1,
-                at_ms: 1010,
-                operation_id: None,
-                run_id: None,
-                payload_json: json!({
-                    "job_id": "job-utf8-1",
-                    "kind": "exec",
-                    "state": "succeeded",
-                    "output_refs": [body_ref, meta_clean_ref],
-                }),
-            },
-        )
-        .expect("append job.changed event");
+    /// A blob file as the truncated output of a job of `owner`.
+    fn truncated_file_output(&self) -> BlobRef {
+        let body = self.text(&"A".repeat(FILE_BODY_BYTES));
+        let meta = self.json(&json!({
+            "job_id": "job-file",
+            "output_ref": body,
+            "max_capture_bytes": FILE_BODY_BYTES,
+            "stdout_truncated": true,
+            "stderr_truncated": false,
+        }));
+        self.job_output(&self.owner, "job-file", &[&body, &meta]);
+        body
+    }
 
-    // "prefix:" is 7 bytes; "你" is bytes 7..10, "好" is 10..13, "世" is 13..16, "界" is 16..19, "🚀" is 19..23, "suffix" is 23..29.
-    // Request limit=11 from offset=0 -> 0..11 lands inside "好" (10..13), must snap back to byte 10 ("prefix:你").
-    let s1 = read_slice(&store, sess_a.as_str(), &body_ref.blake3, 0, Some(11)).expect("slice s1");
-    assert_eq!(s1.blob_ref, body_ref.blake3);
-    assert_eq!(s1.offset, 0);
-    assert_eq!(s1.len, 10);
-    assert_eq!(s1.total_len, utf8_body.len());
-    assert_eq!(s1.text, "prefix:你");
-    assert!(!s1.eof);
-    assert!(!s1.truncated);
-    assert!(!s1.clipped);
-    assert_eq!(s1.content_type, "text/plain; charset=utf-8");
+    fn blob_file(&self, blob: &BlobRef) -> std::path::PathBuf {
+        self.tmp.path().join("blobs").join(&blob.blake3)
+    }
 
-    // Continue from s1.offset + s1.len = 10, limit=11 -> 10..21 lands inside "🚀" (19..23), must snap back to byte 19 ("好世界").
-    let s2 = read_slice(&store, sess_a.as_str(), &body_ref.blake3, s1.offset + s1.len, Some(11)).expect("slice s2");
-    assert_eq!(s2.offset, 10);
-    assert_eq!(s2.len, 9);
-    assert_eq!(s2.text, "好世界");
-    assert!(!s2.eof);
+    fn slice(
+        &self,
+        session: &SessionId,
+        hash: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<EvidenceSlice, StoreError> {
+        self.store.read_evidence_slice_metered(session.as_str(), hash, offset, limit, "ref", None)
+    }
 
-    // Continue from 19 to end -> "🚀suffix", eof=true.
-    let s3 = read_slice(&store, sess_a.as_str(), &body_ref.blake3, s2.offset + s2.len, Some(100)).expect("slice s3");
-    assert_eq!(s3.offset, 19);
-    assert_eq!(s3.len, 10);
-    assert_eq!(s3.text, "🚀suffix");
-    assert!(s3.eof);
-    assert!(!s3.clipped);
+    fn handle(&self, blob: &BlobRef, meta: EvidenceHandleMeta) -> String {
+        self.store.issue_evidence_handle(self.owner.as_str(), &blob.blake3, meta).expect("issue handle")
+    }
 
-    // Unaligned start offset inside 4-byte emoji "🚀" (bytes 19..23): offset=21 snaps back to 19 without cutting char.
-    let s_unaligned =
-        read_slice(&store, sess_a.as_str(), &body_ref.blake3, 21, Some(4)).expect("unaligned start slice");
-    assert_eq!(s_unaligned.offset, 19);
-    assert_eq!(s_unaligned.len, 4);
-    assert_eq!(s_unaligned.text, "🚀");
-
-    // 2. Out-of-bounds offset rejected
-    let oob_eq = read_slice(&store, sess_a.as_str(), &body_ref.blake3, utf8_body.len(), Some(10))
-        .expect_err("offset == total_len must fail");
-    assert!(oob_eq.to_string().contains("OUT_OF_BOUNDS"));
-    let oob_gt = read_slice(&store, sess_a.as_str(), &body_ref.blake3, utf8_body.len() + 50, Some(10))
-        .expect_err("offset > total_len must fail");
-    assert!(oob_gt.to_string().contains("OUT_OF_BOUNDS"));
-
-    // 3. Cross-session unreadable, and error does not leak whether blob exists
-    let cross_err = read_slice(&store, sess_b.as_str(), &body_ref.blake3, 0, Some(10))
-        .expect_err("session B must not read session A evidence");
-    let missing_ref_err = read_slice(
-        &store,
-        sess_b.as_str(),
-        "0000000000000000000000000000000000000000000000000000000000000000",
-        0,
-        Some(10),
-    )
-    .expect_err("nonexistent ref must fail");
-    assert_eq!(
-        cross_err.to_string(),
-        missing_ref_err.to_string(),
-        "cross-session rejection must not leak whether the blob exists"
-    );
-
-    // 4. Limit clamping (> 8192 -> clipped: true, len == 8192) and truncated=true via output_meta, plus disk blob corruption/deletion
-    let big_body = "A".repeat(40_000); // > 32 KiB -> stored as file blob on disk
-    let big_ref = store.put_blob(big_body.as_bytes(), "text/plain; charset=utf-8").expect("put big file blob");
-    let meta_trunc = json!({
-        "job_id": "job-big-1",
-        "output_ref": big_ref,
-        "max_capture_bytes": 40000,
-        "stdout_truncated": true,
-        "stderr_truncated": false,
-    });
-    let meta_trunc_ref =
-        store.put_blob(&serde_json::to_vec(&meta_trunc).unwrap(), "application/json").expect("put trunc meta");
-
-    store
-        .append_event_idempotent(
-            IdempotentCommand {
-                device_id: dev.clone(),
-                command_id: CommandId::new("cmd-ev-big-1"),
-                method: "job.changed".to_owned(),
-                params_hash: "h-big-1".to_owned(),
-                expected_seq: None,
-                created_at_ms: 1020,
-            },
-            AppendEventRequest {
-                event_id: EventId::new("ev-job-big-1"),
-                stream_id: StreamId::new(sess_a.as_str()),
-                event_type: "job.changed".to_owned(),
-                event_version: 1,
-                at_ms: 1020,
-                operation_id: None,
-                run_id: None,
-                payload_json: json!({
-                    "job_id": "job-big-1",
-                    "kind": "exec",
-                    "state": "succeeded",
-                    "output_refs": [big_ref, meta_trunc_ref],
-                }),
-            },
-        )
-        .expect("append big job.changed");
-
-    let clipped_slice =
-        read_slice(&store, sess_a.as_str(), &big_ref.blake3, 0, Some(20_000)).expect("read clipped slice");
-    assert!(clipped_slice.clipped);
-    assert_eq!(clipped_slice.len, 8192);
-    assert_eq!(clipped_slice.total_len, 40_000);
-    assert!(clipped_slice.truncated);
-    assert!(!clipped_slice.eof);
-
-    // 5. Disk blob corruption (is_valid_disk_blob fails) and deletion
-    let disk_path = tmp.path().join("blobs").join(&big_ref.blake3);
-    assert!(disk_path.exists());
-    std::fs::write(&disk_path, "B".repeat(40_000)).expect("corrupt disk blob bytes");
-    let corrupt_err = read_slice(&store, sess_a.as_str(), &big_ref.blake3, 0, Some(100))
-        .expect_err("corrupted disk blob must fail is_valid_disk_blob");
-    assert!(corrupt_err.to_string().contains("EVIDENCE_BLOB_CORRUPTED"), "unexpected error: {corrupt_err}");
-
-    std::fs::remove_file(&disk_path).expect("delete disk blob file");
-    let missing_file_err =
-        read_slice(&store, sess_a.as_str(), &big_ref.blake3, 0, Some(100)).expect_err("deleted disk blob must fail");
-    assert!(
-        matches!(missing_file_err, StoreError::NotFound { entity: "blob_file", .. }),
-        "unexpected error: {missing_file_err:?}"
-    );
-}
-
-#[test]
-fn evidence_handle_contract_tail_utf8_bare_blake3_rejected_quota_metering_and_fail_open() {
-    use harness_store::{EvidenceAnchor, EvidenceHandleMeta, EvidenceSliceRequest};
-
-    let tmp = TempDir::new().expect("tempdir");
-    let mut cfg = StoreConfig::new(tmp.path());
-    cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
-    let store = Store::open(cfg).expect("open store");
-    let (_dev, ws, sess_a) = setup_base(&store);
-
-    let sess_b = SessionId::new("sess-handle-b");
-    store
-        .create_session(CreateSessionRequest {
-            session_id: sess_b.clone(),
-            workspace_id: ws.clone(),
-            title: "Session B".to_owned(),
-            baseline_tier: Tier::Med,
-            backend_id: "claude".to_owned(),
-            model_id: "claude-opus".to_owned(),
-            features_json: json!({}),
-            policy_json: json!({}),
-            settings_json: json!({}),
-            created_at_ms: 1005,
-            event_id: EventId::new("ev-sess-b-handle"),
-            command: None,
-        })
-        .expect("create session B");
-
-    let utf8_body = "prefix:你好世界🚀suffix";
-    let body_ref = store.put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8").expect("put utf8 blob");
-    let handle_utf8 = store
-        .issue_evidence_handle(
-            sess_a.as_str(),
-            &body_ref.blake3,
-            EvidenceHandleMeta {
-                captured_bytes: utf8_body.len(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                stdout_lossy: true,
-                stderr_lossy: false,
-                streams_merged_not_interleaved: true,
-                source_tool: "bash".to_owned(),
-            },
-        )
-        .expect("issue handle_utf8");
-    assert!(handle_utf8.starts_with("evh_"));
-    assert_ne!(handle_utf8, body_ref.blake3);
-
-    // Tail anchor + UTF-8 forward boundary snap
-    let t1 = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_a.as_str(),
-            handle: &handle_utf8,
-            anchor: EvidenceAnchor::Tail,
-            offset: 0,
-            limit: Some(9),
-            caller: "classic",
-            max_handle_bytes: None,
-            max_session_bytes: None,
-        })
-        .expect("tail slice t1");
-    assert_eq!(t1.anchor, "tail");
-    assert_eq!(t1.slice_start, 23);
-    assert_eq!(t1.slice_end, 29);
-    assert_eq!(t1.text, "suffix");
-    assert!(t1.has_more);
-    assert_eq!(t1.next_offset, 6);
-    assert!(t1.stdout_lossy);
-    assert!(t1.streams_merged_not_interleaved);
-
-    // Bare BLAKE3 rejected as handle
-    let bare_err = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_a.as_str(),
-            handle: &body_ref.blake3,
-            anchor: EvidenceAnchor::Head,
-            offset: 0,
-            limit: Some(10),
-            caller: "classic",
-            max_handle_bytes: None,
-            max_session_bytes: None,
-        })
-        .expect_err("bare BLAKE3 hash must be rejected");
-    assert!(bare_err.to_string().contains("opaque session handle"));
-
-    // Cross-session handle rejected without leaking existence
-    let cross_err = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_b.as_str(),
-            handle: &handle_utf8,
-            anchor: EvidenceAnchor::Head,
-            offset: 0,
-            limit: Some(10),
-            caller: "classic",
-            max_handle_bytes: None,
-            max_session_bytes: None,
-        })
-        .expect_err("session B must not read session A handle");
-    let missing_handle_err = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_b.as_str(),
-            handle: "evh_000000000000000000000000",
-            anchor: EvidenceAnchor::Head,
-            offset: 0,
-            limit: Some(10),
-            caller: "classic",
-            max_handle_bytes: None,
-            max_session_bytes: None,
-        })
-        .expect_err("nonexistent handle must fail");
-    assert_eq!(cross_err.to_string(), missing_handle_err.to_string());
-
-    // Big file blob: 8 KiB clip, metering, quota, and fail-open on corruption/deletion
-    let big_body = "A".repeat(40_000);
-    let big_ref = store.put_blob(big_body.as_bytes(), "text/plain; charset=utf-8").expect("put big file blob");
-    let handle_big = store
-        .issue_evidence_handle(
-            sess_a.as_str(),
-            &big_ref.blake3,
-            EvidenceHandleMeta {
-                captured_bytes: big_body.len(),
-                stdout_truncated: true,
-                stderr_truncated: true,
-                stdout_lossy: false,
-                stderr_lossy: true,
-                streams_merged_not_interleaved: false,
-                source_tool: "bash".to_owned(),
-            },
-        )
-        .expect("issue handle_big");
-
-    let clipped = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_a.as_str(),
-            handle: &handle_big,
-            anchor: EvidenceAnchor::Head,
-            offset: 0,
-            limit: Some(20_000),
-            caller: "ptc",
-            max_handle_bytes: None,
-            max_session_bytes: None,
-        })
-        .expect("clipped slice");
-    assert!(clipped.clipped);
-    assert_eq!(clipped.slice_end - clipped.slice_start, 8192);
-    assert!(clipped.stdout_truncated && clipped.stderr_truncated && clipped.stderr_lossy);
-    assert!(clipped.available);
-
-    let meter = store.evidence_read_meter(sess_a.as_str()).unwrap().unwrap();
-    assert_eq!(meter["total_bytes"].as_u64().unwrap(), 6 + 8192);
-
-    let quota_err = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_a.as_str(),
-            handle: &handle_big,
-            anchor: EvidenceAnchor::Head,
-            offset: 8192,
-            limit: Some(100),
-            caller: "classic",
-            max_handle_bytes: Some(8192),
-            max_session_bytes: None,
-        })
-        .expect_err("quota exhausted must reject");
-    assert!(quota_err.to_string().contains("QUOTA_EXCEEDED"));
-
-    // Fail-open when disk blob corrupted or deleted
-    let disk_path = tmp.path().join("blobs").join(&big_ref.blake3);
-    std::fs::write(&disk_path, "B".repeat(40_000)).expect("corrupt disk blob");
-    let corrupt_res = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_a.as_str(),
-            handle: &handle_big,
-            anchor: EvidenceAnchor::Head,
-            offset: 0,
-            limit: Some(100),
-            caller: "classic",
-            max_handle_bytes: None,
-            max_session_bytes: None,
-        })
-        .expect("corrupted blob fail-open");
-    assert!(!corrupt_res.available);
-    assert!(!corrupt_res.has_more);
-    assert_eq!(corrupt_res.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
-    assert!(corrupt_res.message.as_deref().unwrap().contains("证据缺失"));
-
-    std::fs::remove_file(&disk_path).expect("delete disk blob");
-    let missing_res = store
-        .read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess_a.as_str(),
-            handle: &handle_big,
-            anchor: EvidenceAnchor::Head,
-            offset: 0,
-            limit: Some(100),
-            caller: "classic",
-            max_handle_bytes: None,
-            max_session_bytes: None,
-        })
-        .expect("missing blob fail-open");
-    assert!(!missing_res.available);
-    assert_eq!(missing_res.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
-}
-
-#[test]
-fn evidence_slice_quota_smaller_than_next_utf8_char_reports_quota_exceeded() {
-    use harness_store::{EvidenceAnchor, EvidenceHandleMeta, EvidenceSliceRequest};
-
-    let tmp = TempDir::new().expect("tempdir");
-    let mut cfg = StoreConfig::new(tmp.path());
-    cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
-    let store = Store::open(cfg).expect("open store");
-    let (dev, _ws, sess) = setup_base(&store);
-
-    // 1000 x "中" = 3000 bytes, every character is 3 bytes wide.
-    let cjk_body = "中".repeat(1000);
-    let body_ref = store.put_blob(cjk_body.as_bytes(), "text/plain; charset=utf-8").expect("put cjk blob");
-    let issue = |source: &str| {
-        store
-            .issue_evidence_handle(
-                sess.as_str(),
-                &body_ref.blake3,
-                EvidenceHandleMeta {
-                    captured_bytes: cjk_body.len(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    stdout_lossy: false,
-                    stderr_lossy: false,
-                    streams_merged_not_interleaved: false,
-                    source_tool: source.to_owned(),
-                },
-            )
-            .expect("issue cjk handle")
-    };
-    let read = |handle: &str, anchor: EvidenceAnchor, offset: usize, limit: Option<usize>| {
-        store.read_evidence_slice_by_handle(EvidenceSliceRequest {
-            session_id: sess.as_str(),
+    fn slice_by_handle(
+        &self,
+        session: &SessionId,
+        handle: &str,
+        (anchor, offset, limit): (EvidenceAnchor, usize, Option<usize>),
+        max_handle_bytes: Option<usize>,
+    ) -> Result<HandleEvidenceSlice, StoreError> {
+        self.store.read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: session.as_str(),
             handle,
             anchor,
             offset,
             limit,
             caller: "classic",
-            max_handle_bytes: Some(10),
+            max_handle_bytes,
             max_session_bytes: None,
         })
+    }
+
+    fn metered_bytes(&self) -> usize {
+        let meter = self.store.evidence_read_meter(self.owner.as_str()).unwrap().unwrap();
+        usize::try_from(meter["total_bytes"].as_u64().unwrap()).unwrap()
+    }
+}
+
+/// Output of bash that was captured completely.
+fn complete_capture(captured_bytes: usize) -> EvidenceHandleMeta {
+    EvidenceHandleMeta {
+        captured_bytes,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_lossy: false,
+        stderr_lossy: false,
+        streams_merged_not_interleaved: false,
+        source_tool: "bash".to_owned(),
+    }
+}
+
+#[test]
+fn metadata_of_another_session_says_nothing_about_the_same_bytes() {
+    let fx = Fixture::new();
+    let shared = fx.store.put_blob(b"same output", "text/plain").unwrap();
+    let truncated = fx.json(&json!({"output_ref": shared, "truncated": true}));
+    fx.job_output(&fx.owner, "job-a", &[&shared]);
+    fx.job_output(&fx.stranger, "job-b", &[&shared, &truncated]);
+    assert!(!fx.slice(&fx.owner, &shared.blake3, 0, None).unwrap().truncated);
+    assert!(fx.slice(&fx.stranger, &shared.blake3, 0, None).unwrap().truncated);
+}
+
+#[test]
+fn a_slice_starts_and_ends_at_whole_characters() {
+    let fx = Fixture::new();
+    let body = fx.utf8_output();
+    let read = |offset, limit| fx.slice(&fx.owner, &body.blake3, offset, Some(limit)).expect("slice");
+
+    // 0..11 ends inside 好 and goes back to byte 10.
+    let first = read(0, 11);
+    assert_eq!(first.blob_ref, body.blake3);
+    assert_eq!(first.offset, 0);
+    assert_eq!(first.len, 10);
+    assert_eq!(first.total_len, UTF8_BODY.len());
+    assert_eq!(first.text, "prefix:你");
+    assert!(!first.eof);
+    assert!(!first.truncated);
+    assert!(!first.clipped);
+    assert_eq!(first.content_type, "text/plain; charset=utf-8");
+
+    // 10..21 ends inside 🚀 and goes back to byte 19.
+    let second = read(first.offset + first.len, 11);
+    assert_eq!(second.offset, 10);
+    assert_eq!(second.len, 9);
+    assert_eq!(second.text, "好世界");
+    assert!(!second.eof);
+
+    let last = read(second.offset + second.len, 100);
+    assert_eq!(last.offset, 19);
+    assert_eq!(last.len, 10);
+    assert_eq!(last.text, "🚀suffix");
+    assert!(last.eof);
+    assert!(!last.clipped);
+
+    // 21 is inside 🚀: the slice starts at byte 19 and holds the character.
+    let unaligned = read(21, 4);
+    assert_eq!(unaligned.offset, 19);
+    assert_eq!(unaligned.len, 4);
+    assert_eq!(unaligned.text, "🚀");
+}
+
+#[test]
+fn an_offset_at_or_behind_the_end_is_out_of_bounds() {
+    let fx = Fixture::new();
+    let body = fx.utf8_output();
+    for offset in [UTF8_BODY.len(), UTF8_BODY.len() + 50] {
+        let error = fx.slice(&fx.owner, &body.blake3, offset, Some(10)).expect_err("nothing to read there");
+        assert!(error.to_string().contains("OUT_OF_BOUNDS"), "{error}");
+    }
+}
+
+#[test]
+fn another_session_cannot_tell_whether_a_blob_exists() {
+    let fx = Fixture::new();
+    let body = fx.utf8_output();
+    let foreign = fx.slice(&fx.stranger, &body.blake3, 0, Some(10)).expect_err("evidence of another session");
+    let missing = fx.slice(&fx.stranger, &"0".repeat(64), 0, Some(10)).expect_err("no such blob");
+    assert_eq!(foreign.to_string(), missing.to_string());
+}
+
+#[test]
+fn a_slice_is_clipped_at_8_kib_and_says_that_the_capture_was_truncated() {
+    let fx = Fixture::new();
+    let body = fx.truncated_file_output();
+    let slice = fx.slice(&fx.owner, &body.blake3, 0, Some(20_000)).expect("clipped slice");
+    assert!(slice.clipped);
+    assert_eq!(slice.len, 8192);
+    assert_eq!(slice.total_len, FILE_BODY_BYTES);
+    assert!(slice.truncated);
+    assert!(!slice.eof);
+}
+
+#[test]
+fn a_changed_or_deleted_blob_file_is_an_error() {
+    let fx = Fixture::new();
+    let body = fx.truncated_file_output();
+    let file = fx.blob_file(&body);
+    assert!(file.exists());
+
+    std::fs::write(&file, "B".repeat(FILE_BODY_BYTES)).expect("change the blob file");
+    let changed = fx.slice(&fx.owner, &body.blake3, 0, Some(100)).expect_err("the bytes do not match the hash");
+    assert!(changed.to_string().contains("EVIDENCE_BLOB_CORRUPTED"), "unexpected error: {changed}");
+
+    std::fs::remove_file(&file).expect("delete the blob file");
+    let deleted = fx.slice(&fx.owner, &body.blake3, 0, Some(100)).expect_err("the file is gone");
+    assert!(matches!(deleted, StoreError::NotFound { entity: "blob_file", .. }), "unexpected error: {deleted:?}");
+}
+
+#[test]
+fn a_tail_slice_starts_at_a_whole_character() {
+    let fx = Fixture::new();
+    let body = fx.text(UTF8_BODY);
+    let meta = EvidenceHandleMeta {
+        stdout_lossy: true,
+        streams_merged_not_interleaved: true,
+        ..complete_capture(UTF8_BODY.len())
+    };
+    let handle = fx.handle(&body, meta);
+    assert!(handle.starts_with("evh_"));
+    assert_ne!(handle, body.blake3);
+
+    // The last nine bytes start inside 🚀: the slice starts behind it.
+    let tail = fx.slice_by_handle(&fx.owner, &handle, (EvidenceAnchor::Tail, 0, Some(9)), None).expect("tail slice");
+    assert_eq!(tail.anchor, "tail");
+    assert_eq!(tail.slice_start, 23);
+    assert_eq!(tail.slice_end, 29);
+    assert_eq!(tail.text, "suffix");
+    assert!(tail.has_more);
+    assert_eq!(tail.next_offset, 6);
+    assert!(tail.stdout_lossy);
+    assert!(tail.streams_merged_not_interleaved);
+}
+
+#[test]
+fn a_content_hash_is_not_a_handle() {
+    let fx = Fixture::new();
+    let body = fx.text(UTF8_BODY);
+    fx.handle(&body, complete_capture(UTF8_BODY.len()));
+    let error = fx
+        .slice_by_handle(&fx.owner, &body.blake3, (EvidenceAnchor::Head, 0, Some(10)), None)
+        .expect_err("a hash would let every session read the blob");
+    assert!(error.to_string().contains("opaque session handle"), "{error}");
+}
+
+#[test]
+fn another_session_cannot_tell_whether_a_handle_exists() {
+    let fx = Fixture::new();
+    let handle = fx.handle(&fx.text(UTF8_BODY), complete_capture(UTF8_BODY.len()));
+    let read = |handle: &str| fx.slice_by_handle(&fx.stranger, handle, (EvidenceAnchor::Head, 0, Some(10)), None);
+    let foreign = read(&handle).expect_err("handle of another session");
+    let missing = read("evh_000000000000000000000000").expect_err("no such handle");
+    assert_eq!(foreign.to_string(), missing.to_string());
+}
+
+#[test]
+fn reads_by_handle_are_clipped_and_counted_against_the_quota() {
+    let fx = Fixture::new();
+    let small = fx.handle(&fx.text(UTF8_BODY), complete_capture(UTF8_BODY.len()));
+    let meta = EvidenceHandleMeta {
+        stdout_truncated: true,
+        stderr_truncated: true,
+        stderr_lossy: true,
+        ..complete_capture(FILE_BODY_BYTES)
+    };
+    let big = fx.handle(&fx.text(&"A".repeat(FILE_BODY_BYTES)), meta);
+
+    let tail = fx.slice_by_handle(&fx.owner, &small, (EvidenceAnchor::Tail, 0, Some(9)), None).expect("small slice");
+    assert_eq!(tail.text.len(), 6);
+    let clipped =
+        fx.slice_by_handle(&fx.owner, &big, (EvidenceAnchor::Head, 0, Some(20_000)), None).expect("clipped slice");
+    assert!(clipped.clipped);
+    assert_eq!(clipped.slice_end - clipped.slice_start, 8192);
+    assert!(clipped.stdout_truncated && clipped.stderr_truncated && clipped.stderr_lossy);
+    assert!(clipped.available);
+    assert_eq!(fx.metered_bytes(), 6 + 8192);
+
+    let error = fx
+        .slice_by_handle(&fx.owner, &big, (EvidenceAnchor::Head, 8192, Some(100)), Some(8192))
+        .expect_err("the quota of the handle is used up");
+    assert!(error.to_string().contains("QUOTA_EXCEEDED"), "{error}");
+}
+
+/// The model gets a message it can act on instead of a failed call.
+#[test]
+fn a_handle_of_a_changed_or_deleted_blob_file_is_unavailable() {
+    let fx = Fixture::new();
+    let body = fx.text(&"A".repeat(FILE_BODY_BYTES));
+    let handle = fx.handle(&body, complete_capture(FILE_BODY_BYTES));
+    let file = fx.blob_file(&body);
+    let read = || {
+        fx.slice_by_handle(&fx.owner, &handle, (EvidenceAnchor::Head, 0, Some(100)), None).expect("an answer, no error")
     };
 
+    std::fs::write(&file, "B".repeat(FILE_BODY_BYTES)).expect("change the blob file");
+    let changed = read();
+    assert!(!changed.available);
+    assert!(!changed.has_more);
+    assert_eq!(changed.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
+    assert!(changed.message.as_deref().unwrap().contains("证据缺失"));
+
+    std::fs::remove_file(&file).expect("delete the blob file");
+    let deleted = read();
+    assert!(!deleted.available);
+    assert_eq!(deleted.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
+}
+
+#[test]
+fn a_quota_smaller_than_the_next_character_is_used_up() {
+    let fx = Fixture::new();
+    // Every character is 3 bytes wide.
+    let body = fx.text(&"中".repeat(1000));
+    let issue = || fx.handle(&body, complete_capture(3000));
+    let read =
+        |handle: &str, anchor, offset, limit| fx.slice_by_handle(&fx.owner, handle, (anchor, offset, limit), Some(10));
+
     for anchor in [EvidenceAnchor::Head, EvidenceAnchor::Tail] {
-        let handle = issue("bash");
+        let handle = issue();
         let first = read(&handle, anchor, 0, None).expect("first slice");
         assert_eq!(first.slice_end - first.slice_start, 9);
         assert_eq!(first.next_offset, 9);
-        // 1 byte of handle quota left, next character needs 3.
-        let err = read(&handle, anchor, first.next_offset, None).expect_err("quota smaller than next char must reject");
-        assert!(err.to_string().contains("QUOTA_EXCEEDED"), "{err}");
-        // An explicit tiny limit chosen by the caller is still a valid empty page.
-        let fresh = issue("bash");
-        let tiny = read(&fresh, anchor, 0, Some(2)).expect("tiny caller limit");
+        // One byte of the quota is left.
+        let error = read(&handle, anchor, first.next_offset, None).expect_err("the next character needs 3 bytes");
+        assert!(error.to_string().contains("QUOTA_EXCEEDED"), "{error}");
+        // A tiny limit that the caller chose is still a valid empty page.
+        let tiny = read(&issue(), anchor, 0, Some(2)).expect("tiny limit");
         assert!(tiny.text.is_empty());
         assert!(tiny.has_more);
     }
 
-    // Ref path: session quota smaller than the next character.
-    store
-        .append_event_idempotent(
-            IdempotentCommand {
-                device_id: dev.clone(),
-                command_id: CommandId::new("cmd-ev-cjk-quota"),
-                method: "job.changed".to_owned(),
-                params_hash: "h-cjk-quota".to_owned(),
-                expected_seq: None,
-                created_at_ms: 1010,
-            },
-            AppendEventRequest {
-                event_id: EventId::new("ev-job-cjk-quota"),
-                stream_id: StreamId::new(sess.as_str()),
-                event_type: "job.changed".to_owned(),
-                event_version: 1,
-                at_ms: 1010,
-                operation_id: None,
-                run_id: None,
-                payload_json: json!({
-                    "job_id": "job-cjk-quota",
-                    "kind": "exec",
-                    "state": "succeeded",
-                    "output_refs": [body_ref],
-                }),
-            },
-        )
-        .expect("append job.changed event");
-    let meter = store.evidence_read_meter(sess.as_str()).unwrap().unwrap();
-    let used = usize::try_from(meter["total_bytes"].as_u64().unwrap()).unwrap();
-    let ref_err = store
-        .read_evidence_slice_metered(sess.as_str(), &body_ref.blake3, 0, None, "classic", Some(used + 2))
-        .expect_err("ref quota smaller than next char must reject");
-    assert!(ref_err.to_string().contains("QUOTA_EXCEEDED"), "{ref_err}");
+    // The same with the quota of the session and a slice by content hash.
+    fx.job_output(&fx.owner, "job-cjk", &[&body]);
+    let quota = Some(fx.metered_bytes() + 2);
+    let error = fx
+        .store
+        .read_evidence_slice_metered(fx.owner.as_str(), &body.blake3, 0, None, "classic", quota)
+        .expect_err("the next character needs 3 bytes");
+    assert!(error.to_string().contains("QUOTA_EXCEEDED"), "{error}");
 }
