@@ -1311,7 +1311,7 @@ fn skeletonize_message(msg: &Message) -> Option<String> {
         let joined = parts.join("\n");
         for note in &msg.extracted_notes {
             let norm_content = normalize_newlines(&note.content);
-            if !joined.contains(&"<note".to_string()) || !joined.contains(&norm_content) {
+            if !joined.contains("<note") || !joined.contains(&norm_content) {
                 let mut cloned_note = note.clone();
                 cloned_note.content = norm_content;
                 parts.push(format_extracted_note(&cloned_note));

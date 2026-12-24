@@ -327,7 +327,7 @@ impl TestRpc {
             let frame = self.ws.next().await.unwrap().unwrap();
             if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
                 let v: Value = serde_json::from_str(&text).unwrap();
-                if v["id"] == self.id {
+                if v["id"].as_str() == Some(self.id.to_string().as_str()) {
                     assert!(v.get("error").is_none(), "{method}: {v}");
                     return v["result"].clone();
                 }
