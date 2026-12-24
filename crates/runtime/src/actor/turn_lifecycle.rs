@@ -210,7 +210,7 @@ where
         };
         tokio::pin!(converge);
         if tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut converge).await.is_err() {
-            tracing::warn!(session_id = %self.session_id.0, "timed out waiting for aborted session step/tool tasks; cancellation remains signalled");
+            eprintln!("session {}: aborted tasks are still running; they stay cancelled", self.session_id);
         }
     }
 

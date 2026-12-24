@@ -624,7 +624,7 @@ fn execute_store_revert_inner(
             }
             if let Some(id) = intent_id {
                 if let Err(err) = clear_rewind_intent(store, &id, REWIND_COMPLETE) {
-                    tracing::warn!(intent_id = %id, %err, "could not clear completed rewind intent");
+                    eprintln!("could not clear completed revert record {id}: {err}");
                 }
             }
             res
@@ -654,7 +654,7 @@ fn execute_store_revert_inner(
             }
             if let Some(id) = intent_id {
                 if let Err(err) = clear_rewind_intent(store, &id, REWIND_PENDING) {
-                    tracing::warn!(intent_id = %id, %err, "could not clear compensated rewind intent");
+                    eprintln!("could not clear undone revert record {id}: {err}");
                 }
             }
             return Err(tx_err.into());

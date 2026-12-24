@@ -543,13 +543,10 @@ where
                     // A newly committed native window cannot rewind to the
                     // old UUID. The first automatic squash has no safe cut
                     // until a new native turn is sealed; this is expected.
-                    if !turn.explicit_squash_requested
-                        && tx_anchor.is_none()
-                        && tx_cp.as_ref().is_some_and(|cp| cp.checkpoint_id.as_str().starts_with("ckpt-handoff-"))
+                    if turn.explicit_squash_requested
+                        || tx_anchor.is_some()
+                        || !tx_cp.as_ref().is_some_and(|cp| cp.checkpoint_id.as_str().starts_with("ckpt-handoff-"))
                     {
-                        tracing::info!(session_id = %self.session_id.0,
-                            "Automatic squash skipped: the fresh window has no native rewind anchor yet");
-                    } else {
                         turn.events.push(PersistentEvent::ProviderWarning {
                             code: "REWIND_SQUASH_SKIPPED".into(),
                             message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),

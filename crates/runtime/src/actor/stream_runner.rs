@@ -168,7 +168,7 @@ pub(super) async fn execute_backend_step<B: RuntimeBackend>(
         let Some((retry, ms)) = delays.next() else {
             return Err(failure);
         };
-        tracing::warn!(step = %req.step_id, retry = retry + 1, delay_ms = ms, "retrying interrupted API stream");
+        eprintln!("step {}: model stream was interrupted, retry {} in {ms} ms", req.step_id, retry + 1);
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(StepFailure { error: ProviderError::Cancelled, ..failure }),
