@@ -2,6 +2,7 @@ import type { JSX } from "solid-js";
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
 import { copyText } from "../lib/clipboard.ts";
 import { createHighlighter, fenceLanguage } from "../lib/highlight.ts";
+import { sameList } from "../lib/sameList.ts";
 
 function safeLink(href: string): string | undefined {
   if (/[\u0000-\u0020\u007f]/.test(href)) return;
@@ -358,8 +359,6 @@ function render(block: Block): JSX.Element {
       return <p>{inline(block.text ?? "")}</p>;
   }
 }
-const sameList = (a?: readonly unknown[], b?: readonly unknown[]) =>
-  a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]));
 const sameBlock = (a: Block, b: Block) =>
   a.kind === b.kind &&
   a.text === b.text &&

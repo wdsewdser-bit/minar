@@ -42,6 +42,10 @@ export type FlowSegment =
   | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
   | { kind: "window"; key: string; epochId?: string; detail: string };
 
+/** The segment as its own type, or nothing when it is of another kind. */
+export const ofKind = <K extends FlowSegment["kind"]>(segment: FlowSegment, kind: K) =>
+  segment.kind === kind ? (segment as Extract<FlowSegment, { kind: K }>) : undefined;
+
 /** A controlled quota wrap ends the model turn, not its background work. */
 export const isQuotaWrapFinish = (e: DurableEvent) =>
   e.type === "run.finished" && e.data.reason === "quota_paused" && e.data.status === "cancelled";
