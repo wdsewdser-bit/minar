@@ -1,6 +1,7 @@
 //! Bridge between the run_code runner and per-session tools.
 
 use super::*;
+use permissions::{ApprovalPolicy, Gate};
 
 mod receipt;
 
@@ -105,6 +106,13 @@ pub(super) fn upsert_hot_file_in_batch(
         is_pinned: false,
     };
     harness_runtime::TowerEngine::merge_hot_file_entry(hot_files, entry);
+}
+
+/// Adds the files that a batch has changed.
+pub(super) fn add_changed_files(hot_files: &mut Vec<harness_context::HotFileEntry>, report: &BatchReport) {
+    for change in report.changes.iter().filter(|change| !change.is_unchanged()) {
+        upsert_hot_file_in_batch(hot_files, &change.path, &change.after_rev_short);
+    }
 }
 
 /// 从 read / h.read 返回载荷提取 (path, rev_short)。
@@ -607,27 +615,27 @@ impl SessionRunCodeHost {
             let action = canonical_permission_action(tool);
             let ws_root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
             let resources = permissions::approval_resources(tool, &args, Some(&ws_root));
-            let always =
-                !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
             let policy = if detached {
-                self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into())
+                self.pinned_policy.as_deref().map_or(ApprovalPolicy::DenyUnapproved, ApprovalPolicy::from)
             } else {
-                self.policy.lock().expect("policy").clone()
+                ApprovalPolicy::from(self.policy.lock().expect("policy").as_str())
             };
-            let resuming = keeper.is_some_and(|k| k.resuming_approval(tool));
-            if resuming
-                || (policy != "auto_approve" && !(policy == "auto_edits" && is_file_write_tool(tool)) && !always)
-            {
+            let gate = if keeper.is_some_and(|k| k.resuming_approval(tool)) {
+                Gate::Ask
+            } else {
+                policy.gate(is_file_write_tool(tool), || {
+                    let names = [tool, action];
+                    !detached && self.permissions.always_allows(&self.permission_session, &names, &resources)
+                })
+            };
+            if gate != Gate::Allow {
                 if detached {
                     return Err(ToolsError::PermissionDenied(
                         "PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into(),
                     ));
                 }
-                if !resuming && policy == "deny_unapproved" {
-                    return Err(ToolsError::PermissionDenied(format!(
-                        "PERMISSION_DENIED: policy '{}' forbids unapproved '{tool}'",
-                        policy
-                    )));
+                if gate == Gate::Deny {
+                    return Err(ToolsError::PermissionDenied(permissions::denied(tool)));
                 }
 
                 let rpc_async_cancel = CancellationToken::new();

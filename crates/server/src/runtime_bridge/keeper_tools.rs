@@ -189,7 +189,7 @@ impl SessionToolRunner {
         let runner = self.clone();
         tokio::task::spawn_blocking(move || {
             let _execution = execution;
-            let (state, exit, output, payload) = match job.collect(&runner.jobs, &runner.store) {
+            let (state, exit, output, (shown_state, card)) = match job.collect(&runner.jobs, &runner.store) {
                 Ok(mut result) => {
                     runner.gateway.lock().expect("gateway").finish_bash(&mut result);
                     let state = match result.status {
@@ -201,31 +201,19 @@ impl SessionToolRunner {
                     let val = serde_json::to_value(&result).expect("serializable bash result");
                     let output = val.to_string();
                     let display = tool_display::build_tool_display("bash", &val);
-                    let payload = json!({"state":"completed", "output":output.chars().take(16000).collect::<String>(),
-                        "output_truncated":output.chars().count() > 16000, "display":display});
-                    (state, result.exit_code, output, payload)
+                    let (shown, cut) = tool_dispatch::card_output(&output);
+                    let card = json!({"output": shown, "output_truncated": cut, "display": display});
+                    (state, result.exit_code, output, ("completed", card))
                 }
                 Err(error) => {
                     let output = error.to_string();
                     let display = tool_display::build_tool_error_display("bash", &output);
-                    let payload = json!({"state":"failed","error":output,"display":display});
-                    (harness_tools::JobState::Failed, None, output, payload)
+                    let card = json!({"error": output, "display": display});
+                    (harness_tools::JobState::Failed, None, output, ("failed", card))
                 }
             };
             if let Some(call_id) = job.call_id {
-                let mut payload = payload;
-                payload["call_id"] = json!(call_id);
-                payload["name"] = json!("bash");
-                payload["effect_class"] = json!("exec");
-                append_observed_event(
-                    &runner.dispatcher,
-                    &runner.session_id,
-                    "tool.state",
-                    None,
-                    payload,
-                    None,
-                    auth::now_ms(),
-                );
+                runner.tool_card(&call_id, "bash", "exec", shown_state, card);
             }
             runner.jobs.finish_job_with_result(&job.id, state, exit, vec![], None, Some(output), 0);
         });
