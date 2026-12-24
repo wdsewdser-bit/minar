@@ -109,6 +109,12 @@ function Start-HarnessInstance($Descriptor, [string]$LogBase) {
     }
     return [pscustomobject]@{id=$p.Id; ticks=$p.StartTime.ToUniversalTime().Ticks; process=$p; stdout="$LogBase.out"; stderr="$LogBase.err"}
 }
+# disk-check.ps1 keeps the releases of every home in this list. Call it while holding the release lock.
+function Register-HarnessHome([string]$ReleaseRoot, [string]$HarnessHome) {
+    $list = Join-Path $ReleaseRoot '.homes'
+    if ((Test-Path -LiteralPath $list -PathType Leaf) -and [IO.File]::ReadAllLines($list) -contains $HarnessHome) { return }
+    [IO.File]::AppendAllText($list, $HarnessHome + [Environment]::NewLine)
+}
 # The backend_commit that the executable of a release reports. The keeper and the deploy state name a dev build
 # (hot-dev.ps1) by the commit it was made on, but its executable reports its own stamp.
 function Get-HarnessBuildId($Descriptor) {

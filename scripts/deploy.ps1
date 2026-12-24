@@ -1153,6 +1153,7 @@ try {
     # Serialize across ports in the same home and across homes sharing build/release storage.
     $Locks += LockFile (Join-Path $HarnessHome 'deploy.lock')
     $Locks += LockFile (Join-Path $ReleaseRoot '.deploy.lock')
+    Register-HarnessHome $ReleaseRoot $HarnessHome
     # Re-read state only after locking (the pre-lock value is for dry-run planning only).
     $state = $null
     if (Test-Path -LiteralPath $StatePath) { $state = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json }
