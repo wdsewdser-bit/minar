@@ -1,12 +1,14 @@
 //! Shared constructor for child processes, including those started by a windowless parent.
 
 pub mod browser;
+mod held_files;
 mod home;
 mod identity;
 pub mod keeper;
 mod node;
 mod private;
 mod resource;
+pub use held_files::{is_held, retry_while_held};
 pub use home::{harness_home, harness_home_in, user_home, user_home_in};
 pub use identity::process_start;
 pub use node::node_bin;

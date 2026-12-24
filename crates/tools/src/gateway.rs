@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use harness_store::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice, Store, StoreError,
@@ -147,10 +147,24 @@ pub struct BatchOutcome<T> {
     pub report: BatchReport,
 }
 
-/// 外部可持有的工作区写租约，用于测试或跨组件阻塞同工作区并发写。
-/// Workspace write lease guard; prevents concurrent writes via WORKSPACE_LOCKED.
-pub struct WorkspaceWriteLease<'a> {
-    _guard: MutexGuard<'a, ()>,
+/// Take the write lease of a workspace. Another job of the session holds it for the moment of one write, so wait for a
+/// quarter of a second; a verification holds it for minutes, and then the call is refused.
+pub fn write_lease<'a>(lock: &'a Mutex<()>, refused: &str, detail: Value) -> Result<MutexGuard<'a, ()>, ToolsError> {
+    let started = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            // The lock protects no data that a panic could have left half done.
+            Err(TryLockError::Poisoned(guard)) => return Ok(guard.into_inner()),
+            Err(TryLockError::WouldBlock) if started.elapsed() < Duration::from_millis(250) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                let message = format!("workspace write lease is held; {refused}");
+                return Err(ToolsError::rejected(RejectionCode::WorkspaceLocked, message, detail));
+            }
+        }
+    }
 }
 
 /// A keeper fork owns the entire journal. Preserve its indices, not just the
@@ -539,13 +553,7 @@ impl ToolGateway {
                     .to_owned(),
             ));
         }
-        let guard = lock.try_lock().map_err(|_| {
-            ToolsError::rejected(
-                RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot execute h.verify_targets",
-                json!({ "targets": opts.targets }),
-            )
-        })?;
+        let guard = write_lease(lock, "cannot execute h.verify_targets", json!({ "targets": opts.targets }))?;
         // Do not fall back implicitly to an older green attempt after a new
         // check fails before it can return a receipt.
         self.last_verify_result = None;
@@ -706,16 +714,9 @@ impl ToolGateway {
             self.store.clone(),
         );
         move || {
-            let _guard = lock.try_lock().map_err(|_| {
-                ToolsError::rejected(
-                    RejectionCode::WorkspaceLocked,
-                    "workspace write lease is held; cannot execute h.bash",
-                    json!({"cmd":cmd}),
-                )
-            })?;
             // Arbitrary shell writes cannot be predicted. Serialize admission only;
             // file tools use path locks and revision CAS at the actual write.
-            drop(_guard);
+            drop(write_lease(&lock, "cannot execute h.bash", json!({ "cmd": cmd }))?);
             execute_bash(&root, &cmd, opts, &features, &jobs, Some(&store))
         }
     }
@@ -1017,19 +1018,6 @@ impl ToolGateway {
         self.daemons.list()
     }
 
-    /// 尝试立即获取工作区写租约；若已被占用返回 WORKSPACE_LOCKED。
-    /// Try to acquire the workspace write lease immediately; reject with WORKSPACE_LOCKED if held.
-    pub fn try_acquire_write_lease(&self) -> Result<WorkspaceWriteLease<'_>, ToolsError> {
-        match self.write_lock.try_lock() {
-            Ok(guard) => Ok(WorkspaceWriteLease { _guard: guard }),
-            Err(_) => Err(ToolsError::rejected(
-                RejectionCode::WorkspaceLocked,
-                "workspace write lease is already held by another operation",
-                json!({ "workspace_root": self.workspace_root.display().to_string() }),
-            )),
-        }
-    }
-
     /// h.read：读取文件行切片或大纲，带 BLAKE3 摘要与 rev_short。
     /// h.read: read file slice or outline with BLAKE3 digest and rev_short.
     pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
@@ -1094,193 +1082,112 @@ impl ToolGateway {
         edits: Vec<EditHunk>,
         expected_rev: &str,
     ) -> Result<FileMutationResult, ToolsError> {
-        let lock = Arc::clone(&self.write_lock);
-        let _guard = lock.try_lock().map_err(|_| {
-            ToolsError::rejected(
-                RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot apply h.edit",
-                json!({ "path": path }),
-            )
-        })?;
-
+        let lock = self.write_lock();
+        let _guard = write_lease(&lock, "cannot apply h.edit", json!({ "path": path }))?;
         let prepared = prepare_edit(&self.workspace_root, path, edits, expected_rev)?;
-        let after_blob_ref = BlobRef::from_bytes(&prepared.after_bytes, "application/octet-stream");
-        let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
-
-        // 第一阶段：写盘前先持久化写前 BLAKE3 快照与 phase='prepared' 审计记录。
-        // Phase 1: Persist pre-write BLAKE3 snapshot & phase='prepared' before modifying disk.
-        let entry_idx = self.journal.prepare_change_with_origin(
-            batch_id,
-            &prepared.wp,
-            ChangeOperation::Replace,
-            Some(&prepared.before_bytes),
-            self.active_batch.as_ref().and_then(|b| b.bridge_origin.clone()),
-        )?;
-        let change_id = self.journal.entries()[entry_idx].change_id.to_string();
-
-        // 写盘前先登记进 active_batch，确保即便后续 store 报错也能被批次自动回滚。
-        // Register entry_idx in active_batch before disk write so post-write store failures still roll back.
-        if let Some(batch) = self.active_batch.as_mut() {
-            batch.entry_indices.push(entry_idx);
-        }
-
-        // 第二阶段：带 rename 前置 CAS 校验的原子写入；若 I/O 失败标为 uncertain 并返回 OPERATION_UNCERTAIN。
-        // Phase 2: Atomic CAS write; on I/O failure mark uncertain and reject with OPERATION_UNCERTAIN.
-        if let Err(err) = atomic_write_bytes_cas(&prepared.wp.abs, Some(&prepared.before_blake3), &prepared.after_bytes)
-        {
-            if err.rejection_code() == Some(RejectionCode::StaleRevision) {
-                if let Some(batch) = self.active_batch.as_mut() {
-                    batch.entry_indices.pop();
-                }
-                self.journal.abort_prepared_change(entry_idx);
-                return Err(err);
-            }
-            self.journal.mark_uncertain(entry_idx);
-            return Err(ToolsError::rejected(
-                RejectionCode::OperationUncertain,
-                format!("disk write failed for {}: {err}", prepared.wp.display),
-                json!({
-                    "change_id": change_id,
-                    "path": prepared.wp.display,
-                    "before_blake3": prepared.before_blake3,
-                    "cause": err.to_string(),
-                }),
-            ));
-        }
-
-        // 写盘成功立即在内存标记 Applied（无失败路径），再持久化至 store。
-        // Immediately mark Applied in memory upon disk write success before store persistence.
-        self.journal.mark_applied_in_memory(entry_idx, after_blob_ref, prepared.unified_diff.clone());
-
-        let result = FileMutationResult {
-            change_id,
-            path: prepared.wp.display.clone(),
-            operation: ChangeOperation::Replace,
-            before_rev_short: Some(prepared.before_rev_short),
-            before_blake3: Some(prepared.before_blake3),
-            after_rev_short: prepared.after_rev_short,
-            after_blake3: prepared.after_blake3,
-            unified_diff: prepared.unified_diff.clone(),
-        };
-
-        if let Some(batch) = self.active_batch.as_mut() {
-            batch.touched_files.push(TouchedFile {
-                path_display: prepared.wp.display,
-                abs_path: prepared.wp.abs,
-                operation: ChangeOperation::Replace,
-            });
-            batch.changes.push(result.clone());
-        }
-
-        if let Err(err) = self.journal.persist_applied_in_store(
-            entry_idx,
-            Some(&prepared.before_bytes),
-            Some(&prepared.after_bytes),
-            &prepared.unified_diff,
-        ) {
-            if self.active_batch.is_none() {
-                let _ = self.journal.rollback_entries(&[entry_idx]);
-            }
-            return Err(err);
-        }
-
-        Ok(result)
+        self.commit_write(prepared)
     }
 
     /// h.write：两阶段整文件写入/新建，带可选 expected_rev、防盲覆盖保护与 CAS 落盘。
     /// h.write: two-phase full-file write/create with expected_rev CAS protection.
     pub fn write(&mut self, path: &str, content: &str, opts: WriteOptions) -> Result<FileMutationResult, ToolsError> {
-        let lock = Arc::clone(&self.write_lock);
-        let _guard = lock.try_lock().map_err(|_| {
-            ToolsError::rejected(
-                RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot apply h.write",
-                json!({ "path": path }),
-            )
-        })?;
-
+        let lock = self.write_lock();
+        let _guard = write_lease(&lock, "cannot apply h.write", json!({ "path": path }))?;
         let prepared = prepare_write(&self.workspace_root, path, content, opts)?;
         self.commit_write(prepared)
     }
 
     fn commit_write(&mut self, prepared: crate::files::PreparedWrite) -> Result<FileMutationResult, ToolsError> {
-        let after_blob_ref = BlobRef::from_bytes(&prepared.after_bytes, "application/octet-stream");
-        let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
-
-        // 第一阶段：持久化写前快照与 phase='prepared'。
-        // Phase 1: Persist pre-write snapshot and phase='prepared'.
-        let entry_idx = self.journal.prepare_change_with_origin(
-            batch_id,
-            &prepared.wp,
-            prepared.operation,
-            prepared.before_bytes.as_deref(),
-            self.active_batch.as_ref().and_then(|b| b.bridge_origin.clone()),
-        )?;
-        let change_id = self.journal.entries()[entry_idx].change_id.to_string();
-
-        if let Some(batch) = self.active_batch.as_mut() {
-            batch.entry_indices.push(entry_idx);
+        let before_blake3 = prepared.before_blake3.as_deref();
+        let entry_idx = self.begin_change(&prepared.wp, prepared.operation, prepared.before_bytes.as_deref())?;
+        if let Err(err) = atomic_write_bytes_cas(&prepared.wp.abs, before_blake3, &prepared.after_bytes) {
+            return Err(self.fail_change(entry_idx, before_blake3, err));
         }
-
-        // 第二阶段：CAS 原子落盘，I/O 失败标 uncertain 并返回 OPERATION_UNCERTAIN。
-        // Phase 2: Atomic CAS disk write; on I/O error mark uncertain and reject with OPERATION_UNCERTAIN.
-        if let Err(err) =
-            atomic_write_bytes_cas(&prepared.wp.abs, prepared.before_blake3.as_deref(), &prepared.after_bytes)
-        {
-            if err.rejection_code() == Some(RejectionCode::StaleRevision) {
-                if let Some(batch) = self.active_batch.as_mut() {
-                    batch.entry_indices.pop();
-                }
-                self.journal.abort_prepared_change(entry_idx);
-                return Err(err);
-            }
-            self.journal.mark_uncertain(entry_idx);
-            return Err(ToolsError::rejected(
-                RejectionCode::OperationUncertain,
-                format!("disk write failed for {}: {err}", prepared.wp.display),
-                json!({
-                    "change_id": change_id,
-                    "path": prepared.wp.display,
-                    "before_blake3": prepared.before_blake3,
-                    "cause": err.to_string(),
-                }),
-            ));
-        }
-
-        self.journal.mark_applied_in_memory(entry_idx, after_blob_ref, prepared.unified_diff.clone());
-
+        let after_blob = BlobRef::from_bytes(&prepared.after_bytes, "application/octet-stream");
+        self.journal.mark_applied_in_memory(entry_idx, after_blob, prepared.unified_diff.clone());
         let result = FileMutationResult {
-            change_id,
-            path: prepared.wp.display.clone(),
+            change_id: self.journal.entries()[entry_idx].change_id.to_string(),
+            path: prepared.wp.display,
             operation: prepared.operation,
             before_rev_short: prepared.before_rev_short,
             before_blake3: prepared.before_blake3,
             after_rev_short: prepared.after_rev_short,
             after_blake3: prepared.after_blake3,
-            unified_diff: prepared.unified_diff.clone(),
+            unified_diff: prepared.unified_diff,
         };
+        let (before, after) = (prepared.before_bytes.as_deref(), Some(prepared.after_bytes.as_slice()));
+        self.finish_change(entry_idx, prepared.wp.abs, result, before, after)
+    }
 
+    /// First phase of a change: the content before it and a row `prepared` are stored before the disk changes. From
+    /// here on the change is part of the active batch, so that a failure after the disk write is rolled back as well.
+    fn begin_change(
+        &mut self,
+        wp: &crate::files::WorkspacePath,
+        operation: ChangeOperation,
+        before: Option<&[u8]>,
+    ) -> Result<usize, ToolsError> {
+        let (batch_id, origin) =
+            self.active_batch.as_ref().map(|b| (b.batch_id, b.bridge_origin.clone())).unzip();
+        let entry_idx =
+            self.journal.prepare_change_with_origin(batch_id, wp, operation, before, origin.flatten())?;
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.entry_indices.push(entry_idx);
+        }
+        Ok(entry_idx)
+    }
+
+    /// The disk write failed. In most cases the file is certain to be as before: then no trace of the change stays.
+    fn fail_change(&mut self, entry_idx: usize, before_blake3: Option<&str>, err: ToolsError) -> ToolsError {
+        let entry = &self.journal.entries()[entry_idx];
+        let (path, change_id) = (entry.path_display.clone(), entry.change_id.to_string());
+        if let ToolsError::Rejection(rejection) = &err {
+            if rejection.code == RejectionCode::OperationUncertain {
+                self.journal.mark_uncertain(entry_idx);
+                return ToolsError::rejected(
+                    RejectionCode::OperationUncertain,
+                    format!("disk write failed for {path}: {}", rejection.message),
+                    json!({
+                        "change_id": change_id,
+                        "path": path,
+                        "before_blake3": before_blake3,
+                        "cause": rejection.message,
+                    }),
+                );
+            }
+        }
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.entry_indices.pop();
+        }
+        self.journal.abort_prepared_change(entry_idx);
+        let ToolsError::Io(cause) = err else { return err };
+        let holder = if harness_process::is_held(&cause) { "; another program may have it open" } else { "" };
+        ToolsError::Io(std::io::Error::new(cause.kind(), format!("{path} was not changed: {cause}{holder}")))
+    }
+
+    /// Last phase: the disk has the new state, the batch and the store learn about it.
+    fn finish_change(
+        &mut self,
+        entry_idx: usize,
+        abs_path: PathBuf,
+        result: FileMutationResult,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> Result<FileMutationResult, ToolsError> {
         if let Some(batch) = self.active_batch.as_mut() {
             batch.touched_files.push(TouchedFile {
-                path_display: prepared.wp.display,
-                abs_path: prepared.wp.abs,
-                operation: prepared.operation,
+                path_display: result.path.clone(),
+                abs_path,
+                operation: result.operation,
             });
             batch.changes.push(result.clone());
         }
-
-        if let Err(err) = self.journal.persist_applied_in_store(
-            entry_idx,
-            prepared.before_bytes.as_deref(),
-            Some(&prepared.after_bytes),
-            &prepared.unified_diff,
-        ) {
+        if let Err(err) = self.journal.persist_applied_in_store(entry_idx, before, after, &result.unified_diff) {
             if self.active_batch.is_none() {
                 let _ = self.journal.rollback_entries(&[entry_idx]);
             }
             return Err(err);
         }
-
         Ok(result)
     }
 
@@ -1313,51 +1220,22 @@ impl ToolGateway {
         }
         let before_text = crate::text_codec::decode(&raw).map(|(t, _)| t).unwrap_or_default();
         let diff = crate::files::build_unified_diff(&wp.display, &before_text, "");
-        let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
-        let entry_idx = self.journal.prepare_change_with_origin(
-            batch_id,
-            &wp,
-            ChangeOperation::Delete,
-            Some(&raw),
-            self.active_batch.as_ref().and_then(|b| b.bridge_origin.clone()),
-        )?;
-        let change_id = self.journal.entries()[entry_idx].change_id.to_string();
-        if let Some(batch) = self.active_batch.as_mut() {
-            batch.entry_indices.push(entry_idx);
-        }
+        let entry_idx = self.begin_change(&wp, ChangeOperation::Delete, Some(&raw))?;
         if let Err(err) = crate::files::atomic_remove_file_cas(&wp.abs, &full) {
-            self.journal.abort_prepared_change(entry_idx);
-            if let Some(batch) = self.active_batch.as_mut() {
-                batch.entry_indices.pop();
-            }
-            return Err(err);
+            return Err(self.fail_change(entry_idx, Some(&full), err));
         }
         self.journal.mark_deleted_in_memory(entry_idx, diff.clone());
         let result = FileMutationResult {
-            change_id,
-            path: wp.display.clone(),
+            change_id: self.journal.entries()[entry_idx].change_id.to_string(),
+            path: wp.display,
             operation: ChangeOperation::Delete,
             before_rev_short: Some(short),
             before_blake3: Some(full),
             after_rev_short: String::new(),
             after_blake3: String::new(),
-            unified_diff: diff.clone(),
+            unified_diff: diff,
         };
-        if let Some(batch) = self.active_batch.as_mut() {
-            batch.touched_files.push(TouchedFile {
-                path_display: wp.display,
-                abs_path: wp.abs,
-                operation: ChangeOperation::Delete,
-            });
-            batch.changes.push(result.clone());
-        }
-        if let Err(err) = self.journal.persist_applied_in_store(entry_idx, Some(&raw), None, &diff) {
-            if self.active_batch.is_none() {
-                let _ = self.journal.rollback_entries(&[entry_idx]);
-            }
-            return Err(err);
-        }
-        Ok(result)
+        self.finish_change(entry_idx, wp.abs, result, Some(&raw), None)
     }
 
     /// h.apply_patch：默认先解析并在内存里校验整个补丁，全部通过后才逐文件写入（每个文件照常记 file_change）。
@@ -1375,14 +1253,8 @@ impl ToolGateway {
         partial: bool,
     ) -> Result<Vec<FileMutationResult>, ToolsError> {
         let ops = crate::apply_patch::parse(patch)?;
-        let lock = Arc::clone(&self.write_lock);
-        let _guard = lock.try_lock().map_err(|_| {
-            ToolsError::rejected(
-                RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot apply patch",
-                json!({}),
-            )
-        })?;
+        let lock = self.write_lock();
+        let _guard = write_lease(&lock, "cannot apply patch", json!({}))?;
         if !partial {
             let planned = crate::apply_patch::plan(&self.workspace_root, ops)?;
             return self.commit_planned_actions(planned);
@@ -1770,7 +1642,7 @@ impl ToolGateway {
         timeout: Duration,
         mut checkpoint: impl FnMut() -> Result<(), ToolsError>,
     ) -> Result<bool, ToolsError> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         loop {
             checkpoint()?;
@@ -2038,6 +1910,48 @@ mod tests {
         }
         let twice = serde_json::from_str::<BashCall>(r#"{"cmd":"make","cmd":"cargo test"}"#).unwrap_err();
         assert!(twice.to_string().contains("duplicate field `cmd`"), "{twice}");
+    }
+
+    #[test]
+    fn a_write_waits_for_the_moment_in_which_another_job_writes() {
+        let lock = Mutex::new(());
+        let waited_out = || {
+            std::thread::scope(|scope| {
+                let held = lock.lock().unwrap();
+                let other = scope.spawn(|| write_lease(&lock, "cannot write", Value::Null).is_ok());
+                std::thread::sleep(Duration::from_millis(20));
+                drop(held);
+                other.join().unwrap()
+            })
+        };
+        // Under load the pause can outlast the patience, so one overlap of several is enough.
+        assert!((0..20).any(|_| waited_out()));
+    }
+
+    #[test]
+    fn a_failed_write_is_uncertain_only_when_the_file_is_not_as_before() {
+        let (_tmp, ws, mut gw) = test_gateway();
+        let (_, session) = gw.bootstrap_session().unwrap();
+        let target = ws.join("a.txt");
+        std::fs::write(&target, b"old").unwrap();
+        // Another program puts a directory in the place of the file at the last moment.
+        crate::files::TEST_CANCEL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "before_atomic_rename" {
+                    std::fs::remove_file(&target).unwrap();
+                    std::fs::create_dir(&target).unwrap();
+                }
+            }));
+        });
+        let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
+        crate::files::TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        let err = result.unwrap_err();
+        assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
+        let change = &gw.journal().entries()[0];
+        assert_eq!(change.phase, crate::journal::ChangePhase::Uncertain);
+        assert_eq!(err.rejection_detail().unwrap()["change_id"], json!(change.change_id.as_str()));
+        let events = gw.journal().store().list_events(session.as_str(), 0, 100).unwrap();
+        assert!(events.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
     }
 
     #[test]

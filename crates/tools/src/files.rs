@@ -1,7 +1,7 @@
 //! 工作区文件读写、搜索（h.read / h.grep / h.edit / h.write）、BLAKE3 修订校验与 similar 内存 Diff。
 //! Workspace file ops (h.read / h.grep / h.edit / h.write), BLAKE3 rev CAS, and similar in-memory diff.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
@@ -9,6 +9,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::time::Duration;
 
 use harness_types::RejectionCode;
 use ignore::WalkBuilder;
@@ -28,7 +29,7 @@ fn check_cancelled(cancel: Option<&CancelToken>, context: &str) -> Result<(), To
 
 #[cfg(test)]
 thread_local! {
-    static TEST_CANCEL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
+    pub(crate) static TEST_CANCEL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1075,20 +1076,6 @@ pub struct EditHunk {
     pub new_text: String,
 }
 
-/// 准备就绪的 h.edit 写盘计划（含写前/写后字节与 similar 内存 Diff）。
-/// Prepared h.edit plan with before/after bytes and in-memory similar unified diff.
-#[derive(Clone, Debug)]
-pub struct PreparedEdit {
-    pub wp: WorkspacePath,
-    pub before_bytes: Vec<u8>,
-    pub before_rev_short: String,
-    pub before_blake3: String,
-    pub after_bytes: Vec<u8>,
-    pub after_rev_short: String,
-    pub after_blake3: String,
-    pub unified_diff: String,
-}
-
 /// 把 h.edit 的原始 edits/expected_rev 解析成行号块与 rev。
 /// edit_by_string 开启时允许 {old, new} 唯一字符串块（可与行号块混用）并可省略 expected_rev，
 /// 由宿主读当前文件定位行号、取 rev；写盘仍走 prepare_edit + CAS。
@@ -1168,7 +1155,7 @@ pub fn prepare_edit(
     user_path: &str,
     edits: Vec<EditHunk>,
     expected_rev: &str,
-) -> Result<PreparedEdit, ToolsError> {
+) -> Result<PreparedWrite, ToolsError> {
     if edits.is_empty() {
         return Err(ToolsError::InvalidArgument("edits must contain at least one edit hunk".to_owned()));
     }
@@ -1328,11 +1315,12 @@ pub fn prepare_edit(
     let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
     let unified_diff = build_unified_diff(&wp.display, &before_text, &out_text);
 
-    Ok(PreparedEdit {
+    Ok(PreparedWrite {
         wp,
-        before_bytes,
-        before_rev_short,
-        before_blake3,
+        operation: ChangeOperation::Replace,
+        before_bytes: Some(before_bytes),
+        before_rev_short: Some(before_rev_short),
+        before_blake3: Some(before_blake3),
         after_bytes,
         after_rev_short,
         after_blake3,
@@ -1349,12 +1337,11 @@ pub struct WriteOptions {
     pub force: bool,
 }
 
-/// 准备就绪的 h.write 写盘计划 / Prepared h.write plan.
+/// A write that has passed all checks: the content before and after it. h.edit, h.write and h.apply_patch end here.
 #[derive(Clone, Debug)]
 pub struct PreparedWrite {
     pub wp: WorkspacePath,
     pub operation: ChangeOperation,
-    pub force: bool,
     pub before_bytes: Option<Vec<u8>>,
     pub before_rev_short: Option<String>,
     pub before_blake3: Option<String>,
@@ -1504,7 +1491,6 @@ pub(crate) fn prepare_write_bytes(
     Ok(PreparedWrite {
         wp,
         operation,
-        force: opts.force,
         before_bytes,
         before_rev_short,
         before_blake3,
@@ -1578,6 +1564,36 @@ fn check_atomic_replacement(abs_path: &Path, expected_blake3: &str) -> Result<fs
     Ok(meta)
 }
 
+const TEMP_PREFIX: &str = ".harness-tmp-";
+
+/// A process that is killed between the write of the temporary file and the rename leaves that file in the project of
+/// the user. The first write into a directory removes the old ones.
+fn remove_abandoned_temp_files(dir: &Path) {
+    static SEEN: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_owned()) {
+        return;
+    }
+    let is_old = |meta: fs::Metadata| {
+        let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
+        meta.is_file() && age.is_some_and(|age| age > Duration::from_secs(60 * 60))
+    };
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_temp = entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX);
+        if is_temp && entry.metadata().is_ok_and(is_old) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether the file has this content; without a hash, whether there is no file.
+fn has_content(abs_path: &Path, blake3: Option<&str>) -> bool {
+    match (fs::read(abs_path), blake3) {
+        (Ok(bytes), Some(expected)) => compute_blake3(&bytes).0 == expected,
+        (Err(err), None) => err.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
 fn atomic_write_bytes_inner(
     abs_path: &Path,
     expected_before_blake3: Option<&str>,
@@ -1600,11 +1616,12 @@ fn atomic_write_bytes_inner(
         .parent()
         .ok_or_else(|| ToolsError::InvalidArgument(format!("path {} has no parent directory", abs_path.display())))?;
     fs::create_dir_all(parent)?;
+    remove_abandoned_temp_files(parent);
 
     let pid = std::process::id();
     let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp_path = parent.join(format!(".harness-tmp-{file_name}-{pid}-{seq}"));
+    let tmp_path = parent.join(format!("{TEMP_PREFIX}{file_name}-{pid}-{seq}"));
     #[cfg(unix)]
     let replacing = expected_before_blake3.is_some()
         || (!verify_cas && fs::symlink_metadata(abs_path).is_ok_and(|meta| meta.is_file()));
@@ -1663,8 +1680,17 @@ fn atomic_write_bytes_inner(
             drop(f);
         }
         fire_test_cancel_hook("before_atomic_rename");
-        fs::rename(&tmp_path, abs_path)?;
-        Ok(())
+        harness_process::retry_while_held(|| fs::rename(&tmp_path, abs_path)).map_err(|err| {
+            // A failed rename leaves the file that the check above has seen. Anything else is not known to be safe.
+            if !verify_cas || has_content(abs_path, expected_before_blake3) {
+                return ToolsError::Io(err);
+            }
+            ToolsError::rejected(
+                RejectionCode::OperationUncertain,
+                err.to_string(),
+                json!({ "path": abs_path.display().to_string() }),
+            )
+        })
     })();
 
     if write_res.is_err() {
@@ -1676,7 +1702,6 @@ fn atomic_write_bytes_inner(
 #[test]
 fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shared.txt");
@@ -1723,6 +1748,25 @@ fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
     assert!(!second_checked_early, "second writer checked the old revision before the first renamed");
     assert_eq!(second.join().unwrap().unwrap_err().rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fs::read(path).unwrap(), b"first");
+}
+
+#[test]
+fn the_first_write_into_a_directory_removes_abandoned_temporary_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    let make = |name: &str, old: bool| {
+        let file = fs::File::create(dir.path().join(name)).unwrap();
+        if old {
+            file.set_modified(hours_ago).unwrap();
+        }
+    };
+    make(".harness-tmp-a.txt-77-1", true);
+    make(".harness-tmp-b.txt-78-1", false);
+    make("notes.txt", true);
+    atomic_write_bytes(&dir.path().join("new.txt"), b"new").unwrap();
+    let mut left: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, [".harness-tmp-b.txt-78-1", "new.txt", "notes.txt"]);
 }
 
 #[cfg(unix)]
@@ -1776,7 +1820,7 @@ fn unix_replacement_stages_private_file_contents_with_private_permissions() {
 
 /// 原子删除磁盘文件（不存在则忽略）/ Remove a file on disk if it exists.
 pub fn atomic_remove_file(abs_path: &Path) -> Result<(), ToolsError> {
-    match fs::remove_file(abs_path) {
+    match harness_process::retry_while_held(|| fs::remove_file(abs_path)) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(ToolsError::Io(err)),
@@ -1790,7 +1834,7 @@ pub(crate) fn atomic_remove_file_cas(abs_path: &Path, expected_before_blake3: &s
     let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     check_atomic_replacement(abs_path, expected_before_blake3)?;
     fire_test_cancel_hook("before_atomic_remove");
-    match fs::remove_file(abs_path) {
+    match harness_process::retry_while_held(|| fs::remove_file(abs_path)) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ToolsError::rejected(
             RejectionCode::StaleRevision,
@@ -2806,7 +2850,7 @@ mod tests {
         let started = std::time::Instant::now();
         let diff = build_unified_diff("lock.json", &text("old"), &text("new"));
         // The exact diff takes half a minute in a release build, several times that in a debug build.
-        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
         assert_eq!(diff.lines().filter(|line| line.starts_with("-old ")).count(), 20_000);
         assert_eq!(diff.lines().filter(|line| line.starts_with("+new ")).count(), 20_000);
     }
