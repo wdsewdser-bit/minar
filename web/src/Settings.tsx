@@ -841,7 +841,6 @@ export function Settings(props: SettingsProps) {
                 setProviderContextWindow={props.setProviderContextWindow}
                 setModelContextWindow={props.setModelContextWindow}
                 setModelMaxOutput={props.setModelMaxOutput}
-                setGlobalMaxOutput={props.setGlobalMaxOutput}
                 keepalive={keepalive}
                 fields={fields}
                 ultraTiers={ultraTiers()}

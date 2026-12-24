@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
 
 test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
-  await inBrowser(t, "test/replay/settings-page.tsx", async (evaluate, _keyboard, tab) => {
+  await inBrowser(t, "test/replay/settings-page.tsx", async (evaluate, keyboard, tab) => {
     const seen = (expression: string, label: string) => until(() => evaluate(expression), label);
     const button = (text: string, within = "document") =>
       `[...${within}.querySelectorAll('button')].find((b) => b.textContent.trim() === '${text}')`;
@@ -104,6 +104,32 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
         ],
       ]);
     });
+
+    await t.test(
+      "a field of the model pool is read on Enter, and a text that is no value can be corrected",
+      async () => {
+        await restart();
+        await section("tiers");
+        await click(labelled("管理可用模型"));
+        const lifetime = "mock-model 缓存时间";
+        const enter = async (text: string) => {
+          await seen(labelled(lifetime), lifetime);
+          await evaluate(`${labelled(lifetime)}.select()`);
+          await keyboard.type(text);
+          await keyboard.press("Enter");
+        };
+        const alert = "document.querySelector('.pool-panel [role=alert]')";
+        await enter("soon");
+        await seen(`${alert}?.textContent.includes("mock-model")`, "the reason");
+        assert.deepEqual([await fieldValue(lifetime), await evaluate("probe.dirty")], ["soon", false]);
+        await enter("600");
+        await seen(`probe.dirty && !${alert}`, "the value");
+        assert.equal(await fieldValue(lifetime), "10m");
+        await save();
+        await saved();
+        assert.deepEqual(await evaluate("probe.lifetimes"), [{ mock: { "mock-model": 600 } }]);
+      },
+    );
 
     await t.test("a tier can be set for a project only while one is open", async () => {
       await restart();

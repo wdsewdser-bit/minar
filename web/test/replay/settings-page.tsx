@@ -32,6 +32,7 @@ const probe = {
   release: undefined as (() => void) | undefined,
   tierWrites: [] as Record<string, unknown>[],
   keep: [] as number[],
+  lifetimes: [] as Record<string, Record<string, number>>[],
   quota: [] as number[],
 };
 const [workspaceId, setWorkspaceId] = createSignal<string>();
@@ -151,6 +152,7 @@ render(
             })}
             saveCacheKeepalive={async (config) => {
               probe.keep.push(config.max_idle_keepalives);
+              probe.lifetimes.push(config.models);
               return config;
             }}
             loadQuotaAutomation={async () => ({ enabled: true, threshold_percent: 90, credits_fallback: false })}

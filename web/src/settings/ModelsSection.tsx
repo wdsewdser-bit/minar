@@ -39,7 +39,6 @@ export interface ModelsSectionProps {
   setProviderContextWindow?: (providerId: string, contextWindow: number | null) => Promise<void>;
   setModelContextWindow?: (providerId: string, modelId: string, contextWindow: number | null) => Promise<void>;
   setModelMaxOutput?: (providerId: string, modelId: string, tokens: number | null) => Promise<void>;
-  setGlobalMaxOutput?: (tokens: number | null) => Promise<void>;
   keepalive: ReturnType<typeof createKeepaliveDraft>;
   fields: ReturnType<typeof createFieldDrafts>;
   ultraTiers?: UltraDefaultTiers;
@@ -63,7 +62,6 @@ export function ModelsSection(props: ModelsSectionProps) {
                 setProviderContextWindow={props.setProviderContextWindow}
                 setModelContextWindow={props.setModelContextWindow}
                 setModelMaxOutput={props.setModelMaxOutput}
-                setGlobalMaxOutput={props.setGlobalMaxOutput}
                 keepalive={props.keepalive}
                 fields={props.fields}
                 saving={props.saving}

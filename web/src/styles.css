@@ -4781,13 +4781,3 @@ fieldset[data-region="sidebar"][data-offline] .new-session {
 .msg-slot-idle {
   contain: size layout paint;
 }
-.pool-output-default {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 4px;
-  flex-wrap: wrap;
-}
-.pool-output-default label {
-  font-weight: 600;
-}
