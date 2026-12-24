@@ -1,6 +1,6 @@
+import { compareSeq, laterSeq } from "./lib/seq.ts";
 import type { AssembledBaseline } from "./rpcCore.ts";
 import { detectPreset, normalizeFeatures } from "./settingsCore.ts";
-import { compareDecimal } from "./state/cache.ts";
 import { nextLiveBlock } from "./state/liveBlocks.ts";
 import {
   blockerSummary,
@@ -32,7 +32,6 @@ import type {
 
 export {
   type AppendCacheEntry,
-  compareDecimal,
   createTurnAuxScanner,
   createWeakAppendCache,
   orderedTurnParts,
@@ -88,8 +87,8 @@ function markRunResult(
   if (failed) {
     for (const m of messages) {
       if (m.run_id !== runId || m.role === "system_notification" || !m.finalized) continue;
-      if (!lastMessage || compareDecimal(m.seq ?? "0", lastMessage.seq ?? "0") >= 0) lastMessage = m;
-      if (m.role === "user" && (!lastUser || compareDecimal(m.seq ?? "0", lastUser.seq ?? "0") >= 0)) lastUser = m;
+      if (!lastMessage || compareSeq(m.seq, lastMessage.seq) >= 0) lastMessage = m;
+      if (m.role === "user" && (!lastUser || compareSeq(m.seq, lastUser.seq) >= 0)) lastUser = m;
     }
   }
   const failureMessage = hasReply ? lastMessage : (lastUser ?? lastMessage);
@@ -161,12 +160,12 @@ export type StateAction =
   | { type: "notice.clear"; index: number };
 
 function insertSortedEvent(events: DurableEvent[], evt: DurableEvent): DurableEvent[] {
-  if (events.length === 0 || compareDecimal(events[events.length - 1].gseq, evt.gseq) <= 0) {
+  if (events.length === 0 || compareSeq(events[events.length - 1].gseq, evt.gseq) <= 0) {
     events.push(evt);
     return events;
   }
   const next = [...events, evt];
-  next.sort((a, b) => compareDecimal(a.gseq, b.gseq));
+  next.sort((a, b) => compareSeq(a.gseq, b.gseq));
   return next;
 }
 
@@ -191,7 +190,7 @@ function freshReplaySession(sid: string, previous?: SessionView): SessionView {
 }
 
 function applyUltra(session: SessionView, value: unknown, seq?: string): SessionView {
-  if (typeof value !== "boolean" || compareDecimal(seq ?? "0", session.ultraSeq ?? "0") < 0) return session;
+  if (typeof value !== "boolean" || compareSeq(seq, session.ultraSeq) < 0) return session;
   return { ...session, ultra: value, ultraSeq: seq };
 }
 
@@ -284,9 +283,9 @@ export function needsPartBaseline(session: SessionView | undefined, evt: Durable
   return session.events.some((old) => {
     if (old.type !== "message.part" || old.data.message_id !== evt.data.message_id) return false;
     const start = partStart(old);
-    if (compareDecimal(old.gseq, from) < 0 || compareDecimal(start, evt.gseq) > 0) return false;
-    const startOrder = compareDecimal(start, from);
-    const endOrder = compareDecimal(old.gseq, evt.gseq);
+    if (compareSeq(old.gseq, from) < 0 || compareSeq(start, evt.gseq) > 0) return false;
+    const startOrder = compareSeq(start, from);
+    const endOrder = compareSeq(old.gseq, evt.gseq);
     return (startOrder < 0 && endOrder < 0) || (startOrder > 0 && endOrder > 0);
   });
 }
@@ -297,25 +296,25 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
   if (!packed && (session.seenGseqs[evt.gseq] || session.seenEventIds[evt.event_id])) return session;
   const from = partStart(evt);
   const last = held.at(-1);
-  if (evt.type === "message.part" && last && compareDecimal(last.gseq, from) >= 0) {
+  if (evt.type === "message.part" && last && compareSeq(last.gseq, from) >= 0) {
     let lo = 0;
     let hi = held.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      if (compareDecimal(held[mid].gseq, from) < 0) lo = mid + 1;
+      if (compareSeq(held[mid].gseq, from) < 0) lo = mid + 1;
       else hi = mid;
     }
     const replace = new Set<DurableEvent>();
     for (let i = lo; i < held.length; ++i) {
       const old = held[i];
       const start = partStart(old);
-      if (compareDecimal(start, evt.gseq) > 0) break;
+      if (compareSeq(start, evt.gseq) > 0) break;
       if (old.type !== "message.part" || old.data.message_id !== evt.data.message_id) continue;
       // A raw retry can be inside a held baseline range even without a seen ID.
-      if (compareDecimal(start, from) <= 0 && compareDecimal(old.gseq, evt.gseq) >= 0) return session;
+      if (compareSeq(start, from) <= 0 && compareSeq(old.gseq, evt.gseq) >= 0) return session;
       // Tail/resume send original envelopes, so only legacy aggregate inputs
       // can cross an existing range. Do not discard text outside such an input.
-      if (compareDecimal(start, from) < 0 || compareDecimal(old.gseq, evt.gseq) > 0) return session;
+      if (compareSeq(start, from) < 0 || compareSeq(old.gseq, evt.gseq) > 0) return session;
       replace.add(old);
     }
     if (replace.size) held = held.filter((e) => !replace.has(e));
@@ -348,8 +347,8 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
       evt.type === "input.enqueued" && (evt.data?.role ?? "user") === "user"
         ? Math.max(session.lastUserAtMs ?? 0, evt.at_ms)
         : session.lastUserAtMs,
-    lastEventGseq: compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0 ? evt.gseq : session.lastEventGseq,
-    lastSeq: compareDecimal(evt.seq, session.lastSeq) > 0 ? evt.seq : session.lastSeq,
+    lastEventGseq: compareSeq(evt.gseq, session.lastEventGseq) > 0 ? evt.gseq : session.lastEventGseq,
+    lastSeq: laterSeq(evt.seq, session.lastSeq),
   };
 
   const d = evt.data ?? {};
@@ -423,7 +422,7 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
     case "context.usage": {
       const usage = d as unknown as ContextUsage;
       if (
-        (!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0) &&
+        (!next.contextUsageSeq || compareSeq(evt.seq, next.contextUsageSeq) > 0) &&
         canApplyContextUsage(next.contextUsage, usage)
       ) {
         next = { ...next, contextUsage: ownCopy(usage), contextUsageSeq: evt.seq };
@@ -646,7 +645,7 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
     case "context.activated": {
       if (
         ["skeletal_handoff", "rewind_squash", "revert"].includes(String(d.reason)) &&
-        (!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0)
+        (!next.contextUsageSeq || compareSeq(evt.seq, next.contextUsageSeq) > 0)
       ) {
         next = { ...next, contextUsage: undefined, contextUsageSeq: evt.seq };
       }
@@ -716,9 +715,9 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         const folded = (next.foldedMessageIds ?? [])
           .flatMap((id) => {
             const message = index.get(id);
-            return message?.seq && !activeIds.has(id) && compareDecimal(message.seq, cut) <= 0 ? [message] : [];
+            return message?.seq && !activeIds.has(id) && compareSeq(message.seq, cut) <= 0 ? [message] : [];
           })
-          .sort((a, b) => compareDecimal(a.seq!, b.seq!));
+          .sort((a, b) => compareSeq(a.seq!, b.seq!));
         // Squash removes messages from model context, not human sends from the transcript.
         // Other activations still keep unfinalized inputs only before the revert cut.
         const messages = [...folded, ...active];
@@ -741,10 +740,10 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
           const message = index.get(m.message_id);
           if (
             !message?.seq ||
-            (!preserveSquashedInput && (finalizedIds.has(m.message_id) || compareDecimal(message.seq, cut) > 0))
+            (!preserveSquashedInput && (finalizedIds.has(m.message_id) || compareSeq(message.seq, cut) > 0))
           )
             continue;
-          const at = messages.findIndex((other) => !!other.seq && compareDecimal(other.seq, message.seq!) > 0);
+          const at = messages.findIndex((other) => !!other.seq && compareSeq(other.seq, message.seq!) > 0);
           messages.splice(at < 0 ? messages.length : at, 0, message);
         }
         next = { ...next, messages, liveBlocks: {} };
@@ -820,7 +819,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       }
 
       // Group timeline events by stream_id
-      const sortedTimeline = [...baseline.timeline].sort((a, b) => compareDecimal(a.gseq, b.gseq));
+      const sortedTimeline = [...baseline.timeline].sort((a, b) => compareSeq(a.gseq, b.gseq));
       const deletedIds = new Set<string>();
       for (const evt of sortedTimeline) {
         if (evt.type === "session.deleted" && typeof evt.data?.session_id === "string") {
@@ -995,7 +994,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       for (const event of current.events) events.set(event.event_id, event);
       // Rebuild historical derivations in order without rewinding the live/CAS state.
       const history = [...events.values()]
-        .sort((a, b) => compareDecimal(a.gseq, b.gseq))
+        .sort((a, b) => compareSeq(a.gseq, b.gseq))
         .reduce(
           (session, event) => applyEventToSession(session, hydrateReplayEvent(event, loaded)),
           freshReplaySession(action.sessionId, current),
@@ -1038,9 +1037,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
             title: current.title,
             liveBlocks: {},
             // 目录可能已同步到更新的修订号，旧快照不得让它倒退 / A newer directory revision must survive an older snapshot.
-            lastSeq: compareDecimal(current.lastSeq, history.lastSeq) > 0 ? current.lastSeq : history.lastSeq,
+            lastSeq: laterSeq(current.lastSeq, history.lastSeq),
             lastEventGseq:
-              compareDecimal(current.lastEventGseq ?? "0", history.lastEventGseq ?? "0") > 0
+              compareSeq(current.lastEventGseq, history.lastEventGseq) > 0
                 ? current.lastEventGseq
                 : history.lastEventGseq,
             pendingPermissions: [],
@@ -1074,13 +1073,13 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         );
         const lastUserAtMs = Math.max(prev.lastUserAtMs ?? 0, item.last_user_at_ms ?? 0);
         const lastEventGseq =
-          item.last_event_gseq && compareDecimal(item.last_event_gseq, prev.lastEventGseq ?? "0") > 0
+          item.last_event_gseq && compareSeq(item.last_event_gseq, prev.lastEventGseq) > 0
             ? item.last_event_gseq
             : prev.lastEventGseq;
-        const lastSeq = item.seq && compareDecimal(item.seq, prev.lastSeq) > 0 ? item.seq : prev.lastSeq;
+        const lastSeq = laterSeq(item.seq ?? "0", prev.lastSeq);
         // 目录响应可能比会话事件晚到；较旧的目录快照不能把标题改回占位符。
         // Do not let an older directory reply overwrite newer timeline state.
-        const stale = compareDecimal(item.last_event_gseq ?? "0", prev.lastEventGseq ?? "0") < 0;
+        const stale = compareSeq(item.last_event_gseq, prev.lastEventGseq) < 0;
         nextSessions[sid] = {
           ...prev,
           activeRunId: !stale && item.active_run_id !== undefined ? item.active_run_id : prev.activeRunId,

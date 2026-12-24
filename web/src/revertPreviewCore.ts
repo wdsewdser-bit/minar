@@ -1,3 +1,4 @@
+import { compareSeq } from "./lib/seq.ts";
 import type { RevertMode } from "./types.ts";
 
 export interface RevertPreview {
@@ -35,7 +36,7 @@ export function readRevertPreview(value: unknown, mode: RevertMode): RevertPrevi
     value.mode !== mode ||
     !seq(value.expected_seq) ||
     !seq(value.target_through_seq) ||
-    BigInt(value.target_through_seq) > BigInt(value.expected_seq) ||
+    compareSeq(value.target_through_seq, value.expected_seq) > 0 ||
     typeof value.fingerprint !== "string" ||
     !/^[0-9a-f]{64}$/.test(value.fingerprint) ||
     !count(value.context_messages_removed) ||
@@ -73,7 +74,7 @@ export function revertReviewedParams(
     review.messageId !== messageId ||
     review.plan.mode !== mode ||
     !seq(latestSeq) ||
-    BigInt(latestSeq) > BigInt(review.plan.expected_seq) ||
+    compareSeq(latestSeq, review.plan.expected_seq) > 0 ||
     review.plan.conflict_count !== 0 ||
     review.plan.path_count !== review.plan.paths.length
   )

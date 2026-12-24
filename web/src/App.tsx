@@ -42,6 +42,7 @@ import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
 import { errorText, explainError } from "./lib/errors.ts";
 import { formatElapsed } from "./lib/format/time.ts";
+import { compareSeq, laterSeq } from "./lib/seq.ts";
 import { zhOnly, zhReason } from "./lib/text.ts";
 import { MessageList, revealMessage } from "./Messages.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
@@ -198,7 +199,7 @@ export function App() {
   let draftOwner: string | undefined;
   let bootstrapped = false;
   let directoryGseq: string | undefined;
-  let directoryWanted = 0n;
+  let directoryWanted = "0";
   let directoryTimer: (() => void) | undefined;
   let directoryInFlight = false;
   onCleanup(() => directoryTimer?.());
@@ -282,7 +283,7 @@ export function App() {
       }
       composerDrafts.bind(storage, init.log_epoch, init.device.id, setActionFeedback);
       directoryGseq = undefined;
-      directoryWanted = 0n;
+      directoryWanted = "0";
       dispatch({
         type: "connection.initialized",
         serverInstanceId: init.server_instance_id,
@@ -494,11 +495,11 @@ export function App() {
   }
 
   function scheduleDirectoryRefresh(gseq: string) {
-    if (BigInt(gseq) > directoryWanted) directoryWanted = BigInt(gseq);
+    directoryWanted = laterSeq(gseq, directoryWanted);
     if (
       !client.isConnected ||
       directoryGseq === undefined ||
-      directoryWanted <= BigInt(directoryGseq) ||
+      compareSeq(directoryWanted, directoryGseq) <= 0 ||
       directoryTimer !== undefined ||
       directoryInFlight
     )

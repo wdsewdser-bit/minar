@@ -1,9 +1,9 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
 import { formatTokens } from "./lib/format/tokens.ts";
+import { compareSeq } from "./lib/seq.ts";
 import {
   blockerSummary,
   canApplyContextUsage,
-  compareDecimal,
   createWeakAppendCache,
   eventNoticeMessage,
   NOTICE_LIMIT,
@@ -67,8 +67,8 @@ const TURN_TYPES = (t: string) =>
 
 function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEvent[] {
   for (let i = 1; i < events.length; i++) {
-    if (compareDecimal(events[i - 1].seq ?? "0", events[i].seq ?? "0") > 0) {
-      return [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    if (compareSeq(events[i - 1].seq, events[i].seq) > 0) {
+      return [...events].sort((a, b) => compareSeq(a.seq, b.seq));
     }
   }
   return events;
@@ -513,7 +513,7 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
   let st = runWeakAppendCache(sessionProjectionCache, events, 4, createProjectionAcc, (acc, e) => {
     if (acc.outOfOrder) return;
     const seq = e.seq ?? "0";
-    if (compareDecimal(seq, acc.lastSeq) < 0) {
+    if (compareSeq(seq, acc.lastSeq) < 0) {
       acc.outOfOrder = true;
       return;
     }
@@ -908,7 +908,7 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
   let st = runWeakAppendCache(turnFlowCache, events, 16, createTurnFlowAcc, (acc, e) => {
     if (acc.outOfOrder) return;
     const seq = e.seq ?? "0";
-    if (compareDecimal(seq, acc.lastSeq) < 0) {
+    if (compareSeq(seq, acc.lastSeq) < 0) {
       acc.outOfOrder = true;
       return;
     }
@@ -1031,7 +1031,7 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
     const mappedRun = isInputRole ? inputRuns.get(m.message_id) : undefined;
     if (mappedRun !== undefined) {
       if (m.seq) {
-        if (inputs.length > 0 && compareDecimal(m.seq, inputs[inputs.length - 1].seq) < 0) monotonic = false;
+        if (inputs.length > 0 && compareSeq(m.seq, inputs[inputs.length - 1].seq) < 0) monotonic = false;
         inputs.push({ idx: i, seq: m.seq, runId: mappedRun });
       }
       continue;
@@ -1047,14 +1047,14 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
       let hi = inputs.length;
       while (lo < hi) {
         const mid = (lo + hi) >>> 1;
-        if (compareDecimal(inputs[mid].seq, start) <= 0) lo = mid + 1;
+        if (compareSeq(inputs[mid].seq, start) <= 0) lo = mid + 1;
         else hi = mid;
       }
       while (lo < inputs.length && inputs[lo].runId === m.run_id) lo++;
       if (lo < inputs.length) targetIdx = inputs[lo].idx;
     } else {
       for (let k = 0; k < inputs.length; k++) {
-        if (compareDecimal(inputs[k].seq, start) > 0 && inputs[k].runId !== m.run_id) {
+        if (compareSeq(inputs[k].seq, start) > 0 && inputs[k].runId !== m.run_id) {
           targetIdx = inputs[k].idx;
           break;
         }
@@ -1191,7 +1191,7 @@ export function selectContextUsage(
   snapshot: { usage: ContextUsage; revision?: string } | null,
 ): ContextUsage | null | undefined {
   if (!snapshot) return live;
-  if (snapshot.revision && (!liveSeq || compareDecimal(snapshot.revision, liveSeq) >= 0)) return snapshot.usage;
+  if (snapshot.revision && (!liveSeq || compareSeq(snapshot.revision, liveSeq) >= 0)) return snapshot.usage;
   if (!live) return liveSeq && snapshot.revision ? undefined : snapshot.usage; // A later activation cleared the reading.
   if (!canApplyContextUsage(snapshot.usage, live)) return snapshot.usage;
   if (snapshot.revision) return live;
