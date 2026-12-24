@@ -553,6 +553,7 @@ pub fn get_blob_with_conn(conn: &Connection, root_dir: &Path, hash: &str) -> Res
 /// Read an immutable reference under a strict allocation cap. Treat a stale,
 /// corrupt, evicted or unreadable body as unavailable; never load an oversized
 /// file just to discover that its length no longer matches the database.
+/// The media type is not compared: equal bytes share one row, which keeps the type of whoever stored them first.
 pub fn read_verified_blob_with_conn(
     conn: &Connection,
     root_dir: &Path,
@@ -567,10 +568,10 @@ pub fn read_verified_blob_with_conn(
     }
     let mut stmt = conn.prepare_cached(
         "SELECT storage, CASE WHEN storage='inline' AND octet_length(inline_data)=byte_len THEN inline_data END
-         FROM blob WHERE hash=?1 AND byte_len=?2 AND media_type=?3
+         FROM blob WHERE hash=?1 AND byte_len=?2
            AND (storage='inline' OR (storage='file' AND relpath='blobs/'||hash))",
     )?;
-    let mut rows = stmt.query(params![hash, reference.bytes, reference.media_type])?;
+    let mut rows = stmt.query(params![hash, reference.bytes])?;
     let Some(row) = rows.next()? else { return Ok(None) };
     let bytes = if row.get::<_, String>(0)? == "inline" {
         let Some(data) = row.get::<_, Option<Vec<u8>>>(1)? else { return Ok(None) };

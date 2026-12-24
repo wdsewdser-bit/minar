@@ -292,6 +292,19 @@ fn expected_seq_revision_conflict() {
 }
 
 #[test]
+fn a_body_stays_readable_when_its_bytes_were_first_stored_under_another_media_type() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(StoreConfig::new(tmp.path())).unwrap();
+    store.put_blob(b"same words", "text/plain").unwrap();
+    let body = store.put_blob(b"same words", "text/plain; charset=utf-8").unwrap();
+    assert_eq!(body.media_type, "text/plain; charset=utf-8", "references keep the type their writer asked for");
+    let read = store
+        .read_with(|conn| harness_store::blobs::read_verified_blob_with_conn(conn, tmp.path(), &body, 1024))
+        .unwrap();
+    assert_eq!(read.as_deref(), Some(&b"same words"[..]));
+}
+
+#[test]
 fn blobs_inline_file_dedup_and_disk_fail_closed() {
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
