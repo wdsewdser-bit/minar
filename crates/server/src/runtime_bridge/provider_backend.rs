@@ -922,11 +922,9 @@ impl ProviderRegistry {
         let safety_switch =
             self.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
         let agy_bridge = self.agy_bridge();
-        let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
-        let gw_sidecar = self.agy_gateway_sidecar.clone();
+        let agy_gateway = provider.as_ref().filter(|(entry, _)| entry.kind == "agy").map(|_| self.agy_gateway());
         let keeper_http = self.keeper_http();
         let native_stream_tracker = Arc::clone(&self.native_stream_tracker);
-        let gw_cfg_snapshot = self.agy_gateway_config.lock().expect("agy_gateway_config").clone();
         let claude_bridge = self.claude_bridge();
         let agy_mcp = Arc::clone(&self.agy_mcp);
         let resume_store = self.store();
@@ -1544,7 +1542,7 @@ impl ProviderRegistry {
                     sync_native_tool_surface(&mut request, &mut stable_prefix);
                 }
             }
-            if entry.kind == "agy" && agy_gateway_enabled {
+            if let Some(gateway) = agy_gateway.filter(|_| agy_gateway_enabled) {
                 let last_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages)
                     .map_err(checkpoints::store_error)?;
                 let has_prior_assistant = request.messages.iter().any(|m| m.role == Role::Assistant);
@@ -1560,23 +1558,14 @@ impl ProviderRegistry {
                         })).await;
                 }
                 last_route.persist(resume_store.as_ref(), &session_id, "agy_gateway").await;
-                let agy_gateway_provider = match registry_for_gw {
-                    Some(p) => p,
-                    None => {
-                        let mut p = harness_providers::GeminiNativeProvider::new(gw_cfg_snapshot);
-                        if let Some(sidecar) = gw_sidecar {
-                            p = p.with_agy_gateway_sidecar(sidecar);
-                        }
-                        if let Some(ref st) = resume_store {
-                            p = p.with_image_resolver(Arc::new(crate::image_resolver::StoreImageResolver(st.clone())));
-                        }
-                        Arc::new(p)
-                    }
-                };
-                let gw_url = agy_gateway_provider.config().base_url.clone();
                 eprintln!(
                     "[agy] session={} run={} step={} model={} thinking={:?} route=agy_gateway url={}",
-                    session_id, run_id_ev, step_id, request.model_id, request.thinking, gw_url
+                    session_id,
+                    run_id_ev,
+                    step_id,
+                    request.model_id,
+                    request.thinking,
+                    gateway.config().base_url
                 );
                 keeper.parents.lock().expect("cache parents").insert(
                     session_id.clone(),
@@ -1594,7 +1583,7 @@ impl ProviderRegistry {
                         catalog: None,
                     },
                 );
-                let provider: Arc<dyn RequestProvider> = agy_gateway_provider;
+                let provider: Arc<dyn RequestProvider> = gateway;
                 let wire = provider.prepare_with_capability_table(request, &cap_table)?;
                 let sent_prompt = wire_system_prompt(&wire.payload);
                 // AGY explicitly disallows cache keepalive, including on this gateway.
