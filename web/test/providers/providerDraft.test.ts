@@ -69,3 +69,41 @@ test("another provider card opens over an edited form only when the user agrees"
   await settle();
   assert.equal(open(), "one");
 });
+
+test("a provider in use is deleted on a second yes, and an error leaves with its attempt", async (t) => {
+  const inUse = [{ kind: "session", session_id: "s1", title: "Port the parser" }];
+  const answers = [
+    new Error("PROVIDER_BUSY"),
+    { deleted: false, references: inUse },
+    { deleted: true, references: inUse },
+  ];
+  const asked: unknown[][] = [];
+  const { root, dispose } = mountWith(nodes, ProviderList, {
+    items: [provider("one")],
+    busyId: "",
+    canManage: true,
+    onDelete: async (...args: unknown[]) => {
+      const answer = answers[asked.push(args) - 1];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  });
+  t.after(dispose);
+  const dialog = () => textOf(findAll(root, (node) => node.props.role === "dialog")[0]);
+  click(button(root, "删除"));
+  click(button(root, "确认删除"));
+  await settle();
+  assert.match(dialog(), /有回合正在运行/);
+  click(button(root, "确认删除"));
+  await settle();
+  assert.match(dialog(), /仍引用它.*会话「Port the parser」/);
+  assert.doesNotMatch(dialog(), /有回合正在运行/);
+  click(button(root, "仍然删除"));
+  await settle();
+  assert.match(dialog(), /供应商已删除.*已失效.*会话「Port the parser」/);
+  assert.deepEqual(asked, [
+    ["one", false],
+    ["one", false],
+    ["one", true],
+  ]);
+});

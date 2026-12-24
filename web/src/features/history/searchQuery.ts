@@ -2,7 +2,7 @@ import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { TextChunk } from "../../rpc/methods.ts";
 import type { HistorySearchHit, HistorySearchResult } from "../../rpc/wire.ts";
 
-type HistoryClient = Pick<HarnessRpcClient, "call">;
+export type HistoryClient = Pick<HarnessRpcClient, "call">;
 
 export function historyQuery(raw: string): string | undefined {
   const query = raw.trim();
