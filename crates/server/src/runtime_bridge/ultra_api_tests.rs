@@ -156,7 +156,7 @@ async fn ultra_api_cursor_write_error_keeps_the_already_sent_response() {
         .store
         .write_with(|tx, _| {
             tx.execute_batch(
-                "CREATE TRIGGER reject_cursor BEFORE INSERT ON team_owner_cursor
+                "CREATE TEMP TRIGGER reject_cursor BEFORE INSERT ON team_owner_cursor
             BEGIN SELECT RAISE(ABORT,'synthetic cursor write failure'); END;",
             )?;
             Ok(())

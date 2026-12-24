@@ -768,7 +768,7 @@ fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
             ('evidence-done','evidence',4,'run.finished',1,4,'r','{}');
             UPDATE stream SET last_seq=4 WHERE id='evidence';"#)?;
         assert_eq!(compact_run(tx, "evidence", "r")?, 1);
-        tx.execute_batch("CREATE TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
+        tx.execute_batch("CREATE TEMP TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
         Ok(())
     }).unwrap();
     let note = LedgerNoteEntry {
@@ -5103,7 +5103,7 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
     store
         .write_with(|tx, _| {
             tx.execute_batch(
-                "CREATE TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
+                "CREATE TEMP TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
                           BEGIN SELECT RAISE(ABORT,'synthetic usage persistence failure'); END;",
             )?;
             Ok(())

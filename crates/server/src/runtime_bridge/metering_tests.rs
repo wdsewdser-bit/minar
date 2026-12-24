@@ -564,7 +564,7 @@ async fn metering_dropped_request_keeps_partial_usage_idempotently() {
 async fn metering_sql_errors_roll_back_event_and_are_logged() {
     let f = Fixture::new();
     let sid = f.create();
-    f.service.store.write_with(|tx,_|{tx.execute_batch("CREATE TRIGGER fail_meter BEFORE INSERT ON run BEGIN SELECT RAISE(ABORT,'meter injected failure'); END;")?;Ok(())}).unwrap();
+    f.service.store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_meter BEFORE INSERT ON run BEGIN SELECT RAISE(ABORT,'meter injected failure'); END;")?;Ok(())}).unwrap();
     append_observed_event(
         &f.service.dispatcher,
         &sid,

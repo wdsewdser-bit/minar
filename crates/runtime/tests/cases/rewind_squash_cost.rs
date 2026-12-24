@@ -223,7 +223,7 @@ async fn a_persist_failure_preserves_writes_and_both_distinct_summaries_after_re
     store
         .write_with(|db, _| {
             db.execute_batch(
-                "CREATE TRIGGER fail_squash_fixture BEFORE INSERT ON event
+                "CREATE TEMP TRIGGER fail_squash_fixture BEFORE INSERT ON event
             WHEN new.type='context.activated'
                  AND json_extract(new.payload_json,'$.reason')='rewind_squash'
             BEGIN SELECT RAISE(ABORT,'synthetic squash persist failure'); END;",
@@ -353,7 +353,7 @@ async fn run_deferred_guard(result: FoldResult) {
         store
             .write_with(|db, _| {
                 db.execute_batch(
-                    "CREATE TRIGGER fail_deferred_squash BEFORE INSERT ON event
+                    "CREATE TEMP TRIGGER fail_deferred_squash BEFORE INSERT ON event
                 WHEN new.type='context.activated'
                      AND json_extract(new.payload_json,'$.reason')='rewind_squash'
                 BEGIN SELECT RAISE(ABORT,'fixture refused automatic squash'); END;",

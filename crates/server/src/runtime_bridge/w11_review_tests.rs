@@ -1161,7 +1161,7 @@ async fn invalid_note_attributes_do_not_rollback_finalization() {
 async fn failed_finalization_records_error_and_explicit_terminal() {
     let f = Fixture::new();
     let sid = f.create();
-    f.service.store.write_with(|tx, _| { tx.execute_batch("CREATE TRIGGER reject_finalized BEFORE INSERT ON message WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected finalization failure'); END;")?; Ok(()) }).unwrap();
+    f.service.store.write_with(|tx, _| { tx.execute_batch("CREATE TEMP TRIGGER reject_finalized BEFORE INSERT ON message WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected finalization failure'); END;")?; Ok(()) }).unwrap();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "kept answer".into() }]);
     f.service
         .turn_send(
