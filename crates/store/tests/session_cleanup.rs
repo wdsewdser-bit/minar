@@ -110,6 +110,11 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                  VALUES ('msg-a1','sess-a','run-a1','user',3,?1,?2,'hi',1,'ev-a3')",
                 (&ei_hash, &sf_hash),
             )?;
+            // Older versions filled the search table by trigger; its rows hold message text.
+            tx.execute(
+                "INSERT INTO message_search(message_id,session_id,seq,skeletal_text) VALUES ('msg-a1','sess-a',3,'hi')",
+                [],
+            )?;
             tx.execute(
                 "INSERT INTO message_alias(duplicate_id,canonical_id,session_id) VALUES ('dup-a','msg-a1','sess-a')",
                 [],

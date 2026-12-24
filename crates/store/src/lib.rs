@@ -1,4 +1,4 @@
-//! harness-store: SQLite persistence, content-addressed blobs, migrations, and FTS5 queries (W02).
+//! harness-store: SQLite persistence, content-addressed blobs and migrations (W02).
 
 pub mod attachments;
 pub mod blobs;
@@ -31,17 +31,15 @@ pub use job_notifications::{
     JobNotificationRecord,
 };
 pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migration, MIGRATIONS};
-pub use queries::{
-    EventRecord, FileChangeRecord, MessageRecord, MessageSearchHit, RevertPlanQueryResult, SearchMessagesQuery,
-};
+pub use queries::{EventRecord, FileChangeRecord, MessageRecord, RevertPlanQueryResult};
 /// The transaction type of `Store::write_with` and the helper that turns "no row" into `None`,
 /// for callers that split their work into functions.
 pub use rusqlite::{OptionalExtension, Transaction};
 pub use session_cleanup::{delete_session_in_tx, DeleteSessionResult, DeletedSessionFiles};
 pub use writer::{
     AppendEventRequest, AppendEventResult, CommandOutcome, CompletePreparedFileChangeRequest, CreateCheckpointRequest,
-    CreateSessionRequest, CreateSessionResult, DiskSpaceStatus, IdempotentCommand, MessageSearchEntry,
-    RecordFileChangeRequest, RecordMessageRequest, RecordMessageResult, Store, StoreConfig,
+    CreateSessionRequest, CreateSessionResult, DiskSpaceStatus, IdempotentCommand, RecordFileChangeRequest,
+    RecordMessageRequest, RecordMessageResult, Store, StoreConfig,
 };
 
 #[derive(Debug, Error)]

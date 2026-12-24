@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use harness_store::{
     apply_migrations_with, sql_checksum, AppendEventRequest, BlobStorageKind, CreateCheckpointRequest,
-    CreateSessionRequest, IdempotentCommand, MessageSearchEntry, Migration, RecordFileChangeRequest,
-    RecordMessageRequest, SearchMessagesQuery, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
+    CreateSessionRequest, IdempotentCommand, Migration, RecordFileChangeRequest, RecordMessageRequest, Store,
+    StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
 };
 use harness_types::{
     BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId, RevertMode, RpcErrorCode,
@@ -544,72 +544,69 @@ fn three_way_revert_queries() {
     assert_eq!(both.file_changes_after.len(), 2);
 }
 
+/// The search table has no reader, so the store turns the triggers off that fill it. They cost a
+/// scan of the whole table for each message.
 #[test]
-fn fts5_search_10k_rows_under_50ms() {
+fn message_writes_leave_the_unused_search_table_alone() {
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
     let (_dev, _ws, session_id) = setup_base(&store);
 
-    let mut entries = Vec::with_capacity(10_000);
-    for seq in 1u64..=10_000 {
-        let has_target = matches!(seq, 100 | 4210 | 4235 | 4249 | 9000);
-        let skeletal = if has_target {
-            format!("step {seq}: verified nexus_rollback_token anchor state")
-        } else {
-            format!("step {seq}: routine compilation diagnostics and cache hit check")
-        };
-        let rationale = if seq % 5 == 0 {
-            format!("rationale {seq}: common_probe_marker for window evaluation")
-        } else {
-            format!("rationale {seq}: steady progress")
-        };
-        entries.push(MessageSearchEntry {
-            message_id: MessageId::new(format!("m-{seq}")),
-            session_id: session_id.clone(),
-            seq,
-            skeletal_text: skeletal,
-            rationale_text: rationale,
-        });
-    }
-
-    let inserted = store.index_message_search_batch(entries).expect("batch insert 10k rows");
-    assert_eq!(inserted, 10_000);
-
-    // Query keyword + seq range [4200, 4250]
-    let start = Instant::now();
-    let hits = store
-        .search_messages(&SearchMessagesQuery {
-            session_id: Some(session_id.clone()),
-            query: "nexus_rollback_token".to_owned(),
-            from_seq: Some(4200),
-            to_seq: Some(4250),
-            limit: 50,
+    store
+        .record_message(RecordMessageRequest {
+            message_id: MessageId::new("msg-1"),
+            session_id,
+            run_id: None,
+            role: "user".to_owned(),
+            body_bytes: b"hello".to_vec(),
+            media_type: "text/plain".to_owned(),
+            skeletal_summary: "hello".to_owned(),
+            rationale_text: "plan".to_owned(),
+            is_pinned: false,
+            complete: true,
+            at_ms: 1_100,
+            event_id: EventId::new("ev-msg-1"),
         })
-        .expect("fts5 search");
-    let elapsed = start.elapsed();
+        .expect("record message");
+    let search_rows = || -> i64 {
+        store
+            .read_with(|conn| Ok(conn.query_row("SELECT count(*) FROM message_search", [], |r| r.get(0))?))
+            .expect("count search rows")
+    };
+    assert_eq!(search_rows(), 0);
 
-    let mut hit_seqs: Vec<u64> = hits.iter().map(|h| h.seq).collect();
-    hit_seqs.sort_unstable();
-    assert_eq!(hit_seqs, vec![4210, 4235, 4249]);
-    for h in &hits {
-        assert!(h.snippet.contains("nexus_rollback_token"));
-    }
-    assert!(elapsed.as_millis() < 50, "FTS5 range query took {:?}, expected < 50ms", elapsed);
-
-    // Also test a denser term matching 2,000 rows constrained to [5000, 5050].
-    let start2 = Instant::now();
-    let hits2 = store
-        .search_messages(&SearchMessagesQuery {
-            session_id: Some(session_id),
-            query: "common_probe_marker".to_owned(),
-            from_seq: Some(5000),
-            to_seq: Some(5050),
-            limit: 100,
+    // A row written by an older version is only removed together with its session.
+    store
+        .write_with(|tx, _| {
+            tx.execute("INSERT INTO message_search(message_id, skeletal_text) VALUES ('msg-1', 'old')", [])?;
+            tx.execute("UPDATE message SET is_squashed = 1 WHERE id = 'msg-1'", [])?;
+            tx.execute("DELETE FROM message WHERE id = 'msg-1'", [])?;
+            Ok(())
         })
-        .expect("fts5 dense search");
-    let elapsed2 = start2.elapsed();
-    assert_eq!(hits2.len(), 11); // 5000, 5005, ..., 5050
-    assert!(elapsed2.as_millis() < 50, "FTS5 dense range query took {:?}, expected < 50ms", elapsed2);
+        .expect("squash and delete the message");
+    assert_eq!(search_rows(), 1);
+}
+
+/// The envelope check is a temporary trigger on the connection whose schema triggers are off.
+#[test]
+fn an_event_without_an_object_payload_is_refused_by_an_open_store() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    setup_base(&store);
+
+    let append = |payload: &'static str| {
+        store.write_with(move |tx, _| {
+            tx.execute(
+                "INSERT INTO event(event_id, stream_id, seq, type, event_version, at_ms, payload_json)
+                 VALUES ('ev-direct', 'sess-1', 2, 'message.finalized', 1, 1100, ?1)",
+                [payload],
+            )?;
+            Ok(())
+        })
+    };
+    let refused = append("[]").expect_err("an array is not an event payload");
+    assert!(refused.to_string().contains("invalid persistent event envelope"), "{refused}");
+    append("{}").expect("an object payload is stored");
 }
 
 #[test]

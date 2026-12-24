@@ -11,7 +11,7 @@ use harness_types::{
     BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, JobId, MessageId, OperationId,
     RevertMode, RunId, SessionId, StreamId, Tier, WorkspaceId,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{config::DbConfig, params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,10 +23,7 @@ use crate::blobs::{
     EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
 };
 use crate::migrate::apply_migrations;
-use crate::queries::{
-    get_stream_last_seq, list_events, query_revert_plan, search_messages, EventRecord, MessageSearchHit,
-    RevertPlanQueryResult, SearchMessagesQuery,
-};
+use crate::queries::{get_stream_last_seq, list_events, query_revert_plan, EventRecord, RevertPlanQueryResult};
 use crate::StoreError;
 
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
@@ -140,6 +137,7 @@ pub struct RecordMessageRequest {
     pub body_bytes: Vec<u8>,
     pub media_type: String,
     pub skeletal_summary: String,
+    /// Not stored: it only fed the message search table, which is no longer written.
     pub rationale_text: String,
     pub is_pinned: bool,
     pub complete: bool,
@@ -153,15 +151,6 @@ pub struct RecordMessageResult {
     pub seq: u64,
     pub gseq: u64,
     pub body_ref: BlobRef,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageSearchEntry {
-    pub message_id: MessageId,
-    pub session_id: SessionId,
-    pub seq: u64,
-    pub skeletal_text: String,
-    pub rationale_text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -573,6 +562,10 @@ fn open_writer(path: &Path, create: bool, checkpoint_pages: u32) -> Result<Conne
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.pragma_update(None, "wal_autocheckpoint", checkpoint_pages)?;
+    // The only triggers in the schema copy each message into message_search, which nothing reads.
+    // They find the row by a column FTS5 does not index, so every message write scanned the text of
+    // the whole history. Temporary triggers, such as the event envelope check, still fire.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
     Ok(conn)
 }
 
@@ -1545,7 +1538,6 @@ impl Store {
             run_id,
             role,
             skeletal_summary,
-            rationale_text,
             is_pinned,
             complete,
             at_ms,
@@ -1598,43 +1590,7 @@ impl Store {
                 ],
             )?;
 
-            if !rationale_text.is_empty() {
-                tx.execute(
-                    "UPDATE message_search SET rationale_text = ?2 WHERE message_id = ?1",
-                    params![message_id.as_str(), rationale_text],
-                )?;
-            }
-
             Ok(RecordMessageResult { message_id, seq: next_seq as u64, gseq, body_ref })
-        })
-    }
-
-    pub fn index_message_search_batch(&self, entries: Vec<MessageSearchEntry>) -> Result<usize, StoreError> {
-        for entry in &entries {
-            if entry.message_id.as_str().trim().is_empty() || entry.session_id.as_str().trim().is_empty() {
-                return Err(StoreError::InvalidArgument(
-                    "message_search entry message_id and session_id must not be empty".to_owned(),
-                ));
-            }
-        }
-        self.write_with_config(move |tx, _, _| {
-            let mut del_stmt = tx.prepare_cached("DELETE FROM message_search WHERE message_id = ?1")?;
-            let mut ins_stmt = tx.prepare_cached(
-                "INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-
-            for entry in &entries {
-                del_stmt.execute(params![entry.message_id.as_str()])?;
-                ins_stmt.execute(params![
-                    entry.message_id.as_str(),
-                    entry.session_id.as_str(),
-                    entry.seq as i64,
-                    entry.skeletal_text,
-                    entry.rationale_text,
-                ])?;
-            }
-            Ok(entries.len())
         })
     }
 
@@ -1907,10 +1863,6 @@ impl Store {
         mode: RevertMode,
     ) -> Result<RevertPlanQueryResult, StoreError> {
         self.read_with(|conn| query_revert_plan(conn, session_id, target_checkpoint_id, mode))
-    }
-
-    pub fn search_messages(&self, query: &SearchMessagesQuery) -> Result<Vec<MessageSearchHit>, StoreError> {
-        self.read_with(|conn| search_messages(conn, query))
     }
 
     pub fn get_stream_last_seq(&self, stream_id: &str) -> Result<Option<u64>, StoreError> {
