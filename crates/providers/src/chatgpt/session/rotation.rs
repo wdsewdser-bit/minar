@@ -7,9 +7,9 @@ use harness_types::ProviderError;
 use serde_json::Value;
 
 use super::super::auth::AuthError;
-use super::super::keyring::Cooldown;
 use super::accounts::{quota_now_ms, Account, Accounts};
 use super::ChatGptSession;
+use crate::quota_reset::Cooldown;
 
 impl ChatGptSession {
     /// A different selectable account, not the current account itself.

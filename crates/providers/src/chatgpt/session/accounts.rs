@@ -1,14 +1,15 @@
 //! One signed-in account, the list of them, and the choice of the one that answers next.
 
-use crate::chatgpt::keyring::FastMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use harness_types::ProviderError;
 
 use super::super::auth::{AuthError, AuthManager};
-use super::super::keyring::{AccountIndex, AccountRecord, Cooldown};
+use super::super::keyring::{AccountIndex, AccountRecord};
 use super::super::quota::QuotaSnapshot;
+use crate::chatgpt::keyring::FastMode;
+use crate::quota_reset::Cooldown;
 
 pub(super) fn quota_now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
@@ -87,21 +88,6 @@ impl Account {
     }
 }
 
-impl Cooldown {
-    pub(super) fn from_reset(now: i64, reset: Option<i64>, previous: Option<Self>) -> Self {
-        let attempts = if reset.is_some() {
-            0
-        } else {
-            previous.filter(|c| c.estimated).map_or(1, |c| c.attempts.saturating_add(1))
-        };
-        Self {
-            until: reset.unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(attempts))),
-            estimated: reset.is_none(),
-            attempts,
-        }
-    }
-}
-
 pub(super) struct Accounts {
     pub(super) entries: Vec<Account>,
     pub(super) active: Option<String>,
@@ -168,16 +154,7 @@ impl Accounts {
         else {
             return AuthError::LoginRequired.into();
         };
-        let at = chrono::DateTime::from_timestamp_millis(recovery.until)
-            .map(|t| t.to_rfc3339())
-            .unwrap_or_else(|| recovery.until.to_string());
-        ProviderError::RateLimited {
-            message: format!(
-                "All ChatGPT accounts are cooling down; earliest recovery {at}{}",
-                if recovery.estimated { " (local estimate)" } else { "" }
-            ),
-            retry_after_ms: Some((recovery.until - now) as u64),
-        }
+        recovery.error("All ChatGPT accounts are cooling down; earliest recovery", now)
     }
     pub(super) fn index(&self) -> AccountIndex {
         AccountIndex {

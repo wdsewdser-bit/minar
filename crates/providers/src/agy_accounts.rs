@@ -22,11 +22,12 @@ use harness_types::ProviderError;
 use serde_json::{json, Value};
 
 use crate::private_file;
+use crate::quota_reset::Cooldown;
 use credentials::{cleanup_stale_staging_dirs, copy_credentials_into_slot, move_dir_with_fallback};
 use index::{all_accounts_unavailable_error, find_next_eligible_index, is_temporary_denial};
 use login::{LoginKind, PendingLogin};
 
-pub use index::{account_key_for_email, AgyAccountIndex, AgyAccountRecord, AgyCooldown, SelectedAgyAccount};
+pub use index::{account_key_for_email, AgyAccountIndex, AgyAccountRecord, SelectedAgyAccount};
 pub(crate) use rotation::{account_is_out_of_quota, AfterRefusal, AgyRotation};
 
 const LAST_USED_PERSIST_INTERVAL_MS: i64 = 60_000;
@@ -386,7 +387,7 @@ impl AgyAccountSession {
             };
             let account = &mut index.accounts[failed];
             let valid_reset = reset_at_ms.filter(|at| *at > now);
-            account.cooldown = Some(AgyCooldown::from_reset(now, valid_reset, account.cooldown.as_ref()));
+            account.cooldown = Some(Cooldown::from_reset(now, valid_reset, account.cooldown));
             account.last_error = Some(truncate_error(message));
             match index.rotate_from(failed, now) {
                 Some(next) => AgyRotateOutcome::Rotated(next),
@@ -417,7 +418,7 @@ impl AgyAccountSession {
                         // Only while another account takes over: with none left, this one still
                         // serves the requests it does have access to.
                         let account = &mut index.accounts[failed];
-                        account.cooldown = Some(AgyCooldown::from_reset(now, None, account.cooldown.as_ref()));
+                        account.cooldown = Some(Cooldown::from_reset(now, None, account.cooldown));
                     }
                     AgyRotateOutcome::Rotated(next)
                 }

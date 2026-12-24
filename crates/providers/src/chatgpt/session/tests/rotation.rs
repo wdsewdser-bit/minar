@@ -175,6 +175,20 @@ async fn an_answer_ends_the_login_mark_and_an_estimated_limit_that_has_passed() 
 }
 
 #[tokio::test]
+async fn requests_that_run_into_the_same_limit_count_once() {
+    let (s, _) = fixture(vec![]).await;
+    let alice = s.accounts.lock().unwrap().entries[0].clone();
+    let refused =
+        ProviderError::RateLimited { message: r#"HTTP 429 {"quota_exhausted":true}"#.into(), retry_after_ms: None };
+    let mut limits = Vec::new();
+    for _ in 0..3 {
+        s.on_exhausted(&alice, &refused, true).await.unwrap();
+        limits.push(s.accounts.lock().unwrap().entries[0].record.cooldown.unwrap());
+    }
+    assert!(limits.iter().all(|l| l.attempts == 1 && l.estimated && l.until == limits[0].until));
+}
+
+#[tokio::test]
 async fn a_prepared_request_is_kept_only_while_it_is_being_started() {
     let (s, _) = fixture(vec![]).await;
     let in_flight = || s.prepared.lock().unwrap().iter().map(|b| b.in_flight).sum::<usize>();

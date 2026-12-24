@@ -1,6 +1,48 @@
 //! Parse reset timestamps without exposing raw provider error bodies or guessing a time zone.
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
+use harness_types::ProviderError;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// How long an account that reached its limit is left alone. Stored with the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cooldown {
+    pub until: i64,
+    /// The backend did not say when the limit ends.
+    pub estimated: bool,
+    /// How many times in a row that was so: the next estimate is longer.
+    #[serde(default)]
+    pub attempts: u8,
+}
+
+impl Cooldown {
+    pub fn from_reset(now: i64, reset: Option<i64>, previous: Option<Self>) -> Self {
+        // Requests that were already running when the account hit its limit report it once more.
+        // That is still the same round: keep the cooldown, or the reset time, that it started with.
+        if let (None, Some(current)) = (reset, previous.filter(|c| c.until > now)) {
+            return current;
+        }
+        let attempts = match reset {
+            Some(_) => 0,
+            None => previous.filter(|c| c.estimated).map_or(1, |c| c.attempts.saturating_add(1)),
+        };
+        Self {
+            until: reset.unwrap_or_else(|| now.saturating_add(quota_backoff_ms(attempts))),
+            estimated: reset.is_none(),
+            attempts,
+        }
+    }
+
+    /// The error of a request that has to wait for it. `what` ends before the time.
+    pub(crate) fn error(&self, what: &str, now: i64) -> ProviderError {
+        let at = DateTime::from_timestamp_millis(self.until).map_or_else(|| self.until.to_string(), |t| t.to_rfc3339());
+        let estimated = if self.estimated { " (local estimate)" } else { "" };
+        ProviderError::RateLimited {
+            message: format!("{what} {at}{estimated}"),
+            retry_after_ms: Some(self.until.saturating_sub(now).max(0) as u64),
+        }
+    }
+}
 
 /// Unknown quota reset: 5, 10, 20, 40, then at most 60 minutes.
 pub fn quota_backoff_ms(attempt: u8) -> i64 {

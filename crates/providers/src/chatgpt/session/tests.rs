@@ -20,9 +20,10 @@ use super::provider::{metering_account_ref, set_service_tier, PreparedBinding, S
 use super::*;
 use crate::chatgpt::adapter::{ChatGptConfig, ChatGptProvider};
 use crate::chatgpt::auth::{self, AuthManager, OAuthTransport};
-use crate::chatgpt::keyring::{AccountIndex, Cooldown, TokenKeyring, CURRENT_SLOT};
+use crate::chatgpt::keyring::{AccountIndex, TokenKeyring, CURRENT_SLOT};
 use crate::chatgpt::oauth::CodeExchange;
 use crate::chatgpt::{native, TokenSet};
+use crate::quota_reset::Cooldown;
 use crate::{BoxFuture, ModelStream, RequestProvider};
 
 #[derive(Default)]
