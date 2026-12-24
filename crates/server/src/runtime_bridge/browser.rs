@@ -1,7 +1,7 @@
 //! Browser policy is session/domain scoped, shared by classic and synchronous run_code routes.
 use super::*;
 use harness_tools::browser::BrowserSession;
-use permissions::{ApprovalPolicy, Gate};
+use permissions::{ApprovalPolicy, Gate, MovedApproval, OpenApproval};
 use tool_dispatch::{card_output, failed, CallResult, ToolCall};
 
 pub(super) fn validate_feature_change(before: bool, after: &HarnessFeatures) -> Result<()> {
@@ -14,6 +14,20 @@ pub(super) fn validate_feature_change(before: bool, after: &HarnessFeatures) -> 
     Ok(())
 }
 
+/// What a card asks for, followed by the domain.
+const DOMAIN_ACTION: &str = "browser:";
+
+/// Who needs a domain. It decides what becomes of an open question in a hot switch.
+enum Asker<'a> {
+    /// The model itself: the call moves to the next process together with its question.
+    Model,
+    /// A script that runs in this process and ends with it.
+    Script,
+    /// A script that the keeper runs. Its checkpoint keeps the question.
+    KeeperScript(&'a keeper_run_code::KeeperCallback<'a>, &'a SessionRunCodeHost),
+}
+
+/// Asks for every domain that the call opens and the user has not allowed yet, one after the other.
 async fn approve(
     browser: &BrowserSession,
     permissions: &PermissionManager,
@@ -22,19 +36,7 @@ async fn approve(
     policy: ApprovalPolicy,
     args: &Value,
     cancel: &CancellationToken,
-) -> std::result::Result<(), ToolsError> {
-    approve_with_keeper(browser, permissions, session, call, policy, args, cancel, None).await
-}
-
-async fn approve_with_keeper(
-    browser: &BrowserSession,
-    permissions: &PermissionManager,
-    session: &str,
-    call: &str,
-    policy: ApprovalPolicy,
-    args: &Value,
-    cancel: &CancellationToken,
-    keeper: Option<(&keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>,
+    asker: Asker<'_>,
 ) -> std::result::Result<(), ToolsError> {
     if !browser.enabled() {
         return Err(ToolsError::CapabilityUnsupported("browser disabled for this session".into()));
@@ -44,35 +46,50 @@ async fn approve_with_keeper(
         if cancel.is_cancelled() {
             return Err(ToolsError::Cancelled("browser cancelled".into()));
         }
-        let action = format!("browser:{domain}");
-        let gate = if keeper.is_some_and(|(k, _)| k.resuming_approval(&action)) {
+        let action = format!("{DOMAIN_ACTION}{domain}");
+        let gate = if matches!(asker, Asker::KeeperScript(keeper, _) if keeper.resuming_approval(&action)) {
             Gate::Ask
         } else {
             policy.gate(false, || permissions.has_always_rule(session, &action))
         };
-        if gate == Gate::Deny {
-            return Err(ToolsError::PermissionDenied(format!("Browser domain not approved: {domain}")));
-        }
-        if gate == Gate::Ask {
-            let decision = if let Some((k, host)) = keeper {
-                k.permission(host, &action, json!([domain]), json!({"domain":domain,"tool":"browser"}), cancel, None)
-                    .await?
-            } else {
-                let (id, rx, deadline) = permissions
-                    .open_request(session, call, &action, json!([domain]), json!({"domain":domain,"tool":"browser"}))
-                    .await
-                    .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
-                permissions
-                    .await_decision(&id, rx, deadline, cancel, None)
-                    .await
-                    .map_err(|_| ToolsError::Cancelled("browser permission cancelled".into()))?
-            };
-            if decision == PermissionDecisionKind::Reject {
-                return Err(ToolsError::PermissionDenied(format!("Browser domain rejected: {domain}")));
+        match gate {
+            Gate::Allow => browser.approve(&[domain]),
+            Gate::Deny => return Err(ToolsError::PermissionDenied(format!("Browser domain not approved: {domain}"))),
+            Gate::Ask => {
+                let (resources, preview) = (json!([domain]), json!({"domain":domain,"tool":"browser"}));
+                let decision = if let Asker::KeeperScript(keeper, host) = asker {
+                    keeper.permission(host, &action, resources, preview, cancel, None).await?
+                } else {
+                    let movable = matches!(asker, Asker::Model);
+                    let opened = permissions.open_request(session, call, &action, resources, preview, movable).await;
+                    let approval = opened.map_err(|error| ToolsError::PermissionDenied(error.to_string()))?;
+                    decision(permissions, approval, cancel).await?
+                };
+                settle(browser, domain, decision)?;
             }
         }
-        browser.approve(&[domain]);
     }
+    Ok(())
+}
+
+async fn decision(
+    permissions: &PermissionManager,
+    (id, answer, deadline): OpenApproval,
+    cancel: &CancellationToken,
+) -> std::result::Result<PermissionDecisionKind, ToolsError> {
+    let decision = permissions.await_decision(&id, answer, deadline, cancel, None).await;
+    decision.map_err(|_| ToolsError::Cancelled("browser permission cancelled".into()))
+}
+
+fn settle(
+    browser: &BrowserSession,
+    domain: String,
+    decision: PermissionDecisionKind,
+) -> std::result::Result<(), ToolsError> {
+    if decision == PermissionDecisionKind::Reject {
+        return Err(ToolsError::PermissionDenied(format!("Browser domain rejected: {domain}")));
+    }
+    browser.approve(&[domain]);
     Ok(())
 }
 
@@ -86,7 +103,7 @@ pub(super) fn call_sync(
     let c = cancel.unwrap_or_default();
     let _hook = run_code_host::AbortHook::cancels(Some(&c), &ac);
     let policy = ApprovalPolicy::from(host.policy.lock().expect("policy").as_str());
-    host.tokio_handle.block_on(approve_with_keeper(
+    host.tokio_handle.block_on(approve(
         &host.browser,
         &host.permissions,
         &host.permission_session,
@@ -94,7 +111,7 @@ pub(super) fn call_sync(
         policy,
         &args,
         &ac,
-        keeper.map(|k| (k, &*host)),
+        keeper.map_or(Asker::Script, |keeper| Asker::KeeperScript(keeper, &*host)),
     ))?;
     let sync = c.clone();
     let async_cancel = ac.clone();
@@ -111,14 +128,23 @@ pub(super) fn call_sync(
     })
 }
 
-/// The browser as a tool of the model itself, not of a script.
-pub(super) async fn execute(call: &ToolCall) -> CallResult {
+async fn ask(call: &ToolCall, moved: Option<MovedApproval>) -> std::result::Result<(), ToolsError> {
     let (runner, cancel) = (&call.runner, &call.cancel);
+    let (browser, permissions) = (&runner.browser, &*runner.permissions);
+    if let Some((action, approval)) = moved {
+        // The process before asked for this domain. The other ones have their turn after it.
+        let domain = action.strip_prefix(DOMAIN_ACTION).unwrap_or(&action).to_owned();
+        settle(browser, domain, decision(permissions, approval, cancel).await?)?;
+    }
     let policy = ApprovalPolicy::from(call.policy.as_str());
     let session = runner.permission_session();
-    approve(&runner.browser, &runner.permissions, session, call.id.as_str(), policy, &call.input, cancel)
-        .await
-        .map_err(|error| finish(call, failed(error.to_string())))?;
+    approve(browser, permissions, session, call.id.as_str(), policy, &call.input, cancel, Asker::Model).await
+}
+
+/// The browser as a tool of the model itself, not of a script.
+pub(super) async fn execute(call: &ToolCall, moved: Option<MovedApproval>) -> CallResult {
+    let runner = &call.runner;
+    ask(call, moved).await.map_err(|error| finish(call, failed(error.to_string())))?;
     let hint = call.soft_gate(true)?;
     let token = call.cancel_token(false);
     let (browser, store, args) = (runner.browser.clone(), runner.store.clone(), call.input.clone());
@@ -185,6 +211,7 @@ mod tests {
                 ApprovalPolicy::Ask,
                 &json!({"steps":[{"action":"open","url":"https://example.test/one"}]}),
                 &CancellationToken::new(),
+                Asker::Model,
             )
             .await
         });
@@ -210,6 +237,7 @@ mod tests {
             ApprovalPolicy::Ask,
             &json!({"steps":[{"action":"open","url":"https://example.test/two"},{"action":"click","element":"e1"}]}),
             &CancellationToken::new(),
+            Asker::Model,
         )
         .await
         .unwrap();
@@ -222,6 +250,7 @@ mod tests {
             ApprovalPolicy::DenyUnapproved,
             &json!({"steps":[{"action":"open","url":"https://different.test/"}]}),
             &CancellationToken::new(),
+            Asker::Model,
         )
         .await;
         assert!(denied.is_err());
@@ -234,7 +263,8 @@ mod tests {
             "prefetch",
             ApprovalPolicy::AutoApprove,
             &json!({"steps":[{"action":"open","url":"about:blank"}]}),
-            &CancellationToken::new()
+            &CancellationToken::new(),
+            Asker::Model,
         )
         .await
         .is_err());
