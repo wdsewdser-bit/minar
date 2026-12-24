@@ -1871,47 +1871,44 @@ impl SessionToolRunner {
                                 );
                                 let idle_sleep =
                                     subagent_timeout(&activity, Duration::from_millis(timeout_ms), automatic);
-                                let mut completed_from_work = false;
-                                let outcome = {
+                                let finished = {
                                     tokio::pin!(work);
                                     tokio::pin!(idle_sleep);
                                     tokio::select! {
                                         _ = child_cancel.cancelled() => {
                                             was_cancelled = true;
-                                            child_cancel.cancel();
-                                            Err("子代理已取消 / cancelled".into())
+                                            None
                                         }
                                         _ = &mut idle_sleep => {
                                             timed_out = true;
-                                            child_cancel.cancel();
-                                            for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
-                                                total_changes += tool_res.applied_file_changes;
-                                                partial_state.lock().expect("partial").push_tool_finding(
-                                                    &tool_name,
-                                                    &json!({}),
-                                                    &tool_res.output,
-                                                );
-                                            }
-                                            let rendered = partial_state.lock().expect("partial").render_partial();
-                                            if let Some(partial_text) = rendered {
-                                                has_partial = true;
-                                                Ok(partial_text)
-                                            } else {
-                                                Err("未完成：子代理超时 / deadline exceeded".into())
-                                            }
+                                            None
                                         }
-                                        r = &mut work => {
-                                            completed_from_work = true;
-                                            r
-                                        }
+                                        r = &mut work => Some(r),
                                     }
                                 };
                                 // Seal MCP admission, then let in-flight tools stop writing before rewind/delete.
                                 child_cancel.cancel();
                                 activity.wait_inactive().await;
-                                if completed_from_work {
+                                let outcome = if let Some(outcome) = finished {
                                     total_changes += work_changes;
-                                }
+                                    outcome
+                                } else {
+                                    // Work that ends by itself collects its tool results. After an interruption they
+                                    // are still here, including those of tools that ran until a moment ago.
+                                    let mut partial = partial_state.lock().expect("partial");
+                                    for (_, name, result) in registry.agy_mcp().take_completed(&child_id) {
+                                        total_changes += result.applied_file_changes;
+                                        partial.push_tool_finding(&name, &json!({}), &result.output);
+                                    }
+                                    match partial.render_partial().filter(|_| timed_out) {
+                                        Some(text) => {
+                                            has_partial = true;
+                                            Ok(text)
+                                        }
+                                        None if timed_out => Err("未完成：子代理超时 / deadline exceeded".into()),
+                                        None => Err("子代理已取消 / cancelled".into()),
+                                    }
+                                };
                                 let streamed_partial = {
                                     let state = partial_state.lock().expect("partial");
                                     usage_out = state.usage.clone();
