@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inBrowser, until } from "./browser.ts";
+import { inBrowser } from "./browser.ts";
 
-test("a number field keeps what is typed and reports only finished numbers", { timeout: 35000 }, async (t) => {
+test("a number field keeps what is typed and reports only finished numbers", { timeout: 80000 }, async (t) => {
   await inBrowser(t, "test/replay/settings-fields.tsx", async (evaluate, keyboard) => {
-    await until(() => evaluate("typeof window.settings === 'function'").catch(() => false), "settings fixture");
     const field = (label: string) => `document.querySelector('input[aria-label="${label}"]')`;
     const edit = (label: string) => evaluate(`(${field(label)}.focus(), ${field(label)}.select())`);
     const shown = (label: string) => evaluate(`${field(label)}.value`);

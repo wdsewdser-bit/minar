@@ -43,8 +43,8 @@ async function browserPath() {
       return path;
 }
 
-export async function until<T>(probe: () => Promise<T>, label: string): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 8000;
+export async function until<T>(probe: () => Promise<T>, label: string, timeoutMs = 8000): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
   do {
     const value = await probe();
     if (value) return value;
@@ -198,6 +198,12 @@ export async function inBrowser(
       await command("Input.dispatchKeyEvent", { type: "keyDown", ...event });
       await command("Input.dispatchKeyEvent", { type: "keyUp", ...event, text: undefined });
     };
+    // The first page load compiles the fixture and all its imports, which takes long when other test files run too.
+    await until(
+      () => evaluate("location.href !== 'about:blank' && document.readyState === 'complete'").catch(() => false),
+      "page load",
+      40_000,
+    );
     await run(evaluate, {
       type: async (text) => {
         for (const char of text) await key({ key: char, text: char });
