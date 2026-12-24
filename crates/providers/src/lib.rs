@@ -41,9 +41,8 @@ use std::sync::Mutex;
 use futures_core::Stream;
 use harness_types::{
     BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, PreparedRequest, ProviderError, ProviderId,
-    QuotaBucketId, RequestCapabilities, TokenUsage, WireRequest,
+    QuotaBucketId, RequestCapabilities, WireRequest,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -129,102 +128,6 @@ pub trait BackendControl: Send + Sync + 'static {
 /// Image blob resolver trait: fetches raw bytes for `Block::Image` so adapters never silently downgrade images to text.
 pub trait ImageResolver: Send + Sync + 'static {
     fn resolve(&self, blob: &BlobRef) -> Result<Vec<u8>, ProviderError>;
-}
-
-/// 规范化用量与配额桶归属（in / cache_read / cache_write(含 unknown 与 5m/1h 分项) / out + quota_bucket + native_json）。
-/// Normalized token usage retaining unknown cache-write state, 5m/1h breakdown, `quota_bucket_id`, and raw usage JSON.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NormalizedUsage {
-    pub quota_bucket_id: QuotaBucketId,
-    /// 未命中缓存的输入 Token 数 / Uncached input tokens.
-    pub input_tokens: u64,
-    /// 缓存命中读取的输入 Token 数 / Cache-read input tokens.
-    pub cache_read_tokens: u64,
-    /// 缓存写入 Token 总数（仅当 `cache_write_known == true` 时有效）/ Total cache-write tokens when known.
-    pub cache_write_tokens: u64,
-    /// 供应商是否明确报告缓存写（false = unknown，不得当作 0 计费）/ Whether cache writes are reported (false = unknown).
-    pub cache_write_known: bool,
-    /// 5 分钟 TTL 缓存写入分项（如 Anthropic ephemeral_5m_input_tokens）/ 5m cache write breakdown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_5m_tokens: Option<u64>,
-    /// 1 小时 TTL 缓存写入分项（如 Anthropic ephemeral_1h_input_tokens）/ 1h cache write breakdown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_1h_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_30m_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_12h_tokens: Option<u64>,
-    /// 输出 Token 总数 / Total output tokens.
-    pub output_tokens: u64,
-    /// 思考输出子集 Token 数（可选）/ Optional reasoning token subset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_tokens: Option<u64>,
-}
-
-impl NormalizedUsage {
-    /// 从 `TokenUsage` 与 `QuotaBucketId` 构造规范化用量 / Construct from `TokenUsage` and `QuotaBucketId`.
-    pub fn from_token_usage(quota_bucket_id: QuotaBucketId, usage: TokenUsage) -> Self {
-        let bucket = usage.quota_bucket_id.unwrap_or(quota_bucket_id);
-        Self {
-            quota_bucket_id: bucket,
-            input_tokens: usage.input_tokens,
-            cache_read_tokens: usage.cache_read_tokens,
-            cache_write_tokens: usage.cache_write_tokens,
-            cache_write_known: usage.cache_write_known,
-            cache_write_5m_tokens: usage.cache_write_5m_tokens,
-            cache_write_1h_tokens: usage.cache_write_1h_tokens,
-            cache_write_30m_tokens: usage.cache_write_30m_tokens,
-            cache_write_12h_tokens: usage.cache_write_12h_tokens,
-            output_tokens: usage.output_tokens,
-            reasoning_tokens: usage.reasoning_tokens,
-        }
-    }
-
-    /// 返回已知的缓存写入总数（未知时返回 `None`，避免把 unknown 当作 0）/ Return known cache write tokens or `None` if unknown.
-    pub fn known_cache_write_tokens(&self) -> Option<u64> {
-        if self.cache_write_known {
-            Some(self.cache_write_tokens)
-        } else {
-            None
-        }
-    }
-
-    /// 转换为核心 `TokenUsage` / Convert into core `TokenUsage`.
-    pub fn to_token_usage(&self) -> TokenUsage {
-        TokenUsage {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-            cache_read_tokens: self.cache_read_tokens,
-            cache_write_tokens: self.cache_write_tokens,
-            reasoning_tokens: self.reasoning_tokens,
-            cache_write_known: self.cache_write_known,
-            cache_write_5m_tokens: self.cache_write_5m_tokens,
-            cache_write_1h_tokens: self.cache_write_1h_tokens,
-            cache_write_30m_tokens: self.cache_write_30m_tokens,
-            cache_write_12h_tokens: self.cache_write_12h_tokens,
-            quota_bucket_id: Some(self.quota_bucket_id.clone()),
-        }
-    }
-
-    /// 序列化为 `usage.recorded` / `usage` 表口径所需的规范 JSON（含 unknown 语义与 5m/1h 分项）。
-    /// Serialize to normalized JSON preserving unknown cache_write semantics and 5m/1h breakdown.
-    pub fn to_recorded_value(&self) -> Value {
-        let cache_write_val = if self.cache_write_known { json!(self.cache_write_tokens) } else { Value::Null };
-        json!({
-            "quota_bucket_id": self.quota_bucket_id,
-            "source": "reported",
-            "in": self.input_tokens,
-            "cache_read": self.cache_read_tokens,
-            "cache_write": cache_write_val,
-            "cache_write_known": self.cache_write_known,
-            "cache_write_5m": self.cache_write_5m_tokens,
-            "cache_write_1h": self.cache_write_1h_tokens,
-            "cache_write_30m": self.cache_write_30m_tokens,
-            "cache_write_12h": self.cache_write_12h_tokens,
-            "out": self.output_tokens,
-            "reasoning_tokens": self.reasoning_tokens,
-        })
-    }
 }
 
 /// 解析并回填 `quota_bucket_id`：显式请求桶 > DeepSeek 显式免费池白名单 > 通道默认桶 > 供应商默认桶。

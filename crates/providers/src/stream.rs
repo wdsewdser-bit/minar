@@ -65,11 +65,6 @@ impl SseParser {
         Self::default()
     }
 
-    /// 是否仍有未闭合的事件或未换行字节 / Whether unclosed event data or partial line bytes remain.
-    pub fn has_pending_data(&self) -> bool {
-        !self.byte_buf.is_empty() || !self.state.data_lines.is_empty() || self.state.event_type.is_some()
-    }
-
     /// 喂入一段原始字节切片，返回所有已完整闭合的 SSE 事件。
     /// Push a raw byte chunk and return all completely terminated SSE events.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {

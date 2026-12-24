@@ -1,9 +1,6 @@
 //! 账号绑定、密钥库提交与刷新单飞；永久失败绝不切换身份。
 //! Account binding, keyring commit and single-flight refresh; permanent failures never switch identity.
-use super::{
-    keyring::TokenKeyring,
-    oauth::{AuthorizationAttempt, CodeExchange},
-};
+use super::{keyring::TokenKeyring, oauth::CodeExchange};
 use crate::BoxFuture;
 use harness_types::ProviderError;
 use serde::{Deserialize, Serialize};
@@ -140,29 +137,6 @@ impl AuthManager {
             return Err(AuthError::InvalidConfig);
         }
         Ok(Self { enabled, issuer, account, keyring, transport, state: Arc::new(Mutex::new(State::default())) })
-    }
-    /// 只在用户显式完成授权后安装凭据；不会隐式重新登录。
-    /// Install credentials only after an explicit authorization; never silently re-login.
-    pub async fn complete_authorization(&self, attempt: AuthorizationAttempt, callback: &str) -> Result<(), AuthError> {
-        if !self.enabled {
-            return Err(AuthError::Disabled);
-        }
-        let request = attempt.finish(callback)?;
-        let mut state = self.state.clone().lock_owned().await;
-        let tokens = tokio::time::timeout(Duration::from_secs(30), self.transport.exchange(request))
-            .await
-            .map_err(|_| AuthError::Temporary)??;
-        self.validate(&tokens, unix_now())?;
-        self.keyring_store(&tokens).await?;
-        state.unsaved = false;
-        // 显式授权划分独立纪元；普通 token 刷新只推进 generation。
-        // Explicit authorization starts a new epoch; ordinary token refresh advances only generation.
-        state.authorization_epoch += 1;
-        state.generation += 1;
-        state.cached = Some(tokens);
-        state.terminal = None;
-        state.transient = None;
-        Ok(())
     }
     pub fn account_id(&self) -> &str {
         &self.account

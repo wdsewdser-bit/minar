@@ -90,10 +90,7 @@ impl RequestProvider for ChatGptProvider {
             return Err(AuthError::Disabled.into());
         }
         if request.provider_id.0 != "chatgpt"
-            || !matches!(
-                request.quota_bucket_id.0.as_str(),
-                "chatgpt:experimental" | "chatgpt:default" | "chatgpt:subscription" | "prefetch"
-            )
+            || !matches!(request.quota_bucket_id.0.as_str(), "chatgpt:default" | "chatgpt:subscription" | "prefetch")
         {
             return Err(ProviderError::Protocol {
                 message: "ChatGPT requires explicit chatgpt identity and subscription quota bucket".into(),

@@ -441,10 +441,8 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     let w_note = anth.prepare(mk_req(with_note_msgs.clone())).unwrap();
     assert_eq!(w_base.payload["system"], w_note.payload["system"], "Anthropic system prefix must remain identical");
     assert_eq!(w_base.payload["tools"], w_note.payload["tools"], "Anthropic tools prefix must remain identical");
-    assert_eq!(
-        harness_providers::anthropic::count_cache_breakpoints(&w_base.payload),
-        harness_providers::anthropic::count_cache_breakpoints(&w_note.payload)
-    );
+    let breakpoints = |payload: &serde_json::Value| payload.to_string().matches("\"cache_control\":").count();
+    assert_eq!(breakpoints(&w_base.payload), breakpoints(&w_note.payload));
     let anth_last = w_note.payload["messages"].as_array().unwrap().last().unwrap();
     let anth_last_blocks = anth_last["content"].as_array().unwrap();
     assert_eq!(anth_last_blocks[0]["type"], "tool_result");

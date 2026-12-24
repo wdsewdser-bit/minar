@@ -332,12 +332,6 @@ pub fn resolve_gemini_stream_endpoint(base_url: &str, model_id: &str) -> String 
     format!("{root}/v1beta/models/{model_id}:streamGenerateContent?alt=sse")
 }
 
-/// 构造 `:generateContent` 非流式端点 URL / Resolve Gemini non-streaming endpoint URL.
-pub fn resolve_gemini_generate_endpoint(base_url: &str, model_id: &str) -> String {
-    let root = base_url.trim().trim_end_matches('/').trim_end_matches("/v1beta");
-    format!("{root}/v1beta/models/{model_id}:generateContent")
-}
-
 /// 构造 Gemini `GenerateContentRequest` JSON 负载（严禁注入 `maxOutputTokens` 等输出上限）。
 /// Build Gemini `GenerateContentRequest` payload without any output token cap.
 pub fn build_gemini_native_payload(req: &PreparedRequest, config: &GeminiNativeConfig) -> Result<Value, ProviderError> {

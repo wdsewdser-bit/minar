@@ -613,24 +613,6 @@ fn attach_ephemeral_cache(obj: &mut Map<String, Value>, cache_ttl_secs: u64) {
     obj.insert("cache_control".to_owned(), val);
 }
 
-/// 统计 Anthropic 请求体中 `cache_control` 断点的总数 / Count `cache_control` breakpoints in payload.
-pub fn count_cache_breakpoints(payload: &Value) -> usize {
-    let mut count = 0usize;
-    for key in ["tools", "system"] {
-        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
-            count += arr.iter().filter(|v| v.get("cache_control").is_some()).count();
-        }
-    }
-    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
-        for msg in msgs {
-            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                count += blocks.iter().filter(|b| b.get("cache_control").is_some()).count();
-            }
-        }
-    }
-    count
-}
-
 /// A5 + A6 断点注入：工具定义、稳定系统层，以及请求尾部。
 /// Content after the last breakpoint is billed at the full input price on every request, so the last
 /// one follows the tail: each tool-loop step then reads what the previous step wrote and pays only for

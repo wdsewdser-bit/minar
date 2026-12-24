@@ -189,10 +189,6 @@ impl ProviderConfig {
     }
 }
 
-pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
-    assemble_with_key(p, user_key(&p.api_key_env)?)
-}
-
 pub fn assemble_with_key(p: &ProviderConfig, key: String) -> Option<Arc<dyn RequestProvider>> {
     assemble_with_images(p, key, None)
 }
@@ -457,34 +453,16 @@ pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<Strin
     merged
 }
 
-#[cfg(test)]
-fn parse_agy_models_command_result(
-    output: Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
-) -> Result<Vec<String>, String> {
-    match output {
-        Err(_) => Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into()),
-        Ok(Err(e)) => Err(format!("AGY 不可用，无法执行 agy models：{e} / AGY unavailable")),
-        Ok(Ok(out)) if !out.status.success() => {
-            let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".into());
-            Err(format!("AGY 不可用，agy models 执行失败（退出码 {code}）/ AGY models command failed"))
-        }
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let models = parse_agy_models_output(&stdout);
-            if models.is_empty() {
-                Err("AGY 模型列表为空，未发现 gemini-4 模型，已保留现有列表 / Empty AGY model list".into())
-            } else {
-                Ok(models)
-            }
-        }
-    }
-}
-
 /// 执行 `agy models` 拉取 AGY 聊天模型 ID（仅在手动重新检测时调用）。
 pub async fn discover_agy_models() -> Result<Vec<String>, String> {
     let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
     command.arg("models");
-    match probe_cli(command, Duration::from_secs(20)).await {
+    agy_models_from(probe_cli(command, Duration::from_secs(20)).await)
+}
+
+/// The models that `agy models` printed, or why there are none in words for the user.
+fn agy_models_from(answer: Result<CliProbeOutput, String>) -> Result<Vec<String>, String> {
+    match answer {
         Err(reason) if reason.contains("超时") => {
             Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into())
         }
@@ -505,19 +483,6 @@ pub async fn discover_agy_models() -> Result<Vec<String>, String> {
     }
 }
 
-pub async fn inspect(p: &ProviderConfig) -> Value {
-    inspect_with_clock(p, &harness_types::SystemClock).await
-}
-
-pub async fn inspect_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
-    inspect_with_clock_options(p, clock, false, crate::ClaudeChannel::default()).await
-}
-
-/// 重新检测入口：对 AGY 额外执行 `agy models` 拉取最新模型列表。
-pub async fn inspect_recheck_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
-    inspect_with_clock_options(p, clock, true, crate::ClaudeChannel::default()).await
-}
-
 // Resolve from the same origin, never a redirected host or a user-supplied URL.
 fn anthropic_fallbacks(p: &ProviderConfig) -> Vec<String> {
     let Ok(base) = reqwest::Url::parse(&p.base_url) else { return vec![] };
@@ -528,15 +493,6 @@ fn anthropic_fallbacks(p: &ProviderConfig) -> Vec<String> {
         .filter(|url| Some(url) != primary.as_ref())
         .map(String::from)
         .collect()
-}
-
-pub async fn inspect_with_clock_options(
-    p: &ProviderConfig,
-    clock: &dyn harness_types::Clock,
-    discover_agy: bool,
-    channel: crate::ClaudeChannel,
-) -> Value {
-    inspect_with_key(p, clock, discover_agy, channel, user_key(&p.api_key_env)).await
 }
 
 pub async fn inspect_with_key(
@@ -945,6 +901,11 @@ pub fn agy_model(model: &str, thinking: harness_types::ThinkingLevel) -> String 
 
 #[cfg(test)]
 mod tests {
+    async fn inspect(p: &ProviderConfig) -> Value {
+        let key = user_key(&p.api_key_env);
+        inspect_with_key(p, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), key).await
+    }
+
     #[test]
     fn discover_models_defaults_on_and_round_trips() {
         let old: ProviderConfig =
@@ -1333,18 +1294,14 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
     }
     #[test]
     fn agy_models_command_failure_returns_chinese_error() {
-        let spawn_err = parse_agy_models_command_result(Ok(Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "agy not found",
-        ))));
+        let spawn_err = agy_models_from(Err("agy not found".to_owned()));
         let err_msg = spawn_err.unwrap_err();
         assert!(err_msg.contains("不可用"), "expected Chinese error, got: {err_msg}");
 
-        let empty_err = parse_agy_models_command_result(Ok(Ok(std::process::Output {
+        let empty_err = agy_models_from(Ok(CliProbeOutput {
             status: std::process::ExitStatus::default(),
             stdout: b"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n".to_vec(),
-            stderr: Vec::new(),
-        })));
+        }));
         assert!(empty_err.unwrap_err().contains("未发现 gemini-4"));
     }
 

@@ -2252,7 +2252,11 @@ fn hot_parser_checkpoint_does_not_repeat_the_previous_assistant_snapshot() {
             .collect()
     };
     assert_eq!(texts(old.feed_value(&assistant("prefix"))), "prefix");
-    let mut new: ClaudeStreamParser = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    // Builds before 1.0 also wrote two lists that nothing read.
+    let mut batch = serde_json::to_value(&old).unwrap();
+    batch["partial_text_blocks"] = json!([0]);
+    batch["partial_thinking_blocks"] = json!([]);
+    let mut new: ClaudeStreamParser = serde_json::from_value(batch).unwrap();
     assert_eq!(new.claude_session_id(), old.claude_session_id());
     assert_eq!(texts(new.feed_value(&assistant("prefix"))), "");
     assert_eq!(texts(new.feed_value(&assistant("prefix suffix"))), " suffix");

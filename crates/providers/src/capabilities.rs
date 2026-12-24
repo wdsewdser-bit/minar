@@ -921,23 +921,6 @@ impl CapabilityTable {
         })
     }
 
-    /// 按别名（如 `"claude/opus"`）查询能力项 / Lookup capability entry by canonical alias.
-    pub fn get_by_alias(&self, alias: &str) -> Option<&ModelCapabilityEntry> {
-        self.entries.iter().find(|e| e.alias == alias)
-    }
-
-    /// 按通道更新 `cache_ttl_secs`（每通道属性）/ Update `cache_ttl_secs` for all models of a channel.
-    pub fn set_channel_cache_ttl(&mut self, provider_id: &str, cache_ttl_secs: u64) -> usize {
-        let mut updated = 0;
-        for entry in &mut self.entries {
-            if entry.provider_id.as_str() == provider_id {
-                entry.capabilities.cache_ttl_secs = cache_ttl_secs;
-                updated += 1;
-            }
-        }
-        updated
-    }
-
     /// 设置“未知模型默认输出上限”（0 视为恢复内置默认）/ Set the fallback output cap for unknown models.
     pub fn set_default_max_output_tokens(&mut self, tokens: u64) {
         self.output_defaults.limit = (tokens > 0).then_some(tokens);

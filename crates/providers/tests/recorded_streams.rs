@@ -8,14 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_core::Stream;
-use harness_providers::anthropic::{count_cache_breakpoints, ANTHROPIC_CONTEXT_MANAGEMENT_BETA};
+use harness_providers::anthropic::ANTHROPIC_CONTEXT_MANAGEMENT_BETA;
 use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
     sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder, BoxFuture,
     CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
     HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver,
-    ModelStream, NormalizedUsage, RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy,
-    SseEventDecoder, SseParser,
+    ModelStream, RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder,
+    SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -1176,10 +1176,6 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     assert_eq!(usage.cache_read_tokens, 2000);
     assert!(!usage.cache_write_known);
     assert_eq!(usage.quota_bucket_id, Some(QuotaBucketId::new("openai:api")));
-    let norm = NormalizedUsage::from_token_usage(QuotaBucketId::new("openai:api"), usage);
-    assert_eq!(norm.known_cache_write_tokens(), None);
-    assert_eq!(norm.to_recorded_value()["cache_write"], Value::Null);
-
     // 显式关闭摘除才重放 native_items；仅含 Block::Reasoning 绝不伪造 reasoning item。
     let mut replay_req = req.clone();
     let mut asst_with_native =
@@ -1864,9 +1860,27 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
     let _ = SystemTime::now();
 }
 
+/// How many `cache_control` breakpoints an Anthropic request has.
+fn count_cache_breakpoints(payload: &Value) -> usize {
+    let mut count = 0usize;
+    for key in ["tools", "system"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            count += arr.iter().filter(|v| v.get("cache_control").is_some()).count();
+        }
+    }
+    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                count += blocks.iter().filter(|b| b.get("cache_control").is_some()).count();
+            }
+        }
+    }
+    count
+}
+
 #[test]
 fn capability_table_models_and_channel_cache_ttl() {
-    let mut table = CapabilityTable::new(ChannelTtlConfig {
+    let table = CapabilityTable::new(ChannelTtlConfig {
         anthropic_cache_ttl_secs: 300,
         openai_cache_ttl_secs: 300,
         deepseek_cache_ttl_secs: 600,
@@ -1883,9 +1897,6 @@ fn capability_table_models_and_channel_cache_ttl() {
     assert!(!table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.lossless_thinking_switch);
     assert!(!table.get("anthropic", "claude-sonnet-5-6").unwrap().capabilities.lossless_thinking_switch);
 
-    let updated = table.set_channel_cache_ttl("anthropic", 3600);
-    assert_eq!(updated, 4);
-    assert_eq!(table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.cache_ttl_secs, 3600);
     assert_eq!(table.get("deepseek", "ds4.1f").unwrap().capabilities.cache_ttl_secs, 600);
 }
 
@@ -2370,7 +2381,7 @@ fn p5_long_line_in_small_pieces_parses_like_one_push() {
             pieces.extend(parser.push_bytes(chunk).unwrap());
         }
         assert_eq!(pieces, whole, "chunk size {size}");
-        assert!(!parser.has_pending_data());
+        assert_eq!(parser.push_bytes(b"data: next\n\n").unwrap()[0].data, "next", "nothing was left over");
     }
 }
 
