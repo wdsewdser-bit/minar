@@ -512,6 +512,7 @@ pub fn read_file_with_cancel(
     let mut content = crate::output_limit::Capture::default();
     let mut numbered_content = crate::output_limit::Capture::default();
     let mut outline = Vec::new();
+    let mut symbols = crate::outline::Outline::of(&wp.abs);
     let mut numbered = false;
     let mut stopped_at_end = false;
     loop {
@@ -534,11 +535,11 @@ pub fn read_file_with_cancel(
             numbered_content = Default::default();
             numbered = false;
             outline.clear();
+            symbols = crate::outline::Outline::of(&wp.abs);
             continue;
         };
         let line = without_bom(total_lines, line);
-        let selected =
-            if opts.outline_only { is_outline_symbol(line.trim()) } else { (start..=end).contains(&total_lines) };
+        let selected = if opts.outline_only { symbols.takes(line) } else { (start..=end).contains(&total_lines) };
         if selected {
             let body = strip_line_ending(line);
             if numbered {
@@ -633,38 +634,6 @@ fn without_bom(line: usize, text: &str) -> &str {
     } else {
         text
     }
-}
-
-fn is_outline_symbol(trimmed: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "pub fn ",
-        "pub async fn ",
-        "pub const fn ",
-        "fn ",
-        "async fn ",
-        "pub struct ",
-        "struct ",
-        "pub enum ",
-        "enum ",
-        "pub trait ",
-        "trait ",
-        "impl ",
-        "impl<",
-        "pub mod ",
-        "mod ",
-        "pub type ",
-        "type ",
-        "export function ",
-        "export async function ",
-        "export class ",
-        "export interface ",
-        "export type ",
-        "function ",
-        "async function ",
-        "class ",
-        "interface ",
-    ];
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
 /// h.grep 调用参数 / Parameters for h.grep.
