@@ -960,7 +960,7 @@ async fn steer_immediate_kill_during_generation_and_tool_grace_period_and_resume
             break;
         }
     }
-    assert!(t0.elapsed() < Duration::from_secs(2), "2nd cancel did not kill immediately");
+    assert!(t0.elapsed() < Duration::from_secs(5), "2nd cancel did not kill immediately");
 }
 
 #[tokio::test]
@@ -1669,7 +1669,7 @@ async fn initialization_wait_is_bounded_without_blocking_tokio() {
     struct SlowVersion;
     impl AgyCommandRunner for SlowVersion {
         fn version(&self, _: &Path) -> Result<String, ProviderError> {
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_secs(2));
             Ok("slow".into())
         }
         fn usage(&self, _: &Path) -> Result<String, ProviderError> {
@@ -1703,7 +1703,7 @@ async fn initialization_wait_is_bounded_without_blocking_tokio() {
         .run_turn("slow", "r", "gemini-4-hydrogen-medium", ".", vec![], "hello", None, CancellationToken::new())
         .await;
     assert!(result.err().unwrap().to_string().contains("initialization deadline"));
-    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]

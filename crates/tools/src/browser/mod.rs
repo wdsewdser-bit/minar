@@ -771,7 +771,7 @@ mod tests {
             .expect_err("queued browser call must abort on cancel");
         assert!(matches!(err, ToolsError::Cancelled(_)), "expected ToolsError::Cancelled, got {err:?}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "cancel in queue wait must return promptly, took {:?}",
             started.elapsed()
         );

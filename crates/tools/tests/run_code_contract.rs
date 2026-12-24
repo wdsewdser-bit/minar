@@ -572,9 +572,9 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
 
     let start = std::time::Instant::now();
     let (command, shell) = if cfg!(windows) {
-        ("Start-Sleep -Seconds 3; Set-Content -LiteralPath late.txt -Value late", "power_shell")
+        ("Start-Sleep -Seconds 5; Set-Content -LiteralPath late.txt -Value late", "power_shell")
     } else {
-        ("(echo ready > started.txt; sleep 3; echo late > late.txt) & wait", "auto")
+        ("(echo ready > started.txt; sleep 5; echo late > late.txt) & wait", "auto")
     };
     let script = format!(
         "return await h.bash({}, {{shell:{}, timeout_ms:10000}});",
@@ -583,7 +583,7 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     );
     let res = runner.exec("to-bash-1", &script, Some(500), None, &mut gw);
     let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_secs(2), "expected overall timeout ~500ms, took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "must return at the 500 ms timeout, not after the command: {elapsed:?}");
     match res {
         Ok(out) => {
             assert!(!out.ok);
@@ -598,8 +598,8 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     // On Unix, prove the background child actually started before cancellation.
     #[cfg(unix)]
     assert!(ws.join("started.txt").exists());
-    // Wait past the original 3s sleep to prove the process tree was killed.
-    thread::sleep(Duration::from_millis(3200));
+    // Wait past the command's 5 s plus its shell start-up to prove the process tree was killed.
+    thread::sleep(Duration::from_millis(6500).saturating_sub(start.elapsed()));
     assert!(!ws.join("late.txt").exists(), "late.txt must not be created after run_code timeout aborted bash");
 
     // Runner stays usable (or respawns cleanly) for subsequent calls

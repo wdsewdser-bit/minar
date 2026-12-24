@@ -41,7 +41,12 @@ impl Provider {
         let worker = thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve_provider(stream, &disconnect_gate),
+                    Ok((stream, _)) => {
+                        // Windows passes the listener's non-blocking mode on to accepted sockets: a request that is
+                        // still arriving would fail to read and lose its connection.
+                        stream.set_nonblocking(false).unwrap();
+                        serve_provider(stream, &disconnect_gate);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
                     Err(e) => panic!("{e}"),
                 }

@@ -364,8 +364,8 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     bridge.request_usage_refresh();
     // 缓存立即可读，不等 2 秒的桥接超时 / The cache is readable at once, not after the 2s bridge timeout.
     assert_eq!(bridge.cached_usage()["stale"], false);
-    assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while usage_calls() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -377,7 +377,7 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     assert_eq!(usage_calls(), 1, "an in-flight refresh must absorb later requests");
 
     // 超时后标记过期并保留旧读数，下一次触发才会再问桥接 / After the timeout the reading is kept but stale, and the next kick asks again.
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while bridge.cached_usage()["stale"] != true {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

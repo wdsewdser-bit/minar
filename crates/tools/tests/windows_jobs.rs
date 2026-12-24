@@ -262,7 +262,7 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
 
     let checker = Arc::new(SyntaxPreflightChecker::with_timeouts(Arc::new(SlowRunner), Duration::from_millis(150)));
     let mut files = Vec::new();
-    for i in 0..4 {
+    for i in 0..40 {
         let p = fx.workspace_root.join(format!("f{i}.rs"));
         fs::write(&p, "pub fn ok() {}\n").expect("seed file");
         files.push(TouchedFile {
@@ -276,8 +276,8 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
     let tier1 = checker.check_tier1_with_timeout(&fx.workspace_root, &files, Duration::from_millis(150));
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(230),
-        "Tier 1 should abort strictly at ~150ms deadline without waiting 2*120ms, took {elapsed:?}"
+        elapsed < Duration::from_millis(1500),
+        "Tier 1 must stop at its 150 ms budget, not check all 40 files (4.8 s): {elapsed:?}"
     );
     assert_eq!(tier1, TierCheckResult::TimedOut);
 
@@ -763,7 +763,7 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
         .expect("query fast-svc logs concurrently during slow-svc teardown");
     let listed = mgr.list();
     assert!(
-        q0.elapsed() < Duration::from_millis(200),
+        q0.elapsed() < Duration::from_secs(2),
         "concurrent logs/list must not block on stop teardown: {:?}",
         q0.elapsed()
     );
@@ -788,11 +788,11 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
         operation: harness_tools::ChangeOperation::Create,
     }];
 
-    // 1. 单文件慢检查：60ms 预算下不得等待 250ms 也不得返回 Passed。
+    // 1. One slow check: with a 60 ms budget it neither waits for the 3 s check nor reports Passed.
     struct SlowSingleRunner;
     impl SyntaxToolRunner for SlowSingleRunner {
         fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_secs(3));
             SyntaxToolOutcome::Passed
         }
     }
@@ -800,7 +800,7 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
     let t0 = Instant::now();
     let r1 = checker_single.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(60));
     assert!(
-        t0.elapsed() < Duration::from_millis(160),
+        t0.elapsed() < Duration::from_millis(1500),
         "single slow check must return promptly at budget, took {:?}",
         t0.elapsed()
     );
@@ -869,7 +869,7 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
     let rb = checker_block.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(60));
     assert_eq!(rb, TierCheckResult::TimedOut);
     assert!(
-        tb.elapsed() < Duration::from_millis(160),
+        tb.elapsed() < Duration::from_millis(1500),
         "blocking read/check inside Tier 1 must abort promptly: {:?}",
         tb.elapsed()
     );
