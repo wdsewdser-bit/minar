@@ -84,3 +84,30 @@ test("a malformed request is answered with 400 and does not stop the gateway", a
   assert.equal(answer.body.error.details[0].reason, "INVALID_REQUEST");
   assert.deepEqual(await request("GET", "/health"), { status: 200, body: { ok: true, pid: gateway.pid } });
 });
+
+test("only local programs reach agy, not web pages", async (t) => {
+  const { port, request, output } = await startGateway(t);
+  const body = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] });
+  for (const headers of [
+    // What a page can send without asking first (no CORS preflight).
+    { origin: "https://page.example", "content-type": "text/plain" },
+    { origin: "null", "content-type": "text/plain" },
+    // A page whose own domain now resolves to 127.0.0.1.
+    { host: "page.example" },
+    { host: `page.example:${port}` },
+    { host: `127.0.0.1.page.example:${port}` },
+  ]) {
+    const answer = await request("POST", GENERATE, headers, body);
+    assert.equal(answer.status, 403, JSON.stringify(headers));
+    assert.equal(answer.body.error.details[0].reason, "FORBIDDEN_CLIENT");
+  }
+  assert.doesNotMatch(output(), /agy_spawn/);
+
+  for (const headers of [{}, { host: `localhost:${port}` }, { host: "127.0.0.1" }]) {
+    const answer = await request("POST", GENERATE, headers, body);
+    assert.equal(answer.status, 502, JSON.stringify(headers));
+    assert.equal(answer.body.error.details[0].reason, "AGY_NO_REQUEST");
+    assert.match(answer.body.error.message, /the test agy sends no request/);
+  }
+  assert.equal((await request("POST", "/v1beta/models/gemini-4-hydrogen:countTokens", {}, body)).status, 404);
+});

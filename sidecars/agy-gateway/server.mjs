@@ -21,6 +21,7 @@ import {
   relay,
   replaceRequest,
   requestPath,
+  requireLocalProgram,
   resolveAccountGeminiDir,
   resolveDefaultAgyBin,
   upstreamEvents,
@@ -354,6 +355,7 @@ const service = http.createServer(async (req, res) => {
   const job = { ref, res };
   // Everything runs inside the try: an error thrown outside it would end the process and every running turn.
   try {
+    requireLocalProgram(req.headers);
     const pathname = requestPath(req.url);
     if (req.method === "GET" && pathname === "/health") {
       send(res, 200, { ok: !stopping, pid: process.pid });
