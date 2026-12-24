@@ -1,3 +1,4 @@
+use super::stored_settings::stored_setting;
 use super::*;
 
 pub(crate) const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
@@ -52,45 +53,9 @@ impl ProviderRegistry {
     /// 未知模型的全局默认输出上限（meta 表，缺省 131072）/ Global fallback output cap for models without known capability data.
     pub(crate) fn global_default_max_output_tokens(&self) -> u64 {
         self.store()
-            .and_then(|s| {
-                s.read_with(|c| {
-                    Ok(c.query_row("SELECT value_json FROM meta WHERE key='default_max_output_tokens'", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok())
-                })
-                .ok()
-                .flatten()
-            })
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_u64())
+            .and_then(|store| stored_setting(&store, "default_max_output_tokens"))
             .filter(|n| (MIN_OUTPUT_TOKENS..=MAX_OUTPUT_TOKENS).contains(n))
             .unwrap_or(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_global_default_max_output_tokens(&self, tokens: Option<u64>) -> Result<u64> {
-        let store = self.store().ok_or_else(Error::internal)?;
-        match tokens {
-            Some(n) => {
-                let valid = validate_output_tokens(n)?;
-                store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT INTO meta(key,value_json) VALUES('default_max_output_tokens',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        [valid.to_string()],
-                    )?;
-                    Ok(())
-                })?;
-                Ok(valid)
-            }
-            None => {
-                store.write_with(|tx, _| {
-                    tx.execute("DELETE FROM meta WHERE key='default_max_output_tokens'", [])?;
-                    Ok(())
-                })?;
-                Ok(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
-            }
-        }
     }
 
     /// 用户给某模型单独设置的输出上限（meta 优先于配置文件）/ Per-model output cap set by the user (meta beats config file).
@@ -128,73 +93,25 @@ impl ProviderRegistry {
     pub(crate) fn global_context_window(&self) -> u64 {
         let configured = self
             .store()
-            .and_then(|s| {
-                s.read_with(|c| {
-                    Ok(c.query_row("SELECT value_json FROM meta WHERE key='global_context_window'", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok())
-                })
-                .ok()
-                .flatten()
-            })
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_u64())
+            .and_then(|store| stored_setting(&store, "global_context_window"))
             .filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n));
         configured.unwrap_or_else(|| harness_types::features::ContextLimits::default().limit_tokens)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_global_context_window(&self, window: Option<u64>) -> Result<u64> {
-        let store = self.store().ok_or_else(Error::internal)?;
-        match window {
-            Some(tokens) => {
-                let valid = validate_context_window(tokens)?;
-                store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT INTO meta(key,value_json) VALUES('global_context_window',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        [valid.to_string()],
-                    )?;
-                    Ok(())
-                })?;
-                Ok(valid)
-            }
-            None => {
-                store.write_with(|tx, _| {
-                    tx.execute("DELETE FROM meta WHERE key='global_context_window'", [])?;
-                    Ok(())
-                })?;
-                Ok(harness_types::features::ContextLimits::default().limit_tokens)
-            }
-        }
     }
 
     pub(crate) fn provider_context_window_override(&self, provider: &str) -> Option<u64> {
         if provider.is_empty() {
             return None;
         }
-        let stored = self.store().and_then(|s| {
-            s.read_with(|c| {
-                Ok(c.query_row(
-                    "SELECT value_json FROM meta WHERE key=?1",
-                    [format!("provider_context_window:{provider}")],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok())
-            })
-            .ok()
-            .flatten()
-        });
-        if let Some(raw) = stored {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if val.is_null() {
-                    return None;
-                }
-                if let Some(n) =
-                    val.as_u64().filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n))
-                {
-                    return Some(n);
-                }
+        let stored: Option<Value> =
+            self.store().and_then(|store| stored_setting(&store, &format!("provider_context_window:{provider}")));
+        if let Some(value) = stored {
+            // A stored null says that this provider has no window of its own, not even a built-in one.
+            if value.is_null() {
+                return None;
+            }
+            let tokens = value.as_u64().filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n));
+            if tokens.is_some() {
+                return tokens;
             }
         }
         let is_agy = provider == "agy"

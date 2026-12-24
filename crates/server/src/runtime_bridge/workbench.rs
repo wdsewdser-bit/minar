@@ -727,7 +727,7 @@ impl RuntimeService {
         self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                         return Ok(prev);
                     }
                     let gseq: u64 = tx.query_row(
@@ -735,7 +735,7 @@ impl RuntimeService {
                         [],
                         |r| r.get(0),
                     )?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })
                 .map_err(Error::from)
@@ -1005,14 +1005,14 @@ impl RuntimeService {
         if let Some(cmd) = cmd {
             let acceptance_str = serde_json::to_string(&acceptance)?;
             return Ok(self.store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd)? {
+                if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
                     return Ok(prev);
                 }
                 let gseq: u64 =
                     tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
                         r.get(0)
                     })?;
-                insert_dedupe_in_tx!(tx, &cmd, gseq, &acceptance_str)?;
+                insert_dedupe_in_tx(tx, &cmd, gseq, &acceptance_str)?;
                 Ok(acceptance)
             })?);
         }
@@ -1211,14 +1211,14 @@ impl RuntimeService {
         if let Some(cmd) = cmd {
             let result_str = serde_json::to_string(&result)?;
             return Ok(self.store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd)? {
+                if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
                     return Ok(prev);
                 }
                 let gseq: u64 =
                     tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
                         r.get(0)
                     })?;
-                insert_dedupe_in_tx!(tx, &cmd, gseq, &result_str)?;
+                insert_dedupe_in_tx(tx, &cmd, gseq, &result_str)?;
                 Ok(result)
             })?);
         }
@@ -1390,7 +1390,7 @@ impl RuntimeService {
         self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                         return Ok(prev);
                     }
                     let gseq: u64 = tx.query_row(
@@ -1398,7 +1398,7 @@ impl RuntimeService {
                         [],
                         |r| r.get(0),
                     )?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })
                 .map_err(Error::from)
@@ -1665,7 +1665,7 @@ impl RuntimeService {
         let out = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                         return Ok(prev);
                     }
                     tx.execute("INSERT INTO stream (id, kind, last_seq) VALUES (?1, 'session', 0)", [&new_sid_tx])?;
@@ -1849,7 +1849,7 @@ impl RuntimeService {
                         "seq": seq.to_string(),
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })
                 .map_err(Error::from)

@@ -2,30 +2,13 @@
 
 use super::*;
 use harness_providers::{fold_model_id, CapabilityTable, DynamicModelCapabilities, ModelCapabilityOverride};
+use harness_store::meta;
+use stored_settings::{machine_features, session_features, stored_setting};
 
+/// Whether AGY turns of this session go through the gateway. The switch of the machine applies to every session.
 pub(crate) fn session_agy_gateway_from_store(store: &Store, session_id: &str) -> bool {
-    let session_enabled = store
-        .read_with(|c| {
-            Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [session_id], |r| r.get::<_, String>(0))?)
-        })
-        .ok()
-        .and_then(|raw| serde_json::from_str::<HarnessFeatures>(&raw).ok())
-        .is_some_and(|f| f.agy_gateway);
-    if session_enabled {
-        return true;
-    }
-    store
-        .read_with(|c| {
-            Ok(c.query_row(
-                "SELECT json_extract(body_json, '$.features') FROM config_entry WHERE scope='machine' AND owner_id='default'",
-                [],
-                |r| r.get::<_, Option<String>>(0),
-            )?)
-        })
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<HarnessFeatures>(&raw).ok())
-        .is_some_and(|f| f.agy_gateway)
+    let enabled = |features: Option<HarnessFeatures>| features.is_some_and(|f| f.agy_gateway);
+    enabled(session_features(store, session_id).ok().flatten()) || enabled(machine_features(store).ok().flatten())
 }
 
 impl ProviderRegistry {
@@ -190,11 +173,7 @@ impl ProviderRegistry {
             serde_json::from_value(params["channel"].clone()).map_err(|_| Error::invalid())?;
         let _write = self.claude_channel_write.lock().expect("Claude channel settings");
         let bridge = self.claude_bridge().ok_or_else(|| Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"))?;
-        let raw = serde_json::to_string(&channel)?;
-        self.store().ok_or_else(Error::internal)?.write_with(move |tx, _| {
-            tx.execute("INSERT INTO meta(key,value_json) VALUES ('claude_channel',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", [raw])?;
-            Ok(())
-        })?;
+        self.store().ok_or_else(Error::internal)?.write_with(move |tx, _| meta::set(tx, "claude_channel", &channel))?;
         bridge.set_channel(channel);
         Ok(json!({"channel": channel}))
     }
@@ -208,40 +187,21 @@ impl ProviderRegistry {
     pub fn set_store(&self, store: Store) {
         let _channel_write = self.claude_channel_write.lock().expect("Claude channel settings");
         if let Some(bridge) = self.claude_bridge() {
-            let channel = store
-                .read_with(|c| {
-                    let raw = c.query_row("SELECT value_json FROM meta WHERE key='claude_channel'", [], |r| {
-                        r.get::<_, String>(0)
-                    });
-                    Ok(raw.ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
-                })
-                .unwrap_or_default();
-            bridge.set_channel(channel);
+            bridge.set_channel(stored_setting(&store, "claude_channel").unwrap_or_default());
         }
-        let states = store
-            .read_with(|c| {
-                let raw = c.query_row("SELECT value_json FROM meta WHERE key='decision_key_state'", [], |r| {
-                    r.get::<_, String>(0)
-                });
-                Ok(raw.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
-            })
-            .unwrap_or_default();
+        let states = stored_setting(&store, "decision_key_state").unwrap_or_default();
         let state_store = store.clone();
-        self.decision.set_key_state_store(states,Arc::new(move|states|{
-            let value=serde_json::to_string(states).map_err(|_|"key state serialization".to_owned())?;
-            state_store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES ('decision_key_state',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[value])?;Ok(())}).map_err(|_|"key state persistence".to_owned())
-        }));
-        let keeper = store
-            .read_with(|c| {
-                Ok(c.query_row("SELECT value_json FROM meta WHERE key='cache_keepalive_settings'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .ok())
-            })
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<harness_runtime::cache_keepalive::Settings>(&s).ok())
-            .filter(|s| s.valid())
+        self.decision.set_key_state_store(
+            states,
+            Arc::new(move |states| {
+                let value = serde_json::to_string(states).map_err(|_| "key state serialization".to_owned())?;
+                state_store
+                    .write_with(move |tx, _| meta::set_raw(tx, "decision_key_state", &value))
+                    .map_err(|_| "key state persistence".to_owned())
+            }),
+        );
+        let keeper = stored_setting(&store, "cache_keepalive_settings")
+            .filter(harness_runtime::cache_keepalive::Settings::valid)
             .unwrap_or_default();
         *self.cache_keepalive.settings.lock().expect("cache settings") = keeper;
         let _write = self.mcp_settings_write.lock().expect("MCP settings write");

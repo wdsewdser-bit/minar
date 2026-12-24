@@ -1,6 +1,8 @@
 //! Provider and per-session implementations of the runtime backend.
 
 use super::*;
+use harness_types::backend::StableDeveloperPrefix;
+use stored_settings::{machine_features, session_features};
 
 pub(super) fn make_retry_observer(
     dispatcher: Dispatcher,
@@ -55,7 +57,6 @@ pub(super) fn make_retry_observer(
         }
     })
 }
-use harness_types::backend::StableDeveloperPrefix;
 
 /// Take only the system/developer text actually present on the prepared API wire.
 pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
@@ -64,21 +65,7 @@ pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
 
 /// Global single-switch lookup for universal automatic mistake notes (`scope = 'machine'`).
 fn machine_mistake_notes_enabled(store: &Store) -> bool {
-    store
-        .read_with(|db| {
-            use rusqlite::OptionalExtension;
-            let raw: Option<String> = db
-                .query_row(
-                    "SELECT json_extract(body_json, '$.features') FROM config_entry WHERE scope='machine' AND owner_id='default'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(raw
-                .and_then(|j| serde_json::from_str::<HarnessFeatures>(&j).ok())
-                .is_some_and(|f| f.enable_mistake_notes))
-        })
-        .unwrap_or(false)
+    machine_features(store).ok().flatten().is_some_and(|f| f.enable_mistake_notes)
 }
 
 /// Save the system prompt that a request carried, unless the last saved one is the same.
@@ -555,23 +542,9 @@ impl RuntimeBackend for SessionBackend {
     }
 
     fn capabilities(&self) -> RequestCapabilities {
-        let id = self.provider.lock().expect("provider");
-        match self.registry.get_provider(&id) {
-            Some(e) if e.kind.starts_with("claude") => self
-                .registry
-                .claude_bridge()
-                .map(|b| b.session_capabilities(&self.session_id))
-                .unwrap_or_else(RequestCapabilities::claude_subscription),
-            Some(e) if e.kind == "agy" => {
-                if self.registry.session_agy_gateway_enabled(&self.session_id) {
-                    self.registry.agy_gateway().capabilities()
-                } else {
-                    RequestCapabilities::agy_cli()
-                }
-            }
-            Some(e) => e.provider.map(|p| p.capabilities()).unwrap_or_default(),
-            None => RequestCapabilities::default(),
-        }
+        // The lock ends with this line: the capabilities can read the database.
+        let id = ProviderId::new(self.provider.lock().expect("provider").clone());
+        self.capabilities_for(&id)
     }
     fn input_boundary(&self, sid: &SessionId, provider: &ProviderId, run: &RunId) -> harness_runtime::InputBoundary {
         use harness_runtime::InputBoundary;
@@ -1174,20 +1147,10 @@ impl ProviderRegistry {
                     agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
                 }
                 .map_err(|message| ProviderError::Protocol { message })?;
-                let features = resume_store
-                    .as_ref()
-                    .map(|store| -> std::result::Result<HarnessFeatures, ProviderError> {
-                        let serialized = store
-                            .read_with(|c| {
-                                Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
-                                    r.get::<_, String>(0)
-                                })?)
-                            })
-                            .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
-                        serde_json::from_str(&serialized)
-                            .map_err(|e| ProviderError::Protocol { message: e.to_string() })
-                    })
-                    .transpose()?;
+                let features = match &resume_store {
+                    Some(store) => session_features(store, &session_id).map_err(checkpoints::store_error)?,
+                    None => None,
+                };
                 let global_mistake_notes = resume_store.as_ref().map(machine_mistake_notes_enabled).unwrap_or(false);
                 let mut window_catalog = None;
                 let window_features = features.as_ref().filter(|f| {
@@ -1536,14 +1499,7 @@ impl ProviderRegistry {
                         context_window,
                     )
                     .with_mistake_trial(machine_mistake_notes_enabled(store));
-                    let features: Option<HarnessFeatures> = store
-                        .read_with(|c| {
-                            Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
-                                r.get::<_, String>(0)
-                            })?)
-                        })
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok());
+                    let features = session_features(store, &session_id).ok().flatten();
                     agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn, features.as_ref());
                 }
                 if !api_child {
@@ -1769,18 +1725,10 @@ impl ProviderRegistry {
                     }
                 }
 
-                let mut agy_resident = false;
-                if let Some(store) = resume_store.as_ref() {
-                    if let Ok(serialized) = store.read_with(|c| {
-                        Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
-                            r.get::<_, String>(0)
-                        })?)
-                    }) {
-                        if let Ok(features) = serde_json::from_str::<HarnessFeatures>(&serialized) {
-                            agy_resident = features.agy_resident;
-                        }
-                    }
-                }
+                let agy_resident = resume_store
+                    .as_ref()
+                    .and_then(|store| session_features(store, &session_id).ok().flatten())
+                    .is_some_and(|features| features.agy_resident);
                 eprintln!(
                     "[agy] session={} run={} step={} model={} route=agy_native resident={}",
                     session_id, run_id_ev, step_id, request.model_id, agy_resident

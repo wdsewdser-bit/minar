@@ -1,5 +1,6 @@
 //! Process-local actors and approval waiters cannot survive a host restart.
 use super::*;
+use harness_store::event_log::{append_projected_in_tx, NewEvent};
 
 // 恢复语句在唯一的写线程里执行，期间所有会话的写入都在排队。全库版本只在启动时跑一次；
 // 运行中只恢复单个会话，必须用按会话走 event_stream_type_seq 索引的版本。写成
@@ -185,10 +186,7 @@ impl RuntimeService {
                 }
             }
             for (sid, kind, run, payload, id) in events {
-                harness_store::metering::project_event_in_tx(tx, &sid, &kind, run.as_deref(), &payload, now)?;
-                tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1",[&sid])?;
-                tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-                    SELECT ?1,?2,last_seq,?3,1,?4,?5,?6 FROM stream WHERE id=?2",(&id,&sid,&kind,now,&run,payload.to_string()))?;
+                append_projected_in_tx(tx, &NewEvent { event_id: &id, stream_id: &sid, kind: &kind, at_ms: now, operation_id: None, run_id: run.as_deref(), payload: &payload })?;
             }
             tx.execute("UPDATE run SET state='cancelled',ended_at_ms=?1 WHERE state IN ('starting','running','gated','stopping') AND (?2 IS NULL OR session_id=?2)",(now,&session))?;
             tx.execute("UPDATE inbox SET state='cancelled' WHERE state='pending' AND (?1 IS NULL OR session_id=?1)",[&session])?;

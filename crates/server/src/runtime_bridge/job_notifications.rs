@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
-use harness_store::JobNotificationRecord;
+use harness_store::event_log::{append_in_tx, NewEvent};
+use harness_store::{meta, JobNotificationRecord};
 use harness_types::{
     tiers::{ModelSelector, OverrideDuration},
     JobNotificationPayload, MessageId,
@@ -183,7 +184,7 @@ fn settle_unreadable(dispatcher: &Dispatcher, row: &JobNotificationRecord, error
     let settled = dispatcher.commit(move |store| {
         store.write_with(move |tx, _| {
             if harness_store::mark_job_notification_delivered_in_tx(tx, &id, now)? {
-                let event = harness_store::event_log::NewEvent {
+                let event = NewEvent {
                     event_id: &format!("evt_jnotif_unreadable_{id}"),
                     stream_id: &sid,
                     kind: "error.recorded",
@@ -192,7 +193,7 @@ fn settle_unreadable(dispatcher: &Dispatcher, row: &JobNotificationRecord, error
                     run_id: None,
                     payload: &payload,
                 };
-                harness_store::event_log::append_in_tx(tx, &event)?;
+                append_in_tx(tx, &event)?;
             }
             Ok(())
         })?;
@@ -642,35 +643,29 @@ impl NotificationWorker {
 
 /// A persisted native job has no process owner after service restart.
 pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Result<()> {
-    let interrupted_ids: Vec<String> = store.write_with(|tx, _| {
+    store.write_with(|tx, _| {
         let jobs = {
             let mut query = tx.prepare("SELECT j.id,j.session_id,j.parent_run_id,j.kind,json_extract(j.spec_json,'$.command') FROM job j JOIN session s ON s.id=j.session_id WHERE j.state IN ('queued','running') AND json_extract(j.spec_json,'$.bridge_background')=1 AND s.state<>'deleted'")?;
             let rows = query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?;
             rows.collect::<std::result::Result<Vec<_>,_>>()?
         };
         let now = auth::now_ms();
-        let mut ids = Vec::with_capacity(jobs.len());
         for (id, sid, run, kind, command) in &jobs {
             let payload = json!({"version":1,"job_id":id,"job_kind":kind,"status":"interrupted","command":command,
                 "origin_run_id":run,"attribution":"pending","summary":"The service restarted while the background job was running. No final output is available."});
             tx.execute("UPDATE job SET state='uncertain',result_json=?2,updated_at_ms=?3 WHERE id=?1", (id,payload.to_string(),now))?;
             harness_store::enqueue_job_notification_in_tx(tx,&format!("notif-job-{id}"),sid,"job.bridge",&payload.to_string(),now)?;
-            ids.push(id.clone());
         }
-        Ok(ids)
+        Ok(())
     })?;
     // A crash after the row and notification commit may have skipped the UI event.
     // Reconcile from the durable outcome; this never starts or reattaches a process.
     // Use a watermark + per-session indexed scan instead of N correlated NOT EXISTS subqueries
     // so large databases never scan all historical job.changed events on every startup.
     const RECONCILE_WATERMARK_KEY: &str = "bridge_job_reconciled_at_ms";
-    let interrupted_set: std::collections::HashSet<String> = interrupted_ids.into_iter().collect();
     let (missing, max_seen_ms) = store.read_with(move |conn| {
-        let watermark: i64 = conn
-            .query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [RECONCILE_WATERMARK_KEY], |r| {
-                r.get(0)
-            })
-            .unwrap_or(i64::MIN);
+        // Without a readable mark every job is compared again.
+        let watermark: i64 = meta::get(conn, RECONCILE_WATERMARK_KEY).ok().flatten().unwrap_or(i64::MIN);
         let mut query = conn.prepare(
             "SELECT j.id,j.session_id,j.parent_run_id,j.kind,j.result_json,j.updated_at_ms
              FROM job j JOIN session s ON s.id=j.session_id
@@ -718,7 +713,7 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
                 let status =
                     serde_json::from_str::<Value>(&item.4).ok().and_then(|v| v["status"].as_str().map(str::to_owned));
                 let already_present = status.as_ref().is_some_and(|st| present.contains(&(item.0.clone(), st.clone())));
-                if !already_present || interrupted_set.contains(&item.0) && !already_present {
+                if !already_present {
                     missing.push(item.clone());
                 }
             }
@@ -743,14 +738,7 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
     }
     if max_seen_ms > i64::MIN {
         let next_watermark = max_seen_ms.saturating_add(1);
-        let _ = store.write_with(move |tx, _| {
-            tx.execute(
-                "INSERT INTO meta(key,value_json) VALUES(?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                (RECONCILE_WATERMARK_KEY, next_watermark.to_string()),
-            )?;
-            Ok(())
-        });
+        let _ = store.write_with(move |tx, _| meta::set(tx, RECONCILE_WATERMARK_KEY, &next_watermark));
     }
     Ok(())
 }
@@ -815,59 +803,80 @@ pub(super) fn dismiss_read_subagent_notification(
     ids: &[String],
     now: i64,
 ) -> Result<()> {
-    let input_id = format!("jinp_{lead_id}");
-    let payload = json!({
-        "input_id": input_id,
-        "message_id": format!("jmsg_{lead_id}"),
-        "reason": "subagent_already_read",
-    })
-    .to_string();
     let (sid, lead_id, ids) = (sid.to_owned(), lead_id.to_owned(), ids.to_vec());
-    dispatcher.commit(move |s| s.write_with(move |tx, _| {
-        if !harness_store::job_notifications::pending_receipt_indices(tx, &sid, &ids)?.is_empty() {
-            return Ok(());
-        }
-        let inserted = tx.execute(
-            "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-             SELECT ?1,s.id,s.last_seq+1,'input.cancelled',1,?4,?5
-             FROM stream s JOIN event queued ON queued.stream_id=s.id AND queued.event_id=?3
-             WHERE s.id=?2 AND NOT EXISTS (
-                 SELECT 1 FROM event e INDEXED BY event_stream_type_seq
-                 WHERE e.stream_id=s.id AND e.type IN ('run.started','input.delivered','input.uncertain') AND e.seq>queued.seq
-                 AND (json_extract(e.payload_json,'$.input_id')=?6
-                      OR EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value=?6)))
-             ON CONFLICT(event_id) DO NOTHING",
-            (format!("evt_jnotif_read_{lead_id}"), &sid, format!("evt_jnotif_{lead_id}"), now, payload, input_id),
-        )?;
-        if inserted != 0 { tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&sid])?; }
-        Ok(())
-    }).map_err(Error::from))
+    dispatcher.commit(move |s| {
+        s.write_with(move |tx, _| {
+            if harness_store::job_notifications::pending_receipt_indices(tx, &sid, &ids)?.is_empty() {
+                cancel_waiting_card(
+                    tx,
+                    &sid,
+                    &lead_id,
+                    &format!("evt_jnotif_read_{lead_id}"),
+                    "subagent_already_read",
+                    now,
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(Error::from)
+    })
 }
 
 /// Settle a wrap for an account we no longer use, including any queue card
 /// already published by the worker. Do not retract a notification that started a turn.
 pub(super) fn dismiss_rotated_quota_wrap(dispatcher: &Dispatcher, sid: &str, id: &str, now: i64) -> Result<()> {
-    let input_id = format!("jinp_{id}");
-    let payload = json!({"input_id": input_id, "message_id": format!("jmsg_{id}"),
-        "reason": "quota_account_switched"})
-    .to_string();
     let (sid, id) = (sid.to_owned(), id.to_owned());
-    dispatcher.commit(move |s| s.write_with(move |tx, _| {
-        if !harness_store::mark_job_notification_delivered_in_tx(tx, &id, now)? { return Ok(()); }
-        let inserted = tx.execute(
-            "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-             SELECT ?1,s.id,s.last_seq+1,'input.cancelled',1,?4,?5
-             FROM stream s JOIN event queued ON queued.stream_id=s.id AND queued.event_id=?3
-             WHERE s.id=?2 AND NOT EXISTS (
+    dispatcher.commit(move |s| {
+        s.write_with(move |tx, _| {
+            if harness_store::mark_job_notification_delivered_in_tx(tx, &id, now)? {
+                cancel_waiting_card(tx, &sid, &id, &format!("evt_jnotif_rotated_{id}"), "quota_account_switched", now)?;
+            }
+            Ok(())
+        })
+        .map_err(Error::from)
+    })
+}
+
+/// Take back the card of a queued notification. A notification without a card, and one whose input already reached
+/// a turn, stays as it is.
+fn cancel_waiting_card(
+    tx: &rusqlite::Transaction<'_>,
+    sid: &str,
+    lead_id: &str,
+    event_id: &str,
+    reason: &str,
+    now: i64,
+) -> std::result::Result<(), harness_store::StoreError> {
+    let input_id = format!("jinp_{lead_id}");
+    let waiting: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM event queued WHERE queued.stream_id=?1 AND queued.event_id=?2 AND NOT EXISTS (
                  SELECT 1 FROM event e INDEXED BY event_stream_type_seq
-                 WHERE e.stream_id=s.id AND e.type IN ('run.started','input.delivered','input.uncertain') AND e.seq>queued.seq
-                 AND (json_extract(e.payload_json,'$.input_id')=?6
-                      OR EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value=?6)))",
-            (format!("evt_jnotif_rotated_{id}"), &sid, format!("evt_jnotif_{id}"), now, payload, input_id),
-        )?;
-        if inserted != 0 { tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&sid])?; }
-        Ok(())
-    }).map_err(Error::from))
+                 WHERE e.stream_id=queued.stream_id AND e.type IN ('run.started','input.delivered','input.uncertain')
+                 AND e.seq>queued.seq
+                 AND (json_extract(e.payload_json,'$.input_id')=?3
+                      OR EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value=?3))))",
+        (sid, format!("evt_jnotif_{lead_id}"), &input_id),
+        |row| row.get(0),
+    )?;
+    if !waiting || event_exists(tx, event_id)? {
+        return Ok(());
+    }
+    let payload = json!({"input_id": input_id, "message_id": format!("jmsg_{lead_id}"), "reason": reason});
+    let cancelled = NewEvent {
+        event_id,
+        stream_id: sid,
+        kind: "input.cancelled",
+        at_ms: now,
+        operation_id: None,
+        run_id: None,
+        payload: &payload,
+    };
+    append_in_tx(tx, &cancelled).map(|_| ())
+}
+
+fn event_exists(tx: &rusqlite::Transaction<'_>, id: &str) -> std::result::Result<bool, harness_store::StoreError> {
+    Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE event_id=?1)", [id], |row| row.get(0))?)
 }
 
 fn borrow_route(route: &Option<(String, String, String)>) -> Option<(&str, &str, &str)> {
@@ -1057,17 +1066,12 @@ fn accept_notifications(
             if !quota_automation::persistent::admit(tx, &sid, payload)? { return Ok(false); }
         }
         // A restart after the card was written reuses the same input and message IDs.
-        let inserted = tx.execute(
-            "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-             SELECT ?1,id,last_seq+1,'input.enqueued',1,?3,?4 FROM stream WHERE id=?2
-             ON CONFLICT(event_id) DO NOTHING",
-            (&event_id, &sid, now, event.to_string()),
-        )?;
-        if inserted != 0 {
-            let seq: i64 = tx.query_row(
-                "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
-                [&sid], |r| r.get(0),
-            )?;
+        if !event_exists(tx, &event_id)? {
+            let card = NewEvent {
+                event_id: &event_id, stream_id: &sid, kind: "input.enqueued", at_ms: now,
+                operation_id: None, run_id: None, payload: &event,
+            };
+            let seq = append_in_tx(tx, &card)?.seq as i64;
             tx.execute(
                 "INSERT INTO message(id,session_id,role,finalized_seq,body_hash,skeletal_summary,is_pinned,complete,source_event_id)
                  VALUES (?1,?2,'user',?3,?4,?5,0,1,?6)",

@@ -1,6 +1,8 @@
 //! Native session resume refs, checkpoint lookup, and context operations.
 
 use super::*;
+use harness_store::meta;
+use harness_store::queries::get_stream_last_seq;
 
 type StoreResult<T> = std::result::Result<T, harness_store::StoreError>;
 
@@ -18,11 +20,16 @@ pub(super) fn store_error(error: harness_store::StoreError) -> ProviderError {
 
 /// The native conversation a later turn of this session can resume.
 pub(super) fn load_backend_resume(store: &Store, backend_kind: &str, session_id: &str) -> StoreResult<Option<String>> {
-    let key = backend_resume_key(backend_kind, session_id);
-    let raw = store.read_with(|c| harness_store::meta::get_raw(c, &key))?;
-    let saved: Option<Value> = raw.and_then(|raw| serde_json::from_str(&raw).ok());
+    let saved = saved_resume(store, backend_kind, session_id)?;
     let native_ref = saved.as_ref().and_then(|saved| saved["native_ref"].as_str()).map(str::trim);
     Ok(native_ref.filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
+/// The record of a native conversation: its reference and, after a handoff, the system prompt it was opened with.
+/// A record that is not JSON counts as none.
+fn saved_resume(store: &Store, backend_kind: &str, session_id: &str) -> StoreResult<Option<Value>> {
+    let raw = store.read_with(|c| meta::get_raw(c, &backend_resume_key(backend_kind, session_id)))?;
+    Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
 }
 
 /// A handoff pins the SDK prefix to the native ref, not to the changing Harness assembly.
@@ -32,18 +39,8 @@ pub(super) fn load_claude_resume_system_prompt(
     sid: &str,
     native_ref: &str,
 ) -> StoreResult<Option<String>> {
-    let key = backend_resume_key(kind, sid);
-    store.read_with(|c| {
-        let mut stmt = c.prepare(
-            "SELECT json_extract(value_json,'$.system_prompt') FROM meta
-            WHERE key=?1 AND json_extract(value_json,'$.native_ref')=?2",
-        )?;
-        let mut rows = stmt.query((&key, native_ref))?;
-        match rows.next()? {
-            Some(row) => Ok(row.get(0)?),
-            None => Ok(None),
-        }
-    })
+    let saved = saved_resume(store, kind, sid)?.filter(|saved| saved["native_ref"] == native_ref);
+    Ok(saved.and_then(|saved| saved["system_prompt"].as_str().map(str::to_owned)))
 }
 
 /// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
@@ -98,7 +95,7 @@ fn saved_backend_resume(backend_kind: &str, session_id: &str, saved: StoreResult
 /// 清除某会话持久化的后端原生会话引用（用于路由切换后强制新开原生会话）。
 pub(super) async fn clear_backend_resume(store: &Store, backend_kind: &str, session_id: &str) {
     let key = backend_resume_key(backend_kind, session_id);
-    let cleared = persistence::write_in_order(store, move |tx| harness_store::meta::delete(tx, &key).map(|_| ()));
+    let cleared = persistence::write_in_order(store, move |tx| meta::delete(tx, &key).map(|_| ()));
     if let Err(e) = cleared.await {
         eprintln!("failed to clear backend resume ref ({backend_kind}/{session_id}): {e}");
     }
@@ -110,7 +107,7 @@ fn native_model_key(session_id: &str) -> String {
 
 /// The model that wrote the native Claude conversation of a session.
 pub(super) fn native_model(store: &Store, session_id: &str) -> StoreResult<Option<String>> {
-    store.read_with(|c| harness_store::meta::get(c, &native_model_key(session_id)))
+    store.read_with(|c| meta::get(c, &native_model_key(session_id)))
 }
 
 /// Record the model that is about to use the native conversation. A switch drops the stored resume ref in the
@@ -127,9 +124,9 @@ pub(super) async fn claim_native_model(
     let model_id = model_id.to_owned();
     let claim = move |tx: &rusqlite::Transaction<'_>| {
         if switched {
-            harness_store::meta::delete(tx, &resume_key)?;
+            meta::delete(tx, &resume_key)?;
         }
-        harness_store::meta::set(tx, &model_key, &model_id)
+        meta::set(tx, &model_key, &model_id)
     };
     persistence::write_in_order(store, claim).await
 }
@@ -157,14 +154,13 @@ impl BackendCheckpointSink {
         }
         let key = format!("backend_anchor:{}:{run}", self.session_id);
         let value = json!({ "anchor": anchor }).to_string();
-        persistence::write_in_order(&self.store, move |tx| harness_store::meta::set_raw(tx, &key, &value)).await
+        persistence::write_in_order(&self.store, move |tx| meta::set_raw(tx, &key, &value)).await
     }
 
     /// The backend has seen the context change up to `seq`: do not send it again.
     pub(super) async fn acknowledge_context(&self, seq: u64) -> StoreResult<()> {
         let key = format!("context_ack:{}:{}", self.backend_kind, self.session_id);
-        persistence::write_in_order(&self.store, move |tx| harness_store::meta::set_raw(tx, &key, &seq.to_string()))
-            .await
+        persistence::write_in_order(&self.store, move |tx| meta::set_raw(tx, &key, &seq.to_string())).await
     }
 }
 
@@ -549,7 +545,7 @@ impl RuntimeService {
             let accepted = result.to_string();
             let save = move |tx: &rusqlite::Transaction<'_>, _: &Path| {
                 let gseq: u64 = tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
-                insert_dedupe_in_tx!(tx, &cmd, gseq, &accepted)?;
+                insert_dedupe_in_tx(tx, &cmd, gseq, &accepted)?;
                 Ok(())
             };
             service.dispatcher.commit(move |store| store.write_with(save).map_err(Error::from))?;
@@ -654,13 +650,13 @@ impl RuntimeService {
     ) -> Result<(Gate, u64)> {
         let stream = sid.to_owned();
         let (seq, runs) = persistence::read_off_worker(&self.store, move |c| {
-            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&stream], |r| r.get::<_,u64>(0))?;
+            let seq = get_stream_last_seq(c, &stream)?;
             let mut q = c.prepare("SELECT DISTINCT run_id FROM event WHERE stream_id=?1 AND seq>?2 AND type='run.started' AND run_id IS NOT NULL")?;
             let runs = q.query_map((&stream, cutoff), |r| r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::HashSet<_>,_>>()?;
             Ok((seq, runs))
         })
         .await?;
-        if seq != expected {
+        if seq != Some(expected) {
             return Err(Error::rpc(-32005, "REVISION_CONFLICT"));
         }
         drop(gate);
@@ -689,7 +685,7 @@ impl RuntimeService {
         let gate = self.session_gate(sid).lock_owned().await;
         let stream = sid.to_owned();
         let (seq, changed) = persistence::read_off_worker(&self.store, move |c| {
-            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&stream],|r| r.get(0))?;
+            let seq = get_stream_last_seq(c, &stream)?;
             // Only tool settlement telemetry may advance the stream while admission is sealed.
             let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','subagent.completed','subagent.failed','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (&stream,expected), |r| r.get::<_,bool>(0))?;
             Ok((seq, changed))
@@ -698,7 +694,7 @@ impl RuntimeService {
         if changed {
             return Err(Error::rpc(-32005, "REVISION_CONFLICT"));
         }
-        Ok((gate, seq))
+        Ok((gate, seq.ok_or_else(Error::not_found)?))
     }
 
     pub(super) fn validate_native_target(&self, sid: &str, provider: &ProviderId, anchor: Option<&str>) -> Result<()> {

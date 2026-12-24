@@ -166,13 +166,8 @@ impl RuntimeService {
 
     pub(super) fn load_features(&self, scope: &str, owner_id: &str) -> Result<HarnessFeatures> {
         if scope == "session" {
-            let s: Option<String> = self.store.read_with(|c| {
-                let mut q = c.prepare("SELECT features_json FROM session WHERE id=?1")?;
-                let mut r = q.query([owner_id])?;
-                Ok(if let Some(row) = r.next()? { Some(row.get(0)?) } else { None })
-            })?;
-            let json_str = s.ok_or_else(Error::not_found)?;
-            let mut features: HarnessFeatures = serde_json::from_str(&json_str)?;
+            let mut features =
+                stored_settings::session_features(&self.store, owner_id)?.ok_or_else(Error::not_found)?;
             let machine = self.load_features("machine", "default")?;
             // `enable_mistake_notes` is a single universal global switch across all sessions/channels.
             features.enable_mistake_notes = machine.enable_mistake_notes;
@@ -332,7 +327,7 @@ impl RuntimeService {
         let tier_col = tier_s.clone();
 
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                 return Ok(prev);
             }
             tx.execute(
@@ -355,7 +350,7 @@ impl RuntimeService {
                 tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
                     r.get(0)
                 })?;
-            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
             Ok(acceptance)
         })?;
 
@@ -563,7 +558,7 @@ impl RuntimeService {
             self.dispatcher.commit(move |store| {
                 store
                     .write_with(move |tx, _| {
-                        if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                             return Ok(prev);
                         }
                         let current_seq: i64 =
@@ -581,7 +576,7 @@ impl RuntimeService {
                             (&evt_id, &sid, next_seq, now, &payload_str),
                         )?;
                         let gseq = tx.last_insert_rowid() as u64;
-                        insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                        insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                         Ok(acceptance)
                     })
                     .map_err(Error::from)
@@ -593,7 +588,7 @@ impl RuntimeService {
             let sync_agy_gateway_off = scope == "machine" && initial.agy_gateway && !features.agy_gateway;
             let (follow, old, new) = (scope == "machine" && initial != features, initial.clone(), features.clone());
             self.store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                     return Ok(prev);
                 }
                 if let Some(gw_opt) = next_global_window {
@@ -699,7 +694,7 @@ impl RuntimeService {
                     [],
                     |r| r.get(0),
                 )?;
-                insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                 Ok(acceptance)
             })?
         };
@@ -930,7 +925,7 @@ impl RuntimeService {
         let out = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                         return Ok(prev);
                     }
                     let actual_seq: Option<i64> = tx
@@ -1056,7 +1051,7 @@ impl RuntimeService {
                         "next_epoch_required": false,
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })
                 .map_err(Error::from)
