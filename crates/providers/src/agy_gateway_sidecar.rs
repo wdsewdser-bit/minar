@@ -1,4 +1,4 @@
-//! On-demand ownership of the Windows AGY gateway. External gateways are never stopped.
+//! On-demand ownership of the local AGY gateway. External gateways are never stopped.
 
 use std::ffi::OsString;
 use std::io;
@@ -333,9 +333,6 @@ fn gateway_command(
     proxy_port: Option<u16>,
     upstream_port: Option<u16>,
 ) -> Result<Command, String> {
-    if !cfg!(windows) {
-        return Err("automatic launch requires Windows; start a gateway externally".into());
-    }
     // Keeper pool canonicalizes to a \\?\ verbatim path; Node ESM realpath rejects it (EISDIR lstat 'D:').
     let dir = harness_process::path_for_node(dir);
     let script = dir.join("server.mjs");
@@ -853,7 +850,7 @@ impl KeeperAgyGatewayPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::temp_dir::TempDir;
+    use crate::{free_port::free_port, temp_dir::TempDir};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -924,10 +921,6 @@ mod tests {
             startup_timeout,
         );
         (manager, starts)
-    }
-
-    fn free_port() -> u16 {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
     }
 
     fn url(port: u16) -> String {
@@ -1085,38 +1078,37 @@ mod tests {
     /// Real Node gateways for `KeeperAgyGatewayPool`. The command is the production one; only the
     /// state dir, the `agy` and forwarder executables and the preferred ports are replaced, so a
     /// test never touches ~/.harness or the default 18877/18878 of a gateway in use.
-    #[cfg(windows)]
     struct RealGateways {
-        root: PathBuf,
+        root: Arc<TempDir>,
         ports: Arc<Mutex<Vec<u16>>>,
     }
 
-    #[cfg(windows)]
     impl RealGateways {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("harness-agy-pool-{}-{tag}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
+        fn new() -> Self {
+            let root = Arc::new(TempDir::new());
             std::fs::create_dir_all(root.join("state/tls")).unwrap();
             std::fs::create_dir_all(root.join("accounts")).unwrap();
             // Only read at startup; a handshake would need a real pair.
-            for name in ["state/tls/leaf.key", "state/tls/leaf.crt", "agy.exe"] {
+            for name in ["state/tls/leaf.key", "state/tls/leaf.crt"] {
                 std::fs::write(root.join(name), "unused by these tests").unwrap();
             }
-            std::fs::write(
-                root.join("forwarder.rs"),
+            let gateways = Self { root, ports: Default::default() };
+            gateways.build("agy", "fn main() {}");
+            gateways.build(
+                "forwarder",
                 r#"fn main() {
                     let addr = std::env::args().nth(2).unwrap();
                     for _ in std::net::TcpListener::bind(addr).unwrap().incoming() {}
                 }"#,
-            )
-            .unwrap();
-            let built = harness_process::command("rustc")
-                .args(["--edition=2021", "forwarder.rs"])
-                .current_dir(&root)
-                .status()
-                .unwrap();
-            assert!(built.success());
-            Self { root, ports: Default::default() }
+            );
+            gateways
+        }
+
+        fn build(&self, name: &str, source: &str) {
+            std::fs::write(self.root.join(name).with_extension("rs"), source).unwrap();
+            let mut rustc = harness_process::command("rustc");
+            rustc.args(["--edition=2021", &format!("{name}.rs")]).current_dir(&**self.root);
+            assert!(rustc.status().unwrap().success());
         }
 
         /// A release dir: `old` is the gateway of 8c4c4eae as shipped, otherwise the current one.
@@ -1137,16 +1129,17 @@ mod tests {
 
         /// `tweak` sees the finished production command and the forwarder port it was given.
         fn pool(&self, tweak: impl Fn(&mut Command, u16) + Send + Sync + 'static) -> Arc<KeeperAgyGatewayPool> {
-            let root = self.root.clone();
+            let root = Arc::clone(&self.root);
             let ports = Arc::clone(&self.ports);
+            let program = |root: &Path, name: &str| root.join(name).with_extension(std::env::consts::EXE_EXTENSION);
             Arc::new(KeeperAgyGatewayPool {
                 launcher: Box::new(move |dir, port, proxy, upstream| {
                     let mut command = gateway_command(dir, port, Some(proxy), Some(upstream))?;
                     command
                         .env("AGY_GW_STATE", root.join("state"))
                         .env("AGY_GW_ACCOUNTS_ROOT", root.join("accounts"))
-                        .env("AGY_GW_BIN", root.join("agy.exe"))
-                        .env("AGY_GW_FORWARD_EXE", root.join("forwarder.exe"));
+                        .env("AGY_GW_BIN", program(&root, "agy"))
+                        .env("AGY_GW_FORWARD_EXE", program(&root, "forwarder"));
                     tweak(&mut command, upstream);
                     ports.lock().unwrap().push(upstream);
                     spawn_gateway(&mut command)
@@ -1161,22 +1154,13 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    impl Drop for RealGateways {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
-    #[cfg(windows)]
     fn listening(port: u16) -> bool {
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn old_and_new_gateways_run_side_by_side_across_a_hot_deploy() {
-        let fixture = RealGateways::new("deploy");
+        let fixture = RealGateways::new();
         let (old, new) = (fixture.release("old", true), fixture.release("new", false));
         let pool = fixture.pool(|_, _| {});
         let preferred = free_port();
@@ -1214,22 +1198,15 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_turn_gives_agy_no_way_to_open_a_browser() {
-        let fixture = RealGateways::new("browser");
-        std::fs::write(
-            fixture.root.join("agy.rs"),
+        let fixture = RealGateways::new();
+        fixture.build(
+            "agy",
             r#"fn main() {
                 let found = std::process::Command::new("where").arg("rundll32").output().unwrap();
                 let exe = std::env::current_exe().unwrap();
                 std::fs::write(exe.with_file_name("found"), found.stdout).unwrap();
             }"#,
-        )
-        .unwrap();
-        let built = harness_process::command("rustc")
-            .args(["--edition=2021", "agy.rs"])
-            .current_dir(&fixture.root)
-            .status()
-            .unwrap();
-        assert!(built.success());
+        );
         let pool = fixture.pool(|_, _| {});
         let gateway = pool.ensure_gateway(fixture.release("new", false), Some(free_port())).await.unwrap();
         let answer = reqwest::Client::new()
@@ -1247,10 +1224,9 @@ mod tests {
 
     /// The keeper outlives hot deploys: one started from 8c4c4eae launches the new entry point but
     /// names the forwarder port only as AGY_GW_UPSTREAM_PORT.
-    #[cfg(windows)]
     #[tokio::test]
     async fn new_gateways_run_side_by_side_under_an_old_keeper() {
-        let fixture = RealGateways::new("keeper");
+        let fixture = RealGateways::new();
         let pool = fixture.pool(|command, _| {
             command.env_remove("AGY_GW_FORWARD_PORT");
         });
@@ -1266,24 +1242,29 @@ mod tests {
         pool.shutdown(TEST_WAIT).await;
     }
 
-    /// Another process grabs the forwarder port after it was picked and before the gateway binds.
-    #[cfg(windows)]
+    /// Another process grabs a port after it was picked and before the gateway binds it.
     #[tokio::test]
     async fn a_port_taken_during_startup_is_replaced_instead_of_failing_the_turn() {
-        for old in [false, true] {
-            let fixture = RealGateways::new(if old { "race-old" } else { "race-new" });
+        let fixture = RealGateways::new();
+        let releases = [fixture.release("new", false), fixture.release("old", true)];
+        let ports = ["AGY_GW_PORT", "AGY_GW_PROXY_PORT", "AGY_GW_FORWARD_PORT"];
+        for (release, wanted) in releases.iter().flat_map(|release| ports.map(|port| (release, port))) {
             let taken: Arc<Mutex<Option<TcpListener>>> = Default::default();
             let slot = Arc::clone(&taken);
-            let pool = fixture.pool(move |_, upstream| {
+            let pool = fixture.pool(move |command, _| {
+                let (_, port) = command.get_envs().find(|(name, _)| *name == wanted).unwrap();
+                let port = port.unwrap().to_str().unwrap().parse().unwrap();
                 let mut slot = slot.lock().unwrap();
                 if slot.is_none() {
-                    *slot = Some(TcpListener::bind((Ipv4Addr::LOCALHOST, upstream)).unwrap());
+                    *slot = Some(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
                 }
             });
+            let preferred = free_port();
             let gateway = pool
-                .ensure_gateway(fixture.release("r", old), Some(free_port()))
+                .ensure_gateway(release.clone(), Some(preferred))
                 .await
-                .unwrap_or_else(|e| panic!("old={old}: {e}"));
+                .unwrap_or_else(|e| panic!("{wanted} in {}: {e}", release.display()));
+            assert!(gateway.port != preferred || wanted != "AGY_GW_PORT");
             assert!(pool.healthy(gateway.port, None).await);
             pool.shutdown(TEST_WAIT).await;
         }
