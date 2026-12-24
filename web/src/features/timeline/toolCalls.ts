@@ -3,6 +3,10 @@ import type { DurableEvent } from "../../types.ts";
 /** What the events of one tool call add up to. The fields depend on the tool, so each reader checks what it needs. */
 export type ToolData = Record<string, unknown>;
 
+/** A call without a state has just begun. A prefetch that came to a decision is over, whatever its last state says. */
+export const isToolRunning = (tool: ToolData) => !tool.final && (tool.state ?? "running") === "running";
+export const isToolFailed = (tool: ToolData) => !tool.final && tool.state === "failed";
+
 export function subagentEventState(previous: ToolData, event: DurableEvent): ToolData {
   if (event.type === "subagent.started") return { name: "subagent", state: "running" };
   if (event.type === "subagent.completed" || event.type === "subagent.failed") {
