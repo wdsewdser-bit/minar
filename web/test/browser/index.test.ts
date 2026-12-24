@@ -7,6 +7,7 @@ import "./inspector-drawer.ts";
 import "./inspector-tabs.ts";
 import "./long-session.ts";
 import "./number-field.ts";
+import "./open-session.ts";
 import "./popovers.ts";
 import "./revert.ts";
 import "./settings.ts";
