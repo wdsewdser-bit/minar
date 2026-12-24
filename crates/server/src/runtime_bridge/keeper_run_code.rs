@@ -43,6 +43,23 @@ struct Guest {
     pending: Vec<u8>,
     #[serde(skip)]
     silence: Silence,
+    #[serde(skip)]
+    idle: Pause,
+}
+
+/// The wait before the next read when the last one found nothing. An answer mostly comes within a few milliseconds, so
+/// the first waits are short; in a long silence they grow to the longest one and cost no more reads than a fixed wait.
+#[derive(Clone, Default)]
+struct Pause(u32);
+
+impl Pause {
+    fn next(&mut self, longest_ms: u64) -> Duration {
+        let wait = 1 << self.0;
+        if wait < longest_ms {
+            self.0 += 1;
+        }
+        Duration::from_millis(wait.min(longest_ms))
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -592,6 +609,7 @@ impl Guest {
             offset: 0,
             pending: vec![],
             silence: Silence::default(),
+            idle: Pause::default(),
         };
         let started = (|| {
             loop {
@@ -646,8 +664,9 @@ impl Guest {
                     message: "keeper run_code closed stdout".into(),
                 });
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(self.idle.next(15));
         } else {
+            self.idle = Pause::default();
             self.pending.extend(read.data);
         }
         Ok(None)
@@ -853,14 +872,15 @@ impl KeeperCallback<'_> {
         inner: &CancelToken,
         save: impl Fn(&KeeperBash) -> HostWait,
     ) -> std::result::Result<harness_tools::BashResult, ToolsError> {
+        let mut idle = Pause::default();
         loop {
             self.checkpoint(host, || save(&shell))?;
             let poll = stopped(self.cancel, self.guest)
                 .and_then(|_| shell.poll(self.processes, inner).map_err(ToolsError::from));
             match poll {
                 Ok((_, Some(outcome))) => return Ok(shell.render(outcome, &self.runner.jobs, &host.store)),
-                Ok((false, None)) => std::thread::sleep(Duration::from_millis(50)),
-                Ok((true, None)) => (),
+                Ok((false, None)) => std::thread::sleep(idle.next(50)),
+                Ok((true, None)) => idle = Pause::default(),
                 Err(e) => {
                     shell.stop(self.processes);
                     return Err(e);
