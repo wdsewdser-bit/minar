@@ -1,17 +1,17 @@
 import { createMemo } from "solid-js";
 import {
+  type createComposerSubmit,
   ROUTE_CHECKING_HINT,
   UNCONFIRMED_SEND_HINT,
-  type useComposerSubmit,
 } from "../features/composer/createComposerSubmit.ts";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { liveThinkingProgress, runActivity, waitingSinceMs } from "../features/runs/runStatus.ts";
-import type { useSessionCrud } from "../features/sessions/createSessionCrud.ts";
+import type { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import { formatElapsed } from "../lib/format/time.ts";
 import { zhOnly } from "../lib/text.ts";
 import { latestLiveBlockSeq, runPhaseLabel } from "../state/store.ts";
 import type { AppState, DurableEvent, LiveBlock, SessionView } from "../types.ts";
-import type { useRpcBootstrap } from "./createRpcBootstrap.ts";
+import type { createRpcBootstrap } from "./createRpcBootstrap.ts";
 
 /** What the status line says: about the running turn, or why nothing can be sent. */
 export function createRunStatus(deps: {
@@ -27,11 +27,11 @@ export function createRunStatus(deps: {
   liveBlockList: () => LiveBlock[];
   pendingPermissions: () => readonly unknown[];
   composer: Pick<
-    ReturnType<typeof useComposerSubmit>,
+    ReturnType<typeof createComposerSubmit>,
     "sending" | "sendingSince" | "currentUnconfirmedSend" | "routeChecking"
   >;
-  bootstrap: Pick<ReturnType<typeof useRpcBootstrap>, "checkWaitExpired" | "providerStatus">;
-  currentTarget: ReturnType<typeof useSessionCrud>["currentTarget"];
+  bootstrap: Pick<ReturnType<typeof createRpcBootstrap>, "checkWaitExpired" | "providerStatus">;
+  currentTarget: ReturnType<typeof createSessionCrud>["currentTarget"];
   runningSubagents: () => number;
   nowMs: () => number;
 }) {

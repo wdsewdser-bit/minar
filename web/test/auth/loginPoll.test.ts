@@ -6,7 +6,7 @@ const { load, nodes } = await mountServer();
 const { createRoot } = await load("solid-js");
 const { createPoll } = await load("/src/lib/poll.ts");
 const { ChatGptLogin } = await load("/src/features/providers/ChatGptLogin.tsx");
-const { useAuth } = await load("/src/features/auth/createAuth.ts");
+const { createAuth } = await load("/src/features/auth/createAuth.ts");
 
 /** A visible tab whose timers the test moves by hand. */
 function page(t: TestContext, windowFields = {}) {
@@ -131,7 +131,7 @@ test("the cookie login is restored as soon as the server answers again", async (
   let connections = 0;
   const { auth, dispose } = createRoot((dispose: () => void) => ({
     dispose,
-    auth: useAuth({
+    auth: createAuth({
       client: { isConnected: false },
       connectAndBootstrap: async () => {
         connections++;

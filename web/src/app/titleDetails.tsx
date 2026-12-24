@@ -12,8 +12,8 @@ export function titleDetails(app: AppModel): Array<[string, JSX.Element]> {
   return [
     ["工作区", <span class="mono">{s.workspacePath ?? s.workspaceId ?? "default"}</span>],
     ["会话 ID", <span class="mono">{s.session_id}</span>],
-    ["基准档位", s.baseline_tier],
-    ["当前档位", s.active_tier],
+    ["基准档位", s.baselineTier],
+    ["当前档位", s.activeTier],
     [
       "生效模型",
       <span class="mono">

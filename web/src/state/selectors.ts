@@ -253,8 +253,8 @@ export function createEmptySession(sessionId: string, title?: string): SessionVi
   return {
     session_id: sessionId,
     title: title ?? "",
-    baseline_tier: "med",
-    active_tier: "med",
+    baselineTier: "med",
+    activeTier: "med",
     events: [],
     seenGseqs: {},
     seenEventIds: {},

@@ -14,9 +14,9 @@ const solidReactive = await load("solid-js");
 const { unwrap } = await load("solid-js/store");
 const { createAppStore, createLogMemo } = await load("/src/state/store.ts");
 const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
-const { useSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
-const { useSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
-const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/features/composer/createComposerSubmit.ts");
+const { createSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
+const { createSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
+const { createComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/features/composer/createComposerSubmit.ts");
 const { createInspectorData } = await load("/src/features/inspector/createInspectorData.ts");
 const { Markdown } = await load("/src/components/Markdown.tsx");
 const { ApprovalCards } = await load("/src/features/composer/Composer.tsx");
@@ -142,7 +142,7 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
 
   await inRoot(async () => {
     let error = new PageRpcError(-32007, "SESSION_NOT_READY", "session.subagents", "SESSION_NOT_READY");
-    const sync = useSubagentSync({
+    const sync = createSubagentSync({
       client: { call: () => Promise.reject(error) },
       state: () => createInitialState(),
       ready: () => false,
@@ -306,7 +306,7 @@ test("A3. ledger note buttons work while idle and pause only during an action", 
 
 /** Session actions against a stub server; a test overrides only what it observes. */
 const sessionCrud = (overrides: Record<string, unknown>, state = createInitialState()) => {
-  return useSessionCrud({
+  return createSessionCrud({
     client: {},
     safeRpc: createSafeRpc(() => {}),
     state: () => state,
@@ -474,7 +474,7 @@ test("B16. an unconfirmed “继续” keeps its command for a retry instead of 
     // Every answer comes three minutes later, past the two-minute retry limit.
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     const drafts = new ComposerDrafts();
-    const composer = useComposerSubmit({
+    const composer = createComposerSubmit({
       client: {
         initResult: { device: { id: "dev" } },
         isConnected: true,

@@ -1,22 +1,22 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { createApprovalBadge } from "../features/approvals/createApprovalBadge.ts";
 import { setChatImagePreviewOn } from "../features/attachments/ChatImagePreview.tsx";
-import { useAuth } from "../features/auth/createAuth.ts";
+import { createAuth } from "../features/auth/createAuth.ts";
 import { isLanEntry, watchLoginFragments } from "../features/auth/pairing.ts";
 import { createAutomations } from "../features/automations/createAutomations.ts";
 import { ComposerDrafts } from "../features/composer/composerDrafts.ts";
-import { useComposerSubmit } from "../features/composer/createComposerSubmit.ts";
+import { createComposerSubmit } from "../features/composer/createComposerSubmit.ts";
 import { FirstSession } from "../features/composer/firstSession.ts";
 import { createInspectorData } from "../features/inspector/createInspectorData.ts";
 import { createLedgerReader } from "../features/ledger/createLedger.ts";
 import { createRevert } from "../features/revert/createRevert.tsx";
-import { useSessionCrud } from "../features/sessions/createSessionCrud.ts";
+import { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import type { SessionFilter } from "../features/sessions/sessionFilter.ts";
-import { makeDecisionWarmer } from "../features/settings/cards/decision.ts";
-import { useSubagentSync } from "../features/subagents/createSubagentSync.ts";
+import { createDecisionWarmer } from "../features/settings/cards/decision.ts";
+import { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { getSessionTimelineProjection } from "../features/timeline/projection.ts";
 import { type InputWithdrawal, withdrawInput } from "../features/timeline/withdrawInput.ts";
-import { useUsagePolling } from "../features/usage/createUsagePolling.ts";
+import { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { latestChatGptFast, selectExpiringQuotaWindow } from "../features/usage/usage.ts";
 import { hasActiveModal } from "../lib/modalStack.ts";
 import { applyTheme, inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
@@ -35,7 +35,7 @@ import { createContentReaders } from "./createContentReaders.ts";
 import { createFileDrop } from "./createFileDrop.ts";
 import { createNavigation } from "./createNavigation.ts";
 import { createNotificationHandler } from "./createNotificationHandler.ts";
-import { useRpcBootstrap } from "./createRpcBootstrap.ts";
+import { createRpcBootstrap } from "./createRpcBootstrap.ts";
 import { createRunStatus } from "./createRunStatus.ts";
 import { createSessionControls } from "./createSessionControls.ts";
 import { createShortcuts } from "./createShortcuts.ts";
@@ -146,9 +146,9 @@ export function createApp() {
   });
   const { client, connectAndBootstrap, forgetBootstrap, recoveryPaused, refreshSessionDirectory } = connecting;
 
-  const warmDecision = makeDecisionWarmer(() => client.call("decision.warm"));
+  const warmDecision = createDecisionWarmer(() => client.call("decision.warm"));
 
-  const auth = useAuth({
+  const auth = createAuth({
     client,
     connectAndBootstrap,
     resetBootstrap: forgetBootstrap,
@@ -194,7 +194,7 @@ export function createApp() {
   });
   const { historySearchAvailable, openFind, openHistorySearch, timelineContainer } = timeline;
 
-  const bootstrap = useRpcBootstrap({
+  const bootstrap = createRpcBootstrap({
     client,
     safeRpc,
     state,
@@ -204,7 +204,7 @@ export function createApp() {
     timelineContainer,
   });
 
-  const sessionCrud = useSessionCrud({
+  const sessionCrud = createSessionCrud({
     client,
     safeRpc,
     state,
@@ -230,7 +230,7 @@ export function createApp() {
     setActionFeedback,
   });
 
-  const usage = useUsagePolling({
+  const usage = createUsagePolling({
     client,
     safeRpc,
     state,
@@ -243,7 +243,7 @@ export function createApp() {
     currentTarget: sessionCrud.currentTarget,
   });
 
-  const composer = useComposerSubmit({
+  const composer = createComposerSubmit({
     client,
     safeRpc,
     state,
@@ -286,7 +286,7 @@ export function createApp() {
     }
   });
 
-  const subagents = useSubagentSync({
+  const subagents = createSubagentSync({
     client,
     safeRpc,
     state,

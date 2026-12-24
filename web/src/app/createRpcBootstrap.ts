@@ -14,7 +14,7 @@ import type { DecisionSettings, ProviderStatus } from "../rpc/wire.ts";
 import type { StateAction } from "../state/store.ts";
 import type { AppState, SessionView, Tier, UltraDefaultTiers } from "../types.ts";
 
-export function useRpcBootstrap(opts: {
+export function createRpcBootstrap(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   state: () => AppState;

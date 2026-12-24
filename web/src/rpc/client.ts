@@ -60,6 +60,10 @@ export {
   sendComposerDraft,
 } from "./turn.ts";
 
+declare const __HARNESS_WEB_VERSION__: string;
+/** The version of package.json, set by vite.config.ts; node tests load this file without Vite. */
+const webVersion = typeof __HARNESS_WEB_VERSION__ === "undefined" ? "dev" : __HARNESS_WEB_VERSION__;
+
 export interface WsLike {
   readyState: number;
   binaryType?: string;
@@ -227,7 +231,7 @@ export class HarnessRpcClient {
           "feature_flags_v1",
         ];
         this.call("initialize", {
-          client: { name: "web", version: "0.2.4" },
+          client: { name: "web", version: webVersion },
           protocol: { major: 1, min_minor: 0, max_minor: 0 },
           features,
           client_instance_id: this.clientInstanceId,

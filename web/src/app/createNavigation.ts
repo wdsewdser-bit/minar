@@ -3,13 +3,13 @@ import { confirmDialog } from "../components/ConfirmDialog.tsx";
 import { createDocked } from "../features/inspector/InspectorShell.tsx";
 import type { WorkbenchTab } from "../features/inspector/types.ts";
 import type { SettingsSection } from "../features/settings/settingsIndex.ts";
-import type { useSubagentSync } from "../features/subagents/createSubagentSync.ts";
+import type { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { inspectorOpenPref, inspectorTabPref, setInspectorOpenPref, setInspectorTabPref } from "../lib/prefs.ts";
 
 /** Which page, sheet and inspector tab is shown, and the ways between them. */
 export function createNavigation(deps: {
   /** Made later, because it follows the open tab. */
-  subagents: () => Pick<ReturnType<typeof useSubagentSync>, "childView" | "openChildSession" | "closeChildSession">;
+  subagents: () => Pick<ReturnType<typeof createSubagentSync>, "childView" | "openChildSession" | "closeChildSession">;
 }) {
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");

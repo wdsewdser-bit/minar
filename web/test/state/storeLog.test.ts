@@ -39,7 +39,7 @@ test("a later event never rewrites an earlier one in the log", () => {
   for (const event of events) dispatch({ type: "event.received", event });
   const session = state().sessions.s;
   assert.equal(session.contextUsage.context_tokens, 900);
-  assert.equal(session.auto_tier_selection.floor, "med");
+  assert.equal(session.autoTierSelection.floor, "med");
   assert.deepEqual(structuredClone(sent), JSON.parse(JSON.stringify(session.events)));
 });
 
