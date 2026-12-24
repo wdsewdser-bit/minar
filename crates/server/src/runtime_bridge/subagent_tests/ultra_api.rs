@@ -1090,6 +1090,9 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
     clock.advance_ms(30_000);
     until(|| p.probe_starts.lock().unwrap().contains(&child)).await;
     until(|| f.events(&lead, "cache.keepalive").iter().any(|e| e["child_session_id"] == child)).await;
+    // The report of the lead wakes the root once more. That turn asks the model too, and must not get a script meant
+    // for the recovery below.
+    until(|| f.events(&root, "run.finished").len() == 2).await;
     p.take_requests();
     let complete = || vec![ModelEvent::TextDelta { text: "done".into() }];
     p.push_low(tool_call_events(
