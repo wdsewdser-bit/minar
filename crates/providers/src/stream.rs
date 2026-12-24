@@ -725,7 +725,7 @@ impl HttpTransportError {
 
 /// How the HTTP client behaves; clients with equal options are interchangeable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ClientOptions {
+pub struct ClientOptions {
     pub connect_timeout: Duration,
     /// A service on this machine: never through the system proxy.
     pub loopback: bool,

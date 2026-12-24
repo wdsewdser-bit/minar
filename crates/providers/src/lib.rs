@@ -20,6 +20,7 @@ pub mod extra_body;
 mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
+mod native;
 mod optional_part;
 pub mod prefetch_cost;
 mod private_file;
@@ -76,6 +77,7 @@ pub mod agy_accounts;
 pub use gemini_native::{
     GeminiNativeConfig, GeminiNativeProvider, GeminiNativeStreamDecoder, DEFAULT_AGY_GATEWAY_BASE_URL,
 };
+pub use native::{NativeProvider, NativeRequest};
 mod quota_reset;
 pub use quota_reset::{parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};

@@ -8,9 +8,9 @@
 //! - `cache_control` 断点绝不落在 `thinking`/`redacted_thinking` 上（A5），落在稳定层边界与请求尾部（A6），总数 <= 4
 //! - 流式提前 EOF 检测、`quota_bucket_id` 与 5m/1h 缓存写分项保留、真实 Base64 图像解析（S2/U1/U3/O1/SEC1/SEC2）
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::future::ready;
 
 use harness_types::{
     Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities,
@@ -21,19 +21,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
     claude_thinking_budget, thinking_level_suffix, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode,
-    CapabilityTable, ChannelTtlConfig, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
+    CapabilityTable, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
-use crate::keeper_http::{
-    current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
-};
+use crate::keeper_http::NativeDecoderSpec;
+use crate::native::{required_key, NativeProtocol, NativeProvider, NativeRequest, PayloadContext};
 use crate::stream::{
-    classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
-    HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
+    SseEvent, SseEventDecoder,
 };
-use crate::{
-    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64,
-    resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
-};
+use crate::{active_turn_start_index, extract_tool_definitions, resolve_image_base64, BoxFuture, ImageResolver};
 
 /// Normalize a service root, a version root, or a full Anthropic endpoint.
 pub(crate) fn endpoint(base_url: &str, resource: &str) -> String {
@@ -115,91 +111,28 @@ impl Default for AnthropicConfig {
     }
 }
 
-/// Anthropic 原生 Messages API 适配器 / Anthropic native Messages API provider.
-pub struct AnthropicProvider {
+/// The Messages API of Anthropic and of endpoints that speak it.
+pub struct AnthropicMessages {
     config: AnthropicConfig,
-    transport: Arc<dyn HttpTransport>,
-    image_resolver: Option<Arc<dyn ImageResolver>>,
-    capabilities_table: CapabilityTable,
-    buckets: PreparedBucketStore,
 }
 
-impl AnthropicProvider {
-    pub fn new(config: AnthropicConfig) -> Self {
-        let transport = Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts));
-        Self::with_transport(config, transport)
+pub type AnthropicProvider = NativeProvider<AnthropicMessages>;
+
+impl NativeProtocol for AnthropicMessages {
+    type Config = AnthropicConfig;
+
+    fn new(config: AnthropicConfig) -> Self {
+        Self { config }
     }
 
-    pub fn with_transport(config: AnthropicConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        let mut ttl = ChannelTtlConfig::default();
-        ttl.anthropic_cache_ttl_secs = config.cache_ttl_secs;
-        Self {
-            config,
-            transport,
-            image_resolver: None,
-            capabilities_table: CapabilityTable::new(ttl),
-            buckets: PreparedBucketStore::default(),
-        }
-    }
-
-    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageResolver>) -> Self {
-        self.image_resolver = Some(resolver);
-        self
-    }
-
-    pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
-        self.capabilities_table = table;
-        self
-    }
-
-    pub fn config(&self) -> &AnthropicConfig {
+    fn config(&self) -> &AnthropicConfig {
         &self.config
     }
 
-    pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_anthropic_payload_with_options(
-            req,
-            &self.config,
-            &self.capabilities_table,
-            self.image_resolver.as_deref(),
-        )
+    fn client_options(config: &AnthropicConfig) -> ClientOptions {
+        ClientOptions::new(config.http_timeouts.connect_timeout)
     }
 
-    /// 生成含自动去重 `anthropic-beta` 头的请求头列表（A4）/ Build HTTP headers with auto-injected beta (A4).
-    pub fn build_headers(&self, payload: &Value) -> Result<Vec<(String, String)>, ProviderError> {
-        let api_key =
-            self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                ProviderError::AuthRequired { message: "Anthropic api_key is not configured".to_owned() }
-            })?;
-
-        let mut headers = vec![
-            ("content-type".to_owned(), "application/json".to_owned()),
-            ("x-api-key".to_owned(), api_key.to_owned()),
-            ("anthropic-version".to_owned(), self.config.anthropic_version.clone()),
-        ];
-
-        let mut betas = Vec::new();
-        let mut seen = HashSet::new();
-        for raw in &self.config.beta_headers {
-            for part in raw.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                    betas.push(trimmed.to_owned());
-                }
-            }
-        }
-        if payload.get("context_management").is_some() && seen.insert(ANTHROPIC_CONTEXT_MANAGEMENT_BETA.to_owned()) {
-            betas.push(ANTHROPIC_CONTEXT_MANAGEMENT_BETA.to_owned());
-        }
-        if !betas.is_empty() {
-            headers.push(("anthropic-beta".to_owned(), betas.join(",")));
-        }
-
-        Ok(headers)
-    }
-}
-
-impl RequestProvider for AnthropicProvider {
     fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
         caps.lossless_thinking_switch = false;
@@ -208,80 +141,61 @@ impl RequestProvider for AnthropicProvider {
         caps
     }
 
-    fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.prepare_with_capability_table(request, &self.capabilities_table)
+    fn default_bucket(&self) -> &QuotaBucketId {
+        &self.config.default_quota_bucket_id
     }
 
-    fn prepare_with_capability_table(
+    fn payload(&self, request: &PreparedRequest, context: PayloadContext<'_>) -> Result<Value, ProviderError> {
+        build_anthropic_payload_with_options(request, &self.config, context.table, context.images)
+    }
+
+    fn request(
         &self,
-        request: PreparedRequest,
-        table: &CapabilityTable,
-    ) -> Result<WireRequest, ProviderError> {
-        let payload =
-            build_anthropic_payload_with_options(&request, &self.config, table, self.image_resolver.as_deref())?;
-        let request_key = build_request_key(&request);
-        let wire_hash = compute_wire_hash(&payload)?;
-        let bucket = resolve_quota_bucket(
-            &request.provider_id,
-            &request.model_id,
-            Some(&request.quota_bucket_id),
-            Some(&self.config.default_quota_bucket_id),
-        );
-        self.buckets.insert(&request_key, &wire_hash, bucket);
-        Ok(WireRequest {
-            request_key,
-            provider_id: request.provider_id,
-            model_id: request.model_id,
-            wire_hash,
-            payload,
-        })
-    }
-
-    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let transport = Arc::clone(&self.transport);
-        let retry_policy = self.config.retry_policy.clone();
-        let http_timeouts = self.config.http_timeouts;
-        let idle_timeout = http_timeouts.stream_idle_timeout;
-        let url = endpoint(&self.config.base_url, "messages");
-        let headers_res = self.build_headers(&request.payload);
-        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
-            resolve_quota_bucket(
-                &request.provider_id,
-                &request.model_id,
-                None,
-                Some(&self.config.default_quota_bucket_id),
-            )
-        });
-        let body = request.payload;
-
-        Box::pin(async move {
-            let headers = headers_res?;
-            let spec = HttpRequestSpec { url, headers, body };
-            if let Some(ctx) = current_native_stream_context() {
-                let decoder = NativeDecoderSpec::Anthropic { quota_bucket_id: bucket.0 };
-                let request = KeeperModelRequest {
-                    timeouts: http_timeouts,
-                    retry_policy,
-                    retry_observer: crate::stream::current_retry_observer(),
-                    ..KeeperModelRequest::new(spec, decoder)
-                };
-                return open_keeper_model_stream(ctx, request, cancel).await;
+        wire: WireRequest,
+        bucket: QuotaBucketId,
+        _: &CancellationToken,
+    ) -> BoxFuture<Result<NativeRequest, ProviderError>> {
+        let config = &self.config;
+        let request = config.headers(&wire.payload).map(|headers| {
+            let spec = HttpRequestSpec { url: endpoint(&config.base_url, "messages"), headers, body: wire.payload };
+            NativeRequest {
+                timeouts: config.http_timeouts,
+                retry_policy: config.retry_policy.clone(),
+                ..NativeRequest::new(spec, NativeDecoderSpec::Anthropic { quota_bucket_id: bucket.0 })
             }
-            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
-                AnthropicStreamDecoder::new(bucket.clone())
-            })
-            .await
-        })
+        });
+        Box::pin(ready(request))
+    }
+}
+
+impl AnthropicConfig {
+    /// A payload that edits the context needs a beta header. Each beta is named once.
+    fn headers(&self, payload: &Value) -> Result<Vec<(String, String)>, ProviderError> {
+        let api_key = required_key(&self.api_key, "Anthropic")?;
+        let mut headers = vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("x-api-key".to_owned(), api_key.to_owned()),
+            ("anthropic-version".to_owned(), self.anthropic_version.clone()),
+        ];
+        let needed = payload.get("context_management").map(|_| ANTHROPIC_CONTEXT_MANAGEMENT_BETA);
+        let configured = self.beta_headers.iter().flat_map(|names| names.split(',')).map(str::trim);
+        let mut betas = Vec::new();
+        for beta in configured.chain(needed) {
+            if !beta.is_empty() && !betas.contains(&beta) {
+                betas.push(beta);
+            }
+        }
+        if !betas.is_empty() {
+            headers.push(("anthropic-beta".to_owned(), betas.join(",")));
+        }
+        Ok(headers)
     }
 }
 
 /// 无图像解析器时的便捷构建函数（主要供无图像单元测试调用）。
 /// Convenience payload builder without image resolver.
 pub fn build_anthropic_payload(req: &PreparedRequest, config: &AnthropicConfig) -> Result<Value, ProviderError> {
-    let mut ttl = ChannelTtlConfig::default();
-    ttl.anthropic_cache_ttl_secs = config.cache_ttl_secs;
-    let table = CapabilityTable::new(ttl);
-    build_anthropic_payload_with_options(req, config, &table, None)
+    build_anthropic_payload_with_options(req, config, CapabilityTable::shared(), None)
 }
 
 pub fn build_anthropic_payload_with_options(

@@ -708,35 +708,37 @@ fn anthropic_a3_redacted_thinking_replay_and_no_unsigned_forgery() {
     assert!(!m2_blocks.iter().any(|b| b["type"] == "thinking"), "unsigned thinking must never be forged");
 }
 
-#[test]
-fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
+/// The beta header that goes over the wire with a request.
+async fn sent_beta_header(config: AnthropicConfig, request: &PreparedRequest) -> Option<String> {
+    let transport = MockTransport::single_stream(fixture_bytes("anthropic_stream.sse"), 64);
+    let provider = AnthropicProvider::with_transport(config, transport.clone());
+    let wire = provider.prepare(request.clone()).unwrap();
+    let _stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+    let sent = transport.seen_requests.lock().unwrap();
+    sent[0].headers.iter().find(|(name, _)| name == "anthropic-beta").map(|(_, value)| value.clone())
+}
+
+#[tokio::test]
+async fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
     let mut cfg = anthropic_test_config();
     cfg.strip_historical_thinking = true;
     cfg.beta_headers = vec![
         "interleaved-thinking-2025-05-14".to_owned(),
         format!("  {} , interleaved-thinking-2025-05-14 ", ANTHROPIC_CONTEXT_MANAGEMENT_BETA),
     ];
-    let provider = AnthropicProvider::new(cfg);
     let req = base_prepared_request("anthropic", "claude-opus-5-5");
-    let payload = provider.build_payload(&req).unwrap();
+    let payload = AnthropicProvider::new(cfg.clone()).build_payload(&req).unwrap();
     assert!(payload.get("context_management").is_some());
-    let headers = provider.build_headers(&payload).unwrap();
-    let beta_val = headers
-        .iter()
-        .find(|(k, _)| k == "anthropic-beta")
-        .map(|(_, v)| v.as_str())
-        .expect("anthropic-beta header present");
+    let beta_val = sent_beta_header(cfg, &req).await.expect("anthropic-beta header present");
     let parts: Vec<&str> = beta_val.split(',').collect();
     assert_eq!(parts, vec!["interleaved-thinking-2025-05-14", ANTHROPIC_CONTEXT_MANAGEMENT_BETA]);
 
     // 无 context_management 且未配置 beta_headers 时不应多余注入 beta 头
     let mut cfg_off = anthropic_test_config();
     cfg_off.emit_clear_thinking_edit = false;
-    let prov_off = AnthropicProvider::new(cfg_off);
-    let payload_off = prov_off.build_payload(&req).unwrap();
+    let payload_off = AnthropicProvider::new(cfg_off.clone()).build_payload(&req).unwrap();
     assert!(payload_off.get("context_management").is_none());
-    let headers_off = prov_off.build_headers(&payload_off).unwrap();
-    assert!(!headers_off.iter().any(|(k, _)| k == "anthropic-beta"));
+    assert_eq!(sent_beta_header(cfg_off, &req).await, None);
 }
 
 #[test]

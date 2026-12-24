@@ -77,7 +77,7 @@ async fn agy_multi_account_rotates_on_429_and_401_and_passes_slot_header() {
 
     struct ScriptedTransport {
         seen_slots: Arc<Mutex<Vec<Option<String>>>>,
-        responses: Mutex<VecDeque<Result<crate::stream::HttpSseResponse, HttpTransportError>>>,
+        responses: Mutex<VecDeque<Result<HttpSseResponse, HttpTransportError>>>,
     }
 
     impl HttpTransport for ScriptedTransport {
@@ -85,7 +85,7 @@ async fn agy_multi_account_rotates_on_429_and_401_and_passes_slot_header() {
             &self,
             request: HttpRequestSpec,
             _cancel: CancellationToken,
-        ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let slot = request
                 .headers
                 .iter()
@@ -103,7 +103,7 @@ async fn agy_multi_account_rotates_on_429_and_401_and_passes_slot_header() {
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
     std::fs::create_dir_all(&root).unwrap();
-    let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(root.clone(), None));
+    let accounts = Arc::new(AgyAccountSession::with_root(root.clone(), None));
     for (i, email) in ["a@team.test", "b@team.test", "c@team.test"].iter().enumerate() {
         let stg = root.join(format!("_staging-seed-{i}"));
         let cli = stg.join("antigravity-cli");
@@ -154,7 +154,7 @@ async fn agy_multi_account_rotates_on_429_and_401_and_passes_slot_header() {
                     body: r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"AGY account authentication required"}}"#.to_owned(),
                     retry_after_ms: None,
                 })),
-                Ok(crate::stream::HttpSseResponse {
+                Ok(HttpSseResponse {
                     status: 200,
                     stream: ok_stream,
                 }),
@@ -200,7 +200,7 @@ async fn agy_gateway_busy_does_not_cool_down_or_rotate_accounts() {
             &self,
             req: HttpRequestSpec,
             _cancel: CancellationToken,
-        ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let slot = req
                 .headers
                 .iter()
@@ -223,7 +223,7 @@ async fn agy_gateway_busy_does_not_cool_down_or_rotate_accounts() {
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
     std::fs::create_dir_all(&root).unwrap();
-    let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(root.clone(), None));
+    let accounts = Arc::new(AgyAccountSession::with_root(root.clone(), None));
     for (i, email) in ["a@team.test", "b@team.test"].iter().enumerate() {
         let stg = root.join(format!("_staging-seed-{i}"));
         let cli = stg.join("antigravity-cli");
@@ -255,7 +255,7 @@ async fn agy_gateway_busy_does_not_cool_down_or_rotate_accounts() {
     let Err(err) = post_gemini_sse(
         &transport,
         spec,
-        &Mutex::new(gemini_retry_budget(policy)),
+        &Mutex::new(RetryBudget::new(policy, MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL)),
         Some(&accounts),
         CancellationToken::new(),
     )
@@ -284,7 +284,7 @@ async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() 
             &self,
             _req: HttpRequestSpec,
             _cancel: CancellationToken,
-        ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let hits = Arc::clone(&self.0);
             Box::pin(async move {
                 hits.fetch_add(1, Ordering::SeqCst);
@@ -310,7 +310,13 @@ async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() 
     let policy = GeminiNativeConfig::agy_gateway().retry_policy;
     let res = crate::stream::with_retry_observer(
         Arc::new(move |n| notices_cb.lock().expect("notices").push(n)),
-        post_gemini_sse(&transport, spec, &Mutex::new(gemini_retry_budget(policy)), None, CancellationToken::new()),
+        post_gemini_sse(
+            &transport,
+            spec,
+            &Mutex::new(RetryBudget::new(policy, MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL)),
+            None,
+            CancellationToken::new(),
+        ),
     )
     .await;
     assert!(res.is_err());
