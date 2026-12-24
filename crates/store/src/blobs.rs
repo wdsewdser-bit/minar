@@ -1189,6 +1189,16 @@ fn read_evidence_slice_core(
     })
 }
 
+/// Checks a large evidence file before the writer is taken, because hashing it would hold up every
+/// other write. The page digests stay cached, so the transaction only checks the pages it returns.
+/// A failure is left to the transaction, which repeats every check.
+pub(crate) fn verify_evidence_file(conn: &Connection, root_dir: &Path, blob_hash: &str) {
+    let Ok(Some(record)) = get_blob_meta_with_conn(conn, blob_hash) else { return };
+    let (BlobStorageKind::File, Some(relpath)) = (record.storage, record.relpath) else { return };
+    let Ok(len) = usize::try_from(record.blob_ref.bytes) else { return };
+    let _ = evidence_window(&root_dir.join(relpath), len, blob_hash, EvidenceAnchor::Head, 0);
+}
+
 // Files are content-addressed. Cache only page digests derived from a verified
 // file, never access decisions or evidence bytes. Recheck the pages we serve
 // even if a same-length overwrite did not advance the filesystem timestamp.

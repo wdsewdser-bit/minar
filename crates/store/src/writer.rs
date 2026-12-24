@@ -19,8 +19,8 @@ use crate::blobs::{
     available_disk_bytes, cleanup_stale_tmp_files, commit_staged_blob_in_tx, get_blob_meta_with_conn,
     get_blob_with_conn, issue_evidence_handle_in_tx, link_event_blob_in_tx, link_event_blobs_in_tx,
     put_blob_with_ref_in_tx_with_budget, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx,
-    stage_blob_outside_tx, stage_blob_with_ref_outside_tx, BlobRecord, DiskSpaceBudget, EvidenceHandleMeta,
-    EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
+    stage_blob_outside_tx, stage_blob_with_ref_outside_tx, verify_evidence_file, BlobRecord, DiskSpaceBudget,
+    EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
 };
 use crate::cached_sql::{CachedSql, STATEMENT_CACHE};
 use crate::migrate::apply_migrations;
@@ -1469,6 +1469,10 @@ impl Store {
         let sid = session_id.to_owned();
         let hash = blob_hash.to_owned();
         let caller = caller.to_owned();
+        self.read_with(|conn| {
+            verify_evidence_file(conn, &root_dir, hash.trim());
+            Ok(())
+        })?;
         self.write_with(move |tx, _| {
             read_evidence_slice_in_tx(tx, &root_dir, &sid, &hash, offset, limit, &caller, max_session_bytes)
         })
@@ -1487,6 +1491,19 @@ impl Store {
         let caller = req.caller.to_owned();
         let max_handle_bytes = req.max_handle_bytes;
         let max_session_bytes = req.max_session_bytes;
+        self.read_with(|conn| {
+            let hash: Option<String> = conn
+                .query_row_cached(
+                    "SELECT blob_hash FROM evidence_handle WHERE handle = ?1 AND session_id = ?2",
+                    params![handle.trim(), session_id.trim()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(hash) = hash {
+                verify_evidence_file(conn, &root_dir, &hash);
+            }
+            Ok(())
+        })?;
         self.write_with(move |tx, _| {
             read_evidence_slice_by_handle_in_tx(
                 tx,
