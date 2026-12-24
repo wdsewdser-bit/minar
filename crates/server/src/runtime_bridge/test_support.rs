@@ -4,7 +4,7 @@ use super::*;
 use harness_providers::{BoxFuture as ProviderFuture, ModelStream as ProviderStream};
 use harness_store::StoreConfig;
 use harness_types::WireRequest;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::atomic::AtomicUsize};
 #[derive(Default)]
 pub(super) struct Model {
     pub(super) requests: Mutex<Vec<PreparedRequest>>,
@@ -13,6 +13,8 @@ pub(super) struct Model {
     pub(super) failure: Mutex<Option<ProviderError>>,
     pub(super) failure_after_script: Mutex<Option<ProviderError>>,
     pub(super) pause_after_first: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// How many streams have paused so far. The runtime has taken their first event.
+    pub(super) paused_streams: Arc<AtomicUsize>,
     pub(super) caps: Mutex<Option<RequestCapabilities>>,
 }
 impl RequestProvider for Model {
@@ -44,12 +46,13 @@ impl RequestProvider for Model {
             None => Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
         };
         let events = events.into_iter().map(Ok).chain(std::iter::once(terminal));
-        let gate = self.pause_after_first.lock().unwrap().take();
+        let gate = self.pause_after_first.lock().unwrap().take().map(|gate| (gate, self.paused_streams.clone()));
         Box::pin(async move {
             let stream =
                 futures_util::stream::unfold((events, gate, false), |(mut events, gate, yielded)| async move {
                     if yielded {
-                        if let Some(gate) = &gate {
+                        if let Some((gate, paused)) = &gate {
+                            paused.fetch_add(1, Ordering::SeqCst);
                             gate.notified().await;
                         }
                     }

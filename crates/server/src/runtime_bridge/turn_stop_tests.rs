@@ -28,18 +28,8 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
     let handle = f.service.ensure_session(&sid).unwrap();
     let turn_handle = handle.clone();
     let task = tokio::spawn(async move { turn_handle.submit_turn(TurnRequest::new("long bash")).await.unwrap() });
-    let (parent, child) = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let read_pid =
-                |name| std::fs::read_to_string(root.join(name)).ok().and_then(|s| s.trim().parse::<u32>().ok());
-            if let (Some(parent), Some(child)) = (read_pid("parent.pid"), read_pid("child.pid")) {
-                break (parent, child);
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let pid = |file| std::fs::read_to_string(root.join(file)).ok().and_then(|pid| pid.trim().parse::<u32>().ok());
+    let (parent, child) = f.until("both processes", || pid("parent.pid").zip(pid("child.pid"))).await;
     assert!(harness_tools::is_process_alive(parent));
     assert!(harness_tools::is_process_alive(child));
     assert!(handle.cancel_run(RunId::new(format!("{sid}-run-1"))).await.unwrap());
@@ -51,8 +41,7 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
     assert!(!root.join("late.txt").exists());
 }
 
-// 第一次停止必须取消匹配的活动回合，且保留已输出部分。
-// The first stop cancels the matching active run and retains already emitted text.
+/// The first stop cancels the turn it names and keeps what the model has said and measured so far.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
     let raw = r#"partial output <note kind="progress" status="active">keep this note</note>"#;
@@ -78,21 +67,13 @@ async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
             )
             .await
             .unwrap();
-        let run = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let ready = if partial.is_some() {
-                    !f.service.dispatcher.live_message_ids(&sid).is_empty()
-                } else {
-                    f.events(&sid, "context.usage").iter().any(|e| e["context_tokens"] == 42)
-                };
-                if ready {
-                    break f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        // An event reaches the page and the store before it reaches the turn. A stop in between loses it.
+        f.until("the turn to take the first event", || f.model.paused_streams.load(Ordering::SeqCst) == 1).await;
+        match partial {
+            Some(_) => assert!(!f.service.dispatcher.live_message_ids(&sid).is_empty()),
+            None => assert!(f.events(&sid, "context.usage").iter().any(|e| e["context_tokens"] == 42)),
+        }
+        let run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
         let response = f
             .service
             .turn_interrupt(
