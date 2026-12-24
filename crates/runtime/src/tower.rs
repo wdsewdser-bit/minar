@@ -642,7 +642,7 @@ impl TowerEngine {
         self.assemble_request_with_mcp_and_tools_patch(
             features,
             capabilities,
-            window_messages,
+            window_messages.to_vec(),
             prefetched_slices,
             user_steer_notes,
             is_first_turn_in_session,
@@ -652,13 +652,13 @@ impl TowerEngine {
         )
     }
 
-    /// 与 [`Self::assemble_request_with_mcp`] 等价，并允许在唯一一次 `CanonicalEnvelope` 序列化与 BLAKE3
-    /// 哈希之前应用工具表修补（如 `deploy_hot`），避免重复序列化整窗消息。
+    /// Like [`Self::assemble_request_with_mcp`], but takes the window by value because the request keeps it,
+    /// and lets the caller change the tool catalog (`deploy_hot`) before it is measured and hashed.
     pub(crate) fn assemble_request_with_mcp_and_tools_patch<F>(
         &mut self,
         features: &HarnessFeatures,
         capabilities: &RequestCapabilities,
-        window_messages: &[Message],
+        window_messages: Vec<Message>,
         prefetched_slices: &[PrefetchedSlice],
         user_steer_notes: &[String],
         is_first_turn_in_session: bool,
@@ -685,7 +685,7 @@ impl TowerEngine {
         let tower_input = if !features.enable_skeletal_handoff {
             None
         } else if self.state.sealed_layer3_text.is_none() {
-            Some(self.build_tower_input(budget, window_messages, image_ttl_turns))
+            Some(self.build_tower_input(budget, &window_messages, image_ttl_turns))
         } else {
             None
         };
@@ -712,7 +712,7 @@ impl TowerEngine {
                 None
             },
             skeletal_tower: tower_input,
-            window_messages: window_messages.to_vec(),
+            window_messages,
             prefetched_slices: prefetched_slices.to_vec(),
             user_steer_notes: user_steer_notes.to_vec(),
             is_first_turn_in_session,
@@ -745,7 +745,7 @@ impl TowerEngine {
                 (None, self.delegation_tools_schema.clone(), false)
             };
 
-        let assembled = assemble_sandwich_with_prefix_and_patch(&input, layers_override, schema_override, patch_tools);
+        let assembled = assemble_sandwich_with_prefix_and_patch(input, layers_override, schema_override, patch_tools);
 
         if self.state.legacy_prompt_prefix.is_none() {
             let needs_store = !cache_hit

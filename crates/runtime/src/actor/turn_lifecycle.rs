@@ -1391,15 +1391,17 @@ where
                         }
                     }
                 }
-                let mut combined_window = self.window_messages.clone();
-                combined_window.extend(turn.messages.clone());
+                // The only copy of the prompt in this step; the request owns it from here on.
+                let mut combined_window = Vec::with_capacity(self.window_messages.len() + turn.messages.len());
+                combined_window.extend_from_slice(&self.window_messages);
+                combined_window.extend_from_slice(&turn.messages);
                 let mcp_skills = self.tools.mcp_skills_entries();
                 // An epoch retained from an unmanaged (or managed) restart has the old
-                // catalog. Patch this one host tool before the single CanonicalEnvelope pass.
+                // catalog, so this one host tool is patched in.
                 let mut assembled = engine.assemble_request_with_mcp_and_tools_patch(
                     &self.features,
                     &caps,
-                    &combined_window,
+                    combined_window,
                     &turn.request.prefetched_slices,
                     &turn.request.user_steer_notes,
                     self.completed_turns == 0,

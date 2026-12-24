@@ -180,7 +180,8 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         SquashStrategy::NativeArrayRewind | SquashStrategy::MicroWindowRebuild => None,
     };
 
-    let normalized_msgs: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
+    let mut normalized_msgs = input.window_messages.clone();
+    normalized_msgs.iter_mut().for_each(normalize_message);
 
     // 4. 先计算不割裂尾部 ToolUse/ToolResult 配对的后置边界，再计算前置边界，确保 SystemSquash 绝不插在配对中间
     // 4. Compute pairing-safe suffix cut first, then prefix cut, so SystemSquash never splits ToolUse/ToolResult.

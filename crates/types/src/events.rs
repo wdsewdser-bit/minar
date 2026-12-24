@@ -29,9 +29,14 @@ pub struct BlobRef {
 impl BlobRef {
     /// 从原始字节与媒体类型计算 BLAKE3 BlobRef / Compute a BLAKE3 BlobRef from raw bytes.
     pub fn from_bytes(bytes: &[u8], media_type: impl Into<String>) -> Self {
-        let hash = blake3::hash(bytes).to_hex().to_string();
-        let rev_short = hash[..8].to_owned();
-        Self { blake3: hash, rev_short, bytes: bytes.len() as u64, media_type: media_type.into() }
+        Self::from_hash(blake3::hash(bytes), bytes.len() as u64, media_type)
+    }
+
+    /// The reference for content that was hashed while it was written, without a copy of it in memory.
+    pub fn from_hash(hash: blake3::Hash, bytes: u64, media_type: impl Into<String>) -> Self {
+        let blake3 = hash.to_hex().to_string();
+        let rev_short = blake3[..8].to_owned();
+        Self { blake3, rev_short, bytes, media_type: media_type.into() }
     }
 }
 

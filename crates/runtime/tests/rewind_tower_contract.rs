@@ -1503,7 +1503,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     // 同输入多次 assemble_current_context：100% 字节确定性
     let a1 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
     let a2 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert_eq!(a1.canonical_bytes, a2.canonical_bytes);
+    assert_eq!(a1.canonical_blob, a2.canonical_blob);
     assert_eq!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
     assert!(a1.budget.layer3_within_cap);
     assert!(a1.budget.layer3_cap_tokens <= 15_000);
