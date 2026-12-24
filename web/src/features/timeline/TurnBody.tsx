@@ -7,15 +7,16 @@ import { createLogMemo, createQuiet } from "../../state/store.ts";
 import type { DurableEvent, TurnUsageSummary } from "../../types.ts";
 import { CONTINUE_TEXT, type TruncationInfo, truncationLabel } from "../runs/truncation.ts";
 import { createTurnSegments } from "./createTurnSegments.ts";
-import { isPreparation, turnParts } from "./projection.ts";
 import { ReportLine } from "./ReportLine.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity } from "./ToolActivity.tsx";
 import { settledTool, ToolGroup, ToolStep } from "./ToolGroup.tsx";
 import { TurnNotes } from "./TurnNotes.tsx";
 import { TurnUsageLine } from "./TurnUsageLine.tsx";
-import { isWindowSwitch, ofKind, type TurnFlowOptions, windowSwitchDetail } from "./turnFlow.ts";
+import { ofKind, type TurnFlowOptions } from "./turnFlow.ts";
+import { isPreparation, turnParts } from "./turnParts.ts";
 import { WindowSwitchCard } from "./WindowSwitchCard.tsx";
+import { isWindowSwitch, windowSwitchDetail } from "./windowSwitch.ts";
 
 /** The last answer was cut off; the reader can have it go on. */
 function TruncatedNotice(props: { reason: string; onContinue?: () => void; busy?: boolean }) {

@@ -282,7 +282,7 @@ test("no-tool pass turn survives message filtering and renders on live and rever
     e(5, "message.created", { role: "assistant", text: "一句回答" }),
   ];
   for (const source of [events, [...events].reverse()]) {
-    const turns = getSessionTimelineProjection(source).byOwner;
+    const turns = getSessionTimelineProjection(source).byAnchor;
     assert.match(
       visibleText(renderToString(() => ToolActivity({ events: turns.get("u1") }))),
       /预取 不需要 · 决策 630ms/,
@@ -304,7 +304,7 @@ test("automatic tier renders without tools and explicit choice stays quiet", () 
       advice: { reason: "实现、调试或分析" },
     },
   } as DurableEvent;
-  const turns = getSessionTimelineProjection([event]).byOwner;
+  const turns = getSessionTimelineProjection([event]).byAnchor;
   assert.deepEqual([...turns.keys()], ["u"]);
   assert.match(
     renderToString(() => ToolActivity({ events: turns.get("u") })),
