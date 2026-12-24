@@ -2,6 +2,7 @@
 
 use super::*;
 use harness_types::backend::StableDeveloperPrefix;
+use harness_types::text::clip_chars;
 use stored_settings::{machine_features, session_features};
 
 pub(super) fn make_retry_observer(
@@ -2099,11 +2100,11 @@ fn tool_line(block: &Block) -> Option<String> {
     match block {
         Block::ToolUse { name, input, .. } => {
             let args = serde_json::to_string(input).unwrap_or_default();
-            Some(format!("[tool call {name}({})]", clip_summary_snippet(&args, 120)))
+            Some(format!("[tool call {name}({})]", clip_chars(&args, 120, "...")))
         }
         Block::ToolResult { content, is_error, .. } => {
             let status = if *is_error { "error" } else { "ok" };
-            Some(format!("[tool result ({status}): {}]", clip_summary_snippet(content, 160)))
+            Some(format!("[tool result ({status}): {}]", clip_chars(content.trim(), 160, "...")))
         }
         _ => None,
     }
@@ -2162,16 +2163,6 @@ fn load_agy_last_route(
     Ok(LastAgyRoute { route, recorded: false })
 }
 
-fn clip_summary_snippet(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(max_chars).collect();
-        format!("{head}...")
-    }
-}
-
 fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
     let cutoff = match messages
         .iter()
@@ -2203,10 +2194,10 @@ fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
         for b in &m.blocks {
             match b {
                 Block::Text { text } if !text.trim().is_empty() => {
-                    parts.push(clip_summary_snippet(text, 300));
+                    parts.push(clip_chars(text.trim(), 300, "..."));
                 }
                 Block::SystemSquash { summary, .. } if !summary.trim().is_empty() => {
-                    parts.push(clip_summary_snippet(summary, 300));
+                    parts.push(clip_chars(summary.trim(), 300, "..."));
                 }
                 other => parts.extend(tool_line(other)),
             }

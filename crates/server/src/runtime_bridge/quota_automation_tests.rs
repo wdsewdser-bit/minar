@@ -1189,7 +1189,7 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         assert_eq!(warnings[0]["reset_at_ms"], reset);
         let inbox = rt.store.read_with(|db| harness_store::team::offer_window(db, sid)).unwrap().unwrap().text;
         assert!(inbox.contains("提醒生成时的读数"), "{inbox}");
-        assert!(inbox.contains(&turns::format_utc_iso_ms(reset)), "{inbox}");
+        assert!(inbox.contains(&harness_types::clock::utc_iso(reset)), "{inbox}");
     }
 }
 
