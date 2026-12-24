@@ -186,22 +186,7 @@ async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
     // Reattach the timed-out wait. Let the daemon finish before the adapter retries.
     jobs.restore_keeper_wait(&call, KeeperJobWait { job_id: id.clone(), deadline_ms: Some(1), finished: None });
     keeper.0.store(true, Ordering::Release);
-    let drain = Drain {
-        hot_drain: f.service.hot_drain.clone(),
-        store: f.service.store.clone(),
-        dispatcher: f.service.dispatcher.clone(),
-        registry: f.service.registry.clone(),
-        submissions: f.service.pending_submissions.clone(),
-        update_gate: f.service.update_gate.clone(),
-        rewinding: f.service.rewinding.clone(),
-        sid: sid.clone(),
-        handle: handle.clone(),
-        jobs: jobs.clone(),
-        features: runner.features.clone(),
-        inflight: Default::default(),
-        retry_armed: Default::default(),
-        retry_attempt: Default::default(),
-    };
+    let drain = Drain::new(&f.service, sid.clone(), handle.clone(), jobs.clone(), runner.features.clone());
     tokio::time::timeout(Duration::from_secs(5), async {
         while jobs.keeper_daemon(&id).unwrap().borrow().state == harness_types::events::DaemonState::Running {
             tokio::time::sleep(Duration::from_millis(10)).await;

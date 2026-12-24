@@ -1,6 +1,7 @@
 //! How notices reach an idle or a busy session.
 
 use super::*;
+use crate::runtime_bridge::backend_streams::tests::poll_with_a_busy_writer;
 
 // A recovery trigger carries the exhausted member's account and route, not
 // a model override for the actor that consumes the notification.
@@ -62,6 +63,27 @@ async fn an_unreadable_notice_is_recorded_and_the_later_ones_go_on() {
     f.shutdown().await;
 }
 
+/// A round shares its worker threads with every other session, so none of its steps may wait there for a busy database.
+#[harness_fixture_test::test]
+async fn a_round_waits_for_the_database_off_the_worker_threads() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let (jobs, _) = worker_state(&f.service, &sid);
+    script_reply(&f);
+    let store = &f.service.store;
+    let read = json!({"job_id": "read", "status": "exited", "result_read": true}).to_string();
+    let whole = json!({"job_id": "whole", "status": "succeeded", "summary": "WHOLE"}).to_string();
+    store.enqueue_job_notification("read", &sid, "daemon", &read, 1).unwrap();
+    store.enqueue_job_notification("whole", &sid, "job.bridge", &whole, 2).unwrap();
+    let drain = Arc::new(Drain::new(&f.service, sid.clone(), handle, jobs, Default::default()));
+    poll_with_a_busy_writer(&f, drain.round(Scope::All), || ()).await.unwrap();
+    assert_eq!(f.model.requests.lock().unwrap().len(), 1, "the notice was delivered");
+    assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    drop(drain);
+    f.shutdown().await;
+}
+
 /// Only a full round knows whether a cue still waits: the other listeners never see one.
 #[harness_fixture_test::test]
 async fn rounds_of_the_other_listeners_do_not_restart_the_retry_delay() {
@@ -69,7 +91,7 @@ async fn rounds_of_the_other_listeners_do_not_restart_the_retry_delay() {
     let sid = f.create();
     let handle = f.service.ensure_session(&sid).unwrap();
     let (jobs, _) = worker_state(&f.service, &sid);
-    let drain = Drain::new(&f.service, sid, handle, jobs, Default::default());
+    let drain = Arc::new(Drain::new(&f.service, sid, handle, jobs, Default::default()));
     drain.retry_attempt.store(3, Ordering::Release);
     for (scope, attempt) in [(Scope::Running, 3), (Scope::Urgent, 3), (Scope::All, 0)] {
         drain.round(scope).await.unwrap();
