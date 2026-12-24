@@ -1,4 +1,5 @@
 //! Shared optional typed decision backend. Callers own fallback policy; never log credentials or response bodies.
+use harness_types::text::tail_chars;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -13,10 +14,11 @@ pub const EARLY_STOP_INSTRUCTIONS: &str = "Does the terminal assistant response 
 pub const EARLY_STOP_FINAL_CHARS: usize = 3000;
 pub const EARLY_STOP_USER_CHARS: usize = 2000;
 pub fn early_stop_input(user_input: &str, final_text: &str) -> String {
-    fn tail(s: &str, max: usize) -> &str {
-        s.char_indices().rev().nth(max.saturating_sub(1)).map(|(at, _)| &s[at..]).unwrap_or(s)
-    }
-    json!({"user_request":tail(user_input,EARLY_STOP_USER_CHARS),"terminal_assistant_text":tail(final_text,EARLY_STOP_FINAL_CHARS)}).to_string()
+    json!({
+        "user_request": tail_chars(user_input, EARLY_STOP_USER_CHARS),
+        "terminal_assistant_text": tail_chars(final_text, EARLY_STOP_FINAL_CHARS),
+    })
+    .to_string()
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use harness_types::text::clip_chars;
 use harness_types::ProviderError;
 use serde_json::{json, Value};
 
@@ -552,14 +553,8 @@ impl AgyAccountSession {
     }
 }
 
-fn truncate_error(msg: &str) -> String {
-    let trimmed = msg.trim();
-    if trimmed.chars().count() <= 240 {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(240).collect();
-        format!("{head}…")
-    }
+fn truncate_error(message: &str) -> String {
+    clip_chars(message.trim(), 240, "…")
 }
 
 #[cfg(test)]

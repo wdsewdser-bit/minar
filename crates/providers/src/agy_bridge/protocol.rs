@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use harness_types::text::tail_chars;
 use harness_types::{BackendEvent, CallId, ModelEvent, ProviderError, TokenUsage};
 use serde_json::{json, Value};
 
@@ -62,26 +63,9 @@ pub(super) fn is_rate_limit_text(s: &str) -> bool {
         || lower.contains("quota exceeded")
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
-}
-
-pub(super) fn tail_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut start = s.len() - max_bytes;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
+/// The end of a text in at most `max_bytes`.
+pub(super) fn tail_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    &text[text.ceil_char_boundary(text.len().saturating_sub(max_bytes))..]
 }
 
 /// 无状态/流式 `agy` `stream-json` 解析器 / Stateful parser for `agy` stream-json output lines.
@@ -200,7 +184,7 @@ impl AgyStreamParser {
             self.raw_sample.push_str(line);
             self.raw_sample.push('\n');
         } else {
-            self.raw_sample.push_str(&truncate_utf8_bytes(line, rem));
+            self.raw_sample.push_str(&line[..line.floor_char_boundary(rem)]);
         }
     }
 
@@ -525,13 +509,12 @@ impl AgyStreamParser {
             if !self.saw_result {
                 missing.push("result");
             }
-            let sample = truncate_utf8_bytes(&self.raw_sample, SCHEMA_DRIFT_SAMPLE_MAX_BYTES);
             out.push(Err(ProviderError::Protocol {
                 message: format!(
                     "SCHEMA_DRIFT (agy {}): exit 0 missing {}; sample={}",
                     self.agy_version,
                     missing.join(" & "),
-                    sample
+                    self.raw_sample
                 ),
             }));
             return out;
@@ -548,7 +531,7 @@ impl AgyStreamParser {
             if is_rate_limit_text(stderr) {
                 self.rate_limited_message = Some(stderr.to_owned());
             }
-            let tail: String = stderr.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
+            let tail = tail_chars(stderr, 400);
             out.push(Err(ProviderError::Protocol {
                 message: format!("agy exited ({exit_code:?}) without result (agy {}): {tail}", self.agy_version),
             }));

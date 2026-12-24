@@ -3,6 +3,7 @@ use crate::{
     AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider, RequestProvider,
     ResponsesConfig, ResponsesProvider,
 };
+use harness_types::text::clip_chars;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -765,7 +766,7 @@ pub async fn inspect_with_key(
                 result["models_error"] = json!("模型列表接口未找到（404），已尝试同一站点根路径的兼容接口");
                 result["reason"] = json!("模型列表接口未找到，无法自动选模；对话权限待首次真实请求验证");
             } else {
-                let summary: String = body.replace(&key, "[REDACTED]").chars().take(400).collect();
+                let summary = clip_chars(body.replace(&key, "[REDACTED]").trim(), 400, "...");
                 result["reason"] = json!(format!(
                     "连通检测失败（{}），请检查地址、密钥或上游状态 / Check URL, key and upstream",
                     status.as_u16()

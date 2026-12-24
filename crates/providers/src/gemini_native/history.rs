@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
+use harness_types::text::clip_chars;
 use harness_types::{BlobRef, Block, CallId, Message, NativeItem, Provenance, ProviderError, Role, ToolImage};
 use serde_json::{json, Map, Value};
 
@@ -40,16 +41,6 @@ pub(super) fn maybe_log_route_switch_once(session_id: &str, stats: &HistoryConve
         stats.converted_legacy_tool_calls,
         stats.unmatched_tool_results
     );
-}
-
-fn truncate_preview(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(max_chars).collect();
-        format!("{head}...")
-    }
 }
 
 fn try_coalesce_gemini_part(prev: &mut Value, next: &Value) -> bool {
@@ -293,7 +284,7 @@ impl HistoryBuilder<'_> {
             }
         };
         let status = if is_error { "error" } else { "ok" };
-        let preview = truncate_preview(&text, self.limits.tool_result);
+        let preview = clip_chars(text.trim(), self.limits.tool_result, "...");
         let mut parts = vec![json!({ "text": format!("[earlier tool result {label} ({status}): {preview}]") })];
         parts.extend(pictures);
         Ok(parts)
@@ -305,7 +296,7 @@ impl HistoryBuilder<'_> {
         for block in &msg.blocks {
             match block {
                 Block::Reasoning { text, .. } if !text.trim().is_empty() => {
-                    let preview = truncate_preview(text, self.limits.detail);
+                    let preview = clip_chars(text.trim(), self.limits.detail, "...");
                     parts.push(json!({ "text": format!("[earlier reasoning: {preview}]") }));
                 }
                 Block::Text { text } if !text.is_empty() => parts.push(json!({ "text": text })),
@@ -313,7 +304,7 @@ impl HistoryBuilder<'_> {
                     self.stats.converted_legacy_tool_calls += 1;
                     self.foreign_calls.insert(call_id.as_str().to_owned(), name.clone());
                     let args = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
-                    let preview = truncate_preview(&args, self.limits.detail);
+                    let preview = clip_chars(args.trim(), self.limits.detail, "...");
                     parts.push(json!({ "text": format!("[earlier tool call {name}({preview})]") }));
                 }
                 _ => {}

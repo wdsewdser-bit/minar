@@ -1,5 +1,6 @@
 //! What a refusal means: retry, another account, or the end of the turn.
 
+use harness_types::text::clip_chars;
 use harness_types::ProviderError;
 use serde_json::Value;
 
@@ -84,14 +85,7 @@ pub fn classify_gemini_http_failure(failure: HttpStatusFailure) -> (ProviderErro
         }
     }
 
-    let trimmed = failure.body.trim();
-    let snippet: String = if trimmed.chars().count() <= 400 {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(400).collect();
-        format!("{head}...")
-    };
-    let msg = format!("Gemini gateway HTTP {}: {snippet}", failure.status);
+    let msg = format!("Gemini gateway HTTP {}: {}", failure.status, clip_chars(failure.body.trim(), 400, "..."));
     match failure.status {
         401 | 403 => (ProviderError::AuthRequired { message: msg }, false, None),
         429 => (

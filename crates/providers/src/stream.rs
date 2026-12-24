@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_core::Stream;
+use harness_types::text::clip_chars;
 use harness_types::{ModelEvent, ProviderError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -433,7 +434,7 @@ pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
 /// 将 HTTP 非 2xx 状态码映射为 `(ProviderError, retryable, retry_after_ms)`。
 /// Classify a non-2xx HTTP status into `(ProviderError, retryable, retry_after_ms)`.
 pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
-    let summary = truncate_error_body(&failure.body, 400);
+    let summary = clip_chars(failure.body.trim(), 400, "...");
     match failure.status {
         403 if serde_json::from_str::<Value>(&failure.body).is_ok_and(|body| {
             body["error"]["code"] == "insufficient_user_quota" || body["code"] == "insufficient_user_quota"
@@ -682,16 +683,6 @@ fn is_structured_overloaded_error(body: &str) -> bool {
             || v["error"]["code"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
             || v["type"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
     })
-}
-
-fn truncate_error_body(body: &str, max_chars: usize) -> String {
-    let trimmed = body.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let prefix: String = trimmed.chars().take(max_chars).collect();
-        format!("{prefix}...")
-    }
 }
 
 /// 可替换的异步 HTTP 传输抽象 / Pluggable async HTTP transport abstraction.
@@ -1342,7 +1333,7 @@ impl<D: SseEventDecoder> SseDecoding<D> {
             for secret in secrets {
                 body = body.replace(secret.as_str(), "[REDACTED]");
             }
-            let quote = truncate_error_body(&body, QUOTED_BODY_CHARS);
+            let quote = clip_chars(body.trim(), QUOTED_BODY_CHARS, "...");
             if !quote.is_empty() {
                 message = format!("{message}: {quote}");
             }
