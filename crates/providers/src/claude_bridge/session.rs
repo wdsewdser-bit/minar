@@ -17,11 +17,6 @@ use tokio_util::sync::CancellationToken;
 use super::config::*;
 use super::process::*;
 use super::protocol::ClaudeStreamParser;
-pub(super) struct PendingRewind {
-    pub(super) native_session_id: String,
-    pub(super) resume_session_at: String,
-    pub(super) system_squash: Option<String>,
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ClaudeCacheBaseline {
@@ -79,7 +74,6 @@ pub(super) struct ClaudeSessionState {
     pub(super) safe_rewind_anchors: Vec<String>,
     pub(super) last_safe_rewind_anchor: Option<String>,
     pub(super) last_assistant_uuid: Option<String>,
-    pub(super) pending_rewind: Option<PendingRewind>,
     pub(super) start_gate: Arc<tokio::sync::Mutex<()>>,
     pub(super) pending_warnings: Vec<ClaudeSelfCheckWarning>,
     pub(super) emitted_startup_warnings: bool,
@@ -199,7 +193,6 @@ impl ClaudeSessionState {
     /// Forgets the process and hands back the work that stops it. The work blocks for up to two seconds.
     pub(super) fn take_cleanup(&mut self) -> Option<impl FnOnce() + Send + 'static> {
         self.adopted_bridge = None;
-        // Only the live observation cache is reset; a reserved transcript anchor survives.
         self.safe_rewind_anchors.clear();
         self.last_safe_rewind_anchor = None;
         let process = self.process.take();

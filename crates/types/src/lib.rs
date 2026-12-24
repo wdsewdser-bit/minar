@@ -22,8 +22,8 @@ pub mod tool_schema;
 
 pub use backend::{
     decode_tool_arguments, invalid_tool_arguments, is_agy_kind, is_claude_kind, BackendAck, BackendCommand,
-    BackendEvent, ModelEvent, OpenSession, OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities,
-    SquashStrategy, ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
+    BackendEvent, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
+    ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode};

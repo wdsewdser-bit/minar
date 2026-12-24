@@ -15,11 +15,7 @@ use harness_providers::claude_bridge::{
     ClaudeBridgeRunner, ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge,
     SystemClaudeBridgeRunner,
 };
-use harness_providers::{BackendControl, SessionBackendFactory};
-use harness_types::{
-    BackendCommand, BackendEvent, CheckpointId, ModelEvent, OpenSession, ProviderError, ProviderId, SessionId,
-    SquashStrategy, ThinkingLevel,
-};
+use harness_types::{BackendEvent, ModelEvent, ProviderError, SquashStrategy, ThinkingLevel};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -557,21 +553,10 @@ async fn selfcheck_degradation_is_explicit_and_rejects_rewind_with_reason() {
     })));
 
     let bridge_deg = ClaudeBridge::with_runner(cfg, runner_no_rewind);
-    let opened = bridge_deg
-        .open(OpenSession {
-            session_id: SessionId::new("s-deg"),
-            provider_id: ProviderId::new("claude-bridge"),
-            model_id: "haiku".to_owned(),
-            thinking: ThinkingLevel::Medium,
-            workspace_root: std::env::temp_dir().to_string_lossy().into_owned(),
-            system_layers: vec!["sys".to_owned()],
-            tools_schema: json!([]),
-            resume_checkpoint_ref: None,
-        })
-        .await
-        .expect("open degraded bridge succeeds with rewind_available=false");
-    assert_eq!(opened.capabilities.squash_strategy, SquashStrategy::ResumeSessionAt);
-    assert!(!opened.capabilities.rewind_available);
+    let report = bridge_deg.startup_self_check().await;
+    assert!(report.available, "a bridge without rewind still answers");
+    assert_eq!(report.capabilities.squash_strategy, SquashStrategy::ResumeSessionAt);
+    assert!(!report.capabilities.rewind_available);
     assert!(!bridge_deg.capabilities().rewind_available);
 
     let mut stream = bridge_deg
@@ -596,15 +581,27 @@ async fn selfcheck_degradation_is_explicit_and_rejects_rewind_with_reason() {
     }
     assert!(warnings.iter().any(|w| w.contains("REWIND_UNAVAILABLE_DEGRADED")));
 
-    let rewind_err = bridge_deg
-        .command(BackendCommand::RewindTo {
-            checkpoint_id: CheckpointId::new("cp-1"),
-            backend_checkpoint_ref: Some("u-deg-1".to_owned()),
-            system_squash: "summary".to_owned(),
-        })
-        .await
-        .expect_err("rewind must explicitly fail when degraded");
-    assert!(matches!(rewind_err, ProviderError::CapabilityUnsupported { .. }));
+    let refused = bridge_deg
+        .run_turn_with_options(
+            "s-deg",
+            "r-2",
+            "haiku",
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            vec!["sys".to_owned()],
+            "again",
+            rewind_to("u-deg-1", "summary"),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(refused, Err(ProviderError::CapabilityUnsupported { .. })), "a rewind must fail with its reason");
+}
+
+/// A turn that starts again after the answer `anchor` and carries the summary of what came later.
+fn rewind_to(anchor: &str, summary: &str) -> ClaudeTurnOptions {
+    let mut options = ClaudeTurnOptions::with_thinking(ThinkingLevel::Low);
+    options.resume_session_at = Some(anchor.to_owned());
+    options.system_squash = Some(summary.to_owned());
+    options
 }
 
 #[tokio::test]
@@ -689,9 +686,6 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
                     "result": { "changed": true, "strippedBlocks": 1, "droppedEntries": 1 }
                 }));
             }
-            "steer" => {
-                emit(json!({ "type": "response", "id": id, "ok": true, "result": { "steered": true } }));
-            }
             "shutdown" => {
                 emit(json!({ "type": "response", "id": id, "ok": true, "result": { "state": "Closed" } }));
             }
@@ -745,25 +739,9 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
         item.unwrap();
     }
 
-    // Unsafe rewind UUID must be rejected
-    let bad_rw = bridge.prepare_rewind("sess-1", Some("nonexistent-uuid"), "squash");
-    assert!(bad_rw.is_err());
-
-    // 只读转写预检不能预约闪回 / Read-only transcript validation must not schedule a rewind.
-    assert!(bridge.validate_rewind("sess-1", "nonexistent-uuid").is_err());
-    assert_eq!(bridge.validate_rewind("sess-1", "uuid-turn-1").unwrap(), "uuid-turn-1");
-
-    // Schedule valid RewindTo Turn 1 anchor via BackendControl
-    let ack = bridge
-        .command(BackendCommand::RewindTo {
-            checkpoint_id: CheckpointId::new("cp-1"),
-            backend_checkpoint_ref: Some("uuid-turn-1".to_owned()),
-            system_squash: "Turn1 summary".to_owned(),
-        })
-        .await
-        .unwrap();
-    assert!(ack.accepted);
-    assert_eq!(ack.ack_ref.as_deref(), Some("uuid-turn-1"));
+    // Only an answer that is in the transcript is a place to go back to.
+    assert!(bridge.validate_transcript_rewind("cs-live-1", &ws_dir, "nonexistent-uuid").is_err());
+    bridge.validate_transcript_rewind("cs-live-1", &ws_dir, "uuid-turn-1").unwrap();
 
     // Turn 3: executes rewind + triggers cache-miss tail-strip degradation
     let mut s3 = bridge
@@ -774,7 +752,7 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
             ws_dir.to_string_lossy().into_owned(),
             vec!["sys".to_owned()],
             "what is codeword?",
-            ClaudeTurnOptions::with_thinking(ThinkingLevel::Low),
+            rewind_to("uuid-turn-1", "Turn1 summary"),
             CancellationToken::new(),
         )
         .await
@@ -817,12 +795,6 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     let healthy = bridge.session_capabilities("sess-2");
     assert!(healthy.can_tail_strip_thinking);
     assert!(!healthy.thinking_counts_in_later_input);
-    assert!(matches!(
-        bridge.strip_tail("sess-1", Some(&transcript_file), true).await,
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
-    assert!(bridge.strip_tail("sess-2", Some(&other_file), true).await.is_ok());
-
     let strip_count = || runner.recorded_rpcs.lock().unwrap().iter().filter(|rpc| rpc["op"] == "strip_tail").count();
     let before_retry = strip_count();
     for cooldown_turn in 1..=3 {
@@ -864,7 +836,7 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     assert!(rewind_rpc["params"]["prompt"].as_str().unwrap().contains("[Rewind-Squash Summary]"));
 
     let strip_calls = rpcs.iter().filter(|r| r["op"] == "strip_tail").count();
-    assert_eq!(strip_calls, 5, "two initial auto-strips, two healthy session strips, and one restored auto-strip");
+    assert_eq!(strip_calls, 4, "one after each of the first two turns, one in the other session, one after the pause");
     let snapshots: Vec<_> = rpcs.iter().filter_map(|rpc| rpc["params"].get("tail_strip_guard")).collect();
     let remaining: Vec<_> = snapshots.iter().map(|guard| guard["cooldown_turns_remaining"].as_u64().unwrap()).collect();
     assert_eq!(remaining, [3, 2, 1]);
@@ -1004,26 +976,11 @@ fn transcript_path_rejects_unsafe_session_ids() {
     assert!(!slug.contains('/') && !slug.contains('\\') && !slug.contains(':'));
 }
 
-#[tokio::test]
-async fn tail_strip_and_rewind_refusals_are_explicit() {
-    let mut disabled = ClaudeBridgeConfig::default();
-    disabled.bridge_script = Some(PathBuf::from("fake_main.mjs"));
-    disabled.enable_thinking_tail_strip = false;
-    let bridge_disabled = ClaudeBridge::new(disabled);
-    assert!(!bridge_disabled.capabilities().can_tail_strip_thinking);
-    let err = bridge_disabled
-        .strip_tail("sess-any", None, false)
-        .await
-        .expect_err("disabled tail strip must fail explicitly");
-    assert!(matches!(err, ProviderError::CapabilityUnsupported { .. }), "{err:?}");
-
-    let mut enabled = ClaudeBridgeConfig::default();
-    enabled.bridge_script = Some(PathBuf::from("fake_main.mjs"));
-    let bridge = ClaudeBridge::new(enabled);
-    let err = bridge.strip_tail("sess-missing", None, false).await.expect_err("unknown session must fail explicitly");
-    assert!(matches!(err, ProviderError::Protocol { .. }), "{err:?}");
-    let err = bridge.prepare_rewind("sess-missing", None, "").expect_err("unknown session rewind must fail explicitly");
-    assert!(matches!(err, ProviderError::Protocol { .. }), "{err:?}");
+#[test]
+fn a_bridge_with_the_tail_strip_switched_off_does_not_offer_it() {
+    let mut config = ClaudeBridgeConfig::default();
+    config.enable_thinking_tail_strip = false;
+    assert!(!ClaudeBridge::new(config).capabilities().can_tail_strip_thinking);
 }
 
 #[tokio::test]
@@ -1624,77 +1581,6 @@ async fn every_failed_turn_exit_cancels_host_tool_token() {
 }
 
 #[tokio::test]
-async fn rewind_without_session_identity_or_with_duplicate_anchor_is_rejected() {
-    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
-        if req["op"] == "initialize" {
-            regression_init(req, emit);
-        } else {
-            regression_ack(req, emit);
-            if req["op"] == "send_turn" {
-                regression_complete(emit, "shared-anchor");
-            }
-        }
-    })));
-    let tmp = TempDir::new("duplicate_anchor");
-    let mut config = regression_config();
-    config.claude_config_dir = Some(tmp.path.clone());
-    let cwd = std::env::current_dir().unwrap();
-    let transcript =
-        resolve_claude_transcript_path("cs-regression", &cwd, config.claude_config_dir.as_deref()).unwrap();
-    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    write_rewind_transcript(&transcript, "cs-regression", "shared-anchor");
-    let bridge = ClaudeBridge::with_runner(config, runner.clone());
-    for sid in ["A", "B"] {
-        regression_drain(
-            bridge
-                .run_turn(sid, sid, "haiku", ".", vec![], "seed", None, ThinkingLevel::Low, CancellationToken::new())
-                .await
-                .unwrap(),
-        )
-        .await;
-    }
-    for reference in [None, Some("shared-anchor".to_owned())] {
-        let error = bridge
-            .command(BackendCommand::RewindTo {
-                checkpoint_id: CheckpointId::new("A-checkpoint"),
-                backend_checkpoint_ref: reference,
-                system_squash: "A PRIVATE SUMMARY".to_owned(),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("AMBIGUOUS_REWIND_TARGET"));
-    }
-    for sid in ["A", "B"] {
-        regression_drain(
-            bridge
-                .run_turn(
-                    sid,
-                    "after",
-                    "haiku",
-                    ".",
-                    vec![],
-                    "next",
-                    None,
-                    ThinkingLevel::Low,
-                    CancellationToken::new(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-    }
-    assert!(!runner
-        .recorded_rpcs
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r["op"] == "rewind" || r["params"]["prompt"].as_str().is_some_and(|p| p.contains("PRIVATE SUMMARY"))));
-    assert_eq!(bridge.prepare_rewind("A", Some("shared-anchor"), "explicit session").unwrap(), "shared-anchor");
-    bridge.close_session("A");
-    bridge.close_session("B");
-}
-
-#[tokio::test]
 async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_old_anchors() {
     for fault in ["Failed", "Uncertain"] {
         let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
@@ -1744,7 +1630,6 @@ async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_o
         }
         assert!(runner.killed.load(Ordering::Acquire));
         assert!(bridge.session_observed_anchors("fault-session").is_empty());
-        assert!(bridge.prepare_rewind("fault-session", Some("seed"), "old").is_err());
         regression_drain(
             bridge
                 .run_turn(
@@ -1764,7 +1649,6 @@ async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_o
         .await;
         assert_eq!(runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "initialize").count(), 2);
         assert_eq!(bridge.session_observed_anchors("fault-session"), vec!["new-anchor"]);
-        assert!(bridge.prepare_rewind("fault-session", Some("seed"), "stale").is_err());
         bridge.close_session("fault-session");
     }
 }
@@ -1894,7 +1778,6 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
     .await
     .unwrap();
     assert_eq!(bridge.session_observed_anchors("hard-cancel"), vec!["middle-anchor"]);
-    assert!(bridge.prepare_rewind("hard-cancel", Some("open-tool-anchor"), "bad").is_err());
     assert!(bridge.signal_session_cancel("hard-cancel"));
     assert!(bridge.signal_session_cancel("hard-cancel"));
     assert!(regression_drain(stream).await.iter().any(|i| matches!(i, Err(ProviderError::Cancelled))));
@@ -1918,7 +1801,6 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
     )
     .await;
     assert_eq!(bridge.session_observed_anchors("hard-cancel"), vec!["fresh-anchor"]);
-    assert!(bridge.prepare_rewind("hard-cancel", Some("middle-anchor"), "stale").is_err());
     assert_eq!(runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "initialize").count(), 2);
     bridge.close_session("hard-cancel");
 }
@@ -2027,7 +1909,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
 }
 
 #[tokio::test]
-async fn accepted_rewind_survives_bridge_process_loss() {
+async fn a_rewind_passed_with_a_turn_survives_the_loss_of_the_bridge_process() {
     // Test both loss detected at the next start and prior background fault cleanup.
     for background_cleanup in [false, true] {
         let (release, wait) = std::sync::mpsc::channel();
@@ -2095,7 +1977,6 @@ async fn accepted_rewind_survives_bridge_process_loss() {
         } else {
             None
         };
-        bridge.prepare_rewind("reserved", Some("reserved-anchor"), "accepted summary").unwrap();
         if let Some(stream) = fault_stream {
             release.send(()).unwrap();
             assert!(regression_drain(stream).await.iter().any(Result::is_err));
@@ -2110,16 +1991,17 @@ async fn accepted_rewind_survives_bridge_process_loss() {
             .unwrap();
         }
         let before = runner.recorded_rpcs.lock().unwrap().len();
+        let mut options = rewind_to("reserved-anchor", "accepted summary");
+        options.restore_session_id = Some("cs-regression".to_owned());
         let result = bridge
-            .run_turn(
+            .run_turn_with_options(
                 "reserved",
                 "rewind-after-loss",
                 "haiku",
                 cwd.to_string_lossy().into_owned(),
                 vec![],
                 "next",
-                None,
-                ThinkingLevel::Low,
+                options,
                 CancellationToken::new(),
             )
             .await;
