@@ -513,21 +513,18 @@ impl RuntimeService {
             waiting = format!("native sessions={native:?}");
             let native = loop {
                 let ready = self.hot_native_ready(id, &native).await?;
-                let mut all_check = kept.clone();
-                all_check.extend(ready.iter().cloned());
-                if self.transient_hot_blocker(&all_check).await?.is_none() {
-                    break ready;
+                let mut all = kept.clone();
+                all.extend(ready.iter().cloned());
+                // A blocker can last a moment only, like a tool that looks something up under the gateway lock.
+                // So it is waited for, and only the deadline gives the switch up and names it.
+                match self.transient_hot_blocker(&all).await? {
+                    None => break ready,
+                    Some(reason) => waiting = reason,
                 }
                 self.hot_native_arm_new(id, &mut native).await?;
                 self.fence_active_native_streams(id, &native, &mut fenced_native_streams).await;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
-            let mut all = kept.clone();
-            all.extend(native.iter().cloned());
-            waiting = format!("settlement sessions={all:?}");
-            if let Some(b) = self.transient_hot_blocker(&all).await? {
-                return Err(b);
-            }
             // A previously admitted turn may have started another job while
             // ingress was closing. Freeze it before detaching shared services.
             waiting = "keeper run_code callbacks".into();
