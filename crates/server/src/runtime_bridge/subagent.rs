@@ -151,7 +151,7 @@ impl BackgroundDispatch {
 }
 
 impl SessionToolRunner {
-    /// 完成条件随任务正文过窗；续派沿用上次条件，并说明上次是被中断的 / Completion criteria travel with the brief; resumes inherit them and note an interruption.
+    /// Completion criteria travel with the brief; resumes inherit them and note an interruption.
     fn with_rollover_context(&self, brief: String, resumed: Option<&str>, done_when: Option<&str>) -> String {
         let stored = |key: &str| {
             resumed

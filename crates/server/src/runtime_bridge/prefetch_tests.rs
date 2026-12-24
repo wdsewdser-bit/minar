@@ -112,7 +112,6 @@ fn prefetch_invalid_citations_reach_runtime_validation_without_basename_remappin
     assert_eq!((coords[3].start_line, coords[3].end_line), (8, 4));
 }
 
-// 观察缓冲只覆盖真实成功的 read / h.read 调用，并留档工具入参供覆盖判定。
 // Observation buffers only see successful read / h.read calls, plus tool arguments for coverage.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
@@ -122,7 +121,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
     let body = (1..=60).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
     std::fs::write(root.join("source.rs"), &body).unwrap();
     let observations = crate::prefetch_outcome::TurnObservations::default();
-    // 关掉 rationale，让测试只关心观察本身。/ Disable rationale so the test only covers observation.
+    // Disable rationale so the test only covers observation.
     let mut features = HarnessFeatures::ultra_saver();
     features.enable_rationale = false;
     let mut runner = SessionToolRunner::new(
@@ -188,7 +187,6 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
     );
 }
 
-// 事件只在真的注入了切片时写；未做预取的回合不写。
 // The event is written only when slices were injected; no-prefetch turns write nothing.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
@@ -243,7 +241,6 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     assert_eq!(event["miss_files"][0]["path"], "other.rs");
     assert_eq!(event["whole_file_reads"], 1);
     assert!(!event["notes"].as_array().unwrap().is_empty());
-    // 没读、回答引用了切片行号：记 covered_used；什么都没读也没引用：只记 unused。
     // No re-read but the answer cites a slice line → covered_used; otherwise unused.
     write_prefetch_outcome_with_meta(
         &f.service.dispatcher,

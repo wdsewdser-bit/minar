@@ -36,14 +36,12 @@ fn machine_model(f: &Fixture, tier: &str) -> String {
         .unwrap()
 }
 
-/// 回归（8787，6bb9ad0）：DB 首次播种后 config.json 把 med 改成别的模型，防滑坡子代理必须用 config 的 med，
-/// 而不是 DB 里旧的（等于内置默认的）med；界面改过、config 没变的档位不被覆盖。
-/// Regression: after the DB was seeded, a config.json med edit must drive the anti-slump subagent;
-/// tiers changed via tier.set with an unchanged config are kept.
+/// After the database was seeded, a changed med tier in config.json drives the anti-slump subagent, not the older
+/// binding in the database (the built-in default). Tiers changed via tier.set stay while their config entry is the same.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_follows_user_config_med_over_stale_db_binding() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
-    // DB 现状：med=model-med（等于内置默认）；low 被界面改成 model-ui-low。
+    // In the database: med is model-med (the built-in default), and the UI set low to model-ui-low.
     f.service
         .tier_set(&f.admin, command("ui-low", json!({"scope":"machine","tier":"low","primary":{"provider_id":"tiered","model_id":"model-ui-low","default_thinking":"off"}})))
         .await
@@ -82,7 +80,7 @@ async fn subagent_follows_user_config_med_over_stale_db_binding() {
     assert_eq!(started[0]["tier"], "med");
     assert_eq!(started[0]["model"], "model-user-med");
 
-    // 之后界面再改 med，config 不变时重启（再次同步）不得覆盖。
+    // A later change of med in the UI survives a restart (another sync) while the config is the same.
     f.service
         .tier_set(&f.admin, command("ui-med", json!({"scope":"machine","tier":"med","primary":{"provider_id":"tiered","model_id":"model-high","default_thinking":"medium"}})))
         .await

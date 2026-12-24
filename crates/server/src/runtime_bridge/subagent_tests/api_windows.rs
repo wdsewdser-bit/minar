@@ -105,7 +105,7 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
     initialize_rollover_file(&f);
-    // 同一条账目反复记录不算进展 / Re-recording the same note is not progress.
+    // Re-recording the same note is not progress.
     for i in 1..=3 {
         let mut step = rollover_step(i);
         step[0] = ModelEvent::TextDelta { text: format!("Progress {i}. <note kind=\"progress\">SAME_NOTE</note>") };
@@ -339,7 +339,7 @@ async fn api_child_provider_failure_returns_partial_and_child_lifecycle_is_priva
             .await;
         assert!(denied.is_error, "{name} must remain blocked after rebuild");
     }
-    // report 不写工作区，只读子代理也可汇报 / Readonly children may report: it never writes the workspace.
+    // Readonly children may report: it never writes the workspace.
     let reported = runner
         .execute_in_turn(
             &RunId::new("test"),

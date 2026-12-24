@@ -481,7 +481,6 @@ async fn anti_slump_brief_includes_files_named_by_failed_commands() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
     std::fs::write(ws.join("step_one.js"), "console.error('STEP_ONE_FAIL');process.exit(7);\n").unwrap();
-    // 该文件从未被主会话读取，file_workset 里没有它；只能从失败命令里定位。
     // The file is never read by the main session, so only the failed command names it.
     provider.push_low(tool_call_events("f1", "bash", json!({"cmd": "node step_one.js"})));
     provider.push_low(tool_call_events("f2", "bash", json!({"cmd": "node step_two.js"})));

@@ -263,7 +263,7 @@ impl PermissionManager {
         self.background_child.as_ref().map_or(session_id, |(parent, _)| parent)
     }
 
-    // “始终允许”按规范动作名记取：h.write 与 write 是同一动作 / Always rules use the canonical action, so h.write and write are one action.
+    /// Rules use the canonical action, so h.write and write are one action.
     pub fn has_always_rule(&self, session_id: &str, action: &str) -> bool {
         self.always_rules
             .lock()
