@@ -1616,7 +1616,8 @@ async fn active_agy_turn_outlives_the_original_turn_deadline() {
     let tmp = TempDir::new("active-deadline");
     let runner = Arc::new(MockRunner::new());
     let progress = r#"{"event":"step_update","step_update":{"conversation_id":"active","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"progress "}}"#;
-    let mut lines = vec![progress.to_owned(); 16];
+    // Together the lines last longer than the deadline. A pause between two of them never does, even on a busy machine.
+    let mut lines = vec![progress.to_owned(); 45];
     lines.push(
         r#"{"event":"result","result":{"conversation_id":"active","status":"SUCCESS","response":"done"}}"#.to_owned(),
     );
@@ -1632,8 +1633,8 @@ async fn active_agy_turn_outlives_the_original_turn_deadline() {
         AgyBridgeConfig {
             agents_dir: None,
             auto_register_mcp: false,
-            idle_timeout: Duration::from_secs(2),
-            turn_timeout: Duration::from_millis(500),
+            idle_timeout: Duration::from_secs(10),
+            turn_timeout: Duration::from_secs(2),
             ..Default::default()
         },
         runner.clone(),
