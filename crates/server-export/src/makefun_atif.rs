@@ -622,7 +622,7 @@ pub fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_id: &str
         }
     }
     let mut usage = Vec::new();
-    let mut q = db.prepare("SELECT u.finalized_at_ms, u.provider_id, u.input_uncached + u.cache_read + COALESCE(u.cache_write_total,0), u.output_total, u.cache_read FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1 AND r.backend_id NOT LIKE 'claude%' AND ((?2 AND u.purpose='subagent' AND json_extract(u.cost_policy_json,'$.covered_by')='parent_subagent_aggregate') OR (NOT ?2 AND u.purpose='main')) AND u.output_total>0 ORDER BY u.finalized_at_ms, u.id")?;
+    let mut q = db.prepare("SELECT u.finalized_at_ms, u.provider_id, u.input_uncached + u.cache_read + COALESCE(u.cache_write_total,0), u.output_total, u.cache_read FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1 AND r.backend_id NOT LIKE 'claude%' AND ((?2 AND +u.purpose='subagent' AND json_extract(u.cost_policy_json,'$.covered_by')='parent_subagent_aggregate') OR (NOT ?2 AND +u.purpose='main')) AND u.output_total>0 ORDER BY u.finalized_at_ms, u.id")?;
     for item in q.query_map(rusqlite::params![session_id, parent.is_some() && session_id.contains("-subagent-")], |r| Ok(UsageRow { at_ms: r.get(0)?, provider: r.get::<_, Option<String>>(1)?.unwrap_or_default(), prompt: r.get(2)?, completion: r.get(3)?, cached: r.get(4)? }))? {
         usage.push(item?);
     }

@@ -600,8 +600,7 @@ impl Drop for RequestMeter {
     }
 }
 
-/// 汇总同一 run_id 下主请求（purpose='main', source='reported'）的本轮用量，不含保活与子代理。
-/// Summarize reported main-request token usage for a run, excluding keepalive and subagent rows.
+/// Reported main-request tokens of one run, without keepalive, prefetch and subagent rows.
 pub fn summarize_run_usage_in_tx(
     tx: &Transaction<'_>,
     run_id: &str,
@@ -609,18 +608,23 @@ pub fn summarize_run_usage_in_tx(
     summarize_run_usage(tx, run_id)
 }
 
+/// See [`summarize_run_usage_in_tx`]; also usable on a read connection.
 pub fn summarize_run_usage(
     conn: &rusqlite::Connection,
     run_id: &str,
 ) -> Result<Option<harness_types::TurnUsageSummary>, StoreError> {
-    let (reported_rows, uncached, output, cache_read, known_write_rows, cache_write): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = conn.query_row(
+    summarize_main_usage(conn, ONE_RUN, run_id)
+}
+
+const ONE_RUN: &str = "run_id = ?1";
+
+/// Totals of the reported main requests whose run matches `runs`, a condition on `run_id` taking `?1`.
+///
+/// The unary `+` keeps the planner off the `usage_purpose` index. The database has no table statistics, so
+/// SQLite would otherwise pick that index and walk every main request of every session, and turns finish
+/// inside the write transaction. Any query that finds usage by run needs the same guard.
+fn main_usage_sql(runs: &str) -> String {
+    format!(
         "SELECT
             COUNT(*),
             COALESCE(SUM(input_uncached), 0),
@@ -629,25 +633,63 @@ pub fn summarize_run_usage(
             COUNT(cache_write_total),
             COALESCE(SUM(cache_write_total), 0)
          FROM usage
-         WHERE run_id = ?1 AND purpose = 'main' AND source = 'reported'",
-        [run_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-    )?;
+         WHERE {runs} AND +purpose = 'main' AND source = 'reported'"
+    )
+}
+
+fn summarize_main_usage(
+    conn: &rusqlite::Connection,
+    runs: &str,
+    id: &str,
+) -> Result<Option<harness_types::TurnUsageSummary>, StoreError> {
+    let (reported_rows, uncached, output, cache_read, known_write_rows, cache_write): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn
+        .prepare_cached(&main_usage_sql(runs))?
+        .query_row([id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?;
     if reported_rows == 0 {
         return Ok(None);
     }
-    let uncached_u = u64::try_from(uncached.max(0)).unwrap_or(0);
-    let output_u = u64::try_from(output.max(0)).unwrap_or(0);
-    let cache_read_u = u64::try_from(cache_read.max(0)).unwrap_or(0);
-    let cache_write_opt = if known_write_rows > 0 {
-        Some(u64::try_from(cache_write.max(0)).unwrap_or(0))
-    } else {
-        None
-    };
+    let tokens = |sum: i64| u64::try_from(sum).unwrap_or(0);
     Ok(Some(harness_types::TurnUsageSummary::from_parts(
-        uncached_u,
-        output_u,
-        cache_read_u,
-        cache_write_opt,
+        tokens(uncached),
+        tokens(output),
+        tokens(cache_read),
+        (known_write_rows > 0).then(|| tokens(cache_write)),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> rusqlite::Connection {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrate::apply_migrations(&mut db).unwrap();
+        db
+    }
+
+    fn query_plan(db: &rusqlite::Connection, sql: &str) -> String {
+        db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(["id"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n")
+    }
+
+    #[test]
+    fn main_usage_totals_look_rows_up_by_run() {
+        let plan = query_plan(&db(), &main_usage_sql(ONE_RUN));
+        assert!(plan.contains("(run_id=?)"), "{plan}");
+        assert!(!plan.contains("usage_purpose"), "{plan}");
+    }
 }

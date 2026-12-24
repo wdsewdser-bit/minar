@@ -148,7 +148,7 @@ impl RuntimeService {
                         u.input_uncached,u.cache_read,u.cache_write_total,u.cache_write_5m,u.cache_write_1h,
                         u.cache_write_30m,u.cache_write_12h,u.output_total,u.reasoning_output_subset
                  FROM run r JOIN session s ON s.id=r.session_id
-                 LEFT JOIN usage u ON u.run_id=r.id AND u.purpose='main'
+                 LEFT JOIN usage u ON u.run_id=r.id AND +u.purpose='main'
                  WHERE s.id=?1 AND r.id=?2 AND s.state<>'deleted'
                  ORDER BY u.finalized_at_ms DESC,u.id DESC",
             )?;

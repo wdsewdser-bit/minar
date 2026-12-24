@@ -52,12 +52,12 @@ pub fn usage_by_tier(db: &Connection, team: &str) -> Result<Value, StoreError> {
     ), entries AS (
       SELECT u.id,c.child,c.label,r.tier,u.purpose
       FROM cards c JOIN run r ON r.session_id=c.owner AND r.id>=c.owner||':subagent:' AND r.id<c.owner||':subagent;'
-      JOIN usage u ON u.run_id=r.id AND u.purpose='subagent'
+      JOIN usage u ON u.run_id=r.id AND +u.purpose='subagent'
       WHERE u.request_key=c.child OR substr(u.request_key,1,length(c.child)+5)=c.child||'-run-'
       UNION ALL
       SELECT u.id,c.child,c.label,r.tier,u.purpose
       FROM cards c JOIN run r ON r.session_id=c.owner AND r.id>=c.owner||':keepalive:' AND r.id<c.owner||':keepalive;'
-      JOIN usage u ON u.run_id=r.id AND u.purpose='cache_keepalive'
+      JOIN usage u ON u.run_id=r.id AND +u.purpose='cache_keepalive'
       WHERE json_extract(u.native_json,'$.child_session_id')=c.child
     )
     SELECT u.id,u.request_key,e.child,e.label,u.provider_id,u.model_id,
