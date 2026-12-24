@@ -1,15 +1,18 @@
-//! Start only the default local daemon, detached from this terminal; never replace an occupied port.
+//! Starts the default local server when none runs. It goes on without this terminal. A port that is in use is left alone.
 use super::{auth, Error, Result};
+use harness_process::process_start;
 use std::{
-    fs,
-    process::Stdio,
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
+
 // The stable gate serializes publication, stale recovery and owner-only cleanup.
 // Its OS handle is released even when the owner is killed. Never unlink the gate.
 struct Lock {
-    path: std::path::PathBuf,
+    path: PathBuf,
     owner: String,
     _gate: fs::File,
 }
@@ -21,44 +24,8 @@ impl Drop for Lock {
     }
 }
 
-#[cfg(windows)]
-fn process_start(pid: u32) -> std::io::Result<Option<String>> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME},
-        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            let err = std::io::Error::last_os_error();
-            return if err.raw_os_error() == Some(87) { Ok(None) } else { Err(err) };
-        }
-        let (mut start, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
-        let ok = GetProcessTimes(handle, &mut start, &mut exit, &mut kernel, &mut user);
-        let err = std::io::Error::last_os_error();
-        CloseHandle(handle);
-        if ok == 0 {
-            return Err(err);
-        }
-        if exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 {
-            return Ok(None);
-        }
-        Ok(Some(((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime)).to_string()))
-    }
-}
-
-#[cfg(not(windows))]
-fn process_start(pid: u32) -> std::io::Result<Option<String>> {
-    let result =
-        std::process::Command::new("ps").env("LC_ALL", "C").args(["-o", "lstart=", "-p", &pid.to_string()]).output()?;
-    Ok(result
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&result.stdout).split_whitespace().collect::<Vec<_>>().join("_")))
-}
-
-fn try_start_lock(path: &std::path::Path) -> std::io::Result<Option<Lock>> {
-    use std::io::{ErrorKind, Write};
+fn try_start_lock(path: &Path) -> io::Result<Option<Lock>> {
+    use io::{ErrorKind, Write};
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
@@ -102,7 +69,7 @@ fn try_start_lock(path: &std::path::Path) -> std::io::Result<Option<Lock>> {
         Err(err) => return Err(err),
     }
     let pid = std::process::id();
-    let start = process_start(pid)?.ok_or_else(|| std::io::Error::other("Cannot identify startup lock owner"))?;
+    let start = process_start(pid)?.ok_or_else(|| io::Error::other("Cannot identify startup lock owner"))?;
     let owner = format!("v1 cli {pid} {start}");
     let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
@@ -116,6 +83,7 @@ fn try_start_lock(path: &std::path::Path) -> std::io::Result<Option<Lock>> {
     }
     Ok(Some(Lock { path: path.to_owned(), owner, _gate: gate }))
 }
+
 pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
     if no_autostart || !auth::is_loopback(url) {
         return Ok(());
@@ -132,7 +100,7 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
     {
         return Ok(());
     }
-    let home = crate::paths::harness_home()?;
+    let home = std::path::absolute(crate::paths::harness_home()?)?;
     fs::create_dir_all(home.join("logs"))?;
     let lock_path = home.join(format!("cli-start-{port}.lock"));
     let mut child = None;
@@ -144,72 +112,13 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
         .build()
         .map_err(|_| Error::client("HTTP initialization failed"))?;
     let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Ok(response) = client.get(format!("http://127.0.0.1:{port}/healthz")).send().await {
-            if response.status().is_success() {
-                if let Ok(body) = response.text().await {
-                    if serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .is_some_and(|v| v["ok"] == true && v["protocol_major"] == 1)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
+    while !answers(&client, port).await {
         if guard.is_none() {
             if let Some(lock) = try_start_lock(&lock_path)? {
                 guard = Some(lock);
                 // A concurrent client may have finished while we acquired the start lock.
                 if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-                    let out = fs::OpenOptions::new().create(true).append(true).open(home.join("logs/cli-serve.out"))?;
-                    let err = fs::OpenOptions::new().create(true).append(true).open(home.join("logs/cli-serve.err"))?;
-                    // 部署脚本管理的端口：按部署记录启动当前正式版本（含 LAN 地址），而不是本 CLI 自己的二进制。
-                    // Port managed by deploy.ps1: relaunch the recorded release with its own arguments.
-                    let deployed = deployed_launch(&home, port);
-                    let mut command = match &deployed {
-                        Some(d) => {
-                            let mut c = harness_process::command(&d.exe);
-                            #[cfg(windows)]
-                            {
-                                use std::os::windows::process::CommandExt;
-                                c.raw_arg(&d.arguments);
-                            }
-                            #[cfg(not(windows))]
-                            c.args(d.arguments.split_whitespace());
-                            if let Some(dir) = &d.working_dir {
-                                c.current_dir(dir);
-                            }
-                            c
-                        }
-                        None => {
-                            let mut c = harness_process::command(std::env::current_exe()?);
-                            c.args(["serve", "--no-open"]);
-                            c
-                        }
-                    };
-                    command.stdin(Stdio::null()).stdout(out).stderr(err);
-                    #[cfg(windows)]
-                    {
-                        harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::process::CommandExt;
-                        command.process_group(0);
-                    }
-                    let process = command.spawn()?;
-                    fs::write(home.join(format!("logs/cli-serve-{port}.pid")), process.id().to_string())?;
-                    eprintln!(
-                        "Starting local Harness{} (PID {}); logs: {}",
-                        deployed
-                            .as_ref()
-                            .map(|d| format!(" from deployed release {}", d.exe.display()))
-                            .unwrap_or_default(),
-                        process.id(),
-                        home.join("logs/cli-serve.err").display()
-                    );
-                    child = Some(process);
+                    child = Some(start_server(&home, port)?);
                 }
             }
         }
@@ -236,26 +145,112 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
     drop(guard);
     Ok(())
 }
-/// deploy.ps1 写下的当前正式版本启动信息 / Launch info of the current deployed release.
-#[derive(Debug, PartialEq)]
-struct DeployedLaunch {
-    exe: std::path::PathBuf,
-    arguments: String,
-    working_dir: Option<std::path::PathBuf>,
+
+/// Whether a Harness server that this client can talk to is ready on `port`.
+async fn answers(client: &reqwest::Client, port: u16) -> bool {
+    let Ok(response) = client.get(format!("http://127.0.0.1:{port}/healthz")).send().await else { return false };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(body) = response.text().await else { return false };
+    serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| v["ok"] == true && v["protocol_major"] == 1)
 }
 
-/// 读 <home>/deploy-state-<port>.json；文件缺失、损坏或可执行文件不存在时返回 None，退回原行为。
-fn deployed_launch(home: &std::path::Path, port: u16) -> Option<DeployedLaunch> {
+/// Start the server that belongs to `port`: the release that was deployed there with the arguments it was deployed with,
+/// which include its LAN address, else this program.
+fn start_server(home: &Path, port: u16) -> Result<Child> {
+    let deployed = deployed_launch(home, port);
+    let (exe, args, folder) = match &deployed {
+        Some(launch) => (launch.exe.clone(), launch.args.clone(), launch.working_dir.as_deref()),
+        None => (std::env::current_exe()?, vec!["serve".into(), "--no-open".into()], None),
+    };
+    let mut command = harness_process::command(&exe);
+    command
+        .args(args)
+        // Not the folder the user is in: it cannot be removed while the server uses it.
+        .current_dir(folder.unwrap_or(home))
+        .stdin(Stdio::null())
+        .stdout(open_log(&home.join("logs/cli-serve.out"))?)
+        .stderr(open_log(&home.join("logs/cli-serve.err"))?);
+    if std::env::var_os("HARNESS_HOME").is_some() {
+        // A relative one would mean another folder there.
+        command.env("HARNESS_HOME", home);
+    }
+    #[cfg(windows)]
+    harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
+    // A session of its own: the terminal can close without ending the server.
+    #[cfg(unix)]
+    // SAFETY: between fork and exec the child calls only setsid, which is safe there.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let process = command.spawn()?;
+    fs::write(home.join(format!("logs/cli-serve-{port}.pid")), process.id().to_string())?;
+    eprintln!(
+        "Starting local Harness{} (PID {}); logs: {}",
+        deployed.map(|_| format!(" from deployed release {}", exe.display())).unwrap_or_default(),
+        process.id(),
+        home.join("logs/cli-serve.err").display()
+    );
+    Ok(process)
+}
+
+/// Open a log of the server for appending. One that has grown large is kept beside it as `.old`.
+fn open_log(path: &Path) -> io::Result<fs::File> {
+    const LARGE: u64 = 10 * 1024 * 1024;
+    if fs::metadata(path).is_ok_and(|log| log.len() > LARGE) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".old");
+        // A server on another port may still write to it. Then it grows on.
+        let _ = fs::rename(path, old);
+    }
+    fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// The release that was deployed for a port, from `<home>/deploy-state-<port>.json`.
+#[derive(Debug, PartialEq)]
+struct DeployedLaunch {
+    exe: PathBuf,
+    args: Vec<String>,
+    working_dir: Option<PathBuf>,
+}
+
+/// `None` when there is no usable record or its program is gone.
+fn deployed_launch(home: &Path, port: u16) -> Option<DeployedLaunch> {
     let raw = fs::read_to_string(home.join(format!("deploy-state-{port}.json"))).ok()?;
     let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let cur = &v["current"];
-    let exe = std::path::PathBuf::from(cur["exe"].as_str()?);
-    let arguments = cur["arguments"].as_str()?.to_owned();
-    if !exe.is_file() || !arguments.contains("serve") {
+    let exe = PathBuf::from(cur["exe"].as_str()?);
+    let args = match cur["args"].as_array() {
+        Some(args) => args.iter().map(|arg| arg.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?,
+        // Records of deploy.ps1 and of older releases hold one command line.
+        None => split_command_line(cur["arguments"].as_str()?),
+    };
+    if !exe.is_file() || !args.iter().any(|arg| arg == "serve") {
         return None;
     }
-    let working_dir = cur["working_dir"].as_str().map(std::path::PathBuf::from).filter(|p| p.is_dir());
-    Some(DeployedLaunch { exe, arguments, working_dir })
+    let working_dir = cur["working_dir"].as_str().map(PathBuf::from).filter(|p| p.is_dir());
+    Some(DeployedLaunch { exe, args, working_dir })
+}
+
+/// The arguments of a command line in which a value with spaces stands in double quotes. A path never holds a quote.
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut arg: Option<String> = None;
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                arg.get_or_insert_default();
+            }
+            c if c.is_whitespace() && !quoted => args.extend(arg.take()),
+            c => arg.get_or_insert_default().push(c),
+        }
+    }
+    args.extend(arg);
+    args
 }
 
 #[cfg(test)]
@@ -278,6 +273,7 @@ mod tests {
         drop(try_start_lock(&path).unwrap().unwrap());
         assert!(!path.exists());
     }
+
     #[test]
     fn deployed_launch_reads_state_and_falls_back() {
         let tmp = std::env::temp_dir().join(format!("harness-deploy-state-{}", std::process::id()));
@@ -285,19 +281,48 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         assert_eq!(deployed_launch(&tmp, 8787), None);
         let exe = tmp.join("harness.exe");
-        let state = serde_json::json!({"current": {"exe": exe, "arguments": "serve --port 8787 --lan-address \"10.0.0.2\"", "working_dir": tmp}});
+        let state = serde_json::json!({"current": {"exe": exe, "arguments": "serve --port 8787 --web-dist \"D:\\my web\\dist\"", "working_dir": tmp}});
         fs::write(tmp.join("deploy-state-8787.json"), format!("\u{feff}{state}")).unwrap();
         assert_eq!(deployed_launch(&tmp, 8787), None, "missing exe must fall back");
         fs::write(&exe, b"x").unwrap();
         let d = deployed_launch(&tmp, 8787).expect("state with existing exe");
         assert_eq!(d.exe, exe);
-        assert!(d.arguments.contains("--lan-address"));
+        assert_eq!(d.args, ["serve", "--port", "8787", "--web-dist", "D:\\my web\\dist"]);
         assert_eq!(d.working_dir.as_deref(), Some(tmp.as_path()));
         assert_eq!(deployed_launch(&tmp, 18791), None, "other ports unaffected");
+        let state = serde_json::json!({"current": {"exe": exe, "arguments": "serve", "args": ["serve", "--web-dist", "/a \"b\""]}});
+        fs::write(tmp.join("deploy-state-8787.json"), state.to_string()).unwrap();
+        assert_eq!(deployed_launch(&tmp, 8787).unwrap().args, ["serve", "--web-dist", "/a \"b\""], "the list wins");
         fs::write(tmp.join("deploy-state-8787.json"), "not json").unwrap();
         assert_eq!(deployed_launch(&tmp, 8787), None);
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn a_command_line_is_split_at_spaces_outside_quotes() {
+        for (line, args) in [
+            ("", &[][..]),
+            ("  serve   --port 1 ", &["serve", "--port", "1"]),
+            (r#"--web-dist "D:\a b\" --flag"#, &["--web-dist", r"D:\a b\", "--flag"]),
+            (r#"--title "" x"#, &["--title", "", "x"]),
+        ] {
+            assert_eq!(split_command_line(line), args, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_large_log_is_kept_beside_the_new_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("cli-serve.err");
+        fs::write(&log, "short").unwrap();
+        drop(open_log(&log).unwrap());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "short");
+        fs::File::options().write(true).open(&log).unwrap().set_len(11 * 1024 * 1024).unwrap();
+        drop(open_log(&log).unwrap());
+        assert_eq!(fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(fs::metadata(tmp.path().join("cli-serve.err.old")).unwrap().len(), 11 * 1024 * 1024);
+    }
+
     #[test]
     fn local_hosts_only() {
         for u in ["http://127.0.0.1:8787", "http://localhost:8787", "http://[::1]:8787"] {
