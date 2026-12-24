@@ -517,7 +517,7 @@ where
                         through_seq,
                         has_applied_file_writes: turn.applied_file_changes > 0,
                         explicit_squash_requested: turn.explicit_squash_requested,
-                        preflight_status: to_preflight_gate_status(turn.preflight_status),
+                        preflight_status: turn.preflight_status.into(),
                         rationales: if turn.assistant_text.trim().is_empty() {
                             Vec::new()
                         } else {
@@ -1023,17 +1023,6 @@ pub(super) fn estimate_local_window_tokens(engine: Option<&TowerEngine>, window_
 
 pub(crate) fn now_unix_ms_actor() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
-
-pub(super) fn to_preflight_gate_status(status: Option<PreflightCompileStatus>) -> PreflightGateStatus {
-    match status {
-        None => PreflightGateStatus::NotRun,
-        Some(PreflightCompileStatus::Passed) => PreflightGateStatus::Passed,
-        Some(PreflightCompileStatus::Failed) => {
-            PreflightGateStatus::Failed { diagnostics: vec!["preflight compile/typecheck failed".to_string()] }
-        }
-        Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
-    }
 }
 
 #[cfg(test)]

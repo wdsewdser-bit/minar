@@ -429,6 +429,20 @@ pub struct TurnCommitOutcome {
     pub persisted_events: Vec<(u64, PersistentEvent)>,
 }
 
+/// The status one preflight.checked event stands for. "Tier 1 not passed" also covers a skipped tier 1 (plain text
+/// files), so only an explicit failure counts, or the older shape "syntax not passed but compile passed".
+pub(super) fn checked_preflight_status(
+    tier1_syntax_passed: bool,
+    tier1_syntax_failed: bool,
+    tier2_compile_status: PreflightCompileStatus,
+) -> PreflightCompileStatus {
+    if tier1_syntax_failed || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed) {
+        PreflightCompileStatus::Failed
+    } else {
+        tier2_compile_status
+    }
+}
+
 /// 目标微事务的真实文件变更与预检审计状态 / Real applied-writes & batch preflight audit for a micro-tx.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxAuditStatus {

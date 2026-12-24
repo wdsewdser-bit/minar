@@ -53,7 +53,7 @@ use tx_helpers::{
     build_context_spec_payload, is_reparse_or_symlink, query_file_changes_after_cut, resolve_target_from_store,
     write_external_blob_file, REWIND_FILE_SOURCES,
 };
-use types::{now_unix_ms, PlannedFileRestore, PreparedFileRestore, ID_SEQ};
+use types::{checked_preflight_status, now_unix_ms, PlannedFileRestore, PreparedFileRestore, ID_SEQ};
 
 pub(crate) use types::next_uid;
 pub use types::{

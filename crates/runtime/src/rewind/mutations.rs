@@ -364,31 +364,20 @@ pub fn query_tx_writes_and_preflight(
             let mut saw_preflight_event = false;
             if let Some(row) = pf_rows.next()? {
                 saw_preflight_event = true;
-                let payload_str: String = row.get(0)?;
-                if let Ok(payload_val) = serde_json::from_str::<Value>(&payload_str) {
-                    if let Ok(ev) = PersistentEvent::decode("preflight.checked", payload_val) {
-                        if let PersistentEvent::PreflightChecked {
-                            tier1_syntax_passed,
-                            tier1_syntax_failed,
-                            tier2_compile_status,
-                            ..
-                        } = ev
-                        {
-                            // tier1_syntax_passed=false also covers a skipped tier 1 (e.g. plain text files);
-                            // only an explicit tier-1 failure, a failed compile, or the legacy
-                            // "syntax not passed but compile passed" shape blocks the rewind.
-                            preflight_status = if tier1_syntax_failed
-                                || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
-                                || tier2_compile_status == PreflightCompileStatus::Failed
-                            {
-                                PreflightGateStatus::Failed { diagnostics: Vec::new() }
-                            } else if tier2_compile_status == PreflightCompileStatus::Skipped {
-                                PreflightGateStatus::SkippedTimeout
-                            } else {
-                                PreflightGateStatus::Passed
-                            };
-                        }
-                    }
+                let payload: String = row.get(0)?;
+                let event = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .and_then(|payload| PersistentEvent::decode("preflight.checked", payload).ok());
+                if let Some(PersistentEvent::PreflightChecked {
+                    tier1_syntax_passed,
+                    tier1_syntax_failed,
+                    tier2_compile_status,
+                    ..
+                }) = event
+                {
+                    preflight_status =
+                        Some(checked_preflight_status(tier1_syntax_passed, tier1_syntax_failed, tier2_compile_status))
+                            .into();
                 }
             }
             drop(pf_rows);
