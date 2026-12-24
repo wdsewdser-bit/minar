@@ -3912,11 +3912,20 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
     let admit = |call: &str, args: Value| {
         runner.dispatch_subagent(CallId::new(call), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
     };
-    async fn completed(f: &Fixture, result: ToolExecResult) -> String {
+    // The report of a card wakes its parent, and each step of that turn sets the team access of the session anew.
+    // A card dispatched in the middle of the turn would be refused.
+    async fn completed(f: &Fixture, parent: &str, result: ToolExecResult) -> String {
         assert!(!result.is_error, "{}", result.output);
         let id = result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+        let reports = "SELECT COUNT(*) FROM job_notification WHERE session_id=?1";
         tokio::time::timeout(Duration::from_secs(30), async {
-            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
+            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id)
+                || f.service
+                    .store
+                    .read_with(|db| Ok(db.query_row(reports, [parent], |r| r.get::<_, usize>(0))?))
+                    .unwrap()
+                    > f.events(parent, "run.finished").len()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -3938,7 +3947,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
             })
             .unwrap()
     };
-    let first = completed(&f, admit("new", json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
+    let first = completed(&f, &sid, admit("new", json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
     let low = json!(["low", "tiered", "model-low", "off"]).to_string();
     let med = json!(["med", "tiered", "model-med", "medium"]).to_string();
     let high = json!(["high", "tiered", "model-high", "high"]).to_string();
@@ -3976,7 +3985,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
 
     for (call, tier) in [("same", None), ("overridden", Some("med")), ("inherit-override", None)] {
         let result = admit(call, json!({"resume":first,"tier":tier,"task":"Continue card"})).await;
-        assert_eq!(completed(&f, result).await, first);
+        assert_eq!(completed(&f, &sid, result).await, first);
     }
     assert_eq!(snapshots(&first), [low.clone(), low, med.clone(), med.clone()]);
     for (args, why) in [
@@ -3988,14 +3997,18 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
         assert!(result.is_error && result.output.contains(why), "{}", result.output);
     }
     assert_eq!(snapshots(&first).len(), 4, "no rejected override created a job");
-    let next = completed(&f, admit("next", json!({"kind":"one_shot","task":"New default"})).await).await;
-    let explicit =
-        completed(&f, admit("explicit", json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await)
-            .await;
+    let next = completed(&f, &sid, admit("next", json!({"kind":"one_shot","task":"New default"})).await).await;
+    let explicit = completed(
+        &f,
+        &sid,
+        admit("explicit", json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await,
+    )
+    .await;
     assert_eq!(snapshots(&next), [high.clone()]);
     assert_eq!(snapshots(&explicit), [med]);
     let review =
-        completed(&f, admit("old-lens", json!({"perspective":"correctness","task":"Review fixture"})).await).await;
+        completed(&f, &sid, admit("old-lens", json!({"perspective":"correctness","task":"Review fixture"})).await)
+            .await;
     assert_eq!(snapshots(&review), [high], "legacy Ultra lenses also use the review default");
     assert_eq!(
         f.service.store.read_with(|db| harness_store::team::kind_for_card(db, &review)).unwrap(),
