@@ -208,6 +208,21 @@ impl ToolCall {
 }
 
 impl SessionToolRunner {
+    /// The result of a shell that an earlier process started, for the call that waits for it.
+    pub(in crate::runtime_bridge) fn adopted_shell_result(
+        &self,
+        call: &CallId,
+        command: &str,
+        done: std::result::Result<Value, ToolsError>,
+    ) -> ToolExecResult {
+        let input = json!({"cmd": command});
+        let call = ToolCall::start(self.clone(), call.clone(), "bash".into(), input, CancellationToken::new());
+        match done {
+            Ok(value) => call.succeeded(value.into(), None),
+            Err(error) => call.errored(&error),
+        }
+    }
+
     /// Records what the checks said about a batch of changes.
     pub(super) fn record_preflight(
         &self,

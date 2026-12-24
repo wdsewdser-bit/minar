@@ -718,6 +718,9 @@ impl SessionToolRunner {
             approvals,
         );
         registry.configure_keeper_tool_runner(&mut runner);
+        if settings.native_claude {
+            registry.configure_keeper_bash(&runner);
+        }
         runner.window_server = Arc::downgrade(&registry.agy_mcp());
         settings.apply_runner(&mut runner, self.session_id.clone());
         if team_lead {

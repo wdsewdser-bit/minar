@@ -22,14 +22,18 @@ struct Config {
     squash: bool,
     hint: Option<harness_runtime::SoftGateHint>,
     timeout_ms: u64,
+    /// Set if the whole call may take longer than the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lifetime_ms: Option<u64>,
     #[serde(skip)]
     lease_ready: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Config {
     fn lifetime_deadline(&self) -> i64 {
-        let lifetime = crate::agy_mcp::jobs::run_code_lifetime(self.timeout_ms);
-        self.job.record.created_at_ms.saturating_add(lifetime.as_millis() as i64)
+        let lifetime =
+            self.lifetime_ms.unwrap_or(crate::agy_mcp::jobs::run_code_lifetime(self.timeout_ms).as_millis() as u64);
+        self.job.record.created_at_ms.saturating_add(lifetime as i64)
     }
 }
 
@@ -111,6 +115,10 @@ pub(super) struct RunCodeHandoff {
 }
 
 impl RunCodeHandoff {
+    pub(super) fn is_held(&self) -> bool {
+        self.cfg.job.held
+    }
+
     pub(super) fn holds_write_lease(&self) -> bool {
         matches!(&self.driver, Driver::Saved { boundary: Boundary::Call(_, wait), .. }
             if matches!(wait.as_ref(), HostWait::Verify { .. }))
@@ -163,10 +171,14 @@ impl SessionToolRunner {
 
     /// Latch the request until each worker reaches a safe point. Sampling an
     /// instantaneous gap between callbacks would starve a tight polling loop.
-    pub(super) fn request_keeper_pause(&self) -> bool {
+    ///
+    /// The program of a child can only stop once its call is frozen, which comes late in a switch. Until then
+    /// (`calls_open`) it is enough that the call can be frozen.
+    pub(super) fn request_keeper_pause(&self, calls_open: bool) -> bool {
+        let may_hold = calls_open && self.keeps_calls_of("run_code");
         let mut programs = self.keeper_run_code.states.lock().unwrap();
         for (id, state) in programs.iter_mut() {
-            if !self.jobs.is_bridge_background(id) {
+            if !self.jobs.is_detached_call(id) {
                 continue;
             }
             match state {
@@ -176,7 +188,11 @@ impl SessionToolRunner {
             }
             *state = Program::Requested;
         }
-        programs.values().all(|state| matches!(state, Program::Parked(_)))
+        programs.iter().all(|(id, state)| match state {
+            Program::Parked(_) => true,
+            Program::Running | Program::Reading(_) => may_hold && self.jobs.can_hold(id),
+            _ => false,
+        })
     }
 
     pub(super) fn paused_keeper_programs(&self) -> Vec<RunCodeHandoff> {
@@ -266,6 +282,7 @@ impl SessionToolRunner {
             squash: script.squash,
             hint: script.hint,
             timeout_ms: script.timeout_ms.unwrap_or(tool_dispatch::default_timeout().as_millis() as u64),
+            lifetime_ms: self.api_child.is_some().then(|| tool_dispatch::kept_script_lifetime().as_millis() as u64),
             lease_ready: None,
         };
         let runner = self.clone();
@@ -317,13 +334,17 @@ impl SessionToolRunner {
         // The normal guest/callback watchdog fires first. The outer guard also
         // covers stalled collectors and settlement, as in the initial dispatch.
         let outer = tokio.spawn({
-            let jobs = self.jobs.clone();
+            let (jobs, calls) = (self.jobs.clone(), self.kept_calls.clone());
             let id = cfg.job.record.job_id.clone();
+            let held = cfg.job.held.then(|| cfg.job.call_id.clone());
             let left = cfg.lifetime_deadline().saturating_sub(now_ms()).max(0) as u64;
             async move {
                 crate::agy_mcp::jobs::wait_run_code_watchdog(&jobs, &id, Duration::from_millis(left)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let message = "TIMEOUT: background run_code exceeded its original lifetime limit";
+                if let Some(call) = held {
+                    calls.publish(&call, &tool_dispatch::failed(message));
+                }
                 jobs.finish_job_with_result(
                     &id,
                     harness_tools::JobState::TimedOut,
@@ -366,6 +387,9 @@ impl SessionToolRunner {
             } else {
                 harness_tools::JobState::Succeeded
             };
+            if cfg.job.held {
+                runner.kept_calls.publish(&cfg.job.call_id, &result);
+            }
             runner.jobs.finish_job_with_result(
                 &cfg.job.record.job_id,
                 state,

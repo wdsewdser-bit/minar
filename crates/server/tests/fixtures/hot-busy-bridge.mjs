@@ -1,6 +1,7 @@
 // A Claude bridge whose model is a script: "DISPATCH" starts two children, and each of them runs one
-// command after the other until the file `stop` appears. Bridge, park gate and MCP adapter are the real
-// ones. Like the SDK, the script starts the next tool of a batch only after the one before has ended.
+// command after the other until the file `stop` appears, by turns in a shell of its own and in a script.
+// Bridge, park gate and MCP adapter are the real ones. Like the SDK, the script starts the next tool of a
+// batch only after the one before has ended.
 //
 // The same file also runs as one of those commands (`relay`) and as the keeper's status pipe (`verdict`).
 import { randomUUID } from "node:crypto";
@@ -18,13 +19,18 @@ else if (mode === "verdict") verdict(args[0], args[1]);
 else runBridge();
 
 // Command n of one child ends only after the next command of the other child has started, so one of them
-// always runs. A command whose partner never comes gives up after a while.
+// always runs. A command whose partner never comes gives up after a while. Every other command takes as long
+// as the test wants it to.
 async function relay(who, n) {
   writeFileSync(`start-${who}-${n}`, "");
   const partner = who === "A" ? `start-B-${n}` : `start-A-${n + 1}`;
   for (let waited = 0; waited < 1_500 && !existsSync(partner); waited += 20) await delay(20);
+  while (n % 2 && existsSync(`hold-${who}`)) {
+    writeFileSync(`holding-${who}`, "");
+    await delay(20);
+  }
   appendFileSync(`log-${who}.txt`, `${n}\n`);
-  console.log(`${who}${n}`);
+  console.log(`ended-${who}-${n}`);
 }
 
 // What a waiting adapter asks the keeper for. The test writes the verdict into the file, which is empty for
@@ -115,9 +121,13 @@ async function* answer(prompt, options) {
     yield* batch([start("A"), start("B")], results);
     reply = "dispatched";
   } else if (child) {
-    const run = (n) => ["mcp__harness__bash", { cmd: `node "${self}" relay ${child} ${n}` }];
+    const command = (n) => `node "${self}" relay ${child} ${n}`;
+    const shell = (n) => ["mcp__harness__bash", { cmd: command(n), timeout_ms: 120_000 }];
+    const script = (n) => ["mcp__harness__run_code", { code: `return (await h.bash('${command(n)}')).stdout`, timeout_ms: 120_000 }];
+    // While one child runs a shell, the other runs a script.
+    const run = (n) => ((child === "A") === (n % 2 === 1) ? shell(n) : script(n));
     for (let n = 1; !existsSync("stop"); n += 2) yield* batch([run(n), run(n + 1)], results, child);
-    const seen = results.map((text) => new RegExp(`${child}(\\d+)`).exec(text)?.[1] ?? `(${text})`);
+    const seen = results.map((text) => new RegExp(`ended-${child}-(\\d+)`).exec(text)?.[1] ?? `(${text})`);
     reply = `RESULTS_${child}:${seen.join(",")};`;
   }
   const id = "msg-" + randomUUID();

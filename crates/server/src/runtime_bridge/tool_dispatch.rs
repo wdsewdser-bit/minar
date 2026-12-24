@@ -5,6 +5,7 @@ use super::*;
 mod approval;
 mod call;
 mod gateway_call;
+mod kept_call;
 mod mcp;
 mod names;
 mod report;
@@ -13,6 +14,7 @@ mod soft_gate;
 
 pub(super) use call::{card_output, failed, CallResult, ToolCall};
 pub(super) use gateway_call::gateway_slump_signal;
+pub(super) use kept_call::{kept_script_lifetime, KeptCalls, KEPT_WAIT};
 pub(super) use names::{canonical_permission_action, is_file_write_tool, is_mutating_tool, is_supported_gateway_tool};
 pub(super) use run_code::{default_timeout, timed_out, RunCodeWorkerResult, Script, ScriptRun};
 pub(crate) use soft_gate::HIGH_CONTEXT_STALL_MESSAGE;
@@ -89,6 +91,7 @@ impl SessionToolRunner {
             keeper_bash_enabled: Arc::new(AtomicBool::new(false)),
             script_lane: Default::default(),
             keeper_run_code: Default::default(),
+            kept_calls: Default::default(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             readonly_tool_access: None,
@@ -169,12 +172,17 @@ impl SessionToolRunner {
 impl ToolRunner for SessionToolRunner {
     fn hot_wait_ref(&self, call: &CallId) -> Option<Value> {
         self.hot_child_wait_ref(call)
+            .or_else(|| self.hold_kept_call(call))
             .or_else(|| self.jobs.hot_keeper_wait(call).map(|wait| json!({"kind":"keeper_job","wait":wait})))
             .or_else(|| (!self.is_subagent).then(|| self.permissions.hot_wait_ref(&self.session_id, call)).flatten())
     }
     fn restore_hot_wait(&self, call: &CallId, wait: &Value) -> std::result::Result<(), String> {
         match wait["kind"].as_str() {
             Some("child") => self.restore_hot_child_wait(call, wait),
+            Some(KEPT_WAIT) => {
+                self.expect_kept_call(call);
+                Ok(())
+            }
             Some("keeper_job") => {
                 let saved = serde_json::from_value(wait["wait"].clone())
                     .map_err(|e| format!("invalid keeper job wait: {e}"))?;
@@ -248,6 +256,10 @@ impl ToolRunner for SessionToolRunner {
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
         (self.readonly_tool_access.is_none() && !self.is_subagent && self.api_child.is_none())
             .then(|| self.jobs.clone())
+    }
+
+    fn cancel_jobs(&self) {
+        self.jobs.cancel_all();
     }
 
     fn hot_deploy_tool_schema(&self) -> Option<Value> {
@@ -423,7 +435,12 @@ impl SessionToolRunner {
             }
             let artifact = (name == "read" && child.claude.is_none()).then(|| self.receipt_job()).flatten();
             let original_call = call_id.clone();
-            let future = self.execute(call_id, name.clone(), input.clone(), cancel);
+            let kept = self.keeps_calls_of(&name);
+            let future = if kept {
+                self.run_kept(run, call_id, name.clone(), input.clone(), cancel)
+            } else {
+                self.execute(call_id, name.clone(), input.clone(), cancel)
+            };
             return Box::pin(async move {
                 let _active = child.activity.start();
                 let mut result = future.await;
@@ -438,7 +455,8 @@ impl SessionToolRunner {
                         result.output.push_str(&handle);
                     }
                 }
-                if name != "report" {
+                // `execute` notes the finding of a Claude child itself.
+                if name != "report" && (kept || child.claude.is_none()) {
                     child.tool_finding(&name, &input, &result);
                 }
                 result
