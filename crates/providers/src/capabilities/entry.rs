@@ -78,9 +78,9 @@ pub enum ProviderThinkingMode {
     Fixed,
 }
 
-/// 动态拉取的模型能力补丁 / Dynamic capability metadata discovered from provider endpoints.
+/// What a provider reports about a model, or what the user sets for it. Unknown fields stay empty.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct DynamicModelCapabilities {
+pub struct ModelCapabilityPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,26 +99,25 @@ pub struct DynamicModelCapabilities {
     pub default_cache_ttl_secs: Option<u64>,
 }
 
-/// 本地配置或 meta 表的模型能力覆盖补丁 / Local override patch persisted in config or meta table.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelCapabilityOverride {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supported_thinking_levels: Option<Vec<ThinkingLevel>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_thinking: Option<ThinkingLevel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_vision: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prices: Option<TokenPrices>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_cache_ttl_secs: Option<u64>,
+impl ModelCapabilityPatch {
+    /// Without the fields that say nothing: a blank name, a window of 0, no levels, broken prices.
+    pub(super) fn meaningful(&self) -> Self {
+        let patch = self.clone();
+        Self {
+            display_name: patch.display_name.filter(|name| !name.trim().is_empty()),
+            context_window: patch.context_window.filter(|&window| window > 0),
+            max_output_tokens: patch.max_output_tokens.filter(|&limit| limit > 0),
+            supported_thinking_levels: patch.supported_thinking_levels.filter(|levels| !levels.is_empty()),
+            prices: patch.prices.filter(|prices| prices.valid()),
+            ..patch
+        }
+    }
 }
+
+/// Read from a provider.
+pub type DynamicModelCapabilities = ModelCapabilityPatch;
+/// Kept in the settings.
+pub type ModelCapabilityOverride = ModelCapabilityPatch;
 
 /// 单个模型在统一能力表中的登记项 / Unified model entry in the capability table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-use super::builtin::{default_entry_for_kind, openai_capability_rows};
+use super::builtin::{default_entry_for_kind, openai_entries};
 use super::claude_models::ClaudeModel;
 use super::*;
 
@@ -155,14 +155,15 @@ fn override_precedence_beats_dynamic_which_beats_builtin() {
 fn changing_one_builtin_id_updates_openai_moyuu_and_wire_lists() {
     let mut table = CapabilityTable {
         output_defaults: OutputDefaults::default(),
-        entries: openai_capability_rows(
+        entries: openai_entries((
             "gpt-6.2-sol",
             None,
             true,
             384_000,
             32_768,
             OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true },
-        ),
+        ))
+        .collect(),
     };
     for provider in ["openai", "moyuu"] {
         assert_eq!(table.provider_wire_models(provider), ["gpt-6.2-sol"]);
@@ -253,6 +254,62 @@ fn claude_physical_windows_and_output_limits_match_official_spec() {
     }
 }
 
+/// What a provider reports, or the user sets, when only the window is known.
+fn window(context_window: u64) -> ModelCapabilityPatch {
+    ModelCapabilityPatch { context_window: Some(context_window), ..Default::default() }
+}
+
+#[test]
+fn a_reported_window_holds_for_its_level_and_a_configured_one_for_all_levels() {
+    let mut table = CapabilityTable::default();
+    let reported = BTreeMap::from([("demo-high".to_owned(), window(1_000)), ("demo-low".to_owned(), window(500))]);
+    table.register_or_fold_provider_models(
+        "mine",
+        "responses",
+        &["demo-low".into(), "demo-high".into()],
+        &reported,
+        None,
+    );
+    let windows = |table: &CapabilityTable| {
+        ["demo", "demo-low", "demo-high"].map(|name| table.context_window_for("mine", "responses", name).unwrap())
+    };
+    assert_eq!(windows(&table), [500, 500, 1_000]);
+    table.apply_override("mine", "responses", "demo", &window(2_000));
+    assert_eq!(windows(&table), [2_000; 3]);
+}
+
+#[test]
+fn a_model_known_at_another_provider_comes_without_the_names_used_there() {
+    let mut table = CapabilityTable::default();
+    let model = "gemini-4-hydrogen";
+    table.register_or_fold_provider_models("mine", "responses", &[model.into()], &BTreeMap::new(), None);
+    let [known, mine] = ["agy", "mine"].map(|provider| table.get(provider, model).unwrap());
+    assert_eq!(mine.source, ModelCapabilitySource::Dynamic);
+    assert_eq!(mine.context_window, known.context_window);
+    assert_eq!(mine.supported_thinking_levels, known.supported_thinking_levels);
+    assert_eq!(table.expand_model("mine", "responses", model, ThinkingLevel::High), model);
+    assert!(mine.effort_variants.is_empty() && mine.variant_context_windows.is_empty());
+}
+
+#[test]
+fn a_report_that_says_nothing_changes_nothing() {
+    let mut table = CapabilityTable::default();
+    let before = table.clone();
+    let says_nothing = [
+        ModelCapabilityPatch::default(),
+        window(0),
+        ModelCapabilityPatch { display_name: Some(" ".into()), ..Default::default() },
+        ModelCapabilityPatch { max_output_tokens: Some(0), ..Default::default() },
+        ModelCapabilityPatch { supported_thinking_levels: Some(vec![]), ..Default::default() },
+        ModelCapabilityPatch { prices: Some(TokenPrices::from_io(-1.0, 1.0)), ..Default::default() },
+    ];
+    for patch in says_nothing {
+        let reported = BTreeMap::from([("gpt-6.1-sol".to_owned(), patch)]);
+        table.register_or_fold_provider_models("openai", "responses", &["gpt-6.1-sol".into()], &reported, None);
+        assert!(table == before, "{reported:?}");
+    }
+}
+
 fn unknown_table(default: Option<u64>) -> CapabilityTable {
     let mut table = CapabilityTable::default();
     if let Some(n) = default {
@@ -273,6 +330,14 @@ fn unknown_model_gets_128k_output_default() {
     let table = unknown_table(None);
     let cap = table.get("custom", "@preset/dsk").unwrap();
     assert_eq!(cap.max_output_tokens, 131_072);
+    assert!(table.max_output_is_default("custom", "@preset/dsk"));
+}
+
+#[test]
+fn a_model_registered_again_keeps_the_general_output_limit_as_a_default() {
+    let mut table = unknown_table(None);
+    let again = BTreeMap::from([("@preset/dsk".to_owned(), window(64_000))]);
+    table.register_or_fold_provider_models("custom", "chat_completions", &["@preset/dsk".into()], &again, None);
     assert!(table.max_output_is_default("custom", "@preset/dsk"));
 }
 

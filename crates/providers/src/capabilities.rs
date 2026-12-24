@@ -27,7 +27,8 @@ pub(crate) use builtin::{is_gpt_model, supports_openai_responses_developer_prefi
 pub use claude_models::{set_model_data_dir, CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE};
 pub use entry::{
     AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode, DeepSeekThinkingMode, DynamicModelCapabilities,
-    ModelCapabilityEntry, ModelCapabilityOverride, ModelCapabilitySource, OpenAiReasoningMode, ProviderThinkingMode,
+    ModelCapabilityEntry, ModelCapabilityOverride, ModelCapabilityPatch, ModelCapabilitySource, OpenAiReasoningMode,
+    ProviderThinkingMode,
 };
 pub(crate) use levels::claude_thinking_budget;
 pub use levels::{
