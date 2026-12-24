@@ -3,7 +3,7 @@ async fn workbuddy_migration_only_changes_complete_old_machine_default() {
     for (thinking, fallback, expected) in
         [("off", false, "workbuddy"), ("high", false, "command"), ("off", true, "command")]
     {
-        let f = super::w11_review_tests::Fixture::new();
+        let f = super::test_support::Fixture::new();
         f.service.registry.configure_catalog(
             f._dir.path().join("config.json"),
             vec![harness_providers::catalog::ProviderConfig {

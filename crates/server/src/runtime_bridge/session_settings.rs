@@ -1237,7 +1237,7 @@ pub(super) fn thinking_to_str(t: ThinkingLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use crate::runtime_bridge::test_support::{command, Fixture};
     use futures_util::StreamExt;
     use harness_providers::{AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyTurnOptions, SpawnedAgyTurn};
     use harness_types::{BackendEvent, ProviderError};

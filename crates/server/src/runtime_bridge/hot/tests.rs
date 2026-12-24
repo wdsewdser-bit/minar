@@ -1,7 +1,7 @@
 //! A hot switch adopts every turn it can, and one it cannot adopt ends by itself.
 
 use super::*;
-use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, Fixture};
 use harness_providers::keeper_http::{KeeperHttpFrame, KeeperHttpOpen};
 use harness_providers::BoxFuture;
 use std::future::Future;

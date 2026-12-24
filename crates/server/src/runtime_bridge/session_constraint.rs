@@ -125,7 +125,7 @@ pub(super) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use crate::runtime_bridge::test_support::{command, Fixture};
     use harness_types::DeviceScope::{Manage, Read, Send};
 
     #[test]

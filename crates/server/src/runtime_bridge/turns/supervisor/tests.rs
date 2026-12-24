@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hot_epilogue_reports_active_api_actor_before_finalization() {
@@ -12,7 +12,7 @@ async fn hot_epilogue_reports_active_api_actor_before_finalization() {
     f.service
         .turn_send(
             &f.admin,
-            w11_review_tests::command(
+            test_support::command(
                 "hot-running",
                 json!({
                     "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"hold this step"}]

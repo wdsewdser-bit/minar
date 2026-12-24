@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 use std::sync::mpsc;
 
 fn metered(f: &Fixture, parent: &str) -> Execution {

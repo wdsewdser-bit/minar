@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use harness_runtime::{FakeBackend, FakeStepScript, ManualClock, SessionActorConfig, SessionActorHandle, TurnRequest};
 use harness_types::features::AntiSlumpMode;

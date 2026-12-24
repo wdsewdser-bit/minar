@@ -195,7 +195,7 @@ async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving
         assert!(receipt.delivered_at.is_some());
         assert!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["deferred_delivery_message_id"].is_string());
     }
-    f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred",json!({
+    f.service.session_context_mutate(&f.admin,"session.revert",test_support::command("rewind-deferred",json!({
         "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
     }))).await.unwrap();
     assert!(row("already-kept").delivered_at.is_some());
@@ -215,7 +215,7 @@ async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving
         .session_context_mutate(
             &f.admin,
             "session.revert",
-            w11_review_tests::command(
+            test_support::command(
                 "undo-deferred-rewind",
                 json!({
                     "session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","undo":true
@@ -227,7 +227,7 @@ async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving
     for id in ["bridge-valid", "child-valid"] {
         assert!(row(id).delivered_at.is_some(), "{id}");
     }
-    f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred-again",json!({
+    f.service.session_context_mutate(&f.admin,"session.revert",test_support::command("rewind-deferred-again",json!({
         "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
     }))).await.unwrap();
     submit_deferred_results_turn(&f, &sid, "redeliver-survivors").await;

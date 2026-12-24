@@ -1,6 +1,6 @@
 //! Persist real notes and make requests through the Read-only RPC registry.
 use super::history_search_tests::{reader, send};
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use crate::rpc::dispatch;
 use harness_context::LedgerNoteEntry;

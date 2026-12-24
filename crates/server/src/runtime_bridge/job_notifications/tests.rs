@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 use harness_runtime::actor::SessionActorState;
 use harness_tools::{JobKind, JobRegistry, JobState};
 use harness_types::TokenUsage;
@@ -131,7 +131,7 @@ async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
     f.service
         .turn_send(
             &f.admin,
-            w11_review_tests::command(
+            test_support::command(
                 label,
                 json!({
                     "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":label}]

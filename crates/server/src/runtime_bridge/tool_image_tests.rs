@@ -1,4 +1,4 @@
-use super::w11_review_tests::Fixture;
+use super::test_support::Fixture;
 use super::*;
 use harness_providers::ImageResolver;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

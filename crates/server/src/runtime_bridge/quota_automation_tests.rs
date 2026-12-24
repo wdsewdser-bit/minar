@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, Fixture};
 
 pub(super) const PROVIDER: &str = "claude-fixture";
 pub(super) const MODEL: &str = "claude-haiku-5-5";

@@ -1,6 +1,6 @@
 //! What a lookup before a turn collects, and what the model gets to see of it.
 
-use super::w11_review_tests::Fixture;
+use super::test_support::Fixture;
 use super::*;
 
 mod agent;
@@ -547,4 +547,48 @@ async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
     assert!(!res.is_error, "{}", res.output);
     assert!(res.output.contains("ZeroDivisionError"));
     assert!(res.output.contains("src/app.py:210"));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("small.txt"), "small").unwrap();
+    std::fs::File::create(root.join("large.bin")).unwrap().set_len(256 * 1024 * 1024).unwrap();
+    let files = collect_prefetch_context(&f.service.store, &sid, &root, &[], true, vec![]).hot_files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "small.txt");
+    for (features, skip) in [(HarnessFeatures::vanilla_classic(), false), (HarnessFeatures::ultra_saver(), true)] {
+        let result = collect_prefetch_bounded(
+            &features,
+            skip,
+            f.service.store.clone(),
+            sid.clone(),
+            root.clone(),
+            Vec::new(),
+            false,
+            Vec::new(),
+            f.service.prefetch_slots.clone(),
+        )
+        .await;
+        assert!(result.hot_files.is_empty());
+        assert!(result.ledger_and_notes.is_empty());
+        assert!(result.recent_turns.is_empty());
+    }
+    let permit = f.service.prefetch_slots.clone().acquire_many_owned(2).await.unwrap();
+    let result = collect_prefetch_bounded(
+        &HarnessFeatures::ultra_saver(),
+        false,
+        f.service.store.clone(),
+        sid,
+        root,
+        Vec::new(),
+        false,
+        Vec::new(),
+        f.service.prefetch_slots.clone(),
+    )
+    .await;
+    assert!(result.hot_files.is_empty());
+    drop(permit);
 }

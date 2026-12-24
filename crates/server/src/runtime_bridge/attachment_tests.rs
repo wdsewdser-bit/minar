@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use harness_providers::ImageResolver;
 fn png() -> Vec<u8> {

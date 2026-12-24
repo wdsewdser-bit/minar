@@ -37,7 +37,7 @@ pub(super) fn load(store: &Store, sid: &str) -> Option<AutoSelection> {
 }
 #[cfg(test)]
 mod tests {
-    use super::super::w11_review_tests::{command, Fixture};
+    use super::super::test_support::{command, Fixture};
     use super::*;
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_and_repeated_selection_do_not_change_new_session_defaults() {

@@ -537,7 +537,7 @@ mod active_cache_tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn usage_get_reports_active_turn_fresh_cache_and_ignores_zero_provider_ttl() {
-        use super::super::w11_review_tests::{command, Fixture};
+        use super::super::test_support::{command, Fixture};
         let f = Fixture::new();
         let sid = f.create();
 
@@ -696,7 +696,7 @@ mod active_cache_tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn system_health_rpc_returns_real_disk_sqlite_and_hot_deploy_telemetry() {
-        use super::super::w11_review_tests::Fixture;
+        use super::super::test_support::Fixture;
         let f = Fixture::new();
         let mut hosts = Vec::new();
         let mut origins = Vec::new();

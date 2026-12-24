@@ -106,7 +106,7 @@ const READY: &str = "
 #[cfg(test)]
 #[harness_fixture_test::test]
 async fn persistent_quota_boundary_does_not_scan_event_history() {
-    let f = w11_review_tests::Fixture::new();
+    let f = test_support::Fixture::new();
     let plan = f
         .service
         .store

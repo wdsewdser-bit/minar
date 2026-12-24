@@ -112,7 +112,7 @@ impl Drop for ChildGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::Fixture;
+    use crate::runtime_bridge::test_support::Fixture;
 
     /// The guard is dropped while a panic unwinds, where a second panic would take the whole server down.
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

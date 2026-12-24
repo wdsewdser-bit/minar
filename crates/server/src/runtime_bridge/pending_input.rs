@@ -136,7 +136,7 @@ fn commit_withdrawal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use crate::runtime_bridge::test_support::{command, Fixture};
     use tokio::sync::Notify;
 
     async fn wait_for(mut ready: impl FnMut() -> bool) {

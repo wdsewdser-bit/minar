@@ -1,0 +1,376 @@
+//! AGY as the model of a subagent.
+
+use super::*;
+
+async fn assert_direct_agy_subagent_usage(
+    lines: Vec<String>,
+    succeeds: bool,
+    expected: (u64, u64, u64, u64),
+    partial: bool,
+    prefetch: bool,
+) -> String {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    f.service.registry.set_agy_bridge(Arc::new(AgyBridge::with_runner(
+        AgyBridgeConfig {
+            agy_bin: Some(f._dir.path().join("fake-agy")),
+            agents_dir: None,
+            brain_dir: None,
+            settings_path: None,
+            auto_register_mcp: false,
+            rate_limit_max_retries: 0,
+            ..Default::default()
+        },
+        mock.clone(),
+    )));
+    f.service.registry.register(ProviderEntry {
+        id: "agy".into(),
+        kind: "agy".into(),
+        base_url: "cli://fixture".into(),
+        models: vec!["gemini-4-hydrogen-low".into()],
+        has_key: true,
+        provider: None,
+    });
+    f.service.registry.set_test_availability("agy", true);
+    mock.push(lines, Duration::ZERO);
+    let sid = f.create();
+    let mut runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        f.service.resolve_workspace_path("isolated").unwrap(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(HarnessFeatures::default())),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+    let (result, meta) = runner
+        .execute_subagent_detailed(
+            CallId::new("agy-metering"),
+            json!({"model":"agy/gemini-4-hydrogen-low", "context":"fresh", "allow_write":false,
+               "brief":"Inspect fixture", "automatic":prefetch,
+               "trigger":if prefetch { "prefetch" } else { "manual" }}),
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(mock.call_count(), 1, "{}", result.output);
+    assert_eq!(!result.is_error, succeeds, "{}", result.output);
+    let events = f.events(&sid, if succeeds { "subagent.completed" } else { "subagent.failed" });
+    assert_eq!(events.len(), 1);
+    let usage = meta.usage.expect("AGY subagent usage");
+    assert_eq!(events[0]["usage"], json!(usage));
+    assert_eq!(events[0]["usage_request_key"], meta.request_key);
+    let (row, row_partial, purpose, cache_write) = f
+        .service
+        .store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT input_uncached, output_total, cache_read, reasoning_output_subset,
+                    coalesce(json_extract(native_json, '$.partial'), 0), purpose, cache_write_total
+               FROM usage WHERE request_key=?1",
+                [&meta.request_key],
+                |r| {
+                    Ok((
+                        (r.get::<_, u64>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?, r.get::<_, u64>(3)?),
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<u64>>(6)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.reasoning_tokens.unwrap()),
+        row
+    );
+    assert_eq!(row, expected);
+    assert_eq!(events[0]["usage_partial"], partial);
+    assert_eq!(row_partial, partial);
+    assert_eq!(purpose, if prefetch { "prefetch" } else { "subagent" });
+    assert!(!usage.cache_write_known);
+    assert_eq!(usage.cache_write_tokens, 0);
+    assert_eq!(cache_write, None);
+    result.output
+}
+
+/// Starts an AGY child that never answers, stops it while one of its tools is still writing, and returns the parent's result.
+///
+/// An automatic child has a fixed deadline; any other child is cancelled here, because its deadline does not run while a tool does.
+async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    mock.push(vec![agy_init_line("interrupted-child")], Duration::from_secs(60));
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let input = json!({
+        "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "allow_write": !automatic, "brief": "Change the fixture",
+        "automatic": automatic, "trigger": if automatic { "prefetch" } else { "manual" }, "timeout_ms": 1_000,
+    });
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let child =
+        tokio::spawn(
+            async move { runner.execute_subagent_detailed(CallId::new("agy-interrupted"), input, cancel).await.0 },
+        );
+    let child_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let started = f.events(&sid, "subagent.started");
+            if let Some(id) = started.first().and_then(|event| event["child_id"].as_str()) {
+                if mock.call_count() == 1 {
+                    break id.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child starts");
+    let mcp = f.service.registry.agy_mcp();
+    let writing = mcp.tool_activity(&child_id).start();
+    if !automatic {
+        stop.cancel();
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while mock.killed_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child process is stopped");
+    let mut written = ToolExecResult::ok_readonly("wrote fixture.txt");
+    written.applied_file_changes = 1;
+    mcp.record_completed_for_test(&child_id, CallId::new("late-write"), "write".into(), written);
+    drop(writing);
+    tokio::time::timeout(Duration::from_secs(30), child).await.expect("the parent gets a result").unwrap()
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_agy_child_reports_the_files_it_changed() {
+    let result = interrupted_agy_child(false).await;
+    assert!(result.is_error, "{}", result.output);
+    assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_agy_child_reports_a_write_that_ended_after_the_deadline() {
+    let result = interrupted_agy_child(true).await;
+    assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+    assert!(result.output.contains("wrote fixture.txt"), "{}", result.output);
+}
+
+/// The CLI reads input only when a turn starts: the notice ends the turn between two tool calls and opens the next one.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_turn() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    let bridge = install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    // The account of the mock has used 10 %.
+    f.service
+        .store
+        .write_with(|tx, _| {
+            tx.execute(
+                "INSERT INTO meta(key,value_json) VALUES ('quota_automation_settings','{\"threshold_percent\":5}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    bridge.query_usage().await.unwrap();
+    let step = json!({"event":"step_update", "step_update":{
+        "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":"half done",
+        "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}
+    }});
+    mock.push(vec![agy_init_line("noticed"), step.to_string()], Duration::from_secs(60));
+    mock.push(vec![agy_init_line("noticed"), agy_result_line("noticed", "wrapped up")], Duration::ZERO);
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let input = json!({"name": "scan", "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "task": "Check it"});
+    let child = tokio::spawn(async move {
+        runner.execute_subagent_detailed(CallId::new("agy-noticed"), input, CancellationToken::new()).await
+    });
+    let child_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let started = f.events(&sid, "subagent.started");
+            if let Some(id) = started.first().and_then(|event| event["child_id"].as_str()) {
+                if !f.events(id, "message.part").is_empty() {
+                    break id.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child answers");
+    let tool = f.service.registry.agy_mcp().tool_activity(&child_id).start();
+    f.service.quota_tick(auth::now_ms()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((mock.call_count(), mock.killed_count()), (1, 0), "a running tool is not cut off");
+    drop(tool);
+    let (result, meta) = tokio::time::timeout(Duration::from_secs(30), child).await.expect("the child ends").unwrap();
+    assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
+    assert_eq!(mock.call_count(), 2);
+    assert!(mock.last_argv().contains("--conversation noticed"), "{}", mock.last_argv());
+    let prompt = mock.stdin.lock().unwrap()[1].clone();
+    assert!(prompt.contains("【Harness 额度自动通知】5 小时额度已用 10.0%"), "{prompt}");
+    let usage = meta.usage.expect("usage of both turns");
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (18, 6, 2));
+    for stream in [&sid, &child_id] {
+        let warnings = f.events(stream, "provider.warning");
+        let states: Vec<_> =
+            warnings.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect();
+        assert_eq!(states, ["told"], "{warnings:?}");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_agy_child_answer_is_stored_in_order_with_few_commits() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let words: Vec<String> = (0..400).map(|n| format!("w{n} ")).collect();
+    let mut lines = vec![agy_init_line("long-answer")];
+    lines.extend(words.iter().map(|word| {
+        json!({"event":"step_update", "step_update":{
+            "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":word
+        }})
+        .to_string()
+    }));
+    lines.push(json!({"event":"result", "result":{"status":"SUCCESS"}}).to_string());
+    mock.push(lines, Duration::ZERO);
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let before = f.service.store.write_generation();
+    let input = json!({"model": "agy/gemini-4-hydrogen-low", "context": "fresh", "brief": "Write a long answer"});
+    let (result, _) = runner.execute_subagent_detailed(CallId::new("agy-long"), input, CancellationToken::new()).await;
+    let commits = f.service.store.write_generation() - before;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains(words.concat().trim()), "{}", result.output);
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    let stored: String =
+        f.events(&child, "message.part").iter().map(|part| part["text"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(stored, words.concat());
+    assert!(commits < 100, "{commits} commits for 400 fragments");
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_long_answer_keeps_both_ends_and_an_archive_handle() {
+    let mut lines = agy_metering_steps();
+    lines.push(
+        json!({"event":"step_update", "step_update":{
+            "step_type":"agent_response", "state":"DONE", "step_index":2,
+            "text_delta":format!("HEAD{}TAIL", "验".repeat(9_000))
+        }})
+        .to_string(),
+    );
+    lines.push(
+        json!({"event":"result", "result":{"status":"SUCCESS", "usage":{
+            "input_tokens":16, "output_tokens":10, "cache_read_tokens":8, "thinking_tokens":3
+        }}})
+        .to_string(),
+    );
+    let output = assert_direct_agy_subagent_usage(lines, true, (16, 10, 8, 3), false, false).await;
+    assert!(output.contains("HEAD") && output.contains("TAIL"));
+    assert!(output.contains("output_truncated: true") && output.contains("h.evidence_slice"));
+    assert!(output.len() < 24_000);
+}
+
+fn agy_metering_steps() -> Vec<String> {
+    let mut lines = vec![agy_init_line("conv-metering")];
+    for (idx, (input, output, cache_read, thinking)) in [(7, 3, 2, 1), (11, 5, 9, 4)].into_iter().enumerate() {
+        lines.push(
+            json!({"event":"step_update", "step_update":{
+                "step_type":"agent_response", "state":"DONE", "step_index":idx, "text_delta":"finding ",
+                "usage":{"input_tokens":input, "output_tokens":output,
+                         "cache_read_tokens":cache_read, "thinking_tokens":thinking}
+            }})
+            .to_string(),
+        );
+    }
+    lines
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_prefers_whole_terminal_summary() {
+    let mut lines = agy_metering_steps();
+    // Deliberately smaller in some fields: the summary must replace, not merge or take maxima.
+    lines.push(
+        json!({"event":"result", "result":{"status":"SUCCESS", "usage":{
+            "input_tokens":16, "output_tokens":10, "cache_read_tokens":8, "thinking_tokens":3
+        }}})
+        .to_string(),
+    );
+    assert_direct_agy_subagent_usage(lines, true, (16, 10, 8, 3), false, true).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_keeps_step_subtotal_without_result() {
+    assert_direct_agy_subagent_usage(agy_metering_steps(), false, (18, 8, 11, 5), true, false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_keeps_step_subtotal_on_zero_error_summary() {
+    let mut lines = agy_metering_steps();
+    lines.push(
+        json!({"event":"result", "result":{"status":"ERROR", "error":"fixture error", "usage":{
+            "input_tokens":0, "output_tokens":0, "cache_read_tokens":0, "thinking_tokens":0
+        }}})
+        .to_string(),
+    );
+    assert_direct_agy_subagent_usage(lines, false, (18, 8, 11, 5), true, false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_uses_nonzero_error_summary() {
+    let mut lines = agy_metering_steps();
+    lines.push(
+        json!({"event":"result", "result":{"status":"ERROR", "error":"fixture error", "usage":{
+            "input_tokens":0, "output_tokens":0, "cache_read_tokens":17, "thinking_tokens":0
+        }}})
+        .to_string(),
+    );
+    assert_direct_agy_subagent_usage(lines, false, (0, 0, 17, 0), false, false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_uses_rate_limit_summary_without_retry() {
+    let mut lines = agy_metering_steps();
+    lines.push(
+        json!({"event":"result", "result":{"status":"ERROR", "error":"RESOURCE_EXHAUSTED", "usage":{
+            "input_tokens":1, "output_tokens":2, "cache_read_tokens":3, "thinking_tokens":4
+        }}})
+        .to_string(),
+    );
+    assert_direct_agy_subagent_usage(lines, false, (1, 2, 3, 4), false, false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_replays_lean_fixture() {
+    let fixture = include_str!("../../../../../bridge/agy/fixtures/sanitized/01-lean.jsonl");
+    assert_direct_agy_subagent_usage(
+        fixture.lines().map(str::to_owned).collect(),
+        true,
+        (415, 43, 0, 37),
+        false,
+        false,
+    )
+    .await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_replays_write_fixture() {
+    let fixture = include_str!("../../../../../bridge/agy/fixtures/w14c/p2-write-default.jsonl");
+    assert_direct_agy_subagent_usage(
+        fixture.lines().map(str::to_owned).collect(),
+        true,
+        (12244, 264, 7805, 135),
+        false,
+        false,
+    )
+    .await;
+}
