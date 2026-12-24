@@ -4,7 +4,7 @@ import { renderToString } from "solid-js/web";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { ssrServer } from "./viteServer.ts";
 
-const { load } = await ssrServer();
+const { load, setFoldOpen } = await ssrServer();
 const { Thinking } = await load("/src/Thinking.tsx");
 test("real Thinking component renders public summaries safely; live and finalized both collapse to one line", () => {
   // 改版后思考默认折叠成一行，流式时摘要显示“进行中”和最新一行 / Thinking collapses by default; live shows progress in the summary.
@@ -53,8 +53,9 @@ test("count and backend survive real message-finalized event reduction", () => {
   assert.equal(state.sessions.s.messages[0].backend, "claude-bridge");
 });
 test("expanded Thinking renders each glued summary title as its own bold heading", () => {
+  setFoldOpen("think:titles", true);
   const html = renderToString(() =>
-    Thinking({ reasoning: "**正在检查工作区****我先检查工作区****Removing key**" }),
+    Thinking({ foldId: "think:titles", reasoning: "**正在检查工作区****我先检查工作区****Removing key**" }),
   ).replace(/<!--.*?-->/g, "");
   assert(!html.includes("**"), "raw bold markers must not reach the page");
   assert.deepEqual(

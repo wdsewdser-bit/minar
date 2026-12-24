@@ -6,13 +6,14 @@ import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
 import { type ReplayFixture, replaySession } from "./replay/replay.ts";
 import { ssrServer } from "./viteServer.ts";
 
-const { load } = await ssrServer();
+const { load, openTools } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
 const { ToolCard } = await load("/src/ToolActivity.tsx");
 
 test("MCP card renders the text of tool.state display and legacy output", () => {
   const name = "mcp__anode_seat_status";
   const raw = JSON.stringify({ content: [{ type: "text", text: '{"ready":true}' }] });
+  openTools([{ data: { call_id: "mcp-fixture" } }]);
   for (const display of [{ kind: "json", summary: "{", body: raw }, undefined]) {
     const html = renderToString(() =>
       ToolCard({
@@ -51,8 +52,11 @@ const get = (name: string) => {
   assert.ok(entry, "Missing " + name);
   return entry;
 };
-const render = (name: string) =>
-  renderToString(() => ReplayTimeline({ session: get(name).session })).replace(/<!--[\s\S]*?-->/g, "");
+const render = (name: string) => {
+  const { session } = get(name);
+  openTools(session.events);
+  return renderToString(() => ReplayTimeline({ session })).replace(/<!--[\s\S]*?-->/g, "");
+};
 const cards = (html: string, cls: string) =>
   [...html.matchAll(/<details\b[^>]*class="([^"]*)"[^>]*>[\s\S]*?<\/details>/g)]
     .filter((match) => match[1].split(/\s+/).includes(cls))
@@ -207,6 +211,7 @@ test("read-rpc: legacy tool.state without display falls back cleanly to toolOutp
     if (e.type === "tool.state") delete e.data.display;
   }
   const legacySession = replaySession(cloned);
+  openTools(legacySession.events);
   const html = renderToString(() => ReplayTimeline({ session: legacySession })).replace(/<!--[\s\S]*?-->/g, "");
   const read = cards(html, "tool-card").find((card) => /<span class="k" title="read">读取<\/span>/.test(card));
   assert.ok(read);

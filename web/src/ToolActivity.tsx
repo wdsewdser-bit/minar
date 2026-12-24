@@ -1,5 +1,4 @@
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, Show, useContext } from "solid-js";
-import { isServer } from "solid-js/web";
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs, chatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Markdown } from "./Markdown.tsx";
@@ -581,7 +580,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
             <ChatImageThumbs name={chatName} images={tool().images} />
           </Show>
         </summary>
-        <Show when={isServer || toggled() || isFoldOpen(foldId())}>
+        <Show when={toggled() || isFoldOpen(foldId())}>
           <Show
             when={isPrefetch()}
             fallback={

@@ -32,7 +32,17 @@ export async function moduleServer(config: InlineConfig) {
 }
 
 /** Loads components for `renderToString`: the HTML of one state, without events or later updates. */
-export const ssrServer = () => moduleServer({ plugins: [solid({ ssr: true })] });
+export async function ssrServer() {
+  const { load } = await moduleServer({ plugins: [solid({ ssr: true })] });
+  const { setFoldOpen } = await load("/src/uiCore.ts");
+  /** Opens the tool cards and groups of these events, as clicks do: a closed fold holds no body. */
+  const openTools = (events: { data: Record<string, any> }[]) => {
+    for (const { data } of events)
+      for (const id of [data.call_id, data.input_id && `prefetch-${data.input_id}`])
+        if (id) for (const kind of ["tool", "group"]) setFoldOpen(`${kind}:${id}`, true);
+  };
+  return { load, setFoldOpen: setFoldOpen as (id: string, open: boolean) => void, openTools };
+}
 
 /** Solid's browser build, so signals, memos and effects run as they do on the page. */
 export const reactiveServer = (plugins: InlineConfig["plugins"] = [solid({ ssr: false })]) =>

@@ -15,12 +15,13 @@ import { turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 import { ssrServer } from "./viteServer.ts";
 
-const { load } = await ssrServer();
+const { load, openTools } = await ssrServer();
 const { ChildSessionOpener, ToolActivity, ToolCard, toolActivity, cleanRationale } =
   await load("/src/ToolActivity.tsx");
 
 test("tool summary separates the state and cleans the rationale without changing the body text", () => {
   assert.equal(cleanRationale("  操作说明 : 检查目录\n保留下一行"), "检查目录");
+  openTools([{ data: { call_id: "clean-rationale" } }]);
   const html = renderToString(() =>
     createComponent(ToolCard, {
       tool: {
@@ -166,6 +167,7 @@ test("running subagent card with child_session exposes clickable button while ru
       },
     },
   ];
+  openTools(events);
   const html = renderToString(() =>
     createComponent(ChildSessionOpener.Provider, {
       value: () => {},

@@ -19,7 +19,7 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
     data,
   }) as unknown as DurableEvent;
 
-const { load } = await ssrServer();
+const { load, openTools } = await ssrServer();
 
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
 
@@ -113,6 +113,7 @@ test("renders report outside group as progress text (not tool card), and old ses
     }),
     ev(7, "message.part", { message_id: "m1", kind: "text", text: "已修复。" }),
   ];
+  openTools(eventsWithReport);
   const html = renderToString(() => ReplayTimeline({ session: makeSession(eventsWithReport) }));
   assert.match(html, /class="fold act flow-group"/);
   assert.match(html, /2 步/);
@@ -140,8 +141,8 @@ test("failed tools mark group header and interactive tools stay visible outside 
     ev(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
     ev(2, "run.started", { input_ids: ["i1"] }),
     ev(3, "message.part", { message_id: "m1", kind: "text", text: "开始执行。" }),
-    ev(4, "tool.state", { call_id: "c1", name: "bash", state: "failed", rationale: "运行构建失败", error: "exit 1" }),
-    ev(5, "tool.state", { call_id: "c2", name: "edit", state: "pending", rationale: "等待用户确认修改" }),
+    ev(4, "tool.state", { call_id: "f1", name: "bash", state: "failed", rationale: "运行构建失败", error: "exit 1" }),
+    ev(5, "tool.state", { call_id: "f2", name: "edit", state: "pending", rationale: "等待用户确认修改" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: makeSession(events) }));
   assert.match(html, /class="fold act flow-group is-failed"/);

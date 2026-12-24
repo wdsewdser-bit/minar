@@ -13,7 +13,6 @@ import {
   Show,
   Switch,
 } from "solid-js";
-import { isServer } from "solid-js/web";
 import { MessageAttachments } from "./AttachmentPicker.tsx";
 import { copyText } from "./clipboard.ts";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
@@ -182,7 +181,7 @@ export function revealMessage(root: ParentNode, messageId: string): HTMLElement 
  * so history jumps still land) when far away. Tail and running turns stay mounted; SSR renders everything.
  */
 function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinned: boolean; children: JSX.Element }) {
-  if (isServer || typeof IntersectionObserver === "undefined") return <div class="msg-slot">{props.children}</div>;
+  if (typeof IntersectionObserver === "undefined") return <div class="msg-slot">{props.children}</div>;
   const [mounted, setMounted] = createSignal(props.initial || props.pinned);
   // Keep the last intersection independent of pinning: unpinning produces no new IO event.
   let near = props.initial;
@@ -1074,7 +1073,6 @@ function ToolGroup(props: {
   // 展开后的步骤在固定高度的内部区域里滚动：停在底部时跟随新步骤，往上翻时保持位置
   // Open steps scroll inside a bounded viewport: follow new steps when pinned to the bottom, hold still otherwise.
   const bindBody = (el: HTMLDivElement) => {
-    if (isServer) return;
     const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
     const restore = () => {
       el.scrollTop = flowGroupScroll.get(foldId()) ?? el.scrollHeight;
@@ -1179,7 +1177,7 @@ function ToolGroup(props: {
             <span class="t tl-total">{formatDurationMs(Math.round(timeline().totalMs))}</span>
           </Show>
         </summary>
-        <Show when={isServer || toggled() || open()}>
+        <Show when={toggled() || open()}>
           <div class="flow-group-body" ref={bindBody}>
             <For each={props.items}>
               {(item, idx) => (
@@ -1724,7 +1722,7 @@ function MessageItem(props: {
                 .find((l) => l.trim()) ?? ""}
             </span>
           </summary>
-          <pre class="fold-body">{isServer || toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
+          <pre class="fold-body">{toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
         </details>
       </Show>
       <Show

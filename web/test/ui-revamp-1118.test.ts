@@ -70,7 +70,7 @@ import { quotaWindowLabel } from "../src/usageCore.ts";
 
 const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
 
-const { load } = await ssrServer();
+const { load, openTools } = await ssrServer();
 const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
 const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
 const { Thinking } = await load("/src/Thinking.tsx");
@@ -144,6 +144,7 @@ test("prefetch phases and the authoritative outcome merge into one card without 
     ev(3, "prefetch.timing", { input_id: "i1", action: "pass", decision_api_ms: 40 }),
   ];
   assert.equal(toolActivity(events).length, 1);
+  openTools(events);
   const html = renderToString(() => ToolActivity({ events }));
   const text = visible(html);
   assert.match(text, /预取 未注入预取证据 · 决策 40ms/);
@@ -151,6 +152,7 @@ test("prefetch phases and the authoritative outcome merge into one card without 
   assert.match(text, /主模型不比子代理贵/);
   assert(!html.includes("main_not_dearer"));
   assert(!/本地定位 · 完成/.test(text));
+  openTools([{ data: { input_id: "i9" } }]);
   const injected = renderToString(() =>
     ToolActivity({
       events: [
@@ -181,6 +183,7 @@ test("prefetch completion independently describes exact misses, ranked hits and 
       ],
     }),
   ];
+  openTools([...events, { data: { input_id: "i2" } }]);
   const text = visible(renderToString(() => ToolActivity({ events })));
   assert.match(text, /精确定位 未命中 排名定位 命中 2 段 子代理 因成本跳过（main_not_dearer）/);
   assert.match(text, /结论 已注入 2 段代码/);
