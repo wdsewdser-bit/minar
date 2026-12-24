@@ -423,10 +423,9 @@ export function App() {
     pairError,
     setPairError,
     pairBusy,
-    restoreCookie,
-    restoreLogin,
-    retryRestore,
-    refreshAuth,
+    readLogin,
+    refreshLogin,
+    retryLogin,
     pairWith,
     handlePair,
     createPair,
@@ -555,7 +554,7 @@ export function App() {
       await features;
       if (connection !== client.initResult) return;
       bootstrapped = true;
-      await safeRpc(() => usage.fetchUsageOnce(connection));
+      await safeRpc(() => usage.readUsage());
     } catch (err) {
       if (client.isConnected) bootstrap.setTimelineFailed(true);
       dispatch({ type: "notice.push", message: `连接失败：${errorText(err)}` });
@@ -883,12 +882,12 @@ export function App() {
 
     const fragments = watchLoginFragments(window, pairWith, async () => {
       setPairError("链接已失效：配对链接已过期或已被使用");
-      return restoreCookie();
+      return readLogin();
     });
-    const authTimer = visibleTimer(() => void refreshAuth(), 12 * 60 * 60 * 1000);
+    const authTimer = visibleTimer(() => void refreshLogin(), 12 * 60 * 60 * 1000);
     const wake = () => {
       client.wake();
-      retryRestore();
+      retryLogin();
     };
     const visible = () => {
       if (document.visibilityState === "visible" || !document.hidden) {
@@ -915,7 +914,7 @@ export function App() {
       setUnreadCount(0);
     });
 
-    if (!(await fragments.initial)) void restoreLogin();
+    if (!(await fragments.initial)) void refreshLogin();
   });
 
   let lastPending = 0;
@@ -1273,11 +1272,6 @@ export function App() {
     feedback: setActionFeedback,
     onRun: () => void refreshSessionDirectory(false),
   });
-
-  const reloadUsage = async () => {
-    const session_id = state().activeSessionId;
-    if (session_id) usage.applyUsage(await client.call("usage.get", { session_id }));
-  };
 
   const recheckProvider = async (id: string) => {
     await client.call("provider.check", { provider_id: id });
@@ -1956,12 +1950,12 @@ export function App() {
                       setProviderContextWindow={async (provider_id, context_window) => {
                         await client.call("provider.set_context_window", { provider_id, context_window });
                         await bootstrap.refreshProviders();
-                        await reloadUsage();
+                        await usage.readUsage();
                       }}
                       setModelContextWindow={async (provider_id, model_id, context_window) => {
                         await client.call("model.set_enabled", { provider_id, model_id, override: { context_window } });
                         await bootstrap.refreshProviders();
-                        await reloadUsage();
+                        await usage.readUsage();
                       }}
                       setModelMaxOutput={async (provider_id, model_id, max_output_tokens) => {
                         await client.call("model.set_enabled", {
@@ -1981,7 +1975,7 @@ export function App() {
                       onSaveGlobalContextWindow={async (tokens) => {
                         await client.mutate("features.set", { scope: "machine", global_context_window: tokens });
                         bootstrap.setGlobalContextWindow(tokens ?? 256_000);
-                        void safeRpc(reloadUsage);
+                        void safeRpc(() => usage.readUsage());
                       }}
                       deleteProvider={async (providerId, force) => {
                         const r = await client.call("provider.delete", { provider_id: providerId, force });

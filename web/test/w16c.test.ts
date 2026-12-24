@@ -91,7 +91,7 @@ test("unpaired and offline UI gates actions and prominently exposes pairing and 
   assert.ok(app.includes("连接到 Minar"));
   assert.ok(app.includes("watchLoginFragments(window, pairWith, async () =>"));
   assert.ok(app.includes('setPairError("链接已失效'));
-  assert.ok(app.includes("return restoreCookie()"));
+  assert.ok(app.includes("return readLogin()"));
   assert.ok(!app.includes("if (!authSession()) return;"));
   assert.ok(devices.includes('if (!info?.phone_entry_ready || !info.pair_url) return ""'));
   assert.match(devices, /手机入口未就绪：未开启 LAN/);

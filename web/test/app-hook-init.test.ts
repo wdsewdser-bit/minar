@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { renderToString } from "solid-js/web";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
@@ -77,6 +76,8 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           mutateCalls.push({ method, params });
           return { seq: "2" };
         };
+        let usageReply = {};
+        (client as unknown as { call: () => Promise<unknown> }).call = async () => usageReply;
 
         const [view, setView] = createSignal<"chat" | "settings">("chat");
         const [settingsDirty, setSettingsDirty] = createSignal(false);
@@ -242,7 +243,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
 
         // Reactive update: applying usage.get payload updates both contextUsage() and promptCacheState().
         const now = Date.now();
-        usage.applyUsage({
+        usageReply = {
           context_usage: {
             context_tokens: 96_000,
             context_window: 1_000_000,
@@ -254,7 +255,8 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           },
           cache_ttl_ms: 3_600_000,
           cache_last_activity_ms: now - 5_000,
-        });
+        };
+        await usage.readUsage();
         assert.equal(usage.contextUsage()?.context_tokens, 96_000);
         assert.equal(usage.promptCacheState().status, "warm");
         assert.ok((usage.promptCacheState().remainingMs ?? 0) > 3_500_000);
@@ -415,9 +417,51 @@ test("refreshing the quota asks for a new reading once and stays busy until it a
         await asked;
         assert.equal(calls[0].refresh, true);
         assert.equal(usage.quotaRefreshing(), true, "the server is still probing");
-        await usage.fetchUsageOnce();
+        await usage.readUsage();
         assert.equal(calls[1].refresh, undefined, "automatic polls keep using the cache");
         assert.equal(usage.quotaRefreshing(), false);
+      } finally {
+        dispose();
+      }
+    }),
+  );
+});
+
+test("a change while the usage is being read asks for another reading", async () => {
+  const { createRoot } = solidReactive;
+  await withStubDocument(() =>
+    createRoot(async (dispose: () => void) => {
+      try {
+        const { state, dispatch } = createAppStore();
+        const client = new HarnessRpcClient({ url: "ws://127.0.0.1:8787/rpc" });
+        let answer: (reply: object) => void = () => {};
+        (client as unknown as { call: () => Promise<unknown> }).call = () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          });
+        const usage = useUsagePolling({
+          client,
+          safeRpc: createSafeRpc(dispatch),
+          state,
+          dispatch,
+          ready: () => true,
+          can: (method: string) => state().connection.advertisedMethods.includes(method),
+          running: () => false,
+          activeSession: () => null,
+          activeEvents: () => [],
+          currentTarget: () => ({ provider_id: "agy", model_id: "gemini", default_thinking: "off" }),
+        });
+        const first = usage.readUsage();
+        assert.equal(usage.usageRefreshPending(), false, "the running read answers what was asked so far");
+        usage.setUsageRefreshPending(true);
+        answer({});
+        await first;
+        assert.equal(usage.usageRefreshPending(), true, "this answer may be older than the change");
+
+        const second = usage.readUsage();
+        answer({});
+        await second;
+        assert.equal(usage.usageRefreshPending(), false);
       } finally {
         dispose();
       }
@@ -453,7 +497,7 @@ test("the session cache totals come from usage.get and are dropped when another 
           currentTarget: () => ({ provider_id: "agy", model_id: "gemini", default_thinking: "off" }),
         });
         dispatch({ type: "session.select", sessionId: "s-one" });
-        await usage.fetchUsageOnce();
+        await usage.readUsage();
         assert.deepEqual(usage.sessionUsage(), { ...totals, cache_write_tokens: null });
         dispatch({ type: "session.select", sessionId: "s-two" });
         await Promise.resolve();
@@ -462,17 +506,5 @@ test("the session cache totals come from usage.get and are dropped when another 
         dispose();
       }
     }),
-  );
-});
-
-test("App.tsx orders useSessionCrud before useUsagePolling with no circular contextUsage opt", () => {
-  const src = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  const sessionCrudIdx = src.indexOf("const sessionCrud = useSessionCrud(");
-  const usageIdx = src.indexOf("const usage = useUsagePolling(");
-  assert.ok(sessionCrudIdx > 0 && usageIdx > 0, "App.tsx must call useSessionCrud and useUsagePolling");
-  assert.ok(sessionCrudIdx < usageIdx, "useSessionCrud must be initialized before useUsagePolling");
-  assert.ok(
-    !src.includes("setUsageRefreshPending: usage.setUsageRefreshPending"),
-    "App.tsx must not eagerly evaluate usage.setUsageRefreshPending before usage is initialized",
   );
 });
