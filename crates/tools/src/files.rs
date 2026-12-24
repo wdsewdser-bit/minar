@@ -15,7 +15,6 @@ use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use similar::TextDiff;
 
 use crate::journal::ChangeOperation;
 use crate::{CancelToken, ToolsError};
@@ -1539,7 +1538,7 @@ pub(crate) fn prepare_write_bytes(
 
 /// 使用 similar crate 在内存中生成统一 Diff / Generate in-memory unified diff with similar crate.
 pub fn build_unified_diff(path_display: &str, before: &str, after: &str) -> String {
-    TextDiff::from_lines(before, after)
+    crate::text_codec::diff_lines(before, after)
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{path_display}"), &format!("b/{path_display}"))
@@ -2820,6 +2819,17 @@ mod tests {
             1,
             "only the 1 matching file should be BLAKE3-hashed; 0-match files must be skipped"
         );
+    }
+
+    #[test]
+    fn the_diff_of_a_complete_rewrite_takes_bounded_time_and_keeps_every_line() {
+        let text = |tag: &str| (0..20_000).map(|i| format!("{tag} {i}\n")).collect::<String>();
+        let started = std::time::Instant::now();
+        let diff = build_unified_diff("lock.json", &text("old"), &text("new"));
+        // The exact diff takes half a minute in a release build, several times that in a debug build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+        assert_eq!(diff.lines().filter(|line| line.starts_with("-old ")).count(), 20_000);
+        assert_eq!(diff.lines().filter(|line| line.starts_with("+new ")).count(), 20_000);
     }
 
     #[test]
