@@ -164,8 +164,6 @@ pub fn cleanup_duplicate_user_messages(conn: &mut Connection, root: &Path) -> Re
     let mut removed = 0;
     for Repair { duplicate, canonical, session } in needed {
         tx.execute("INSERT INTO message_alias VALUES (?1,?2,?3)", (&duplicate, &canonical, &session))?;
-        tx.execute("DELETE FROM checkpoint_message WHERE message_id=?1 AND checkpoint_id IN (SELECT checkpoint_id FROM checkpoint_message WHERE message_id=?2)", (&duplicate,&canonical))?;
-        tx.execute("UPDATE checkpoint_message SET message_id=?2 WHERE message_id=?1", (&duplicate, &canonical))?;
         // Keep all event IDs, sequence numbers and immutable blobs. Replays use aliases.
         tx.execute("UPDATE event SET payload_json=json_set(payload_json,'$.message_id',?2) WHERE stream_id=?3 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?1", (&duplicate,&canonical,&session))?;
         removed += tx.execute("DELETE FROM message WHERE id=?1", [&duplicate])?;
