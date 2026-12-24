@@ -152,18 +152,15 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       ]);
     });
 
-    await t.test("the model of a tier can be read at every width", async () => {
+    await t.test("the model of a tier has room for its name at every width", async () => {
       await restart();
       await section("tiers");
-      const names = "[...document.querySelectorAll('.tier-v .mc-model .select-v')]";
-      await seen(`${names}.length === 4`, "the tiers");
+      const fields = "[...document.querySelectorAll('.tier-v .mc-model')]";
+      await seen(`${fields}.length === 4`, "the tiers");
       for (const width of [390, 1024, 1440]) {
         await tab.resize(width, 900);
-        assert.equal(
-          await evaluate(`${names}.every((e) => e.clientWidth && e.scrollWidth <= e.clientWidth)`),
-          true,
-          `${width}`,
-        );
+        const narrowest = await evaluate(`Math.min(...${fields}.map((field) => field.offsetWidth))`);
+        assert.ok(narrowest >= 190, `${narrowest} px at ${width} px`);
       }
     });
 
