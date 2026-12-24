@@ -642,29 +642,26 @@ impl NotificationWorker {
 
 /// A persisted native job has no process owner after service restart.
 pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Result<()> {
-    let interrupted_ids: Vec<String> = store.write_with(|tx, _| {
+    store.write_with(|tx, _| {
         let jobs = {
             let mut query = tx.prepare("SELECT j.id,j.session_id,j.parent_run_id,j.kind,json_extract(j.spec_json,'$.command') FROM job j JOIN session s ON s.id=j.session_id WHERE j.state IN ('queued','running') AND json_extract(j.spec_json,'$.bridge_background')=1 AND s.state<>'deleted'")?;
             let rows = query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?;
             rows.collect::<std::result::Result<Vec<_>,_>>()?
         };
         let now = auth::now_ms();
-        let mut ids = Vec::with_capacity(jobs.len());
         for (id, sid, run, kind, command) in &jobs {
             let payload = json!({"version":1,"job_id":id,"job_kind":kind,"status":"interrupted","command":command,
                 "origin_run_id":run,"attribution":"pending","summary":"The service restarted while the background job was running. No final output is available."});
             tx.execute("UPDATE job SET state='uncertain',result_json=?2,updated_at_ms=?3 WHERE id=?1", (id,payload.to_string(),now))?;
             harness_store::enqueue_job_notification_in_tx(tx,&format!("notif-job-{id}"),sid,"job.bridge",&payload.to_string(),now)?;
-            ids.push(id.clone());
         }
-        Ok(ids)
+        Ok(())
     })?;
     // A crash after the row and notification commit may have skipped the UI event.
     // Reconcile from the durable outcome; this never starts or reattaches a process.
     // Use a watermark + per-session indexed scan instead of N correlated NOT EXISTS subqueries
     // so large databases never scan all historical job.changed events on every startup.
     const RECONCILE_WATERMARK_KEY: &str = "bridge_job_reconciled_at_ms";
-    let interrupted_set: std::collections::HashSet<String> = interrupted_ids.into_iter().collect();
     let (missing, max_seen_ms) = store.read_with(move |conn| {
         let watermark: i64 = conn
             .query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [RECONCILE_WATERMARK_KEY], |r| {
@@ -718,7 +715,7 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
                 let status =
                     serde_json::from_str::<Value>(&item.4).ok().and_then(|v| v["status"].as_str().map(str::to_owned));
                 let already_present = status.as_ref().is_some_and(|st| present.contains(&(item.0.clone(), st.clone())));
-                if !already_present || interrupted_set.contains(&item.0) && !already_present {
+                if !already_present {
                     missing.push(item.clone());
                 }
             }

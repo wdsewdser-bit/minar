@@ -360,6 +360,7 @@ impl PermissionManager {
         }
     }
 
+    #[cfg(test)]
     pub fn request_permission(
         &self,
         session_id: &str,
@@ -633,10 +634,12 @@ impl PermissionManager {
         self.reject_unresolved(id, "cancelled")
     }
 
+    #[cfg(test)]
     pub fn reply(&self, device: &Device, permission_id: &str, decision: PermissionDecisionKind) -> Result<Value> {
         self.reply_scoped(device, permission_id, decision, None)
     }
 
+    #[cfg(test)]
     pub fn reply_scoped(
         &self,
         device: &Device,

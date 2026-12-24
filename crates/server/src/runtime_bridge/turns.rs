@@ -141,19 +141,6 @@ impl RuntimeService {
         }
     }
 
-    /// Take update_gate only when no drain is active; waits outside the lock and re-checks after.
-    #[allow(dead_code)]
-    pub(crate) async fn lock_gate_undrained(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        loop {
-            self.wait_hot_drain().await?;
-            let guard = self.update_gate.clone().lock_owned().await;
-            if !self.hot_drain.load(Ordering::Acquire) {
-                return Ok(guard);
-            }
-            drop(guard);
-        }
-    }
-
     pub async fn turn_send(&self, device: &Device, params: Value) -> Result<Value> {
         self.wait_hot_drain().await?;
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;

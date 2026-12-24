@@ -68,31 +68,6 @@ impl ProviderRegistry {
             .unwrap_or(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn set_global_default_max_output_tokens(&self, tokens: Option<u64>) -> Result<u64> {
-        let store = self.store().ok_or_else(Error::internal)?;
-        match tokens {
-            Some(n) => {
-                let valid = validate_output_tokens(n)?;
-                store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT INTO meta(key,value_json) VALUES('default_max_output_tokens',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        [valid.to_string()],
-                    )?;
-                    Ok(())
-                })?;
-                Ok(valid)
-            }
-            None => {
-                store.write_with(|tx, _| {
-                    tx.execute("DELETE FROM meta WHERE key='default_max_output_tokens'", [])?;
-                    Ok(())
-                })?;
-                Ok(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
-            }
-        }
-    }
-
     /// 用户给某模型单独设置的输出上限（meta 优先于配置文件）/ Per-model output cap set by the user (meta beats config file).
     pub(crate) fn model_max_output_override(&self, provider: &str, model: &str) -> Option<u64> {
         if provider.is_empty() || model.is_empty() {
@@ -142,31 +117,6 @@ impl ProviderRegistry {
             .and_then(|v| v.as_u64())
             .filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n));
         configured.unwrap_or_else(|| harness_types::features::ContextLimits::default().limit_tokens)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_global_context_window(&self, window: Option<u64>) -> Result<u64> {
-        let store = self.store().ok_or_else(Error::internal)?;
-        match window {
-            Some(tokens) => {
-                let valid = validate_context_window(tokens)?;
-                store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT INTO meta(key,value_json) VALUES('global_context_window',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        [valid.to_string()],
-                    )?;
-                    Ok(())
-                })?;
-                Ok(valid)
-            }
-            None => {
-                store.write_with(|tx, _| {
-                    tx.execute("DELETE FROM meta WHERE key='global_context_window'", [])?;
-                    Ok(())
-                })?;
-                Ok(harness_types::features::ContextLimits::default().limit_tokens)
-            }
-        }
     }
 
     pub(crate) fn provider_context_window_override(&self, provider: &str) -> Option<u64> {
