@@ -36,7 +36,7 @@ impl RuntimeBackend for Backend {
         self.fake.run_step(r, c)
     }
 }
-pub(crate) fn cfg() -> SessionActorConfig {
+fn cfg() -> SessionActorConfig {
     let mut f = HarnessFeatures::ultra_saver();
     f.anti_slump_mode = AntiSlumpMode::Borrow;
     stored_config(

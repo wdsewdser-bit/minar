@@ -35,7 +35,7 @@ impl futures_core::Stream for Suffix {
 fn suffix(events: Vec<ModelEvent>) -> ModelStream {
     Box::pin(Suffix(events.into()))
 }
-pub(crate) fn text(t: &str) -> ModelEvent {
+fn text(t: &str) -> ModelEvent {
     ModelEvent::TextDelta { text: t.into() }
 }
 fn end() -> ModelEvent {
@@ -50,7 +50,7 @@ fn fence(id: u64) -> ModelEvent {
         },
     }
 }
-pub(crate) async fn checkpoint(actor: &SessionActorHandle, id: u64) -> ActorHandoff {
+async fn checkpoint(actor: &SessionActorHandle, id: u64) -> ActorHandoff {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(Some(point)) = actor.hot_snapshot(id).await {

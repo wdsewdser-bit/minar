@@ -7,7 +7,7 @@ use harness_runtime::prefetch_locate::{
 };
 use tempfile::TempDir;
 
-pub(crate) fn write(dir: &TempDir, name: &str, content: &str) {
+fn write(dir: &TempDir, name: &str, content: &str) {
     std::fs::write(dir.path().join(name), content).unwrap();
 }
 
@@ -21,7 +21,7 @@ fn numbered(total: usize, marker: &[(usize, &str)]) -> String {
         .join("\n")
 }
 
-pub(crate) fn contains(slices: &[harness_runtime::prefetch::SliceCoordinate], line: u32) -> bool {
+fn contains(slices: &[harness_runtime::prefetch::SliceCoordinate], line: u32) -> bool {
     slices.iter().any(|s| s.start_line <= line && line <= s.end_line)
 }
 

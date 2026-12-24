@@ -38,7 +38,7 @@ struct Mock {
     probe_errors: Arc<Mutex<VecDeque<ProviderError>>>,
 }
 impl Mock {
-    pub(crate) fn new(limit: u32) -> Self {
+    fn new(limit: u32) -> Self {
         Self {
             fake: FakeBackend::default(),
             probes: Arc::new(AtomicUsize::new(0)),
@@ -98,7 +98,7 @@ impl RuntimeBackend for Mock {
         })
     }
 }
-pub(crate) fn spawn(b: Arc<Mock>) -> SessionActorHandle {
+fn spawn(b: Arc<Mock>) -> SessionActorHandle {
     spawn_with_clock(b, Arc::new(SystemClock))
 }
 fn spawn_with_clock(b: Arc<Mock>, clock: Arc<dyn Clock>) -> SessionActorHandle {
@@ -594,7 +594,7 @@ struct KeepaliveMock {
 }
 
 impl KeepaliveMock {
-    pub(crate) fn new(max_idle: u32, enabled: bool, min_prefix: u64) -> Self {
+    fn new(max_idle: u32, enabled: bool, min_prefix: u64) -> Self {
         Self {
             fake: FakeBackend::default(),
             probes: Arc::new(AtomicUsize::new(0)),
