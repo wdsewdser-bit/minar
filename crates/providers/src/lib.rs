@@ -40,8 +40,8 @@ use std::sync::Mutex;
 
 use futures_core::Stream;
 use harness_types::{
-    BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, OpenSession, OpenedBackend,
-    PreparedRequest, ProviderError, ProviderId, QuotaBucketId, RequestCapabilities, TokenUsage, WireRequest,
+    BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, PreparedRequest, ProviderError, ProviderId,
+    QuotaBucketId, RequestCapabilities, TokenUsage, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -71,8 +71,7 @@ pub use chat_completions::{
 };
 pub use claude_bridge::{
     ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel, ClaudeMcpSessionEnv, ClaudeSelfCheckReport,
-    ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTailStripResult, ClaudeTurnOptions, SpawnedClaudeBridge,
-    CLAUDE_CACHE_TTL_SECS, CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS, CLAUDE_RESUME_FIXED_DELTA_TOKENS,
+    ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge, CLAUDE_CACHE_TTL_SECS,
 };
 pub mod agy_accounts;
 pub use gemini_native::{
@@ -119,11 +118,6 @@ pub trait RequestProvider: Send + Sync + 'static {
         self.prepare_with_capability_table(request, table)
     }
     fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>>;
-}
-
-/// 有状态会话后端工厂接口（SPEC 3.2）/ Stateful session backend factory trait (SPEC 3.2).
-pub trait SessionBackendFactory: Send + Sync + 'static {
-    fn open(&self, spec: OpenSession) -> BoxFuture<Result<OpenedBackend, ProviderError>>;
 }
 
 /// 会话后端控制面接口（SPEC 3.2）/ Control-plane trait for a running session backend (SPEC 3.2).

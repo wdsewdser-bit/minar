@@ -18,8 +18,6 @@ pub const DEFAULT_CLAUDE_TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_CLAUDE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// SPEC 5.2 / FEASIBILITY C3: 首轮与续接不可控固定开销常数 / Fixed overhead constants.
-pub const CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS: u64 = 870;
-pub const CLAUDE_RESUME_FIXED_DELTA_TOKENS: u64 = 620;
 pub const CLAUDE_CACHE_TTL_SECS: u64 = 3600;
 
 /// Machine-wide native Claude channel. The SDK choices share one transcript directory.
@@ -137,7 +135,6 @@ pub struct ClaudeTurnOptions {
     /// 重启后从持久化存储读回的 claude_session_id；仅在内存中尚无会话时套用。
     /// Persisted claude_session_id restored after a restart (only applied when none is live).
     pub restore_session_id: Option<String>,
-    pub use_safe_anchor: bool,
     pub system_squash: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
     pub streaming_input: bool,
@@ -161,7 +158,6 @@ impl Default for ClaudeTurnOptions {
             effort_levels: None,
             resume_session_at: None,
             restore_session_id: None,
-            use_safe_anchor: false,
             system_squash: None,
             mcp_env: None,
             streaming_input: true,
@@ -236,16 +232,6 @@ impl ClaudeSelfCheckReport {
             capabilities: caps,
         }
     }
-}
-
-/// 尾部剥离执行结果 / Outcome of Idle-boundary tail thinking strip.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaudeTailStripResult {
-    pub changed: bool,
-    pub stripped_blocks: usize,
-    pub dropped_entries: usize,
-    pub backup_path: Option<String>,
-    pub reason: Option<String>,
 }
 
 /// 解析 Node 可执行文件路径 / Resolve Node.js binary path.
