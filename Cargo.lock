@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "harness-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "harness-context"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "harness-types",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "harness-fixture-test"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "harness-process"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "harness-providers"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "harness-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "futures-core",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "blake3",
@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server-export"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "harness-context",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "harness-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "harness-process",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "harness-tools"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "harness-types"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "serde",

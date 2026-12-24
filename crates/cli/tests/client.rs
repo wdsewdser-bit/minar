@@ -621,8 +621,9 @@ async fn settings_help_version_and_chat_local_commands() {
     for args in [["--version"].as_slice(), &["-V"]] {
         let out = harness_process::command(env!("CARGO_BIN_EXE_harness")).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
+        let commit = include_str!(concat!(env!("OUT_DIR"), "/build_commit.txt"));
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("harness"), "version stdout: {stdout}");
+        assert_eq!(stdout.trim(), format!("harness {} ({commit})", env!("CARGO_PKG_VERSION")));
     }
     for args in [["help", "settings"].as_slice(), &["settings", "--help"], &["--help"]] {
         let out = harness_process::command(env!("CARGO_BIN_EXE_harness")).args(args).output().unwrap();
