@@ -808,7 +808,7 @@ fn bridge_contract_and_truncation() {
     let contract: Value = serde_json::from_str(include_str!("../../../../bridge/claude/protocol.json")).unwrap();
     let node = include_str!("../../../../bridge/claude/main.mjs");
     let ops: Vec<_> =
-        node.lines().filter_map(|l| l.trim().strip_prefix("case '")?.split_once("':").map(|p| p.0)).collect();
+        node.lines().filter_map(|l| l.trim().strip_prefix("case \"")?.split_once("\":").map(|p| p.0)).collect();
     assert_eq!(json!(ops), contract["operations"]);
     assert!(matches!(
         BridgeProcessClient::check_protocol(json!({"protocol_version":"wrong"})),

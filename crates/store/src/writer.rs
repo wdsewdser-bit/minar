@@ -2431,20 +2431,13 @@ mod slow_log_tests {
     fn slow_read_and_write_are_reported_at_the_call_site() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(StoreConfig::new(dir.path())).unwrap();
-        let read_line = line!() + 1;
-        store
-            .read_with(|_| {
-                thread::sleep(SLOW_READ_HOLD + Duration::from_millis(20));
-                Ok(())
-            })
-            .unwrap();
-        let write_line = line!() + 1;
-        store
-            .write_with(|_, _| {
-                thread::sleep(SLOW_WRITE_TOTAL + Duration::from_millis(20));
-                Ok(())
-            })
-            .unwrap();
+        let pause = |limit: Duration| {
+            thread::sleep(limit + Duration::from_millis(20));
+            Ok(())
+        };
+        // The log names the line of the call, so the call and line!() must share one.
+        let (read_line, _) = (line!(), store.read_with(|_| pause(SLOW_READ_HOLD)).unwrap());
+        let (write_line, _) = (line!(), store.write_with(move |_, _| pause(SLOW_WRITE_TOTAL)).unwrap());
         store.read_with(|_| Ok(())).unwrap();
         let lines = SLOW_LINES.lock().unwrap().clone();
         let here = |line: u32| format!("at={}:{line}", file!());
