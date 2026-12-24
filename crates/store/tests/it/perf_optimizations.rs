@@ -1,6 +1,7 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
+use crate::support::insert_device;
 use harness_store::metering::RequestMeter;
 use harness_store::writer::READ_POOL_SIZE;
 use harness_store::{
@@ -14,10 +15,7 @@ use harness_types::{
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use support::insert_device;
 use tempfile::TempDir;
-
-mod support;
 
 #[test]
 fn migration_0035_perf_indexes_apply_and_are_used_by_query_planner() {
