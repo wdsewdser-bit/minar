@@ -456,7 +456,8 @@ impl BrowserService {
         }).expect("browser thread");
         Self { tx, owners, local_process_active }
     }
-    /// Explicit lifecycle barrier for isolated tests and instance shutdown.
+    /// Ends the browser and waits until its processes are gone. Only tests call it, so the limit only catches a hang:
+    /// closing takes up to 11 s on its own, and longer on a machine that runs many browsers.
     pub fn shutdown(&self) -> Value {
         let (reply, rx) = mpsc::channel();
         if self
@@ -478,7 +479,7 @@ impl BrowserService {
         {
             return json!({"cleanup_complete":true});
         }
-        match rx.recv_timeout(Duration::from_secs(12)) {
+        match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Reply::Done(v)) => v,
             _ => json!({"cleanup_complete":false}),
         }
@@ -682,7 +683,7 @@ impl Browser {
             page::MAX_SCREENSHOT_BYTES,
             None,
         );
-        let process = process::Process::spawn(&profile, headed, keeper)?;
+        let process = process::Process::spawn(&profile, headed, keeper).await?;
         let mut guard = process::Starting(Some(process));
         let process = guard.0.as_mut().unwrap();
         let endpoint = process.endpoint(&profile).await?;

@@ -319,7 +319,8 @@ mod tests {
         drop(gateway_guard);
         assert_eq!(result["completed"].as_array().unwrap().len(), 2, "{result}");
         assert!(result["error"].as_str().unwrap().contains("timeout"));
-        assert_eq!(service.shutdown()["cleanup_complete"], true);
+        let (asked, status) = (std::time::Instant::now(), service.shutdown());
+        assert_eq!(status["cleanup_complete"], true, "{status} after {:?}", asked.elapsed());
     }
     #[test]
     fn session_browser_feature_cannot_change_mid_session() {
