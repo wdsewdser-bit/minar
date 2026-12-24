@@ -616,7 +616,16 @@ pub fn summarize_run_usage(
     summarize_main_usage(conn, ONE_RUN, run_id)
 }
 
+/// The same totals over every run of a session, including the one in progress.
+pub fn summarize_session_usage(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<Option<harness_types::TurnUsageSummary>, StoreError> {
+    summarize_main_usage(conn, SESSION_RUNS, session_id)
+}
+
 const ONE_RUN: &str = "run_id = ?1";
+const SESSION_RUNS: &str = "run_id IN (SELECT id FROM run WHERE session_id = ?1)";
 
 /// Totals of the reported main requests whose run matches `runs`, a condition on `run_id` taking `?1`.
 ///
@@ -688,8 +697,44 @@ mod tests {
 
     #[test]
     fn main_usage_totals_look_rows_up_by_run() {
-        let plan = query_plan(&db(), &main_usage_sql(ONE_RUN));
-        assert!(plan.contains("(run_id=?)"), "{plan}");
-        assert!(!plan.contains("usage_purpose"), "{plan}");
+        let db = db();
+        for runs in [ONE_RUN, SESSION_RUNS] {
+            let plan = query_plan(&db, &main_usage_sql(runs));
+            assert!(plan.contains("(run_id=?)"), "{plan}");
+            assert!(!plan.contains("usage_purpose"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn session_usage_adds_up_the_main_requests_of_all_its_runs() {
+        let db = db();
+        db.execute_batch(
+            "INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('w','/w','/w',1);
+             INSERT INTO stream(id,kind) VALUES ('s','session'),('other','session'),('new','session');
+             INSERT INTO session(id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                SELECT id,'w',id,'med','med','p','m','{}','{}','{}','idle',1,1 FROM stream WHERE kind='session';
+             INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms) VALUES
+                ('done','s',1,'med','p','m','off','succeeded','{}','{}',1),
+                ('live','s',1,'med','p','m','off','running','{}','{}',2),
+                ('elsewhere','other',1,'med','p','m','off','succeeded','{}','{}',1);
+             INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,purpose,input_uncached,cache_read,cache_write_total,output_total,native_json,cost_policy_json,finalized_at_ms) VALUES
+                ('1','done','a','q','reported','main',100,0,900,10,'{}','{}',1),
+                ('2','done','b','q','reported','main',50,1950,NULL,20,'{}','{}',1),
+                ('3','live','c','q','reported','main',50,2950,0,30,'{}','{}',2),
+                ('4','live','keepalive','q','reported','cache_keepalive',7,7000,0,1,'{}','{}',2),
+                ('5','live','child','q','reported','subagent',7,7000,0,1,'{}','{}',2),
+                ('6','live','guess','q','estimated','main',7,7000,0,1,'{}','{}',2),
+                ('7','elsewhere','d','q','reported','main',7,7000,0,1,'{}','{}',1);",
+        )
+        .unwrap();
+
+        let usage = summarize_session_usage(&db, "s").unwrap().unwrap();
+        assert_eq!((usage.uncached_input_tokens, usage.cache_read_tokens), (200, 4_900));
+        assert_eq!((usage.cache_write_tokens, usage.output_tokens), (Some(900), 60));
+        assert_eq!((usage.input_tokens, usage.cache_hit_rate), (6_000, 0.8167));
+
+        let live = summarize_run_usage(&db, "live").unwrap().unwrap();
+        assert_eq!(live.cache_hit_rate, 0.9833, "one turn alone reads differently");
+        assert_eq!(summarize_session_usage(&db, "new").unwrap(), None);
     }
 }

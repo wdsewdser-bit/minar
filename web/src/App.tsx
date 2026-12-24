@@ -1597,6 +1597,7 @@ export function App() {
                 currentWindow={currentWindow()}
                 lastRunUsage={lastRunUsage()}
                 isLiveRunUsage={!!liveActiveTurnUsage()}
+                sessionUsage={usage.sessionUsage()}
                 cacheMs={usage.promptCacheState().remainingMs}
                 cacheState={usage.promptCacheState()}
                 cacheKeepalive={usage.cacheKeepalive()}

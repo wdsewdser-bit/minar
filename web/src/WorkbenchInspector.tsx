@@ -31,6 +31,8 @@ export interface WorkbenchInspectorProps {
   currentWindow: SessionWindow;
   lastRunUsage?: TurnUsageSummary;
   isLiveRunUsage?: boolean;
+  /** Whole-session totals behind the cache hit rate. */
+  sessionUsage?: TurnUsageSummary | null;
   cacheMs: number | null;
   cacheState?: PromptCacheState | null;
   cacheKeepalive?: CacheKeepaliveStatus | null;
@@ -352,10 +354,10 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       {ctxTotal()}
                     </div>
                     <div class="muted">{`${props.handoffUrgePercent}% 软提醒 · ${props.handoffForcePercent}% 自动换窗`}</div>
-                    <Show when={props.lastRunUsage}>
+                    <Show when={props.sessionUsage}>
                       {(u) => (
                         <div class="ok-text">
-                          KV-Cache 命中率 {Math.round(u().cache_hit_rate * 1000) / 10}%{props.isLiveRunUsage ? "（实时）" : ""}
+                          KV-Cache 命中率 {Math.round(u().cache_hit_rate * 1000) / 10}%（本会话累计）
                         </div>
                       )}
                     </Show>

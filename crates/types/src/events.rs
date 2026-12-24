@@ -409,7 +409,7 @@ pub struct ToolResultDisplay {
     pub kind: String,
 }
 
-/// 回合级用量汇总（来自 usage 表主请求口径，不含保活与子代理）/ Turn-level token usage summary.
+/// Token totals of the main requests in one turn or one session, without keepalive and subagent rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsageSummary {
     /// 本轮输入 Token 总量（未缓存输入 + 缓存读 + 已知缓存写）/ Total input tokens.

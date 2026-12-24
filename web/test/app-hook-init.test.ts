@@ -438,6 +438,39 @@ test("refreshing the quota asks for a new reading once and stays busy until it a
   );
 });
 
+test("the session cache totals come from usage.get and are dropped when another session opens", async () => {
+  const { createRoot } = solidReactive;
+  const totals = { input_tokens: 1_000, uncached_input_tokens: 200, output_tokens: 50, cache_read_tokens: 800, cache_hit_rate: 0.8 };
+  await withStubDocument(() =>
+    createRoot(async (dispose: () => void) => {
+      try {
+        const { state, dispatch } = createAppStore();
+        const client = new HarnessRpcClient({ url: "ws://127.0.0.1:8787/rpc" });
+        (client as unknown as { call: () => Promise<unknown> }).call = async () => ({ session_usage: totals });
+        const usage = useUsagePolling({
+          client,
+          safeRpc: createSafeRpc(dispatch),
+          state,
+          dispatch,
+          ready: () => true,
+          running: () => false,
+          activeSession: () => null,
+          activeEvents: () => [],
+          currentTarget: () => ({ provider_id: "agy", model_id: "gemini", default_thinking: "off" }),
+        });
+        dispatch({ type: "session.select", sessionId: "s-one" });
+        await usage.fetchUsageOnce();
+        assert.deepEqual(usage.sessionUsage(), { ...totals, cache_write_tokens: null });
+        dispatch({ type: "session.select", sessionId: "s-two" });
+        await Promise.resolve();
+        assert.equal(usage.sessionUsage(), null, "the previous session's rate must not linger");
+      } finally {
+        dispose();
+      }
+    }),
+  );
+});
+
 test("App.tsx orders useSessionCrud before useUsagePolling with no circular contextUsage opt", () => {
   const src = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const sessionCrudIdx = src.indexOf("const sessionCrud = useSessionCrud(");

@@ -18,6 +18,7 @@ struct LiveCacheDbSnapshot {
     active_run: Option<(String, i64)>,
     active_run_activity_ms: Option<i64>,
     active_run_usage: Option<harness_types::TurnUsageSummary>,
+    session_usage: Option<harness_types::TurnUsageSummary>,
     keepalive_hit_ms: Option<i64>,
 }
 
@@ -237,6 +238,7 @@ impl RuntimeService {
             let active_run_usage = active_run
                 .as_ref()
                 .and_then(|(run_id, _)| harness_store::metering::summarize_run_usage(c, run_id).ok().flatten());
+            let session_usage = harness_store::metering::summarize_session_usage(c, &sid_owned)?;
 
             let keepalive_hit_ms: Option<i64> = c
                 .query_row(
@@ -262,6 +264,7 @@ impl RuntimeService {
                 active_run,
                 active_run_activity_ms,
                 active_run_usage,
+                session_usage,
                 keepalive_hit_ms,
             })
         })?)
@@ -416,6 +419,9 @@ impl RuntimeService {
             result["cache_status"] = json!(resolved.cache_status);
             if let Some(active_usage) = db_snap.active_run_usage {
                 result["active_turn_usage"] = json!(active_usage);
+            }
+            if let Some(session_usage) = db_snap.session_usage {
+                result["session_usage"] = json!(session_usage);
             }
             if let Some(backend) = resolved.cache_backend {
                 result["cache_backend"] = json!(backend);
@@ -630,6 +636,17 @@ mod active_cache_tests {
                     "INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)",
                     (format!("cache_activity:{sid_clone}"), rec),
                 )?;
+                // An earlier finished turn that read 10% of its input from the cache.
+                tx.execute(
+                    "INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
+                     VALUES('earlier-turn',?1,1,'med','test','one','off','succeeded','{}','{}',?2,?2)",
+                    (&sid_clone, old_at),
+                )?;
+                tx.execute(
+                    "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,input_uncached,cache_read,cache_write_total,output_total,native_json,cost_policy_json,finalized_at_ms,purpose)
+                     VALUES('u-earlier','earlier-turn','req-1','test:default','reported',9000,1000,0,100,'{}','{}',?1,'main')",
+                    [old_at],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -678,6 +695,8 @@ mod active_cache_tests {
             json!(0),
             "active turn must never report 0 (expired) from stale pre-turn cache"
         );
+        assert_eq!(live_before["active_turn_usage"], Value::Null);
+        assert_eq!(live_before["session_usage"]["cache_hit_rate"], json!(0.1));
 
         // Simulate a live context.usage event arriving during the active turn -> remaining_ms refreshes!
         let fresh_ms = auth::now_ms();
@@ -722,6 +741,10 @@ mod active_cache_tests {
         assert_eq!(live_after["active_turn_usage"]["cache_read_tokens"], json!(9_000));
         assert_eq!(live_after["active_turn_usage"]["cache_write_tokens"], json!(500));
         assert_eq!(live_after["active_turn_usage"]["output_tokens"], json!(300));
+        assert_eq!(live_after["active_turn_usage"]["cache_hit_rate"], json!(0.8571));
+        assert_eq!(live_after["session_usage"]["input_tokens"], json!(20_500));
+        assert_eq!(live_after["session_usage"]["cache_read_tokens"], json!(10_000));
+        assert_eq!(live_after["session_usage"]["cache_hit_rate"], json!(0.4878));
 
         gate.notify_one();
         f.finalized(&sid).await;

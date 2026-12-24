@@ -56,6 +56,7 @@ export function useUsagePolling(opts: {
   const [currentProvider, setCurrentProvider] = createSignal<CurrentProvider | null>(null);
   const [usageContext, setUsageContext] = createSignal<{ usage: ContextUsage; revision?: string } | null>(null);
   const [activeTurnUsage, setActiveTurnUsage] = createSignal<TurnUsageSummary | null>(null);
+  const [sessionUsage, setSessionUsage] = createSignal<TurnUsageSummary | null>(null);
   const [turnQuotaBySession, setTurnQuotaBySession] = createSignal<Record<string, TurnQuotaReadings>>({});
   const [lastStreamActivityBySession, setLastStreamActivityBySession] = createSignal<Record<string, number>>({});
   const [systemHealth, setSystemHealth] = createSignal<SystemHealthInfo | null>(null);
@@ -103,6 +104,7 @@ export function useUsagePolling(opts: {
     setCurrentProvider(res.current_provider ?? null);
     setUsageContext(res.context_usage ? { usage: res.context_usage, revision: res.context_usage_view_revision } : null);
     setActiveTurnUsage(res.active_turn_usage ? parseTurnUsage({ usage: res.active_turn_usage }) : null);
+    setSessionUsage(res.session_usage ? parseTurnUsage({ usage: res.session_usage }) : null);
     const quota = res.turn_quota;
     if (quota && Object.keys(quota.readings).length) {
       setTurnQuotaBySession((prev) => ({
@@ -232,6 +234,7 @@ export function useUsagePolling(opts: {
       setCurrentProvider(null);
       setUsageContext(null);
       setActiveTurnUsage(null);
+      setSessionUsage(null);
       setUsageRefreshPending(true);
       opts.dispatch({ type: "usage.updated", cacheTtlRemainingMs: null, observedAtMs: Date.now() });
     }
@@ -321,6 +324,7 @@ export function useUsagePolling(opts: {
     usageContext,
     contextUsage,
     activeTurnUsage,
+    sessionUsage,
     turnQuotaBySession,
     systemHealth,
     hasSystemHealth,

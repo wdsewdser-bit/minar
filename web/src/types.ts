@@ -74,6 +74,8 @@ export interface UsageResult {
   cache_ttl_secs?: number | null;
   turn_running?: boolean;
   active_turn_usage?: TurnUsageSummary | null;
+  /** Main requests of every turn in this session, including the running one. */
+  session_usage?: TurnUsageSummary | null;
 }
 export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
 export interface AutoMakefunSettings {
