@@ -2403,7 +2403,7 @@ impl SessionToolRunner {
                         Some("native_agy_conversation_unavailable_reconstructed_from_history".to_owned());
                 }
             }
-            let mut stream = agy
+            let stream = agy
                 .run_subagent_turn(
                     &child_id,
                     &child_id,
@@ -2416,6 +2416,18 @@ impl SessionToolRunner {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+            // The writer serves every session: merge waiting fragments and share their commits.
+            let mut stream = ready_deltas::backend(stream);
+            let part_failure = Arc::new(Mutex::new(None));
+            let store_part = |kind: &str, text: &str| {
+                let payload = json!({"message_id": child_msg_id, "step_id": "step-1", "kind": kind, "text": text});
+                let failure = part_failure.clone();
+                if let Err(error) =
+                    persistence::queue_message_part(&self.dispatcher, &child_id, &child_run_id, payload, failure)
+                {
+                    *part_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+                }
+            };
             let mut text = String::new();
             let mut persisted_resume_ref = false;
             let mut stream_error = None;
@@ -2445,27 +2457,9 @@ impl SessionToolRunner {
                         // Stream the full answer; parent_report bounds the result and archives omitted bytes.
                         text.push_str(&delta);
                         partial_state.lock().expect("partial").push_delta(&delta);
-                        append_observed_event(
-                            &self.dispatcher,
-                            &child_id,
-                            "message.part",
-                            Some(&child_run_id),
-                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "text", "text": delta}),
-                            None,
-                            auth::now_ms(),
-                        );
+                        store_part("text", &delta);
                     }
-                    BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => {
-                        append_observed_event(
-                            &self.dispatcher,
-                            &child_id,
-                            "message.part",
-                            Some(&child_run_id),
-                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "reasoning", "text": delta}),
-                            None,
-                            auth::now_ms(),
-                        );
-                    }
+                    BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => store_part("reasoning", &delta),
                     BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
                         partial_state.lock().expect("partial").actual_model =
                             item.payload["model"].as_str().map(str::to_owned);
@@ -2478,6 +2472,12 @@ impl SessionToolRunner {
                     }
                     _ => {}
                 }
+            }
+            let dispatcher = self.dispatcher.clone();
+            let flushed = crate::blocking(move || dispatcher.flush_stream_parts()).await;
+            let lost = part_failure.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(error) = lost.or_else(|| flushed.err().map(|e| e.to_string())) {
+                record_runtime_error(&self.dispatcher, &child_id, Some(&child_run_id), "message.part", &error);
             }
             if let Some(conv_id) = agy.session_conversation_id(&child_id) {
                 checkpoints::persist_backend_resume(&self.store, &entry.kind, &child_id, &conv_id, &child_run_id);
