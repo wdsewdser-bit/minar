@@ -1,9 +1,8 @@
 import { errorText } from "../lib/errors.ts";
-import { compareSeq } from "../lib/seq.ts";
 import { randomUuid } from "../lib/uuid.ts";
-import type { Cursor, DurableEvent, InitializeResult, LiveBlock, LiveBlockDelta, SnapshotChunk } from "../types.ts";
+import type { Cursor, DurableEvent, InitializeResult, LiveBlock } from "../types.ts";
 import { type AuthProbeResult, probeAuthSession } from "./auth.ts";
-import { type AssembledBaseline, BaselineAssembler, IncompleteBaselineError } from "./baseline.ts";
+import { type AssembledBaseline, IncompleteBaselineError } from "./baseline.ts";
 import {
   canonicalJson,
   DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
@@ -15,6 +14,7 @@ import {
 } from "./codec.ts";
 import { retryWhileDraining } from "./hotRetry.ts";
 import type { RpcArgs, RpcMethod, RpcResult } from "./methods.ts";
+import { TimelineFeed } from "./timelineFeed.ts";
 
 declare const __HARNESS_WEB_VERSION__: string;
 /** The version of package.json, set by vite.config.ts; node tests load this file without Vite. */
@@ -85,34 +85,20 @@ export class HarnessRpcClient {
   private reqSeq = 0;
   private pending = new Map<string, PendingRequest>();
   private inFlightMutations = new Map<string, Promise<unknown>>();
-  private assembler = new BaselineAssembler();
-  private partialBaselineEpoch: string | undefined;
-  // Wire bases belong to the subscription, not the UI projection. E.g. a late
-  // run.finished may clear the displayed live blocks while the next run streams.
-  private liveBases = new Map<string, LiveBlock>();
-  private liveResyncPending = false;
 
   private manualClose = false;
   private reconnectAttempts = 0;
-  // A successful handshake does not prove a corrupt replay can be consumed.
-  private replayFailures = 0;
   private compactBaseline = true;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private framesReceived = 0;
   private silenceTimer: ReturnType<typeof setTimeout> | undefined;
   /** The close handling of the current socket. A dead connection never reports its own end. */
   private endConnection: (ev: { code?: number; reason?: string }) => void = () => {};
-  private activeSubscribeMode: "baseline" | "resume" = "baseline";
-  private subscribePhase: "idle" | "baseline_pending" | "resume_pending" | "live" = "idle";
-  private subscribedSessions: string[] = [];
-  private includeGlobal = true;
-  private timelineTarget: string | null = null;
-  private timelineInFlight: Promise<void> | null = null;
-  private timelineBaselineRequested = false;
-  private timelineSync?: { resolve: () => void; reject: (error: Error) => void };
+
+  /** What this page follows on the server. It outlives a socket, so a reconnect goes on where the last one ended. */
+  readonly feed = new TimelineFeed(this, (note) => this.opts.onNotification?.(note));
 
   public initResult: InitializeResult | null = null;
-  public appliedCursor: Cursor | null = null;
   public unsupportedMethods = new Set<string>();
 
   constructor(opts: RpcClientOptions) {
@@ -127,6 +113,22 @@ export class HarnessRpcClient {
 
   get isConnected(): boolean {
     return this.ws !== null && this.ws.readyState === 1 && this.initResult !== null;
+  }
+
+  get appliedCursor(): Cursor | null {
+    return this.feed.appliedCursor;
+  }
+
+  subscribe(sessionIds: string[], includeGlobal?: boolean) {
+    return this.feed.subscribe(sessionIds, includeGlobal);
+  }
+
+  setTimelineSession(id: string | null): Promise<void> {
+    return this.feed.setTimelineSession(id);
+  }
+
+  rebaselineTimeline(): Promise<void> {
+    return this.feed.rebaselineTimeline();
   }
 
   get isManuallyDisconnected(): boolean {
@@ -146,9 +148,28 @@ export class HarnessRpcClient {
     return promise;
   }
 
+  private initialize(): Promise<InitializeResult> {
+    return this.call("initialize", {
+      client: { name: "web", version: webVersion },
+      protocol: { major: 1, min_minor: 0, max_minor: 0 },
+      features: [
+        "ephemeral_blocks_v1",
+        "live_block_delta_v1",
+        "timeline_window_v1",
+        "baseline_resume_v1",
+        ...(this.compactBaseline ? ["baseline_compact_v1"] : []),
+        ...(supportsGzipDecompression() ? ["baseline_gzip_v1"] : []),
+        "skeletal_tower_v1",
+        "tier_matrix_v1",
+        "feature_flags_v1",
+      ],
+      client_instance_id: this.clientInstanceId,
+    });
+  }
+
   private openConnection(): Promise<InitializeResult> {
     if (this.ws) this.disconnect();
-    if (this.manualClose) this.replayFailures = 0;
+    if (this.manualClose) this.feed.replayFailures = 0;
     this.manualClose = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -175,23 +196,7 @@ export class HarnessRpcClient {
       const onOpen = () => {
         if (this.ws !== ws) return;
         opened = true;
-        const features = [
-          "ephemeral_blocks_v1",
-          "live_block_delta_v1",
-          "timeline_window_v1",
-          "baseline_resume_v1",
-          ...(this.compactBaseline ? ["baseline_compact_v1"] : []),
-          ...(supportsGzipDecompression() ? ["baseline_gzip_v1"] : []),
-          "skeletal_tower_v1",
-          "tier_matrix_v1",
-          "feature_flags_v1",
-        ];
-        this.call("initialize", {
-          client: { name: "web", version: webVersion },
-          protocol: { major: 1, min_minor: 0, max_minor: 0 },
-          features,
-          client_instance_id: this.clientInstanceId,
-        })
+        this.initialize()
           .then((res) => {
             if (this.ws !== ws) return;
             this.initResult = res;
@@ -268,17 +273,7 @@ export class HarnessRpcClient {
           }
           return;
         }
-        if (ev?.code === 4401) this.discardPartialBaseline();
-        else if (this.subscribePhase === "baseline_pending") {
-          const init = this.initResult;
-          if (init?.capabilities.baseline_resume_v1 && this.assembler.retainCheckpoint())
-            this.partialBaselineEpoch = init.log_epoch;
-          else this.discardPartialBaseline();
-        }
-        // While idle (handshake/catalog bootstrap), keep the previous checkpoint for the next retry.
-        this.liveBases.clear();
-        this.subscribePhase = "idle";
-        this.timelineSync?.reject(new Error("WebSocket closed during subscription"));
+        this.feed.interrupted(ev?.code === 4401);
         this.initResult = null;
         for (const [, p] of this.pending) {
           p.reject(new RpcUnconfirmedError(p.method, `WebSocket closed (${ev?.code ?? 1006})`));
@@ -295,9 +290,9 @@ export class HarnessRpcClient {
         // 4401 means revoked or expired: never reconnect, and tell the UI to return to pairing.
         if (ev?.code === 4401) {
           this.emitSessionRevoked();
-        } else if (!this.manualClose && this.replayFailures >= 3) {
+        } else if (!this.manualClose && this.feed.replayFailures >= 3) {
           this.manualClose = true;
-          this.discardPartialBaseline();
+          this.feed.discardPartialBaseline();
           this.opts.onRecoveryPaused?.();
         } else if (!this.manualClose) {
           // 浏览器不暴露握手阶段的 HTTP 状态：没打开就失败时探一次 /auth/session
@@ -328,14 +323,11 @@ export class HarnessRpcClient {
       this.reconnectTimer = null;
     }
     this.stopSilenceTimer();
-    this.discardPartialBaseline();
-    this.subscribePhase = "idle";
-    this.timelineSync?.reject(new Error("Connection disconnected"));
+    this.feed.stop();
     for (const pending of this.pending.values())
       pending.reject(new RpcUnconfirmedError(pending.method, "Connection disconnected"));
     this.pending.clear();
     this.inFlightMutations.clear();
-    this.liveBases.clear();
     if (this.ws) {
       try {
         this.ws.close(1000, "client disconnect");
@@ -349,8 +341,7 @@ export class HarnessRpcClient {
   }
 
   private emitSessionRevoked(): void {
-    this.discardPartialBaseline();
-    this.appliedCursor = null;
+    this.feed.restart();
     this.opts.onNotification?.({
       type: "server.warning",
       warning: { code: "SESSION_REVOKED" },
@@ -390,10 +381,7 @@ export class HarnessRpcClient {
     this.connect()
       .then(async () => {
         if (this.opts.onReconnect) return this.opts.onReconnect();
-        if (this.subscribedSessions.length > 0 || this.includeGlobal) {
-          await this.subscribe(this.subscribedSessions, this.includeGlobal);
-        }
-        return undefined;
+        return this.feed.resubscribe();
       })
       .catch(() => {
         // scheduleReconnect will trigger on close if needed
@@ -431,132 +419,6 @@ export class HarnessRpcClient {
   private stopSilenceTimer(): void {
     clearTimeout(this.silenceTimer);
     this.silenceTimer = undefined;
-  }
-
-  /** Keep only one timeline subscribed. Serialize changes through the replay barrier,
-   * not merely the RPC acceptance, so a new selection cannot discard in-flight chunks. */
-  rebaselineTimeline(): Promise<void> {
-    this.appliedCursor = null;
-    this.timelineBaselineRequested = true;
-    return this.setTimelineSession(this.timelineTarget);
-  }
-
-  setTimelineSession(id: string | null): Promise<void> {
-    this.timelineTarget = id;
-    if (this.timelineInFlight) return this.timelineInFlight;
-    const run = async () => {
-      while (this.isConnected) {
-        const target = this.timelineTarget;
-        const same =
-          target === null
-            ? this.subscribedSessions.length === 0
-            : this.subscribedSessions.length === 1 && this.subscribedSessions[0] === target;
-        const force = this.timelineBaselineRequested;
-        this.timelineBaselineRequested = false;
-        if (same && this.subscribePhase === "live" && !force) return;
-        if (!same || force) {
-          this.appliedCursor = null;
-          this.discardPartialBaseline();
-        }
-        const synced = new Promise<void>((resolve, reject) => {
-          this.timelineSync = { resolve, reject };
-        });
-        try {
-          await Promise.all([this.subscribe(target ? [target] : [], true), synced]);
-        } finally {
-          this.timelineSync = undefined;
-        }
-        if (target === this.timelineTarget && !this.timelineBaselineRequested) return;
-      }
-    };
-    // Set the in-flight marker before a synchronous WebSocket callback can reenter.
-    this.timelineInFlight = Promise.resolve()
-      .then(run)
-      .finally(() => {
-        this.timelineInFlight = null;
-      });
-    return this.timelineInFlight;
-  }
-
-  private discardPartialBaseline(): void {
-    this.assembler.discard();
-    this.partialBaselineEpoch = undefined;
-  }
-
-  async subscribe(
-    sessionIds: string[],
-    includeGlobal = true,
-  ): Promise<{ subscription_key: string; mode: "baseline" | "resume"; cut_gseq: string }> {
-    const sessions = Array.from(new Set(sessionIds)).sort();
-    const same =
-      this.includeGlobal === includeGlobal &&
-      sessions.length === this.subscribedSessions.length &&
-      sessions.every((id, index) => this.subscribedSessions[index] === id);
-    const checkpoint =
-      same &&
-      this.initResult?.capabilities.baseline_resume_v1 &&
-      this.partialBaselineEpoch === this.initResult.log_epoch
-        ? this.assembler.retainCheckpoint()
-        : undefined;
-    this.subscribedSessions = sessions;
-    this.includeGlobal = includeGlobal;
-    if (!checkpoint) this.discardPartialBaseline();
-
-    const canResume =
-      !checkpoint &&
-      this.appliedCursor !== null &&
-      this.initResult !== null &&
-      this.appliedCursor.log_epoch === this.initResult.log_epoch;
-
-    if (canResume && this.appliedCursor) {
-      this.activeSubscribeMode = "resume";
-      this.subscribePhase = "resume_pending";
-      try {
-        return await this.call("event.subscribe", {
-          session_ids: this.subscribedSessions,
-          include_global: includeGlobal,
-          mode: "resume",
-          cursor: this.appliedCursor,
-        });
-      } catch (err) {
-        if (
-          err instanceof RpcError &&
-          (err.codeName === "CURSOR_EXPIRED" || err.codeName === "RESET_REQUIRED" || err.codeName === "CURSOR_AHEAD")
-        ) {
-          this.appliedCursor = null;
-        } else {
-          this.subscribePhase = "idle";
-          throw err;
-        }
-      }
-    }
-
-    this.activeSubscribeMode = "baseline";
-    this.subscribePhase = "baseline_pending";
-    const params = { session_ids: this.subscribedSessions, include_global: includeGlobal, mode: "baseline" as const };
-    if (checkpoint) {
-      try {
-        return await this.call("event.subscribe", { ...params, baseline_checkpoint: checkpoint });
-      } catch (err) {
-        // A restarted server or a pruned log can no longer honor the fixed cut.
-        if (
-          !(err instanceof RpcError) ||
-          !["RESET_REQUIRED", "CURSOR_EXPIRED", "CURSOR_AHEAD"].includes(err.codeName)
-        ) {
-          this.subscribePhase = "idle";
-          throw err;
-        }
-        this.discardPartialBaseline();
-      }
-    }
-    try {
-      return await this.call("event.subscribe", params);
-    } catch (err) {
-      // 被拒时复位，避免阶段卡在 baseline_pending 使游标永不前进。
-      // Reset on rejection so the phase never sticks at baseline_pending.
-      this.subscribePhase = "idle";
-      throw err;
-    }
   }
 
   call<M extends RpcMethod>(method: M, ...[params]: RpcArgs<M>): Promise<RpcResult<M>> {
@@ -642,11 +504,10 @@ export class HarnessRpcClient {
     if (this.ws !== ws) return;
     if (err instanceof IncompleteBaselineError) {
       // A checkpoint cannot repair missing earlier parts. Retry with whole bodies.
-      this.discardPartialBaseline();
-      this.appliedCursor = null;
+      this.feed.restart();
       this.compactBaseline = false;
     }
-    this.replayFailures++;
+    this.feed.replayFailures++;
     const detail = errorText(err);
     this.opts.onStatusChange?.("error", detail);
     try {
@@ -682,162 +543,14 @@ export class HarnessRpcClient {
         }
         req.reject(err);
       } else {
-        if (req.method === "event.subscribe") this.liveBases.clear();
+        if (req.method === "event.subscribe") this.feed.accepted();
         req.resolve(msg.result);
       }
       return;
     }
 
     if (msg && typeof msg === "object" && typeof msg.method === "string") {
-      this.handleNotification(msg.method, msg.params ?? {});
-    }
-  }
-
-  private rememberLive(block: LiveBlock): void {
-    if (this.initResult?.capabilities.live_block_delta_v1) {
-      this.liveBases.set(block.message_id, block);
-    }
-  }
-
-  private applyLiveDelta(d: LiveBlockDelta): void {
-    const prev = this.liveBases.get(d.message_id);
-    const isCanonical = (s: string) => /^(0|[1-9][0-9]*)$/.test(s);
-    const gt = (a: string, b: string) => a.length > b.length || (a.length === b.length && a > b);
-    if (!prev || prev.session_id !== d.session_id || prev.rev !== d.base_rev) {
-      const forwardGap =
-        isCanonical(d.base_rev) &&
-        ((!prev && d.base_rev !== "0") ||
-          (!!prev && prev.session_id === d.session_id && isCanonical(prev.rev) && gt(d.base_rev, prev.rev)));
-      if (
-        forwardGap &&
-        this.isConnected &&
-        this.subscribePhase === "live" &&
-        this.timelineTarget === d.session_id &&
-        !this.liveResyncPending
-      ) {
-        this.liveResyncPending = true;
-        void this.rebaselineTimeline()
-          .catch(() => {})
-          .finally(() => {
-            this.liveResyncPending = false;
-          });
-      }
-      return;
-    }
-    // The server sends canonical decimal strings. Compare without JS number rounding.
-    if (!isCanonical(d.rev) || !gt(d.rev, prev.rev)) return;
-    const apply = (value: string, change: typeof d.text) =>
-      !change ? value : "append" in change ? value + change.append : change.replace;
-    const block: LiveBlock = {
-      ...prev,
-      rev: d.rev,
-      text: apply(prev.text, d.text),
-      reasoning: d.reasoning ? apply(prev.reasoning ?? "", d.reasoning) : prev.reasoning,
-      thinking_tokens:
-        d.thinking_tokens !== undefined
-          ? d.thinking_tokens > 0
-            ? d.thinking_tokens
-            : undefined
-          : prev.thinking_tokens,
-      updated_at_ms:
-        d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev.updated_at_ms,
-    };
-    this.rememberLive(block);
-    this.opts.onNotification?.({ type: "stream.snapshot", block });
-  }
-
-  /** The reducer receives the exact resume point we will publish, including
-   * the old point during partial resume. A thrown dispatch never acknowledges. */
-  private deliverTimeline(note: RpcNotification, cursor: Cursor | null): void {
-    this.opts.onNotification?.(note);
-    if (!this.timelineBaselineRequested) this.appliedCursor = cursor;
-  }
-
-  // Notification delivery is synchronous. Only acknowledge a cut after the reducer
-  // accepts it; a thrown callback must leave the previous resume point intact.
-  private commitBaseline(logEpoch: string): void {
-    const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
-    this.partialBaselineEpoch = undefined;
-    this.deliverTimeline(
-      { type: "baseline.commit", baseline, logEpoch },
-      {
-        subscription_key: baseline.subscriptionKey,
-        log_epoch: logEpoch,
-        gseq: baseline.cutGseq,
-      },
-    );
-    for (const block of baseline.liveBlocks) this.rememberLive(block);
-    this.subscribePhase = "live";
-    this.replayFailures = 0;
-    this.timelineSync?.resolve();
-  }
-
-  // biome-ignore lint/suspicious/noExplicitAny: each notification method has its own params
-  private handleNotification(method: string, params: any): void {
-    const logEpoch = this.initResult?.log_epoch ?? this.appliedCursor?.log_epoch ?? "";
-    switch (method) {
-      case "subscription.snapshot": {
-        this.assembler.pushChunk(params as SnapshotChunk);
-        if (this.assembler.isReady()) this.commitBaseline(logEpoch);
-        break;
-      }
-      case "subscription.synced": {
-        const subKey = String(params.subscription_key ?? "");
-        const gseq = String(params.gseq ?? "0");
-        const epoch = String(params.log_epoch ?? logEpoch);
-        if (this.activeSubscribeMode === "baseline") {
-          this.assembler.markSynced(subKey, gseq);
-          if (this.assembler.isReady()) this.commitBaseline(epoch);
-        } else {
-          this.deliverTimeline(
-            { type: "resume.synced", subscriptionKey: subKey, gseq, logEpoch: epoch },
-            { subscription_key: subKey, log_epoch: epoch, gseq },
-          );
-          this.subscribePhase = "live";
-          this.replayFailures = 0;
-          this.timelineSync?.resolve();
-        }
-        break;
-      }
-      case "subscription.watermark": {
-        const subKey = String(params.subscription_key ?? "");
-        const gseq = String(params.gseq ?? "0");
-        const epoch = String(params.log_epoch ?? logEpoch);
-        this.deliverTimeline(
-          { type: "watermark", subscriptionKey: subKey, gseq, logEpoch: epoch },
-          { subscription_key: subKey, log_epoch: epoch, gseq },
-        );
-        this.subscribePhase = "live";
-        break;
-      }
-      case "event": {
-        const evt = params as DurableEvent;
-        const advance =
-          this.subscribePhase === "live" &&
-          this.appliedCursor &&
-          evt.gseq &&
-          compareSeq(evt.gseq, this.appliedCursor.gseq) > 0;
-        const cursor = advance && this.appliedCursor ? { ...this.appliedCursor, gseq: evt.gseq } : this.appliedCursor;
-        this.deliverTimeline({ type: "event", event: evt }, cursor);
-        if (evt.type === "message.finalized" && typeof evt.data.message_id === "string") {
-          this.liveBases.delete(evt.data.message_id);
-        }
-        break;
-      }
-      case "stream.snapshot": {
-        const block = params as LiveBlock;
-        this.rememberLive(block);
-        this.opts.onNotification?.({ type: "stream.snapshot", block });
-        break;
-      }
-      case "stream.delta": {
-        this.applyLiveDelta(params as LiveBlockDelta);
-        break;
-      }
-      case "server.warning": {
-        this.opts.onNotification?.({ type: "server.warning", warning: params });
-        break;
-      }
+      this.feed.receive(msg.method, msg.params ?? {});
     }
   }
 }

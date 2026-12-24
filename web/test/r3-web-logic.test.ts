@@ -172,7 +172,11 @@ test("transport advances the checkpoint only after application through partial r
       if (note.type === "event") state = reduceState(state, { type: "event.received", event: note.event });
     },
   });
-  Object.assign(client, { appliedCursor: cursor, activeSubscribeMode: "resume", subscribePhase: "resume_pending" });
+  Object.assign(client.feed, {
+    appliedCursor: cursor,
+    activeSubscribeMode: "resume",
+    subscribePhase: "resume_pending",
+  });
   const deliver = (method: string, params: unknown) => {
     client.handleRawMessage(JSON.stringify({ method, params }));
     return client.appliedCursor?.gseq;

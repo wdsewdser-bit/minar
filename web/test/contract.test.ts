@@ -885,7 +885,7 @@ for (const [code, codeName] of [
 ] as const) {
   test(`8. resume receiving ${codeName} (${code}) clears cursor and falls back to baseline`, async () => {
     const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
-    client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+    client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
     const subP = client.subscribe(["sess-1"], true);
     const req1 = JSON.parse(ws.sent[1]);
@@ -914,7 +914,7 @@ for (const [code, codeName] of [
 
 test("9. log_epoch change skips resume and goes directly to baseline", async () => {
   const { client, ws } = await connectMockClient({ log_epoch: "epoch-2" });
-  client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+  client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
   const subP = client.subscribe(["sess-1"], true);
   const req1 = JSON.parse(ws.sent[1]);
@@ -931,7 +931,7 @@ test("9. log_epoch change skips resume and goes directly to baseline", async () 
 
 test("11. disconnect mid-resume does not advance appliedCursor", async () => {
   const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
-  client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+  client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
   const subP = client.subscribe(["sess-1"], true);
   const req1 = JSON.parse(ws.sent[1]);
@@ -1897,7 +1897,7 @@ test("19. rejected baseline subscribe resets phase instead of sticking at baseli
     error: { code: -32602, message: "bad", data: { code_name: "INVALID_PARAMS" } },
   });
   await assert.rejects(sub);
-  assert.equal((client as any).subscribePhase, "idle");
+  assert.equal((client as any).feed.subscribePhase, "idle");
 });
 
 test("a failed event or watermark application never acknowledges its cursor", () => {
@@ -1909,8 +1909,8 @@ test("a failed event or watermark application never acknowledges its cursor", ()
     },
   });
   const cursor = { subscription_key: "k", log_epoch: "e", gseq: "1" };
-  client.appliedCursor = cursor;
-  (client as any).subscribePhase = "live";
+  client.feed.appliedCursor = cursor;
+  (client as any).feed.subscribePhase = "live";
   const event = JSON.stringify({ method: "event", params: makeEvent("2", "1", "run.started", {}) });
   const watermark = JSON.stringify({ method: "subscription.watermark", params: { ...cursor, gseq: "3" } });
   for (const raw of [event, watermark]) {
