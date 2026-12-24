@@ -55,13 +55,13 @@ function ContextView() {
     lastRunUsage,
     liveActiveTurnUsage,
     running,
-    sessionCrud,
+    currentTarget,
     shortModel,
     state,
     usage,
   } = useApp();
   const handoffPercent = createMemo(() => {
-    const provider = bootstrap.providers().find((p) => p.provider_id === sessionCrud.currentTarget().provider_id);
+    const provider = bootstrap.providers().find((p) => p.provider_id === currentTarget().provider_id);
     const { handoff_soft_remind_percent: soft, handoff_force_percent: force } = state().features;
     return effectiveHandoffPercent(
       soft ?? null,
@@ -70,7 +70,7 @@ function ContextView() {
     );
   });
   const modelLabel = () => {
-    const { model_id, default_thinking } = sessionCrud.currentTarget();
+    const { model_id, default_thinking } = currentTarget();
     return model_id ? `${shortModel(model_id)} · ${thinkingLabel(default_thinking)}` : undefined;
   };
   return (
@@ -231,7 +231,7 @@ function LedgerView() {
     pinUnsupported,
     ready,
     refreshTower,
-    sessionCrud,
+    sessionActions,
     state,
     subagents,
     tower,
@@ -278,7 +278,7 @@ function LedgerView() {
         }
         noteActions={inspectorData.ledgerNoteActions()}
         onRefreshTower={() => void refreshTower()}
-        onTogglePin={(kind, id, pinned) => void sessionCrud.handleTogglePin(kind, id, pinned)}
+        onTogglePin={(kind, id, pinned) => void sessionActions.togglePin(kind, id, pinned)}
       />
     </LedgerTab>
   );

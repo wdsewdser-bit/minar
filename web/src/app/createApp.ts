@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal } from "solid-js";
 import { createApprovalInbox } from "../features/approvals/createApprovalInbox.ts";
+import { createPermissionReplies } from "../features/approvals/createPermissionReplies.ts";
 import { setChatImagePreviewOn } from "../features/attachments/gallery.ts";
 import { createAuth } from "../features/auth/createAuth.ts";
 import { isLanEntry } from "../features/auth/pairing.ts";
@@ -12,8 +13,13 @@ import { createInspectorData } from "../features/inspector/createInspectorData.t
 import { createLedgerReader } from "../features/ledger/createLedger.ts";
 import { createRevert } from "../features/revert/createRevert.ts";
 import { createRunReceipt } from "../features/runs/createRunReceipt.ts";
-import { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
+import { createNewSession } from "../features/sessions/createNewSession.ts";
+import { createSessionActions } from "../features/sessions/createSessionActions.ts";
+import { createSessionChoice } from "../features/sessions/createSessionChoice.ts";
+import { createSessionDeletion } from "../features/sessions/createSessionDeletion.ts";
+import { createSessionRename } from "../features/sessions/createSessionRename.ts";
 import type { SessionFilter } from "../features/sessions/sessionFilter.ts";
+import { sessionUpdater } from "../features/sessions/sessionUpdate.ts";
 import { createDecisionWarmer } from "../features/settings/cards/decision.ts";
 import { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { type InputWithdrawal, withdrawInput } from "../features/timeline/withdrawInput.ts";
@@ -73,7 +79,7 @@ export function createApp() {
   const purgeSessionCaches = (sid: string) => {
     subagents.purgeSubagentCaches(sid);
     usage.purgeUsageCaches(sid);
-    sessionCrud.purgeChoiceCache(sid);
+    choice.purgeChoiceCache(sid);
     composer.purgeSessionSendState(sid);
   };
 
@@ -89,11 +95,11 @@ export function createApp() {
       composer.attachmentDrafts.hasDraft() ||
       Object.keys(composer.sendingSessions()).length ||
       composer.unconfirmedSends().size ||
-      sessionCrud.creating() ||
+      newSession.creating() ||
       running() ||
       pendingPermissions().length ||
-      Object.values(sessionCrud.submittingPermissions()).some(Boolean) ||
-      sessionCrud.updatingSession() ||
+      Object.values(permissionReplies.submittingPermissions()).some(Boolean) ||
+      choice.updatingSession() ||
       composer.stopInFlight()
     );
   const build = createBuildReload(idle);
@@ -152,51 +158,49 @@ export function createApp() {
     authSession,
     actionFeedback,
     setActionFeedback,
+    composerDrafts,
+    sessionRevisions,
+    refreshSessionDirectory,
+    setSessionFilter,
+    setSheet,
+    leaveSettings,
   };
 
   const timeline = createTimeline({ ...page, loadOlderHistory: () => void bootstrap.loadOlderHistory() });
   const bootstrap = createRpcBootstrap({ ...page, timelineContainer: timeline.timelineContainer });
 
-  const sessionCrud = createSessionCrud({
+  const updateSession = sessionUpdater(page);
+  const choice = createSessionChoice({
     ...page,
-    draftSession: () => state().activeSessionId ?? undefined,
-    composerDrafts,
-    firstSession,
-    sessionRevisions,
     tierReady: bootstrap.tierReady,
     providerReady: bootstrap.providerReady,
     providerUnavailable: bootstrap.providerUnavailable,
-    refreshSessionDirectory,
-    purgeSessionCaches,
-    setSessionFilter,
-    leaveSettings,
-    setSheet,
+    updateSession,
     setUsageRefreshPending: (pending) => usage.setUsageRefreshPending(pending),
   });
-  const { currentTarget } = sessionCrud;
+  const { currentTarget } = choice;
+  const newSession = createNewSession({ ...page, defaultBaselineTier: choice.defaultBaselineTier, firstSession });
+  const sessionRename = createSessionRename({ ...page, updateSession });
+  const sessionDeletion = createSessionDeletion({ ...page, purgeSessionCaches });
+  const sessionActions = createSessionActions({ ...page, updateSession });
+  const permissionReplies = createPermissionReplies(page);
   const usage = createUsagePolling({ ...page, currentTarget });
 
   const composer = createComposerSubmit({
     ...page,
-    creating: sessionCrud.creating,
+    creating: newSession.creating,
     providers: bootstrap.providers,
     catalogState: bootstrap.catalogState,
     checkWaitExpired: bootstrap.checkWaitExpired,
     providerStatus: bootstrap.providerStatus,
     currentTarget,
     firstSession,
-    composerDrafts,
-    sessionRevisions,
-    homeWorkspace: sessionCrud.homeWorkspace,
-    createDefaultSession: sessionCrud.createDefaultSession,
-    refreshSessionDirectory,
-    setSessionFilter,
-    setSheet,
+    homeWorkspace: newSession.homeWorkspace,
+    createDefaultSession: newSession.createDefaultSession,
     getDraftOwner: () => draftOwner.owner(),
   });
   const draftOwner = createDraftOwner({
     ...page,
-    composerDrafts,
     draftSession: composer.draftSession,
     dropDrafts: composer.resetAllDraftState,
   });
@@ -225,18 +229,17 @@ export function createApp() {
     ...page,
     auth,
     unread,
-    composerDrafts,
     unsaved: () => settingsDirty() || composerDrafts.unsaved() || composer.attachmentDrafts.hasDraft(),
   });
   createShortcuts({
     ...page,
     ...timeline,
-    blocked: () => showLogin() || hasActiveModal() || sessionCrud.createModalOpen(),
-    openCreateModal: sessionCrud.openCreateModal,
+    blocked: () => showLogin() || hasActiveModal() || newSession.dialogOpen(),
+    openCreateModal: newSession.openDialog,
     togglePalette: () => setCmdOpen((open) => !open),
   });
   const fileDragging = createFileDrop({
-    accepts: () => view() === "chat" && !!authSession() && !hasActiveModal() && !sessionCrud.createModalOpen(),
+    accepts: () => view() === "chat" && !!authSession() && !hasActiveModal() && !newSession.dialogOpen(),
     onFiles: composer.attachmentDrafts.add,
   });
 
@@ -250,7 +253,6 @@ export function createApp() {
   const { openSession, selectSession } = createSessionOpener({
     ...page,
     setOpenedArchive: bootstrap.setOpenedArchive,
-    leaveSettings,
     closeSheet: () => setSheet(null),
     showChat: () => {
       subagents.closeChildSession();
@@ -277,7 +279,7 @@ export function createApp() {
   const sessionControls = createSessionControls({
     ...page,
     bootstrap,
-    sessionCrud,
+    choice,
     composer,
     openSettings,
     currentProvider: usage.currentProvider,
@@ -307,6 +309,8 @@ export function createApp() {
     ...connecting,
     ...auth,
     ...access,
+    ...choice,
+    ...permissionReplies,
     ...timeline,
     ...readers,
     ...receipt,
@@ -327,6 +331,7 @@ export function createApp() {
     dispatch,
     fileDragging,
     inspectorData,
+    newSession,
     pinUnsupported,
     queueWithdrawalEnabled,
     recheckProvider,
@@ -334,8 +339,10 @@ export function createApp() {
     revert,
     safeRpc,
     selectSession,
-    sessionCrud,
+    sessionActions,
+    sessionDeletion,
     sessionFilter,
+    sessionRename,
     sessionRevisions,
     setActionFeedback,
     setComposerFocused,
