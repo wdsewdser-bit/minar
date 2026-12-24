@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
+use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, ThinkingLevel, WireRequest};
 use serde_json::{json, Value};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +13,7 @@ use super::super::auth::AuthError;
 use super::super::{native, persistent};
 use super::accounts::{quota_now_ms, Account};
 use super::ChatGptSession;
+use crate::capabilities::{advertised_upper_effort, DynamicModelCapabilities};
 use crate::{BoxFuture, CapabilityTable, ImageResolver, ModelStream, RequestProvider};
 
 impl ChatGptSession {
@@ -122,18 +123,17 @@ pub(super) fn set_service_tier(payload: &mut Value, fast: bool) {
 
 pub(super) type PreparedAdapters = std::collections::VecDeque<PreparedBinding>;
 
+/// Keeps the binding of a request that is being started.
 struct PreparedInFlightGuard {
     bindings: Arc<Mutex<PreparedAdapters>>,
-    key: Option<String>,
+    key: String,
 }
 
 impl Drop for PreparedInFlightGuard {
     fn drop(&mut self) {
-        if let Some(key) = &self.key {
-            if let Ok(mut guard) = self.bindings.lock() {
-                if let Some(entry) = guard.iter_mut().rev().find(|b| &b.key == key) {
-                    entry.in_flight = entry.in_flight.saturating_sub(1);
-                }
+        if let Ok(mut guard) = self.bindings.lock() {
+            if let Some(entry) = guard.iter_mut().rev().find(|b| b.key == self.key) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
             }
         }
     }
@@ -145,102 +145,102 @@ pub(super) struct SessionProvider {
     pub(super) prepared: Arc<Mutex<PreparedAdapters>>,
 }
 
-impl RequestProvider for SessionProvider {
-    fn capabilities(&self) -> RequestCapabilities {
-        ChatGptProvider::subscription_capabilities()
-    }
-    fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.session.ensure_loaded_sync()?;
-        let account = self.session.active()?;
-        // The handoff is a local checkpoint, not permission to forward an old
-        // account's encrypted reasoning. Preserve public text and tool history.
-        if let Some(boundary) = r.messages.iter().rposition(|m| {
+impl SessionProvider {
+    /// The handoff to a fresh Persistent run is a local checkpoint, not permission to forward an old
+    /// account's encrypted reasoning. Public text and the tool history stay.
+    fn check_handoff(&self, account: &Account, r: &mut PreparedRequest) -> Result<(), ProviderError> {
+        let Some(boundary) = r.messages.iter().rposition(|m| {
             m.native_items.iter().any(|item| {
                 item.backend == "harness"
                     && item.kind == "job_notification"
                     && item.payload["kind"] == "quota.resume"
                     && item.payload["persistent_handoff"].is_object()
             })
-        }) {
-            if !self.session.is_persistent_run(r.run_id.as_str())
-                && r.messages[boundary + 1..].iter().all(|m| m.role != harness_types::Role::User)
+        }) else {
+            return Ok(());
+        };
+        if !self.session.is_persistent_run(r.run_id.as_str())
+            && r.messages[boundary + 1..].iter().all(|m| m.role != harness_types::Role::User)
+        {
+            let target = r.messages[boundary].native_items.iter().find_map(|item| {
+                item.payload["persistent_handoff"]["to"].as_str().and_then(|to| to.strip_prefix("gpt:"))
+            });
+            if target != Some(account.record.key.as_str())
+                || r.thinking != ThinkingLevel::Persistent
+                || !self.session.persistent_target_ready(&account.record.key)
             {
-                let target = r.messages[boundary].native_items.iter().find_map(|item| {
-                    item.payload["persistent_handoff"]["to"].as_str().and_then(|to| to.strip_prefix("gpt:"))
-                });
-                if target != Some(account.record.key.as_str())
-                    || r.thinking != harness_types::ThinkingLevel::Persistent
-                    || !self.session.persistent_target_ready(&account.record.key)
-                {
-                    return Err(persistent::unavailable());
-                }
-            }
-            for message in &mut r.messages[..boundary] {
-                message.native_items.retain(|i| i.kind != "reasoning");
-            }
-        }
-        let deadline = if r.thinking == harness_types::ThinkingLevel::Persistent {
-            if r.model_id != persistent::MODEL || r.quota_bucket_id.0 == "prefetch" {
                 return Err(persistent::unavailable());
             }
-            let deadline = self.session.persistent_deadline(&account, r.run_id.as_str())?;
-            // Reuse the ordinary content/tool codec, then replace the wire's reasoning object.
-            // An intermediate conventional effort is never sent.
-            r.thinking = harness_types::ThinkingLevel::Max;
-            Some(deadline)
-        } else {
-            None
+        }
+        for message in &mut r.messages[..boundary] {
+            message.native_items.retain(|i| i.kind != "reasoning");
+        }
+        Ok(())
+    }
+
+    /// The deadline of a Persistent run, None for every other level. The content and the tools of
+    /// such a run are written like any other, then the reasoning object is replaced: the level
+    /// written here is never sent.
+    fn take_persistent(
+        &self,
+        account: &Account,
+        r: &mut PreparedRequest,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ProviderError> {
+        if r.thinking != ThinkingLevel::Persistent {
+            return Ok(None);
+        }
+        if r.model_id != persistent::MODEL || r.quota_bucket_id.0 == "prefetch" {
+            return Err(persistent::unavailable());
+        }
+        let deadline = self.session.persistent_deadline(account, r.run_id.as_str())?;
+        r.thinking = ThinkingLevel::Max;
+        Ok(Some(deadline))
+    }
+
+    /// Moves the level to one the model advertises. The table says which these are.
+    fn fit_model(&self, r: &mut PreparedRequest) -> Result<Option<CapabilityTable>, ProviderError> {
+        let known = self.session.model_capabilities.lock().unwrap();
+        let Some(capability) = known.get(&r.model_id) else {
+            return Ok(None);
         };
         let mut table = None;
-        if let Some(capability) = self.session.model_capabilities.lock().unwrap().get(&r.model_id) {
-            use crate::capabilities::{advertised_upper_effort, DynamicModelCapabilities};
-            use harness_types::ThinkingLevel;
-            if let Some(raw) = capability["effort_levels"].as_array() {
-                let mut levels: Vec<ThinkingLevel> =
-                    raw.iter().filter_map(|level| serde_json::from_value(level.clone()).ok()).collect();
-                if levels.is_empty() && r.thinking == ThinkingLevel::Max {
-                    levels.push(ThinkingLevel::Off);
-                }
-                if let Some(effort) = advertised_upper_effort(&levels, r.thinking) {
-                    r.thinking = effort;
-                } else if !raw.is_empty() && !levels.contains(&r.thinking) {
-                    return Err(ProviderError::CapabilityUnsupported {
-                        capability: "ChatGPT model does not advertise the requested reasoning effort".into(),
-                    });
-                }
-                if !levels.is_empty() {
-                    let mut capabilities = CapabilityTable::default();
-                    let patch =
-                        DynamicModelCapabilities { supported_thinking_levels: Some(levels), ..Default::default() };
-                    capabilities.register_or_fold_provider_models(
-                        "chatgpt",
-                        "chatgpt",
-                        std::slice::from_ref(&r.model_id),
-                        &[(r.model_id.clone(), patch)].into_iter().collect(),
-                        None,
-                    );
-                    table = Some(capabilities);
-                }
+        if let Some(raw) = capability["effort_levels"].as_array() {
+            let mut levels: Vec<ThinkingLevel> =
+                raw.iter().filter_map(|level| serde_json::from_value(level.clone()).ok()).collect();
+            if levels.is_empty() && r.thinking == ThinkingLevel::Max {
+                levels.push(ThinkingLevel::Off);
             }
-            if capability["input_modalities"].as_array().is_some_and(|m| !m.iter().any(|v| v == "image"))
-                && r.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, harness_types::Block::Image { .. }))
-            {
+            if let Some(effort) = advertised_upper_effort(&levels, r.thinking) {
+                r.thinking = effort;
+            } else if !raw.is_empty() && !levels.contains(&r.thinking) {
                 return Err(ProviderError::CapabilityUnsupported {
-                    capability: "ChatGPT model does not advertise image input".into(),
+                    capability: "ChatGPT model does not advertise the requested reasoning effort".into(),
                 });
             }
+            if !levels.is_empty() {
+                let mut capabilities = CapabilityTable::default();
+                let patch = DynamicModelCapabilities { supported_thinking_levels: Some(levels), ..Default::default() };
+                capabilities.register_or_fold_provider_models(
+                    "chatgpt",
+                    "chatgpt",
+                    std::slice::from_ref(&r.model_id),
+                    &[(r.model_id.clone(), patch)].into_iter().collect(),
+                    None,
+                );
+                table = Some(capabilities);
+            }
         }
-        let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone())?);
-        let mut wire = provider.write(&r, table.as_ref().unwrap_or(CapabilityTable::shared()))?;
-        if let Some(deadline) = deadline {
-            persistent::encode(&mut wire.payload, deadline)?;
-        } else {
-            adapter::instructions_as_developer(&mut wire.payload);
+        if capability["input_modalities"].as_array().is_some_and(|m| !m.iter().any(|v| v == "image"))
+            && r.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, harness_types::Block::Image { .. }))
+        {
+            return Err(ProviderError::CapabilityUnsupported {
+                capability: "ChatGPT model does not advertise image input".into(),
+            });
         }
-        let fast = self.session.uses_fast_tier(&account);
-        set_service_tier(&mut wire.payload, fast);
-        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
-        let key = format!("{}:{}", wire.request_key, wire.wire_hash);
+        Ok(table)
+    }
+
+    fn remember(&self, binding: PreparedBinding) {
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.len() >= 512 {
             // Only evict idle entries so active/in-flight requests never lose their binding.
@@ -248,144 +248,81 @@ impl RequestProvider for SessionProvider {
                 prepared.remove(idx);
             }
         }
-        prepared.push_back(PreparedBinding { key, account, provider, fast, in_flight: 0 });
+        prepared.push_back(binding);
+    }
+
+    /// What this request was prepared for. It is not forgotten while the guard lives.
+    fn binding(&self, key: &str) -> Option<(PreparedBinding, PreparedInFlightGuard)> {
+        let mut prepared = self.prepared.lock().unwrap();
+        let entry = prepared.iter_mut().rev().find(|b| b.key == key)?;
+        entry.in_flight += 1;
+        Some((entry.clone(), PreparedInFlightGuard { bindings: self.prepared.clone(), key: key.to_owned() }))
+    }
+}
+
+impl RequestProvider for SessionProvider {
+    fn capabilities(&self) -> RequestCapabilities {
+        ChatGptProvider::subscription_capabilities()
+    }
+
+    fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
+        self.session.ensure_loaded_sync()?;
+        let account = self.session.active()?;
+        self.check_handoff(&account, &mut r)?;
+        let deadline = self.take_persistent(&account, &mut r)?;
+        let table = self.fit_model(&mut r)?;
+        let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone())?);
+        let mut wire = provider.write(&r, table.as_ref().unwrap_or(CapabilityTable::shared()))?;
+        match deadline {
+            Some(deadline) => persistent::encode(&mut wire.payload, deadline)?,
+            None => adapter::instructions_as_developer(&mut wire.payload),
+        }
+        let fast = self.session.uses_fast_tier(&account);
+        set_service_tier(&mut wire.payload, fast);
+        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
+        let key = format!("{}:{}", wire.request_key, wire.wire_hash);
+        self.remember(PreparedBinding { key, account, provider, fast, in_flight: 0 });
         Ok(wire)
     }
-    fn start(&self, mut r: WireRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let key = format!("{}:{}", r.request_key, r.wire_hash);
-        let prepared = {
-            let mut guard = self.prepared.lock().unwrap();
-            if let Some(entry) = guard.iter_mut().rev().find(|b| b.key == key) {
-                entry.in_flight += 1;
-                Some((entry.key.clone(), entry.account.clone(), entry.provider.clone(), entry.fast))
-            } else {
-                None
-            }
-        };
-        let session = self.session.clone();
-        let resolver = self.resolver.clone();
-        let bindings = self.prepared.clone();
+
+    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        let key = format!("{}:{}", request.request_key, request.wire_hash);
+        let bound = self.binding(&key);
+        let (session, resolver, bindings) = (self.session.clone(), self.resolver.clone(), self.prepared.clone());
         Box::pin(async move {
-            let has_cached_binding = prepared.is_some();
-            let _in_flight_guard =
-                PreparedInFlightGuard { bindings: bindings.clone(), key: has_cached_binding.then(|| key.clone()) };
-            let (key, mut account, mut provider, mut fast) = match prepared {
-                Some(found) => found,
-                None => {
-                    if r.payload.get("max_output_tokens").is_some() {
-                        return Err(ProviderError::Protocol {
-                            message: "ChatGPT keepalive request binding is no longer cached; re-prepare required"
-                                .into(),
-                        });
-                    }
-                    session.load().await?;
-                    let active = session.active()?;
-                    let provider = Arc::new(session.adapter_for(&active, resolver.clone())?);
-                    (key, active, provider, r.payload["service_tier"].is_string())
-                }
-            };
-            // Keepalive lowers the output cap on the exact wire; never move that probe to another account.
-            if r.payload.get("max_output_tokens").is_some() {
-                set_service_tier(&mut r.payload, fast);
-                return provider.send(&r, c).await;
-            }
-            let persistent = persistent::is_wire(&r.payload);
-            if persistent {
-                let active = session.active()?;
-                if !Arc::ptr_eq(&active.auth, &account.auth) || session.persistent_policy_for(&account).is_none() {
-                    return Err(persistent::unavailable());
-                }
-            }
-            if persistent {
-                // A persistent run is pinned to its account (no state moves between accounts), so a
-                // full subscription window must stop the request here: the next request would be
-                // billed as credits. The quota flow wraps the run and hands off to another account.
-                let now = quota_now_ms();
-                let full = account.usage_pressure(now).is_some_and(|used| used >= 100.0);
-                let cooling = account.cooldown(now).map(|c| c.until);
-                let on_credits = {
-                    let accounts = session.accounts.lock().unwrap();
-                    accounts.credits_fallback && account.credits_ok(now)
-                };
-                if (full || cooling.is_some()) && !on_credits {
-                    let reset = account.quota_reset(now).or(cooling);
-                    return Err(ProviderError::RateLimited {
-                        message: format!(
-                            "HTTP 429 {}",
-                            json!({"type":"subscription_reset","quota_exhausted":true,"reset_at_ms":reset})
-                        ),
-                        retry_after_ms: reset.and_then(|at| u64::try_from(at.saturating_sub(now)).ok()),
+            // A keep-alive lowers the output limit of a request that was sent before.
+            let keep_alive = request.payload.get("max_output_tokens").is_some();
+            let (binding, _in_flight) = match bound {
+                Some((binding, guard)) => (binding, Some(guard)),
+                None if keep_alive => {
+                    return Err(ProviderError::Protocol {
+                        message: "ChatGPT keepalive request binding is no longer cached; re-prepare required".into(),
                     });
                 }
-            }
-            let replacement = if persistent { None } else { session.replacement_for(&account).await? };
-            if let Some(next) = replacement {
-                provider = Arc::new(session.adapter_for(&next, resolver.clone())?);
-                account = next;
-                fast = session.uses_fast_tier(&account);
-                set_service_tier(&mut r.payload, fast);
-            }
-            let max_rotations = session.accounts.lock().unwrap().entries.len().max(1);
-            let mut tried = std::collections::HashSet::from([account.record.key.clone()]);
-            let mut rotations = 0usize;
-            let result = loop {
-                let error = match provider.send(&r, c.clone()).await {
-                    Ok(stream) => break Ok(stream),
-                    Err(error) => error,
-                };
-                let login = matches!(error, ProviderError::AuthRequired { .. });
-                if login {
-                    account.needs_login.store(true, Ordering::Release);
+                None => {
+                    session.load().await?;
+                    let account = session.active()?;
+                    let provider = Arc::new(session.adapter_for(&account, resolver.clone())?);
+                    let fast = request.payload["service_tier"].is_string();
+                    (PreparedBinding { key: key.clone(), account, provider, fast, in_flight: 0 }, None)
                 }
-                if persistent {
-                    if let ProviderError::RateLimited { message, retry_after_ms } = &error {
-                        if message.contains("quota_exhausted") {
-                            session.deny_credits(&account, message, *retry_after_ms);
-                        }
-                    }
-                    return Err(error);
-                }
-                if rotations >= max_rotations {
-                    return Err(error);
-                }
-                let next = if login {
-                    session.replacement_for(&account).await?
-                } else {
-                    session.on_exhausted(&account, &error, true).await?
-                };
-                let Some(next) = next.filter(|candidate| tried.insert(candidate.record.key.clone())) else {
-                    return Err(error);
-                };
-                rotations += 1;
-                provider = Arc::new(session.adapter_for(&next, resolver.clone())?);
-                account = next;
-                fast = session.uses_fast_tier(&account);
-                set_service_tier(&mut r.payload, fast);
             };
-            if !persistent && account.record.cooldown.is_some_and(|c| c.estimated) {
-                // Clear only this account's expired estimate, never a newer concurrent rejection.
-                let _op = session.operation.lock().await;
-                let candidate = {
-                    let accounts = session.accounts.lock().unwrap();
-                    accounts
-                        .entries
-                        .iter()
-                        .position(|a| {
-                            Arc::ptr_eq(&a.auth, &account.auth)
-                                && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms())
-                        })
-                        .map(|i| {
-                            let mut index = accounts.index();
-                            index.accounts[i].cooldown = None;
-                            (i, index)
-                        })
-                };
-                if let Some((i, index)) = candidate {
-                    if session.store_index_async(index).await.is_ok() {
-                        session.accounts.lock().unwrap().entries[i].record.cooldown = None;
-                    }
-                }
+            let PreparedBinding { account, provider, fast, .. } = binding;
+            let mut sending = Sending { session, resolver, request, account, provider, fast };
+            if keep_alive {
+                // Never move this probe to another account.
+                set_service_tier(&mut sending.request.payload, fast);
+                return sending.send(cancel).await;
             }
+            let stream = if persistent::is_wire(&sending.request.payload) {
+                sending.check_persistent()?;
+                sending.send_pinned(cancel).await?
+            } else {
+                let stream = sending.send_rotating(cancel).await?;
+                sending.clear_estimated_cooldown().await;
+                stream
+            };
+            let Sending { account, provider, fast, .. } = sending;
             account.needs_login.store(false, Ordering::Release);
             let account_ref = metering_account_ref(&account.record.key);
             if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|b| b.key == key) {
@@ -393,8 +330,130 @@ impl RequestProvider for SessionProvider {
                 binding.provider = provider;
                 binding.fast = fast;
             }
-            result.map(|inner| Box::pin(MeteredAccountStream { account_ref: Some(account_ref), inner }) as ModelStream)
+            Ok(Box::pin(MeteredAccountStream { account_ref: Some(account_ref), inner: stream }) as ModelStream)
         })
+    }
+}
+
+/// A request on its way, and the account it goes out with now.
+struct Sending {
+    session: Arc<ChatGptSession>,
+    resolver: Option<Arc<dyn ImageResolver>>,
+    request: WireRequest,
+    account: Account,
+    provider: Arc<ChatGptProvider>,
+    fast: bool,
+}
+
+impl Sending {
+    /// One attempt with the current account.
+    async fn send(&self, cancel: CancellationToken) -> Result<ModelStream, ProviderError> {
+        self.provider.send(&self.request, cancel).await
+    }
+
+    fn move_to(&mut self, next: Account) -> Result<(), ProviderError> {
+        self.provider = Arc::new(self.session.adapter_for(&next, self.resolver.clone())?);
+        self.account = next;
+        self.fast = self.session.uses_fast_tier(&self.account);
+        set_service_tier(&mut self.request.payload, self.fast);
+        Ok(())
+    }
+
+    /// Marks the account when the error says that it has to sign in again.
+    fn needs_login(&self, error: &ProviderError) -> bool {
+        let login = matches!(error, ProviderError::AuthRequired { .. });
+        if login {
+            self.account.needs_login.store(true, Ordering::Release);
+        }
+        login
+    }
+
+    /// A Persistent run is pinned to its account (no state moves between accounts), so a full
+    /// subscription window must stop the request here: the next request would be billed as credits.
+    /// The quota flow wraps the run and hands off to another account.
+    fn check_persistent(&self) -> Result<(), ProviderError> {
+        let (session, account) = (&self.session, &self.account);
+        if !Arc::ptr_eq(&session.active()?.auth, &account.auth) || session.persistent_policy_for(account).is_none() {
+            return Err(persistent::unavailable());
+        }
+        let now = quota_now_ms();
+        let full = account.usage_pressure(now).is_some_and(|used| used >= 100.0);
+        let cooling = account.cooldown(now).map(|c| c.until);
+        let on_credits = session.accounts.lock().unwrap().credits_fallback && account.credits_ok(now);
+        if !(full || cooling.is_some()) || on_credits {
+            return Ok(());
+        }
+        let reset = account.quota_reset(now).or(cooling);
+        Err(ProviderError::RateLimited {
+            message: format!(
+                "HTTP 429 {}",
+                json!({"type":"subscription_reset","quota_exhausted":true,"reset_at_ms":reset})
+            ),
+            retry_after_ms: reset.and_then(|at| u64::try_from(at.saturating_sub(now)).ok()),
+        })
+    }
+
+    async fn send_pinned(&self, cancel: CancellationToken) -> Result<ModelStream, ProviderError> {
+        let error = match self.send(cancel).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => error,
+        };
+        self.needs_login(&error);
+        if let ProviderError::RateLimited { message, retry_after_ms } = &error {
+            if message.contains("quota_exhausted") {
+                self.session.deny_credits(&self.account, message, *retry_after_ms);
+            }
+        }
+        Err(error)
+    }
+
+    /// Goes on with the next account when this one is used up or signed out, with each account once.
+    async fn send_rotating(&mut self, cancel: CancellationToken) -> Result<ModelStream, ProviderError> {
+        if let Some(next) = self.session.replacement_for(&self.account).await? {
+            self.move_to(next)?;
+        }
+        let mut tried = std::collections::HashSet::from([self.account.record.key.clone()]);
+        loop {
+            let error = match self.send(cancel.clone()).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => error,
+            };
+            let next = if self.needs_login(&error) {
+                self.session.replacement_for(&self.account).await?
+            } else {
+                self.session.on_exhausted(&self.account, &error, true).await?
+            };
+            match next.filter(|candidate| tried.insert(candidate.record.key.clone())) {
+                Some(next) => self.move_to(next)?,
+                None => return Err(error),
+            }
+        }
+    }
+
+    /// The account answered: forget its expired estimate, never a newer concurrent rejection.
+    async fn clear_estimated_cooldown(&self) {
+        if !self.account.record.cooldown.is_some_and(|c| c.estimated) {
+            return;
+        }
+        let session = &self.session;
+        let _op = session.operation.lock().await;
+        let cleared = {
+            let accounts = session.accounts.lock().unwrap();
+            let expired = accounts.entries.iter().position(|a| {
+                Arc::ptr_eq(&a.auth, &self.account.auth)
+                    && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms())
+            });
+            expired.map(|i| {
+                let mut index = accounts.index();
+                index.accounts[i].cooldown = None;
+                (i, index)
+            })
+        };
+        if let Some((i, index)) = cleared {
+            if session.store_index_async(index).await.is_ok() {
+                session.accounts.lock().unwrap().entries[i].record.cooldown = None;
+            }
+        }
     }
 }
 

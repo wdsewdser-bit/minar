@@ -160,6 +160,35 @@ async fn a_keep_alive_repeats_the_account_and_the_tier_that_answered() {
 }
 
 #[tokio::test]
+async fn an_answer_ends_the_login_mark_and_an_estimated_limit_that_has_passed() {
+    let (s, http) = fixture(vec![]).await;
+    s.accounts.lock().unwrap().entries[0].record.cooldown =
+        Some(Cooldown { until: quota_now_ms() - 1, attempts: 1, estimated: true });
+    s.set_auto_rotate(false).await.unwrap(); // writes the limit to the vault
+    let alice = s.accounts.lock().unwrap().entries[0].clone();
+    alice.needs_login.store(true, Ordering::Release);
+    assert!(start(&s).await.is_ok());
+    assert_eq!(*http.sent.lock().unwrap(), ["alice"]);
+    assert!(!alice.needs_login.load(Ordering::Acquire));
+    assert!(s.accounts.lock().unwrap().entries[0].record.cooldown.is_none());
+    assert!(s.storage.load_index().unwrap().unwrap().accounts[0].cooldown.is_none());
+}
+
+#[tokio::test]
+async fn a_prepared_request_is_kept_only_while_it_is_being_started() {
+    let (s, _) = fixture(vec![]).await;
+    let in_flight = || s.prepared.lock().unwrap().iter().map(|b| b.in_flight).sum::<usize>();
+    let p = s.provider(None);
+    let wire = p.prepare(request()).unwrap();
+    let starting = p.start(wire.clone(), CancellationToken::new());
+    assert_eq!(in_flight(), 1);
+    drop(starting);
+    assert_eq!(in_flight(), 0, "never polled");
+    assert!(p.start(wire, CancellationToken::new()).await.is_ok());
+    assert_eq!(in_flight(), 0);
+}
+
+#[tokio::test]
 async fn three_account_rotation_reaches_third_account() {
     let http = Arc::new(Upstream { fail: vec!["alice", "bob"], ..Default::default() });
     let s = Arc::new(ChatGptSession {

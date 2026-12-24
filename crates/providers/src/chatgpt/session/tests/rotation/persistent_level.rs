@@ -1,33 +1,29 @@
 //! The Persistent level: one account, one native run, and the handoff to a fresh one.
 
 use super::*;
+use crate::chatgpt::persistent::{Policy, MODEL};
+
+fn persistent_request() -> PreparedRequest {
+    use harness_types::*;
+    PreparedRequest { model_id: MODEL.into(), tier: Tier::XHigh, thinking: ThinkingLevel::Persistent, ..request() }
+}
+
+/// Alice may start Persistent runs.
+fn allow_alice(s: &ChatGptSession) {
+    let policy = Policy { budget_seconds: 86_400, refresh_seconds: Some(43_200) };
+    s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
+    *s.persistent_policy.lock().unwrap() = Some((ChatGptSession::key(&tokens("alice")), policy));
+}
 
 #[tokio::test]
 async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
-    use crate::chatgpt::persistent::{Policy, MODEL};
     use harness_types::*;
     let (s, http) = fixture(vec!["alice"]).await;
-    let account_key = ChatGptSession::key(&tokens("alice"));
     let p = s.provider(None);
-    let mut request = PreparedRequest {
-        session_id: "s".into(),
-        run_id: "r".into(),
-        step_id: "one".into(),
-        provider_id: "chatgpt".into(),
-        model_id: MODEL.into(),
-        tier: Tier::XHigh,
-        thinking: ThinkingLevel::Persistent,
-        quota_bucket_id: native::QUOTA_BUCKET.into(),
-        system_layers: vec![],
-        messages: vec![],
-        tools_schema: json!([]),
-        max_output_tokens: 16,
-    };
+    let mut request = persistent_request();
     assert!(p.prepare(request.clone()).is_err());
     assert!(http.sent.lock().unwrap().is_empty());
-    s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
-    *s.persistent_policy.lock().unwrap() =
-        Some((account_key, Policy { budget_seconds: 86_400, refresh_seconds: Some(43_200) }));
+    allow_alice(&s);
     assert_eq!(s.thinking_capabilities()[MODEL]["native_persistent"], true);
     let first = p.prepare(request.clone()).unwrap();
     assert_eq!(first.payload["reasoning"], json!({"effort":"disabled","context":"all_turns","summary":"auto"}));
@@ -95,29 +91,10 @@ async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
 
 #[tokio::test]
 async fn persistent_request_stops_before_sending_once_the_window_is_full() {
-    use crate::chatgpt::persistent::{Policy, MODEL};
-    use harness_types::*;
     let (s, http) = fixture(vec!["alice"]).await;
-    let account_key = ChatGptSession::key(&tokens("alice"));
     let p = s.provider(None);
-    let request = PreparedRequest {
-        session_id: "s".into(),
-        run_id: "r".into(),
-        step_id: "one".into(),
-        provider_id: "chatgpt".into(),
-        model_id: MODEL.into(),
-        tier: Tier::XHigh,
-        thinking: ThinkingLevel::Persistent,
-        quota_bucket_id: native::QUOTA_BUCKET.into(),
-        system_layers: vec![],
-        messages: vec![],
-        tools_schema: json!([]),
-        max_output_tokens: 16,
-    };
-    s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
-    *s.persistent_policy.lock().unwrap() =
-        Some((account_key, Policy { budget_seconds: 86_400, refresh_seconds: Some(43_200) }));
-    let wire = p.prepare(request).unwrap();
+    allow_alice(&s);
+    let wire = p.prepare(persistent_request()).unwrap();
     let entries = s.accounts.lock().unwrap().entries.clone();
     sample_usage(&entries[0], 100, quota_now_ms());
     let Err(ProviderError::RateLimited { message, retry_after_ms: Some(delay) }) =
@@ -128,6 +105,22 @@ async fn persistent_request_stops_before_sending_once_the_window_is_full() {
     assert!(message.contains("\"quota_exhausted\":true") && message.contains("reset_at_ms"), "{message}");
     assert!(delay > 0);
     assert!(http.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_persistent_run_on_credits_ends_when_they_are_refused() {
+    let (s, http) = fixture(vec!["alice"]).await;
+    allow_alice(&s);
+    s.set_credits_fallback(true);
+    let alice = s.accounts.lock().unwrap().entries[0].clone();
+    let usage = json!({"rate_limit":{"primary_window":{"used_percent":100}},"credits":{"has_credits":true}});
+    alice.quota.lock().unwrap().observe_usage(&usage, quota_now_ms());
+    assert!(alice.credits_ok(quota_now_ms()));
+    let p = s.provider(None);
+    let wire = p.prepare(persistent_request()).unwrap();
+    assert!(matches!(p.start(wire, CancellationToken::new()).await, Err(ProviderError::RateLimited { .. })));
+    assert_eq!(*http.sent.lock().unwrap(), ["alice"], "the run does not move to bob");
+    assert!(!alice.credits_ok(quota_now_ms()));
 }
 
 #[tokio::test]
