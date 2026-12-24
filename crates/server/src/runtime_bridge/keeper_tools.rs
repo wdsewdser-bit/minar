@@ -128,6 +128,7 @@ impl RuntimeService {
     }
 
     /// Resume CDP and the log watchers after GO; no process is spawned from this snapshot.
+    /// One that cannot be resumed does not hold up the others; the error names every loss.
     pub async fn restore_keeper_tools_after_go(
         &self,
         handoff: KeeperToolHandoff,
@@ -140,29 +141,46 @@ impl RuntimeService {
             .expect("keeper tools")
             .clone()
             .ok_or_else(|| "keeper tools were not configured".to_owned())?;
-        keeper.browser.restore_hot(handoff.browser)?;
+        let mut lost = Vec::new();
+        if let Err(error) = keeper.browser.restore_hot(handoff.browser) {
+            lost.push(format!("browser: {error}"));
+        }
         let runners: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, _, runner)| (sid, runner)).collect();
         for (sid, state) in handoff.daemons {
-            let runner = self.keeper_handoff_runner(&runners, &sid)?;
-            runner.gateway.lock().expect("gateway").daemons().attach_after_go(state).map_err(|e| e.to_string())?;
+            let restored = self.keeper_handoff_runner(&runners, &sid).and_then(|runner| {
+                runner.gateway.lock().expect("gateway").daemons().attach_after_go(state).map_err(|e| e.to_string())
+            });
+            if let Err(error) = restored {
+                lost.push(format!("daemons of {sid}: {error}"));
+            }
         }
         if adopt_bash {
             // Re-establish verification leases before another script can mutate the workspace.
             let mut programs = handoff.run_code;
             programs.sort_by_key(|(_, program)| !program.holds_write_lease());
             for (sid, program) in programs {
-                self.keeper_handoff_runner(&runners, &sid)?
-                    .adopt_keeper_run_code(keeper.process.clone(), program)
-                    .await?;
+                let adopted = match self.keeper_handoff_runner(&runners, &sid) {
+                    Ok(runner) => runner.adopt_keeper_run_code(keeper.process.clone(), program).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = adopted {
+                    lost.push(format!("run_code of {sid}: {error}"));
+                }
             }
             for (sid, jobs) in handoff.bash {
-                let runner = self.keeper_handoff_runner(&runners, &sid)?;
-                for job in jobs {
-                    runner.adopt_keeper_bash(job)?;
+                let adopted = self
+                    .keeper_handoff_runner(&runners, &sid)
+                    .and_then(|runner| jobs.into_iter().try_for_each(|job| runner.adopt_keeper_bash(job)));
+                if let Err(error) = adopted {
+                    lost.push(format!("bash of {sid}: {error}"));
                 }
             }
         }
-        Ok(())
+        if lost.is_empty() {
+            Ok(())
+        } else {
+            Err(lost.join("; "))
+        }
     }
 
     fn keeper_handoff_runner(

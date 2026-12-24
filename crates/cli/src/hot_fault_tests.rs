@@ -70,7 +70,10 @@ const activeWriter = () => {
         break;
       case 'detach':
         log('detach');
-        if (scenario === 'detach_ack_timeout') break; // Keep the real SQLite writer.
+        // Keep the real SQLite writer.
+        if (scenario === 'detach_ack_timeout') break;
+        if (scenario === 'detach_refused') { await send({ok:false,unchanged:true,error:'synthetic child stopped'}); break; }
+        if (scenario === 'detach_failed') { await send({ok:false,error:'synthetic half detach'}); break; }
         db.exec('COMMIT'); db.close();
         await yes('detached');
         if (scenario === 'detach_exit_timeout') break; // Release replied, but process lives on.
@@ -430,7 +433,10 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
         assert!(status["previous_brain_commit"].is_null(), "{status}");
     } else {
         assert!(kept.unwrap().running, "a settled hot switch keeps keeper processes");
-        if matches!(scenario, "validate_timeout" | "fence_timeout" | "late_fence" | "late_fence_error") {
+        if matches!(
+            scenario,
+            "validate_timeout" | "fence_timeout" | "late_fence" | "late_fence_error" | "detach_refused"
+        ) {
             assert_eq!(manager.status()["brain_pid"], original_pid);
         }
     }
@@ -542,6 +548,27 @@ async fn hot_managed_detach_deadline_requires_confirmed_old_exit_before_cold_rec
         );
         assert!(writes.is_empty(), "{scenario}: the manifest must not be replayed");
     }
+}
+
+/// The old brain checked its turns and gave nothing up: abort it back into service.
+#[tokio::test]
+async fn hot_managed_detach_refusal_keeps_the_same_old_brain() {
+    let (status, phases, writes) = exercise("detach_refused", Some("synthetic-deployer")).await;
+    assert_eq!(status, DeployStatus::NotSwitched { reason: "synthetic child stopped".into() });
+    assert_eq!(phases, ["old:boot", "old:arm", "new:prepared", "old:fence", "new:validate", "old:detach", "old:abort"]);
+    assert!(writes.is_empty());
+}
+
+/// A refusal without the marker may have given up some turns, so only a restart is safe.
+#[tokio::test]
+async fn hot_managed_unmarked_detach_failure_restarts_the_old_release() {
+    let (status, phases, writes) = exercise("detach_failed", None).await;
+    assert_eq!(
+        status,
+        DeployStatus::RecoveryFailed { reason: "synthetic half detach; old brain no longer confirmed serving".into() }
+    );
+    assert_eq!(phases, ["old:boot", "new:prepared", "old:fence", "new:validate", "old:detach", "old:boot"]);
+    assert!(writes.is_empty());
 }
 
 #[tokio::test]

@@ -2,23 +2,27 @@
 
 use super::*;
 
+type StoreResult<T> = std::result::Result<T, harness_store::StoreError>;
+
 /// 后端原生会话引用的持久化键：按后端种类与会话区分，重启后据此续接。
 /// Meta key for a backend-native resume ref, scoped by backend kind and session.
 fn backend_resume_key(backend_kind: &str, session_id: &str) -> String {
     format!("provider_resume:{backend_kind}:{session_id}")
 }
 
-/// 读取某会话持久化的后端原生会话引用 / Load the persisted native resume ref of a session.
-pub(super) fn load_backend_resume(store: &Store, backend_kind: &str, session_id: &str) -> Option<String> {
+/// A failed read or write of the native conversation state ends the step. Going on as if nothing were stored
+/// would open a new conversation, and the user would lose the cached one without a word.
+pub(super) fn store_error(error: harness_store::StoreError) -> ProviderError {
+    ProviderError::Protocol { message: error.to_string() }
+}
+
+/// The native conversation a later turn of this session can resume.
+pub(super) fn load_backend_resume(store: &Store, backend_kind: &str, session_id: &str) -> StoreResult<Option<String>> {
     let key = backend_resume_key(backend_kind, session_id);
-    let raw: Option<String> = store
-        .read_with(move |c| {
-            Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1", [&key], |r| r.get::<_, String>(0)).ok())
-        })
-        .ok()
-        .flatten();
-    let value: Value = serde_json::from_str(raw.as_deref()?).ok()?;
-    value.get("native_ref").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    let raw = store.read_with(|c| harness_store::meta::get_raw(c, &key))?;
+    let saved: Option<Value> = raw.and_then(|raw| serde_json::from_str(&raw).ok());
+    let native_ref = saved.as_ref().and_then(|saved| saved["native_ref"].as_str()).map(str::trim);
+    Ok(native_ref.filter(|s| !s.is_empty()).map(str::to_owned))
 }
 
 /// A handoff pins the SDK prefix to the native ref, not to the changing Harness assembly.
@@ -27,22 +31,19 @@ pub(super) fn load_claude_resume_system_prompt(
     kind: &str,
     sid: &str,
     native_ref: &str,
-) -> Option<String> {
+) -> StoreResult<Option<String>> {
     let key = backend_resume_key(kind, sid);
-    store
-        .read_with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT json_extract(value_json,'$.system_prompt') FROM meta
+    store.read_with(|c| {
+        let mut stmt = c.prepare(
+            "SELECT json_extract(value_json,'$.system_prompt') FROM meta
             WHERE key=?1 AND json_extract(value_json,'$.native_ref')=?2",
-            )?;
-            let mut rows = stmt.query((&key, native_ref))?;
-            match rows.next()? {
-                Some(row) => Ok(row.get(0)?),
-                None => Ok(None),
-            }
-        })
-        .ok()
-        .flatten()
+        )?;
+        let mut rows = stmt.query((&key, native_ref))?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(None),
+        }
+    })
 }
 
 /// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
@@ -53,19 +54,30 @@ pub(super) fn persist_backend_resume(
     native_ref: &str,
     run: &str,
 ) -> bool {
-    let native_ref = native_ref.trim();
+    let Some(save) = save_backend_resume(backend_kind, session_id, native_ref, run) else { return false };
+    saved_backend_resume(backend_kind, session_id, store.write_with(move |tx, _| save(tx)))
+}
+
+/// The write that saves a native reference, or none for an empty one.
+fn save_backend_resume(
+    backend_kind: &str,
+    session_id: &str,
+    native_ref: &str,
+    run: &str,
+) -> Option<impl Fn(&rusqlite::Transaction<'_>) -> StoreResult<()> + Send + 'static> {
+    let native_ref = native_ref.trim().to_owned();
     if native_ref.is_empty() {
-        return false;
+        return None;
     }
     let key = backend_resume_key(backend_kind, session_id);
     let value = json!({ "native_ref": native_ref }).to_string();
-    let claude = backend_kind.starts_with("claude");
-    let (sid, run, native_ref) = (session_id.to_owned(), run.to_owned(), native_ref.to_owned());
-    let res: std::result::Result<(), harness_store::StoreError> = store.write_with(move |tx, _| {
+    let claude = harness_types::is_claude_kind(backend_kind);
+    let (sid, run) = (session_id.to_owned(), run.to_owned());
+    Some(move |tx: &rusqlite::Transaction<'_>| {
         // A queued checkpoint from the retiring native stream cannot overwrite the committed candidate.
         if claude && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_handoff' AND json_extract(payload_json,'$.old_native_session')=?3)",
-            (sid,run,native_ref), |r| r.get::<_, bool>(0))? { return Ok(()); }
+            (&sid, &run, &native_ref), |r| r.get::<_, bool>(0))? { return Ok(()); }
         tx.execute(
             "INSERT INTO meta(key,value_json) VALUES (?1,?2)
              ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
@@ -73,11 +85,14 @@ pub(super) fn persist_backend_resume(
             (&key, &value, claude),
         )?;
         Ok(())
-    });
-    if let Err(e) = &res {
+    })
+}
+
+fn saved_backend_resume(backend_kind: &str, session_id: &str, saved: StoreResult<()>) -> bool {
+    if let Err(e) = &saved {
         eprintln!("failed to persist backend resume ref ({backend_kind}/{session_id}): {e}");
     }
-    res.is_ok()
+    saved.is_ok()
 }
 
 /// 清除某会话持久化的后端原生会话引用（用于路由切换后强制新开原生会话）。
@@ -92,9 +107,66 @@ pub(super) fn clear_backend_resume(store: &Store, backend_kind: &str, session_id
     }
 }
 
+fn native_model_key(session_id: &str) -> String {
+    format!("claude_native_model:{session_id}")
+}
+
+/// The model that wrote the native Claude conversation of a session.
+pub(super) fn native_model(store: &Store, session_id: &str) -> StoreResult<Option<String>> {
+    store.read_with(|c| harness_store::meta::get(c, &native_model_key(session_id)))
+}
+
+/// Record the model that is about to use the native conversation. A switch drops the stored resume ref in the
+/// same transaction: when the first turn on the new model fails, the next one must not resume the old conversation.
+pub(super) fn claim_native_model(
+    store: &Store,
+    backend_kind: &str,
+    session_id: &str,
+    model_id: &str,
+    switched: bool,
+) -> StoreResult<()> {
+    let resume_key = backend_resume_key(backend_kind, session_id);
+    let model_key = native_model_key(session_id);
+    let model_id = model_id.to_owned();
+    store.write_with(move |tx, _| {
+        if switched {
+            harness_store::meta::delete(tx, &resume_key)?;
+        }
+        harness_store::meta::set(tx, &model_key, &model_id)
+    })
+}
+
+/// Saves the native conversation of a running turn, so that a restarted process resumes the same one.
+#[derive(Clone)]
+pub(super) struct BackendCheckpointSink {
+    pub store: Store,
+    pub session_id: String,
+    pub backend_kind: String,
+}
+
 impl BackendCheckpointSink {
-    pub(super) fn persist(&self, native_ref: &str, run: &str) -> bool {
-        persist_backend_resume(&self.store, &self.backend_kind, &self.session_id, native_ref, run)
+    pub(super) async fn save_native_ref(&self, native_ref: &str, run: &str) -> bool {
+        let Some(save) = save_backend_resume(&self.backend_kind, &self.session_id, native_ref, run) else {
+            return false;
+        };
+        saved_backend_resume(&self.backend_kind, &self.session_id, persistence::write_in_order(&self.store, save).await)
+    }
+
+    /// The place in the native transcript that a rewind to the end of this run needs. Only Claude has one.
+    pub(super) async fn save_anchor(&self, anchor: &str, run: &str) -> StoreResult<()> {
+        if !harness_types::is_claude_kind(&self.backend_kind) {
+            return Ok(());
+        }
+        let key = format!("backend_anchor:{}:{run}", self.session_id);
+        let value = json!({ "anchor": anchor }).to_string();
+        persistence::write_in_order(&self.store, move |tx| harness_store::meta::set_raw(tx, &key, &value)).await
+    }
+
+    /// The backend has seen the context change up to `seq`: do not send it again.
+    pub(super) async fn acknowledge_context(&self, seq: u64) -> StoreResult<()> {
+        let key = format!("context_ack:{}:{}", self.backend_kind, self.session_id);
+        persistence::write_in_order(&self.store, move |tx| harness_store::meta::set_raw(tx, &key, &seq.to_string()))
+            .await
     }
 }
 
@@ -123,16 +195,6 @@ pub(super) fn pending_backend_context(
     load().map_err(|e| ProviderError::Protocol { message: e.to_string() })
 }
 
-pub(super) fn acknowledge_backend_context(
-    store: &Store,
-    sid: &str,
-    kind: &str,
-    seq: u64,
-) -> std::result::Result<(), ProviderError> {
-    let key = format!("context_ack:{kind}:{sid}");
-    store.write_with(move |tx,_| {tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,seq.to_string()))?; Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})
-}
-
 pub(super) fn checkpoint_native_ref(store: &Store, sid: &str, checkpoint: &str) -> Option<(String, u64)> {
     harness_runtime::rewind::sealed_checkpoint_native_ref(store, sid, checkpoint)
 }
@@ -145,7 +207,7 @@ pub(super) fn validate_claude_checkpoint_anchor(
     sid: &str,
     anchor: &str,
 ) -> std::result::Result<(), RuntimeError> {
-    let native = load_backend_resume(store, kind, sid)
+    let native = load_backend_resume(store, kind, sid)?
         .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no persisted native session".into()))?;
     if bridge.claude_session_id(sid).as_deref().is_some_and(|live| live != native) {
         return Err(RuntimeError::InvalidArgument(
@@ -591,3 +653,7 @@ impl RuntimeService {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoints_tests.rs"]
+mod tests;

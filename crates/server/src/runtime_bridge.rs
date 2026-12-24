@@ -63,12 +63,13 @@ use crate::{
 };
 
 mod backend_streams;
+use backend_streams::{BackendStreamAdapter, LiveBridgeStream, StepIdentity, StepIds, StepWindow, TurnLiveState};
 mod checkpoints;
 mod ready_deltas;
-use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;
 use checkpoints::load_backend_resume;
 use checkpoints::pending_backend_context;
+use checkpoints::BackendCheckpointSink;
 mod provider_backend;
 use provider_backend::message_text;
 mod keeper_run_code;
@@ -158,77 +159,12 @@ pub struct ProviderEntry {
     pub provider: Option<Arc<dyn RequestProvider>>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct TurnLiveState {
-    session_id: String,
-    agy_gateway_route: Option<bool>,
-    message_id: String,
-    last_step_id: String,
-    step_has_emitted: bool,
-    run_started_emitted: bool,
-    #[serde(default)]
-    hot_persist_failed: bool,
-    rev: u64,
-    text: String,
-    reasoning: String,
-    #[serde(default)]
-    thinking_tokens: Option<u64>,
-}
-
-/// 包装 ModelStream，整回合共用同一 message_id 与单调 revision 推送 LiveBlock，确保回合结束时一次性退役。
-/// Wraps ModelStream using one message_id and monotonic rev per turn so turn finalization retires all live state.
-struct LiveBridgeStream {
-    inner: ModelStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    step_id: String,
-    live_state: Arc<Mutex<TurnLiveState>>,
-    provider_id: String,
-    model_id: String,
-    context_window: Option<u64>,
-    context_window_source: Option<String>,
-    physical_window: Option<u64>,
-    clamped: bool,
-    run_id: String,
-    has_context_snapshot: bool,
-    hot_durable: bool,
-    part_failure: Option<Arc<Mutex<Option<String>>>>,
-    pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
-    stream_open: Arc<AtomicBool>,
-}
-
-/// 把后端原生会话引用写回 store，供重启后按会话续接。
-/// Sink persisting backend-native resume refs so a restarted process resumes the same conversation.
-#[derive(Clone)]
-struct BackendCheckpointSink {
-    store: Store,
-    session_id: String,
-    backend_kind: String,
-}
-
-/// 多供应商运行时后端 / Multi-provider RuntimeBackend backed by RequestProviders.
-struct AgyModelStreamAdapter {
-    inner: BackendStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    run_id: String,
-    /// 重启后期望续接的原生引用；用于检测后端静默另起新会话。
-    expected_resume_ref: Option<String>,
-    /// 事件中的 checkpoint 引用 -> 可用于续接的原生会话引用
-    /// （agy: conversation_id；claude: claude_session_id）。
-    resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
-    checkpoint_sink: Option<BackendCheckpointSink>,
-    persisted_ref: Option<String>,
-    warned_divergence: bool,
-    checkpoints_committed: bool,
-    pending_context_ack: Option<u64>,
-}
-
 struct RegisteredProvider {
     entry: ProviderEntry,
     keeper: Arc<crate::cache_keepalive::ProviderRegistration>,
 }
 
+/// The runtime backend: every provider channel behind one `RuntimeBackend`.
 pub struct ProviderRegistry {
     pub(crate) chatgpt: Arc<harness_providers::chatgpt::session::ChatGptSession>,
     pub(crate) agy_accounts: Arc<harness_providers::agy_accounts::AgyAccountSession>,
@@ -496,7 +432,7 @@ pub struct RuntimeService {
 }
 
 mod hot;
-pub use hot::HOT_HANDOFF_VERSION;
+pub use hot::{HotDetachError, HOT_HANDOFF_VERSION};
 mod config_tiers;
 mod context_usage;
 mod data_controls;

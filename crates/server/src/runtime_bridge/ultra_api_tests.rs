@@ -595,7 +595,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
         assert_eq!(card_state, "needs_work", "the lead returned without passing its frozen check");
         assert_eq!(phase.as_deref(), Some("standby"));
         assert!(bridge.claude_session_id(&member).is_none(), "standby does not keep a bridge worker");
-        let native = load_backend_resume(&f.service.store, "claude-bridge", &member);
+        let native = load_backend_resume(&f.service.store, "claude-bridge", &member).unwrap();
         assert_eq!(native.as_deref(), Some("synthetic-member"));
         f.service
             .turn_send(
@@ -615,7 +615,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
         })
         .await
         .expect("second lead job resumed the original resident native thread");
-        assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &member), native);
+        assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &member).unwrap(), native);
         assert_eq!(f.events(&lead, "subagent.started").iter().filter(|e| e["child_id"] == member).count(), 2);
     }
     bridge.shutdown(Duration::from_secs(2)).await;

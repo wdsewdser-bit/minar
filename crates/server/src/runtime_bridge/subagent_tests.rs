@@ -2883,7 +2883,10 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
     assert_eq!(budget_events[0]["native"], "child-native-5");
     assert_eq!(budget_events[0]["rollovers"], 4);
     assert!(f.service.registry.agy_mcp().session_env(&child).is_err());
-    assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-5"));
+    assert_eq!(
+        load_backend_resume(&f.service.store, "claude-bridge", &child).unwrap().as_deref(),
+        Some("child-native-5")
+    );
 
     f.service
         .turn_send(
@@ -2917,7 +2920,10 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
         messages.last().map(|e| &e["text"])
     );
     assert_eq!(f.events(&child, "context.bridge_handoff").len(), 6);
-    assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
+    assert_eq!(
+        load_backend_resume(&f.service.store, "claude-bridge", &child).unwrap().as_deref(),
+        Some("child-native-6")
+    );
     assert_eq!(notes(&sid), parent_notes);
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
@@ -3044,7 +3050,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     let txt1 = fin1["text"].as_str().unwrap();
     let child_id = txt1.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
     assert_eq!(
-        load_backend_resume(&f.service.store, "claude-bridge", &child_id).as_deref(),
+        load_backend_resume(&f.service.store, "claude-bridge", &child_id).unwrap().as_deref(),
         Some("claude-native-123"),
         "native claude_session_id must be persisted for child"
     );

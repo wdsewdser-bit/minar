@@ -163,7 +163,7 @@ pub(super) struct Fixture {
     pub(super) service: Arc<RuntimeService>,
     pub(super) model: Arc<Model>,
     pub(super) admin: Device,
-    restarts: Restarts,
+    pub(super) restarts: Restarts,
     pub(super) _dir: FixtureDir,
 }
 impl Fixture {
@@ -2397,7 +2397,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         .unwrap();
     let (seq, spec) = pending_backend_context(&f.service.store, &sid, "claude").unwrap().unwrap();
     assert_eq!(spec.reason, harness_types::events::ContextActivationReason::SkeletalHandoff);
-    let mut failed = AgyModelStreamAdapter {
+    let failed = BackendStreamAdapter {
         inner: Box::pin(futures_util::stream::iter(vec![Err(ProviderError::Protocol {
             message: "injected failure".into(),
         })])),
@@ -2416,10 +2416,10 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         checkpoints_committed: true,
         pending_context_ack: Some(seq),
     };
-    assert!(failed.next().await.unwrap().is_err());
+    assert!(failed.into_stream().next().await.unwrap().is_err());
     let restarted = f.restart();
     assert_eq!(pending_backend_context(&restarted.store, &sid, "claude").unwrap().unwrap().0, seq);
-    let mut succeeded = AgyModelStreamAdapter {
+    let succeeded = BackendStreamAdapter {
         inner: Box::pin(futures_util::stream::iter(vec![Ok(BackendEvent::Model(ModelEvent::Finished {
             finish_reason: "stop".into(),
             native_finish_reason: None,
@@ -2439,7 +2439,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         checkpoints_committed: true,
         pending_context_ack: Some(seq),
     };
-    assert!(succeeded.next().await.unwrap().is_ok());
+    assert!(succeeded.into_stream().next().await.unwrap().is_ok());
     assert!(pending_backend_context(&restarted.store, &sid, "claude").unwrap().is_none());
     assert!(pending_backend_context(&restarted.store, &sid, "agy").unwrap().is_some());
 }
@@ -2686,7 +2686,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     let warnings = f.events(&sid, "provider.warning");
     assert!(warnings.iter().any(|w| w["code"] == "SQUASH_HANDOFF_ONLY"));
     assert!(warnings.iter().any(|w| w["code"] == "AGY_HANDOFF_REBUILD"));
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-new"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-new"));
     bridge.close_session(&sid);
 }
 
@@ -2703,7 +2703,7 @@ async fn restart_resumes_persisted_agy_conversation() {
     finish_raw_run(&f, &sid, "run-1");
     assert!(events.iter().any(|e| matches!(e, ModelEvent::TextDelta { text } if text == "hi")));
     assert_eq!(
-        load_backend_resume(&f.service.store, "agy", &sid).as_deref(),
+        load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(),
         Some("conv-serving-1"),
         "CheckpointCaptured must be persisted"
     );
@@ -2729,7 +2729,7 @@ async fn restart_resumes_persisted_agy_conversation() {
         "restarted bridge must resume the persisted conversation: {}",
         mock2.last_argv()
     );
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-serving-1"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-serving-1"));
 
     // 后端静默另起新会话时，必须显式发出 provider.warning，而不是当作新会话。
     mock2.push(vec![agy_init_line("conv-unexpected"), agy_result_line("conv-unexpected", "reset")], Duration::ZERO);
@@ -3456,7 +3456,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
     })
     .await
     .unwrap();
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-pre-switch"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-pre-switch"));
 
     // Flip agy_gateway: off -> on
     f.service
@@ -3608,7 +3608,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
             .any(|w| w["code"] == "AGY_ROUTE_SWITCH" && w["direction"] == "on_to_off"),
         "expected on_to_off AGY_ROUTE_SWITCH warning"
     );
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-fresh-after-gw"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-fresh-after-gw"));
 
     server_task.await.unwrap();
     bridge.shutdown(Duration::from_secs(1)).await;

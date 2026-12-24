@@ -1,7 +1,6 @@
 //! Durable runtime events, idempotent commands, and RPC error mapping.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 macro_rules! query_dedupe_in_tx {
     ($tx:expr, $cmd:expr) => {{
@@ -134,27 +133,20 @@ pub(crate) fn append_internal_event(
     event_id: Option<String>,
     at_ms: i64,
 ) -> Result<u64> {
-    append_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms, None)
-}
-
-// The stream can be dropped while the blocking job is queued. Check inside the
-// writer transaction so a cancelled job cannot append past later terminal writes.
-pub(super) fn append_stream_event(
-    dispatcher: &Dispatcher,
-    sid: &str,
-    kind: &str,
-    run: &str,
-    payload: Value,
-    at_ms: i64,
-    stream_open: &Arc<AtomicBool>,
-) -> bool {
-    match append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, Some(stream_open)) {
-        Ok(seq) => seq != 0,
-        Err(error) => {
-            record_runtime_error(dispatcher, sid, Some(run), kind, &error.to_string());
-            false
-        }
-    }
+    let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
+    dispatcher.commit(|store| {
+        store.write_with(move |tx, _| {
+            let next_seq = event.insert(tx)?;
+            let PreparedEvent { sid, etype, payload_str, .. } = event;
+            if etype == "run.started" {
+                tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
+            } else if etype == "run.finished" {
+                tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
+            }
+            Ok(next_seq as u64)
+        })
+        .map_err(Error::from)
+    })
 }
 
 #[derive(Clone)]
@@ -219,54 +211,77 @@ impl PreparedEvent {
     }
 }
 
-// Keep the original rows, timestamps, seq/gseq and pending-compaction marks.
-// Only the SQLite commit is shared. No stream ownership is held by the writer.
-pub(super) fn queue_message_part(
+/// Queue an event of a running turn without waiting for its commit. It keeps its place among the other writes of
+/// the turn, whatever happens to the stream it came from. `done` runs on the writer thread and must not use the store.
+pub(super) fn queue_event(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    kind: &str,
+    run: &str,
+    payload: Value,
+    done: impl FnOnce(std::result::Result<(), harness_store::StoreError>) + Send + 'static,
+) -> Result<()> {
+    let event = PreparedEvent::new(sid, kind, Some(run), payload, None, auth::now_ms())?;
+    dispatcher.enqueue_stream_part(move |tx| event.insert(tx).map(|_| ()), done)
+}
+
+/// Wait off the worker thread until all queued events are committed. This also ends the writer's batch window early.
+pub(super) async fn flush_queued_events(dispatcher: &Dispatcher) -> Result<()> {
+    let dispatcher = dispatcher.clone();
+    crate::blocking(move || dispatcher.flush_stream_parts()).await
+}
+
+/// `append_observed_event` for a running stream: in order with its other writes, and the worker stays free.
+pub(super) async fn observe_stream_event(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    kind: &'static str,
+    run: &str,
+    payload: Value,
+) {
+    let (done, committed) = oneshot::channel();
+    let queued = queue_event(dispatcher, sid, kind, run, payload, move |result| {
+        let _ = done.send(result.map_err(|e| e.to_string()));
+    });
+    let _ = flush_queued_events(dispatcher).await;
+    let result = match queued {
+        Ok(()) => committed.await.unwrap_or_else(|_| Err("the writer stopped".to_owned())),
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(error) = result {
+        record_stream_error(dispatcher, sid, run, kind, error).await;
+    }
+}
+
+/// `record_runtime_error` off the worker thread.
+pub(super) async fn record_stream_error(
     dispatcher: &Dispatcher,
     sid: &str,
     run: &str,
-    payload: Value,
-    failure: Arc<Mutex<Option<String>>>,
-) -> Result<()> {
-    let event = PreparedEvent::new(sid, "message.part", Some(run), payload, None, auth::now_ms())?;
-    dispatcher.enqueue_stream_part(
-        move |tx| event.insert(tx).map(|_| ()),
-        move |result| {
-            if let Err(error) = result {
-                failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| error.to_string());
-            }
-        },
-    )
+    phase: &'static str,
+    error: String,
+) {
+    let (dispatcher, sid, run) = (dispatcher.clone(), sid.to_owned(), run.to_owned());
+    let recorded = crate::blocking(move || {
+        record_runtime_error(&dispatcher, &sid, Some(&run), phase, &error);
+        Ok(())
+    });
+    let _ = recorded.await;
 }
 
-fn append_event(
-    dispatcher: &Dispatcher,
-    stream_id: &str,
-    event_type: &str,
-    run_id: Option<&str>,
-    payload: Value,
-    event_id: Option<String>,
-    at_ms: i64,
-    stream_open: Option<&Arc<AtomicBool>>,
-) -> Result<u64> {
-    let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
-    let stream_open = stream_open.cloned();
-    dispatcher.commit(|store| {
-        store.write_with(move |tx, _| {
-            if stream_open.as_ref().is_some_and(|open| !open.load(Ordering::Acquire)) {
-                return Ok(0);
-            }
-            let next_seq = event.insert(tx)?;
-            let PreparedEvent { sid, etype, payload_str, .. } = event;
-            if etype == "run.started" {
-                tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
-            } else if etype == "run.finished" {
-                tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
-            }
-            Ok(next_seq as u64)
-        })
-        .map_err(Error::from)
-    })
+/// Queue SQL behind everything already handed to the writer, and wait for its commit off the worker thread.
+/// It keeps its place even when the caller is dropped: a cancelled turn never writes after its own end.
+pub(super) async fn write_in_order(
+    store: &Store,
+    op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), harness_store::StoreError> + Send + 'static,
+) -> std::result::Result<(), harness_store::StoreError> {
+    let (done, committed) = oneshot::channel();
+    store.enqueue_stream_write(op, move |result| {
+        let _ = done.send(result);
+    })?;
+    let store = store.clone();
+    let _ = tokio::task::spawn_blocking(move || store.flush_stream_parts()).await;
+    committed.await.unwrap_or(Err(harness_store::StoreError::ChannelClosed))
 }
 
 /// One write per page, so other sessions' writes go in between instead of waiting for a whole long turn.
