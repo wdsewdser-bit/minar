@@ -521,8 +521,6 @@ where
                             squash_input,
                             tower_state: snapshot,
                             file_change_cut: self.last_file_change_cut,
-                            rebuild_layer3: false,
-                            features: self.features.clone(),
                         },
                         tx_through,
                     )?;
@@ -534,9 +532,6 @@ where
                             &mut self.tx_start_checkpoint,
                             entry,
                         );
-                    }
-                    if let (Some(engine), Some(new_state)) = (self.tower_engine.as_mut(), s_out.new_tower_state) {
-                        engine.replace_state(new_state);
                     }
                     s_out.outcome
                 } else {

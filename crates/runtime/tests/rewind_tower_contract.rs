@@ -7,11 +7,10 @@ use futures_core::Stream;
 use harness_context::{estimate_tokens, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, SquashOutcome};
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::{
-    execute_store_pin_toggle, execute_store_revert_with_hook, execute_store_rewind_squash,
-    execute_store_skeletal_handoff, reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest,
-    ContextAssemblyConfig, ContextRevertMode, ManualClock, RestoreApplyHook, RevertRequest, RevertTarget,
-    RuntimeBackend, SessionActorConfig, SessionActorHandle, StoreRewindSquashRequest, TierRouterConfig, ToolExecResult,
-    ToolRunner, TowerEngine, TurnRequest, WindowUsageSource,
+    execute_store_pin_toggle, execute_store_revert_with_hook, execute_store_skeletal_handoff,
+    reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest, ContextAssemblyConfig,
+    ContextRevertMode, ManualClock, RestoreApplyHook, RevertRequest, RevertTarget, RuntimeBackend, SessionActorConfig,
+    SessionActorHandle, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine, TurnRequest, WindowUsageSource,
 };
 use harness_store::{
     CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreConfig, StoreError,
@@ -2928,37 +2927,6 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     let after_squash = handle.submit_turn(TurnRequest::new("Continue after the squash")).await.unwrap();
     assert!(baseline.prefix_blake3.is_some());
     assert_eq!(after_squash.prefix_blake3, baseline.prefix_blake3);
-
-    // 若明确请求 rebuild_layer3 = true，则推进新 epoch 并原子持久化同一状态
-    let rebuilt_out = execute_store_rewind_squash(
-        &store,
-        &StoreRewindSquashRequest {
-            session_id: session_id.clone(),
-            squash_input: harness_context::RewindSquashInput {
-                features: HarnessFeatures::default(),
-                capabilities: RequestCapabilities::native_api(200_000),
-                tx_start_checkpoint_id: Some(cp1.clone()),
-                tx_start_through_seq: snap1.checkpoints[0].through_seq,
-                tx_start_native_ref: None,
-                from_seq: snap1.checkpoints[0].through_seq + 1,
-                through_seq: snap_after.window_messages.last().map(|m| m.seq).unwrap_or(0),
-                has_applied_file_writes: true,
-                explicit_squash_requested: true,
-                preflight_status: harness_context::PreflightGateStatus::Passed,
-                rationales: vec![],
-                file_diffs: vec![],
-                window_messages: snap_after.window_messages.clone(),
-            },
-            tower_state: snap_after.tower_state.clone(),
-            file_change_cut: 0,
-            rebuild_layer3: true,
-            features: HarnessFeatures::default(),
-        },
-    )
-    .unwrap();
-    let after_rebuild = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    assert_eq!(after_rebuild.tower_state.epoch_no, snap_before.epoch_no + 1);
-    assert_eq!(Some(after_rebuild.tower_state), rebuilt_out.new_tower_state);
 
     handle.shutdown().await.unwrap();
 }

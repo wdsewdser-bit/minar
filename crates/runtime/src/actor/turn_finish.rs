@@ -580,8 +580,6 @@ where
                             squash_input,
                             tower_state: tower_snapshot,
                             file_change_cut: self.last_file_change_cut,
-                            rebuild_layer3: false,
-                            features: self.features.clone(),
                         };
                         let squash_res =
                             tokio::task::spawn_blocking(move || execute_store_rewind_squash(&store, &squash_req))

@@ -2,7 +2,7 @@ use super::*;
 
 /// 在 Store 单写事务中执行事务级 Rewind-Squash（组装 -> 标记已折叠消息 -> 写入 SystemSquash 与检查点）。
 /// Execute transaction-level Rewind-Squash and persist events atomically via single write tx.
-pub fn execute_store_rewind_squash(
+pub(crate) fn execute_store_rewind_squash(
     store: &Store,
     req: &StoreRewindSquashRequest,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
@@ -74,7 +74,6 @@ fn execute_store_rewind_squash_inner(
             outcome,
             sealed_checkpoint_id: None,
             sealed_checkpoint: None,
-            new_tower_state: None,
             persisted_events: Vec::new(),
         });
     };
@@ -91,18 +90,6 @@ fn execute_store_rewind_squash_inner(
     });
     if let Some(idx) = squash_msg_idx {
         rewound_messages[idx].id = MessageId(next_uid("msg-squash"));
-    }
-
-    let mut working_state = req.tower_state.clone();
-    let prev_epoch_id = working_state.epoch_id.clone();
-    let mut epoch_advanced = false;
-    if req.rebuild_layer3 {
-        working_state.epoch_no += 1;
-        working_state.epoch_id = EpochId(format!("epoch-{}", working_state.epoch_no));
-        let mut working_engine = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), working_state);
-        working_engine.rebuild_sealed_layer3(&req.features, rewound_messages);
-        working_state = working_engine.state().clone();
-        epoch_advanced = true;
     }
 
     let kept_ids: BTreeSet<String> = rewound_messages.iter().map(|m| m.id.0.clone()).collect();
@@ -124,11 +111,10 @@ fn execute_store_rewind_squash_inner(
     let sid = req.session_id.clone();
     let through_seq = req.squash_input.through_seq;
     let file_change_cut = req.file_change_cut;
-    let epoch_no = working_state.epoch_no;
-    let epoch_id = working_state.epoch_id.clone();
+    let tower_state = req.tower_state.clone();
+    let epoch_no = tower_state.epoch_no;
     let basis_cp = req.squash_input.tx_start_checkpoint_id.clone();
     let basis_cp_for_spec = basis_cp.clone();
-    let working_state_for_spec = working_state.clone();
     let mut rewound_for_tx = rewound_messages.clone();
     let summary_clone = summary.clone();
     let tokens_before: u64 = req
@@ -239,7 +225,7 @@ fn execute_store_rewind_squash_inner(
         }
 
         let spec = build_context_spec_payload(
-            &working_state_for_spec,
+            &tower_state,
             ContextActivationReason::RewindSquash,
             rewound_for_tx.clone(),
             basis_cp_for_spec,
@@ -261,10 +247,10 @@ fn execute_store_rewind_squash_inner(
         next_seq += 1;
         let ctx_ev_id = next_uid("ev-ctx-squash");
         let ctx_ev = PersistentEvent::ContextActivated {
-            epoch_id,
+            epoch_id: tower_state.epoch_id.clone(),
             reason: ContextActivationReason::RewindSquash,
             context_spec_ref: spec_ref.clone(),
-            previous_epoch_id: Some(prev_epoch_id),
+            previous_epoch_id: Some(tower_state.epoch_id),
             tokens_freed: Some(tokens_saved),
             trigger: None,
         };
@@ -326,21 +312,12 @@ fn execute_store_rewind_squash_inner(
             "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
             (next_seq as i64, sid.as_str()),
         )?;
-        if epoch_advanced {
-            tx.execute(
-                "UPDATE session
-                 SET epoch_no = ?1, active_checkpoint_id = ?2, tx_start_checkpoint_id = NULL, updated_at_ms = ?3
-                 WHERE id = ?4",
-                (epoch_no as i64, cp_id.as_str(), now_ms, sid.as_str()),
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE session
-                 SET active_checkpoint_id = ?1, tx_start_checkpoint_id = NULL, updated_at_ms = ?2
-                 WHERE id = ?3",
-                (cp_id.as_str(), now_ms, sid.as_str()),
-            )?;
-        }
+        tx.execute(
+            "UPDATE session
+             SET active_checkpoint_id = ?1, tx_start_checkpoint_id = NULL, updated_at_ms = ?2
+             WHERE id = ?3",
+            (cp_id.as_str(), now_ms, sid.as_str()),
+        )?;
 
         let cp_entry = CheckpointEntry {
             checkpoint_id: cp_id,
@@ -363,7 +340,6 @@ fn execute_store_rewind_squash_inner(
         outcome,
         sealed_checkpoint_id: Some(cp_id_ret),
         sealed_checkpoint: Some(sealed_checkpoint),
-        new_tower_state: Some(working_state),
         persisted_events,
     })
 }

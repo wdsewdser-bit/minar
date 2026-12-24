@@ -371,27 +371,21 @@ pub struct ReconstructedSessionContext {
 
 /// Store 级 Rewind-Squash 执行请求 / Store-backed Rewind-Squash execution request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StoreRewindSquashRequest {
+pub(crate) struct StoreRewindSquashRequest {
     pub session_id: SessionId,
     pub squash_input: RewindSquashInput,
     pub tower_state: TowerStateSnapshot,
     pub file_change_cut: u64,
-    #[serde(default)]
-    pub rebuild_layer3: bool,
-    #[serde(default)]
-    pub features: HarnessFeatures,
 }
 
 /// Store 级 Rewind-Squash 执行结果 / Result of Store-backed Rewind-Squash execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StoreRewindSquashOutcome {
+pub(crate) struct StoreRewindSquashOutcome {
     pub outcome: SquashOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_checkpoint_id: Option<CheckpointId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_checkpoint: Option<CheckpointEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_tower_state: Option<TowerStateSnapshot>,
     pub persisted_events: Vec<(u64, PersistentEvent)>,
 }
 
@@ -480,7 +474,6 @@ pub(super) struct PreparedFileRestore {
     pub(super) path_display: String,
     pub(super) path_key: String,
     pub(super) abs_path: PathBuf,
-    pub(super) before_exists: bool,
     pub(super) before_bytes: Option<Vec<u8>>,
     pub(super) before_blake3: Option<String>,
     pub(super) sampled_disk_blake3: Option<String>,
@@ -494,13 +487,10 @@ pub(super) struct PlannedFileRestore {
     pub(super) path_display: String,
     pub(super) path_key: String,
     pub(super) abs_path: PathBuf,
-    pub(super) before_exists: bool,
-    pub(super) before_bytes: Option<Vec<u8>>,
     pub(super) before_blake3: Option<String>,
     pub(super) last_after_blake3: Option<String>,
     pub(super) pre_revert_disk_bytes: Option<Arc<[u8]>>,
     pub(super) restored_disk_blake3: Option<String>,
-    pub(super) last_change_id: ChangeId,
 }
 
 #[cfg(test)]

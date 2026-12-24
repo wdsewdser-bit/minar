@@ -60,18 +60,21 @@ pub use types::{
     apply_checkpoint_sealed, resolve_squash_checkpoint, sealed_checkpoint_native_ref, CheckpointEntry,
     ContextRevertMode, ContextSpecPayload, FileChangeReplayState, FileRestoreConflict, FileRestoreReport,
     PinToggleOutcome, ReconstructedSessionContext, RestoreApplyHook, RevertOutcome, RevertPreview,
-    RevertPreviewConflict, RevertPreviewPath, RevertRequest, RevertTarget, StoreHandoffOutcome,
-    StoreRewindSquashOutcome, StoreRewindSquashRequest, StoreTurnCommitRequest, TurnCommitOutcome, TxAuditStatus,
+    RevertPreviewConflict, RevertPreviewPath, RevertRequest, RevertTarget, StoreHandoffOutcome, StoreTurnCommitRequest,
+    TurnCommitOutcome, TxAuditStatus,
 };
+pub(crate) use types::{StoreRewindSquashOutcome, StoreRewindSquashRequest};
 
 pub use recovery_journal::recover_interrupted_reverts;
 
 pub use revert::{execute_store_revert, execute_store_revert_with_hook, preflight_store_revert, preview_store_revert};
 
-pub(crate) use compaction::{execute_store_api_delegation_handoff, execute_store_rewind_squash_with_job_withdrawal};
+pub(crate) use compaction::{
+    execute_store_api_delegation_handoff, execute_store_rewind_squash, execute_store_rewind_squash_with_job_withdrawal,
+};
 pub use compaction::{
-    execute_store_bridge_handoff, execute_store_rewind_squash, execute_store_skeletal_handoff,
-    execute_store_skeletal_handoff_with_trigger, BridgeFirstRequestMetrics, NativeHandoffCommit,
+    execute_store_bridge_handoff, execute_store_skeletal_handoff, execute_store_skeletal_handoff_with_trigger,
+    BridgeFirstRequestMetrics, NativeHandoffCommit,
 };
 
 pub use mutations::{
