@@ -8,5 +8,6 @@ import "./inspector-tabs.ts";
 import "./long-session.ts";
 import "./number-field.ts";
 import "./popovers.ts";
+import "./revert.ts";
 import "./settings.ts";
 import "./thinking-scroll.ts";

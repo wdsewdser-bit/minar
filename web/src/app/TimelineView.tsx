@@ -30,15 +30,12 @@ export function TimelineView() {
     openSubagent,
     queueWithdrawalEnabled,
     ready,
-    resetRevertReview,
+    revert,
     running,
     runningBackgroundJobs,
     safeRpc,
     sessionCrud,
     setActionFeedback,
-    setRevertMode,
-    setRevertProblem,
-    setRevertTarget,
     setTimelineContainer,
     setTimelineContent,
     state,
@@ -110,17 +107,12 @@ export function TimelineView() {
                 onConfigure={() => openSettings("providers")}
                 onPin={(id, pinned) => void sessionCrud.handleTogglePin("message", id, pinned)}
                 onFork={(msg) => void sessionCrud.handleForkSession(msg.seq, msg.seq ? `#${msg.seq}` : undefined)}
-                onRevert={(msg, turn) => {
-                  resetRevertReview();
-                  setRevertMode("context_only");
-                  setRevertProblem("");
-                  setRevertTarget({
-                    sessionId: msg.session_id,
-                    messageId: msg.message_id,
-                    turn,
-                    text: msg.text,
-                  });
-                }}
+                onRevert={(msg, turn) =>
+                  revert.open(
+                    { sessionId: msg.session_id, messageId: msg.message_id, turn, text: msg.text },
+                    "context_only",
+                  )
+                }
                 onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
                 onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
                 onShowReceipt={canReadReceipt() ? openReceipt : undefined}

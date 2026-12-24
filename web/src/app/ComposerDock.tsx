@@ -21,20 +21,18 @@ export function ComposerDock() {
     blockedSendMessage,
     bootstrap,
     canManage,
-    canUndoRevert,
     client,
     composer,
     controls,
     currentWindow,
     expiringQuota,
-    handleUndoRevert,
     isUnsupported,
     lastRunUsage,
     openInspectorTab,
     pendingPermissions,
     pill,
     ready,
-    reverting,
+    revert,
     running,
     scopes,
     sessionCrud,
@@ -53,16 +51,16 @@ export function ComposerDock() {
   } = useApp();
   return (
     <div class="composer-dock col">
-      <Show when={canUndoRevert()}>
+      <Show when={revert.canUndo()}>
         <div class="revert-undo" role="status">
           <span>已回退对话上下文，发送下一条消息前可以撤销。</span>
           <button
             type="button"
             class="btn-secondary"
-            disabled={!ready() || reverting()}
-            onClick={() => void handleUndoRevert()}
+            disabled={!ready() || revert.reverting()}
+            onClick={() => void revert.undo()}
           >
-            {reverting() ? "撤销中…" : "撤销回退"}
+            {revert.reverting() ? "撤销中…" : "撤销回退"}
           </button>
         </div>
       </Show>

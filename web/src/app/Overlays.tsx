@@ -4,6 +4,7 @@ import { Icon } from "../components/Icon.tsx";
 import { createLazyPage, LazyDialog } from "../components/LazyPage.tsx";
 import { ApprovalInbox } from "../features/approvals/ApprovalInbox.tsx";
 import { HistorySearchDialog } from "../features/history/HistorySearchDialog.tsx";
+import { RevertDialog } from "../features/revert/RevertDialog.tsx";
 import { CreateSessionDialog } from "../features/sessions/CreateSessionDialog.tsx";
 import { DeleteSessionDialog } from "../features/sessions/DeleteSessionDialog.tsx";
 import { RenameSessionDialog } from "../features/sessions/RenameSessionDialog.tsx";
@@ -18,7 +19,7 @@ const receiptDialog = createLazyPage(() => import("../features/runs/RunReceiptDi
 export function Overlays() {
   const app = useApp();
   const {
-    RevertDialog,
+    revert,
     activeSessions,
     approvalInboxOpen,
     archivedSessions,
@@ -132,7 +133,7 @@ export function Overlays() {
         onSubmit={(e) => void sessionCrud.confirmRename(e)}
       />
 
-      <RevertDialog />
+      <RevertDialog revert={revert} />
       <ConfirmHost />
     </>
   );

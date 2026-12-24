@@ -9,7 +9,7 @@ import { createComposerSubmit } from "../features/composer/createComposerSubmit.
 import { FirstSession } from "../features/composer/firstSession.ts";
 import { createInspectorData } from "../features/inspector/createInspectorData.ts";
 import { createLedgerReader } from "../features/ledger/createLedger.ts";
-import { createRevert } from "../features/revert/createRevert.tsx";
+import { createRevert } from "../features/revert/createRevert.ts";
 import { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import type { SessionFilter } from "../features/sessions/sessionFilter.ts";
 import { createDecisionWarmer } from "../features/settings/cards/decision.ts";
@@ -560,7 +560,6 @@ export function createApp() {
     ...auth,
     ...timeline,
     ...readers,
-    ...revert,
     ...runStatus,
     ...sessionControls,
     actionFeedback,
@@ -605,6 +604,7 @@ export function createApp() {
     ready,
     recheckProvider,
     refreshTower,
+    revert,
     running,
     runningBackgroundJobs,
     safeRpc,

@@ -3,10 +3,10 @@ import type { DurableEvent, ProviderStatus, SessionDirectoryItem } from "../../s
 /** Every method has its own parameters. */
 type Params = Record<string, any>;
 
-const DEVICE = { id: "device", scopes: ["read", "send", "approve", "manage", "exec"] };
-
 /** A server inside the page. It answers the login requests and the RPC socket, so a test can run the real App. */
 export class FakeBackend {
+  /** The device that the page is signed in as. A scenario can take scopes away before the page starts. */
+  device = { id: "device", scopes: ["read", "send", "approve", "manage", "exec"] };
   online = true;
   readonly calls: { method: string; params: Params }[] = [];
   readonly sessions: SessionDirectoryItem[] = [];
@@ -66,7 +66,13 @@ export class FakeBackend {
   }
 
   /** Stores an event and sends it to the pages, as the server does for every event. */
-  emit(session_id: string, type: string, data: Record<string, unknown> = {}, run_id?: string): DurableEvent {
+  emit(
+    session_id: string,
+    type: string,
+    data: Record<string, unknown> = {},
+    run_id?: string,
+    operation_id?: string,
+  ): DurableEvent {
     const timeline = this.timelines.get(session_id) ?? [];
     this.timelines.set(session_id, timeline);
     const gseq = String(++this.gseq);
@@ -80,6 +86,7 @@ export class FakeBackend {
       event_version: 1,
       at_ms: Date.now(),
       ...(run_id ? { run_id } : {}),
+      ...(operation_id ? { operation_id } : {}),
       data,
     };
     timeline.push(event);
@@ -107,7 +114,7 @@ export class FakeBackend {
       if (!this.online) throw new TypeError("Failed to fetch");
       return path === "/healthz"
         ? Response.json({})
-        : Response.json({ device_id: DEVICE.id, scopes: DEVICE.scopes, csrf_token: "csrf" });
+        : Response.json({ device_id: this.device.id, scopes: this.device.scopes, csrf_token: "csrf" });
     };
     const backend = this;
     Object.assign(window, {
@@ -132,7 +139,7 @@ export class FakeBackend {
         server_instance_id: "server",
         protocol: { major: 1, minor: 0 },
         log_epoch: "epoch",
-        device: DEVICE,
+        device: this.device,
         limits: { max_frame_bytes: 1 << 20 },
         capabilities: { methods: Object.keys(this.replies) },
       });
