@@ -1,5 +1,6 @@
-import { createSignal, For, Show } from "solid-js";
+import { createMemo, createSelector, createSignal, For, Show } from "solid-js";
 import { Choices } from "./components/Choices.tsx";
+import { KeyedFor } from "./components/KeyedFor.tsx";
 import { zhReason } from "./lib/text.ts";
 import {
   autoThinkingReason,
@@ -273,20 +274,21 @@ export interface ModelThinkingProps {
   onConfigure: () => void;
 }
 
-/** 弹层内容：已启用模型（按供应商分组）、当前模型的思考强度、档位 / Panel: enabled models, thinking for the current model, tier. */
+/** Inside of the layer: enabled models by provider, thinking for the current model, tier. */
 export function ModelThinkingPanel(props: ModelThinkingProps) {
   const [query, setQuery] = createSignal("");
   const highlight = listHighlight();
   const optionRefs = new Map<string, HTMLButtonElement>();
-  const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
-  const target = () => displayTarget(props.target, selected());
+  // The list can hold hundreds of models, and every row asks for these values.
+  const selected = createMemo(() => props.providers.find((p) => p.provider_id === props.target.provider_id));
+  const target = createMemo(() => displayTarget(props.target, selected()));
   const levels = () => sessionThinkingChoices(selected(), target().model_id, props.pool);
   const autoReason = () =>
     props.thinkingAutoEnabled ? autoThinkingReason(selected(), props.target.model_id, props.pool) : null;
-  const groups = () =>
-    props.providers
+  const groups = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    return props.providers
       .map((p) => {
-        const q = query().trim().toLowerCase();
         let list = providerModels(p, props.pool);
         if (p.provider_id === target().provider_id && target().model_id && !list.includes(target().model_id))
           list = [target().model_id, ...list];
@@ -300,18 +302,24 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
         return { p, list };
       })
       .filter((g) => g.list.length > 0);
+  });
   const total = () => props.providers.reduce((n, p) => n + providerModels(p, props.pool).length, 0);
   const pick = (p: ProviderStatus, m: string) => {
     props.onModel(normalizeTarget({ ...props.target, provider_id: p.provider_id, model_id: m }, p, props.pool));
   };
-  const enabledOptions = () =>
-    props.disabled
-      ? []
-      : groups().flatMap((g) =>
-          g.p.available ? g.list.map((m) => ({ key: optionKey(g.p.provider_id, m), p: g.p, m })) : [],
-        );
-  const enabledKeys = () => enabledOptions().map((o) => o.key);
-  const activeKey = () => highlight.active(enabledKeys());
+  const enabledOptions = createMemo(
+    () =>
+      new Map(
+        props.disabled
+          ? []
+          : groups()
+              .filter((g) => g.p.available)
+              .flatMap((g) => g.list.map((m) => [optionKey(g.p.provider_id, m), { p: g.p, m }])),
+      ),
+  );
+  const enabledKeys = createMemo(() => [...enabledOptions().keys()]);
+  const activeKey = createMemo(() => highlight.active(enabledKeys()));
+  const isActive = createSelector(activeKey);
   const onListKeyDown = (e: KeyboardEvent) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       const keys = enabledKeys();
@@ -322,8 +330,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
       return;
     }
     if (e.key === "Enter") {
-      const key = activeKey();
-      const hit = key ? enabledOptions().find((o) => o.key === key) : undefined;
+      const hit = enabledOptions().get(activeKey() ?? "");
       if (hit) {
         e.preventDefault();
         pick(hit.p, hit.m);
@@ -359,8 +366,9 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
           onMouseLeave={() => highlight.leave()}
           onKeyDown={onListKeyDown}
         >
-          <For
+          <KeyedFor
             each={groups()}
+            by={(g) => g.p.provider_id}
             fallback={
               <p class="empty-hint">
                 没有可用模型。
@@ -373,28 +381,27 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
             {(g) => (
               <>
                 <div class="select-group">
-                  <span>{g.p.provider_id}</span>
-                  <Show when={!g.p.available}>
-                    <span class="warn-text" title={zhReason(g.p.reason)}>
-                      {unavailableProviderLabel(g.p)}
+                  <span>{g().p.provider_id}</span>
+                  <Show when={!g().p.available}>
+                    <span class="warn-text" title={zhReason(g().p.reason)}>
+                      {unavailableProviderLabel(g().p)}
                     </span>
                   </Show>
                   <button
                     type="button"
                     class="icon-btn mt-recheck"
-                    aria-label={`重新检测 ${g.p.provider_id}`}
-                    title={`重新检测（当前：${zhReason(g.p.reason)}）`}
-                    onClick={() => void props.onRecheck(g.p.provider_id)}
+                    aria-label={`重新检测 ${g().p.provider_id}`}
+                    title={`重新检测（当前：${zhReason(g().p.reason)}）`}
+                    onClick={() => void props.onRecheck(g().p.provider_id)}
                   >
                     <Icon name="refresh" size={12} />
                   </button>
                 </div>
-                <For each={g.list}>
+                <For each={g().list}>
                   {(m) => {
-                    const key = optionKey(g.p.provider_id, m);
-                    const on = () => g.p.provider_id === props.target.provider_id && m === target().model_id;
-                    const isActive = () => activeKey() === key;
-                    const isDisabled = () => props.disabled || !g.p.available;
+                    const key = optionKey(g().p.provider_id, m);
+                    const on = () => g().p.provider_id === props.target.provider_id && m === target().model_id;
+                    const isDisabled = () => props.disabled || !g().p.available;
                     return (
                       <button
                         ref={(el) => {
@@ -403,7 +410,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                         type="button"
                         role="option"
                         aria-selected={on()}
-                        class={`menu-item select-option${on() ? " on" : ""}${isActive() ? " active" : ""}`}
+                        class={`menu-item select-option${on() ? " on" : ""}${isActive(key) ? " active" : ""}`}
                         disabled={isDisabled()}
                         onMouseEnter={() => {
                           if (!isDisabled()) highlight.hover(key);
@@ -411,16 +418,16 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                         onMouseMove={() => {
                           if (!isDisabled()) highlight.hover(key);
                         }}
-                        onClick={() => pick(g.p, m)}
+                        onClick={() => pick(g().p, m)}
                       >
-                        <span class="select-label">{shortModelLabel(m, props.pool, g.p.provider_id, g.p)}</span>
+                        <span class="select-label">{shortModelLabel(m, props.pool, g().p.provider_id, g().p)}</span>
                         <Show when={on() && props.invalid}>
                           <small class="warn-text">已失效</small>
                         </Show>
-                        <Show when={g.p.models_supplemental?.includes(m)}>
+                        <Show when={g().p.models_supplemental?.includes(m)}>
                           <small class="menu-hint">列表未收录</small>
                         </Show>
-                        <Show when={g.p.custom_models?.includes(m)}>
+                        <Show when={g().p.custom_models?.includes(m)}>
                           <small class="menu-hint">自定义</small>
                         </Show>
                         <Show when={on()}>
@@ -432,7 +439,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                 </For>
               </>
             )}
-          </For>
+          </KeyedFor>
         </div>
       </div>
       <div class="mt-sec">
