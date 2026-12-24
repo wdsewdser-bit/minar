@@ -95,7 +95,8 @@ export async function inBrowser(
     return;
   }
   const profile = await mkdtemp(join(tmpdir(), "harness-web-browser-"));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 5 }));
+  // The last processes of the browser can hold their lock files for some seconds after it closed.
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }));
   const server = await createServer({
     root,
     configFile: false,
