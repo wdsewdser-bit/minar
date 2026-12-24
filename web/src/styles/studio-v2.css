@@ -484,29 +484,37 @@
   z-index: 55;
   box-shadow: var(--shadow-modal);
 }
-.insp-tabs {
+.insp-head {
   height: 50px;
-  padding: 0 8px 0 10px;
+  padding: 0 8px 0 6px;
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex: none;
+}
+/* The tabs share the free width; scrolling is only the last resort for enlarged text. */
+.insp-tabs {
+  flex: 1;
+  min-width: 0;
+  padding-right: 4px;
+  height: 100%;
+  display: flex;
   overflow-x: auto;
   scrollbar-width: none;
 }
 .insp-tabs::-webkit-scrollbar { display: none; }
 .insp-tab {
   position: relative;
+  flex: 1 0 auto;
   height: 100%;
-  padding: 0 9px;
+  padding: 0 4px;
   font-size: 12.5px;
   color: var(--mute);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
   white-space: nowrap;
-  flex: none;
   transition: color 0.12s;
 }
 .insp-tab:hover { color: var(--text); }
@@ -514,27 +522,31 @@
 .insp-tab.active::after {
   content: "";
   position: absolute;
-  left: 7px;
-  right: 7px;
+  left: 4px;
+  right: 4px;
   bottom: 0;
   height: 2px;
   border-radius: 99px;
   background: var(--ac);
 }
+.insp-tab-label { position: relative; }
+/* Out of the flow on purpose: a count must not make its tab wider. */
 .tab-cnt {
-  font-size: 10.5px;
-  padding: 0 5px;
+  position: absolute;
+  left: calc(100% - 8px);
+  bottom: calc(50% + 7px);
+  padding: 0 3px;
   border-radius: 99px;
   background: var(--hover);
   color: var(--sub);
-  line-height: 16px;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 13px;
 }
 .insp-tab.active .tab-cnt {
   background: var(--ac-soft);
   color: var(--ac-text);
 }
-/* 标签放不下时关闭按钮仍贴在右侧 / The close button stays in view when the tabs overflow. */
-.insp-close { position: sticky; right: 0; margin-left: 2px; background: var(--inspector, var(--side)); }
 
 .insp-body {
   flex: 1;

@@ -3,7 +3,7 @@ import { cacheKeepaliveText, type CacheKeepaliveStatus } from "./cacheKeepaliveC
 import { formatCacheDisplay, type PromptCacheState } from "./usageCore.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
-import { Icon } from "./ui.tsx";
+import { InspectorTabs } from "./InspectorTabs.tsx";
 import { displayAutomationName } from "./workbenchRpc.ts";
 import type {
   AutomationInput,
@@ -178,14 +178,13 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
     }
   };
 
-  const tabs: ReadonlyArray<{ id: WorkbenchTab; label: string; count?: () => number }> = [
-    { id: "diff", label: "变更", count: () => props.diffFiles.length },
-    { id: "context", label: "上下文" },
-    { id: "jobs", label: "作业", count: () => runningJobCount() },
-    { id: "agents", label: "子代理", count: () => props.runningSubagents || props.subagentCount },
-    { id: "ledger", label: "账本", count: () => props.ledgerCount },
-    { id: "auto", label: "自动化", count: () => props.automations.filter((a) => a.enabled).length },
-  ];
+  const tabCounts = () => ({
+    diff: props.diffFiles.length,
+    jobs: runningJobCount(),
+    agents: props.runningSubagents || props.subagentCount,
+    ledger: props.ledgerCount,
+    auto: props.automations.filter((a) => a.enabled).length,
+  });
 
   return (
     <Show when={props.open}>
@@ -197,35 +196,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
           class={`wb-inspector${props.docked ? " docked" : " drawer"}`}
           aria-label="工作台检查器"
         >
-          <div class="insp-tabs" role="tablist" aria-label="检查器标签">
-            <For each={tabs}>
-              {(t) => (
-                <button
-                  type="button"
-                  role="tab"
-                  data-insp-tab={t.id}
-                  aria-selected={props.tab === t.id}
-                  class={`insp-tab${props.tab === t.id ? " active" : ""}`}
-                  onClick={() => props.onTab(t.id)}
-                >
-                  <span>{t.label}</span>
-                  <Show when={(t.count?.() ?? 0) > 0}>
-                    <span class="tab-cnt mono">{t.count!()}</span>
-                  </Show>
-                </button>
-              )}
-            </For>
-            <span class="spacer" />
-            <button
-              type="button"
-              class="icon-btn insp-close"
-              aria-label="收起检查器"
-              title="收起检查器 (Ctrl+J)"
-              onClick={props.onClose}
-            >
-              <Icon name="close" size={15} />
-            </button>
-          </div>
+          <InspectorTabs active={props.tab} counts={tabCounts()} onTab={props.onTab} onClose={props.onClose} />
 
           <div class="insp-body" role="tabpanel">
             {/* ==================== TAB 1: DIFF & 3-WAY REVERT ==================== */}
