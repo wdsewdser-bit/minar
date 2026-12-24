@@ -23,7 +23,7 @@ impl ProviderRegistry {
             chatgpt: Default::default(),
             #[cfg(not(test))]
             agy_accounts: Default::default(),
-            // 测试不读本机真实的账号表 / Tests never read the real account list of this machine.
+            // Tests never read the real account list of this machine.
             #[cfg(test)]
             agy_accounts: {
                 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -101,8 +101,6 @@ impl ProviderRegistry {
         self.agy_bridge.lock().expect("agy_bridge").clone()
     }
 
-    /// 在用 AGY 账号的额度样本：立即返回缓存，过期时在后台重查；`refresh` 不等过期就重查。
-    /// 账号表读不出时为 `None`，不拿默认登录的额度顶替。
     /// Quota sample of the AGY account in use: returns the cache at once and probes again in the
     /// background when it is old, or right away with `refresh`. `None` when the account list cannot
     /// be read, never the quota of the default login instead.
@@ -185,7 +183,6 @@ impl ProviderRegistry {
         Arc::clone(&self.agy_mcp)
     }
 
-    /// 注入 store（由 RuntimeService 装配），用于持久化后端原生会话引用。
     /// Attach the store so backend-native resume refs can be persisted and restored.
     pub fn set_store(&self, store: Store) {
         let _channel_write = self.claude_channel_write.lock().expect("Claude channel settings");

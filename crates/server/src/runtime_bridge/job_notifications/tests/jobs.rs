@@ -468,7 +468,6 @@ async fn user_stop_cancels_background_run_code_started_by_that_run() {
     f.shutdown().await;
 }
 
-/// 从界面停止作业时抢先改库，会让作业自己的结算落空：输出和完成通知都丢，模型不知道作业停了。
 /// Writing the row first on a UI stop made the job's own settlement a no-op, losing its output and notice.
 #[harness_fixture_test::test]
 async fn stopping_a_live_job_leaves_its_output_and_notice_to_its_settlement() {

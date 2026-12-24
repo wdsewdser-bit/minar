@@ -6,17 +6,32 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use harness_store::Store;
+use std::collections::HashSet;
+use std::time::Duration;
+
+/// The park gate of the bridge opens by itself after the same time, so a switch that nobody ends
+/// cannot hold a turn for good.
+const HOLD_LIMIT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub(super) struct Admission {
     closed: bool,
     pending: usize,
-    /// Sessions whose Claude stream was cut mid-flight. New keyed tool calls from them are
-    /// deferred (resend not_started); calls admitted earlier are counted in `by_session`.
-    blocked: std::collections::HashSet<String>,
+    /// Sessions that start no new keyed tool call, each with the SDK ids of the calls that were told to
+    /// come back after the verdict. Calls admitted earlier are counted in `by_session`.
+    blocked: HashMap<String, HashSet<String>>,
     by_session: HashMap<String, usize>,
     keeper: Option<String>,
     deploy: Option<u64>,
+    /// Wakes the calls that are held.
+    changed: Arc<tokio::sync::Notify>,
+}
+
+enum Entry {
+    Admitted(Admitted),
+    /// The switch is still being prepared: the call waits, and runs here if the switch is given up.
+    Held,
+    Refused,
 }
 
 struct Admitted(Arc<AgyMcpInner>, Option<String>);
@@ -36,20 +51,38 @@ impl Drop for Admitted {
     }
 }
 
-impl Admitted {
-    /// `tool_session` is set only for keyed tool calls of an authenticated session.
-    fn try_enter(inner: Arc<AgyMcpInner>, tool_session: Option<String>) -> Option<Self> {
-        {
-            let mut state = inner.hot_admission.lock().expect("MCP admission");
-            if state.closed || tool_session.as_ref().is_some_and(|sid| state.blocked.contains(sid)) {
-                return None;
-            }
-            state.pending += 1;
-            if let Some(sid) = &tool_session {
-                *state.by_session.entry(sid.clone()).or_default() += 1;
+/// `tool_session` is set only for keyed tool calls of an authenticated session.
+fn try_enter(inner: &Arc<AgyMcpInner>, tool_session: Option<&str>) -> Entry {
+    let mut state = inner.hot_admission.lock().expect("MCP admission");
+    let blocked = tool_session.is_some_and(|sid| state.blocked.contains_key(sid));
+    if blocked && !state.closed && state.deploy.is_none() {
+        return Entry::Held;
+    }
+    if blocked || state.closed {
+        return Entry::Refused;
+    }
+    state.pending += 1;
+    if let Some(sid) = tool_session {
+        *state.by_session.entry(sid.to_owned()).or_default() += 1;
+    }
+    Entry::Admitted(Admitted(Arc::clone(inner), tool_session.map(str::to_owned)))
+}
+
+/// `None`: this server does not run the call.
+async fn enter(inner: &Arc<AgyMcpInner>, tool_session: Option<&str>) -> Option<Admitted> {
+    let changed = Arc::clone(&inner.hot_admission.lock().expect("MCP admission").changed);
+    loop {
+        let woken = changed.notified(); // registered before the look at the state, so no change is missed
+        match try_enter(inner, tool_session) {
+            Entry::Admitted(admitted) => return Some(admitted),
+            Entry::Refused => return None,
+            Entry::Held => {
+                if tokio::time::timeout(HOLD_LIMIT, woken).await.is_err() {
+                    let mut state = inner.hot_admission.lock().expect("MCP admission");
+                    tool_session.map(|sid| state.blocked.remove(sid));
+                }
             }
         }
-        Some(Self(inner, tool_session))
     }
 }
 
@@ -64,19 +97,27 @@ fn keyed_tool_session(inner: &AgyMcpInner, request: &Request) -> Option<String> 
     inner.token_index.lock().expect("token_index").get(&token).cloned()
 }
 
+/// Tell the adapter to send a call again after the verdict. Until then the SDK lists it as an open tool.
+fn defer(inner: &AgyMcpInner, sid: &str, headers: &HeaderMap) -> Option<McpHttpReply> {
+    authorized_session(inner, headers).ok()?.scoped_token?;
+    let reply = resend(inner, "not_started")?;
+    if let Some(deferred) = inner.hot_admission.lock().expect("MCP admission").blocked.get_mut(sid) {
+        deferred.extend(sdk_tool_id(headers));
+    }
+    Some(reply)
+}
+
+fn sdk_tool_id(headers: &HeaderMap) -> Option<String> {
+    headers.get("x-harness-sdk-tool-use-id")?.to_str().ok().map(str::to_owned)
+}
+
 pub(super) async fn admit_request(State(inner): State<Arc<AgyMcpInner>>, request: Request, next: Next) -> Response {
     let tool_session = keyed_tool_session(&inner, &request);
-    let Some(_admitted) = Admitted::try_enter(inner.clone(), tool_session) else {
+    let Some(_admitted) = enter(&inner, tool_session.as_deref()).await else {
         // Legacy calls and other callback routes keep the existing 503 behavior. An adapter
         // that receives handoff.not_started can safely send its not-yet-admitted call after GO.
-        if request.method() == axum::http::Method::POST
-            && request.uri().path() == "/mcp/tool"
-            && request.headers().contains_key("x-harness-mcp-call-key")
-            && authorized_session(&inner, request.headers()).is_ok_and(|r| r.scoped_token.is_some())
-        {
-            if let Some(reply) = resend(&inner, "not_started") {
-                return reply.into_response();
-            }
+        if let Some(reply) = tool_session.and_then(|sid| defer(&inner, &sid, request.headers())) {
+            return reply.into_response();
         }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -207,7 +248,7 @@ pub(super) async fn run_keyed_call(
     id: CallId,
     mut req: McpToolRequest,
 ) -> McpHttpReply {
-    let sdk_id = headers.get("x-harness-sdk-tool-use-id").and_then(|s| s.to_str().ok()).map(str::to_owned);
+    let sdk_id = sdk_tool_id(headers);
     let (tx, mut freezes) = tokio::sync::mpsc::unbounded_channel();
     let (finished, shared_reply) = tokio::sync::watch::channel(None);
     let join = {
@@ -338,18 +379,30 @@ impl AgyMcpServer {
         self.inner.hot_admission.lock().expect("MCP admission").keeper = Some(endpoint);
     }
 
+    /// From here on a wait can be saved, and a held call is told to come back after the verdict.
     pub(crate) fn hot_begin_handoff(&self, id: u64) {
-        self.inner.hot_admission.lock().expect("MCP admission").deploy = Some(id);
+        let mut admission = self.inner.hot_admission.lock().expect("MCP admission");
+        admission.deploy = Some(id);
+        admission.changed.notify_waiters();
     }
 
     fn hot_calls(&self, sid: &str) -> Option<Arc<Mutex<Calls>>> {
         self.inner.sessions.lock().expect("mcp_sessions").get(sid).map(|r| r.hot_calls.clone())
     }
 
-    pub(crate) async fn freeze_hot_waits(&self, sid: &str) -> usize {
-        let Some(calls) = self.hot_calls(sid) else {
-            return 0;
-        };
+    /// The calls of this session that nothing runs before the verdict, by their SDK id: saved waits, and
+    /// calls that were told to come back. Freezes the waits that can be saved.
+    pub(crate) async fn hot_held_calls(&self, sid: &str) -> Vec<String> {
+        self.freeze_hot_waits(sid).await;
+        let mut held = self.hot_wait_ids(sid);
+        held.extend(
+            self.inner.hot_admission.lock().expect("MCP admission").blocked.get(sid).into_iter().flatten().cloned(),
+        );
+        held
+    }
+
+    async fn freeze_hot_waits(&self, sid: &str) {
+        let Some(calls) = self.hot_calls(sid) else { return };
         let acks: Vec<_> = calls
             .lock()
             .expect("hot callbacks")
@@ -365,10 +418,9 @@ impl AgyMcpServer {
         for ack in acks {
             let _ = ack.await;
         }
-        self.hot_wait_ids(sid).len()
     }
 
-    pub(crate) fn hot_wait_ids(&self, sid: &str) -> Vec<String> {
+    fn hot_wait_ids(&self, sid: &str) -> Vec<String> {
         self.hot_calls(sid)
             .map(|calls| {
                 calls
@@ -408,12 +460,13 @@ impl AgyMcpServer {
         if open {
             admission.deploy = None;
             admission.blocked.clear();
+            admission.changed.notify_waiters();
         }
     }
 
-    /// Defer new keyed tool calls of one session whose stream was cut for a hot handoff.
+    /// Hold the new keyed tool calls of one session until the switch happens or is given up.
     pub(crate) fn hot_block_session(&self, sid: &str) {
-        self.inner.hot_admission.lock().expect("MCP admission").blocked.insert(sid.to_owned());
+        self.inner.hot_admission.lock().expect("MCP admission").blocked.entry(sid.to_owned()).or_default();
     }
 
     /// Tool calls of this session admitted before the block and not yet finished or frozen.
@@ -544,6 +597,7 @@ impl AgyMcpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     #[derive(Default)]
@@ -613,8 +667,7 @@ mod tests {
         let running = tokio::spawn(invoke(&old, "fixture-key", false, "original"));
         first.entered.notified().await;
         old.hot_begin_handoff(42);
-        assert_eq!(old.freeze_hot_waits("s").await, 1);
-        assert_eq!(old.hot_wait_ids("s"), ["sdk-tool-use"]);
+        assert_eq!(old.hot_held_calls("s").await, ["sdk-tool-use"]);
         assert_eq!(
             running.await.unwrap().1["handoff"],
             json!({"resend":"reattach","deploy_id":42,"keeper":"fixture-keeper"})
@@ -638,32 +691,79 @@ mod tests {
         assert!(new.hot_calls("s").unwrap().lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn hot_mcp_close_preserves_admitted_request_until_settled() {
+    #[tokio::test]
+    async fn hot_mcp_close_preserves_admitted_request_until_settled() {
         let server = AgyMcpServer::new();
-        let request = Admitted::try_enter(server.inner.clone(), None).unwrap();
+        let request = enter(&server.inner, None).await.unwrap();
         server.hot_set_admission(false);
-        assert!(Admitted::try_enter(server.inner.clone(), None).is_none());
+        assert!(enter(&server.inner, None).await.is_none());
         assert_eq!(server.hot_requests_pending(), 1);
         drop(request);
         assert_eq!(server.hot_requests_pending(), 0);
         server.hot_set_admission(true);
-        assert!(Admitted::try_enter(server.inner.clone(), None).is_some());
+        assert!(enter(&server.inner, None).await.is_some());
     }
 
-    #[test]
-    fn stream_cut_blocks_only_new_keyed_calls_and_counts_earlier_ones() {
+    #[tokio::test]
+    async fn a_blocked_session_keeps_only_its_new_keyed_calls_out_and_counts_the_earlier_ones() {
         let server = AgyMcpServer::new();
-        let early = Admitted::try_enter(server.inner.clone(), Some("s".into())).unwrap();
+        let early = enter(&server.inner, Some("s")).await.unwrap();
         server.hot_block_session("s");
+        server.hot_begin_handoff(42);
         assert_eq!(server.hot_session_inflight("s"), 1);
-        assert!(Admitted::try_enter(server.inner.clone(), Some("s".into())).is_none());
-        // Another session and non-tool callbacks keep running while only "s" is cut.
-        assert!(Admitted::try_enter(server.inner.clone(), Some("other".into())).is_some());
-        assert!(Admitted::try_enter(server.inner.clone(), None).is_some());
+        assert!(enter(&server.inner, Some("s")).await.is_none());
+        // Another session and non-tool callbacks go on.
+        assert!(enter(&server.inner, Some("other")).await.is_some());
+        assert!(enter(&server.inner, None).await.is_some());
         drop(early);
         assert_eq!(server.hot_session_inflight("s"), 0);
         server.hot_set_admission(true);
-        assert!(Admitted::try_enter(server.inner.clone(), Some("s".into())).is_some());
+        assert!(enter(&server.inner, Some("s")).await.is_some());
+    }
+
+    /// A new call of the blocked session "s".
+    fn held_call(server: &AgyMcpServer) -> BoxFuture<Option<Admitted>> {
+        let inner = Arc::clone(&server.inner);
+        let mut call: BoxFuture<_> = Box::pin(async move { enter(&inner, Some("s")).await });
+        assert!((&mut call).now_or_never().is_none(), "the call waits while the switch is being prepared");
+        call
+    }
+
+    #[tokio::test]
+    async fn a_held_call_runs_here_when_the_switch_is_given_up() {
+        let server = AgyMcpServer::new();
+        server.hot_block_session("s");
+        let call = held_call(&server);
+        server.hot_set_admission(true);
+        assert!(call.await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_held_call_comes_back_after_the_verdict_when_the_handoff_begins() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = AgyMcpServer::new();
+        start_fixture(&server, Arc::new(ApprovalFixture::default()), dir.path());
+        server.hot_block_session("s");
+        let call = held_call(&server);
+        server.hot_begin_handoff(42);
+        assert!(call.await.is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-token", "scoped".parse().unwrap());
+        headers.insert("x-harness-sdk-tool-use-id", "sdk-tool-use".parse().unwrap());
+        let reply = defer(&server.inner, "s", &headers).unwrap().1;
+        assert_eq!(reply["handoff"], json!({"resend":"not_started","deploy_id":42,"keeper":"fixture-keeper"}));
+        assert_eq!(server.hot_held_calls("s").await, ["sdk-tool-use"]);
+        server.hot_set_admission(true);
+        assert!(server.hot_held_calls("s").await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_call_runs_when_nobody_ends_the_switch() {
+        let server = AgyMcpServer::new();
+        server.hot_block_session("s");
+        let began = tokio::time::Instant::now();
+        assert!(enter(&server.inner, Some("s")).await.is_some());
+        assert_eq!(began.elapsed(), HOLD_LIMIT);
     }
 }
