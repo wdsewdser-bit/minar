@@ -79,13 +79,7 @@ pub(super) fn spawn_system_resident(
         use std::os::unix::process::CommandExt;
         let child = cmd.process_group(0).spawn().map_err(unavailable)?;
         let pid = child.id();
-        let kill_group = move || {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        };
+        let kill_group = move || harness_process::kill_process_tree(pid);
         (child, Box::new(kill_group), kill_group)
     };
     let pid = child.id();

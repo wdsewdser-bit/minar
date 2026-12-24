@@ -125,11 +125,6 @@ fn run_command(
     let command = || {
         let mut cmd = build();
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
         cmd
     };
     // 独立 Job 保证父进程先退出时也能回收持有管道的后代 / A dedicated job also kills descendants after the root exits.
@@ -166,15 +161,6 @@ fn run_command(
         #[cfg(windows)]
         if job.terminate(1).is_ok() {
             return;
-        }
-        // Unix 也按独立进程组终止，覆盖父进程先退出的情形 / Kill the Unix process group even when its root has exited.
-        #[cfg(unix)]
-        {
-            let _ = harness_process::command("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
         }
         kill_process_tree(pid);
     };

@@ -145,8 +145,6 @@ impl SystemClaudeBridgeRunner {
         // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
         let build_cmd = || {
             let mut cmd = harness_process::command(node_bin.as_os_str());
-            #[cfg(unix)]
-            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
             cmd.arg(cleaned_script.as_os_str());
             for key in [
                 "ANTHROPIC_AUTH_TOKEN",
