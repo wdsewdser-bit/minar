@@ -1077,7 +1077,6 @@ async fn post_gemini_sse(
         spec.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
         spec.headers.push(("x-harness-agy-account".to_owned(), account.slot.clone()));
 
-        budget.lock().unwrap().reset();
         match post_within_budget(transport, &spec, budget, &cancel, classify_account_refusal).await {
             Ok(resp) => {
                 accounts.record_success(&account.key);
@@ -1094,7 +1093,6 @@ async fn post_gemini_sse(
                 match accounts.handle_rate_limit(&account.key, reset_at_ms, &message) {
                     crate::agy_accounts::AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
                         account = next;
-                        continue;
                     }
                     crate::agy_accounts::AgyRotateOutcome::Rotated(_) => {
                         return Err(ProviderError::RateLimited { message, retry_after_ms });
@@ -1108,7 +1106,6 @@ async fn post_gemini_sse(
                 match accounts.handle_auth_failure(&account.key, &message) {
                     crate::agy_accounts::AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
                         account = next;
-                        continue;
                     }
                     crate::agy_accounts::AgyRotateOutcome::Rotated(_) => {
                         return Err(ProviderError::AuthRequired { message });
@@ -1120,6 +1117,8 @@ async fn post_gemini_sse(
             }
             Err(other) => return Err(other),
         }
+        // The next account takes over with retries of its own.
+        budget.lock().unwrap().reset();
     }
 }
 
@@ -2259,6 +2258,26 @@ mod tests {
         assert_eq!(user_parts[1]["text"], "also check tests");
     }
 
+    /// A pool of signed-in AGY accounts in a directory of its own. The first one is active.
+    fn account_pool(emails: &[&str]) -> (crate::temp_dir::TempDir, Arc<crate::agy_accounts::AgyAccountSession>) {
+        let root = crate::temp_dir::TempDir::new();
+        let accounts = crate::agy_accounts::AgyAccountSession::with_root(root.to_path_buf(), None);
+        for (i, email) in emails.iter().enumerate() {
+            let staging = root.join(format!("_staging-seed-{i}"));
+            let cli = staging.join("antigravity-cli");
+            std::fs::create_dir_all(&cli).unwrap();
+            std::fs::write(staging.join("antigravity-unified-session"), "").unwrap();
+            let token = json!({
+                "token": { "access_token": format!("tok-{i}"), "refresh_token": format!("rt-{i}") },
+                "id_token_email": email
+            });
+            std::fs::write(cli.join("antigravity-oauth-token-unified"), token.to_string()).unwrap();
+            accounts.commit_staging_dir(None, &staging, Some((*email).to_owned()), 10_000).unwrap();
+        }
+        accounts.switch_account(&crate::agy_accounts::account_key_for_email(emails[0])).unwrap();
+        (root, Arc::new(accounts))
+    }
+
     #[tokio::test]
     async fn agy_multi_account_rotates_on_429_and_401_and_passes_slot_header() {
         use std::collections::VecDeque;
@@ -2296,33 +2315,10 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "harness-agy-rot-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(root.clone(), None));
-        for (i, email) in ["a@team.test", "b@team.test", "c@team.test"].iter().enumerate() {
-            let stg = root.join(format!("_staging-seed-{i}"));
-            let cli = stg.join("antigravity-cli");
-            std::fs::create_dir_all(&cli).unwrap();
-            std::fs::write(stg.join("antigravity-unified-session"), "").unwrap();
-            std::fs::write(
-                cli.join("antigravity-oauth-token-unified"),
-                serde_json::to_string(&json!({
-                    "token": { "access_token": format!("tok-{i}"), "refresh_token": format!("rt-{i}") },
-                    "id_token_email": email
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            accounts.commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000).unwrap();
-        }
+        let (_root, accounts) = account_pool(&["a@team.test", "b@team.test", "c@team.test"]);
         let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
         let key_b = crate::agy_accounts::account_key_for_email("b@team.test");
         let key_c = crate::agy_accounts::account_key_for_email("c@team.test");
-        accounts.switch_account(&key_a).unwrap();
 
         let status_before = accounts.status();
         let slot_of = |key: &str| -> String {
@@ -2384,7 +2380,6 @@ mod tests {
         let accs = status_after["accounts"].as_array().unwrap();
         assert!(accs.iter().find(|a| a["key"] == key_a).unwrap()["cooldown_until"].as_i64().is_some());
         assert_eq!(accs.iter().find(|a| a["key"] == key_b).unwrap()["needs_login"], true);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -2416,31 +2411,8 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "harness-agy-busy-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(root.clone(), None));
-        for (i, email) in ["a@team.test", "b@team.test"].iter().enumerate() {
-            let stg = root.join(format!("_staging-seed-{i}"));
-            let cli = stg.join("antigravity-cli");
-            std::fs::create_dir_all(&cli).unwrap();
-            std::fs::write(stg.join("antigravity-unified-session"), "").unwrap();
-            std::fs::write(
-                cli.join("antigravity-oauth-token-unified"),
-                serde_json::to_string(&json!({
-                    "token": { "access_token": format!("tok-{i}"), "refresh_token": format!("rt-{i}") },
-                    "id_token_email": email
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            accounts.commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000).unwrap();
-        }
+        let (_root, accounts) = account_pool(&["a@team.test", "b@team.test"]);
         let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
-        accounts.switch_account(&key_a).unwrap();
 
         let seen_slots = Arc::new(Mutex::new(Vec::new()));
         let transport: Arc<dyn HttpTransport> = Arc::new(AlwaysBusyTransport { seen_slots: Arc::clone(&seen_slots) });
@@ -2470,8 +2442,41 @@ mod tests {
         for acc in status_after["accounts"].as_array().unwrap() {
             assert!(acc["cooldown_until"].is_null(), "BUSY must not cool down account: {acc}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A pool of accounts must not hand out fresh retries each time an answer breaks off before its first event.
+    #[tokio::test(start_paused = true)]
+    async fn answers_that_break_off_use_up_the_retries_with_an_account_pool_too() {
+        struct BreaksOff(Arc<AtomicUsize>);
+        impl HttpTransport for BreaksOff {
+            fn post_sse(
+                &self,
+                _req: HttpRequestSpec,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let reset = ProviderError::Transport { message: "connection reset".into(), retryable: true };
+                let stream = Box::pin(VecChunkStream(VecDeque::from([Err(reset)])));
+                Box::pin(async move { Ok(crate::stream::HttpSseResponse { status: 200, stream }) })
+            }
+        }
+
+        let (_root, accounts) = account_pool(&["a@team.test"]);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut config = GeminiNativeConfig::agy_gateway();
+        config.retry_policy.max_retries = 2;
+        let provider = GeminiNativeProvider::with_transport(config, Arc::new(BreaksOff(Arc::clone(&requests))))
+            .with_agy_accounts(accounts);
+        let message = sample_message("u1", 1, Role::User, vec![Block::Text { text: "hi".into() }], vec![]);
+        let request = sample_prepared("gemini-4-neon", ThinkingLevel::High, vec![message], json!([]));
+        let wire = provider.prepare(request).unwrap();
+        let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+        let answer = poll_fn(|cx| stream.as_mut().poll_next(cx));
+        let first = tokio::time::timeout(Duration::from_secs(600), answer).await.expect("the retries never end");
+        assert!(matches!(first, Some(Err(ProviderError::Transport { .. }))), "{first:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() {
         use std::sync::atomic::AtomicUsize;
