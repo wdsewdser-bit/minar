@@ -139,11 +139,11 @@ mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
-pub(crate) use persistence::append_internal_event;
-pub(crate) use persistence::append_observed_event;
+pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
 use persistence::lookup_dedupe;
+pub(crate) use persistence::observe_event;
 use persistence::parse_idempotent_command;
 use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;

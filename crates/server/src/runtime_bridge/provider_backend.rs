@@ -260,7 +260,7 @@ impl RuntimeBackend for SessionBackend {
             .0
             .rsplit_once("-step-")
             .and_then(|(prefix, n)| n.parse::<usize>().ok().map(|n| format!("{prefix}-step-{}", n + 1)));
-        append_observed_event(
+        observe_event(
             &self.registry.dispatcher,
             context.session_id.as_str(),
             "early_stop.decision",
@@ -377,7 +377,7 @@ impl RuntimeBackend for SessionBackend {
                 }
             }
         }
-        append_observed_event(
+        observe_event(
             &self.registry.dispatcher,
             session.as_str(),
             if decision.advice.shadow { "tier.shadow" } else { "tier.decision" },

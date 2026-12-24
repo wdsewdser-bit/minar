@@ -318,7 +318,7 @@ impl RuntimeService {
         }
         drop(runs);
         if detached {
-            append_observed_event(&self.dispatcher, parent, "team.changed", None, json!({}), None, auth::now_ms());
+            observe_event(&self.dispatcher, parent, "team.changed", None, json!({}), None, auth::now_ms());
             requested = true;
         }
         Ok(json!({"status":if requested { "requested" } else { "already_terminal" }}))

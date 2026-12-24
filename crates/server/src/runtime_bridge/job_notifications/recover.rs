@@ -83,7 +83,7 @@ pub(in crate::runtime_bridge) fn recover_bridge_jobs(store: &Store, dispatcher: 
     })?;
     for (id, sid, run, kind, data, at_ms) in missing {
         let result: Value = serde_json::from_str(&data)?;
-        append_observed_event(
+        observe_event(
             dispatcher,
             &sid,
             "job.changed",

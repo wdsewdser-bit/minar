@@ -23,7 +23,7 @@ fn note(f: &Fixture, sid: &str, id: &str, seq: u64, content: &str) {
     .unwrap();
 }
 fn event(f: &Fixture, sid: &str, kind: &str, body: Value) -> u64 {
-    append_internal_event(&f.service.dispatcher, sid, kind, Some("receipt-run"), body, None, auth::now_ms()).unwrap()
+    commit_event(&f.service.dispatcher, sid, kind, Some("receipt-run"), body, None, auth::now_ms()).unwrap()
 }
 fn params(sid: &str, id: &str, seq: u64) -> Value {
     json!({"session_id":sid,"note_id":id,"seq":seq.to_string()})
@@ -226,7 +226,7 @@ async fn reverted_source_stays_labeled_without_restoring_context() {
             )?)
         })
         .unwrap();
-    let receipt = append_internal_event(
+    let receipt = commit_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",

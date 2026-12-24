@@ -1,7 +1,7 @@
 //! Shared task ledger and Claude SDK window policy. Only the bridge
 //! holding the turn nonce can prepare or commit a native switch.
 use super::*;
-use crate::{replay::Dispatcher, runtime_bridge::append_internal_event};
+use crate::{replay::Dispatcher, runtime_bridge::commit_event};
 use harness_context::LedgerNoteEntry;
 use harness_runtime::rewind::{BridgeFirstRequestMetrics, NativeHandoffCommit};
 use harness_store::Store;
@@ -1507,7 +1507,7 @@ impl WindowTurn {
     }
 
     fn event(&self, kind: &str, value: Value) -> Result<u64, String> {
-        append_internal_event(&self.dispatcher, &self.session, kind, Some(&self.run), value, None, auth::now_ms())
+        commit_event(&self.dispatcher, &self.session, kind, Some(&self.run), value, None, auth::now_ms())
             .map_err(|e| e.to_string())
     }
 

@@ -107,7 +107,7 @@ async fn a_cancelled_step_writes_nothing_after_the_end_of_its_run() {
     let (dispatcher, stream) = (f.service.dispatcher.clone(), sid.clone());
     let end = tokio::task::spawn_blocking(move || {
         let finished = json!({"run_id": "run", "status": "cancelled", "reason": "cancelled"});
-        append_internal_event(&dispatcher, &stream, "run.finished", Some("run"), finished, None, auth::now_ms())
+        commit_event(&dispatcher, &stream, "run.finished", Some("run"), finished, None, auth::now_ms())
     });
     slow.finish();
     end.await.unwrap().unwrap();

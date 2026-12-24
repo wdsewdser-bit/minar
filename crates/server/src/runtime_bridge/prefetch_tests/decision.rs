@@ -535,7 +535,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     f.service.registry.configure_decision(cfg);
 
     // Older positive outcome outside the 3-turn window must not prevent auto-off.
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "prefetch.outcome",
@@ -546,7 +546,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     );
     // Latest 3 outcomes have covered=1, redundant=2, miss=2 => net = -3 < 0.
     for (cov, red, mis) in [(1, 0, 1), (0, 1, 1), (0, 1, 0)] {
-        append_observed_event(
+        observe_event(
             &f.service.dispatcher,
             &sid,
             "prefetch.outcome",

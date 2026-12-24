@@ -231,7 +231,7 @@ impl SessionToolRunner {
     ) -> Option<PreflightCompileStatus> {
         let report = report?;
         let compiled = map_preflight_status(report.tier2_status);
-        append_observed_event(
+        observe_event(
             &self.dispatcher,
             &self.session_id,
             "preflight.checked",

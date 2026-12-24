@@ -1128,7 +1128,7 @@ async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists()
     let shared = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let registry = &f.service.registry;
     let seed = |rid: &str| {
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             &sid,
             "run.started",
@@ -1176,7 +1176,7 @@ async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists()
         Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
     }).unwrap();
     assert_eq!(origins, vec![(native.to_string(), None), (bridge.to_owned(), None)]);
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.finished",

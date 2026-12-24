@@ -355,7 +355,7 @@ async fn capture_real_wire(registry: &ProviderRegistry, sid: &str, tag: &str) ->
     }
     // This fixture uses the real dispatch path without a session actor.
     // Settle that run before changing its route or starting the next turn.
-    append_internal_event(
+    commit_event(
         &registry.dispatcher,
         sid,
         "run.finished",

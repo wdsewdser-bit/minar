@@ -2070,7 +2070,7 @@ mod tests {
             complete: true,
         })
         .unwrap();
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             &sid,
             "message.finalized",
