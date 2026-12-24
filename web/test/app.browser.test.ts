@@ -95,6 +95,52 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
       );
     }
 
+    /** Text of the button that has the focus and whether it is the chosen one. */
+    const focused = async () => {
+      const { text, on } = await evaluate(`(({ innerText, ariaChecked, ariaSelected }) =>
+        ({ text: innerText.trim(), on: (ariaChecked ?? ariaSelected) === "true" }))(document.activeElement)`);
+      return `${text}${on ? " (on)" : ""}`;
+    };
+
+    await t.test("the arrow keys move inside a group of choices", async () => {
+      await tab.resize(1440, 900);
+      await start(`
+        backend.replies["provider.list"] = () => ({ items: [{
+          provider_id: "demo", kind: "openai", available: true, checked_at_ms: 1, models: ["demo-1"],
+          resolved_model_capabilities: { "demo-1": { effort_levels: ["low", "medium", "high"] } },
+        }] });
+        backend.addSession("one", "First session")`);
+      await seen("document.querySelector('.session-row')", "the session list");
+
+      await evaluate("document.querySelector('.search input').focus()");
+      await keyboard.press("Tab");
+      assert.equal(await focused(), "全部 (on)");
+      await keyboard.press("ArrowRight");
+      assert.equal(await focused(), "运行 (on)");
+      await keyboard.press("End");
+      assert.equal(await focused(), "自动 (on)");
+      await keyboard.press("ArrowRight");
+      assert.equal(await focused(), "全部 (on)", "from the last choice to the first");
+      await keyboard.press("Tab");
+      assert.equal(await focused(), "按时间 (on)", "Tab leaves the group");
+
+      // A change of the thinking level goes to the server, so passing over a level must not choose it.
+      const updates = "backend.calls.filter((call) => call.method === 'session.update').length";
+      await evaluate("document.querySelector('.mt-pill').click()");
+      await seen(
+        "document.querySelector('.mt-panel [aria-label=\"思考强度\"] [aria-checked=true]')",
+        "the thinking levels",
+      );
+      await evaluate("document.querySelector('.mt-panel [aria-label=\"思考强度\"] [aria-checked=true]').focus()");
+      const before = await focused();
+      await keyboard.press("ArrowRight");
+      const next = await focused();
+      assert.ok(before.endsWith("(on)") && !next.endsWith("(on)"), `${before} → ${next}`);
+      assert.equal(await evaluate(updates), 0);
+      await keyboard.press("Enter");
+      await seen(`${updates} === 1`, "the chosen level is sent");
+    });
+
     for (const [width, height] of [
       [1440, 900],
       [390, 844],

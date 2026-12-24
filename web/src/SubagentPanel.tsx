@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs } from "./ChatImagePreview.tsx";
+import { Tabs } from "./components/Choices.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import { LedgerTasks } from "./Ledger.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
@@ -367,7 +368,8 @@ export function SubagentList(props: {
       if (reveal) row.scrollIntoView({ block: "center" });
       memory.childId = undefined;
       memory.reveal = false;
-      if (!document.activeElement?.matches(".panel-tab")) row.focus({ preventScroll: true });
+      // A user who came by a tab stays on it.
+      if (!document.activeElement?.matches("[role=tab]")) row.focus({ preventScroll: true });
     });
   });
 
@@ -741,41 +743,16 @@ export function SubagentDetail(props: {
           </Show>
         </Show>
         <div class="agent-tabs-row">
-          <div
+          <Tabs
+            label="子代理会话详情"
             class="cs-tabs"
-            role="tablist"
-            aria-label="子代理会话详情"
-            onKeyDown={(event) => {
-              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-              event.preventDefault();
-              focusTab(
-                event.key === "Home" ? "log" : event.key === "End" ? "ledger" : tab() === "log" ? "ledger" : "log",
-              );
-            }}
+            options={["log", "ledger"]}
+            value={tab()}
+            onChange={props.onTab}
+            attrs={(name) => ({ id: `${id}-${name}`, "aria-controls": `${id}-${name}-panel` })}
           >
-            <button
-              type="button"
-              role="tab"
-              id={id + "-log"}
-              aria-selected={tab() === "log"}
-              aria-controls={id + "-log-panel"}
-              tabIndex={tab() === "log" ? 0 : -1}
-              onClick={() => props.onTab("log")}
-            >
-              记录
-            </button>
-            <button
-              type="button"
-              role="tab"
-              id={id + "-ledger"}
-              aria-selected={tab() === "ledger"}
-              aria-controls={id + "-ledger-panel"}
-              tabIndex={tab() === "ledger" ? 0 : -1}
-              onClick={() => props.onTab("ledger")}
-            >
-              账本 {taskCount()}
-            </button>
-          </div>
+            {(name) => (name === "log" ? "记录" : `账本 ${taskCount()}`)}
+          </Tabs>
           <span class="spacer" />
           <Show when={props.onShowAll}>
             <button type="button" class="btn-ghost btn-sm agent-all" onClick={() => props.onShowAll?.()}>
