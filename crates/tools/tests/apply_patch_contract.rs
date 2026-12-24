@@ -34,7 +34,8 @@ fn run(f: &mut Fx, patch: &str) -> Result<Value, harness_tools::ToolsError> {
 fn patch_lease_precedes_planning_and_move_preserves_utf16() {
     let mut f = fx();
     let keeper = f.gw.fork_for_keeper(Default::default());
-    let lease = keeper.try_acquire_write_lease().unwrap();
+    let lock = keeper.write_lock();
+    let lease = lock.lock().unwrap();
     let patch = "*** Begin Patch\n*** Update File: x\n*** Move to: y\n@@\n-a\n+b\n*** End Patch";
     let err = f.gw.apply_patch(patch).unwrap_err();
     assert!(err.to_string().contains("workspace write lease"), "{err}");

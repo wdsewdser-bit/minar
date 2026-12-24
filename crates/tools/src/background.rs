@@ -140,7 +140,7 @@ mod windows {
             file.flush()?;
             file.sync_all()?;
             drop(file);
-            fs::rename(temp, self.dir.join("jobs.json"))
+            harness_process::retry_while_held(|| fs::rename(&temp, self.dir.join("jobs.json")))
         }
 
         fn prune(&mut self, now: i64, include_dead: bool) -> io::Result<()> {

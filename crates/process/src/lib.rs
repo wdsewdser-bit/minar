@@ -1,8 +1,10 @@
 //! Shared constructor for child processes, including those started by a windowless parent.
 
 pub mod browser;
+mod held_files;
 mod home;
 pub mod keeper;
+pub use held_files::{is_held, retry_while_held};
 pub use home::{harness_home, harness_home_in, user_home, user_home_in};
 use std::{borrow::Cow, ffi::OsStr, path::Path, process::Command};
 
