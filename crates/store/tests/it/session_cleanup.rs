@@ -1,7 +1,103 @@
 use crate::support::insert_device;
 use harness_store::{delete_session_in_tx, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD};
-use harness_types::WorkspaceId;
+use harness_types::{BlobRef, WorkspaceId};
 use tempfile::TempDir;
+
+/// The bodies that the rows of the two sessions refer to.
+struct Bodies {
+    exclusive_inline: BlobRef,
+    exclusive_file: BlobRef,
+    shared_file: BlobRef,
+    evidence_only: BlobRef,
+    evidence_shared: BlobRef,
+    workset_shared: BlobRef,
+}
+
+/// Session sess-a with rows in every table, and sess-b, which shares three of its bodies.
+fn fill_two_sessions(store: &Store) -> Bodies {
+    let file =
+        |byte: u8, extra: usize| store.put_blob(&vec![byte; INLINE_BLOB_THRESHOLD + extra], "text/plain").unwrap();
+    let bodies = Bodies {
+        exclusive_inline: store.put_blob(b"exclusive-inline-a", "text/plain").unwrap(),
+        exclusive_file: file(b'A', 128),
+        // A message of sess-b refers to it too.
+        shared_file: file(b'S', 256),
+        // Only an evidence handle of sess-a refers to it.
+        evidence_only: file(b'E', 64),
+        // Evidence handles of both sessions refer to it.
+        evidence_shared: store.put_blob(b"evidence-shared-ab", "text/plain").unwrap(),
+        // An evidence handle of sess-a and the workset of sess-b refer to it.
+        workset_shared: store.put_blob(b"workset-shared-ab", "text/plain").unwrap(),
+    };
+    let rows = format!(
+        r#"
+            INSERT INTO stream(id,kind,last_seq) VALUES ('sess-a','session',3);
+            INSERT INTO stream(id,kind,last_seq) VALUES ('sess-b','session',1);
+            INSERT INTO session(id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                VALUES ('sess-a','ws-1','Session A','med','med','mock','m','{{}}','{{}}','{{}}','idle',1000,1000);
+            INSERT INTO session(id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                VALUES ('sess-b','ws-1','Session B','med','med','mock','m','{{}}','{{}}','{{}}','idle',1001,1001);
+            -- Events on sess-a, sess-b, and global session.listed
+            INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                VALUES ('ev-a1','sess-a',1,'session.created',1,1000,NULL,'{{}}');
+            INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                VALUES ('ev-a2','sess-a',2,'input.enqueued',1,1010,'run-a1','{{}}');
+            INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                VALUES ('ev-a3','sess-a',3,'message.finalized',1,1020,'run-a1','{{}}');
+            INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                VALUES ('ev-b1','sess-b',1,'session.created',1,1001,'{{}}');
+            UPDATE stream SET last_seq = 2 WHERE id = 'global';
+            INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                VALUES ('ev-g1','global',1,'session.listed',1,1000,'{{"session_id":"sess-a","title":"Session A"}}');
+            INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                VALUES ('ev-g2','global',2,'session.listed',1,1001,'{{"session_id":"sess-b","title":"Session B"}}');
+            INSERT INTO event_blob(event_id,blob_hash,purpose) VALUES ('ev-a1','{inline}','extra');
+            INSERT INTO message(id,session_id,run_id,role,finalized_seq,body_hash,canonical_bytes_hash,skeletal_summary,complete,source_event_id)
+                VALUES ('msg-a1','sess-a','run-a1','user',3,'{inline}','{shared}','hi',1,'ev-a3');
+            -- Older versions filled the search table by trigger; its rows hold message text.
+            INSERT INTO message_search(message_id,session_id,seq,skeletal_text) VALUES ('msg-a1','sess-a',3,'hi');
+            INSERT INTO message_alias(duplicate_id,canonical_id,session_id) VALUES ('dup-a','msg-a1','sess-a');
+            INSERT INTO message(id,session_id,run_id,role,finalized_seq,body_hash,canonical_bytes_hash,skeletal_summary,complete,source_event_id)
+                VALUES ('msg-b1','sess-b',NULL,'user',1,'{shared}',NULL,'keep',1,'ev-b1');
+            INSERT INTO checkpoint(id,session_id,through_seq,through_gseq,epoch_no,basis_checkpoint_id,context_spec_hash,context_hash,file_change_cut,created_at_ms)
+                VALUES ('cp-a1','sess-a',3,(SELECT gseq FROM event WHERE event_id='ev-a3'),1,NULL,'{file}','ctxh',0,1020);
+            INSERT INTO checkpoint(id,session_id,through_seq,through_gseq,epoch_no,basis_checkpoint_id,context_spec_hash,context_hash,file_change_cut,created_at_ms)
+                VALUES ('cp-a2','sess-a',3,(SELECT gseq FROM event WHERE event_id='ev-a3'),1,'cp-a1','{file}','ctxh2',0,1021);
+            UPDATE session SET active_checkpoint_id='cp-a2', tx_start_checkpoint_id='cp-a1' WHERE id='sess-a';
+            INSERT INTO checkpoint_blob(checkpoint_id,blob_hash) VALUES ('cp-a1','{file}');
+            INSERT INTO ledger_note(id,session_id,kind,status,content,is_pinned,source_event_id,created_at_ms,updated_at_ms)
+                VALUES ('note-a1','sess-a','decision','active','keep this',1,'ev-a1',1000,1000);
+            INSERT INTO chapter_card(id,session_id,start_seq,end_seq,title,user_quotes_json,outcome_summary,token_count,source_event_id,created_at_ms)
+                VALUES ('card-a1','sess-a',1,3,'ch1','[]','done',10,'ev-a3',1020);
+            INSERT INTO file_workset(workspace_id,session_id,path_key,path_display,current_blob_hash,rev_short,last_touched_seq,updated_at_ms)
+                VALUES ('ws-1','sess-a','a.txt','a.txt','{file}','12345678',3,1020);
+            INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
+                VALUES ('run-a1','sess-a',1,'med','mock','m','medium','succeeded','{{}}','{{}}',1005,1020);
+            INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
+                VALUES ('job-a1','sess-a','run-a1','exec','succeeded','{{}}',1010,1020);
+            INSERT INTO file_change(id,workspace_id,source_checkpoint_id,path_display,path_key,operation,before_exists,before_blob_hash,before_blake3,after_exists,after_blob_hash,after_blake3,metadata_json,phase,prepared_gseq,completed_gseq)
+                VALUES ('fc-a1','ws-1','cp-a1','a.txt','a.txt','replace',1,'{inline}','{inline}',1,'{file}','{file}','{{}}','applied',(SELECT gseq FROM event WHERE event_id='ev-a2'),(SELECT gseq FROM event WHERE event_id='ev-a3'));
+            INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,native_json,cost_policy_json,finalized_at_ms)
+                VALUES ('usg-a1','run-a1','rk1','qb1','reported','{{}}','{{}}',1020);
+            INSERT INTO config_entry(scope,owner_id,revision,body_json,source_event_id)
+                VALUES ('session','sess-a',1,'{{}}','ev-a1');
+            INSERT INTO evidence_handle(handle,session_id,blob_hash,captured_bytes,created_at_ms)
+                VALUES ('evh-a1','sess-a','{evidence_only}',1,1000),('evh-a2','sess-a','{evidence_shared}',1,1000),('evh-a3','sess-a','{workset_shared}',1,1000),('evh-b1','sess-b','{evidence_shared}',1,1000);
+            INSERT INTO evidence_read_log(session_id,handle,caller,anchor,slice_start,slice_end,bytes_read,created_at_ms)
+                VALUES ('sess-a','evh-a1','main','head',0,1,1,1000);
+            INSERT INTO file_workset(workspace_id,session_id,path_key,path_display,current_blob_hash,rev_short,last_touched_seq,updated_at_ms)
+                VALUES ('ws-1','sess-b','shared.rs','shared.rs','{workset_shared}','abcd1234',1,1001);
+        "#,
+        inline = bodies.exclusive_inline.blake3,
+        file = bodies.exclusive_file.blake3,
+        shared = bodies.shared_file.blake3,
+        evidence_only = bodies.evidence_only.blake3,
+        evidence_shared = bodies.evidence_shared.blake3,
+        workset_shared = bodies.workset_shared.blake3,
+    );
+    store.write_with(move |tx, _| Ok(tx.execute_batch(&rows)?)).unwrap();
+    bodies
+}
 
 #[test]
 fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_shared() {
@@ -10,185 +106,14 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
     insert_device(&store, "dev-1");
     store.create_workspace(WorkspaceId::new("ws-1"), "/tmp/ws", "/tmp/ws", 1000).unwrap();
 
-    // Put 3 blobs:
-    // 1) exclusive inline blob for sess-a
-    // 2) exclusive external file blob (>32KB) for sess-a
-    // 3) shared external file blob (>32KB) used by BOTH sess-a and sess-b
-    let exclusive_inline = store.put_blob(b"exclusive-inline-a", "text/plain").unwrap();
-    let exclusive_file_bytes = vec![b'A'; INLINE_BLOB_THRESHOLD + 128];
-    let exclusive_file = store.put_blob(&exclusive_file_bytes, "text/plain").unwrap();
-    let shared_file_bytes = vec![b'S'; INLINE_BLOB_THRESHOLD + 256];
-    let shared_file = store.put_blob(&shared_file_bytes, "text/plain").unwrap();
-    // 4) external blob only an evidence handle of sess-a refers to
-    // 5) shared by evidence handles of both sessions
-    // 6) shared by an evidence handle of sess-a and the workset of sess-b
-    let evidence_only_bytes = vec![b'E'; INLINE_BLOB_THRESHOLD + 64];
-    let evidence_only = store.put_blob(&evidence_only_bytes, "text/plain").unwrap();
-    let evidence_shared = store.put_blob(b"evidence-shared-ab", "text/plain").unwrap();
-    let workset_shared = store.put_blob(b"workset-shared-ab", "text/plain").unwrap();
-    let evidence_only_path = dir.path().join("blobs").join(&evidence_only.blake3);
+    let bodies = fill_two_sessions(&store);
+    let path = |body: &BlobRef| dir.path().join("blobs").join(&body.blake3);
+    let evidence_only_path = path(&bodies.evidence_only);
+    let excl_path = path(&bodies.exclusive_file);
+    let shared_path = path(&bodies.shared_file);
     assert!(evidence_only_path.exists());
-    let (eo_hash, es_hash, ws_hash) =
-        (evidence_only.blake3.clone(), evidence_shared.blake3.clone(), workset_shared.blake3.clone());
-
-    let excl_path = dir.path().join("blobs").join(&exclusive_file.blake3);
-    let shared_path = dir.path().join("blobs").join(&shared_file.blake3);
     assert!(excl_path.exists());
     assert!(shared_path.exists());
-
-    // Populate sess-a across all session-related tables, and sess-b sharing shared_file.
-    let ei_hash = exclusive_inline.blake3.clone();
-    let ef_hash = exclusive_file.blake3.clone();
-    let sf_hash = shared_file.blake3.clone();
-    store
-        .write_with(move |tx, _| {
-            tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('sess-a','session',3)", [])?;
-            tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('sess-b','session',1)", [])?;
-            tx.execute(
-                "INSERT INTO session(id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
-                 VALUES ('sess-a','ws-1','Session A','med','med','mock','m','{}','{}','{}','idle',1000,1000)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO session(id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
-                 VALUES ('sess-b','ws-1','Session B','med','med','mock','m','{}','{}','{}','idle',1001,1001)",
-                [],
-            )?;
-            // Events on sess-a, sess-b, and global session.listed
-            tx.execute(
-                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-                 VALUES ('ev-a1','sess-a',1,'session.created',1,1000,NULL,'{}')",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-                 VALUES ('ev-a2','sess-a',2,'input.enqueued',1,1010,'run-a1','{}')",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-                 VALUES ('ev-a3','sess-a',3,'message.finalized',1,1020,'run-a1','{}')",
-                [],
-            )?;
-            let gseq_a2: i64 = tx.query_row("SELECT gseq FROM event WHERE event_id='ev-a2'", [], |r| r.get(0))?;
-            let gseq_a3: i64 = tx.query_row("SELECT gseq FROM event WHERE event_id='ev-a3'", [], |r| r.get(0))?;
-            tx.execute(
-                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-                 VALUES ('ev-b1','sess-b',1,'session.created',1,1001,'{}')",
-                [],
-            )?;
-            tx.execute("UPDATE stream SET last_seq = 2 WHERE id = 'global'", [])?;
-            tx.execute(
-                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-                 VALUES ('ev-g1','global',1,'session.listed',1,1000,'{\"session_id\":\"sess-a\",\"title\":\"Session A\"}')",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-                 VALUES ('ev-g2','global',2,'session.listed',1,1001,'{\"session_id\":\"sess-b\",\"title\":\"Session B\"}')",
-                [],
-            )?;
-
-            tx.execute(
-                "INSERT INTO event_blob(event_id,blob_hash,purpose) VALUES ('ev-a1',?1,'extra')",
-                [&ei_hash],
-            )?;
-            tx.execute(
-                "INSERT INTO message(id,session_id,run_id,role,finalized_seq,body_hash,canonical_bytes_hash,skeletal_summary,complete,source_event_id)
-                 VALUES ('msg-a1','sess-a','run-a1','user',3,?1,?2,'hi',1,'ev-a3')",
-                (&ei_hash, &sf_hash),
-            )?;
-            // Older versions filled the search table by trigger; its rows hold message text.
-            tx.execute(
-                "INSERT INTO message_search(message_id,session_id,seq,skeletal_text) VALUES ('msg-a1','sess-a',3,'hi')",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO message_alias(duplicate_id,canonical_id,session_id) VALUES ('dup-a','msg-a1','sess-a')",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO message(id,session_id,run_id,role,finalized_seq,body_hash,canonical_bytes_hash,skeletal_summary,complete,source_event_id)
-                 VALUES ('msg-b1','sess-b',NULL,'user',1,?1,NULL,'keep',1,'ev-b1')",
-                [&sf_hash],
-            )?;
-            tx.execute(
-                "INSERT INTO checkpoint(id,session_id,through_seq,through_gseq,epoch_no,basis_checkpoint_id,context_spec_hash,context_hash,file_change_cut,created_at_ms)
-                 VALUES ('cp-a1','sess-a',3,?1,1,NULL,?2,'ctxh',0,1020)",
-                (gseq_a3, &ef_hash),
-            )?;
-            tx.execute(
-                "INSERT INTO checkpoint(id,session_id,through_seq,through_gseq,epoch_no,basis_checkpoint_id,context_spec_hash,context_hash,file_change_cut,created_at_ms)
-                 VALUES ('cp-a2','sess-a',3,?1,1,'cp-a1',?2,'ctxh2',0,1021)",
-                (gseq_a3, &ef_hash),
-            )?;
-            tx.execute(
-                "UPDATE session SET active_checkpoint_id='cp-a2', tx_start_checkpoint_id='cp-a1' WHERE id='sess-a'",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO checkpoint_blob(checkpoint_id,blob_hash) VALUES ('cp-a1',?1)",
-                [&ef_hash],
-            )?;
-            tx.execute(
-                "INSERT INTO ledger_note(id,session_id,kind,status,content,is_pinned,source_event_id,created_at_ms,updated_at_ms)
-                 VALUES ('note-a1','sess-a','decision','active','keep this',1,'ev-a1',1000,1000)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO chapter_card(id,session_id,start_seq,end_seq,title,user_quotes_json,outcome_summary,token_count,source_event_id,created_at_ms)
-                 VALUES ('card-a1','sess-a',1,3,'ch1','[]','done',10,'ev-a3',1020)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO file_workset(workspace_id,session_id,path_key,path_display,current_blob_hash,rev_short,last_touched_seq,updated_at_ms)
-                 VALUES ('ws-1','sess-a','a.txt','a.txt',?1,'12345678',3,1020)",
-                [&ef_hash],
-            )?;
-            tx.execute(
-                "INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
-                 VALUES ('run-a1','sess-a',1,'med','mock','m','medium','succeeded','{}','{}',1005,1020)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
-                 VALUES ('job-a1','sess-a','run-a1','exec','succeeded','{}',1010,1020)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO file_change(id,workspace_id,source_checkpoint_id,path_display,path_key,operation,before_exists,before_blob_hash,before_blake3,after_exists,after_blob_hash,after_blake3,metadata_json,phase,prepared_gseq,completed_gseq)
-                 VALUES ('fc-a1','ws-1','cp-a1','a.txt','a.txt','replace',1,?1,?1,1,?2,?2,'{}','applied',?3,?4)",
-                (&ei_hash, &ef_hash, gseq_a2, gseq_a3),
-            )?;
-            tx.execute(
-                "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,native_json,cost_policy_json,finalized_at_ms)
-                 VALUES ('usg-a1','run-a1','rk1','qb1','reported','{}','{}',1020)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO config_entry(scope,owner_id,revision,body_json,source_event_id)
-                 VALUES ('session','sess-a',1,'{}','ev-a1')",
-                [],
-            )?;
-            for (handle, session, hash) in [("evh-a1", "sess-a", &eo_hash), ("evh-a2", "sess-a", &es_hash), ("evh-a3", "sess-a", &ws_hash), ("evh-b1", "sess-b", &es_hash)] {
-                tx.execute(
-                    "INSERT INTO evidence_handle(handle,session_id,blob_hash,captured_bytes,created_at_ms) VALUES (?1,?2,?3,1,1000)",
-                    (handle, session, hash),
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO evidence_read_log(session_id,handle,caller,anchor,slice_start,slice_end,bytes_read,created_at_ms)
-                 VALUES ('sess-a','evh-a1','main','head',0,1,1,1000)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO file_workset(workspace_id,session_id,path_key,path_display,current_blob_hash,rev_short,last_touched_seq,updated_at_ms)
-                 VALUES ('ws-1','sess-b','shared.rs','shared.rs',?1,'abcd1234',1,1001)",
-                [&ws_hash],
-            )?;
-            Ok(())
-        })
-        .unwrap();
 
     // Revision conflict leaves everything untouched.
     let err = store.write_with(|tx, root| delete_session_in_tx(tx, root, "sess-a", Some(2))).unwrap_err();
@@ -208,9 +133,6 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
     assert!(shared_path.exists(), "shared external blob file must be preserved");
 
     // Verify ZERO orphan rows remain for sess-a across every table.
-    let ei_h = exclusive_inline.blake3;
-    let ef_h = exclusive_file.blake3;
-    let sf_h = shared_file.blake3;
     store
         .read_with(|c| {
             let checks = [
@@ -241,20 +163,20 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
             }
             let excl_blobs: i64 = c.query_row(
                 "SELECT COUNT(*) FROM blob WHERE hash IN (?1, ?2)",
-                (&ei_h, &ef_h),
+                (&bodies.exclusive_inline.blake3, &bodies.exclusive_file.blake3),
                 |r| r.get(0),
             )?;
             assert_eq!(excl_blobs, 0);
             let shared_blobs: i64 = c.query_row(
                 "SELECT COUNT(*) FROM blob WHERE hash = ?1",
-                [&sf_h],
+                [&bodies.shared_file.blake3],
                 |r| r.get(0),
             )?;
             assert_eq!(shared_blobs, 1, "shared blob row must survive");
             // Blobs that the evidence or the workset of another session still refers to must survive.
             let still_referenced: i64 = c.query_row(
                 "SELECT COUNT(*) FROM blob WHERE hash IN (?1, ?2)",
-                (&evidence_shared.blake3, &workset_shared.blake3),
+                (&bodies.evidence_shared.blake3, &bodies.workset_shared.blake3),
                 |r| r.get(0),
             )?;
             assert_eq!(still_referenced, 2);
