@@ -1,7 +1,18 @@
 //! Full-screen frontend over the existing CLI auth/bootstrap/RPC library. No runtime or store.
+#[cfg(test)]
+use super::messages::{full_message, full_reasoning};
+use super::{
+    approval::{decision, reply},
+    live_blocks::LiveBlocks,
+    messages::read_message_field_with_client,
+    rpc::Rpc,
+    settings, string, Error, Result,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tokio::sync::mpsc;
 pub mod model;
 pub mod render;
-use super::*;
 use crossterm::{
     event::{
         DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
