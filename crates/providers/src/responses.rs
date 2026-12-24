@@ -13,7 +13,7 @@ use std::sync::Arc;
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::{
     Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities,
-    Role, TokenUsage, WireRequest,
+    Role, StopClass, TokenUsage, WireRequest,
 };
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -1080,14 +1080,19 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     ));
                 }
                 let native_status = val.pointer("/response/status").and_then(Value::as_str).map(str::to_owned);
-                let finish_reason =
-                    match (event_type, val.pointer("/response/incomplete_details/reason").and_then(Value::as_str)) {
-                        ("response.incomplete", Some("max_output_tokens")) => "length".to_owned(),
-                        ("response.incomplete", Some(r)) => r.to_owned(),
-                        ("response.incomplete", None) => "incomplete".to_owned(),
-                        _ if self.refusals.values().any(|r| !r.is_empty()) => "refusal".to_owned(),
-                        _ => "stop".to_owned(),
-                    };
+                let class = if event_type == "response.incomplete" {
+                    match StopClass::of(
+                        val.pointer("/response/incomplete_details/reason").and_then(Value::as_str).unwrap_or_default(),
+                    ) {
+                        StopClass::Normal => StopClass::Truncated,
+                        class => class,
+                    }
+                } else if self.refusals.values().any(|text| !text.is_empty()) {
+                    StopClass::Safety
+                } else {
+                    StopClass::Normal
+                };
+                let finish_reason = class.finish_reason(false).to_owned();
                 out.push(ModelEvent::Finished { finish_reason, native_finish_reason: native_status });
             }
             "response.failed" | "error" => {

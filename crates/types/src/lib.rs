@@ -15,6 +15,7 @@ pub mod ids;
 pub mod live;
 pub mod message;
 pub mod rpc;
+pub mod stop_reason;
 pub mod text;
 pub mod tiers;
 pub mod tool_schema;
@@ -44,6 +45,7 @@ pub use message::{
     format_harness_note, BlobRef, Block, Message, NativeItem, NoteTag, PrefetchedSlice, Provenance, Role,
 };
 pub use rpc::{ClientInfo, CompactMode, DeviceScope, InitializeParams, ProtocolVersionRange, RevertMode, RpcMethod};
+pub use stop_reason::StopClass;
 pub use tiers::{
     ModelPoolItem, ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };
