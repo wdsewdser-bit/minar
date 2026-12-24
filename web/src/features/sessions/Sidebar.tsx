@@ -7,6 +7,7 @@ import { Icon, type MenuItem, MoreMenu } from "../../components/ui.tsx";
 import { errorText } from "../../lib/errors.ts";
 import { formatExactTime, relativeTime } from "../../lib/format/time.ts";
 import { sessionGroupPref, setSessionGroupPref } from "../../lib/prefs.ts";
+import { sameList } from "../../lib/sameList.ts";
 import { shortcut } from "../../lib/shortcut.ts";
 import { sessionSortAtMs, shortWorkspaceLabel } from "../../state/selectors.ts";
 import type { SessionView } from "../../types.ts";
@@ -82,7 +83,7 @@ export function SessionPanel(props: SessionPanelProps) {
   });
   const byId = createMemo(() => new Map(list().map((s) => [s.session_id, s])));
   const ids = createMemo(() => list().map((s) => s.session_id), [], {
-    equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+    equals: sameList,
   });
   const groupOf = (id: string) =>
     sessionGroupPref() === "project"

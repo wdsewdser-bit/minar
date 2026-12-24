@@ -55,10 +55,10 @@ test("a call that waits for the user under a closed group keeps its card while o
     get callData() {
       return events();
     },
-    idle: false,
+    settled: () => false,
+    inBackground: () => false,
     now: 0,
-    running: true,
-    isLast: true,
+    streaming: true,
     thinkingScroll: new Map(),
     layoutOrder: [],
     reasoningFoldId: () => "",

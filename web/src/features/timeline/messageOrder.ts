@@ -2,11 +2,10 @@ import { compareSeq } from "../../lib/seq.ts";
 import type { DurableEvent } from "../../types.ts";
 import { getSessionTimelineProjection } from "./projection.ts";
 
-/**
- * 迟到的上一回合消息（finalized 晚于下一条输入）挪回下一条输入之前，
- * 否则它会被算进新回合、显示在新回合的工具行下方 / Move a late-finalized message of an
- * earlier run back before the next turn's input so it is not owned by the newer turn.
- */
+/** A message that starts a turn or steers one. */
+export const isTurnInput = (m: { role?: string }) => m.role === "user" || m.role === "system_notification";
+
+/** Moves a late-finalized message of an earlier run back before the next turn's input, so it is not owned by the newer turn. */
 export function orderMessagesByRun<M extends { message_id: string; role?: string; run_id?: string; seq?: string }>(
   messages: M[],
   events: readonly DurableEvent[],
@@ -22,7 +21,7 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
   const movedIndices = new Set<number>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
-    const isInputRole = m.role === "user" || m.role === "system_notification";
+    const isInputRole = isTurnInput(m);
     const mappedRun = isInputRole ? inputRuns.get(m.message_id) : undefined;
     if (mappedRun !== undefined) {
       if (m.seq) {
@@ -31,7 +30,7 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
       }
       continue;
     }
-    // 迟到的 user 消息只在它不是窗口内已映射的回合输入时挪动 / Late user rows move only when not a mapped input here.
+    // Late user rows move only when they are not a mapped input here.
     const late = m.role === "assistant" || m.role === "tool" || isInputRole;
     if (!late || !m.run_id || inputs.length === 0) continue;
     const start = starts.get(m.run_id);
