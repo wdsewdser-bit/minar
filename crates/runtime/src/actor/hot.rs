@@ -481,21 +481,13 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 let _ = reply.send(self.fenced_snapshot(id));
             }
             HotCommand::ArmNative(id, reply) => {
-                let run = self
-                    .active_turn
-                    .as_mut()
-                    .filter(|turn| {
-                        // Every API-boundary provider (Anthropic-compatible, Responses, Chat
-                        // Completions, Gemini, ChatGPT) owns its history in the actor. The open
-                        // request and its tools settle normally (nothing is replayed); only
-                        // before_next_step may park this run.
-                        self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id)
-                            == InputBoundary::Api
-                    })
-                    .map(|turn| {
-                        turn.native_arm = Some(id);
-                        turn.run_id.clone()
-                    });
+                // The open request and its tools settle normally, and nothing is replayed: only before_next_step may
+                // park this run.
+                let parks = self.active_turn.as_ref().is_some_and(|turn| self.owns_tool_loop(turn));
+                let run = self.active_turn.as_mut().filter(|_| parks).map(|turn| {
+                    turn.native_arm = Some(id);
+                    turn.run_id.clone()
+                });
                 let _ = reply.send(Ok(run));
             }
             HotCommand::NativeParked(id, reply) => {

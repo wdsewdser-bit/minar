@@ -152,10 +152,7 @@ where
         let Some(head) = self.pending_turns.front() else {
             return false;
         };
-        if turn.cancel.is_cancelled()
-            || self.in_turn_rollover_limit.is_some()
-            || self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::Api
-        {
+        if turn.cancel.is_cancelled() || self.in_turn_rollover_limit.is_some() || !self.owns_tool_loop(turn) {
             return false;
         }
         let (next_target, next_routing_mode) = self.live_next_step_route(turn);

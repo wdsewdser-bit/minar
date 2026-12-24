@@ -13,8 +13,7 @@ where
         turn: &mut ActiveTurn,
         status: RunStatus,
     ) -> Result<(), RuntimeError> {
-        let api =
-            self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api;
+        let api = self.owns_tool_loop(turn);
         if !api {
             if status != RunStatus::Cancelled {
                 return Ok(());

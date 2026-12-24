@@ -516,6 +516,23 @@ impl ActiveTurn {
         }
     }
 
+    /// The next request goes to `target`. The record of the start names the model of the first request.
+    pub(super) fn route_to(&mut self, target: &ResolvedModelTarget) {
+        self.last_executed_target = Some(target.clone());
+        self.step_provider_id = target.provider_id.clone();
+        self.step_model_id = target.model_id.clone();
+        if self.steps_executed > 0 {
+            return;
+        }
+        let started = self.events.iter_mut().find(|event| matches!(event, PersistentEvent::RunStarted { .. }));
+        if let Some(PersistentEvent::RunStarted { tier, backend, model, thinking, .. }) = started {
+            *tier = target.tier;
+            *backend = target.provider_id.0.clone();
+            *model = target.model_id.clone();
+            *thinking = target.thinking;
+        }
+    }
+
     /// Books a change of the model for the rest of the turn.
     pub(super) fn note_override(&mut self, outcome: OverrideOutcome) {
         if outcome.previous != outcome.active {
