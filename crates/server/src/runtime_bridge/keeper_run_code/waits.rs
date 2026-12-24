@@ -45,6 +45,7 @@ impl Approval {
             &self.action,
             self.background_child.clone(),
             self.expires_at_ms,
+            false, // the keeper's checkpoint moves it
             state,
         );
         manager.entries.lock().unwrap().insert(self.id.clone(), entry);
@@ -222,7 +223,7 @@ impl KeeperCallback<'_> {
                 )
             }
             _ => manager
-                .open_request(&host.permission_session, &host.call_id, action, resources, preview)
+                .open_request(&host.permission_session, &host.call_id, action, resources, preview, false)
                 .await
                 .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?,
         };

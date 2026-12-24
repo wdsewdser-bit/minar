@@ -546,23 +546,23 @@ impl ToolCall {
     /// available, may it run, does the soft gate object.
     async fn run(self: &Arc<Self>) -> CallResult {
         let (runner, name) = (&self.runner, self.name.as_str());
-        // An approval that was open when a hot switch moved this call here: its card and arguments are recorded.
-        let resumed = runner.permissions.take_hot_wait(runner.permission_session(), &self.id, name);
-        if resumed.is_none() {
+        // The card and the arguments of a call that a hot switch moved here are recorded already.
+        let moved = runner.permissions.take_hot_wait(runner.permission_session(), &self.id);
+        if moved.is_none() {
             // Kept for this turn, to see later whether the prefetched files covered what the model asked for.
             runner.observations.record_tool_input(&self.input);
         }
         match name {
             "subagent" => return self.subagent().await,
             "report" => return self.report().await,
-            _ if resumed.is_none() => self.card("running", self.started()),
+            _ if moved.is_none() => self.card("running", self.started()),
             _ => (),
         }
         if name == "run_code" {
             return self.run_code().await;
         }
         if harness_tools::mcp::is_mcp_tool_name(name) {
-            return self.run_mcp().await;
+            return self.run_mcp(moved).await;
         }
         if !is_supported_gateway_tool(name) {
             return Err(self.fail(format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not available")));
@@ -570,7 +570,7 @@ impl ToolCall {
         let tool = canonical_permission_action(name);
         match tool {
             "session_logs" => return self.session_logs().await,
-            "browser" => return browser::execute(self).await,
+            "browser" => return browser::execute(self, moved).await,
             _ => (),
         }
         if let Some(message) = switched_off(name, &self.features) {
@@ -580,7 +580,7 @@ impl ToolCall {
         if tool == "bash" {
             harness_tools::BashCall::parse(&self.input).map_err(|error| self.fail(error.to_string()))?;
         }
-        self.approve(resumed).await?;
+        self.approve(moved).await?;
         let path_safe = !self.features.soft_gate
             || !matches!(tool, "read" | "write" | "edit" | "grep" | "glob")
             || self.input["path"]
