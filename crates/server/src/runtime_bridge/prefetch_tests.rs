@@ -704,8 +704,9 @@ fn prefetch_reads_a_candidate_again_only_after_a_change() {
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
     };
     let hash = || collect_prefetch_candidates(dir.path(), &["a.txt".into()], 1).remove(0).current_blob_hash;
-    let now = std::time::SystemTime::now();
-    let hour_ago = now - Duration::from_secs(3600);
+    // Ahead of the clock, so that it stays "just changed" however slow this machine is.
+    let now = std::time::SystemTime::now() + Duration::from_secs(3600);
+    let hour_ago = now - Duration::from_secs(2 * 3600);
     write("one", hour_ago);
     let one = hash();
     write("two", hour_ago);
