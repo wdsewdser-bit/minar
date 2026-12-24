@@ -6,7 +6,7 @@ use harness_tools::{
     exec::keeper::{KeeperBash, Silence},
     jobs::{JobExecution, KeeperRunCodeJob},
     run_code::{decode_exec_result, encode_tools_error_info, resolve_runner_script, RunCodeConfig, RunCodeExecOutcome},
-    BashOptions, BashShell,
+    BashOptions,
 };
 use harness_types::JobId;
 use serde::{Deserialize, Serialize};
@@ -810,17 +810,7 @@ impl KeeperCallback<'_> {
         args: Value,
         inner: &CancelToken,
     ) -> std::result::Result<Value, ToolsError> {
-        #[derive(Deserialize)]
-        struct Args {
-            cmd: String,
-            cwd: Option<String>,
-            timeout_ms: Option<u64>,
-            #[serde(default)]
-            shell: BashShell,
-            #[serde(default)]
-            pipefail: bool,
-        }
-        let a: Args = serde_json::from_value(args)?;
+        let a = harness_tools::BashCall::parse(&args)?;
         stopped(self.cancel, self.guest)?;
         let (root, write, background) = {
             let gw = host.gateway.lock().unwrap();

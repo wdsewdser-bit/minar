@@ -324,8 +324,6 @@ pub struct SessionToolRunner {
     team_job: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
-    /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
-    quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
     window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
@@ -689,7 +687,6 @@ mod revert_preview_tests;
 mod revert_target_tests;
 #[cfg(test)]
 mod session_list_tests;
-#[path = "runtime_bridge/subagent.rs"]
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;

@@ -419,6 +419,11 @@ impl AgyMcpServer {
         }
     }
 
+    /// The actor that runs this session's turns; `None` for a child that runs without one.
+    pub(crate) fn session_actor(&self, session_id: &str) -> Option<SessionActorHandle> {
+        self.inner.sessions.lock().expect("mcp_sessions").get(session_id)?.actor.as_ref()?.upgrade()
+    }
+
     pub fn set_subagents_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.subagents_off = !enabled;

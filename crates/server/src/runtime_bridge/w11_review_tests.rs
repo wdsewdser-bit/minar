@@ -2014,6 +2014,185 @@ async fn assert_direct_agy_subagent_usage(
     result.output
 }
 
+/// The tool runner of a parent session that approves everything and may dispatch children.
+fn parent_runner(f: &Fixture, sid: &str) -> SessionToolRunner {
+    let mut runner = SessionToolRunner::new(
+        sid.to_owned(),
+        "isolated".into(),
+        f.service.resolve_workspace_path("isolated").unwrap(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(HarnessFeatures::default())),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+    runner
+}
+
+/// Starts an AGY child that never answers, stops it while one of its tools is still writing, and returns the parent's result.
+///
+/// An automatic child has a fixed deadline; any other child is cancelled here, because its deadline does not run while a tool does.
+async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    mock.push(vec![agy_init_line("interrupted-child")], Duration::from_secs(60));
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let input = json!({
+        "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "allow_write": !automatic, "brief": "Change the fixture",
+        "automatic": automatic, "trigger": if automatic { "prefetch" } else { "manual" }, "timeout_ms": 1_000,
+    });
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let child =
+        tokio::spawn(
+            async move { runner.execute_subagent_detailed(CallId::new("agy-interrupted"), input, cancel).await.0 },
+        );
+    let child_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let started = f.events(&sid, "subagent.started");
+            if let Some(id) = started.first().and_then(|event| event["child_id"].as_str()) {
+                if mock.call_count() == 1 {
+                    break id.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child starts");
+    let mcp = f.service.registry.agy_mcp();
+    let writing = mcp.tool_activity(&child_id).start();
+    if !automatic {
+        stop.cancel();
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while mock.killed_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child process is stopped");
+    let mut written = ToolExecResult::ok_readonly("wrote fixture.txt");
+    written.applied_file_changes = 1;
+    mcp.record_completed_for_test(&child_id, CallId::new("late-write"), "write".into(), written);
+    drop(writing);
+    tokio::time::timeout(Duration::from_secs(10), child).await.expect("the parent gets a result").unwrap()
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_agy_child_reports_the_files_it_changed() {
+    let result = interrupted_agy_child(false).await;
+    assert!(result.is_error, "{}", result.output);
+    assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_agy_child_reports_a_write_that_ended_after_the_deadline() {
+    let result = interrupted_agy_child(true).await;
+    assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+    assert!(result.output.contains("wrote fixture.txt"), "{}", result.output);
+}
+
+/// The CLI reads input only when a turn starts: the notice ends the turn between two tool calls and opens the next one.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_turn() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    let bridge = install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    // The account of the mock has used 10 %.
+    f.service
+        .store
+        .write_with(|tx, _| {
+            tx.execute(
+                "INSERT INTO meta(key,value_json) VALUES ('quota_automation_settings','{\"threshold_percent\":5}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    bridge.query_usage().await.unwrap();
+    let step = json!({"event":"step_update", "step_update":{
+        "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":"half done",
+        "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}
+    }});
+    mock.push(vec![agy_init_line("noticed"), step.to_string()], Duration::from_secs(60));
+    mock.push(vec![agy_init_line("noticed"), agy_result_line("noticed", "wrapped up")], Duration::ZERO);
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let input = json!({"name": "scan", "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "task": "Check it"});
+    let child = tokio::spawn(async move {
+        runner.execute_subagent_detailed(CallId::new("agy-noticed"), input, CancellationToken::new()).await
+    });
+    let child_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let started = f.events(&sid, "subagent.started");
+            if let Some(id) = started.first().and_then(|event| event["child_id"].as_str()) {
+                if !f.events(id, "message.part").is_empty() {
+                    break id.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child answers");
+    let tool = f.service.registry.agy_mcp().tool_activity(&child_id).start();
+    f.service.quota_tick(auth::now_ms()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((mock.call_count(), mock.killed_count()), (1, 0), "a running tool is not cut off");
+    drop(tool);
+    let (result, meta) = tokio::time::timeout(Duration::from_secs(10), child).await.expect("the child ends").unwrap();
+    assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
+    assert_eq!(mock.call_count(), 2);
+    assert!(mock.last_argv().contains("--conversation noticed"), "{}", mock.last_argv());
+    let prompt = mock.stdin.lock().unwrap()[1].clone();
+    assert!(prompt.contains("【Harness 额度自动通知】5 小时额度已用 10.0%"), "{prompt}");
+    let usage = meta.usage.expect("usage of both turns");
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (18, 6, 2));
+    for stream in [&sid, &child_id] {
+        let warnings = f.events(stream, "provider.warning");
+        let states: Vec<_> =
+            warnings.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect();
+        assert_eq!(states, ["told"], "{warnings:?}");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_agy_child_answer_is_stored_in_order_with_few_commits() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let words: Vec<String> = (0..400).map(|n| format!("w{n} ")).collect();
+    let mut lines = vec![agy_init_line("long-answer")];
+    lines.extend(words.iter().map(|word| {
+        json!({"event":"step_update", "step_update":{
+            "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":word
+        }})
+        .to_string()
+    }));
+    lines.push(json!({"event":"result", "result":{"status":"SUCCESS"}}).to_string());
+    mock.push(lines, Duration::ZERO);
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let before = f.service.store.write_generation();
+    let input = json!({"model": "agy/gemini-4-hydrogen-low", "context": "fresh", "brief": "Write a long answer"});
+    let (result, _) = runner.execute_subagent_detailed(CallId::new("agy-long"), input, CancellationToken::new()).await;
+    let commits = f.service.store.write_generation() - before;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains(words.concat().trim()), "{}", result.output);
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    let stored: String =
+        f.events(&child, "message.part").iter().map(|part| part["text"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(stored, words.concat());
+    assert!(commits < 100, "{commits} commits for 400 fragments");
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_long_answer_keeps_both_ends_and_an_archive_handle() {
     let mut lines = agy_metering_steps();
@@ -2653,6 +2832,8 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
             done: child_done,
             dispatch_seq: Some(f.seq(&sid).parse::<u64>().unwrap() + 1),
             readonly: false,
+            started_ms: 0,
+            next_turn: None,
         },
     );
     let result=f.service.session_context_mutate(&f.admin,"session.compact",command("agy-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":tower["active_checkpoint_id"],"mode":"rewind_squash"}))).await.unwrap();

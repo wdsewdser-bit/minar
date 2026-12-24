@@ -1,10 +1,14 @@
 //! Subagent dispatch. API and Claude delegations own durable sessions.
 #[path = "subagent_api.rs"]
 pub(super) mod api;
+mod partial;
+mod prompt;
 use super::*;
 use harness_store::team::TeamKind;
 use harness_types::features::{tool_surface_for_features, AntiSlumpMode};
 use harness_types::TokenUsage;
+use partial::SubagentPartialState;
+use prompt::{build_fork_user_prompt, post_seal_ledger_notes};
 
 #[derive(Clone)]
 pub(super) struct SlumpContext {
@@ -27,170 +31,6 @@ pub(super) struct SubagentRunMeta {
     pub usage: Option<TokenUsage>,
     pub timed_out: bool,
     pub partial: bool,
-}
-
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct SubagentPartialState {
-    current_text: String,
-    completed_texts: Vec<String>,
-    tool_findings: Vec<String>,
-    usage: Option<TokenUsage>,
-    actual_model: Option<String>,
-    usage_is_partial: bool,
-    step_usage: Option<(TokenUsage, bool)>,
-}
-
-impl SubagentPartialState {
-    fn push_delta(&mut self, delta: &str) {
-        if self.current_text.len() < 24_000 {
-            self.current_text.push_str(delta);
-        }
-    }
-
-    fn finish_step_text(&mut self) {
-        if !self.current_text.trim().is_empty() {
-            self.completed_texts.push(std::mem::take(&mut self.current_text));
-        } else {
-            self.current_text.clear();
-        }
-    }
-
-    fn push_tool_finding(&mut self, name: &str, input: &Value, output: &str) {
-        if self.tool_findings.len() >= 16 {
-            return;
-        }
-        let args = bounded(&input.to_string(), 240);
-        let excerpt = bounded(output, 1600);
-        self.tool_findings.push(format!(
-            "[{name}({args})]
-{excerpt}"
-        ));
-    }
-
-    fn add_usage(&mut self, u: TokenUsage) {
-        Self::accumulate(&mut self.usage, u);
-    }
-
-    fn accumulate(total: &mut Option<TokenUsage>, u: TokenUsage) {
-        match total {
-            None => *total = Some(u),
-            Some(acc) => {
-                acc.input_tokens = acc.input_tokens.saturating_add(u.input_tokens);
-                acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
-                acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(u.cache_read_tokens);
-                acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(u.cache_write_tokens);
-                acc.cache_write_known = acc.cache_write_known && u.cache_write_known;
-                acc.cache_write_5m_tokens = match (acc.cache_write_5m_tokens, u.cache_write_5m_tokens) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    _ => None,
-                };
-                acc.cache_write_1h_tokens = match (acc.cache_write_1h_tokens, u.cache_write_1h_tokens) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    _ => None,
-                };
-                acc.cache_write_30m_tokens =
-                    acc.cache_write_30m_tokens.zip(u.cache_write_30m_tokens).map(|(a, b)| a.saturating_add(b));
-                acc.cache_write_12h_tokens =
-                    acc.cache_write_12h_tokens.zip(u.cache_write_12h_tokens).map(|(a, b)| a.saturating_add(b));
-                acc.reasoning_tokens = match (acc.reasoning_tokens, u.reasoning_tokens) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-            }
-        }
-    }
-
-    fn record_agy_usage(&mut self, usage: &TokenUsage, turn_total: bool) -> bool {
-        if turn_total {
-            let all_zero = usage.input_tokens == 0
-                && usage.output_tokens == 0
-                && usage.cache_read_tokens == 0
-                && usage.reasoning_tokens.unwrap_or(0) == 0;
-            // Failed AGY results can carry placeholder zero counters.
-            if all_zero && self.usage.is_some() {
-                return false;
-            }
-            self.usage = Some(usage.clone());
-            self.usage_is_partial = false;
-        } else {
-            if self.usage.is_some() && !self.usage_is_partial {
-                return false;
-            }
-            self.add_usage(usage.clone());
-            self.usage_is_partial = true;
-        }
-        true
-    }
-
-    fn finish_step_usage(&mut self) {
-        if let Some((usage, partial)) = self.step_usage.take() {
-            self.add_usage(usage);
-            self.usage_is_partial |= partial;
-        }
-    }
-
-    fn total_usage(&self) -> Option<TokenUsage> {
-        let mut total = self.usage.clone();
-        if let Some((usage, _)) = &self.step_usage {
-            Self::accumulate(&mut total, usage.clone());
-        }
-        total
-    }
-
-    fn usage_is_partial(&self) -> bool {
-        self.usage_is_partial || self.step_usage.as_ref().is_some_and(|(_, partial)| *partial)
-    }
-
-    fn render_partial(&self) -> Option<String> {
-        let mut sections = Vec::new();
-        let mut text_parts = self.completed_texts.clone();
-        if !self.current_text.trim().is_empty() {
-            text_parts.push(self.current_text.clone());
-        }
-        if !text_parts.is_empty() {
-            sections.push(format!(
-                "已输出部分判断：
-{}",
-                bounded(
-                    &text_parts.join(
-                        "
-"
-                    ),
-                    8000
-                )
-            ));
-        }
-        if !self.tool_findings.is_empty() {
-            sections.push(format!(
-                "已收集只读工具证据：
-{}",
-                bounded(
-                    &self.tool_findings.join(
-                        "
-
-"
-                    ),
-                    12000
-                )
-            ));
-        }
-        if sections.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "[未完成：子代理达到时间上限，以下为已获取的部分调查结果]
-
-{}",
-                sections.join(
-                    "
-
-"
-                )
-            ))
-        }
-    }
 }
 
 fn build_readonly_subagent_schema() -> Value {
@@ -287,6 +127,27 @@ fn subagent_error(error: impl ToString) -> ToolExecResult {
 
 fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// The last `n` characters.
+fn bounded_tail(s: &str, n: usize) -> &str {
+    s.char_indices().rev().take(n).last().map_or("", |(start, _)| &s[start..])
+}
+
+/// The newest of `parts` that fit into `max` characters together, in their own order. The newest one is always there, cut at its end if it has to be.
+fn newest_within<'a>(parts: impl DoubleEndedIterator<Item = &'a str>, separator: &str, max: usize) -> String {
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for part in parts.rev() {
+        let size = part.chars().count() + if kept.is_empty() { 0 } else { separator.chars().count() };
+        if !kept.is_empty() && used + size > max {
+            break;
+        }
+        used += size;
+        kept.push(part);
+    }
+    kept.reverse();
+    bounded(&kept.join(separator), max)
 }
 
 async fn subagent_timeout(
@@ -451,7 +312,6 @@ impl Drop for ChildGuard {
         if let Some(n) = self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id) {
             *n = n.saturating_sub(1);
         }
-        self.registry.cache_keepalive.child_quota_notes.lock().expect("child quota notes").remove(&self.id);
         // Team cards never go back to ordinary idle protection. Only a resident
         // with an unfinished quota wait can keep its reusable baseline.
         let team_kind = self
@@ -519,78 +379,6 @@ fn parse_optional_resume(input: &Value) -> std::result::Result<Option<String>, S
             .filter(|s| !s.is_empty())
             .map(|s| Some(s.to_owned()))
             .ok_or_else(|| "INVALID_ARGUMENT: subagent 'resume' must be a non-empty subagent name or ID".to_owned()),
-    }
-}
-
-fn post_seal_ledger_notes(store: &Store, session_id: &str, sealed_at_ms: i64) -> String {
-    let rows = store.read_with(|c| {
-        let mut q = c.prepare(
-            "SELECT kind, COALESCE(status, ''), content FROM ledger_note WHERE session_id = ?1 AND updated_at_ms > ?2 ORDER BY created_at_ms ASC LIMIT 20",
-        )?;
-        let iter = q.query_map((session_id, sealed_at_ms), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })?;
-        let mut out = Vec::new();
-        for row in iter {
-            out.push(row?);
-        }
-        Ok(out)
-    }).unwrap_or_default();
-    if rows.is_empty() {
-        return String::new();
-    }
-    let mut lines = Vec::new();
-    for (kind, status, content) in rows {
-        let kind = harness_context::skeletal_tower::note_display_kind(&kind);
-        let tag = if status.is_empty() { kind.to_owned() } else { format!("{kind}/{status}") };
-        lines.push(format!("- [{tag}] {}", content.trim()));
-    }
-    bounded(
-        &lines.join(
-            "
-",
-        ),
-        4000,
-    )
-}
-
-fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
-    const IDENTITY: &str = "你是子代理，不是主代理。系统提示中的项目背景和账本属于主代理的工作环境，仅供参考。只完成下面这一个任务，不要续做账本里的其他待办，不要修改主代理的账本、笔记或记忆；用当前工具支持的方式记录自己的任务进展。每隔几步用 report 汇报一次进度（与其他工具在同一批里并发调用，不单独占一个回合）；有可视成果时在 images 里附上工作区内的图片路径。完成后返回简明的发现、证据和下一步建议。";
-    if notes.is_empty() {
-        format!(
-            "[子代理身份声明]
-{IDENTITY}
-
-[任务]
-{brief}"
-        )
-    } else {
-        format!(
-            "[最新账本笔记（封口后新增）]
-{notes}
-
-[子代理身份声明]
-{IDENTITY}
-
-[任务]
-{brief}"
-        )
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn fork_prompt_separates_parent_notes_from_child_progress() {
-    let brief = "Synthetic task: locate the parser error.\n完成条件：给出证据。";
-    for notes in ["", "Synthetic parent ledger excerpt"] {
-        let prompt = build_fork_user_prompt(notes, brief);
-        assert!(prompt.contains("不要修改主代理的账本、笔记或记忆"));
-        assert!(prompt.contains("用当前工具支持的方式记录自己的任务进展"));
-        assert!(!prompt.contains("不要写账本、笔记或记忆"));
-        assert!(prompt.ends_with(brief));
-        if !notes.is_empty() {
-            assert!(prompt.starts_with(&format!("[最新账本笔记（封口后新增）]\n{notes}\n\n")));
-        }
     }
 }
 
@@ -1752,6 +1540,8 @@ impl SessionToolRunner {
                                 dispatch_seq: None,
                                 readonly,
                                 hot: None,
+                                started_ms: auth::now_ms(),
+                                next_turn: None,
                             });
                             false
                         }
@@ -1878,7 +1668,6 @@ impl SessionToolRunner {
                         };
                         child.is_subagent = true;
                         child.child_event_session_id = Some(child_id.clone());
-                        child.quota_notes = Some(Arc::clone(&registry.cache_keepalive.child_quota_notes));
                         // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
                         child.jobs = Default::default();
                         child.readonly_tool_access = readonly.then_some(true);
@@ -2082,50 +1871,47 @@ impl SessionToolRunner {
                                 );
                                 let idle_sleep =
                                     subagent_timeout(&activity, Duration::from_millis(timeout_ms), automatic);
-                                let mut completed_from_work = false;
-                                let outcome = {
+                                let finished = {
                                     tokio::pin!(work);
                                     tokio::pin!(idle_sleep);
                                     tokio::select! {
                                         _ = child_cancel.cancelled() => {
                                             was_cancelled = true;
-                                            child_cancel.cancel();
-                                            Err("子代理已取消 / cancelled".into())
+                                            None
                                         }
                                         _ = &mut idle_sleep => {
                                             timed_out = true;
-                                            child_cancel.cancel();
-                                            for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
-                                                total_changes += tool_res.applied_file_changes;
-                                                partial_state.lock().expect("partial").push_tool_finding(
-                                                    &tool_name,
-                                                    &json!({}),
-                                                    &tool_res.output,
-                                                );
-                                            }
-                                            let rendered = partial_state.lock().expect("partial").render_partial();
-                                            if let Some(partial_text) = rendered {
-                                                has_partial = true;
-                                                Ok(partial_text)
-                                            } else {
-                                                Err("未完成：子代理超时 / deadline exceeded".into())
-                                            }
+                                            None
                                         }
-                                        r = &mut work => {
-                                            completed_from_work = true;
-                                            r
-                                        }
+                                        r = &mut work => Some(r),
                                     }
                                 };
                                 // Seal MCP admission, then let in-flight tools stop writing before rewind/delete.
                                 child_cancel.cancel();
                                 activity.wait_inactive().await;
-                                if completed_from_work {
+                                let outcome = if let Some(outcome) = finished {
                                     total_changes += work_changes;
-                                }
+                                    outcome
+                                } else {
+                                    // Work that ends by itself collects its tool results. After an interruption they
+                                    // are still here, including those of tools that ran until a moment ago.
+                                    let mut partial = partial_state.lock().expect("partial");
+                                    for (_, name, result) in registry.agy_mcp().take_completed(&child_id) {
+                                        total_changes += result.applied_file_changes;
+                                        partial.push_tool_finding(&name, &json!({}), &result.output);
+                                    }
+                                    match partial.render_partial().filter(|_| timed_out) {
+                                        Some(text) => {
+                                            has_partial = true;
+                                            Ok(text)
+                                        }
+                                        None if timed_out => Err("未完成：子代理超时 / deadline exceeded".into()),
+                                        None => Err("子代理已取消 / cancelled".into()),
+                                    }
+                                };
                                 let streamed_partial = {
                                     let state = partial_state.lock().expect("partial");
-                                    usage_out = state.usage.clone();
+                                    usage_out = state.total_usage();
                                     usage_is_partial = state.usage_is_partial();
                                     actual_model = state.actual_model.clone();
                                     state.current_text.clone()
@@ -2571,7 +2357,6 @@ impl SessionToolRunner {
             } else {
                 registry.agy_mcp().pin_tools(&child_id, &schema)?
             };
-            let provider_cancel = cancel.child_token();
             let (catalog, window) = registry.agy_mcp().pin_agy_window(
                 &child_id,
                 catalog,
@@ -2581,16 +2366,19 @@ impl SessionToolRunner {
                 registry.model_window(&provider_id, &model_id),
                 false,
             );
-            registry.agy_mcp().set_turn_cancel(&child_id, provider_cancel.clone());
             registry.agy_mcp().set_bridge_window(&child_id, window.clone());
-            let mcp_env = AgyMcpSessionEnv {
-                catalog_id: Some(catalog.id),
-                tool_definitions: catalog.tools,
-                endpoint,
-                token,
-                tool_cancel: Some(provider_cancel.clone()),
-                on_turn_tool_cancel: None,
-                tool_activity: registry.agy_mcp().tool_activity(&child_id),
+            // Interrupting a turn cancels its token, so every turn gets its own.
+            let turn_env = |tool_cancel: CancellationToken| {
+                registry.agy_mcp().set_turn_cancel(&child_id, tool_cancel.clone());
+                AgyMcpSessionEnv {
+                    catalog_id: Some(catalog.id.clone()),
+                    tool_definitions: catalog.tools.clone(),
+                    endpoint: endpoint.clone(),
+                    token: token.clone(),
+                    tool_cancel: Some(tool_cancel),
+                    on_turn_tool_cancel: None,
+                    tool_activity: registry.agy_mcp().tool_activity(&child_id),
+                }
             };
 
             let mut prompt_to_send = brief.clone();
@@ -2619,81 +2407,132 @@ impl SessionToolRunner {
                         Some("native_agy_conversation_unavailable_reconstructed_from_history".to_owned());
                 }
             }
-            let mut stream = agy
-                .run_subagent_turn(
-                    &child_id,
-                    &child_id,
-                    &agy_model,
-                    self.workspace_root.to_string_lossy().into_owned(),
-                    system,
-                    &prompt_to_send,
-                    Some(mcp_env),
-                    provider_cancel,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut text = String::new();
-            let mut persisted_resume_ref = false;
-            let mut stream_error = None;
-            while let Some(event) = stream.next().await {
-                activity.touch();
-                if !persisted_resume_ref {
-                    if let Some(conv_id) = agy.session_conversation_id(&child_id) {
-                        checkpoints::persist_backend_resume(
-                            &self.store,
-                            &entry.kind,
-                            &child_id,
-                            &conv_id,
-                            &child_run_id,
-                        );
-                        persisted_resume_ref = true;
-                    }
-                }
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        stream_error = Some(error);
-                        break;
+            let (next_turn, mut inputs) = tokio::sync::mpsc::unbounded_channel();
+            if let Some(run) = registry.subagent_runs.lock().expect("subagent runs").get_mut(&child_id) {
+                run.next_turn = Some(next_turn);
+            }
+            let part_failure = Arc::new(Mutex::new(None));
+            let store_part = |kind: &str, text: &str| {
+                let note = |failure: &Mutex<Option<String>>, error: String| {
+                    failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(error);
+                };
+                let failure = part_failure.clone();
+                let payload = json!({"message_id": child_msg_id, "step_id": "step-1", "kind": kind, "text": text});
+                let done = move |result: std::result::Result<(), harness_store::StoreError>| {
+                    if let Err(error) = result {
+                        note(&failure, error.to_string());
                     }
                 };
-                match event {
-                    BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
-                        // Stream the full answer; parent_report bounds the result and archives omitted bytes.
-                        text.push_str(&delta);
-                        partial_state.lock().expect("partial").push_delta(&delta);
-                        append_observed_event(
-                            &self.dispatcher,
-                            &child_id,
-                            "message.part",
-                            Some(&child_run_id),
-                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "text", "text": delta}),
-                            None,
-                            auth::now_ms(),
-                        );
-                    }
-                    BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => {
-                        append_observed_event(
-                            &self.dispatcher,
-                            &child_id,
-                            "message.part",
-                            Some(&child_run_id),
-                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "reasoning", "text": delta}),
-                            None,
-                            auth::now_ms(),
-                        );
-                    }
-                    BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
-                        partial_state.lock().expect("partial").actual_model =
-                            item.payload["model"].as_str().map(str::to_owned);
-                    }
-                    BackendEvent::AgyUsage { usage, turn_total } => {
-                        let accepted = partial_state.lock().expect("partial").record_agy_usage(&usage, turn_total);
-                        if accepted {
-                            registry.child_cache_usage(&child_id, &usage);
+                let queued =
+                    persistence::queue_event(&self.dispatcher, &child_id, "message.part", &child_run_id, payload, done);
+                if let Err(error) = queued {
+                    note(&part_failure, error.to_string());
+                }
+            };
+            let mut text = String::new();
+            let mut persisted_resume_ref = false;
+            // The CLI reads input only when a turn starts. An input that arrives meanwhile ends the turn
+            // between two tool calls, and the next turn of the same conversation begins with it.
+            let mut input: Option<quota_automation::child::NextTurnInput> = None;
+            let stream_error = loop {
+                let turn_cancel = cancel.child_token();
+                let stream = agy
+                    .run_subagent_turn(
+                        &child_id,
+                        &child_id,
+                        &agy_model,
+                        self.workspace_root.to_string_lossy().into_owned(),
+                        system.clone(),
+                        &prompt_to_send,
+                        Some(turn_env(turn_cancel.clone())),
+                        turn_cancel,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(input) = input.take() {
+                    let _ = input.started.send(());
+                }
+                // The writer serves every session: merge waiting fragments and share their commits.
+                let mut stream = ready_deltas::backend(stream);
+                // Until the model answers, the conversation may not hold the task yet.
+                let mut answering = false;
+                let mut interrupted = false;
+                let mut stream_error = None;
+                loop {
+                    let event = tokio::select! {
+                        event = stream.next() => match event {
+                            Some(event) => event,
+                            None => break,
+                        },
+                        Some(next) = inputs.recv(), if input.is_none() => {
+                            input = Some(next);
+                            continue;
+                        }
+                        _ = activity.wait_inactive(), if input.is_some() && answering && !interrupted => {
+                            interrupted = true;
+                            let run_id = RunId::new(&child_id);
+                            let _ = harness_providers::BackendControl::command(&*agy, harness_types::BackendCommand::Steer { run_id, text: String::new() }).await;
+                            continue;
+                        }
+                    };
+                    activity.touch();
+                    if !persisted_resume_ref {
+                        if let Some(conv_id) = agy.session_conversation_id(&child_id) {
+                            checkpoints::persist_backend_resume(
+                                &self.store,
+                                &entry.kind,
+                                &child_id,
+                                &conv_id,
+                                &child_run_id,
+                            );
+                            persisted_resume_ref = true;
                         }
                     }
-                    _ => {}
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(error) => {
+                            stream_error = Some(error);
+                            break;
+                        }
+                    };
+                    answering |= matches!(event, BackendEvent::Model(_) | BackendEvent::AgyUsage { .. });
+                    match event {
+                        BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
+                            // Stream the full answer; parent_report bounds the result and archives omitted bytes.
+                            text.push_str(&delta);
+                            partial_state.lock().expect("partial").push_delta(&delta);
+                            store_part("text", &delta);
+                        }
+                        BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => {
+                            store_part("reasoning", &delta)
+                        }
+                        BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
+                            partial_state.lock().expect("partial").actual_model =
+                                item.payload["model"].as_str().map(str::to_owned);
+                        }
+                        BackendEvent::AgyUsage { usage, turn_total } => {
+                            let accepted = partial_state.lock().expect("partial").record_agy_usage(&usage, turn_total);
+                            if accepted {
+                                registry.child_cache_usage(&child_id, &usage);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                let cut_for_input =
+                    interrupted && !cancel.is_cancelled() && matches!(stream_error, Some(ProviderError::Cancelled));
+                let Some(next) = input.as_ref().filter(|_| cut_for_input) else { break stream_error };
+                prompt_to_send = next.text.clone();
+                partial_state.lock().expect("partial").next_turn();
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+            };
+            let flushed = persistence::flush_queued_events(&self.dispatcher).await;
+            let lost = part_failure.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(error) = lost.or_else(|| flushed.err().map(|e| e.to_string())) {
+                persistence::record_stream_error(&self.dispatcher, &child_id, &child_run_id, "message.part", error)
+                    .await;
             }
             if let Some(conv_id) = agy.session_conversation_id(&child_id) {
                 checkpoints::persist_backend_resume(&self.store, &entry.kind, &child_id, &conv_id, &child_run_id);

@@ -19,6 +19,34 @@ fn cancelled_queued_tool(dispatcher: &Dispatcher, sid: &str, call: &CallId, name
     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(output) }
 }
 
+/// Closes a call that never started: the card shows the message the model gets.
+fn fail_call(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    call: &CallId,
+    name: &str,
+    effect_class: &str,
+    msg: String,
+) -> ToolExecResult {
+    append_observed_event(
+        dispatcher,
+        sid,
+        "tool.state",
+        None,
+        json!({
+            "call_id": call.as_str(),
+            "state": "failed",
+            "name": name,
+            "error": msg,
+            "display": tool_display::build_tool_error_display(name, &msg),
+            "effect_class": effect_class,
+        }),
+        None,
+        auth::now_ms(),
+    );
+    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(msg) }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ToolLane {
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -89,7 +117,6 @@ impl SessionToolRunner {
             team_job: None,
             api_child: None,
             child_event_session_id: None,
-            quota_notes: None,
             window_server: Default::default(),
             subagent_registry: None,
             child_slots: None,
@@ -234,28 +261,38 @@ pub(super) fn canonical_permission_action(name: &str) -> &str {
     name.strip_prefix("h.").unwrap_or(name)
 }
 
-/// 批准预览最多给这么多字；超出时在末尾写明，不让人以为看到了全部 / Preview cap; truncation is always stated.
+/// Preview cap; a cut preview says so at its end.
 const PERMISSION_PREVIEW_CHARS: usize = 12_000;
 
-/// 有界批准预览，不要求用户盲批：改文件给真实差异，其余给命令、补丁或参数原文。
-/// Bounded permission preview prevents blind approval: a real diff for file changes, else the command, patch or arguments.
+/// What the approval card shows, so that nobody approves blind: the real diff of a file change, the command, the
+/// patch, else all arguments. As in `approval_resources`, a field the tool ignores is never shown in their place.
 pub(super) fn tool_permission_preview(workspace: &Path, tool: &str, input: &Value) -> Value {
     let text = |key: &str| input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let path = text("path").unwrap_or_default();
-    let change = match canonical_permission_action(tool) {
+    let shown = match canonical_permission_action(tool) {
         "edit" => edit_preview(workspace, &path, input),
-        "write" => text("content").and_then(|content| {
+        "write" => text("content").map(|content| {
             let opts = harness_tools::files::WriteOptions { expected_rev: None, force: true };
             harness_tools::files::prepare_write(workspace, &path, &content, opts)
                 .ok()
-                .filter(|plan| plan.before_bytes.is_some())
-                .map(|plan| plan.unified_diff)
+                .filter(|plan| plan.before_bytes.is_some() && !plan.unified_diff.is_empty())
+                .map_or(content, |plan| plan.unified_diff)
         }),
+        "bash" | "daemon_start" => text("cmd").map(|cmd| {
+            // Where and how it runs, when that is not the default shell in the workspace root.
+            let place: Vec<String> =
+                ["cwd", "shell"].into_iter().filter_map(|key| Some(format!("{key}: {}", text(key)?))).collect();
+            if place.is_empty() {
+                cmd
+            } else {
+                format!("{cmd}\n[{}]", place.join(", "))
+            }
+        }),
+        "apply_patch" => text("patch"),
         _ => None,
     };
-    let shown = change
-        .filter(|diff| !diff.is_empty())
-        .or_else(|| ["content", "patch", "new_string", "cmd", "command"].into_iter().find_map(text))
+    let shown = shown
+        .filter(|shown| !shown.is_empty())
         .or_else(|| {
             input.as_object().filter(|args| !args.is_empty()).and_then(|_| serde_json::to_string_pretty(input).ok())
         })
@@ -490,19 +527,12 @@ impl ToolRunner for SessionToolRunner {
             .filter(|child| child.claude.is_some() && name != "report")
             .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
-        let Some(notes) = self.quota_notes.clone() else {
+        let Some((child, name, input)) = evidence else {
             return execution;
         };
-        let child = self.child_event_session_id.clone().unwrap_or_else(|| self.session_id.clone());
         Box::pin(async move {
-            let mut result = execution.await;
-            if let Some((child, name, input)) = evidence {
-                child.tool_finding(&name, &input, &result);
-            }
-            if let Some(note) = notes.lock().expect("child quota notes").remove(&child) {
-                result.output.push_str("\n\n");
-                result.output.push_str(&note);
-            }
+            let result = execution.await;
+            child.tool_finding(&name, &input, &result);
             result
         })
     }
@@ -1280,9 +1310,17 @@ impl SessionToolRunner {
                 };
             }
 
+            // Refused here with the parser that execution uses, so nobody is asked about a call that cannot run.
+            if canonical_permission_action(&name) == "bash" {
+                if let Err(error) = harness_tools::BashCall::parse(&input) {
+                    let msg = error.to_string();
+                    return fail_call(&dispatcher, &tool_event_session, &call_id, &name, effect_class, msg);
+                }
+            }
+
             // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
             // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
-            let approval_res = permissions::approval_resources_in_workspace(&input, Some(&workspace_root));
+            let approval_res = permissions::approval_resources(&name, &input, Some(&workspace_root));
             if old_approval.is_some()
                 || (is_mutating_tool(&name)
                     && policy != "auto_approve"

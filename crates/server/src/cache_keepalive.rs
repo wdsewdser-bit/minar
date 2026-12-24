@@ -91,9 +91,8 @@ pub(crate) struct State {
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
     pub children: Mutex<HashMap<String, ChildBaseline>>,
     pub child_parents: Mutex<HashMap<String, String>>,
-    /// 待随下一个工具结果交给运行中子代理的额度收尾通知。
-    /// Quota wrap-up notices waiting for a running subagent's next tool result.
-    pub child_quota_notes: Arc<Mutex<HashMap<String, String>>>,
+    /// Running subagents whose quota wrap-up notice is being delivered right now.
+    pub child_notices: Mutex<HashSet<String>>,
     pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pub child_task_gens: Mutex<HashMap<String, u64>>,
     pub settings: Mutex<Settings>,
@@ -130,7 +129,7 @@ impl Default for State {
             parents: Default::default(),
             children: Default::default(),
             child_parents: Default::default(),
-            child_quota_notes: Default::default(),
+            child_notices: Default::default(),
             child_tasks: Default::default(),
             child_task_gens: Default::default(),
             // Haiku 5.5 acceptance 2026-11-17: original unchanged, read=43873/write=0,
@@ -465,7 +464,6 @@ impl ProviderRegistry {
         state.children.lock().expect("children").remove(id);
         state.child_parents.lock().expect("child parents").remove(id);
         state.native.lock().expect("native").remove(id);
-        state.child_quota_notes.lock().expect("child quota notes").remove(id);
         state.parents.lock().expect("cache parents").remove(id);
         state.status.lock().expect("cache status").remove(id);
     }
@@ -727,7 +725,6 @@ impl ProviderRegistry {
                     r.cache_keepalive.parents.lock().expect("cache parents").remove(&id);
                     r.cache_keepalive.children.lock().expect("children").remove(&id);
                     r.cache_keepalive.child_parents.lock().expect("child parents").remove(&id);
-                    r.cache_keepalive.child_quota_notes.lock().expect("child quota notes").remove(&id);
                 }
             }
         });
