@@ -445,15 +445,31 @@ impl PermissionManager {
         );
     }
 
-    // The authoritative receipt lives in permission.resolved and command_dedupe.
-    // Keep a grace window for a second device's late reply. Never prune a
-    // detached caller before it consumes the approval restored at hot GO.
-    fn prune_resolved(&self, entries: &mut HashMap<String, Arc<PendingPermission>>, now: i64) {
-        let resends = self.hot_resends.lock().expect("hot resends");
-        let cutoff = now.saturating_sub(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
-        entries.retain(|id, e| {
-            e.expires_at_ms > cutoff || resends.get(&e.call_id) == Some(id) || e.state().decision.is_none()
-        });
+    /// Every new request tidies up, so that the map stays bounded and every request in the history gets an end.
+    ///
+    /// A settled approval stays for a while, because a second device may still answer it; its lasting receipt is
+    /// permission.resolved (and command_dedupe). One whose call was dropped while it waited ends when its time is up.
+    /// A call that is moving to another process keeps its approval until it is sent again.
+    fn sweep(&self, now: i64) {
+        let settled_before = now.saturating_sub(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
+        let mut abandoned = Vec::new();
+        {
+            let mut entries = self.entries.lock().expect("permissions");
+            let resends = self.hot_resends.lock().expect("hot resends");
+            entries.retain(|id, entry| {
+                if entry.expires_at_ms > now || resends.get(&entry.call_id) == Some(id) {
+                    return true;
+                }
+                let state = entry.state();
+                if state.decision.is_none() && state.waiter.as_ref().is_some_and(|waiter| waiter.is_closed()) {
+                    abandoned.push(id.clone());
+                }
+                state.decision.is_none() || entry.expires_at_ms > settled_before
+            });
+        }
+        for id in abandoned {
+            self.reject_unresolved(&id, "timeout");
+        }
     }
 
     pub(super) fn forget_deleted_session(&self, session: &str) {
@@ -511,6 +527,7 @@ impl PermissionManager {
         let permission_id = format!("perm_{}", auth::random_secret()?);
         let (tx, rx) = oneshot::channel();
         let now = self.clock.now_ms();
+        self.sweep(now);
         let expires_at_ms = now + DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64;
         let deadline = harness_runtime::clock_util::now(self.clock.as_ref()) + DEFAULT_PERMISSION_TIMEOUT;
         let event_id = format!("evt_{}", auth::random_secret()?);
@@ -529,11 +546,7 @@ impl PermissionManager {
         let entry = PendingPermission::new(session_id, call_id, action, background_child, expires_at_ms, state);
         // Whoever finds the entry now, for example a turn that is being cancelled, waits until the request is stored.
         let _answering = entry.answering();
-        {
-            let mut entries = self.entries.lock().expect("permissions");
-            self.prune_resolved(&mut entries, now);
-            entries.insert(permission_id.clone(), entry.clone());
-        }
+        self.entries.lock().expect("permissions").insert(permission_id.clone(), entry.clone());
         let stored = append_internal_event(
             &self.dispatcher,
             session_id,
@@ -1142,6 +1155,39 @@ mod hot_tests {
         manager.forget_deleted_session(&sid);
         assert!(!manager.has_always_rule(&sid, "write"));
         assert!(manager.entries.lock().unwrap().is_empty());
+    }
+
+    /// Nobody else would end the approval of a call that was dropped while it waited.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_call_is_gone_ends_when_its_time_is_up() {
+        let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
+        let f = Fixture::with_clock(clock.clone());
+        let sid = f.create();
+        let manager = PermissionManager::with_clock(f.service.dispatcher.clone(), clock.clone());
+        let request = |call: &str| manager.request_permission(&sid, call, "write", json!([])).unwrap();
+        let (gone, rx, _) = request("gone");
+        drop(rx);
+        let (waiting, _waiting_rx, _) = request("waiting");
+        // The process that takes this call over ends its approval.
+        let call = CallId::new("moving");
+        let (moving, rx, _) = request(call.as_str());
+        let wait = manager.hot_wait_ref(&sid, &call).unwrap();
+        drop(rx);
+        manager.restore_hot_wait(&sid, &call, &wait).unwrap();
+        let (_, _in_time, _) = request("in time");
+        assert!(f.events(&sid, "permission.resolved").is_empty());
+
+        clock.advance_ms(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64 + 1);
+        let (_, _late, _) = request("late");
+        let resolved = f.events(&sid, "permission.resolved");
+        assert_eq!(resolved.len(), 1, "{resolved:?}");
+        assert_eq!(resolved[0]["permission_id"], gone.as_str());
+        assert_eq!(resolved[0]["reason"], "timeout");
+
+        clock.advance_ms(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
+        let (_, _later, _) = request("later");
+        let known = |id: &String| manager.entries.lock().unwrap().contains_key(id);
+        assert!(!known(&gone) && known(&waiting) && known(&moving));
     }
 
     /// Keeps the only writer of the store busy, as a slow disk would, until the sender fires.
