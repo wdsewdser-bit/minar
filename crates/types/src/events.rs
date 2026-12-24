@@ -444,6 +444,16 @@ impl TurnUsageSummary {
     }
 }
 
+impl PersistentEvent {
+    /// Decodes a stored event from its type column and its payload.
+    pub fn decode(event_type: &str, payload: Value) -> serde_json::Result<Self> {
+        let mut tagged = serde_json::Map::with_capacity(2);
+        tagged.insert("type".to_owned(), Value::String(event_type.to_owned()));
+        tagged.insert("data".to_owned(), payload);
+        serde_json::from_value(Value::Object(tagged))
+    }
+}
+
 /// 持久事件载荷（对应 SPEC 1.4 表全部 36 种事件）/ Persistent event payload variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]

@@ -1,7 +1,7 @@
 //! Durable message.part compaction and lossless logical event boundaries.
 use crate::{EventRecord, StoreError};
 use harness_types::{EventId, OperationId, RunId, StreamId};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row, Transaction};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -268,6 +268,40 @@ pub(crate) fn read_event(row: &Row<'_>) -> Result<(Value, Option<Vec<u8>>)> {
         "operation_id":row.get::<_,Option<String>>(7)?,"run_id":row.get::<_,Option<String>>(8)?,"data":data}),
         row.get(10)?,
     ))
+}
+
+/// Adds the logical events of one row to `out`, up to `limit` records in total. Only a packed row
+/// needs the JSON envelope that `slice_event` clips.
+pub(crate) fn push_records(
+    row: &Row<'_>,
+    bounds: EventBounds,
+    raw: bool,
+    limit: usize,
+    out: &mut Vec<EventRecord>,
+) -> Result<()> {
+    if row.get_ref(10)? != ValueRef::Null {
+        let (event, meta) = read_event(row)?;
+        for event in slice_event(event, meta.as_deref(), bounds, raw)?.take(limit.saturating_sub(out.len())) {
+            out.push(record(event?)?);
+        }
+        return Ok(());
+    }
+    let (gseq, seq) = (row.get(0)?, row.get(3)?);
+    if out.len() < limit && bounds.includes(seq, gseq) {
+        out.push(EventRecord {
+            gseq,
+            event_id: EventId::new(row.get::<_, String>(1)?),
+            stream_id: StreamId::new(row.get::<_, String>(2)?),
+            seq,
+            event_type: row.get(4)?,
+            event_version: row.get(5)?,
+            at_ms: row.get(6)?,
+            operation_id: row.get::<_, Option<String>>(7)?.map(OperationId::new),
+            run_id: row.get::<_, Option<String>>(8)?.map(RunId::new),
+            payload_json: serde_json::from_str(row.get_ref(9)?.as_str().map_err(rusqlite::Error::from)?)?,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn record(mut event: Value) -> Result<EventRecord> {

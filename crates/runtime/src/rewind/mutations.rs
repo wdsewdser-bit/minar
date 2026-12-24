@@ -376,10 +376,7 @@ pub fn query_tx_writes_and_preflight(
                 saw_preflight_event = true;
                 let payload_str: String = row.get(0)?;
                 if let Ok(payload_val) = serde_json::from_str::<Value>(&payload_str) {
-                    if let Ok(ev) = serde_json::from_value::<PersistentEvent>(json!({
-                        "type": "preflight.checked",
-                        "data": payload_val,
-                    })) {
+                    if let Ok(ev) = PersistentEvent::decode("preflight.checked", payload_val) {
                         if let PersistentEvent::PreflightChecked {
                             tier1_syntax_passed,
                             tier1_syntax_failed,
