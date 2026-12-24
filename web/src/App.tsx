@@ -346,8 +346,7 @@ export function App() {
                 } catch {
                   /* ignore */
                 }
-                dispatch({ type: "session.select", sessionId: awayDecision.sessionId });
-                setSheet(null);
+                openSession(awayDecision.sessionId);
                 notification.close();
               };
             } catch {
@@ -1027,16 +1026,19 @@ export function App() {
     approvalInboxOpen,
     currentApprovalCount,
   });
-  const openInboxSession = (item: InboxSession) => {
-    if (!ready() || !approvalInboxSupported() || (view() === "settings" && !leaveSettings())) return;
-    if (!state().sessions[item.session_id]) {
-      dispatch({ type: "session.directory_synced", items: [{ session_id: item.session_id, title: item.title }] });
+  /** Shows a session from wherever the user is, for example from a notification while the settings page is open. */
+  function openSession(sessionId: string, title?: string) {
+    if (!state().sessions[sessionId] && title !== undefined) {
+      dispatch({ type: "session.directory_synced", items: [{ session_id: sessionId, title }] });
     }
-    const session = state().sessions[item.session_id];
-    if (!session || session.archived) return;
+    const session = state().sessions[sessionId];
+    if (!session || (view() === "settings" && !leaveSettings())) return;
     selectSession(session);
     if (panelView()) panelNav.close();
     setApprovalInboxOpen(false);
+  }
+  const openInboxSession = (item: InboxSession) => {
+    if (ready() && approvalInboxSupported()) openSession(item.session_id, item.title);
   };
   createEffect(() => {
     if (!authSession() || (ready() && !approvalInboxSupported())) setApprovalInboxOpen(false);

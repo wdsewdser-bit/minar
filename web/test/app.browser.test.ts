@@ -26,6 +26,30 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
       assert.equal(await evaluate("document.body.innerText.includes('尚未登录')"), false);
     });
 
+    await t.test("a click on a desktop notification opens its session", async () => {
+      await tab.resize(1440, 900);
+      await start(`
+        localStorage.setItem("harness.notify", "true");
+        window.notifications = [];
+        window.Notification = class {
+          static permission = "granted";
+          constructor() { notifications.push(this); }
+          close() {}
+        };
+        Object.defineProperty(document, "hidden", { value: true });
+        backend.addSession("one", "Finished session");
+        backend.addSession("two", "Open session")`);
+      const open = "document.querySelector('.session-row.on')?.dataset.sessionId";
+      await seen(`${open} === "two"`, "the first session");
+      await evaluate("document.querySelector('.global-actions .foot-btn').click()");
+      await seen("document.querySelector('.back-link')", "the settings page");
+      await evaluate(`backend.emit("one", "run.finished", { reason: "completed" }, "r1"); undefined`);
+      await seen("notifications.length", "the notification");
+      await evaluate("notifications[0].onclick()");
+      await seen(`${open} === "one"`, "the session of the notification");
+      assert.equal(await evaluate("!document.querySelector('.back-link')"), true, "the settings page is left");
+    });
+
     for (const [width, height] of [
       [1440, 900],
       [390, 844],
