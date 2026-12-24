@@ -88,15 +88,13 @@ use prefetch_model::NoopPrefetchEvents;
 mod prefetch_context;
 use prefetch_context::collect_prefetch_bounded;
 #[cfg(test)]
-pub(crate) use prefetch_context::collect_prefetch_candidates;
+use prefetch_context::collect_prefetch_candidates;
 #[cfg(test)]
 use prefetch_context::collect_prefetch_context;
 use prefetch_context::normalize_candidate_path;
 #[cfg(test)]
 use prefetch_context::prefetch_output_excerpt;
 use prefetch_context::query_session_logs;
-#[cfg(test)]
-use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
 mod permission_inbox;
 mod permissions;

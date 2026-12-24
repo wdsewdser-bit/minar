@@ -506,9 +506,6 @@ impl SessionRunCodeHost {
             }
         }
         if tool == "h.read_many" {
-            if !is_supported_gateway_tool("h.read") || is_mutating_tool("h.read") {
-                return Err(ToolsError::PermissionDenied("read_many requires read-only file access".into()));
-            }
             let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
             let values = if let Some(k) = keeper {
                 k.scan(self, cancel.as_ref().unwrap(), |token| harness_tools::read_many(&root, &args, Some(&token)))?

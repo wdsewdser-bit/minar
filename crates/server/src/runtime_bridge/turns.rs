@@ -510,7 +510,17 @@ impl RuntimeService {
             let recent_turns =
                 if collect_history { prefetch_context::prefetch_recent_turns(&window) } else { Vec::new() };
             drop(window);
-            let ((hot_files, ledger_text, recent_turns, recent_tool_outputs, collect_fs_ms, collect_db_ms), prep_res) = tokio::join!(
+            let (
+                prefetch_context::PrefetchInputs {
+                    hot_files,
+                    ledger_and_notes: ledger_text,
+                    recent_turns,
+                    tool_outputs: recent_tool_outputs,
+                    fs_ms: collect_fs_ms,
+                    db_ms: collect_db_ms,
+                },
+                prep_res,
+            ) = tokio::join!(
                 collect_prefetch_bounded(
                     &features,
                     skip_prefetch,

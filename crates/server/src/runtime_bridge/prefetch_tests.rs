@@ -67,7 +67,7 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     for (state, output) in [("running", "".to_string()), ("completed", json!({"results":[{"name":"bash","output":{"stdout":"","stderr":traceback,"status":"failed","exit_code":1}}]}).to_string())] {
         append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
     }
-    let (files, _, turns, outputs, _, _) =
+    let prefetch_context::PrefetchInputs { hot_files: files, recent_turns: turns, tool_outputs: outputs, .. } =
         collect_prefetch_context(&f.service.store, &sid, &root, &[], false, recent_turns);
     assert!(!files.is_empty());
     assert!(turns.join(" ").contains("先运行 python"));
@@ -509,7 +509,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         verbatim_lines: "fn budget_guard() {}".into(),
         reason: "test".into(),
     }];
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_1",
@@ -518,9 +518,10 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &[],
         &[read("source.rs", Some(1), Some(2))],
         signals,
+        None,
     );
     assert!(f.events(&sid, "prefetch.outcome").is_empty(), "no injection means no event");
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_1",
@@ -529,6 +530,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &slices,
         &[read("source.rs", Some(5), Some(9)), read("other.rs", None, None)],
         signals,
+        None,
     );
     let events = f.events(&sid, "prefetch.outcome");
     assert_eq!(events.len(), 1);
@@ -544,7 +546,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     assert!(!event["notes"].as_array().unwrap().is_empty());
     // 没读、回答引用了切片行号：记 covered_used；什么都没读也没引用：只记 unused。
     // No re-read but the answer cites a slice line → covered_used; otherwise unused.
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_2",
@@ -553,8 +555,19 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &slices,
         &[],
         crate::prefetch_outcome::TurnSignals { final_text: "see source.rs:12", tool_inputs: "" },
+        None,
     );
-    write_prefetch_outcome(&f.service.dispatcher, &sid, "inp_3", "run_3", "failed", &slices, &[], signals);
+    write_prefetch_outcome_with_meta(
+        &f.service.dispatcher,
+        &sid,
+        "inp_3",
+        "run_3",
+        "failed",
+        &slices,
+        &[],
+        signals,
+        None,
+    );
     let events = f.events(&sid, "prefetch.outcome");
     assert_eq!(events.len(), 3);
     assert_eq!(events[1]["counts"]["covered_used"], 1);
@@ -624,7 +637,7 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     run_git(&["commit", "-m", "init"]);
 
     let sid = f.create();
-    let collect = |explicit| collect_prefetch_context(&f.service.store, &sid, dir, &[], explicit, vec![]).0;
+    let collect = |explicit| collect_prefetch_context(&f.service.store, &sid, dir, &[], explicit, vec![]).hot_files;
     assert!(collect(false).is_empty(), "git ls-files alone is not a session workset");
     assert!(!collect(true).is_empty(), "explicit locations still need the git index");
 
@@ -677,12 +690,35 @@ async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {
         None,
         auth::now_ms(),
     );
-    let (files, _, _, outputs, _, _) =
-        collect_prefetch_context(&f.service.store, &sid, repo.path(), &[], false, vec![]);
-    let paths: Vec<_> = files.into_iter().map(|file| file.path).collect();
+    let inputs = collect_prefetch_context(&f.service.store, &sid, repo.path(), &[], false, vec![]);
+    let paths: Vec<_> = inputs.hot_files.into_iter().map(|file| file.path).collect();
     assert_eq!(paths.first().map(String::as_str), Some("web/jobs/worker.py"));
     assert_eq!(paths.len(), 64, "the candidates stay limited");
-    assert_eq!(prefetch_stack_seeds(&outputs, &paths).len(), 1);
+    assert_eq!(prefetch_stack_seeds(&inputs.tool_outputs, &paths).len(), 1);
+}
+
+#[test]
+fn prefetch_reads_a_candidate_again_only_after_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    let write = |text: &str, time| {
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    };
+    let hash = || collect_prefetch_candidates(dir.path(), &["a.txt".into()], 1).remove(0).current_blob_hash;
+    let now = std::time::SystemTime::now();
+    let hour_ago = now - Duration::from_secs(3600);
+    write("one", hour_ago);
+    let one = hash();
+    write("two", hour_ago);
+    assert_eq!(hash(), one, "the same size and time: the file is not read");
+    write("two", hour_ago + Duration::from_secs(1));
+    assert_ne!(hash(), one);
+
+    write("one", now);
+    assert_eq!(hash(), one);
+    write("two", now);
+    assert_ne!(hash(), one, "a file that has just changed can change again within one tick of the file clock");
 }
 
 /// Reading the candidates can take long, and every session shares the async workers.
