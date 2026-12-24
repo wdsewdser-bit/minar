@@ -159,6 +159,8 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       await seen(`${project} && !${project}.disabled`, "the project can be chosen");
       await click(project);
       await click(button("添加备选", "document.querySelector('[data-tier=low]')"));
+      await click(labelled("作用范围"));
+      await click("[...document.querySelectorAll('[role=option]')].find((o) => o.textContent.includes('本机'))");
       await save();
       await saved();
       assert.deepEqual(await evaluate("probe.tierWrites.map(({ scope, id, tier }) => [scope, id, tier])"), [

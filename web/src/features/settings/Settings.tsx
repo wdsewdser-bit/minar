@@ -531,7 +531,6 @@ export function Settings(props: SettingsProps) {
 
     const workspaceId = props.workspaceId;
     for (const entry of tierRpcUnavailable() ? [] : dirtyTierEntries()) {
-      if (entry.scope === "project" && projectTierStatus() !== "ready") continue;
       const where = entry.scope === "machine" ? "本机" : "项目";
       items.push({
         key: `tier:${entry.key}`,
