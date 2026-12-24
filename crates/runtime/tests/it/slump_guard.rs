@@ -109,30 +109,12 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     // 连续两次失败：第 1 次 STALE_REVISION，第 2 次 ANCHOR_MISMATCH（或 h.bash 非零退出）
     tools.push_results([
         ToolExecResult {
-            images: Vec::new(),
-            output: "stale rev a1b2c3d4".to_string(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
+            ..ToolExecResult::failed("stale rev a1b2c3d4")
         },
         ToolExecResult {
-            images: Vec::new(),
-            output: "exit code 1: cargo test failed".to_string(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
+            ..ToolExecResult::failed("exit code 1: cargo test failed")
         },
     ]);
 
@@ -251,57 +233,15 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
     // Turn 1: Low -> 2 次连续失败 -> 提档 Med 执行第 3 步 -> Idle 归还 Low。
     // Turn 2: 再次从 Low 起步 -> 2 次连续失败 -> 再次触发提档 Med -> Idle 归还 Low。
     tools.push_results([
+        ToolExecResult { slump_signal: Some(SlumpSignal::StaleRevision), ..ToolExecResult::failed("stale 1") },
+        ToolExecResult { slump_signal: Some(SlumpSignal::AnchorMismatch), ..ToolExecResult::failed("anchor 2") },
         ToolExecResult {
-            images: Vec::new(),
-            output: "stale 1".to_string(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
-            slump_signal: Some(SlumpSignal::StaleRevision),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        },
-        ToolExecResult {
-            images: Vec::new(),
-            output: "anchor 2".to_string(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
-            slump_signal: Some(SlumpSignal::AnchorMismatch),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        },
-        ToolExecResult {
-            images: Vec::new(),
-            output: "bash fail 1".to_string(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
+            ..ToolExecResult::failed("bash fail 1")
         },
         ToolExecResult {
-            images: Vec::new(),
-            output: "bash fail 2".to_string(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
+            ..ToolExecResult::failed("bash fail 2")
         },
     ]);
 
@@ -346,33 +286,9 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
     let backend_a = Arc::new(FakeBackend::default());
     let tools_a = Arc::new(FakeToolRunner::new());
     tools_a.push_results([
-        ToolExecResult {
-            images: Vec::new(),
-            output: "stale".into(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
-            slump_signal: Some(SlumpSignal::StaleRevision),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        },
+        ToolExecResult { slump_signal: Some(SlumpSignal::StaleRevision), ..ToolExecResult::failed("stale") },
         ToolExecResult::ok_readonly("file contents"),
-        ToolExecResult {
-            images: Vec::new(),
-            output: "anchor mismatch".into(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
-            slump_signal: Some(SlumpSignal::AnchorMismatch),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        },
+        ToolExecResult { slump_signal: Some(SlumpSignal::AnchorMismatch), ..ToolExecResult::failed("anchor mismatch") },
     ]);
     backend_a.push_scripts([
         FakeStepScript::tool_calls(vec![(CallId("a1".into()), "h.edit".into(), json!({}))]),
@@ -399,45 +315,9 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
     let backend_b = Arc::new(FakeBackend::default());
     let tools_b = Arc::new(FakeToolRunner::new());
     tools_b.push_results([
-        ToolExecResult {
-            images: Vec::new(),
-            output: "stale".into(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
-            slump_signal: Some(SlumpSignal::StaleRevision),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        },
-        ToolExecResult {
-            images: Vec::new(),
-            output: "edit applied".into(),
-            is_error: false,
-            applied_file_changes: 1,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
-            slump_signal: None,
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        },
-        ToolExecResult {
-            images: Vec::new(),
-            output: "anchor mismatch".into(),
-            is_error: true,
-            applied_file_changes: 0,
-            tracked_op_succeeded: false,
-            squash_requested: false,
-            preflight_status: None,
-            slump_signal: Some(SlumpSignal::AnchorMismatch),
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        },
+        ToolExecResult { slump_signal: Some(SlumpSignal::StaleRevision), ..ToolExecResult::failed("stale") },
+        ToolExecResult { applied_file_changes: 1, ..ToolExecResult::ok_readonly("edit applied") },
+        ToolExecResult { slump_signal: Some(SlumpSignal::AnchorMismatch), ..ToolExecResult::failed("anchor mismatch") },
     ]);
     backend_b.push_scripts([
         FakeStepScript::tool_calls(vec![(CallId("b1".into()), "h.edit".into(), json!({}))]),
@@ -468,17 +348,8 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
     ]);
 
     let fail_sig = || ToolExecResult {
-        images: Vec::new(),
-        output: "run_code bash failed".into(),
-        is_error: true,
-        applied_file_changes: 0,
-        tracked_op_succeeded: false,
-        squash_requested: false,
-        preflight_status: None,
         slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-        slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(),
-        hot_files: Vec::new(),
+        ..ToolExecResult::failed("run_code bash failed")
     };
     let tools = Arc::new(FakeToolRunner::new());
     tools.push_results([
@@ -540,17 +411,8 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
     ]);
     let tools_shadow = Arc::new(FakeToolRunner::new());
     let fail = || ToolExecResult {
-        images: Vec::new(),
-        output: "fail".into(),
-        is_error: true,
-        applied_file_changes: 0,
-        tracked_op_succeeded: false,
-        squash_requested: false,
-        preflight_status: None,
         slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-        slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(),
-        hot_files: Vec::new(),
+        ..ToolExecResult::failed("fail")
     };
     tools_shadow.push_results([fail(), fail()]);
 
