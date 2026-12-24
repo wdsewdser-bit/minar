@@ -15,6 +15,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -194,10 +195,7 @@ async fn dispatch(
         return link.get_mut().write_all(format!("{status}\n").as_bytes()).await;
     }
     if msg["op"].as_str().is_some_and(|op| op.starts_with("process_")) {
-        let command = serde_json::from_value(msg)?;
-        let result = tokio::task::spawn_blocking(move || processes.run(command)).await.map_err(io::Error::other)?;
-        let response = result.unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
-        return link.get_mut().write_all(format!("{response}\n").as_bytes()).await;
+        return processes.serve(serde_json::from_value(msg)?, link.get_mut()).await;
     }
     if msg["op"].as_str().is_some_and(|op| op.starts_with("http_") || op == "agy_gateway_ensure") {
         return http.serve(msg, link).await;
@@ -210,8 +208,15 @@ pub(crate) async fn queue_deploy(endpoint: &str, release: &Path, session: Option
     request(endpoint, &json!({"op":"keeper_deploy","release":release,"session":session})).await
 }
 
+/// How long the keeper has for its answer. Creating a process takes long on a busy machine, and only the answer tells
+/// whether there is one.
+fn response_deadline(msg: &Value) -> Duration {
+    let creates = msg["op"].as_str().is_some_and(|op| op.ends_with("_spawn"));
+    Duration::from_secs(if creates { 120 } else { 20 })
+}
+
 pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
-    tokio::time::timeout(std::time::Duration::from_secs(20), request_inner(endpoint, msg))
+    tokio::time::timeout(response_deadline(msg), request_inner(endpoint, msg))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
@@ -246,7 +251,7 @@ impl KeeperClaudeRunner {
 }
 
 async fn open_link(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
-    tokio::time::timeout(std::time::Duration::from_secs(20), open_link_inner(endpoint, command))
+    tokio::time::timeout(response_deadline(command), open_link_inner(endpoint, command))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
@@ -413,9 +418,8 @@ impl KeeperClaudeRunner {
                 });
             })
             .map_err(transport)?;
-        wait.recv_timeout(std::time::Duration::from_secs(45))
-            .map_err(|e| transport(io::Error::other(e)))?
-            .map_err(transport)?;
+        // Every request to the keeper has its own deadline.
+        wait.recv().map_err(|e| transport(io::Error::other(e)))?.map_err(transport)?;
         Ok(SpawnedClaudeBridge {
             stdin: Box::new(BridgeInput(input)),
             stdout: Box::new(BridgeOutput(output, Cursor::new(Vec::new()))),
@@ -438,7 +442,7 @@ impl KeeperClaudeRunner {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::{future::Future, io::BufRead, time::Duration};
+    use std::{future::Future, io::BufRead};
     use tokio::time::Instant;
 
     async fn duplex_phase<T, E: std::fmt::Debug>(
