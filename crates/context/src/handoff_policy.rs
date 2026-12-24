@@ -87,21 +87,6 @@ fn meets_ratio_threshold(usage: u64, effective_limit: u64, ratio: f32) -> bool {
     (usage as u128).saturating_mul(1_000_000) >= (effective_limit as u128).saturating_mul(ratio_ppm)
 }
 
-/// 按有效上限比例评估是否需要换窗（DESIGN 5.7：不写死 55k Token，全部按 effective_limit 比例）。
-/// Evaluate handoff trigger strictly using ratios of `effective_limit` (DESIGN 5.7).
-pub fn evaluate_handoff(
-    limits: &ContextLimits,
-    capabilities: &RequestCapabilities,
-    features: &HarnessFeatures,
-    model_window: u64,
-    max_output_reserve: u64,
-    current_usage_tokens: u64,
-    idle_secs: u64,
-) -> HandoffDecision {
-    let effective_limit = effective_context_limit(limits, model_window, max_output_reserve);
-    evaluate_handoff_at_limit(limits, capabilities, features, effective_limit, current_usage_tokens, idle_secs)
-}
-
 /// A resolved session window already has a user-visible denominator. Output and
 /// handoff reserves constrain prompt packing, not the reported occupancy ratio.
 pub fn evaluate_handoff_at_limit(

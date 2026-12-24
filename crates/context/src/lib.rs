@@ -22,8 +22,8 @@ pub mod ultra_review;
 use harness_types::message::{Block, Message};
 
 pub use handoff_policy::{
-    compute_handoff_input_usage, effective_context_limit, evaluate_handoff, evaluate_handoff_at_limit, HandoffAction,
-    HandoffDecision, HandoffInputUsage, HandoffReason,
+    compute_handoff_input_usage, effective_context_limit, evaluate_handoff_at_limit, HandoffAction, HandoffDecision,
+    HandoffInputUsage, HandoffReason,
 };
 pub use note_parser::{extract_notes, extract_notes_with_seqs, strip_historical_thinking, NoteExtractionResult};
 pub use rewind_squash::{
@@ -32,8 +32,8 @@ pub use rewind_squash::{
     SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 pub use sandwich::{
-    apply_bridge_tool_surface, assemble_sandwich, assemble_sandwich_with_prefix_and_patch, AssembledContext,
-    BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
+    apply_bridge_tool_surface, assemble_sandwich_with_prefix_and_patch, AssembledContext, BridgeOverheadReport,
+    LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
     build_skeletal_tower, compress_messages_to_chapter_card, dehydrate_long_code_blocks, fold_expired_images,

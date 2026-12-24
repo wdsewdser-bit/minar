@@ -212,13 +212,9 @@ pub fn append_sorted_extra_tools(tools_schema: &mut Value, extra_tools: &[Value]
     }
 }
 
-/// Assemble the four layers of one request. The same input always gives the same bytes.
-pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
-    assemble_sandwich_with_prefix_and_patch(input.clone(), None, None, |_| {})
-}
-
-/// Like [`assemble_sandwich`], but keeps the locked system layers or tool catalog of the epoch and lets the
-/// caller change the catalog before it is measured and hashed. The window moves into the result.
+/// Assembles the four layers of one request; the same input always gives the same bytes. An epoch passes its
+/// locked system layers and tool catalog. The caller can change the catalog before it is measured and hashed.
+/// The window moves into the result.
 pub fn assemble_sandwich_with_prefix_and_patch<F>(
     mut input: SandwichInput,
     system_layers_override: Option<Vec<String>>,
