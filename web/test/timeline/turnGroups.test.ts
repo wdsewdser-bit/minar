@@ -6,18 +6,8 @@ import { isFoldOpen, setFoldOpen } from "../../src/lib/foldState.ts";
 import type { DurableEvent, SessionView } from "../../src/types.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
-const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
-  ({
-    event_id: String(seq),
-    gseq: String(seq),
-    seq: String(seq),
-    stream_id: "s1",
-    run_id,
-    event_version: 1,
-    at_ms: seq,
-    type,
-    data,
-  }) as unknown as DurableEvent;
+const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1") =>
+  event(seq, type, data, { run_id });
 
 const { load, openTools } = await ssrServer();
 
@@ -151,6 +141,7 @@ test("failed tools mark group header and interactive tools stay visible outside 
 });
 
 import { resolveGroupFoldKey } from "../../src/features/timeline/turnFlow.ts";
+import { event } from "../helpers/events.ts";
 
 test("resolveGroupFoldKey preserves group key when earlier tool is prepended during resync", () => {
   const liveGroupKeys = new Map<string, string>();

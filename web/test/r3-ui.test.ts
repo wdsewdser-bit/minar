@@ -15,20 +15,11 @@ import {
 import { groupTimeline, timelineMark } from "../src/features/timeline/toolTimeline.ts";
 import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/lib/modalHistory.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
+import { event } from "./helpers/events.ts";
 import { ssrServer } from "./helpers/viteServer.ts";
 
-const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
-  ({
-    event_id: String(seq),
-    gseq: String(seq),
-    seq: String(seq),
-    stream_id: "s1",
-    run_id,
-    event_version: 1,
-    at_ms: seq,
-    type,
-    data,
-  }) as unknown as DurableEvent;
+const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1") =>
+  event(seq, type, data, { run_id });
 
 const { load } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");

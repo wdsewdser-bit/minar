@@ -7,7 +7,7 @@ import { childViewLoadFailed, childViewOpening } from "../src/features/subagents
 import { copyMessageText } from "../src/features/timeline/copyMessage.ts";
 import { reduceState } from "../src/state/reducer.ts";
 import { createInitialState } from "../src/state/selectors.ts";
-import type { DurableEvent } from "../src/types.ts";
+import { event } from "./helpers/events.ts";
 
 test("W1 账本读失败后不再自动重读，换会话、重连后照常 / a failed ledger read is not retried automatically", () => {
   const conn = {};
@@ -28,11 +28,10 @@ test("W1 账本读失败后不再自动重读，换会话、重连后照常 / a 
   assert.equal(towerAutoLoad({ ...base, sessionId: undefined }), false);
 });
 
-const ev = (seq: string) =>
-  ({ event_id: "e" + seq, seq, type: "message.finalized", data: {} }) as unknown as DurableEvent;
+const finalized = (seq: string) => event(seq, "message.finalized");
 
 test("W2 子会话补载失败或刷新时保留已显示的内容 / a failed older page keeps what the child view already shows", () => {
-  const shown = { id: "c1", parentId: "p", loading: false, events: [ev("8"), ev("9")] };
+  const shown = { id: "c1", parentId: "p", loading: false, events: [finalized("8"), finalized("9")] };
   const failed = childViewLoadFailed(shown, "c1", "p", "boom");
   assert.deepEqual(failed.events, shown.events);
   assert.equal(failed.error, "boom");

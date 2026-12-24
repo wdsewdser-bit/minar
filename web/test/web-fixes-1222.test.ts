@@ -8,6 +8,8 @@ import { applyPreset, effectiveHandoffPercent, validateHandoffThresholds } from 
 import { reduceState } from "../src/state/reducer.ts";
 import { createInitialState, isMethodUnsupported } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { event } from "./helpers/events.ts";
+import { fakeSockets } from "./helpers/fakeSocket.ts";
 import { findAll, mountServer, mountWith, stubPage, textOf } from "./helpers/mountNodes.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
@@ -42,71 +44,25 @@ const inRoot = (run: () => Promise<void>) =>
     }
   });
 
-class MockWebSocket {
-  static instances: MockWebSocket[] = [];
-  readyState = 0;
-  sent: string[] = [];
-  private listeners = new Map<string, Array<(ev: unknown) => void>>();
-  constructor() {
-    MockWebSocket.instances.push(this);
-  }
-  addEventListener(type: string, fn: (ev: unknown) => void) {
-    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
-  }
-  send(data: string) {
-    this.sent.push(data);
-  }
-  close(code = 1000, reason = "") {
-    this.readyState = 3;
-    this.emit("close", { code, reason });
-  }
-  emit(type: string, ev: unknown) {
-    for (const fn of this.listeners.get(type) ?? []) fn(ev);
-  }
-  receive(msg: unknown) {
-    this.emit("message", { data: JSON.stringify(msg) });
-  }
-  /** Answer the initialize request that every new socket sends first. */
-  initialize(methods: string[]) {
-    this.readyState = 1;
-    this.emit("open", {});
-    this.receive({
-      jsonrpc: "2.0",
-      id: JSON.parse(this.sent[0]).id,
-      result: {
-        server_instance_id: "srv",
-        protocol: { major: 1, minor: 0 },
-        device: { id: "dev", scopes: ["read", "send"] },
-        limits: { max_frame_bytes: 1048576 },
-        capabilities: { methods },
-        log_epoch: "epoch",
-      },
-    });
-  }
-  fail(index: number, code: number, message: string) {
-    this.receive({
-      jsonrpc: "2.0",
-      id: JSON.parse(this.sent[index]).id,
-      error: { code, message, data: { code_name: message } },
-    });
-  }
-}
+/** The tests below all talk about one session. */
+const s1Event = (seq: number, type: string, data: Record<string, unknown>) =>
+  event(seq, type, data, { stream_id: "s1" });
 
 const METHODS = ["turn.send", "session.revert", "session.subagents"];
 
 test("A1. only a missing method is marked unsupported; a business error keeps the feature and shows its reason", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   let state = createInitialState();
   const client = new HarnessRpcClient({
     url: "ws://test/rpc",
-    WebSocketImpl: MockWebSocket as never,
+    WebSocketImpl: Socket,
     onCapabilityUnsupported: (method) => {
       state = reduceState(state, { type: "capability.unsupported", method });
     },
   });
   const connected = client.connect();
-  const ws = MockWebSocket.instances[0];
-  ws.initialize(METHODS);
+  const ws = sockets[0];
+  ws.initialize({ capabilities: { methods: METHODS } });
   await connected;
 
   const reason = "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED";
@@ -162,11 +118,11 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
 });
 
 test("A1. a reconnect clears earlier unsupported marks", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   const { state, dispatch } = createAppStore();
   const client = new HarnessRpcClient({
     url: "ws://test/rpc",
-    WebSocketImpl: MockWebSocket as never,
+    WebSocketImpl: Socket,
     reconnectDelayMs: 1,
     onReconnect: () => {},
     onInitialized: (init) =>
@@ -180,35 +136,24 @@ test("A1. a reconnect clears earlier unsupported marks", async () => {
     onCapabilityUnsupported: (method) => dispatch({ type: "capability.unsupported", method }),
   });
   const connected = client.connect();
-  MockWebSocket.instances[0].initialize(METHODS);
+  sockets[0].initialize({ capabilities: { methods: METHODS } });
   await connected;
   const revert = client.call("session.revert", {});
-  MockWebSocket.instances[0].fail(1, -32007, "CAPABILITY_UNSUPPORTED");
+  sockets[0].fail(1, -32007, "CAPABILITY_UNSUPPORTED");
   await assert.rejects(revert);
   const unsupported = () =>
     isMethodUnsupported(state().connection.advertisedMethods, state().connection.unsupportedMethods, "session.revert");
   assert.equal(unsupported(), true);
 
-  MockWebSocket.instances[0].close(1006);
-  for (let i = 0; i < 200 && MockWebSocket.instances.length < 2; i++)
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  MockWebSocket.instances[1].initialize(METHODS);
+  sockets[0].close(1006);
+  for (let i = 0; i < 200 && sockets.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  sockets[1].initialize({ capabilities: { methods: METHODS } });
   for (let i = 0; i < 20; i++) await Promise.resolve();
   assert.equal(unsupported(), false);
   assert.equal(client.unsupportedMethods.size, 0);
   client.disconnect();
 });
 
-const event = (seq: number, type: string, data: Record<string, unknown>): DurableEvent =>
-  ({
-    event_id: `evt-${seq}`,
-    stream_id: "s1",
-    seq: String(seq),
-    gseq: String(seq),
-    type,
-    data,
-    at_ms: seq,
-  }) as unknown as DurableEvent;
 const live = (id: string, text: string) => ({ session_id: "s1", message_id: id, rev: "1", text, role: "assistant" });
 const baseline = (timeline: DurableEvent[]) => ({
   type: "baseline.commit",
@@ -227,18 +172,18 @@ const baseline = (timeline: DurableEvent[]) => ({
 test("B5. finished live blocks leave the store, so switching back never shows an old answer at the bottom", () => {
   const { state, dispatch } = createAppStore();
   const ids = () => Object.keys(state().sessions.s1.liveBlocks);
-  dispatch(baseline([event(1, "session.created", { session_id: "s1", title: "t" })]));
+  dispatch(baseline([s1Event(1, "session.created", { session_id: "s1", title: "t" })]));
   dispatch({ type: "stream.snapshot", block: live("m1", "第 1 轮的完整回答") });
   assert.deepEqual(ids(), ["m1"]);
   dispatch({
     type: "event.received",
-    event: event(2, "message.finalized", { message_id: "m1", role: "assistant", text: "第 1 轮的完整回答" }),
+    event: s1Event(2, "message.finalized", { message_id: "m1", role: "assistant", text: "第 1 轮的完整回答" }),
   });
   assert.deepEqual(ids(), [], "a finalized answer must not keep its live copy");
 
   // The window slid past m2 while another session was open: the new baseline no longer mentions it.
   dispatch({ type: "stream.snapshot", block: live("m2", "第 2 轮的回答") });
-  dispatch(baseline([event(9, "session.changed", {})]));
+  dispatch(baseline([s1Event(9, "session.changed", {})]));
   assert.deepEqual(ids(), []);
 });
 
@@ -600,7 +545,7 @@ test("a suggested rule travels from the request to the reply unchanged", async (
   const asked = (suggested_rule: unknown) =>
     reduceState(createInitialState(), {
       type: "event.received",
-      event: event(1, "permission.requested", {
+      event: s1Event(1, "permission.requested", {
         permission_id: "p1",
         call_id: "c1",
         action: "bash",
@@ -751,7 +696,7 @@ test("B17. the arrow keys keep the chosen command in view", () => {
 
 test("C19. a log memo hands out the plain list and wakes its readers only when the log changes", () => {
   const { state, dispatch } = createAppStore();
-  const start = event(1, "session.created", { session_id: "s1", title: "t" });
+  const start = s1Event(1, "session.created", { session_id: "s1", title: "t" });
   dispatch(baseline([start]));
   const sizes: number[] = [];
   const { log, dispose } = solidReactive.createRoot((dispose: () => void) => {
@@ -767,8 +712,8 @@ test("C19. a log memo hands out the plain list and wakes its readers only when t
   );
   dispatch({ type: "stream.snapshot", block: live("m1", "正在输出") });
   assert.deepEqual(sizes, [1], "streamed text is not a log change");
-  dispatch({ type: "event.received", event: event(2, "session.changed", {}) });
-  dispatch(baseline([start, event(2, "session.changed", {}), event(3, "session.changed", {})]));
+  dispatch({ type: "event.received", event: s1Event(2, "session.changed", {}) });
+  dispatch(baseline([start, s1Event(2, "session.changed", {}), s1Event(3, "session.changed", {})]));
   assert.deepEqual(sizes, [1, 2, 3], "an append and a replacement each wake the readers once");
   dispose();
 });
@@ -812,7 +757,7 @@ test("C19. an event reaches only the tool card it belongs to, and that card stil
   const { state, dispatch } = createAppStore();
   let built = 0;
   const call = (seq: number, id: string, step: string) =>
-    event(seq, "tool.state", {
+    s1Event(seq, "tool.state", {
       call_id: id,
       name: "read",
       state: step,
@@ -822,14 +767,14 @@ test("C19. an event reaches only the tool card it belongs to, and that card stil
       },
     });
   const say = (seq: number, id: string) =>
-    event(seq, "message.part", { message_id: id, step_id: id, kind: "text", text: `正文 ${id}` });
+    s1Event(seq, "message.part", { message_id: id, step_id: id, kind: "text", text: `正文 ${id}` });
   const inRun = (e: DurableEvent) => ({ ...e, run_id: "r1" });
   dispatch(
     baseline([
-      event(1, "session.created", { session_id: "s1", title: "t" }),
-      event(2, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "问题" }),
+      s1Event(1, "session.created", { session_id: "s1", title: "t" }),
+      s1Event(2, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "问题" }),
       ...[
-        event(3, "run.started", { run_id: "r1", input_ids: ["i1"] }),
+        s1Event(3, "run.started", { run_id: "r1", input_ids: ["i1"] }),
         say(4, "m1"),
         call(5, "甲", "succeeded"),
         say(6, "m2"),
@@ -872,7 +817,7 @@ test("C19. an event reaches only the tool card it belongs to, and that card stil
     assert.deepEqual(dots(), ["done", "done", "running"]);
     assert.equal(
       readBy(
-        event(11, "run.finished", { run_id: "r1", status: "cancelled", reason: "cancelled", pending_input_ids: [] }),
+        s1Event(11, "run.finished", { run_id: "r1", status: "cancelled", reason: "cancelled", pending_input_ids: [] }),
       ),
       0,
     );

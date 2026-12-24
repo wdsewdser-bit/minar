@@ -9,6 +9,7 @@ import type { CacheKeepaliveConfig } from "../src/rpc/wire.ts";
 import { reduceState } from "../src/state/reducer.ts";
 import { backendNotices, createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { event } from "./helpers/events.ts";
 
 test("decision key is retained on failure, cleared on success, and a newer edit survives", async () => {
   let field = "retry";
@@ -115,17 +116,6 @@ for (const syncedFirst of [true, false])
     assert.equal(client.appliedCursor, null);
     assert.equal(resolved, false);
   });
-
-const event = (id: number, type: string, data: Record<string, unknown> = {}): DurableEvent => ({
-  type,
-  data,
-  seq: String(id),
-  gseq: String(id),
-  at_ms: id,
-  event_id: String(id),
-  stream_id: "s",
-  event_version: 1,
-});
 
 test("reducer appends to its log and indexes; a failed projection is retriable", () => {
   let state = createInitialState();

@@ -49,6 +49,11 @@ export class FakeSocket {
     this.receive({ jsonrpc: "2.0", id, result });
   }
 
+  /** Refuses the request that was sent at this place. */
+  fail(index: number, code: number, message: string, data?: unknown) {
+    this.receive({ jsonrpc: "2.0", id: this.requests()[index].id, error: { code, message, data } });
+  }
+
   /** Opens the socket and answers the initialize request that the client sends first. */
   initialize(result: Record<string, unknown> = {}) {
     this.open();

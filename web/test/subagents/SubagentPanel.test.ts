@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { DurableEvent } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 import { button, click, findAll, mountServer, mountWith, stubPage, textOf } from "../helpers/mountNodes.ts";
 
 const { load, nodes } = await mountServer();
@@ -10,16 +11,8 @@ const { SubagentList } = await load("/src/features/subagents/SubagentList.tsx");
 const { applyChildMessageContent } = await load("/src/features/subagents/childView.ts");
 
 let seq = 0;
-const event = (type: string, data: object): DurableEvent => ({
-  event_id: `e${++seq}`,
-  stream_id: "child",
-  seq: String(seq),
-  gseq: String(seq),
-  type,
-  event_version: 1,
-  at_ms: seq,
-  data: data as DurableEvent["data"],
-});
+const childEvent = (type: string, data: object) =>
+  event(++seq, type, data as Record<string, unknown>, { stream_id: "child" });
 /** The detail of a child session with these events. */
 const detail = (events: DurableEvent[], props: object = {}) => ({
   view: { id: "child", loading: false, events },
@@ -63,7 +56,12 @@ test("a list that could not be loaded names the children it is missing and can b
 test("a full text that could not be loaded keeps the preview and can be retried", async (t) => {
   stubPage(t);
   const [events, setEvents] = createSignal([
-    event("message.finalized", { message_id: "m1", role: "assistant", text: "REPORT-PREVIEW", content_deferred: true }),
+    childEvent("message.finalized", {
+      message_id: "m1",
+      role: "assistant",
+      text: "REPORT-PREVIEW",
+      content_deferred: true,
+    }),
   ]);
   const asked: string[][] = [];
   const { root, dispose } = mountWith(nodes, SubagentDetail, {
@@ -107,8 +105,8 @@ test("the open task of a subagent that has ended leads to its ledger", (t) => {
   };
   const tabs: string[] = [];
   const events = [
-    event("note.recorded", { task_key: "job", status: "in_progress", content: JSON.stringify(note) }),
-    event("run.finished", { status: "interrupted" }),
+    childEvent("note.recorded", { task_key: "job", status: "in_progress", content: JSON.stringify(note) }),
+    childEvent("run.finished", { status: "interrupted" }),
   ];
   const { root, dispose } = mountWith(
     nodes,
@@ -132,11 +130,11 @@ test("the work of an earlier round is built when somebody opens it", (t) => {
   });
   t.after(() => Reflect.deleteProperty(globalThis, "ResizeObserver"));
   const events = [
-    event("message.finalized", { role: "user", text: "first task" }),
-    event("tool.state", { call_id: "c1", name: "run_code", state: "completed" }),
-    event("message.finalized", { role: "assistant", text: "first conclusion" }),
-    event("run.finished", { status: "succeeded" }),
-    event("message.finalized", { role: "user", text: "second task" }),
+    childEvent("message.finalized", { role: "user", text: "first task" }),
+    childEvent("tool.state", { call_id: "c1", name: "run_code", state: "completed" }),
+    childEvent("message.finalized", { role: "assistant", text: "first conclusion" }),
+    childEvent("run.finished", { status: "succeeded" }),
+    childEvent("message.finalized", { role: "user", text: "second task" }),
   ];
   const { root, dispose } = mountWith(nodes, SubagentDetail, detail(events));
   t.after(dispose);

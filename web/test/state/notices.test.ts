@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { explainError } from "../../src/lib/errors.ts";
 import { backendNotices, runPhaseLabel } from "../../src/state/selectors.ts";
+import { event } from "../helpers/events.ts";
 
 const ev = (seq: string, type: string, data: Record<string, unknown>, run_id = "run-2") =>
-  ({ session_id: "s", seq, gseq: seq, type, run_id, at_ms: Number(seq), data }) as any;
+  event(seq, type, data, { run_id });
 
 test("自检失败的降级说明在线与回放可见", () => {
   const events = [

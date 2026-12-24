@@ -13,6 +13,7 @@ import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from
 import { reduceState } from "../src/state/reducer.ts";
 import { backendNotices, backgroundJobsFromEvents, createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
+import { type FakeSocket, fakeSockets } from "./helpers/fakeSocket.ts";
 
 test("stop retries a lost HTTP reply with the same run-bound command, without a socket", async () => {
   const attempts: RequestInit[] = [];
@@ -31,51 +32,6 @@ test("stop retries a lost HTTP reply with the same run-bound command, without a 
   assert.deepEqual([sent.session_id, sent.run_id, sent.reason], ["session", "run", "user_stop"]);
   assert.ok(sent.command.id);
 });
-
-class MockWebSocket {
-  static instances: MockWebSocket[] = [];
-  readyState = 0; // CONNECTING
-  sent: string[] = [];
-  url: string;
-  protocols: string | string[] | undefined;
-  private listeners = new Map<string, Array<(ev: any) => void>>();
-
-  constructor(url: string, protocols?: string | string[]) {
-    this.url = url;
-    this.protocols = protocols;
-    MockWebSocket.instances.push(this);
-  }
-
-  addEventListener(type: string, fn: (ev: any) => void) {
-    const list = this.listeners.get(type) ?? [];
-    list.push(fn);
-    this.listeners.set(type, list);
-  }
-
-  send(data: string) {
-    this.sent.push(data);
-  }
-
-  close(code = 1000, reason = "") {
-    this.readyState = 3;
-    this.emit("close", { code, reason });
-  }
-
-  open() {
-    this.readyState = 1;
-    this.emit("open", {});
-  }
-
-  receiveJson(obj: unknown) {
-    this.emit("message", { data: JSON.stringify(obj) });
-  }
-
-  private emit(type: string, ev: any) {
-    for (const fn of this.listeners.get(type) ?? []) {
-      fn(ev);
-    }
-  }
-}
 
 function makeEvent(gseq: string, seq: string, type: string, data: Record<string, unknown>): DurableEvent {
   return {
@@ -193,18 +149,18 @@ test("2. chunked baseline merges in chunk_index order only after complete=true A
 });
 
 test("3. reconnect uses resume with cursor and recovers live blocks via stream.snapshot", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   const notifications: any[] = [];
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
-    WebSocketImpl: MockWebSocket as any,
+    WebSocketImpl: Socket,
     reconnectDelayMs: 50000,
     onNotification: (n) => notifications.push(n),
   });
 
   // Connect #1
   const connectP = client.connect();
-  const ws1 = MockWebSocket.instances[0];
+  const ws1 = sockets[0];
   assert.deepEqual(ws1.protocols, [RPC_SUBPROTOCOL]);
   ws1.open();
   const initReq1 = JSON.parse(ws1.sent[0]);
@@ -222,21 +178,21 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
     },
     log_epoch: "epoch-1",
   };
-  ws1.receiveJson({ jsonrpc: "2.0", id: initReq1.id, result: initRes });
+  ws1.receive({ jsonrpc: "2.0", id: initReq1.id, result: initRes });
   await connectP;
 
   // Baseline subscribe
   const subP = client.subscribe(["sess-1"], true);
   const subReq1 = JSON.parse(ws1.sent[1]);
   assert.equal(subReq1.params.mode, "baseline");
-  ws1.receiveJson({
+  ws1.receive({
     jsonrpc: "2.0",
     id: subReq1.id,
     result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "10" },
   });
   await subP;
 
-  ws1.receiveJson({
+  ws1.receive({
     jsonrpc: "2.0",
     method: "subscription.snapshot",
     params: {
@@ -248,13 +204,13 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
       live_blocks: [{ session_id: "sess-1", message_id: "msg-live-2", rev: "1", text: "Old output" }],
     },
   });
-  ws1.receiveJson({
+  ws1.receive({
     jsonrpc: "2.0",
     method: "subscription.synced",
     params: { subscription_key: "sub-k", gseq: "10", log_epoch: "epoch-1" },
   });
 
-  ws1.receiveJson({
+  ws1.receive({
     jsonrpc: "2.0",
     method: "stream.delta",
     params: {
@@ -271,17 +227,17 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
   // Simulate disconnect and manual reconnect
   ws1.close(4411, "reset");
   const connectP2 = client.connect();
-  const ws2 = MockWebSocket.instances[1];
+  const ws2 = sockets[1];
   ws2.open();
   const initReq2 = JSON.parse(ws2.sent[0]);
-  ws2.receiveJson({ jsonrpc: "2.0", id: initReq2.id, result: initRes });
+  ws2.receive({ jsonrpc: "2.0", id: initReq2.id, result: initRes });
   await connectP2;
 
   const subP2 = client.subscribe(["sess-1"], true);
   const subReq2 = JSON.parse(ws2.sent[1]);
   assert.equal(subReq2.params.mode, "resume");
   assert.equal(subReq2.params.cursor.gseq, "10");
-  ws2.receiveJson({
+  ws2.receive({
     jsonrpc: "2.0",
     id: subReq2.id,
     result: { subscription_key: "sub-k", mode: "resume", cut_gseq: "12" },
@@ -290,7 +246,7 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
 
   // The old connection's base must not be usable before a resume snapshot.
   const beforeResume = notifications.length;
-  ws2.receiveJson({
+  ws2.receive({
     jsonrpc: "2.0",
     method: "stream.delta",
     params: {
@@ -304,7 +260,7 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
   assert.equal(notifications.length, beforeResume);
 
   // Server sends frozen live block via stream.snapshot
-  ws2.receiveJson({
+  ws2.receive({
     jsonrpc: "2.0",
     method: "stream.snapshot",
     params: {
@@ -314,7 +270,7 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
       text: "Recovered live output",
     },
   });
-  ws2.receiveJson({
+  ws2.receive({
     jsonrpc: "2.0",
     method: "subscription.synced",
     params: { subscription_key: "sub-k", gseq: "12", log_epoch: "epoch-1" },
@@ -322,7 +278,7 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
 
   assert.ok(initReq2.params.features.includes("live_block_delta_v1"));
   // The view can clear live blocks when a previous queued run finally ends.
-  ws2.receiveJson({
+  ws2.receive({
     jsonrpc: "2.0",
     method: "event",
     params: makeEvent("13", "1", "run.finished", { run_id: "previous" }),
@@ -336,9 +292,9 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
     text: { append: " 🌍" },
     reasoning: { replace: "Recovered reasoning" },
   };
-  ws2.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: delta });
-  ws2.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: delta });
-  ws2.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: { ...delta, base_rev: "8", rev: "11" } });
+  ws2.receive({ jsonrpc: "2.0", method: "stream.delta", params: delta });
+  ws2.receive({ jsonrpc: "2.0", method: "stream.delta", params: delta });
+  ws2.receive({ jsonrpc: "2.0", method: "stream.delta", params: { ...delta, base_rev: "8", rev: "11" } });
 
   assert.equal(notifications.length, beforeDelta + 1);
   let state = createInitialState();
@@ -360,17 +316,17 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
 });
 
 test("4. repeated click on same mutation sends only one command with one idempotent command.id", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
-    WebSocketImpl: MockWebSocket as any,
+    WebSocketImpl: Socket,
   });
 
   const cp = client.connect();
-  const ws = MockWebSocket.instances[0];
+  const ws = sockets[0];
   ws.open();
   const initReq = JSON.parse(ws.sent[0]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: initReq.id,
     result: {
@@ -403,7 +359,7 @@ test("4. repeated click on same mutation sends only one command with one idempot
   assert.equal(mutReq.method, "turn.send");
   assert.ok(mutReq.params.command.id);
 
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: mutReq.id,
     result: { input_id: "in-1", seq: "2", status: "queued", effective_at: "next_turn" },
@@ -473,11 +429,11 @@ test("5. settings tier rebinding and one-click switch to Vanilla Classic mode (a
 });
 
 test("6. CAPABILITY_UNSUPPORTED (-32007) marks method unavailable without crashing or faking identity", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   let state = createInitialState();
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
-    WebSocketImpl: MockWebSocket as any,
+    WebSocketImpl: Socket,
     onInitialized: (init) => {
       state = reduceState(state, {
         type: "connection.initialized",
@@ -493,10 +449,10 @@ test("6. CAPABILITY_UNSUPPORTED (-32007) marks method unavailable without crashi
   });
 
   const cp = client.connect();
-  const ws = MockWebSocket.instances[0];
+  const ws = sockets[0];
   ws.open();
   const initReq = JSON.parse(ws.sent[0]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: initReq.id,
     result: {
@@ -517,7 +473,7 @@ test("6. CAPABILITY_UNSUPPORTED (-32007) marks method unavailable without crashi
     mode: "both",
   });
   const req = JSON.parse(ws.sent[1]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: req.id,
     error: {
@@ -549,39 +505,25 @@ import {
 import { sendComposerDraft } from "../src/rpc/turn.ts";
 import { isMethodUnsupported } from "../src/state/selectors.ts";
 
-async function connectMockClient(
+async function connectedClient(
   initOverrides: Partial<InitializeResult> = {},
   onNotification?: ConstructorParameters<typeof HarnessRpcClient>[0]["onNotification"],
-): Promise<{ client: HarnessRpcClient; ws: MockWebSocket }> {
-  MockWebSocket.instances = [];
+) {
+  const { Socket, sockets } = fakeSockets();
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
-    WebSocketImpl: MockWebSocket as any,
+    WebSocketImpl: Socket,
     reconnectDelayMs: 50000,
     onNotification,
   });
-  const cp = client.connect();
-  const ws = MockWebSocket.instances[0];
-  ws.open();
-  const initReq = JSON.parse(ws.sent[0]);
-  ws.receiveJson({
-    jsonrpc: "2.0",
-    id: initReq.id,
-    result: {
-      server_instance_id: "srv-1",
-      protocol: { major: 1, minor: 0 },
-      device: { id: "dev-1", scopes: ["read", "send", "approve", "manage", "exec"] },
-      limits: { max_frame_bytes: 1048576 },
-      capabilities: {
-        methods: ["event.subscribe", "session.events"],
-        ephemeral_blocks_v1: true,
-      },
-      log_epoch: "epoch-1",
-      ...initOverrides,
-    },
+  const connected = client.connect();
+  const ws = sockets[0];
+  ws.initialize({
+    capabilities: { methods: ["event.subscribe", "session.events"], ephemeral_blocks_v1: true },
+    ...initOverrides,
   });
-  await cp;
-  return { client, ws };
+  await connected;
+  return { client, ws, sockets };
 }
 
 test("compact replay restores final bodies and preserves timeline, jobs, ledger, quota and revert UI", () => {
@@ -699,18 +641,18 @@ test("compact replay restores final bodies and preserves timeline, jobs, ledger,
 
 test("first baseline reconnect keeps its durable chunk and commits exactly once", async () => {
   const commits: string[][] = [];
-  const { client, ws } = await connectMockClient(
+  const { client, ws, sockets } = await connectedClient(
     { capabilities: { methods: [], baseline_resume_v1: true } },
     (note) => {
       if (note.type === "baseline.commit") commits.push(note.baseline.timeline.map((e) => e.event_id));
     },
   );
   const cut = { subscription_key: "s", cut_gseq: "20" };
-  const accept = (socket: MockWebSocket) => socket.receiveJson({ id: JSON.parse(socket.sent.at(-1)!).id, result: cut });
+  const accept = (socket: FakeSocket) => socket.receive({ id: JSON.parse(socket.sent.at(-1)!).id, result: cut });
   const first = client.subscribe(["sess-1"]);
   accept(ws);
   await first;
-  ws.receiveJson({
+  ws.receive({
     method: "subscription.snapshot",
     params: {
       ...cut,
@@ -724,15 +666,15 @@ test("first baseline reconnect keeps its durable chunk and commits exactly once"
   ws.close(1006);
   assert.deepEqual(commits, []);
   const failedRetry = client.connect();
-  const transient = MockWebSocket.instances.at(-1)!;
+  const transient = sockets.at(-1)!;
   transient.open();
   transient.close(1006);
   await assert.rejects(failedRetry, /before initialize/);
   const reconnect = async () => {
     const connected = client.connect();
-    const replacement = MockWebSocket.instances.at(-1)!;
+    const replacement = sockets.at(-1)!;
     replacement.open();
-    replacement.receiveJson({
+    replacement.receive({
       id: JSON.parse(replacement.sent[0]).id,
       result: { log_epoch: "epoch-1", capabilities: { methods: [], baseline_resume_v1: true } },
     });
@@ -745,7 +687,7 @@ test("first baseline reconnect keeps its durable chunk and commits exactly once"
   assert.equal(JSON.parse(replacement.sent.at(-1)!).params.baseline_checkpoint, "opaque");
   accept(replacement);
   await continued;
-  replacement.receiveJson({
+  replacement.receive({
     method: "subscription.snapshot",
     params: {
       ...cut,
@@ -755,7 +697,7 @@ test("first baseline reconnect keeps its durable chunk and commits exactly once"
       live_blocks: [],
     },
   });
-  replacement.receiveJson({ method: "subscription.synced", params: { subscription_key: "s", gseq: "20" } });
+  replacement.receive({ method: "subscription.synced", params: { subscription_key: "s", gseq: "20" } });
   assert.deepEqual(commits, [["evt-10", "evt-20"]]);
   assert.equal(client.appliedCursor?.gseq, "20");
   client.disconnect();
@@ -884,13 +826,13 @@ for (const [code, codeName] of [
   [-32013, "CURSOR_AHEAD"],
 ] as const) {
   test(`8. resume receiving ${codeName} (${code}) clears cursor and falls back to baseline`, async () => {
-    const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
+    const { client, ws } = await connectedClient({ log_epoch: "epoch-1" });
     client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
     const subP = client.subscribe(["sess-1"], true);
     const req1 = JSON.parse(ws.sent[1]);
     assert.equal(req1.params.mode, "resume");
-    ws.receiveJson({
+    ws.receive({
       jsonrpc: "2.0",
       id: req1.id,
       error: { code, message: codeName, data: { code_name: codeName } },
@@ -901,7 +843,7 @@ for (const [code, codeName] of [
     const req2 = JSON.parse(ws.sent[2]);
     assert.equal(req2.params.mode, "baseline");
     assert.equal(client.appliedCursor, null);
-    ws.receiveJson({
+    ws.receive({
       jsonrpc: "2.0",
       id: req2.id,
       result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "15" },
@@ -913,14 +855,14 @@ for (const [code, codeName] of [
 }
 
 test("9. log_epoch change skips resume and goes directly to baseline", async () => {
-  const { client, ws } = await connectMockClient({ log_epoch: "epoch-2" });
+  const { client, ws } = await connectedClient({ log_epoch: "epoch-2" });
   client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
   const subP = client.subscribe(["sess-1"], true);
   const req1 = JSON.parse(ws.sent[1]);
   assert.equal(req1.params.mode, "baseline");
   assert.equal(req1.params.cursor, undefined);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: req1.id,
     result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "1" },
@@ -930,12 +872,12 @@ test("9. log_epoch change skips resume and goes directly to baseline", async () 
 });
 
 test("11. disconnect mid-resume does not advance appliedCursor", async () => {
-  const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
+  const { client, ws } = await connectedClient({ log_epoch: "epoch-1" });
   client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
   const subP = client.subscribe(["sess-1"], true);
   const req1 = JSON.parse(ws.sent[1]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: req1.id,
     result: { subscription_key: "sub-k", mode: "resume", cut_gseq: "15" },
@@ -943,7 +885,7 @@ test("11. disconnect mid-resume does not advance appliedCursor", async () => {
   await subP;
 
   // Replay event arrives before subscription.synced
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     method: "event",
     params: makeEvent("12", "2", "session.changed", { patch: { title: "Mid" } }),
@@ -956,11 +898,11 @@ test("11. disconnect mid-resume does not advance appliedCursor", async () => {
 });
 
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-const reply = (ws: MockWebSocket, index: number, result: unknown) =>
-  ws.receiveJson({ jsonrpc: "2.0", id: JSON.parse(ws.sent[index]).id, result });
-const method = (ws: MockWebSocket, index: number) => JSON.parse(ws.sent[index]).method;
-function syncBaseline(ws: MockWebSocket, key: string) {
-  ws.receiveJson({
+const reply = (ws: FakeSocket, index: number, result: unknown) =>
+  ws.receive({ jsonrpc: "2.0", id: JSON.parse(ws.sent[index]).id, result });
+const method = (ws: FakeSocket, index: number) => JSON.parse(ws.sent[index]).method;
+function syncBaseline(ws: FakeSocket, key: string) {
+  ws.receive({
     jsonrpc: "2.0",
     method: "subscription.snapshot",
     params: {
@@ -972,7 +914,7 @@ function syncBaseline(ws: MockWebSocket, key: string) {
       live_blocks: [],
     },
   });
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     method: "subscription.synced",
     params: {
@@ -984,7 +926,7 @@ function syncBaseline(ws: MockWebSocket, key: string) {
 }
 
 test("bootstrap and automatic reconnect replay the chosen timeline before a slow catalog reply", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   let applied = 0;
   let catalogSettled = false;
   let reconnect: Promise<unknown> | undefined;
@@ -1007,19 +949,19 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
     });
   const client = new HarnessRpcClient({
     url: "ws://test.invalid/rpc",
-    WebSocketImpl: MockWebSocket as any,
+    WebSocketImpl: Socket,
     reconnectDelayMs: 1,
     onReconnect: async () => {
       reconnect = boot();
       await reconnect;
     },
   });
-  const initialize = (ws: MockWebSocket) => {
+  const initialize = (ws: FakeSocket) => {
     ws.open();
     assert.equal(method(ws, 0), "initialize");
     reply(ws, 0, { log_epoch: "epoch-1", capabilities: {} });
   };
-  const replay = async (ws: MockWebSocket, id: string | null) => {
+  const replay = async (ws: FakeSocket, id: string | null) => {
     assert.deepEqual(
       ws.sent.map((req) => JSON.parse(req).method),
       ["initialize", "session.list", "provider.list", "tier.list"],
@@ -1041,7 +983,7 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
     reply(ws, 4, { subscription_key: id ?? "global", mode: "baseline", cut_gseq: "12" });
     syncBaseline(ws, id ?? "global");
   };
-  const catalog = async (ws: MockWebSocket) => {
+  const catalog = async (ws: FakeSocket) => {
     assert.equal(catalogSettled, false);
     reply(ws, 3, { tiers: [], available_models: [] });
     reply(ws, 2, { items: [] });
@@ -1051,7 +993,7 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
   };
   try {
     const connected = client.connect();
-    const ws = MockWebSocket.instances[0];
+    const ws = sockets[0];
     initialize(ws);
     await connected;
     const first = boot();
@@ -1065,7 +1007,7 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
     catalogSettled = false;
     ws.close(1006, "link lost");
     await turn();
-    const next = MockWebSocket.instances[1];
+    const next = sockets[1];
     initialize(next);
     await turn();
     await replay(next, null);
@@ -1077,7 +1019,7 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
 });
 
 test("superseded parallel catalog replies cannot overwrite newer provider and tier snapshots", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   const received: string[] = [];
   const targets = {
     onProviders: (rows: any[]) => {
@@ -1103,7 +1045,7 @@ test("superseded parallel catalog replies cannot overwrite newer provider and ti
 });
 
 test("switching timelines waits for synced and replaces the subscription, coalescing intermediate selections", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   try {
     const pending = client.setTimelineSession("first");
     await turn();
@@ -1124,7 +1066,7 @@ test("switching timelines waits for synced and replaces the subscription, coales
 });
 
 test("an overlap repair waits for the current barrier, then requests the same timeline without a cursor", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   try {
     const pending = client.setTimelineSession("s");
     await turn();
@@ -1145,7 +1087,7 @@ test("an overlap repair waits for the current barrier, then requests the same ti
 });
 
 test("child session history loads newest window first, then prepends older windows", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   try {
     const pages: string[][] = [];
     const reading = readSessionEventsNewestFirst(client, "child", () => true, {
@@ -1194,7 +1136,7 @@ test("child session history loads newest window first, then prepends older windo
 });
 
 test("child view history sends view:child, keeps a small first window and widens older windows", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   try {
     const reading = readSessionEventsNewestFirst(client, "child", () => true, { view: "child" });
     const probe = JSON.parse(ws.sent[1]);
@@ -1230,7 +1172,7 @@ test("child view history sends view:child, keeps a small first window and widens
 });
 
 test("opening an archive pages read-only history without sending a subscription", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   try {
     let history: DurableEvent[] = [];
     const reading = readArchivedSession(
@@ -1265,7 +1207,7 @@ test("opening an archive pages read-only history without sending a subscription"
 
 test("bootstrap keeps a global-only subscription if session.list is unsupported or all sessions are archived", async () => {
   for (const unsupported of [false, true]) {
-    const { client, ws } = await connectMockClient();
+    const { client, ws } = await connectedClient();
     try {
       const boot = bootstrapSessionSubscription(client, {
         onProviders: () => {},
@@ -1276,7 +1218,7 @@ test("bootstrap keeps a global-only subscription if session.list is unsupported 
       reply(ws, 2, { items: [] });
       reply(ws, 3, { tiers: [], available_models: [] });
       if (unsupported) {
-        ws.receiveJson({
+        ws.receive({
           jsonrpc: "2.0",
           id: JSON.parse(ws.sent[1]).id,
           error: {
@@ -1306,7 +1248,7 @@ test("13. advertised capabilities.methods marks unadvertised methods unavailable
 });
 
 test("14. composer input is preserved when turn.send fails and cleared on success", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   let draft = "hello world";
 
   // Failure preserves draft
@@ -1314,7 +1256,7 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
     draft = "";
   });
   const req1 = JSON.parse(ws.sent[1]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: req1.id,
     error: { code: -32007, message: "CAPABILITY_UNSUPPORTED", data: { code_name: "CAPABILITY_UNSUPPORTED" } },
@@ -1335,7 +1277,7 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
     },
   );
   const req2 = JSON.parse(ws.sent[2]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: req2.id,
     result: { input_id: "in-1", seq: "1", status: "queued", effective_at: "next_turn" },
@@ -1346,7 +1288,7 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
 });
 
 test("15. concurrent clicks on once/always/reject for same permission send only one command", async () => {
-  const { client, ws } = await connectMockClient();
+  const { client, ws } = await connectedClient();
   const dedupeKey = "permission.reply:perm-42";
 
   const pOnce = client.mutate("permission.reply", { permission_id: "perm-42", decision: "once" }, { dedupeKey });
@@ -1359,7 +1301,7 @@ test("15. concurrent clicks on once/always/reject for same permission send only 
   assert.equal(ws.sent.length, 2);
 
   const req = JSON.parse(ws.sent[1]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: req.id,
     result: { status: "applied", decision: "once", seq: "5" },
@@ -1859,39 +1801,11 @@ test("16. baseline.commit restores cacheTtlRemainingMs from usage.recorded", () 
   assert.equal(state.cacheTtlObservedAtMs, 1794614400000);
 });
 
-async function connectedClient() {
-  MockWebSocket.instances = [];
-  const client = new HarnessRpcClient({
-    url: "ws://127.0.0.1:8787/rpc",
-    WebSocketImpl: MockWebSocket as any,
-    reconnectDelayMs: 50000,
-    onNotification: () => {},
-  });
-  const p = client.connect();
-  const ws = MockWebSocket.instances[0];
-  ws.open();
-  const init = JSON.parse(ws.sent[0]);
-  ws.receiveJson({
-    jsonrpc: "2.0",
-    id: init.id,
-    result: {
-      server_instance_id: "s",
-      protocol: { major: 1, minor: 0 },
-      device: { id: "d", scopes: ["read"] },
-      limits: { max_frame_bytes: 1048576 },
-      capabilities: { methods: ["event.subscribe"], ephemeral_blocks_v1: true },
-      log_epoch: "e1",
-    },
-  });
-  await p;
-  return { client, ws };
-}
-
 test("19. rejected baseline subscribe resets phase instead of sticking at baseline_pending", async () => {
-  const { client, ws } = await connectedClient();
+  const { client, ws } = await connectedClient({ log_epoch: "e1" });
   const sub = client.subscribe(["sess-1"], true);
   const req = JSON.parse(ws.sent[1]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: req.id,
     error: { code: -32602, message: "bad", data: { code_name: "INVALID_PARAMS" } },
@@ -1925,21 +1839,21 @@ test("a failed event or watermark application never acknowledges its cursor", ()
 });
 
 test("21. 4401 revocation never reconnects and surfaces SESSION_REVOKED", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   const notifications: any[] = [];
   const statuses: string[] = [];
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
-    WebSocketImpl: MockWebSocket as any,
+    WebSocketImpl: Socket,
     reconnectDelayMs: 5,
     onNotification: (n) => notifications.push(n),
     onStatusChange: (s) => statuses.push(s),
   });
   const connectP = client.connect();
-  const ws = MockWebSocket.instances[0];
+  const ws = sockets[0];
   ws.open();
   const initReq = JSON.parse(ws.sent[0]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: initReq.id,
     result: {
@@ -1957,7 +1871,7 @@ test("21. 4401 revocation never reconnects and surfaces SESSION_REVOKED", async 
   const warnings = notifications.filter((n) => n.type === "server.warning");
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0].warning.code, "SESSION_REVOKED");
-  assert.equal(MockWebSocket.instances.length, 1, "revoked devices must not reconnect");
+  assert.equal(sockets.length, 1, "revoked devices must not reconnect");
   assert.ok(statuses.includes("disconnected"));
   client.disconnect();
 });
@@ -1973,7 +1887,7 @@ test("22. plain-http LAN without crypto.randomUUID still constructs, sends and a
     assert.match(randomUuid(), uuidRe);
     assert.notEqual(randomUuid(), randomUuid());
 
-    const { client, ws } = await connectedClient();
+    const { client, ws } = await connectedClient({ log_epoch: "e1" });
     const initReq = JSON.parse(ws.sent[0]);
     assert.match(initReq.params.client_instance_id, uuidRe);
 
@@ -1984,14 +1898,14 @@ test("22. plain-http LAN without crypto.randomUUID still constructs, sends and a
     });
     const sendReq = JSON.parse(ws.sent[ws.sent.length - 1]);
     assert.match(sendReq.params.command.id, uuidRe);
-    ws.receiveJson({ jsonrpc: "2.0", id: sendReq.id, result: { accepted: true } });
+    ws.receive({ jsonrpc: "2.0", id: sendReq.id, result: { accepted: true } });
     assert.deepEqual(await sendPromise, { accepted: true });
 
     const approvePromise = client.mutate("permission.reply", { permission_id: "perm-1", decision: "once" });
     const approveReq = JSON.parse(ws.sent[ws.sent.length - 1]);
     assert.match(approveReq.params.command.id, uuidRe);
     assert.notEqual(approveReq.params.command.id, sendReq.params.command.id);
-    ws.receiveJson({ jsonrpc: "2.0", id: approveReq.id, result: { ok: true } });
+    ws.receive({ jsonrpc: "2.0", id: approveReq.id, result: { ok: true } });
     assert.deepEqual(await approvePromise, { ok: true });
     client.disconnect();
   } finally {
@@ -2017,19 +1931,19 @@ test("23. handshake failure probes /auth/session and stops after 401 but retries
     // 401：握手没打开就失败 → 停止重连并回到配对态 / 401 on the upgrade: stop retrying.
     globalThis.fetch = (async () => new Response("{}", { status: 401 })) as any;
     const notifications: any[] = [];
-    MockWebSocket.instances = [];
+    const { Socket, sockets } = fakeSockets();
     const client = new HarnessRpcClient({
       url: "ws://127.0.0.1:8787/rpc",
-      WebSocketImpl: MockWebSocket as any,
+      WebSocketImpl: Socket,
       reconnectDelayMs: 5,
       onNotification: (n) => notifications.push(n),
     });
     const failed = client.connect().catch(() => null);
-    const ws = MockWebSocket.instances[0];
+    const ws = sockets[0];
     ws.close(1006, "handshake rejected");
     await failed;
     await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(MockWebSocket.instances.length, 1, "revoked session must not retry");
+    assert.equal(sockets.length, 1, "revoked session must not retry");
     const warnings = notifications.filter((n) => n.type === "server.warning");
     assert.equal(warnings.length, 1);
     assert.equal(warnings[0].warning.code, "SESSION_REVOKED");
@@ -2039,17 +1953,17 @@ test("23. handshake failure probes /auth/session and stops after 401 but retries
     globalThis.fetch = (async () => {
       throw new Error("offline");
     }) as any;
-    MockWebSocket.instances = [];
+    const offline = fakeSockets();
     const retrying = new HarnessRpcClient({
       url: "ws://127.0.0.1:8787/rpc",
-      WebSocketImpl: MockWebSocket as any,
+      WebSocketImpl: offline.Socket,
       reconnectDelayMs: 5,
     });
     const failedAgain = retrying.connect().catch(() => null);
-    MockWebSocket.instances[0].close(1006, "offline");
+    offline.sockets[0].close(1006, "offline");
     await failedAgain;
     await new Promise((resolve) => setTimeout(resolve, 60));
-    assert.ok(MockWebSocket.instances.length >= 2, "network errors must keep retrying");
+    assert.ok(offline.sockets.length >= 2, "network errors must keep retrying");
     retrying.disconnect();
   } finally {
     globalThis.fetch = realFetch;
@@ -2059,10 +1973,10 @@ test("23. handshake failure probes /auth/session and stops after 401 but retries
 test("W16d expired pair/local hashchange keeps exactly one initialized socket", async () => {
   const { watchLoginFragments } = await import("../src/features/auth/pairing.ts");
   for (const hash of ["#p=01234567", "#local=" + "a".repeat(64)]) {
-    const { client, ws } = await connectedClient();
-    const before = MockWebSocket.instances.length;
+    const { client, ws, sockets } = await connectedClient({ log_epoch: "e1" });
+    const before = sockets.length;
     await client.connect();
-    assert.equal(MockWebSocket.instances.length, before);
+    assert.equal(sockets.length, before);
     const location = { hash: "", pathname: "/", search: "" };
     const handlers = new Set<() => void>();
     const target = {
@@ -2094,7 +2008,7 @@ test("W16d expired pair/local hashchange keeps exactly one initialized socket", 
     for (const f of handlers) f();
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(recoveries, 1);
-    assert.equal(MockWebSocket.instances.length, before);
+    assert.equal(sockets.length, before);
     assert.equal(client.isConnected, true);
     assert.equal(ws.readyState, 1);
     watcher.dispose();
@@ -2103,17 +2017,17 @@ test("W16d expired pair/local hashchange keeps exactly one initialized socket", 
 });
 
 test("E disconnect rejects old mutations and a retry gets a fresh Promise", async () => {
-  MockWebSocket.instances = [];
+  const { Socket, sockets } = fakeSockets();
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
-    WebSocketImpl: MockWebSocket as any,
+    WebSocketImpl: Socket,
     autoReconnect: false,
   });
   const open = client.connect();
-  const ws = MockWebSocket.instances.at(-1)!;
+  const ws = sockets.at(-1)!;
   ws.open();
   const init = JSON.parse(ws.sent[0]);
-  ws.receiveJson({
+  ws.receive({
     jsonrpc: "2.0",
     id: init.id,
     result: { protocol: { major: 1, minor: 0 }, device: { id: "d", scopes: ["read", "send"] }, log_epoch: "e" },
@@ -2124,10 +2038,10 @@ test("E disconnect rejects old mutations and a retry gets a fresh Promise", asyn
   client.disconnect();
   await rejected;
   const reconnect = client.connect();
-  const next = MockWebSocket.instances.at(-1)!;
+  const next = sockets.at(-1)!;
   next.open();
   const initialize = JSON.parse(next.sent[0]);
-  next.receiveJson({
+  next.receive({
     jsonrpc: "2.0",
     id: initialize.id,
     result: { protocol: { major: 1, minor: 0 }, device: { id: "d", scopes: ["read", "send"] }, log_epoch: "e" },
@@ -2136,7 +2050,7 @@ test("E disconnect rejects old mutations and a retry gets a fresh Promise", asyn
   const retry = client.mutate("turn.send", { session_id: "s", content: [] });
   assert.notEqual(retry, old);
   const request = JSON.parse(next.sent.at(-1)!);
-  next.receiveJson({ jsonrpc: "2.0", id: request.id, result: { status: "queued" } });
+  next.receive({ jsonrpc: "2.0", id: request.id, result: { status: "queued" } });
   await retry;
   client.disconnect();
 });

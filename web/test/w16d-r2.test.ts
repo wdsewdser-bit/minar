@@ -5,17 +5,8 @@ import { explainError } from "../src/lib/errors.ts";
 import { pairConsume } from "../src/rpc/auth.ts";
 import { reduceState } from "../src/state/reducer.ts";
 import { createInitialState } from "../src/state/selectors.ts";
+import { event } from "./helpers/events.ts";
 
-const event = (n: number, type: string, data: Record<string, unknown>) => ({
-  event_id: "r2-e" + n,
-  stream_id: "s",
-  gseq: String(n),
-  seq: String(n),
-  type,
-  event_version: 1,
-  at_ms: 1000 + n,
-  data,
-});
 test("r2 accepted and finalized user message share one card live and on baseline replay", () => {
   const timeline = [
     event(1, "input.enqueued", { message_id: "u", text: "hello" }),
@@ -108,7 +99,7 @@ test("r2 first user message never derives a title locally; server session.change
     event: event(2, "input.enqueued", { message_id: "u", text: "自动标题来自这里" }),
   });
   assert.equal(s.sessions.s.title, "会话 / Session 1");
-  assert.equal(s.sessions.s.lastActivityAtMs, 1002);
+  assert.equal(s.sessions.s.lastActivityAtMs, 2);
   s = reduceState(s, {
     type: "event.received",
     event: event(3, "session.changed", { patch: { title: "自动标题来自这里", baseline_tier: "low" } }),

@@ -3,22 +3,13 @@ import test from "node:test";
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
 import type { AppState, DurableEvent, LiveBlock } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 import { mountServer } from "../helpers/mountNodes.ts";
 
 const { load } = await mountServer();
 const { createAppStore } = await load("/src/state/store.ts");
 
-const ev = (seq: number, type: string, data: Record<string, unknown> = {}) =>
-  ({
-    event_id: `e${seq}`,
-    stream_id: "s",
-    seq: String(seq),
-    gseq: String(seq),
-    at_ms: seq,
-    type,
-    data,
-    run_id: "r",
-  }) as DurableEvent;
+const ev = (seq: number, type: string, data?: Record<string, unknown>) => event(seq, type, data, { run_id: "r" });
 const live = (rev: string, fields: Partial<LiveBlock> = {}): LiveBlock => ({
   session_id: "s",
   message_id: "m",

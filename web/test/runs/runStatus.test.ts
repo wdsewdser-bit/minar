@@ -9,18 +9,9 @@ import {
 import { explainError } from "../../src/lib/errors.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { backendNotices, createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
+import { event } from "../helpers/events.ts";
 
-const ev = (seq: number, type: string, data: any) => ({
-  event_id: "e" + seq,
-  stream_id: "s",
-  seq: String(seq),
-  gseq: String(seq),
-  event_version: 1,
-  at_ms: seq,
-  type,
-  data,
-  run_id: "r",
-});
+const ev = (seq: number, type: string, data: Record<string, unknown>) => event(seq, type, data, { run_id: "r" });
 for (const late of [false, true])
   test("only the last reply shows the run failure; out of order " + late, () => {
     let s = createInitialState();

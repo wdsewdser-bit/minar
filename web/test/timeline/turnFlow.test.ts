@@ -3,21 +3,12 @@ import test from "node:test";
 import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
 import { windowSwitchDetail } from "../../src/features/timeline/windowSwitch.ts";
 import type { DurableEvent } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 
-const ev = (seq: number, type: string, data: Record<string, unknown>) =>
-  ({
-    event_id: `e${seq}`,
-    stream_id: "s",
-    seq: String(seq),
-    gseq: String(seq),
-    at_ms: seq,
-    type,
-    data,
-  }) as DurableEvent;
 const windowSwitch = (seq: number, epoch_id?: string) =>
-  ev(seq, "context.activated", { reason: "skeletal_handoff", epoch_id, active_message_ids: [] });
+  event(seq, "context.activated", { reason: "skeletal_handoff", epoch_id, active_message_ids: [] });
 const handoff = (seq: number, epoch_id: string, reason: string, input_tokens: number) =>
-  ev(seq, "context.bridge_handoff", { epoch_id, reason, input_tokens });
+  event(seq, "context.bridge_handoff", { epoch_id, reason, input_tokens });
 const cards = (events: DurableEvent[]) =>
   turnFlow(events).flatMap((segment) => (segment.kind === "window" ? [segment.detail] : []));
 

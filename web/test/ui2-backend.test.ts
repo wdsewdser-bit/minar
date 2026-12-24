@@ -2,17 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { reduceState } from "../src/state/reducer.ts";
 import { createInitialState, currentQuotaBuckets } from "../src/state/selectors.ts";
-import type { DurableEvent, UsageResult } from "../src/types.ts";
+import type { UsageResult } from "../src/types.ts";
+import { event } from "./helpers/events.ts";
 
-const event = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
-  event_id: String(seq),
-  gseq: String(seq),
-  seq: String(seq),
-  stream_id: "s",
-  type,
-  at_ms: seq,
-  data,
-});
 test("message thinking provenance, attachments and context are data-layer state", () => {
   let state = createInitialState();
   for (const e of [

@@ -63,7 +63,7 @@ test("restored usage wins over replay, but later settled readings can decrease",
 });
 
 import { quotaWindowLabel } from "../src/features/usage/quota.ts";
-import type { DurableEvent } from "../src/types.ts";
+import { event } from "./helpers/events.ts";
 
 const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
 
@@ -73,8 +73,8 @@ const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
 const { QuotaIndicator } = await load("/src/features/usage/QuotaIndicator.tsx");
 const { QuotaDetails } = await load("/src/features/usage/QuotaDetails.tsx");
 const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
-const ev = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) =>
-  ({ seq: String(seq), gseq: String(seq), type, data, run_id }) as unknown as DurableEvent;
+const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1") =>
+  event(seq, type, data, { run_id });
 
 test("parts and tools interleave by seq; adjacent parts coalesce; one slot per call id", () => {
   const events = [
