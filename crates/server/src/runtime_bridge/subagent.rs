@@ -1,30 +1,23 @@
 //! Subagent dispatch. API and Claude delegations own durable sessions.
+mod anti_slump;
 #[path = "subagent_api.rs"]
 pub(super) mod api;
 mod child_guard;
 mod partial;
 mod prompt;
+mod settle;
+mod wait;
 use super::*;
+pub(super) use anti_slump::SlumpContext;
 use child_guard::{ChildGuard, LiveChild};
 use harness_store::{meta, team::TeamKind};
-use harness_types::features::{tool_surface_for_features, AntiSlumpMode};
+use harness_types::features::tool_surface_for_features;
 use harness_types::TokenUsage;
 use partial::SubagentPartialState;
 use prompt::{build_fork_user_prompt, post_seal_ledger_notes};
+use settle::Terminal;
 
-#[derive(Clone)]
-pub(super) struct SlumpContext {
-    pub user_input: String,
-    pub tier: Tier,
-    pub failures: Vec<(String, String)>,
-    pub consulted: bool,
-}
-
-impl Default for SlumpContext {
-    fn default() -> Self {
-        Self { user_input: String::new(), tier: Tier::Low, failures: Vec::new(), consulted: false }
-    }
-}
+const CHILD_TIMED_OUT: &str = "未完成：子代理超时 / deadline exceeded";
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SubagentRunMeta {
@@ -127,6 +120,11 @@ fn subagent_error(error: impl ToString) -> ToolExecResult {
     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error.to_string()) }
 }
 
+/// The result of a delegation that did not work, for the model that asked for it.
+fn delegation_failed(reason: impl std::fmt::Display) -> String {
+    format!("子代理失败，主会话保持原模型继续；原因：{reason}")
+}
+
 fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -162,35 +160,6 @@ async fn subagent_timeout(
     } else {
         activity.wait_idle_timeout(timeout).await;
     }
-}
-
-// Byte budget leaves room for the tool framing, including for multi-byte reports.
-fn parent_report(store: &Store, parent: &str, text: &str) -> (String, Option<String>, bool) {
-    if text.len() <= 12_000 {
-        return (text.to_owned(), None, false);
-    }
-    let head = text.floor_char_boundary(6_000);
-    let tail = text.ceil_char_boundary(text.len() - 4_000);
-    let handle = store
-        .put_blob(text.as_bytes(), "text/plain; charset=utf-8")
-        .and_then(|blob| {
-            store.issue_evidence_handle(
-                parent,
-                &blob.blake3,
-                harness_store::EvidenceHandleMeta {
-                    captured_bytes: text.len(),
-                    source_tool: harness_store::SUBAGENT_REPORT_SOURCE.to_owned(),
-                    ..Default::default()
-                },
-            )
-        })
-        .map_err(|error| eprintln!("could not archive full subagent report: {error}"))
-        .ok();
-    let hint = handle.as_ref().map_or_else(
-        || "The full report could not be archived; see the child session.".to_owned(),
-        |handle| format!(r#"Read omitted bytes {head}..{tail} via h.evidence_slice({{handle: "{handle}", offset: {head}, limit: 6000}}) in run_code; continue from next_offset."#),
-    );
-    (format!("{}\n[output_truncated: true; {hint}]\n{}", &text[..head], &text[tail..]), handle, true)
 }
 
 pub(super) fn task_summary(task: &str) -> String {
@@ -256,25 +225,6 @@ impl BackgroundDispatch {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Terminal {
-    call_id: CallId,
-    resolved_tier: Tier,
-    resolved_provider: Option<String>,
-    resolved_model: Option<String>,
-    readonly: bool,
-    automatic: bool,
-    trigger: String,
-    trigger_reason: Option<String>,
-    actual_context: String,
-    context_fallback_reason: Option<String>,
-    child_name: String,
-    task_summary: String,
-    usage_request_key: String,
-    dispatched_child: Option<String>,
-    done_when: Option<String>,
-}
-
 fn parse_optional_tier(input: &Value) -> std::result::Result<Tier, String> {
     if let Some(val) = input.get("tier").filter(|v| !v.is_null()) {
         return serde_json::from_value(val.clone())
@@ -318,207 +268,6 @@ fn parse_optional_resume(input: &Value) -> std::result::Result<Option<String>, S
 }
 
 impl SessionToolRunner {
-    pub(super) fn execute_observed(
-        &self,
-        call_id: CallId,
-        name: String,
-        input: Value,
-        cancel: CancellationToken,
-    ) -> BoxFuture<ToolExecResult> {
-        let runner = self.clone();
-        Box::pin(async move {
-            // The input can hold a whole file: keep only what a diagnosis quotes, and only if one can follow.
-            let arguments = if runner.diagnoses_failures() { bounded(&input.to_string(), 2000) } else { String::new() };
-            let mut result = runner.execute_once(call_id.clone(), name.clone(), input, cancel.clone()).await;
-            if !result.images.is_empty() {
-                let (owner, call, tool) = (runner.clone(), call_id.clone(), name.clone());
-                result = off_worker(move || {
-                    tool_images::retain(&owner, &call, &tool, &mut result);
-                    result
-                })
-                .await;
-            }
-            if name == "subagent" || result.is_behavior_soft_reject() {
-                return result;
-            }
-            if !runner.diagnoses_failures() {
-                runner.slump_context.lock().expect("slump context").failures.clear();
-                return result;
-            }
-            let automatic = {
-                let mut context = runner.slump_context.lock().expect("slump context");
-                if context.tier != Tier::Low {
-                    context.failures.clear();
-                    return result;
-                }
-                if context.consulted {
-                    return result;
-                }
-                let outcomes = if !result.slump_outcomes.is_empty() {
-                    result.slump_outcomes.clone()
-                } else if let Some(signal) = &result.slump_signal {
-                    vec![Some(signal.clone())]
-                } else if !result.is_error
-                    && (harness_runtime::SlumpGuard::is_tracked_tool(&name)
-                        || result.tracked_op_succeeded
-                        || result.applied_file_changes > 0)
-                {
-                    vec![None]
-                } else {
-                    Vec::new()
-                };
-                for outcome in outcomes {
-                    if let Some(signal) = outcome {
-                        let label = signal.label().to_owned();
-                        let detail = format!(
-                            "Tool: {name}\nArguments: {arguments}\nFailure: {label}\nOutput excerpt:\n{}",
-                            bounded(&result.output, 2500)
-                        );
-                        context.failures.push((label, detail));
-                    } else {
-                        context.failures.clear();
-                    }
-                }
-                if context.failures.len() < 2 {
-                    None
-                } else {
-                    context.consulted = true;
-                    let start = context.failures.len().saturating_sub(2);
-                    let recent: Vec<(String, String)> = context.failures.drain(..).skip(start).collect();
-                    Some((context.user_input.clone(), recent))
-                }
-            };
-            if let Some((request, recent)) = automatic {
-                let labels: Vec<String> = recent.iter().map(|(l, _)| l.clone()).collect();
-                let failures: Vec<String> = recent.into_iter().map(|(_, d)| d).collect();
-                let trigger_reason = format!("连续 {} 次工具失败：{}", labels.len(), labels.join(" → "));
-                // 失败命令里点名的文件也要给到子代理：只靠 file_workset 时，纯 bash 失败的回合常常一个锚点都没有，
-                // 子代理只能复述两个失败标记，主模型就会抱怨"不存在可采纳的结论"。
-                // Files named by the failed commands are added too: a bash-only failure turn often has an
-                // empty file_workset, and a brief without anchors yields a conclusion made of failure labels.
-                let (owner, failed) = (runner.clone(), failures.clone());
-                let (files, referenced) =
-                    off_worker(move || (owner.workset_anchors(), owner.failure_file_anchors(&failed))).await;
-                let brief = format!(
-                    "Original user request:\n{}\nConsecutive failed tool operations (recorded by Harness):\n{}\nRelevant workset files and anchors:\n{}{}\n前面失败的做法不要重试。Do not repeat the failed operations above. Diagnose the blockage and return a concrete safe next step. This is an advisory consultation; do not perform writes or execute commands.",
-                    bounded(&request, 6000),
-                    failures.join("\n\n"),
-                    files,
-                    referenced
-                );
-                let child = runner
-                    .execute_subagent(
-                        CallId::new(format!("{}-anti-slump", call_id.as_str())),
-                        json!({
-                            "brief": brief,
-                            "trigger_reason": trigger_reason,
-                            "tier": "med",
-                            "allow_write": false,
-                            "automatic": true
-                        }),
-                        cancel,
-                    )
-                    .await;
-                let note = if child.is_error {
-                    format!(
-                        "Harness 运行时状态通告（非工具输出；主会话保持原模型不变）。\n\
-                        连续两次工具执行失败后，Harness 运行时尝试派发只读诊断子代理，但未能完成：{}\n\
-                        请勿重复此前失败的命令，改用其他方式排查。",
-                        child.output
-                    )
-                } else {
-                    format!(
-                        "Harness 运行时诊断通告（非工具输出；主会话保持原模型不变）。\n\
-                        连续两次工具执行失败后，Harness 运行时已自动派发只读诊断子代理完成排查。以下是子代理给出的安全下一步建议，请直接采纳并据此调整操作（勿重复已失败的命令）：\n\n{}",
-                        child.output
-                    )
-                };
-                result.harness_notes.push(("harness_runtime".to_owned(), note));
-                result.applied_file_changes += child.applied_file_changes;
-            }
-            result
-        })
-    }
-
-    /// Whether repeated tool failures of this session start a read-only child that looks for the cause.
-    fn diagnoses_failures(&self) -> bool {
-        let features = self.features.lock().expect("features");
-        features.enable_anti_slump && features.anti_slump_mode == AntiSlumpMode::Subagent
-    }
-
-    /// The files this session worked on last, each with its first lines. Reads files: not on an async worker.
-    fn workset_anchors(&self) -> String {
-        let entries = self.store.read_with(|c| {
-            let mut q = c.prepare(
-                "SELECT path_display, rev_short FROM file_workset WHERE session_id = ?1 ORDER BY is_pinned DESC, is_hot DESC, last_touched_seq DESC LIMIT 8",
-            )?;
-            let rows = q.query_map([&self.session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-        });
-        let sections: Vec<String> = entries
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(path, rev)| {
-                let first_lines =
-                    harness_tools::files::ReadOptions { start: Some(1), end: Some(24), ..Default::default() };
-                let excerpt = harness_tools::files::read_file(&self.workspace_root, &path, first_lines)
-                    .map(|r| bounded(&r.content, 1600))
-                    .unwrap_or_default();
-                format!("{path} rev={rev}\n{excerpt}")
-            })
-            .collect();
-        if sections.is_empty() {
-            "No recorded workset files.".to_owned()
-        } else {
-            sections.join("\n")
-        }
-    }
-
-    /// 从失败调用的参数里挑出源码文件名，附上有界摘录作为子代理锚点。
-    /// Pick source files named in the failed calls and attach bounded excerpts as subagent anchors.
-    fn failure_file_anchors(&self, failures: &[String]) -> String {
-        const SOURCE_EXTENSIONS: [&str; 12] =
-            ["rs", "ts", "tsx", "js", "mjs", "cjs", "py", "json", "toml", "md", "txt", "sh"];
-        let mut seen = BTreeSet::new();
-        let mut sections = Vec::new();
-        for detail in failures {
-            let Some(arguments) = detail.lines().find_map(|line| line.strip_prefix("Arguments: ")) else {
-                continue;
-            };
-            for token in
-                arguments.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | '-')))
-            {
-                if sections.len() >= 4 {
-                    break;
-                }
-                let token = token.trim();
-                if token.chars().count() < 3 || token.chars().count() > 200 || token.contains("..") {
-                    continue;
-                }
-                let Some(extension) = token.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())
-                else {
-                    continue;
-                };
-                if !SOURCE_EXTENSIONS.contains(&extension.as_str()) || !seen.insert(token.to_ascii_lowercase()) {
-                    continue;
-                }
-                let Ok(read) = harness_tools::files::read_file(
-                    &self.workspace_root,
-                    token,
-                    harness_tools::files::ReadOptions { start: Some(1), end: Some(40), ..Default::default() },
-                ) else {
-                    continue;
-                };
-                sections.push(format!("{token} rev={}\n{}", read.rev_short, bounded(&read.content, 1600)));
-            }
-        }
-        if sections.is_empty() {
-            String::new()
-        } else {
-            format!("\nFiles referenced by the failed operations:\n{}", sections.join("\n"))
-        }
-    }
-
     /// 完成条件随任务正文过窗；续派沿用上次条件，并说明上次是被中断的 / Completion criteria travel with the brief; resumes inherit them and note an interruption.
     fn with_rollover_context(&self, brief: String, resumed: Option<&str>, done_when: Option<&str>) -> String {
         let stored = |key: &str| {
@@ -600,176 +349,12 @@ impl SessionToolRunner {
         }
     }
 
-    pub(super) fn child_wait_runner(&self, enabled: bool) -> Option<Self> {
-        (enabled && (!self.is_subagent || self.api_child.as_ref().is_some_and(|child| child.team_lead)))
-            .then(|| self.clone())
-    }
-
     fn makefun_receipt(&self, context: &str) -> String {
         self.child_override.as_ref().map(|ov| {
             let t = &ov.target;
             let label = ov.label.as_deref().unwrap_or("自动化");
             format!("\n{label} 使用固定路线，忽略 model/thinking/tier/preset 参数。实际模型 {}/{}，thinking={}，context={context}{}。",t.provider_id,t.model_id,thinking_to_str(t.default_thinking), if context=="fresh" {"（未沿用 fork 上下文）"} else {""})
         }).unwrap_or_default()
-    }
-
-    pub(super) async fn child_results(
-        &self,
-        input: &Value,
-        cancel: &CancellationToken,
-        keeper: Option<(&keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>,
-    ) -> std::result::Result<(Value, usize), String> {
-        let waiting = input["action"] == "wait";
-        let names: Vec<String> = match input.get("names").filter(|_| waiting) {
-            None => Vec::new(),
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|_| "INVALID_ARGUMENT: names must be an array of child names")?,
-        };
-        let any = match input.get("mode").filter(|_| waiting) {
-            None => true,
-            Some(v) if v == "any" => true,
-            Some(v) if v == "all" => false,
-            _ => return Err("INVALID_ARGUMENT: mode must be any or all".into()),
-        };
-        const MAX_WAIT_TIMEOUT_MS: u64 = 3_600_000;
-        let timeout = match input.get("timeout_ms") {
-            None => 30_000,
-            Some(v) => v
-                .as_u64()
-                .ok_or("INVALID_ARGUMENT: timeout_ms must be a non-negative integer")?
-                .min(MAX_WAIT_TIMEOUT_MS),
-        };
-        let start = tokio::time::Instant::now();
-        let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
-        let (mut selected, timeout) = keeper
-            .and_then(|(k, _)| k.child_selection())
-            .map(|(sel, ms)| (sel, ms.min(MAX_WAIT_TIMEOUT_MS)))
-            .unwrap_or_else(|| (Vec::new(), timeout));
-        let mut drift_backoff_ms = 20u64;
-        loop {
-            if cancel.is_cancelled() {
-                return Err("CANCELLED".into());
-            }
-            let (store, runs, parent) = (self.store.clone(), registry.clone(), self.session_id.clone());
-            let mut children = off_worker(move || sessions::list_subagents(&store, runs.as_deref(), &parent, None))
-                .await
-                .map_err(|e| e.to_string())?;
-            if waiting {
-                // Freeze the default set so old, already delivered reports cannot satisfy a new wait-any.
-                if selected.is_empty() {
-                    for name in &names {
-                        let child = children
-                            .iter()
-                            .find(|c| {
-                                c["child_id"] == *name
-                                    || c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))
-                            })
-                            .ok_or_else(|| format!("INVALID_ARGUMENT: unknown child {name}"))?;
-                        if child["status"] == "running" || child["result_pending"] == true {
-                            selected.push(child["child_id"].clone());
-                        }
-                    }
-                    if names.is_empty() {
-                        selected.extend(
-                            children
-                                .iter()
-                                .filter(|c| c["status"] == "running" || c["result_pending"] == true)
-                                .map(|c| c["child_id"].clone()),
-                        );
-                    }
-                }
-                children.retain(|c| selected.contains(&c["child_id"]));
-            }
-            let running = children.iter().filter(|c| c["status"] == "running").count();
-            let ready = running == 0 || (any && running < children.len());
-            let remaining = Duration::from_millis(timeout).saturating_sub(start.elapsed());
-            if waiting && !ready && !remaining.is_zero() {
-                // The completion is persisted before the live slot is removed. If the
-                // child finished during the snapshot (or DB has a stale running row not in
-                // memory), wait with bounded backoff instead of spinning 100% CPU on SQLite.
-                let done = registry
-                    .as_ref()
-                    .map(|registry| {
-                        let live = registry.subagent_runs.lock().expect("subagent runs");
-                        children
-                            .iter()
-                            .filter(|c| c["status"] == "running")
-                            .filter_map(|c| live.get(c["child_id"].as_str()?).map(|run| run.done.clone()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                if done.len() != running {
-                    let poll_delay = remaining.min(Duration::from_millis(drift_backoff_ms));
-                    drift_backoff_ms = (drift_backoff_ms.saturating_mul(2)).min(500);
-                    if done.is_empty() {
-                        tokio::select! {
-                            _ = cancel.cancelled() => (),
-                            _ = tokio::time::sleep(poll_delay) => (),
-                        }
-                    } else {
-                        tokio::select! {
-                            _ = cancel.cancelled() => (),
-                            _ = tokio::time::sleep(poll_delay) => (),
-                            _ = futures_util::future::select_all(done.into_iter().map(CancellationToken::cancelled_owned).map(Box::pin)) => (),
-                        }
-                    }
-                    continue;
-                }
-                drift_backoff_ms = 20;
-                let wait = async {
-                    tokio::select! {
-                        _ = cancel.cancelled() => (),
-                        _ = tokio::time::sleep(remaining) => (),
-                        _ = futures_util::future::select_all(done.into_iter().map(CancellationToken::cancelled_owned).map(Box::pin)) => (),
-                    }
-                };
-                if let Some((k, host)) = keeper {
-                    k.wait_children(host, &selected, remaining, wait).await?;
-                } else {
-                    wait.await;
-                }
-                continue;
-            }
-            let mut receipts = Vec::new();
-            let mut items = Vec::new();
-            for child in children {
-                let mut item = json!({"name":child["name"], "child_id":child["child_id"], "status":child["status"],
-                    "task_summary":child["task_summary"], "last_activity_at_ms":child["last_activity_at_ms"],
-                    "failure_reason":child["failure_reason"], "resumable":child["resumable"]});
-                if (waiting || child["result_pending"] == true)
-                    && child["status"] != "running"
-                    && !child["report"].is_null()
-                {
-                    item["report"] = child["report"].clone();
-                    if let Some(id) = child["receipt_id"].as_str() {
-                        receipts.push((id.to_owned(), child["changes"].as_u64().unwrap_or(0) as usize));
-                    }
-                }
-                items.push(item);
-            }
-            let mut result = json!({"items":items});
-            if waiting {
-                result["timed_out"] = json!(!ready);
-            }
-            let changes = if receipts.is_empty() {
-                0
-            } else {
-                let store = self.store.clone();
-                let delivered = off_worker(move || {
-                    store.write_with(move |tx, _| {
-                        let mut changes = 0;
-                        for (id, count) in receipts {
-                            if harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms())? {
-                                changes += count;
-                            }
-                        }
-                        Ok(changes)
-                    })
-                });
-                delivered.await.map_err(|e| e.to_string())?
-            };
-            return Ok((result, changes));
-        }
     }
 
     pub(super) async fn dispatch_subagent(
@@ -845,65 +430,6 @@ impl SessionToolRunner {
             }
         });
         receive.await.unwrap_or_else(|_| subagent_error("后台子代理派发中断"))
-    }
-
-    pub(super) fn hot_child_wait_ref(&self, call: &CallId) -> Option<Value> {
-        // Only explicitly supervised foreground calls can outlive their HTTP waiter.
-        if !self.hot_child_replies.lock().unwrap().contains_key(call.as_str()) {
-            return None;
-        }
-        let registry = self.subagent_registry.as_ref()?.upgrade()?;
-        registry
-            .hot_foreground_id(&self.session_id, call)
-            .map(|child| json!({"kind":"child","call_id":call,"child_id":child}))
-    }
-
-    pub(super) fn restore_hot_child_wait(&self, call: &CallId, wait: &Value) -> std::result::Result<(), String> {
-        if wait["kind"] != "child"
-            || wait["call_id"] != call.as_str()
-            || !self.hot_child_replies.lock().unwrap().contains_key(call.as_str())
-        {
-            return Err("no original child wait for this callback".into());
-        }
-        Ok(())
-    }
-
-    async fn foreground_child_wait(&self, call: CallId, input: Value, cancel: CancellationToken) -> ToolExecResult {
-        let (tx, mut rx, fresh) = {
-            let mut replies = self.hot_child_replies.lock().unwrap();
-            match replies.entry(call.to_string()) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let (tx, rx) = tokio::sync::watch::channel(None);
-                    e.insert(tx.clone());
-                    (tx, rx, true)
-                }
-                std::collections::hash_map::Entry::Occupied(e) => (e.get().clone(), e.get().subscribe(), false),
-            }
-        };
-        if fresh {
-            let parent = self.clone();
-            let id = call.clone();
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                let result = parent.execute_subagent(id, input, cancel).await;
-                tx.send_replace(Some(result));
-            });
-        }
-        let completed = async { rx.wait_for(Option::is_some).await.ok().and_then(|v| v.clone()) };
-        tokio::pin!(completed);
-        let result = tokio::select! {
-            result=&mut completed=>result,
-            _=cancel.cancelled()=>{
-                if let Some(reg)=self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade) {
-                    if let Some(id)=reg.hot_foreground_id(&self.session_id,&call) {
-                        if let Some(run)=reg.subagent_runs.lock().unwrap().get(&id) {run.cancel.cancel();}
-                    }
-                }
-                completed.await
-            }
-        };
-        self.hot_child_replies.lock().unwrap().remove(call.as_str());
-        result.unwrap_or_else(|| subagent_error("child result was not available; dispatch was not repeated"))
     }
 
     pub(super) async fn execute_subagent(
@@ -1847,7 +1373,7 @@ impl SessionToolRunner {
                                             has_partial = true;
                                             Ok(text)
                                         }
-                                        None if timed_out => Err("未完成：子代理超时 / deadline exceeded".into()),
+                                        None if timed_out => Err(CHILD_TIMED_OUT.into()),
                                         None => Err("子代理已取消 / cancelled".into()),
                                     }
                                 };
@@ -1918,7 +1444,7 @@ impl SessionToolRunner {
                                             "scope": "subagent",
                                             "session_id": child_id,
                                             "run_id": child_run_id,
-                                            "message_key": "未完成：子代理超时 / deadline exceeded",
+                                            "message_key": CHILD_TIMED_OUT,
                                             "retryable": false,
                                             "terminal": true,
                                         }),
@@ -1986,261 +1512,6 @@ impl SessionToolRunner {
         };
         let bg_job = background.as_ref().filter(|bg| bg.admission.is_none()).and_then(|bg| bg.job.as_ref());
         self.finish_delegation(terminal, report, live_guard, bg_job, started.elapsed().as_millis() as u64).await
-    }
-
-    async fn finish_delegation(
-        &self,
-        terminal: Terminal,
-        report: api::Report,
-        live_guard: Option<ChildGuard>,
-        bg_job: Option<&subagent_background::Job>,
-        duration_ms: u64,
-    ) -> (ToolExecResult, SubagentRunMeta) {
-        let Terminal {
-            call_id,
-            resolved_tier,
-            resolved_provider,
-            resolved_model,
-            readonly,
-            automatic,
-            trigger,
-            trigger_reason,
-            actual_context,
-            context_fallback_reason,
-            child_name,
-            task_summary,
-            usage_request_key,
-            dispatched_child,
-            done_when,
-        } = terminal;
-        let api::Report {
-            output: result,
-            changes: total_changes,
-            usage: usage_out,
-            usage_is_partial,
-            actual_model,
-            timed_out,
-            cancelled: was_cancelled,
-            raw_error: api_error,
-            partial: has_partial,
-            child_session: has_child_session,
-            resume_fallback_reason,
-        } = report;
-        let (output, is_error, error_reason) = match result {
-            Ok(text) => (text, false, None),
-            Err(reason) => (format!("子代理失败，主会话保持原模型继续；原因：{reason}"), true, Some(reason)),
-        };
-        let explicitly_cancelled = was_cancelled && !timed_out;
-        let paused = !explicitly_cancelled
-            && !timed_out
-            && api_error
-                .as_deref()
-                .is_some_and(|reason| reason.contains(harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX));
-        if let Some(child) = dispatched_child.clone() {
-            let runner = self.clone();
-            off_worker(move || runner.remember_rollover_context(&child, paused, done_when.as_deref())).await;
-        }
-        let quota_checkpoint = !explicitly_cancelled
-            && !timed_out
-            && !is_error
-            && api_error.is_none()
-            && bg_job.is_some_and(|job| quota_automation::team::checkpointed(&self.store, &job.child).unwrap_or(false));
-        let status = if explicitly_cancelled {
-            "interrupted"
-        } else if paused || quota_checkpoint {
-            "paused"
-        } else if timed_out || is_error || api_error.is_some() {
-            "failed"
-        } else {
-            "succeeded"
-        };
-        let error_reason = error_reason
-            .or(api_error)
-            .or_else(|| quota_checkpoint.then(|| "额度暂停：已保留未完成事项，重置后由负责人续做。".into()))
-            .or_else(|| timed_out.then(|| "未完成：子代理超时 / deadline exceeded".into()));
-        let failure_reason = (status != "succeeded").then(|| {
-            subagent_background::failure_reason(
-                error_reason.as_deref().unwrap_or("子代理未完成"),
-                actual_model.as_deref().or(resolved_model.as_deref()),
-                timed_out,
-                explicitly_cancelled,
-            )
-        });
-
-        let summary = (!is_error).then(|| bounded(&output, 2000));
-        let (parent_output, report_handle, out_truncated) = parent_report(&self.store, &self.session_id, &output);
-        let finished_at = auth::now_ms();
-        let terminal_event = json!({
-                "call_id": call_id,
-                "tier": resolved_tier,
-                "provider": resolved_provider,
-                "model": resolved_model,
-                "readonly": readonly,
-                "automatic": automatic,
-                "trigger": trigger,
-                "trigger_reason": trigger_reason,
-                "context": actual_context,
-                "context_fallback_reason": context_fallback_reason,
-                "duration_ms": duration_ms,
-                "summary": summary,
-                "output_truncated": out_truncated,
-                "report_handle": report_handle,
-                "error": error_reason,
-                "failure_reason": failure_reason,
-                "status": status,
-                "subagent_name": (!child_name.is_empty()).then_some(child_name.as_str()),
-                "task_summary": task_summary,
-                "usage": usage_out,
-                "usage_partial": usage_is_partial,
-                "actual_model": actual_model,
-                "usage_request_key": usage_request_key,
-                "child_id": dispatched_child,
-                "child_session": has_child_session,
-                "timed_out": timed_out,
-                "partial": has_partial,
-        });
-
-        if bg_job.is_none() {
-            let mut event = terminal_event.clone();
-            event["output"] = json!(parent_output);
-            if explicitly_cancelled {
-                event["state"] = json!("cancelled");
-            }
-            append_observed_event(
-                &self.dispatcher,
-                &self.session_id,
-                // Synchronous partial output remains a completed tool result; status still describes the child.
-                if is_error || explicitly_cancelled { "subagent.failed" } else { "subagent.completed" },
-                None,
-                event,
-                None,
-                finished_at,
-            );
-        }
-        let terminal_tool = json!({
-            "call_id": call_id,
-            "name": "subagent",
-            "state": if explicitly_cancelled { "cancelled" } else if is_error || (bg_job.is_some() && matches!(status, "failed" | "paused")) { "failed" } else { "completed" },
-            "background": bg_job.is_some(),
-            "effect_class": if readonly { "read" } else { "exec" },
-            "tier": resolved_tier,
-            "provider": resolved_provider,
-            "model": resolved_model,
-            "readonly": readonly,
-            "automatic": automatic,
-            "trigger": trigger,
-            "trigger_reason": trigger_reason,
-            "duration_ms": duration_ms,
-            "summary": summary,
-            "output": parent_output,
-            "output_truncated": out_truncated,
-            "report_handle": report_handle,
-            "error": error_reason,
-            "failure_reason": failure_reason,
-            "status": status,
-            "subagent_name": (!child_name.is_empty()).then_some(child_name.as_str()),
-            "task_summary": task_summary,
-            "usage": usage_out,
-            "usage_partial": usage_is_partial,
-            "actual_model": actual_model,
-            "usage_request_key": usage_request_key,
-            "child_id": dispatched_child,
-            "child_session": has_child_session,
-            "timed_out": timed_out,
-            "partial": has_partial,
-        });
-        let mut returned_output = parent_output.clone();
-        if let Some(ref cid) = dispatched_child {
-            if let Some(ref fb) = resume_fallback_reason {
-                returned_output.push_str(&format!("\n[subagent_resume_fallback: {fb}]"));
-            }
-            if !child_name.is_empty() {
-                returned_output.push_str(&format!(
-                    "\n\n[subagent_dispatch: {}]",
-                    dispatch_identity(&child_name, cid, &task_summary)
-                ));
-            }
-            returned_output.push_str(&self.makefun_receipt(&actual_context));
-            returned_output.push_str(&format!("\n\n[subagent_id: {cid}]"));
-        }
-        let exec = ToolExecResult {
-            images: Vec::new(),
-            output: returned_output,
-            is_error,
-            applied_file_changes: total_changes,
-            squash_requested: false,
-            tracked_op_succeeded: false,
-            preflight_status: None,
-            slump_signal: None,
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
-        };
-        let stopped_lead = bg_job.filter(|job| {
-            explicitly_cancelled
-                && self.store.read_with(|db| harness_store::team::kind_for_card(db, &job.child)).ok().flatten()
-                    == Some(TeamKind::Lead)
-        });
-        if let (Some(job), Some(guard)) = (stopped_lead, &live_guard) {
-            guard.child.registry.stop_residents(&self.store, &job.id).await;
-        }
-        let wake = bg_job.is_some_and(|job| {
-            // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
-            let job_state = if explicitly_cancelled { "cancelled" } else { status };
-            let exact = (job_state == "succeeded")
-                .then(|| team_receipts::current_exact_ticket(&self.store, &self.workspace_root, &job.child, &job.id))
-                .flatten();
-            subagent_background::finish(
-                job,
-                &self.dispatcher,
-                job_state,
-                terminal_event,
-                &parent_output,
-                total_changes,
-                finished_at,
-                exact,
-            )
-            .unwrap_or_else(|error| {
-                eprintln!("background subagent {} could not persist completion: {error}", job.child);
-                false
-            })
-        });
-        if wake && live_guard.as_ref().is_some_and(|guard| guard.child.resident) {
-            self.resident_board_changed();
-        }
-        if bg_job.is_none() || wake {
-            append_observed_event(
-                &self.dispatcher,
-                &self.session_id,
-                "tool.state",
-                None,
-                terminal_tool,
-                None,
-                finished_at,
-            );
-        }
-        if let Some(mut guard) = live_guard {
-            let child = &mut guard.child;
-            if let Err(error) = quota_automation::team::settle(&self.store, &child.id, status) {
-                eprintln!("team quota settlement for {}: {error}", child.id);
-            }
-            child.keep_cache |= wake && status == "succeeded";
-            let registry = child.registry.clone();
-            guard.close().await;
-            if wake {
-                registry.agy_mcp().wake_jobs(&self.session_id);
-            }
-        }
-        (
-            exec,
-            SubagentRunMeta {
-                request_key: usage_request_key,
-                duration_ms,
-                usage: usage_out,
-                timed_out,
-                partial: has_partial,
-            },
-        )
     }
 
     async fn subagent_work(

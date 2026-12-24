@@ -857,7 +857,7 @@ impl SessionToolRunner {
                 result = &mut reply => result,
                 timeout = interrupt => {
                     timed_out=timeout;
-                    stopped=Some(if timeout {"未完成：子代理超时 / deadline exceeded"} else {"子代理已取消 / cancelled"});
+                    stopped=Some(if timeout {CHILD_TIMED_OUT} else {"子代理已取消 / cancelled"});
                     let _ = handle.cancel_active_turn().await;
                     reply.await
                 }
