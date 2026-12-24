@@ -4,7 +4,7 @@ import { SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
 import type { createQuotaDraft } from "../drafts/createQuotaDraft.ts";
 
-export function QuotaAutomationSettings(props: { state: ReturnType<typeof createQuotaDraft>; saving: boolean }) {
+export function QuotaAutomationCard(props: { state: ReturnType<typeof createQuotaDraft>; saving: boolean }) {
   const s = props.state;
   const { draft: config, busy, error } = s;
   const disabled = () => props.saving || busy() || !s.canSave();

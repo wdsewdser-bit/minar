@@ -1,7 +1,7 @@
 import { For, Show } from "solid-js";
 import { formatTime } from "../../lib/format/time.ts";
 import { connectionLabel } from "../../lib/labels.ts";
-import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../types.ts";
+import type { CacheKeepaliveStatus, CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../types.ts";
 import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepalive.ts";
 import { formatQuotaPool, type PromptCacheState, quotaWindowLabel } from "./usage.ts";
 
@@ -9,7 +9,7 @@ export interface QuotaProps {
   order: string[];
   buckets: Record<string, QuotaBucketStatus>;
   cacheState: PromptCacheState;
-  cacheKeepalive?: import("../../types.ts").CacheKeepaliveStatus | null;
+  cacheKeepalive?: CacheKeepaliveStatus | null;
   cacheEvents?: readonly DurableEvent[];
   connection: string;
   deviceId?: string;

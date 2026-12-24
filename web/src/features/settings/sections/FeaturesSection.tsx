@@ -5,7 +5,7 @@ import { NumberRow, SettingsCard, SettingsRow } from "../../../components/Settin
 import { Toggle } from "../../../components/Toggle.tsx";
 import { validateHandoffThresholds } from "../../../state/features.ts";
 import type { HarnessFeatures } from "../../../types.ts";
-import { CacheKeepaliveSettings } from "../cards/CacheKeepaliveCard.tsx";
+import { CacheKeepaliveCard } from "../cards/CacheKeepaliveCard.tsx";
 import type { FeatureDraft } from "../drafts/createFeatureDraft.ts";
 import type { KeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
 import type { SessionOverrideDraft } from "../drafts/createSessionOverrideDraft.ts";
@@ -366,7 +366,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
       </FeatureCard>
       <Show when={showsKeepalive()}>
         <section class="sv2-card sv2-card-embed">
-          <CacheKeepaliveSettings state={props.keepalive} saving={props.saving} />
+          <CacheKeepaliveCard state={props.keepalive} saving={props.saving} />
         </section>
       </Show>
       <FeatureCard category="experimental" query={props.query}>

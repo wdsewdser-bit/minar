@@ -17,13 +17,12 @@ import {
   triggerTag,
 } from "./subagents.ts";
 
-/** 返回列表时要恢复的位置 / Where to land when coming back to the list. */
+/** Where to land when coming back to the list. */
 export interface ListMemory {
   sessionId: string;
   scrollTop: number;
-  /** 刚看过的子代理：恢复焦点 / The child just viewed, refocused on return. */
+  /** The child just viewed gets the focus again. */
   childId?: string;
-  /** 从时间线进的详情转到列表时，把那一行滚到中间 / Scroll that row into view when there was no saved position. */
 }
 
 export function SubagentListStatus(props: {

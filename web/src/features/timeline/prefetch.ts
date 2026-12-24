@@ -1,4 +1,4 @@
-import type { Rec } from "./toolCalls.ts";
+import type { ToolData } from "./toolCalls.ts";
 import { toolStateLabel } from "./toolText.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
@@ -54,12 +54,13 @@ export const PATH_LABELS: Record<string, string> = {
 
 const COST_SKIP_CODES = new Set(["main_not_dearer", "non_positive_net", "unknown_price"]);
 
-const stagesFor = (tool: Rec) => ((tool.final as Rec | undefined)?.stages ?? tool.stages) as Rec | undefined;
+const stagesFor = (tool: ToolData) =>
+  ((tool.final as ToolData | undefined)?.stages ?? tool.stages) as ToolData | undefined;
 
-const phaseMap = (tool: Rec) => (tool.phases as Record<string, Rec> | undefined) ?? {};
+const phaseMap = (tool: ToolData) => (tool.phases as Record<string, ToolData> | undefined) ?? {};
 
 // Old events put a cost skip on the local phase. Treat it as an agent skip on replay.
-function legacyCostSkip(tool: Rec): Rec | undefined {
+function legacyCostSkip(tool: ToolData): ToolData | undefined {
   const local = phaseMap(tool).local;
   return local?.state === "skipped" && COST_SKIP_CODES.has(String(local.reason_code ?? local.reason))
     ? local
@@ -68,7 +69,7 @@ function legacyCostSkip(tool: Rec): Rec | undefined {
 
 const hitLabel = (count: number) => (count === 0 ? "未命中" : `命中 ${count} 段`);
 
-export function prefetchStages(tool: Rec): { label: string; text: string }[] {
+export function prefetchStages(tool: ToolData): { label: string; text: string }[] {
   const stages = stagesFor(tool),
     phases = phaseMap(tool),
     legacy = legacyCostSkip(tool);
@@ -109,8 +110,8 @@ export function prefetchStages(tool: Rec): { label: string; text: string }[] {
 }
 
 /** 预取一行摘要：权威终态优先，阶段只在运行中显示 / Authoritative outcome wins; phases only while running. */
-export function prefetchSummary(tool: Rec): string {
-  const final = tool.final as Rec | undefined;
+export function prefetchSummary(tool: ToolData): string {
+  const final = tool.final as ToolData | undefined;
   const ms =
     typeof tool.decision_api_ms === "number" && tool.decision_api_ms > 0 ? ` · 决策 ${tool.decision_api_ms}ms` : "";
   if (final) {

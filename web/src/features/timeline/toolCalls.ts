@@ -1,6 +1,9 @@
 import type { DurableEvent } from "../../types.ts";
 
-export function subagentEventState(previous: Record<string, unknown>, event: DurableEvent): Record<string, unknown> {
+/** What the events of one tool call add up to. The fields depend on the tool, so each reader checks what it needs. */
+export type ToolData = Record<string, unknown>;
+
+export function subagentEventState(previous: ToolData, event: DurableEvent): ToolData {
   if (event.type === "subagent.started") return { name: "subagent", state: "running" };
   if (event.type === "subagent.completed" || event.type === "subagent.failed") {
     return {
@@ -22,15 +25,18 @@ export function subagentEventState(previous: Record<string, unknown>, event: Dur
   return {};
 }
 
-export type Rec = Record<string, unknown>;
+/** One prefetch card per input id. Some events carry only the call id, which is "prefetch-" and the input id. */
+const prefetchKey = (d: ToolData) =>
+  "prefetch-" + String(d.input_id ?? String(d.call_id ?? "").replace(/^prefetch-/, ""));
 
-/** 预取按 input_id 只建一张卡；兼容 call_id='prefetch-'+input_id / One prefetch card per input id. */
-const prefetchKey = (d: Rec) => "prefetch-" + String(d.input_id ?? String(d.call_id ?? "").replace(/^prefetch-/, ""));
-
-function mergePrefetch(calls: Map<string, Rec>, e: DurableEvent) {
-  const d = e.data as Rec;
+function mergePrefetch(calls: Map<string, ToolData>, e: DurableEvent) {
+  const d = e.data as ToolData;
   const key = prefetchKey(d);
-  const cur: Rec = calls.get(key) ?? { name: "prefetch", call_id: d.call_id ?? key, phases: {} as Record<string, Rec> };
+  const cur: ToolData = calls.get(key) ?? {
+    name: "prefetch",
+    call_id: d.call_id ?? key,
+    phases: {} as Record<string, ToolData>,
+  };
   if (e.type === "prefetch.timing") {
     if (d.action === "pass" && !cur.final) cur.final = { action: "pass", authoritative: true };
     else if (!calls.has(key)) return;
@@ -39,7 +45,7 @@ function mergePrefetch(calls: Map<string, Rec>, e: DurableEvent) {
   }
   if (e.type === "prefetch.progress") {
     const phase = String(d.phase ?? "local");
-    const phases = { ...(cur.phases as Record<string, Rec>) };
+    const phases = { ...(cur.phases as Record<string, ToolData>) };
     phases[phase] = { ...phases[phase], ...d };
     if (d.stages) cur.stages = d.stages;
     Object.assign(cur, {
@@ -62,14 +68,14 @@ function mergePrefetch(calls: Map<string, Rec>, e: DurableEvent) {
     cur.skippable = false;
     if (typeof d.duration_ms === "number" && cur.duration_ms === undefined) cur.duration_ms = d.duration_ms;
   }
-  if (e.type === "prefetch.cost_estimate") cur.cost = (d.estimate as Rec | undefined) ?? d;
+  if (e.type === "prefetch.cost_estimate") cur.cost = (d.estimate as ToolData | undefined) ?? d;
   if (e.type === "prefetch.auto_off") cur.auto_off = d;
   calls.set(key, cur);
 }
 
 /** The state of every tool call, prefetch and model choice in these events, under an id that never changes. */
-export function toolCalls(events: DurableEvent[]): Map<string, Rec> {
-  const calls = new Map<string, Rec>();
+export function toolCalls(events: DurableEvent[]): Map<string, ToolData> {
+  const calls = new Map<string, ToolData>();
   for (const e of events) {
     if (e.type === "tier.decision" && e.data.reason !== "explicit_selection") {
       calls.set(`tier-${String(e.data.input_id ?? e.gseq)}`, { name: "tier", ...e.data });

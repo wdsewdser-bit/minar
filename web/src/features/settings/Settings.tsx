@@ -30,7 +30,7 @@ import { FeaturesSection } from "./sections/FeaturesSection.tsx";
 import { McpSection } from "./sections/McpSection.tsx";
 import { ModelsSection } from "./sections/ModelsSection.tsx";
 import { PresetsSection } from "./sections/PresetsSection.tsx";
-import { ProvidersSettingsSection } from "./sections/ProvidersSection.tsx";
+import { ProvidersSection } from "./sections/ProvidersSection.tsx";
 import type { SettingsSection } from "./settingsIndex.ts";
 import type { DraftGroup, OpenForm } from "./settingsSave.ts";
 
@@ -209,7 +209,7 @@ export function Settings(props: SettingsProps) {
               />
             </Show>
             <Show when={props.section === "providers"}>
-              <ProvidersSettingsSection
+              <ProvidersSection
                 providers={props.providers}
                 accountAction={props.accountAction}
                 onAccountsChanged={props.onAccountsChanged}

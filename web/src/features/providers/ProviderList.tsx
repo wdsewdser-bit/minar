@@ -41,7 +41,7 @@ const SOURCE: Record<string, string> = {
  * 供应商分区：状态卡可重检、在卡内编辑（保存并检测）、删除（先列出引用再确认）/
  * Provider cards: recheck, inline edit with save-and-check, and delete with a reference confirmation.
  */
-export function ProvidersSection(props: {
+export function ProviderList(props: {
   items: ProviderStatus[];
   onRecheck: (id: string) => void;
   busyId: string;

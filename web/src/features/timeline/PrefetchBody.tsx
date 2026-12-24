@@ -1,14 +1,14 @@
 import { For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 import { PATH_LABELS, prefetchReasonLabel, prefetchStages, prefetchSummary } from "./prefetch.ts";
-import type { Rec } from "./toolCalls.ts";
+import type { ToolData } from "./toolCalls.ts";
 
-export function PrefetchBody(props: { tool: Rec }) {
-  const final = () => props.tool.final as Rec | undefined;
-  const slices = () => (Array.isArray(final()?.slices) ? (final()!.slices as Rec[]) : []);
+export function PrefetchBody(props: { tool: ToolData }) {
+  const final = () => props.tool.final as ToolData | undefined;
+  const slices = () => (Array.isArray(final()?.slices) ? (final()!.slices as ToolData[]) : []);
   const stages = () => prefetchStages(props.tool);
-  const cost = () => props.tool.cost as Rec | undefined;
-  const autoOff = () => props.tool.auto_off as Rec | undefined;
+  const cost = () => props.tool.cost as ToolData | undefined;
+  const autoOff = () => props.tool.auto_off as ToolData | undefined;
   return (
     <div class="fold-body prefetch-body">
       <Show

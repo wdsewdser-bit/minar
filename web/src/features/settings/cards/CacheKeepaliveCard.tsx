@@ -4,7 +4,7 @@ import { NumberRow, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
 import type { createKeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
 
-export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
+export function CacheKeepaliveCard(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
   const s = props.state;
   const { draft, error, busy } = s;
   const disabled = () => props.saving || busy() || !s.canSave();

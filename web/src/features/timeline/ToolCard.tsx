@@ -9,7 +9,7 @@ import { ChatImageThumbs } from "../attachments/ChatImageThumbs.tsx";
 import { chatImagePreviewOn } from "../attachments/gallery.ts";
 import { PrefetchBody } from "./PrefetchBody.tsx";
 import { prefetchSummary } from "./prefetch.ts";
-import type { Rec } from "./toolCalls.ts";
+import type { ToolData } from "./toolCalls.ts";
 import { ChildSessionOpener, SubagentLive, ToolContentReader } from "./toolContext.ts";
 import { formatToolDisplay, formatToolOutput } from "./toolOutput.ts";
 import {
@@ -25,7 +25,11 @@ import {
 } from "./toolText.ts";
 import { timelineMark } from "./toolTimeline.ts";
 
-export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (callId: string) => Promise<unknown> }) {
+export function ToolCard(props: {
+  tool: ToolData;
+  now: number;
+  onSkipPrefetch?: (callId: string) => Promise<unknown>;
+}) {
   const [skipError, setSkipError] = createSignal("");
   const openChild = useContext(ChildSessionOpener);
   const childId = () =>
@@ -58,7 +62,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   const chatName = () => [label(), firstLine(tool().command_summary)].filter(Boolean).join(" · ");
   if (tool().name === "tier") {
     const t = tool();
-    const advice = t.advice as Rec | undefined;
+    const advice = t.advice as ToolData | undefined;
     const suffix = String(t.reason).startsWith("api_unavailable")
       ? "API 不可用，回退基准"
       : t.reason === "downgrade_wait_cache_preserved"
@@ -74,7 +78,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   }
   const isSubagent = () => tool().name === "subagent";
   const isPrefetch = () => tool().name === "prefetch";
-  const final = () => tool().final as Rec | undefined;
+  const final = () => tool().final as ToolData | undefined;
   const isFailed = () => tool().state === "failed" && !final();
   const isRunning = () => !final() && String(tool().state ?? "running") === "running";
   const conclusion = () =>
@@ -265,8 +269,8 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
                   <Show when={!awaiting()}>
                     <pre
                       data-tool-kind={
-                        typeof (tool().display as Rec | undefined)?.kind === "string"
-                          ? String((tool().display as Rec).kind)
+                        typeof (tool().display as ToolData | undefined)?.kind === "string"
+                          ? String((tool().display as ToolData).kind)
                           : undefined
                       }
                     >

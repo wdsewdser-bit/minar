@@ -1,5 +1,5 @@
 import { stateLabel } from "../../lib/labels.ts";
-import type { Rec } from "./toolCalls.ts";
+import type { ToolData } from "./toolCalls.ts";
 
 /** A tool that did not report a state yet is at work. */
 export const toolStateLabel = (state: unknown) => {
@@ -8,9 +8,9 @@ export const toolStateLabel = (state: unknown) => {
 };
 
 // Only the host receipt is authoritative. Scripts may return arbitrary look-alike JSON.
-export function runCodeHint(tool: Rec): string {
+export function runCodeHint(tool: ToolData): string {
   if (tool.name !== "run_code" || (tool.state !== "completed" && tool.state !== "failed")) return "";
-  const receipt = (tool.h_summary as Rec | undefined)?.receipt as Rec | undefined;
+  const receipt = (tool.h_summary as ToolData | undefined)?.receipt as ToolData | undefined;
   if (!receipt) return "";
   const parts: string[] = [];
   for (const step of Array.isArray(receipt.steps) ? receipt.steps : []) {
@@ -100,23 +100,23 @@ export const cleanRationale = (value: unknown): string => firstLine(value).repla
  * 单个工具 / 预取 / 子代理卡：默认折叠成一行，状态、耗时、失败在摘要可见，展开保留全部细节 /
  * One collapsed card; running, failure and timing stay visible, details on expand.
  */
-export function isInteractiveTool(tool: Rec): boolean {
+export function isInteractiveTool(tool: ToolData): boolean {
   return (
     tool.state === "pending" || tool.skippable === true || tool.requires_action === true || tool.needs_input === true
   );
 }
 
-export function reportToolText(tool: Rec): string {
+export function reportToolText(tool: ToolData): string {
   if (typeof tool.text === "string" && tool.text.trim()) return tool.text.trim();
   for (const field of [tool.arguments, tool.input]) {
     if (field && typeof field === "object" && !Array.isArray(field)) {
-      const t = (field as Rec).text;
+      const t = (field as ToolData).text;
       if (typeof t === "string" && t.trim()) return t.trim();
     }
   }
   return "";
 }
 
-export function reportToolImages(tool: Rec): unknown[] | undefined {
+export function reportToolImages(tool: ToolData): unknown[] | undefined {
   return Array.isArray(tool.images) ? tool.images : undefined;
 }

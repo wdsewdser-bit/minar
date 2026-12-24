@@ -4,7 +4,7 @@ import { visibleClock } from "../../lib/visibility.ts";
 import type { DurableEvent } from "../../types.ts";
 import { ReportLine } from "./ReportLine.tsx";
 import { ToolCard } from "./ToolCard.tsx";
-import { type Rec, toolCalls } from "./toolCalls.ts";
+import { type ToolData, toolCalls } from "./toolCalls.ts";
 import { reportToolImages, reportToolText } from "./toolText.ts";
 
 /** A group of tool cards (legacy turns and the prefetch area). */
@@ -12,7 +12,7 @@ export function ToolActivity(props: {
   events: DurableEvent[];
   onSkipPrefetch?: (callId: string) => Promise<unknown>;
   /** Lets the caller mark a tool as interrupted when its run is over but it never finished. */
-  settle?: (tool: Rec) => Rec;
+  settle?: (tool: ToolData) => ToolData;
 }) {
   const rows = createMemo(() =>
     [...toolCalls(props.events)].map(([id, tool]) => ({ id, tool: props.settle?.(tool) ?? tool })),

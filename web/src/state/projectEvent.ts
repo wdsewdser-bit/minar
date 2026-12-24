@@ -6,6 +6,7 @@ import type {
   JobNotification,
   PermissionRule,
   SessionView,
+  ThinkingStatus,
   Tier,
   TimelineMessage,
 } from "../types.ts";
@@ -289,7 +290,7 @@ function messageFinalized(next: SessionView, evt: DurableEvent, d: EventData): S
       notification: jobNotification(d),
       text,
       reasoning: typeof d.reasoning === "string" ? d.reasoning : undefined,
-      thinkingStatus: d.thinking_status as import("../types.ts").ThinkingStatus | undefined,
+      thinkingStatus: d.thinking_status as ThinkingStatus | undefined,
       parts: Array.isArray(d.parts) ? d.parts : undefined,
       orderSource: d.order_source as TimelineMessage["orderSource"],
       attachments: Array.isArray(d.attachments) ? d.attachments : undefined,
