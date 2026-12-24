@@ -16,7 +16,8 @@ pub use crate::message::{
     format_harness_note, BlobRef, Block, Message, NativeItem, NoteTag, PrefetchedSlice, Provenance, Role,
 };
 
-/// All 36 persistent event type names from SPEC 1.4.
+/// The names of all `PersistentEvent` variants, in their order. Kinds that only the server or the store writes as plain
+/// JSON (`message.part`, `session.listed`, `subagent.*`, ...) are not among them.
 pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
     "provider.warning",
     "session.created",

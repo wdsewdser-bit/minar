@@ -92,8 +92,6 @@ impl SessionToolRunner {
                 let labels: Vec<String> = recent.iter().map(|(l, _)| l.clone()).collect();
                 let failures: Vec<String> = recent.into_iter().map(|(_, d)| d).collect();
                 let trigger_reason = format!("连续 {} 次工具失败：{}", labels.len(), labels.join(" → "));
-                // 失败命令里点名的文件也要给到子代理：只靠 file_workset 时，纯 bash 失败的回合常常一个锚点都没有，
-                // 子代理只能复述两个失败标记，主模型就会抱怨"不存在可采纳的结论"。
                 // Files named by the failed commands are added too: a bash-only failure turn often has an
                 // empty file_workset, and a brief without anchors yields a conclusion made of failure labels.
                 let (owner, failed) = (runner.clone(), failures.clone());
@@ -174,7 +172,6 @@ impl SessionToolRunner {
         }
     }
 
-    /// 从失败调用的参数里挑出源码文件名，附上有界摘录作为子代理锚点。
     /// Pick source files named in the failed calls and attach bounded excerpts as subagent anchors.
     fn failure_file_anchors(&self, failures: &[String]) -> String {
         const SOURCE_EXTENSIONS: [&str; 12] =

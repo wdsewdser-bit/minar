@@ -102,7 +102,7 @@ mod rotation {
         assert!(start(&s).await.is_ok());
         assert!(std::ptr::eq(pool, s.stream_client.get().unwrap()));
         assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
-        assert!(matches!(provider_error(AuthError::Temporary), ProviderError::Transport { retryable: true, .. }));
+        assert!(matches!(ProviderError::from(AuthError::Temporary), ProviderError::Transport { retryable: true, .. }));
     }
 
     #[tokio::test]
@@ -168,6 +168,23 @@ mod rotation {
         assert!(start(&s).await.is_ok());
         assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
         assert_eq!(vault.load_index().unwrap().unwrap().accounts.len(), 2);
+    }
+
+    /// The vault can be busy or locked for a moment. That says nothing about the login.
+    #[tokio::test]
+    async fn an_unreadable_vault_does_not_ask_for_a_new_login() {
+        let vault = Arc::new(MemoryVault::default());
+        let http = Arc::new(Upstream::default());
+        let s =
+            Arc::new(ChatGptSession { storage: vault.clone(), transport: Some(http.clone()), ..Default::default() });
+        let mut expiring = tokens("alice");
+        expiring.expires_at_secs = auth::unix_now() + 20; // so the request reads the vault before it refreshes
+        s.install(expiring, true).await.unwrap();
+        vault.fail_reads(CURRENT_SLOT, usize::MAX);
+        let error = start(&s).await.err().unwrap();
+        assert!(matches!(error, ProviderError::Transport { .. }), "{error:?}");
+        assert!(!s.active().unwrap().needs_login.load(Ordering::Acquire));
+        assert!(http.sent.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

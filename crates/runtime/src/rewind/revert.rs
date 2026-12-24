@@ -51,7 +51,7 @@ pub fn execute_store_revert_with_hook(
         }
         None => (None, Vec::new(), None),
     };
-    let rejection = file_report.as_ref().and_then(FileRestoreReport::into_rejection);
+    let rejection = file_report.as_ref().and_then(FileRestoreReport::rejection);
     // With only some of the files back, the conversation stays where it is.
     let files_incomplete = file_report.as_ref().is_some_and(|report| report.partial_io_error.is_some());
 

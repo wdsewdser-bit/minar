@@ -691,7 +691,7 @@ impl JobAssigner for FailingJobAssigner {
 struct FailingThreadResumer;
 
 impl ThreadResumer for FailingThreadResumer {
-    fn resume_threads(&self, _pid: u32) -> std::io::Result<()> {
+    fn resume_threads(&self, _process_handle: usize) -> std::io::Result<()> {
         Err(std::io::Error::new(ErrorKind::PermissionDenied, "injected ResumeThread u32::MAX failure"))
     }
 }

@@ -1,4 +1,4 @@
-use super::w11_review_tests::Fixture;
+use super::test_support::Fixture;
 use super::*;
 #[harness_fixture_test::test]
 async fn chatgpt_credential_actions_require_manage_and_never_touch_vault_for_readers() {

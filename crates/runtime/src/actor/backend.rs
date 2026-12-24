@@ -2,18 +2,17 @@
 
 use super::*;
 
-/// 零生命周期异步 Future 别名（SPEC 3.2）/ Lifetime-free boxed future alias (SPEC 3.2).
+/// A boxed future that owns what it uses.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-/// 无状态模型事件流（SPEC 3.2）/ Streaming model event stream (SPEC 3.2).
+/// What a model step sends, as it comes.
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent, ProviderError>> + Send + 'static>>;
 
-/// 运行时后端抽象（无 `'a` 生命周期）/ Runtime model backend trait (lifetime-free).
+/// A way to reach a model: an API, or a program behind a bridge.
 pub trait RuntimeBackend: Send + Sync + 'static {
-    /// 声明后端能力 / Return capability flags for this backend.
     fn capabilities(&self) -> RequestCapabilities;
 
-    /// 路由后按目标供应商查询能力 / Resolve capabilities for the routed provider.
+    /// Resolve capabilities for the routed provider.
     fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities {
         self.capabilities()
     }
@@ -24,7 +23,7 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         None
     }
 
-    /// 提交前验证原生锚点；纯数组后端无需外部预检 / Validate native anchors before commit; array backends need none.
+    /// Validate native anchors before commit; array backends need none.
     fn validate_rewind_target(
         &self,
         _session: &SessionId,
@@ -34,15 +33,15 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         Ok(())
     }
 
-    /// 模型特定容量，None 保留原策略 / Model-specific capacity; None preserves the existing policy.
+    /// Model-specific capacity; None preserves the existing policy.
     fn context_window_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> {
         None
     }
-    /// 模型声明的最大输出，None 沿用请求值 / Model-declared max output; None keeps the request value.
+    /// Model-declared max output; None keeps the request value.
     fn max_output_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> {
         None
     }
-    /// 后端本地会话文件量 / Backend-local conversation data size.
+    /// Backend-local conversation data size.
     fn session_data_bytes(&self, _session: &SessionId) -> u64 {
         0
     }
@@ -207,7 +206,7 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         })
     }
 
-    /// 启动单步模型请求流 / Start a single model inference step stream.
+    /// Runs one model step.
     fn run_step(
         &self,
         request: PreparedRequest,

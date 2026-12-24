@@ -450,10 +450,7 @@ async fn user_stop_cancels_background_run_code_started_by_that_run() {
     let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
     assert_eq!(runner.jobs.get(&harness_types::JobId::new(&id)).unwrap().state, JobState::Running);
     f.service
-        .turn_interrupt(
-            &f.admin,
-            w11_review_tests::command("stop-bg", json!({"session_id":sid,"run_id":"stop-origin"})),
-        )
+        .turn_interrupt(&f.admin, test_support::command("stop-bg", json!({"session_id":sid,"run_id":"stop-origin"})))
         .await
         .unwrap();
     let query = json!({"job_id":id,"action":"wait"});
@@ -483,7 +480,7 @@ async fn stopping_a_live_job_leaves_its_output_and_notice_to_its_settlement() {
     assert!(jobs.promote(&job).unwrap());
     let reply = f
         .service
-        .job_cancel(&f.admin, w11_review_tests::command("stop-live-job", json!({"job_id":job,"session_id":sid})))
+        .job_cancel(&f.admin, test_support::command("stop-live-job", json!({"job_id":job,"session_id":sid})))
         .unwrap();
     assert_eq!(reply["cancelled"], true);
     assert!(cancel.is_cancelled());

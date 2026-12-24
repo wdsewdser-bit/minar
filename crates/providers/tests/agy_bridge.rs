@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Context;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_core::Stream;
 use harness_providers::agy_bridge::{
@@ -13,11 +13,7 @@ use harness_providers::agy_bridge::{
     read_new_thinking_from_transcript, AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, AgyStreamParser,
     SpawnedAgyTurn, SystemAgyCommandRunner,
 };
-use harness_providers::{BackendControl, SessionBackendFactory};
-use harness_types::{
-    BackendCommand, BackendEvent, ModelEvent, OpenSession, ProviderError, ProviderId, RunId, SessionId, StepId,
-    ThinkingLevel,
-};
+use harness_types::{BackendEvent, ModelEvent, ProviderError};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -460,7 +456,8 @@ struct RecordedCall {
 }
 
 struct MockRunner {
-    version_str: String,
+    /// How often the program was asked for its version: each time starts a process.
+    versions_asked: AtomicUsize,
     usage_responses: Mutex<VecDeque<String>>,
     spawns: Mutex<VecDeque<ScriptedSpawn>>,
     recorded_calls: Mutex<Vec<RecordedCall>>,
@@ -470,7 +467,7 @@ struct MockRunner {
 impl MockRunner {
     fn new() -> Self {
         Self {
-            version_str: "1.5.9-mock".to_owned(),
+            versions_asked: AtomicUsize::new(0),
             usage_responses: Mutex::new(VecDeque::new()),
             spawns: Mutex::new(VecDeque::new()),
             recorded_calls: Mutex::new(Vec::new()),
@@ -481,7 +478,8 @@ impl MockRunner {
 
 impl AgyCommandRunner for MockRunner {
     fn version(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
-        Ok(self.version_str.clone())
+        self.versions_asked.fetch_add(1, Ordering::SeqCst);
+        Ok("1.5.9-mock".to_owned())
     }
 
     fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
@@ -571,9 +569,8 @@ impl AgyCommandRunner for MockRunner {
     }
 }
 
-/// 没登录的 AGY 会自己打开浏览器，靠的是 PATH 里的 rundll32；回合里它先找到的必须是一个空的。这里只用 where 查，绝不运行它。
-/// Signed out, AGY opens a browser by itself through the rundll32 on PATH; in a turn the first one it finds must be empty. This only asks `where`, it never runs it.
-#[cfg(windows)]
+/// 没登录的 AGY 会自己打开浏览器；回合里它在 PATH 里先找到的必须什么都不做。这里只查找，绝不运行它。
+/// Signed out, AGY opens a browser by itself; in a turn the first opener it finds on PATH must do nothing. This only looks for it and never runs it.
 #[tokio::test]
 async fn a_turn_gives_agy_no_way_to_open_a_browser() {
     let tmp = TempDir::new("no-browser");
@@ -618,19 +615,48 @@ async fn a_turn_gives_agy_no_way_to_open_a_browser() {
         .into_iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
         .map_or_else(|| std::env::var("PATH").unwrap(), |(_, value)| value);
-    let found = harness_process::command("where").arg("rundll32").env("PATH", path).output().unwrap();
-    let found = String::from_utf8_lossy(&found.stdout).into_owned();
-    assert_eq!(std::fs::read(found.lines().next().unwrap()).unwrap().len(), 0, "{found}");
+    let mut find = if cfg!(windows) {
+        let mut find = harness_process::command("where");
+        find.arg("rundll32");
+        find
+    } else {
+        let mut find = harness_process::command("sh");
+        find.args(["-c", if cfg!(target_os = "macos") { "command -v open" } else { "command -v xdg-open" }]);
+        find
+    };
+    let found = String::from_utf8(find.env("PATH", path).output().unwrap().stdout).unwrap();
+    let opener = std::fs::read_to_string(found.lines().next().unwrap()).unwrap();
+    assert!(matches!(opener.as_str(), "" | "#!/bin/sh\n"), "{found}: {opener}");
+}
+
+/// An AGY without a login: it asks for one and waits a minute.
+fn signed_out_agy(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let (agy, script) = (dir.join("agy.cmd"), "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.6.2& exit /b 0)\r\necho Authentication required. Please visit the URL to log in:>&2\r\nping -n 60 127.0.0.1 >nul\r\n");
+    #[cfg(unix)]
+    let (agy, script) = (dir.join("agy"), "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.6.2 && exit 0\necho 'Authentication required. Please visit the URL to log in:' >&2\nsleep 60\n");
+    std::fs::write(&agy, script).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&agy, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    agy
+}
+
+/// The process kept between turns says so too, before its start times out.
+#[tokio::test]
+async fn a_signed_out_agy_does_not_keep_the_next_turn_waiting() {
+    let tmp = TempDir::new("signed-out-resident");
+    let agy = signed_out_agy(&tmp.path);
+    let mut resident = SystemAgyCommandRunner.spawn_resident(&agy, &[], &tmp.path, &[]).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(20), resident.stdout.recv()).await;
+    assert_eq!(ended, Ok(None), "still waiting for a sign-in");
 }
 
 /// 浏览器不弹了，没登录就要马上说清楚，不能干等 AGY 的 60 秒。
 /// With no browser opening, being signed out must be reported at once, not after the 60 seconds AGY waits.
-#[cfg(windows)]
 #[tokio::test]
 async fn a_signed_out_agy_fails_the_turn_at_once() {
     let tmp = TempDir::new("signed-out");
-    let agy = tmp.path.join("agy.cmd");
-    std::fs::write(&agy, "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.6.2& exit /b 0)\r\necho Authentication required. Please visit the URL to log in:>&2\r\nping -n 60 127.0.0.1 >nul\r\n").unwrap();
+    let agy = signed_out_agy(&tmp.path);
     let bridge = AgyBridge::new(AgyBridgeConfig {
         agy_bin: Some(agy),
         agents_dir: Some(tmp.path.join("agents")),
@@ -1085,52 +1111,37 @@ async fn handles_429_resource_exhausted_with_usage_refresh_and_backoff_or_rate_l
 }
 
 #[tokio::test]
-async fn session_backend_factory_and_backend_control_lifecycle() {
-    let tmp = TempDir::new("factory");
-    let agents_dir = tmp.path.join("agents");
+async fn a_session_has_its_agent_file_until_it_is_closed_and_the_version_is_asked_once() {
+    let tmp = TempDir::new("agent_file");
+    let bin = tmp.path.join("agy.exe");
+    std::fs::write(&bin, "one").unwrap();
+    let agent = tmp.path.join("agents/harness-ses-open-1/agent.md");
     let runner = Arc::new(MockRunner::new());
     let cfg = AgyBridgeConfig {
-        agents_dir: Some(agents_dir.clone()),
+        agy_bin: Some(bin.clone()),
+        agents_dir: Some(tmp.path.join("agents")),
         auto_register_mcp: false,
         ..AgyBridgeConfig::default()
     };
-    let bridge = AgyBridge::with_runner(cfg, runner);
-
-    let opened = bridge
-        .open(OpenSession {
-            session_id: SessionId::new("ses-open-1"),
-            provider_id: ProviderId::new("agy"),
-            model_id: "gemini-4-hydrogen-low".to_owned(),
-            thinking: ThinkingLevel::Medium,
-            workspace_root: tmp.path.to_string_lossy().into_owned(),
-            system_layers: vec!["Follow strict rules.".to_owned()],
-            tools_schema: json!({}),
-            resume_checkpoint_ref: None,
-        })
-        .await
-        .expect("open");
-    assert!(!opened.capabilities.rewind_available);
-    assert!(!opened.capabilities.reports_cache_write);
-    assert!(agents_dir.join("harness-ses-open-1/agent.md").is_file());
-
-    let rewind_res = bridge
-        .command(BackendCommand::RewindTo {
-            checkpoint_id: harness_types::CheckpointId::new("cp-1"),
-            backend_checkpoint_ref: None,
-            system_squash: "s".to_owned(),
-        })
-        .await;
-    assert!(matches!(rewind_res, Err(ProviderError::CapabilityUnsupported { .. })));
-
-    let ack = bridge
-        .command(BackendCommand::CancelStep { run_id: RunId::new("missing-run"), step_id: StepId::new("step-1") })
-        .await
-        .unwrap();
-    assert!(!ack.accepted);
-
-    let shutdown = bridge.command(BackendCommand::Shutdown).await.unwrap();
-    assert!(shutdown.accepted);
-    assert!(!agents_dir.join("harness-ses-open-1").exists());
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    // What the turn answers does not matter here: the agent file and the version come before it.
+    let turn = async || {
+        let folder = tmp.path.to_string_lossy().into_owned();
+        let layers = vec!["Follow strict rules.".to_owned()];
+        let model = "gemini-4-hydrogen-low";
+        let started = bridge.run_turn("ses-open-1", "run", model, folder, layers, "hi", None, CancellationToken::new());
+        if let Ok(mut stream) = started.await {
+            while next_item(&mut stream).await.is_some() {}
+        }
+        runner.versions_asked.load(Ordering::SeqCst)
+    };
+    assert_eq!(turn().await, 1);
+    assert!(std::fs::read_to_string(&agent).unwrap().contains("Follow strict rules."));
+    assert_eq!(turn().await, 1, "asking again would start a process before every turn");
+    std::fs::File::options().write(true).open(&bin).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    assert_eq!(turn().await, 2, "an update has replaced the program");
+    bridge.close_session("ses-open-1");
+    assert!(!agent.parent().unwrap().exists());
 }
 
 // ── W14 r1 回归：usage 汇总 / 限流重放 / 重启续接 / 退出清理 ──
@@ -1494,6 +1505,46 @@ async fn shutdown_kills_live_child_processes() {
     }
     assert!(bridge.live_child_pids().is_empty());
     assert!(!bridge.has_active_turn("ses-shutdown"));
+}
+
+/// A new turn waits until the tool of the previous one had its grace period. Stop has to end that wait too.
+#[tokio::test]
+async fn a_turn_that_waits_for_the_previous_one_can_be_cancelled() {
+    let tmp = TempDir::new("cancel-wait");
+    let runner = Arc::new(MockRunner::new());
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![r#"{"event":"step_update","step_update":{"conversation_id":"conv-wait","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"bash","Arguments":{"cmd":"sleep 90"}}}}}"#.to_owned()],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: true,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    let config = AgyBridgeConfig {
+        agents_dir: None,
+        auto_register_mcp: false,
+        tool_grace_period: Duration::from_secs(90),
+        ..Default::default()
+    };
+    let bridge = AgyBridge::with_runner(config, runner);
+    let workspace = tmp.path.to_string_lossy();
+    let turn = |run, cancel| {
+        bridge.run_turn("wait", run, "gemini-4-hydrogen-low", workspace.as_ref(), vec![], "hello", None, cancel)
+    };
+    let mut first = turn("run1", CancellationToken::new()).await.unwrap();
+    while !matches!(next_item(&mut first).await.unwrap(), Ok(BackendEvent::Model(ModelEvent::ToolCall { .. }))) {}
+
+    let stop = CancellationToken::new();
+    let stop_once_it_waits = async {
+        while !bridge.is_turn_cancelling("wait") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let both = async { tokio::join!(turn("run2", stop.clone()), stop_once_it_waits).0 };
+    let second = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the wait ignored the cancellation");
+    assert!(matches!(second.err(), Some(ProviderError::Cancelled)));
+    assert!(bridge.has_active_turn("wait"), "the second turn waited for the first one to end");
 }
 
 #[tokio::test]

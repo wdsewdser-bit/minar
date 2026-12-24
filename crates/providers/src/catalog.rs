@@ -401,9 +401,8 @@ pub fn agy_login_reason(version_ok: bool, credentials: bool, timed_out: bool) ->
     }
 }
 fn agy_credentials_exist() -> bool {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from);
     let mut paths = Vec::new();
-    if let Some(home) = home {
+    if let Some(home) = harness_process::user_home() {
         for suffix in [
             ".gemini/oauth_creds.json",
             ".config/agy/auth.json",

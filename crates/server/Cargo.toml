@@ -38,6 +38,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Network
 [dev-dependencies]
 harness-fixture-test.workspace = true
 harness-providers = { workspace = true, features = ["test-support"] }
+harness-runtime = { workspace = true, features = ["test-support"] }
 harness-store = { workspace = true, features = ["test-support"] }
 futures-util = { workspace = true, features = ["sink"] }
 http-body-util.workspace = true

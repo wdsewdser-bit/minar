@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -197,6 +197,7 @@ pub struct RetryPolicy {
     pub max_retries: u32,
     pub initial_backoff_ms: u64,
     pub max_backoff_ms: u64,
+    #[serde(default = "RetryPolicy::default_multiplier")]
     pub multiplier: f64,
 }
 
@@ -207,7 +208,10 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// 计算第 `attempt` 次重试（从 0 开始）的退避等待时长；将 `retry_after_ms` 夹紧至最大退避上限并加入有界抖动。
+    fn default_multiplier() -> f64 {
+        Self::default().multiplier
+    }
+
     /// Compute delay for zero-based retry `attempt`, clamping `retry_after_ms` to max backoff with bounded jitter.
     pub fn delay_for_attempt(&self, attempt: u32, retry_after_ms: Option<u64>) -> Duration {
         let cap_ms = self.max_backoff_ms.max(self.initial_backoff_ms);
@@ -384,6 +388,27 @@ pub struct HttpStatusFailure {
     pub body: String,
 }
 
+/// Whether an upstream says that the conversation no longer fits into the context window of the model. Some name the
+/// output cap in the same sentence, so ask this before `is_max_tokens_rejection`.
+fn is_context_overflow(text: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "context_length_exceeded",
+        "context limit",
+        "context length",
+        "context window",
+        "prompt is too long",
+        "input token count",
+    ];
+    let lower = text.to_ascii_lowercase();
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+fn context_overflow(upstream: &str) -> ProviderError {
+    ProviderError::Protocol {
+        message: format!("对话内容超出了模型的上下文窗口。请换到新的上下文窗口或新建会话后再试。上游返回：{upstream}"),
+    }
+}
+
 /// 判断 4xx 响应体是否在抱怨 max_tokens 过大 / Whether a 4xx body complains that the requested max_tokens is too large.
 pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
@@ -476,6 +501,9 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             true,
             failure.retry_after_ms,
         ),
+        400 | 413 | 422 if is_context_overflow(&failure.body) => {
+            (context_overflow(&format!("HTTP {}: {summary}", failure.status)), false, None)
+        }
         400 | 413 | 422 if is_max_tokens_rejection(&failure.body) => (
             ProviderError::Protocol {
                 message: format!(
@@ -493,6 +521,27 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             false,
             None,
         ),
+    }
+}
+
+#[test]
+fn a_full_context_is_not_blamed_on_the_output_cap() {
+    for upstream in [
+        "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length or `max_tokens` and try again",
+        "prompt is too long: 208310 tokens > 200000 maximum",
+        "This model's maximum context length is 128000 tokens. However, you requested 140000 tokens (120000 in the messages, 20000 in the completion).",
+        "Your input exceeds the context window of this model. Please adjust your input and try again.",
+        "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+    ] {
+        let body = serde_json::json!({"error": {"message": upstream}}).to_string();
+        let (rejected, retryable, _) =
+            classify_http_failure(HttpStatusFailure { status: 400, retry_after_ms: None, body });
+        assert!(!retryable);
+        for error in [rejected, classify_inband_error(&Value::Null, upstream.into())] {
+            let ProviderError::Protocol { message } = error else { panic!("{error:?}") };
+            assert!(message.contains("上下文窗口") && !message.contains("输出上限"), "{message}");
+            assert!(message.contains(&upstream[..40]), "{message}");
+        }
     }
 }
 
@@ -604,6 +653,8 @@ pub(crate) fn classify_inband_error(error: &Value, message: String) -> ProviderE
         "529",
     ]) {
         ProviderError::Transport { message, retryable: true }
+    } else if named(&["context_length_exceeded"]) || is_context_overflow(&message) {
+        context_overflow(&message)
     } else {
         ProviderError::Protocol { message }
     }
@@ -677,9 +728,41 @@ impl HttpTransportError {
     }
 }
 
+/// How the HTTP client behaves; clients with equal options are interchangeable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ClientOptions {
+    pub connect_timeout: Duration,
+    /// A service on this machine: never through the system proxy.
+    pub loopback: bool,
+    /// Off: a redirect is an error, so that the request cannot reach another host.
+    pub follow_redirects: bool,
+}
+
+impl ClientOptions {
+    pub fn new(connect_timeout: Duration) -> Self {
+        Self { connect_timeout, loopback: false, follow_redirects: true }
+    }
+
+    pub fn build(self) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(self.connect_timeout)
+            .pool_max_idle_per_host(if self.loopback { 16 } else { 8 })
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Some(Duration::from_secs(30)));
+        if self.loopback {
+            builder = builder.no_proxy();
+        }
+        if !self.follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        builder.build().expect("reqwest rustls client builder should succeed")
+    }
+}
+
+type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
+
 /// 基于 `reqwest`（`rustls-tls`）的默认生产 HTTP SSE 传输实现（含连接超时配置）。
 /// Default HTTP SSE transport backed by `reqwest` (`rustls-tls`) with explicit connect timeout.
-type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
@@ -707,40 +790,11 @@ impl ReqwestTransport {
 
     /// 使用指定超时配置构建 `rustls` 客户端 / Construct with explicit `HttpTimeoutConfig`.
     pub fn with_timeouts(timeouts: HttpTimeoutConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(timeouts.connect_timeout)
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .build()
-            .expect("reqwest rustls client builder should succeed");
-        Self::with_client(client)
+        Self::with_options(ClientOptions::new(timeouts.connect_timeout))
     }
 
-    /// 面向本机回环地址构建跳过系统代理的 `rustls` 客户端（避免 Windows/Clash 系统代理劫持或额外查找）。
-    /// Construct a `rustls` client with `.no_proxy()` for loopback sidecar endpoints.
-    pub(crate) fn with_timeouts_no_proxy(timeouts: HttpTimeoutConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(timeouts.connect_timeout)
-            .pool_max_idle_per_host(16)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .build()
-            .expect("reqwest rustls loopback client builder should succeed");
-        Self::with_client(client)
-    }
-
-    pub(crate) fn without_redirects(timeouts: HttpTimeoutConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(timeouts.connect_timeout)
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("reqwest rustls client builder should succeed");
-        Self::with_client(client)
+    pub(crate) fn with_options(options: ClientOptions) -> Self {
+        Self::with_client(options.build())
     }
 
     /// 使用自定义 `reqwest::Client` 构建传输实例 / Construct with a preconfigured `reqwest::Client`.
@@ -800,8 +854,8 @@ impl HttpTransport for ReqwestTransport {
                     retryable: true,
                 }),
                 res = send_fut => res.map_err(|err| HttpTransportError::Transport {
-                    message: err.to_string(),
                     retryable: err.is_timeout() || err.is_connect() || err.is_request(),
+                    message: http_error_text(err),
                 })?,
             };
 
@@ -837,6 +891,27 @@ impl HttpTransport for ReqwestTransport {
     }
 }
 
+/// What went wrong, down to the cause. The first layer alone reads the same for an unknown host, a refused connection
+/// and a failed TLS handshake.
+fn http_error_text(mut err: reqwest::Error) -> String {
+    // Some services take the API key in the query.
+    if let Some(url) = err.url_mut() {
+        url.set_query(None);
+    }
+    let mut text = err.to_string();
+    let mut cause = std::error::Error::source(&err);
+    while let Some(err) = cause {
+        let part = err.to_string();
+        // Some layers already name their cause.
+        if !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        cause = err.source();
+    }
+    text
+}
+
 struct ByteStreamAdapter<S> {
     inner: Pin<Box<S>>,
 }
@@ -853,8 +928,8 @@ where
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
             Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(ProviderError::Transport {
-                message: err.to_string(),
                 retryable: err.is_timeout() || err.is_body() || err.is_decode(),
+                message: http_error_text(err),
             }))),
         }
     }
@@ -895,87 +970,162 @@ pub(crate) fn notify_retry(notice: RetryNotice) {
     let _ = RETRY_OBSERVER.try_with(|obs| obs(notice));
 }
 
-pub(crate) fn compact_retry_reason(err: &ProviderError) -> String {
-    match err {
-        ProviderError::RateLimited { message, .. } => {
-            if message.contains("[BUSY]") {
-                "本地网关繁忙".to_owned()
-            } else {
-                "触发限流 (429)".to_owned()
+/// The retries of one request. A refused request and an answer that broke off before any output use the same budget.
+/// A hot deploy hands it over, so the names of its fields must stay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetryBudget {
+    #[serde(flatten)]
+    policy: RetryPolicy,
+    /// Retries used so far.
+    attempt: u32,
+    header_timeout_elapsed_ms: u64,
+    max_header_timeout_retry_total_ms: u64,
+}
+
+pub(crate) type SharedRetryBudget = Arc<Mutex<RetryBudget>>;
+
+impl RetryBudget {
+    /// `max_header_timeout_total` limits the sum of all waits for response headers.
+    pub(crate) fn new(policy: RetryPolicy, max_header_timeout_total: Duration) -> Self {
+        Self {
+            policy,
+            attempt: 0,
+            header_timeout_elapsed_ms: 0,
+            max_header_timeout_retry_total_ms: whole_millis(max_header_timeout_total),
+        }
+    }
+
+    /// Another account takes over; the failures were those of the one before.
+    pub(crate) fn reset(&mut self) {
+        self.attempt = 0;
+        self.header_timeout_elapsed_ms = 0;
+    }
+
+    /// The wait before the next attempt, or the error to report when there is none. `waited` is how long the failed
+    /// attempt took, if it failed before its answer began.
+    pub(crate) fn next(
+        &mut self,
+        err: ProviderError,
+        retryable: bool,
+        retry_after_ms: Option<u64>,
+        waited: Option<Duration>,
+    ) -> Result<(RetryNotice, Duration), ProviderError> {
+        if is_header_timeout(&err) {
+            let waited = waited.map_or(0, |waited| whole_millis(waited).max(1));
+            self.header_timeout_elapsed_ms = self.header_timeout_elapsed_ms.saturating_add(waited);
+            if self.header_timeout_elapsed_ms >= self.max_header_timeout_retry_total_ms {
+                return Err(self.used_up(err));
             }
         }
-        ProviderError::Transport { message, .. } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("timeout awaiting response headers")
-                || lower.contains("no response headers after")
-                || lower.contains("timed out")
-                || lower.contains("timeout")
-            {
-                "上游响应超时".to_owned()
-            } else if message.contains("502") {
-                "上游网关 502".to_owned()
-            } else if message.contains("503") || lower.contains("unavailable") {
-                "上游暂不可用 (503)".to_owned()
-            } else if message.contains("504") || lower.contains("deadline_exceeded") {
-                "上游网关超时 (504)".to_owned()
-            } else if message.contains("500") || lower.contains("internal") {
-                "上游内部错误 (500)".to_owned()
-            } else {
-                "上游连接中断".to_owned()
+        if !retryable {
+            return Err(err);
+        }
+        if self.attempt >= self.policy.max_retries {
+            return Err(self.used_up(err));
+        }
+        let delay = self.policy.delay_for_attempt(self.attempt, retry_after_ms);
+        self.attempt += 1;
+        let notice = RetryNotice {
+            attempt: self.attempt,
+            max_retries: self.policy.max_retries,
+            delay_ms: whole_millis(delay),
+            reason: retry_reason(&err),
+        };
+        Ok((notice, delay))
+    }
+
+    /// The last error says that nothing is tried any more. Without that it looks like the first one.
+    fn used_up(&self, mut err: ProviderError) -> ProviderError {
+        if let ProviderError::Transport { message, .. } | ProviderError::RateLimited { message, .. } = &mut err {
+            match self.attempt {
+                0 => {}
+                1 => message.push_str(" (gave up after 1 retry)"),
+                retries => message.push_str(&format!(" (gave up after {retries} retries)")),
             }
         }
-        ProviderError::Protocol { .. } => "上游返回异常".to_owned(),
-        _ => "上游暂时失败".to_owned(),
+        err
     }
 }
 
-/// 带 429/529 指数退避重试的 SSE 请求执行器（支持取消）。
-/// Execute an SSE POST request with 429/529 exponential backoff retry and cancellation support.
-pub async fn post_sse_with_retry(
+fn whole_millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The upstream took the request and sent no headers for the whole time limit. Every further attempt can take as long,
+/// so the sum is limited. The other texts are those of the AGY gateway, which has its own limit.
+pub(crate) fn is_header_timeout(err: &ProviderError) -> bool {
+    const TEXTS: [&str; 4] = [
+        "no response headers after ",
+        "timeout awaiting response headers",
+        "agy_timeout",
+        "timed out waiting for gemini",
+    ];
+    let ProviderError::Transport { message, .. } = err else { return false };
+    let message = message.to_ascii_lowercase();
+    TEXTS.iter().any(|text| message.contains(text))
+}
+
+/// The status in `HTTP 503 ...`, the form in which every refused request is reported.
+fn reported_http_status(message: &str) -> Option<u16> {
+    let (_, rest) = message.split_once("HTTP ")?;
+    rest.get(..3)?.parse().ok()
+}
+
+/// Why the request is sent again, in a few words for the page.
+pub(crate) fn retry_reason(err: &ProviderError) -> String {
+    let message = match err {
+        ProviderError::RateLimited { message, .. } if message.contains("[BUSY]") => return "本地网关繁忙".to_owned(),
+        ProviderError::RateLimited { .. } => return "触发限流 (429)".to_owned(),
+        ProviderError::Transport { message, .. } => message,
+        ProviderError::Protocol { .. } => return "上游返回异常".to_owned(),
+        _ => return "上游暂时失败".to_owned(),
+    };
+    let lower = message.to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if is_header_timeout(err) || says(&["timed out", "timeout"]) {
+        return "上游响应超时".to_owned();
+    }
+    // Only the status itself counts: a request id or a port can contain the same digits.
+    match reported_http_status(message) {
+        Some(529) => "上游过载 (529)".to_owned(),
+        Some(502) => "上游网关 502".to_owned(),
+        Some(503) => "上游暂不可用 (503)".to_owned(),
+        Some(504) => "上游网关超时 (504)".to_owned(),
+        Some(500) => "上游内部错误 (500)".to_owned(),
+        Some(status) => format!("上游错误 ({status})"),
+        None if says(&["overloaded"]) => "上游过载".to_owned(),
+        None if says(&["unavailable"]) => "上游暂不可用".to_owned(),
+        None if says(&["deadline_exceeded"]) => "上游网关超时".to_owned(),
+        None if says(&["internal"]) => "上游内部错误".to_owned(),
+        None => "上游连接中断".to_owned(),
+    }
+}
+
+/// Sends the request until it is answered or `budget` is used up. `classify` says what a refusal means and whether
+/// another attempt can help.
+pub(crate) async fn post_within_budget(
     transport: &Arc<dyn HttpTransport>,
-    req: HttpRequestSpec,
-    policy: &RetryPolicy,
-    cancel: CancellationToken,
+    req: &HttpRequestSpec,
+    budget: &Mutex<RetryBudget>,
+    cancel: &CancellationToken,
+    classify: fn(HttpTransportError) -> (ProviderError, bool, Option<u64>),
 ) -> Result<HttpSseResponse, ProviderError> {
-    let mut attempt: u32 = 0;
-    let mut header_timeout_elapsed = Duration::ZERO;
     loop {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let attempt_started = tokio::time::Instant::now();
-        match transport.post_sse(req.clone(), cancel.clone()).await {
-            Ok(resp) => return Ok(resp),
-            Err(err) => {
-                let is_header_timeout = matches!(
-                    &err,
-                    HttpTransportError::Transport { message, .. }
-                        if message.starts_with("no response headers after ")
-                );
-                let (mapped, retryable, retry_after_ms) = err.into_retry_parts();
-                if is_header_timeout {
-                    header_timeout_elapsed =
-                        header_timeout_elapsed.saturating_add(attempt_started.elapsed().max(Duration::from_millis(1)));
-                    if header_timeout_elapsed >= MAX_HEADER_TIMEOUT_RETRY_TOTAL {
-                        return Err(mapped);
-                    }
-                }
-                if !retryable || attempt >= policy.max_retries {
-                    return Err(mapped);
-                }
-                let delay = policy.delay_for_attempt(attempt, retry_after_ms);
-                attempt += 1;
-                notify_retry(RetryNotice {
-                    attempt,
-                    max_retries: policy.max_retries,
-                    delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
-                    reason: compact_retry_reason(&mapped),
-                });
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                    _ = tokio::time::sleep(delay) => {}
-                }
-            }
+        let started = tokio::time::Instant::now();
+        let refusal = match transport.post_sse(req.clone(), cancel.clone()).await {
+            Ok(response) => return Ok(response),
+            Err(refusal) => refusal,
+        };
+        let (err, retryable, retry_after_ms) = classify(refusal);
+        let next = budget.lock().unwrap().next(err, retryable, retry_after_ms, Some(started.elapsed()));
+        let (notice, delay) = next?;
+        notify_retry(notice);
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            _ = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -991,8 +1141,7 @@ pub(crate) fn commits_output(event: &ModelEvent) -> bool {
 
 struct OpeningStream {
     inner: ModelStream,
-    policy: RetryPolicy,
-    attempt: u32,
+    budget: SharedRetryBudget,
     committed: bool,
     observer: Option<RetryObserver>,
     reopen: Box<dyn Fn(Duration) -> BoxFuture<Result<ModelStream, ProviderError>> + Send>,
@@ -1011,34 +1160,28 @@ impl Stream for OpeningStream {
                     Err(e) => return Poll::Ready(Some(Err(e))),
                 }
             }
-            let item = std::task::ready!(self.inner.as_mut().poll_next(cx));
-            match &item {
+            match std::task::ready!(self.inner.as_mut().poll_next(cx)) {
                 // The upstream answered 200 and then refused, or the body broke off, before any model output.
                 // Persistent sets max_retries=0 so it is never replayed here; idle timeouts
                 // are excluded so long stalls do not multiply by max_retries.
-                Some(Err(err))
-                    if !self.committed
-                        && self.attempt < self.policy.max_retries
-                        && is_retryable(err)
-                        && !is_idle_timeout(err) =>
-                {
-                    let delay = self.policy.delay_for_attempt(self.attempt, None);
-                    self.attempt += 1;
-                    if let Some(obs) = &self.observer {
-                        obs(RetryNotice {
-                            attempt: self.attempt,
-                            max_retries: self.policy.max_retries,
-                            delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
-                            reason: compact_retry_reason(err),
-                        });
+                Some(Err(err)) if !self.committed && is_retryable(&err) && !is_idle_timeout(&err) => {
+                    let next = self.budget.lock().unwrap().next(err, true, None, None);
+                    match next {
+                        Ok((notice, delay)) => {
+                            if let Some(obs) = &self.observer {
+                                obs(notice);
+                            }
+                            self.pending = Some((self.reopen)(delay));
+                        }
+                        Err(err) => return Poll::Ready(Some(Err(err))),
                     }
-                    self.pending = Some((self.reopen)(delay));
-                    continue;
                 }
-                Some(Ok(event)) => self.committed |= commits_output(event),
-                _ => {}
+                Some(Ok(event)) => {
+                    self.committed |= commits_output(&event);
+                    return Poll::Ready(Some(Ok(event)));
+                }
+                item => return Poll::Ready(item),
             }
-            return Poll::Ready(item);
         }
     }
 }
@@ -1050,44 +1193,45 @@ pub(crate) fn is_idle_timeout(err: &ProviderError) -> bool {
     matches!(err, ProviderError::Transport { message, .. } if TEXTS.iter().any(|text| message.starts_with(text)))
 }
 
+/// Opens a stream that starts over while nothing of the answer was used. `opener` sends the request and shares the
+/// retries with it.
 pub(crate) async fn open_model_stream_with_opener<D, F>(
     opener: Arc<F>,
-    policy: RetryPolicy,
+    budget: RetryBudget,
     cancel: CancellationToken,
     idle: Duration,
     decoder: impl Fn() -> D + Send + Sync + 'static,
 ) -> Result<ModelStream, ProviderError>
 where
     D: SseEventDecoder + Unpin,
-    F: Fn(CancellationToken) -> BoxFuture<Result<(HttpSseResponse, HttpRequestSpec), ProviderError>>
+    F: Fn(SharedRetryBudget, CancellationToken) -> BoxFuture<Result<(HttpSseResponse, HttpRequestSpec), ProviderError>>
         + Send
         + Sync
         + 'static,
 {
+    let budget = Arc::new(Mutex::new(budget));
     let observer = current_retry_observer();
-    let (response, spec) = opener(cancel.clone()).await?;
+    let (response, spec) = opener(Arc::clone(&budget), cancel.clone()).await?;
     let inner = decode_response(response, &spec, decoder(), cancel.clone(), idle);
     let decoder = Arc::new(decoder);
-    let reopen_observer = observer.clone();
+    let (reopen_budget, reopen_observer) = (Arc::clone(&budget), observer.clone());
     let reopen = Box::new(move |delay| -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let opener = Arc::clone(&opener);
-        let cancel = cancel.clone();
-        let decoder = Arc::clone(&decoder);
-        let reopen_observer = reopen_observer.clone();
+        let (opener, decoder, budget) = (Arc::clone(&opener), Arc::clone(&decoder), Arc::clone(&reopen_budget));
+        let (cancel, observer) = (cancel.clone(), reopen_observer.clone());
         Box::pin(async move {
             tokio::select! {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 _ = tokio::time::sleep(delay) => {}
             }
-            let (response, spec) = if let Some(obs) = reopen_observer {
-                with_retry_observer(obs, opener(cancel.clone())).await?
-            } else {
-                opener(cancel.clone()).await?
+            let opened = opener(budget, cancel.clone());
+            let (response, spec) = match observer {
+                Some(observer) => with_retry_observer(observer, opened).await?,
+                None => opened.await?,
             };
             Ok(decode_response(response, &spec, decoder(), cancel, idle))
         })
     });
-    Ok(Box::pin(OpeningStream { inner, policy, attempt: 0, committed: false, observer, reopen, pending: None }))
+    Ok(Box::pin(OpeningStream { inner, budget, committed: false, observer, reopen, pending: None }))
 }
 
 pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
@@ -1098,19 +1242,20 @@ pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
     idle: Duration,
     decoder: impl Fn() -> D + Send + Sync + 'static,
 ) -> Result<ModelStream, ProviderError> {
-    let opener_policy = policy.clone();
     let opener = Arc::new(
-        move |cancel: CancellationToken| -> BoxFuture<Result<(HttpSseResponse, HttpRequestSpec), ProviderError>> {
-            let transport = Arc::clone(&transport);
-            let spec = spec.clone();
-            let opener_policy = opener_policy.clone();
+        move |budget: SharedRetryBudget,
+              cancel: CancellationToken|
+              -> BoxFuture<Result<(HttpSseResponse, HttpRequestSpec), ProviderError>> {
+            let (transport, spec) = (Arc::clone(&transport), spec.clone());
             Box::pin(async move {
-                let response = post_sse_with_retry(&transport, spec.clone(), &opener_policy, cancel).await?;
+                let classify = HttpTransportError::into_retry_parts;
+                let response = post_within_budget(&transport, &spec, &budget, &cancel, classify).await?;
                 Ok((response, spec))
             })
         },
     );
-    open_model_stream_with_opener(opener, policy, cancel, idle, decoder).await
+    let budget = RetryBudget::new(policy, MAX_HEADER_TIMEOUT_RETRY_TOTAL);
+    open_model_stream_with_opener(opener, budget, cancel, idle, decoder).await
 }
 
 /// 将单个 SSE 事件解码为零个或多个 `ModelEvent` 的状态机接口。
@@ -1454,7 +1599,9 @@ mod stream_hardening_tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let transport: Arc<dyn HttpTransport> = Arc::new(HangingHeaderTransport(Arc::clone(&hits)));
         let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
-        let res = post_sse_with_retry(&transport, spec, &RetryPolicy::default(), CancellationToken::new()).await;
+        let budget = Mutex::new(RetryBudget::new(RetryPolicy::default(), MAX_HEADER_TIMEOUT_RETRY_TOTAL));
+        let classify = HttpTransportError::into_retry_parts;
+        let res = post_within_budget(&transport, &spec, &budget, &CancellationToken::new(), classify).await;
         assert!(res.is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 1, "600s header timeout must not multiply by max_retries");
     }
@@ -1488,15 +1635,155 @@ mod stream_hardening_tests {
         assert!(!is_retryable(&quota), "no backoff outlasts an exhausted quota");
     }
 
+    struct VecStream(VecDeque<Result<Bytes, ProviderError>>);
+    impl Stream for VecStream {
+        type Item = Result<Bytes, ProviderError>;
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    fn transport_error(message: &str) -> ProviderError {
+        ProviderError::Transport { message: message.into(), retryable: true }
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_names_its_cause_and_hides_the_query() {
+        let refused = crate::free_port::free_port();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let breaks_off = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let _ = peer.read(&mut [0u8; 4096]).await;
+            peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart").await.unwrap();
+        });
+        let transport = ReqwestTransport::with_options(ClientOptions {
+            loopback: true,
+            ..ClientOptions::new(Duration::from_secs(10))
+        });
+        let post = |port: u16| {
+            let url = format!("http://127.0.0.1:{port}/v1/messages?key=secret-in-query");
+            transport.post_sse(HttpRequestSpec { url, headers: vec![], body: json!({}) }, CancellationToken::new())
+        };
+
+        let Err(HttpTransportError::Transport { message, retryable: true }) = post(refused).await else {
+            panic!("nobody listens there")
+        };
+        assert!(message.contains("os error"), "the system's own reason is missing: {message}");
+        assert!(message.contains(&format!("127.0.0.1:{refused}/v1/messages")), "{message}");
+        assert!(!message.contains("secret-in-query"), "{message}");
+
+        let mut body = post(breaks_off).await.expect("status 200").stream;
+        let err = loop {
+            match std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await.expect("the body is incomplete") {
+                Ok(_) => {}
+                Err(err) => break err,
+            }
+        };
+        server.await.unwrap();
+        let ProviderError::Transport { message, retryable: true } = err else { panic!("{err:?}") };
+        let layers = message.split(": ").count();
+        assert!(layers > 2, "only the outermost layer is there: {message}");
+    }
+
+    /// A 503 and an answer that breaks off take turns.
+    struct RefusesThenBreaksOff(Arc<AtomicUsize>);
+    impl HttpTransport for RefusesThenBreaksOff {
+        fn post_sse(
+            &self,
+            _req: HttpRequestSpec,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+            let refused = self.0.fetch_add(1, Ordering::SeqCst).is_multiple_of(2);
+            Box::pin(async move {
+                if refused {
+                    let busy = HttpStatusFailure { status: 503, body: "busy".into(), retry_after_ms: None };
+                    return Err(HttpTransportError::Status(busy));
+                }
+                let stream = VecStream(VecDeque::from([Err(transport_error("connection reset"))]));
+                Ok(HttpSseResponse { status: 200, stream: Box::pin(stream) })
+            })
+        }
+    }
+
+    struct NoDecoder;
+    impl SseEventDecoder for NoDecoder {
+        fn on_sse_event(&mut self, _event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusals_and_broken_answers_share_the_retries_and_the_last_error_says_so() {
+        for (max_retries, last_error) in [
+            (0, "HTTP 503 upstream error: busy"),
+            (1, "connection reset (gave up after 1 retry)"),
+            (2, "HTTP 503 upstream error: busy (gave up after 2 retries)"),
+            (5, "connection reset (gave up after 5 retries)"),
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let notices = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&notices);
+            let observer: RetryObserver = Arc::new(move |notice| observed.lock().unwrap().push(notice.attempt));
+            let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+            let opened = with_retry_observer(
+                observer,
+                open_model_stream(
+                    Arc::new(RefusesThenBreaksOff(Arc::clone(&requests))),
+                    spec,
+                    RetryPolicy { max_retries, ..RetryPolicy::default() },
+                    CancellationToken::new(),
+                    Duration::from_secs(5),
+                    || NoDecoder,
+                ),
+            )
+            .await;
+            let err = match opened {
+                Ok(mut stream) => std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await.unwrap().unwrap_err(),
+                Err(err) => err,
+            };
+            assert_eq!(err, transport_error(last_error));
+            assert_eq!(requests.load(Ordering::SeqCst), max_retries as usize + 1);
+            assert_eq!(*notices.lock().unwrap(), (1..=max_retries).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_retry_notice_names_the_status_and_not_digits_from_elsewhere() {
+        for (message, reason) in [
+            ("HTTP 529 overloaded_error: busy", "上游过载 (529)"),
+            ("HTTP 502 upstream error: bad gateway", "上游网关 502"),
+            ("HTTP 500 upstream error: request req_503502 failed", "上游内部错误 (500)"),
+            ("HTTP 520 upstream error: unknown", "上游错误 (520)"),
+            ("Gemini gateway HTTP 503 UNAVAILABLE: try later", "上游暂不可用 (503)"),
+            ("Gemini gateway HTTP 504 [AGY_TIMEOUT]: Timed out waiting for Gemini", "上游响应超时"),
+            ("Overloaded (overloaded_error)", "上游过载"),
+            ("error sending request for url (http://127.0.0.1:50234/v1): connection reset", "上游连接中断"),
+        ] {
+            assert_eq!(retry_reason(&transport_error(message)), reason, "{message}");
+        }
+    }
+
+    /// The server before a hot deploy and the one after it can be different versions.
+    #[test]
+    fn a_handed_over_retry_budget_keeps_its_wire_format() {
+        let sent = json!({
+            "max_retries": 5, "initial_backoff_ms": 500, "max_backoff_ms": 30_000, "multiplier": 2.0,
+            "attempt": 3, "header_timeout_elapsed_ms": 7, "max_header_timeout_retry_total_ms": 420_000,
+        });
+        let budget: RetryBudget = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!((budget.attempt, budget.policy.max_retries), (3, 5));
+        assert_eq!(serde_json::to_value(&budget).unwrap(), sent);
+
+        let mut without_multiplier = sent;
+        without_multiplier.as_object_mut().unwrap().remove("multiplier");
+        let budget: RetryBudget = serde_json::from_value(without_multiplier).unwrap();
+        assert_eq!(budget.policy.multiplier, 2.0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn opening_stream_retries_pre_output_transport_decode_error_unless_max_retries_zero() {
-        struct VecStream(VecDeque<Result<Bytes, ProviderError>>);
-        impl Stream for VecStream {
-            type Item = Result<Bytes, ProviderError>;
-            fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-                Poll::Ready(self.0.pop_front())
-            }
-        }
         struct DecodeErrorThenOkTransport {
             hits: Arc<AtomicUsize>,
         }

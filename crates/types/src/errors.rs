@@ -1,10 +1,10 @@
-//! Protocol JSON-RPC error codes (1.7) and deterministic rejection codes (1.8).
+//! Protocol JSON-RPC error codes and deterministic rejection codes.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 
-/// Standard and domain-specific JSON-RPC 2.0 error codes (SPEC 1.7).
+/// Standard and domain-specific JSON-RPC 2.0 error codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RpcErrorCode {
@@ -59,7 +59,7 @@ pub enum RpcErrorCode {
 }
 
 impl RpcErrorCode {
-    /// Complete list of SPEC 1.7 RPC error codes.
+    /// All RPC error codes.
     pub const ALL: &'static [RpcErrorCode] = &[
         Self::ParseError,
         Self::InvalidRequest,
@@ -154,7 +154,7 @@ impl fmt::Display for RpcErrorCode {
     }
 }
 
-/// Deterministic negative rejection codes for host tools & state machine (SPEC 1.8).
+/// Deterministic negative rejection codes for host tools and the state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RejectionCode {
@@ -183,7 +183,7 @@ pub enum RejectionCode {
 }
 
 impl RejectionCode {
-    /// Complete list of SPEC 1.8 rejection codes.
+    /// All rejection codes.
     pub const ALL: &'static [RejectionCode] = &[
         Self::StaleRevision,
         Self::AnchorMismatch,

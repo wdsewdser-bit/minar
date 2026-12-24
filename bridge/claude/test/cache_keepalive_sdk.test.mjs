@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { nativeCachePrefix, openCacheCatalog } from "../cache-baseline.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
+import { listen } from "./listen.mjs";
 
 test("real SDK restores the native system and tools against a loopback model fixture", { timeout: 45000 }, async () => {
   const cwd = await mkdtemp(join(tmpdir(), "keeper-sdk-offline-"));
@@ -59,7 +60,7 @@ test("real SDK restores the native system and tools against a loopback model fix
     emit("message_stop", {});
     res.end();
   });
-  await new Promise((r) => api.listen(0, "127.0.0.1", r));
+  const hostUrl = await listen(api);
   const old = await openCacheCatalog([definition], [{ name: "harness", always_load: true }], script);
   const env = {
     ...Object.fromEntries(
@@ -68,7 +69,7 @@ test("real SDK restores the native system and tools against a loopback model fix
         .map((k) => [k, undefined]),
     ),
     CLAUDE_CONFIG_DIR: profile,
-    ANTHROPIC_BASE_URL: "http://127.0.0.1:" + api.address().port,
+    ANTHROPIC_BASE_URL: hostUrl,
     ANTHROPIC_API_KEY: "offline-fixture",
     ANTHROPIC_MODEL: model,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: model,

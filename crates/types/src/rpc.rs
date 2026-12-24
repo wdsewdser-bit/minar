@@ -10,7 +10,7 @@ pub const RPC_SUBPROTOCOL: &str = "harness.rpc.v1";
 /// Maximum WebSocket frame size (1 MiB).
 pub const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Device authorization scopes (SPEC 1.1).
+/// What a paired device may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceScope {
@@ -48,7 +48,7 @@ pub struct InitializeParams {
 
 macro_rules! rpc_methods {
     ($( $(#[$meta:meta])* $variant:ident => $method:literal, )*) => {
-        /// Complete list of SPEC 1.3 RPC methods.
+        /// Every RPC method.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub enum RpcMethod {
             $( $(#[$meta])* #[serde(rename = $method)] $variant, )*

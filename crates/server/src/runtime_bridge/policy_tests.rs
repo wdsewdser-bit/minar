@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_modes_persist_and_apply_to_the_next_tool_call() {

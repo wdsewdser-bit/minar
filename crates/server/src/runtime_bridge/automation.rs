@@ -1225,7 +1225,7 @@ mod tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn automation_rpc_crud_run_and_makefun_migration() {
-        use super::super::w11_review_tests::{command as cmd, Fixture};
+        use super::super::test_support::{command as cmd, Fixture};
         let f = Fixture::new();
         let ws = tempfile::tempdir().unwrap();
 
@@ -1344,7 +1344,7 @@ mod tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_tick_still_runs_a_due_cron_exactly_once() {
-        use super::super::w11_review_tests::{command as cmd, Fixture};
+        use super::super::test_support::{command as cmd, Fixture};
         let f = Fixture::new();
         let ws = tempfile::tempdir().unwrap();
         let now = auth::now_ms() / MINUTE_MS * MINUTE_MS + 20_000;
@@ -1382,7 +1382,7 @@ mod tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repeated_run_command_opens_one_session() {
-        use super::super::w11_review_tests::{command as cmd, Fixture};
+        use super::super::test_support::{command as cmd, Fixture};
         let f = Fixture::new();
         let ws = tempfile::tempdir().unwrap();
         f.service

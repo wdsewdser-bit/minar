@@ -2,12 +2,16 @@
 //!
 //! 运行 / Run: cargo test -p harness-cli --test lan_link -- --ignored --nocapture
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_server::lan;
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpStream},
     path::PathBuf,
     process::{Child, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,10 +29,6 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn now_ms() -> i64 {

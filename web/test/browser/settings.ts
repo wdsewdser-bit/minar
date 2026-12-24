@@ -214,7 +214,11 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       );
       assert.ok(await evaluate("parseFloat(getComputedStyle(document.querySelector('.pair-code')).fontSize) >= 32"));
       await tab.resize(390, 844);
-      assert.ok((await evaluate(`${button("重新生成")}.offsetWidth`)) > 60, "the button keeps its text in one line");
+      const lines = `((text) => {
+        text.selectNodeContents(${button("重新生成")});
+        return new Set([...text.getClientRects()].map((box) => box.top)).size;
+      })(document.createRange())`;
+      assert.equal(await evaluate(lines), 1, "the button keeps its text in one line");
       await tab.resize(1440, 900);
       await section("advanced");
       await section("devices");

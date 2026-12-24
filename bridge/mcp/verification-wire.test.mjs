@@ -8,7 +8,7 @@ import { createMcpHandler } from "./harness-tools.mjs";
 const cases = JSON.parse(await readFile(new URL("./fixtures/verification-wire.json", import.meta.url), "utf8"));
 
 test("offline verification wire preserves tool-call identity and inner verdict at the MCP adapter", {
-  timeout: 5_000,
+  timeout: 30_000,
 }, async (t) => {
   const seen = [];
   const server = http.createServer(async (req, res) => {

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use harness_tools::windows_process::is_process_alive;
 
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 
 fn fake_server_script() -> PathBuf {

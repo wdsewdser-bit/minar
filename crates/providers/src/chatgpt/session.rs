@@ -205,7 +205,7 @@ impl Accounts {
             })
             .min_by_key(|c| c.until)
         else {
-            return provider_error(AuthError::LoginRequired);
+            return AuthError::LoginRequired.into();
         };
         let at = chrono::DateTime::from_timestamp_millis(recovery.until)
             .map(|t| t.to_rfc3339())
@@ -1188,7 +1188,7 @@ impl ChatGptSession {
                 return Ok(None);
             }
             let Some(current) = accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &bound.auth)) else {
-                return Err(provider_error(AuthError::LoginRequired));
+                return Err(AuthError::LoginRequired.into());
             };
             if current.eligible(now) {
                 return Ok(None);
@@ -1213,7 +1213,7 @@ impl ChatGptSession {
         };
         if let Some(index) = index {
             let next_active = index.active.clone();
-            self.store_index_async(index).await.map_err(provider_error)?;
+            self.store_index_async(index).await?;
             self.accounts.lock().unwrap().active = next_active;
             self.rotated();
         }
@@ -1267,7 +1267,7 @@ impl ChatGptSession {
             (position, now, cooldown, index, next)
         };
         let next_active = index.active.clone();
-        self.store_index_async(index).await.map_err(provider_error)?;
+        self.store_index_async(index).await?;
         let (rotated, all_cooling) = {
             let mut accounts = self.accounts.lock().unwrap();
             accounts.entries[position].record.cooldown = Some(cooldown);
@@ -1322,9 +1322,7 @@ impl ChatGptSession {
     }
     pub async fn import_codex(&self) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        let home =
-            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or(AuthError::InvalidConfig)?;
-        let path = std::path::PathBuf::from(home).join(".codex/auth.json");
+        let path = harness_process::user_home().ok_or(AuthError::InvalidConfig)?.join(".codex/auth.json");
         let metadata = tokio::fs::metadata(&path).await.map_err(|_| AuthError::LoginRequired)?;
         if metadata.len() > 1024 * 1024 {
             return Err(AuthError::InvalidTokens);
@@ -1405,14 +1403,7 @@ impl ChatGptSession {
         let this = self.clone();
         let prompt_code = code.clone();
         tokio::spawn(async move {
-            let work = async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(interval + 3)).await;
-                    if let Some(tokens) = this.oauth.device_poll(&id, &code).await? {
-                        break Ok(tokens);
-                    }
-                }
-            };
+            let work = this.oauth.device_approval(&id, &code, Duration::from_secs(interval + 3));
             let result = tokio::select! {_ = cancel.cancelled()=>return,r=timeout(Duration::from_secs(900),work)=>r.unwrap_or(Err(AuthError::ExpiredAttempt))};
             this.finish_login(&cancel, result, add).await;
         });
@@ -1553,8 +1544,8 @@ impl RequestProvider for SessionProvider {
         ChatGptProvider::subscription_capabilities()
     }
     fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.session.ensure_loaded_sync().map_err(provider_error)?;
-        let account = self.session.active().map_err(provider_error)?;
+        self.session.ensure_loaded_sync()?;
+        let account = self.session.active()?;
         // The handoff is a local checkpoint, not permission to forward an old
         // account's encrypted reasoning. Preserve public text and tool history.
         if let Some(boundary) = r.messages.iter().rposition(|m| {
@@ -1633,7 +1624,7 @@ impl RequestProvider for SessionProvider {
                 });
             }
         }
-        let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone()).map_err(provider_error)?);
+        let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone())?);
         let mut wire = match table.as_ref() {
             Some(table) => provider.prepare_with_capability_table(r, table)?,
             None => provider.prepare(r)?,
@@ -1682,9 +1673,9 @@ impl RequestProvider for SessionProvider {
                                 .into(),
                         });
                     }
-                    session.load().await.map_err(provider_error)?;
-                    let active = session.active().map_err(provider_error)?;
-                    let provider = Arc::new(session.adapter_for(&active, resolver.clone()).map_err(provider_error)?);
+                    session.load().await?;
+                    let active = session.active()?;
+                    let provider = Arc::new(session.adapter_for(&active, resolver.clone())?);
                     (key, active, provider, None)
                 }
             };
@@ -1698,7 +1689,7 @@ impl RequestProvider for SessionProvider {
             }
             let persistent = persistent::is_wire(&r.payload);
             if persistent {
-                let active = session.active().map_err(provider_error)?;
+                let active = session.active()?;
                 if !Arc::ptr_eq(&active.auth, &account.auth) || session.persistent_policy_for(&account).is_none() {
                     return Err(persistent::unavailable());
                 }
@@ -1727,7 +1718,7 @@ impl RequestProvider for SessionProvider {
             }
             let replacement = if persistent { None } else { session.replacement_for(&account).await? };
             if let Some(next) = replacement {
-                provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
+                provider = Arc::new(session.adapter_for(&next, resolver.clone())?);
                 account = next;
                 session.apply_service_tier(&mut r, &account)?;
             }
@@ -1764,7 +1755,7 @@ impl RequestProvider for SessionProvider {
                     return Err(error);
                 };
                 rotations += 1;
-                provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
+                provider = Arc::new(session.adapter_for(&next, resolver.clone())?);
                 account = next;
                 session.apply_service_tier(&mut r, &account)?;
                 replay_wire = r.clone();
@@ -1834,12 +1825,6 @@ impl futures_core::Stream for MeteredAccountStream {
     }
 }
 
-fn provider_error(e: AuthError) -> ProviderError {
-    if matches!(e, AuthError::Temporary | AuthError::KeyringUnavailable) {
-        return ProviderError::Transport { message: e.to_string(), retryable: e == AuthError::Temporary };
-    }
-    ProviderError::AuthRequired { message: format!("{e}; sign in again or explicitly select CPA / API key") }
-}
 async fn receive_callback(
     listener: TcpListener,
     port: u16,

@@ -49,7 +49,7 @@ pub(super) fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::Fixture;
+    use crate::runtime_bridge::test_support::Fixture;
 
     /// One active decision per entry of `(text, created, updated)`.
     fn add_notes(f: &Fixture, session: &str, notes: &[(String, i64, i64)]) {

@@ -5,6 +5,7 @@ use super::{
     oauth::{AuthorizationAttempt, CodeExchange},
 };
 use crate::BoxFuture;
+use harness_types::ProviderError;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -55,6 +56,17 @@ pub enum AuthError {
     #[error("OAuth returned invalid or expired credentials")]
     InvalidTokens,
 }
+/// A passing problem must not become `AuthRequired`: that marks the account as signed out.
+impl From<AuthError> for ProviderError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Temporary | AuthError::KeyringUnavailable => {
+                Self::Transport { message: error.to_string(), retryable: error == AuthError::Temporary }
+            }
+            _ => Self::AuthRequired { message: format!("{error}; sign in again or explicitly select CPA / API key") },
+        }
+    }
+}
 /// Identity is routing metadata bound to issuer-delivered/imported credentials.
 /// Decoding JWT claims is not signature verification; the upstream validates bearer tokens.
 #[derive(Clone, Serialize, Deserialize)]
@@ -93,6 +105,8 @@ pub trait OAuthTransport: Send + Sync + 'static {
 #[derive(Default)]
 struct State {
     cached: Option<TokenSet>,
+    /// The vault did not take `cached` yet; what it holds is used up.
+    unsaved: bool,
     terminal: Option<AuthError>,
     transient: Option<Instant>,
     generation: u64,
@@ -140,6 +154,7 @@ impl AuthManager {
             .map_err(|_| AuthError::Temporary)??;
         self.validate(&tokens, unix_now())?;
         self.keyring_store(&tokens).await?;
+        state.unsaved = false;
         // 显式授权划分独立纪元；普通 token 刷新只推进 generation。
         // Explicit authorization starts a new epoch; ordinary token refresh advances only generation.
         state.authorization_epoch += 1;
@@ -156,6 +171,7 @@ impl AuthManager {
         let mut state = self.state.clone().lock_owned().await;
         state.authorization_epoch += 1;
         state.cached = None;
+        state.unsaved = false;
         state.terminal = Some(AuthError::LoginRequired);
     }
     pub async fn access_token(&self, now_secs: u64) -> Result<String, AuthError> {
@@ -178,6 +194,9 @@ impl AuthManager {
             Some(t) => t.clone(),
             None => self.keyring_load().await?.ok_or(AuthError::LoginRequired)?,
         };
+        if state.unsaved {
+            state.unsaved = self.keyring_store(&tokens).await.is_err();
+        }
         self.validate_identity(&tokens)?;
         if !valid_secret(&tokens.access_token) || !valid_secret(&tokens.refresh_token) {
             return Err(AuthError::InvalidTokens);
@@ -229,7 +248,10 @@ impl AuthManager {
         now_secs: u64,
     ) -> Result<AccessCredential, AuthError> {
         // A different process may already have rotated this credential.
-        let disk = self.keyring_load().await?.ok_or(AuthError::LoginRequired)?;
+        let disk = match state.unsaved {
+            true => tokens.clone(),
+            false => self.keyring_load().await?.ok_or(AuthError::LoginRequired)?,
+        };
         self.validate_identity(&disk)?;
         if !valid_secret(&disk.refresh_token) || !valid_secret(&disk.access_token) {
             return Err(AuthError::InvalidTokens);
@@ -283,10 +305,8 @@ impl AuthManager {
             state.terminal = Some(e.clone());
             return Err(e);
         }
-        if let Err(e) = self.keyring_store(&next).await {
-            state.terminal = Some(e.clone());
-            return Err(e);
-        }
+        // The old refresh token is used up. Without the vault the new one lives in memory until a later save works.
+        state.unsaved = self.keyring_store(&next).await.is_err();
         let token = next.access_token.clone();
         state.generation += 1;
         state.cached = Some(next);

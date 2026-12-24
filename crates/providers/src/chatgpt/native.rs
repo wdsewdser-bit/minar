@@ -40,12 +40,12 @@ impl NativeOAuth {
         let status = response.status();
         if !status.is_success() {
             // Deliberately never propagate the provider's raw body, URLs or credentials.
-            return Err(if status.as_u16() == 400 || status.as_u16() == 401 || status.as_u16() == 403 {
-                AuthError::Permanent
-            } else if previous.is_some() {
-                AuthError::RefreshUncertain
-            } else {
-                AuthError::Temporary
+            return Err(match status.as_u16() {
+                400 | 401 | 403 => AuthError::Permanent,
+                // Turned away before the request was worked on: the refresh token is still good.
+                429 | 503 => AuthError::Temporary,
+                _ if previous.is_some() => AuthError::RefreshUncertain,
+                _ => AuthError::Temporary,
             });
         }
         let value: Value = response.json().await.map_err(|_| AuthError::InvalidTokens)?;
@@ -60,9 +60,20 @@ impl NativeOAuth {
             .await
             .map_err(|_| AuthError::Temporary)?;
         if !response.status().is_success() {
-            return Err(AuthError::AuthorizationDenied);
+            return Err(refused(response.status()));
         }
         response.json().await.map_err(|_| AuthError::InvalidTokens)
+    }
+    /// Asks until the user has confirmed the code. A passing network or server error costs one round, not the login.
+    pub async fn device_approval(&self, id: &str, code: &str, interval: Duration) -> Result<TokenSet, AuthError> {
+        loop {
+            tokio::time::sleep(interval).await;
+            match self.device_poll(id, code).await {
+                Ok(Some(tokens)) => return Ok(tokens),
+                Ok(None) | Err(AuthError::Temporary) => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
     pub async fn device_poll(&self, id: &str, code: &str) -> Result<Option<TokenSet>, AuthError> {
         let response = self
@@ -76,7 +87,7 @@ impl NativeOAuth {
             return Ok(None);
         }
         if !response.status().is_success() {
-            return Err(AuthError::AuthorizationDenied);
+            return Err(refused(response.status()));
         }
         let value: Value = response.json().await.map_err(|_| AuthError::InvalidTokens)?;
         self.exchange(CodeExchange {
@@ -152,6 +163,13 @@ pub fn browser_url(url: &str) -> Result<String, AuthError> {
         .append_pair("codex_cli_simplified_flow", "true")
         .append_pair("originator", "harness");
     Ok(url.into())
+}
+fn refused(status: reqwest::StatusCode) -> AuthError {
+    if status.as_u16() == 429 || status.is_server_error() {
+        AuthError::Temporary
+    } else {
+        AuthError::AuthorizationDenied
+    }
 }
 fn required(v: &Value, key: &str) -> Result<String, AuthError> {
     v[key]

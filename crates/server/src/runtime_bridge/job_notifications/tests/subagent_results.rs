@@ -109,13 +109,7 @@ async fn subagent_completions_keep_waking_without_user_input_after_twenty_turns(
         enqueue_subagent_result(&f, &sid, &child, &child, &result, false, n);
         jobs.wake_notifications();
         // Settle each result before enqueueing the next so all 21 wakes are separate.
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("completion {n} did not wake the session"));
+        delivered(&f, &id).await;
     }
     let inputs = f.events(&sid, "input.enqueued");
     assert_eq!(inputs.len(), 21);
@@ -201,7 +195,7 @@ async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving
         assert!(receipt.delivered_at.is_some());
         assert!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["deferred_delivery_message_id"].is_string());
     }
-    f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred",json!({
+    f.service.session_context_mutate(&f.admin,"session.revert",test_support::command("rewind-deferred",json!({
         "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
     }))).await.unwrap();
     assert!(row("already-kept").delivered_at.is_some());
@@ -221,7 +215,7 @@ async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving
         .session_context_mutate(
             &f.admin,
             "session.revert",
-            w11_review_tests::command(
+            test_support::command(
                 "undo-deferred-rewind",
                 json!({
                     "session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","undo":true
@@ -233,7 +227,7 @@ async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving
     for id in ["bridge-valid", "child-valid"] {
         assert!(row(id).delivered_at.is_some(), "{id}");
     }
-    f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred-again",json!({
+    f.service.session_context_mutate(&f.admin,"session.revert",test_support::command("rewind-deferred-again",json!({
         "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
     }))).await.unwrap();
     submit_deferred_results_turn(&f, &sid, "redeliver-survivors").await;

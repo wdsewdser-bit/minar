@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 use harness_runtime::actor::SessionActorState;
 use harness_tools::{JobKind, JobRegistry, JobState};
 use harness_types::TokenUsage;
@@ -24,6 +24,20 @@ async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
         .await
         .expect("job wake did not drain the queue")
         .unwrap();
+}
+
+/// The receipt of a notice, once a turn has taken it. `rounds` does not count a delivery to a busy session.
+async fn delivered(f: &Fixture, id: &str) -> JobNotificationRecord {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match f.service.store.get_job_notification(id).unwrap() {
+                Some(notice) if notice.delivered_at.is_some() => return notice,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{id} was not delivered"))
 }
 
 /// Wait until the notice is queued behind the running turn, whose request is out by then.
@@ -117,7 +131,7 @@ async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
     f.service
         .turn_send(
             &f.admin,
-            w11_review_tests::command(
+            test_support::command(
                 label,
                 json!({
                     "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":label}]

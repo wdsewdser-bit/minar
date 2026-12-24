@@ -1,4 +1,4 @@
-//! Four-tier abstract model pool and thinking-level selector types (SPEC 3.1).
+//! Four-tier abstract model pool and thinking-level selector types.
 
 use crate::ids::ProviderId;
 use serde::{Deserialize, Serialize};

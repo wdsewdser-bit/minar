@@ -85,7 +85,7 @@ impl LiveBlock {
     }
 }
 
-/// Non-persistent ephemeral notifications (SPEC 1.5).
+/// Notifications that are sent once and never stored.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 #[non_exhaustive]

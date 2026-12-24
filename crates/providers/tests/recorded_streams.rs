@@ -11,11 +11,11 @@ use futures_core::Stream;
 use harness_providers::anthropic::{count_cache_breakpoints, ANTHROPIC_CONTEXT_MANAGEMENT_BETA};
 use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
-    sse_bytes_to_model_stream_with_idle_timeout, validate_anthropic_effort, AnthropicConfig, AnthropicMaxEffort,
-    AnthropicProvider, AnthropicStreamDecoder, BoxFuture, CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig,
-    ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport,
-    HttpTransportError, ImageResolver, ModelStream, NormalizedUsage, RequestProvider, ReqwestTransport,
-    ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
+    sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder, BoxFuture,
+    CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
+    HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver,
+    ModelStream, NormalizedUsage, RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy,
+    SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -534,67 +534,37 @@ async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() 
     ));
 }
 
+/// `thinking` and `output_config` of a request to a Claude model at a level.
+fn claude_thinking(model: &str, level: ThinkingLevel) -> (Value, Value) {
+    let mut req = base_prepared_request("anthropic", model);
+    req.thinking = level;
+    let payload = AnthropicProvider::new(anthropic_test_config()).build_payload(&req).unwrap();
+    (payload["thinking"].clone(), payload["output_config"].clone())
+}
+
 #[test]
-fn anthropic_a1_model_thinking_mapping_and_unsupported_errors() {
-    let provider = AnthropicProvider::new(anthropic_test_config());
+fn a_claude_model_thinks_at_the_closest_level_it_has_and_shows_a_summary() {
+    use ThinkingLevel::{High, Low, Max, Medium, Off, Persistent, XHigh};
+    let at = |effort: &str| (json!({"type": "adaptive", "display": "summarized"}), json!({"effort": effort}));
 
-    // claude-opus-5-5: thinking 不能关 (Off -> CapabilityUnsupported); adaptive + low/medium/high/xhigh/max 均支持
-    let mut req_opus = base_prepared_request("anthropic", "claude-opus-5-5");
-    req_opus.thinking = ThinkingLevel::High;
-    let p_high = provider.build_payload(&req_opus).unwrap();
-    assert_eq!(p_high["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_high["output_config"], json!({"effort": "high"}));
+    for (level, effort) in [(Low, "low"), (Medium, "medium"), (High, "high"), (XHigh, "xhigh"), (Max, "max")] {
+        assert_eq!(claude_thinking("claude-opus-5-5", level), at(effort));
+    }
+    // Only ChatGPT has a level above Max.
+    assert_eq!(claude_thinking("claude-opus-5-5", Persistent), at("max"));
+    // This one has max but not xhigh.
+    assert_eq!(claude_thinking("claude-opus-4-6", XHigh), at("max"));
+    for model in ["claude-sonnet-5-5", "claude-haiku-5-5"] {
+        for level in [High, XHigh, Max] {
+            assert_eq!(claude_thinking(model, level), at("high"), "{model}");
+        }
+    }
 
-    req_opus.thinking = ThinkingLevel::XHigh;
-    let p_xhigh = provider.build_payload(&req_opus).unwrap();
-    assert_eq!(p_xhigh["output_config"], json!({"effort": "xhigh"}));
-    req_opus.thinking = ThinkingLevel::Max;
-    let p_max = provider.build_payload(&req_opus).unwrap();
-    assert_eq!(p_max["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_max["output_config"], json!({"effort": "max"}));
-
-    req_opus.thinking = ThinkingLevel::Off;
-    let err_opus_off = provider.build_payload(&req_opus).unwrap_err();
-    assert!(matches!(err_opus_off, ProviderError::CapabilityUnsupported { .. }));
-
-    // claude-sonnet-5-5: Off -> {"type":"between_tools"}（不带任何其它字段）；XHigh 支持且 effort <= high
-    let mut req_sonnet = base_prepared_request("anthropic", "claude-sonnet-5-5");
-    req_sonnet.thinking = ThinkingLevel::Off;
-    let p_sonnet_off = provider.build_payload(&req_sonnet).unwrap();
-    assert_eq!(p_sonnet_off["thinking"], json!({"type": "between_tools"}));
-    assert_eq!(p_sonnet_off["thinking"].as_object().unwrap().len(), 1);
-    assert!(p_sonnet_off.get("output_config").is_none());
-
-    req_sonnet.thinking = ThinkingLevel::Max;
-    let p_sonnet_xhigh = provider.build_payload(&req_sonnet).unwrap();
-    assert_eq!(p_sonnet_xhigh["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_sonnet_xhigh["output_config"], json!({"effort": "high"}));
-    assert!(matches!(
-        validate_anthropic_effort("claude-sonnet-5-5", AnthropicMaxEffort::High, "max"),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
-
-    // claude-haiku-5-5: Off -> {"type":"disabled"}；XHigh 支持且 effort <= high
-    let mut req_haiku = base_prepared_request("anthropic", "claude-haiku-5-5");
-    req_haiku.thinking = ThinkingLevel::Off;
-    let p_haiku_off = provider.build_payload(&req_haiku).unwrap();
-    assert_eq!(p_haiku_off["thinking"], json!({"type": "disabled"}));
-    assert!(p_haiku_off.get("output_config").is_none());
-
-    req_haiku.thinking = ThinkingLevel::XHigh;
-    let p_haiku_xhigh = provider.build_payload(&req_haiku).unwrap();
-    assert_eq!(p_haiku_xhigh["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_haiku_xhigh["output_config"], json!({"effort": "high"}));
-    assert!(matches!(
-        validate_anthropic_effort("claude-haiku-5-5", AnthropicMaxEffort::High, "xhigh"),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
-
-    // claude-fable-5-2: Off -> CapabilityUnsupported（绝不发 disabled）
-    let mut req_fable = base_prepared_request("anthropic", "claude-fable-5-2");
-    req_fable.thinking = ThinkingLevel::Off;
-    let err_fable = provider.build_payload(&req_fable).unwrap_err();
-    assert!(matches!(err_fable, ProviderError::CapabilityUnsupported { .. }));
+    // How a model stops thinking, and what the ones do that cannot.
+    assert_eq!(claude_thinking("claude-sonnet-5-5", Off), (json!({"type": "between_tools"}), Value::Null));
+    assert_eq!(claude_thinking("claude-haiku-5-5", Off), (json!({"type": "disabled"}), Value::Null));
+    assert_eq!(claude_thinking("claude-opus-5-5", Off), at("low"));
+    assert_eq!(claude_thinking("claude-fable-5-2", Off), at("low"));
 }
 
 #[test]
@@ -925,80 +895,183 @@ fn folded_variant_wire_payload_uses_only_the_advertised_model_id() {
     assert_eq!(payload["reasoning_effort"], "none");
 }
 
+/// A tool step of a reasoning model, as the runtime stores it.
+fn reasoning_step(seq: u64, provider_id: &str) -> Message {
+    let rationale = format!("tool rationale {seq}");
+    let call = Block::ToolUse {
+        call_id: CallId::new(format!("call-{seq}")),
+        name: "run_code".into(),
+        input: json!({"rationale": rationale}),
+        rationale: Some(rationale),
+    };
+    let mut msg = sample_message("assistant", seq, Role::Assistant, vec![call], true, false);
+    let native = |kind: &str, payload| NativeItem { backend: "responses".into(), kind: kind.into(), payload };
+    msg.native_items = vec![
+        native("request_backend", json!({ "provider_id": provider_id })),
+        native("reasoning", json!({"id": format!("rs_{seq}"), "encrypted_content": format!("enc-{seq}")})),
+    ];
+    msg
+}
+
+fn tool_result(seq: u64, role: Role) -> Message {
+    let result = Block::ToolResult {
+        call_id: CallId::new(format!("call-{}", seq - 1)),
+        content: "ok".into(),
+        is_error: false,
+        images: Vec::new(),
+        artifact_ref: None,
+    };
+    sample_message("result", seq, role, vec![result], true, false)
+}
+
+fn user_text(seq: u64) -> Message {
+    sample_message("user", seq, Role::User, vec![Block::Text { text: format!("turn {seq}") }], true, false)
+}
+
+/// The id of every reasoning item and tool call of a Responses request, in order.
+fn reasoning_and_calls(payload: &Value) -> Vec<&str> {
+    let items = payload["input"].as_array().unwrap().iter();
+    items
+        .filter_map(|item| (if item["type"] == "reasoning" { &item["id"] } else { &item["call_id"] }).as_str())
+        .collect()
+}
+
 #[test]
-fn responses_strips_native_reasoning_from_every_tool_step_by_default() {
+fn responses_sends_back_the_encrypted_reasoning_of_the_running_turn() {
     let mut req = base_prepared_request("openai", "gpt-6-sol");
-    let user =
-        |seq| sample_message("user", seq, Role::User, vec![Block::Text { text: format!("turn {seq}") }], true, false);
-    let assistant = |seq| {
-        let rationale = format!("tool rationale {seq}");
-        let mut msg = sample_message(
-            "assistant",
-            seq,
-            Role::Assistant,
-            vec![Block::ToolUse {
-                call_id: CallId::new(format!("call-{seq}")),
-                name: "run_code".into(),
-                input: json!({"rationale": rationale}),
-                rationale: Some(rationale),
-            }],
-            true,
-            false,
-        );
-        msg.native_items.push(NativeItem {
-            backend: "responses".into(),
-            kind: "reasoning".into(),
-            payload: json!({"id": format!("rs_{seq}"), "encrypted_content": format!("enc-{seq}")}),
-        });
-        msg
-    };
-    let result = |seq, role| {
-        sample_message(
-            "result",
-            seq,
-            role,
-            vec![Block::ToolResult {
-                call_id: CallId::new(format!("call-{}", seq - 1)),
-                content: "ok".into(),
-                is_error: false,
-                images: Vec::new(),
-                artifact_ref: None,
-            }],
-            true,
-            false,
-        )
-    };
     // Sandwich/actor may append a synthetic User message during a tool loop.
-    let mut synthetic = user(9);
+    let mut synthetic = user_text(9);
     synthetic.source = Provenance::CoreSynthetic;
     req.messages = vec![
-        user(1),
-        assistant(2),
-        result(3, Role::Tool),
-        user(4),
-        assistant(5),
-        result(6, Role::User),
-        assistant(7),
-        result(8, Role::User),
+        user_text(1),
+        reasoning_step(2, "openai"),
+        tool_result(3, Role::Tool),
+        user_text(4),
+        reasoning_step(5, "openai"),
+        tool_result(6, Role::User),
+        reasoning_step(7, "openai"),
+        tool_result(8, Role::User),
         synthetic,
     ];
     let provider = ResponsesProvider::new(responses_test_config());
-    assert!(provider.capabilities().can_strip_thinking_mid_tool_loop);
+    assert!(!provider.capabilities().can_strip_thinking_mid_tool_loop, "the context keeps it, too");
     let payload = provider.build_payload(&req).unwrap();
+    assert_eq!(
+        reasoning_and_calls(&payload),
+        ["call-2", "call-2", "rs_5", "call-5", "call-5", "rs_7", "call-7", "call-7"]
+    );
     let items = payload["input"].as_array().unwrap();
-    assert!(items.iter().all(|item| item["type"] != "reasoning"));
-    let results: Vec<_> = items
-        .iter()
-        .filter(|item| item["type"] == "function_call_output")
-        .map(|item| item["call_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(results, ["call-2", "call-5", "call-7"]);
+    assert_eq!(items[4], json!({"type": "reasoning", "id": "rs_5", "encrypted_content": "enc-5"}));
     let rationales: Vec<_> = items
         .iter()
         .filter(|item| item["type"] == "function_call")
         .map(|item| serde_json::from_str::<Value>(item["arguments"].as_str().unwrap()).unwrap()["rationale"].clone())
         .collect();
     assert_eq!(rationales, ["tool rationale 2", "tool rationale 5", "tool rationale 7"]);
+}
+
+#[test]
+fn responses_leaves_out_reasoning_that_the_endpoint_would_refuse() {
+    let mut elsewhere = reasoning_step(3, "another-provider");
+    elsewhere.native_items[1].payload["id"] = json!("rs_of_another_provider");
+    let mut plain = reasoning_step(5, "openai");
+    plain.native_items[1].payload = json!({"id": "rs_without_encrypted_content", "summary": []});
+    let mut unanswered = reasoning_step(7, "openai");
+    unanswered.blocks = vec![Block::Reasoning { text: "broken off".into(), signature: None }];
+    let mut req = base_prepared_request("openai", "gpt-6-sol");
+    req.messages = vec![
+        user_text(1),
+        elsewhere,
+        tool_result(4, Role::Tool),
+        plain,
+        tool_result(6, Role::Tool),
+        unanswered,
+        reasoning_step(8, "openai"),
+        tool_result(9, Role::Tool),
+    ];
+    let payload = ResponsesProvider::new(responses_test_config()).build_payload(&req).unwrap();
+    assert_eq!(reasoning_and_calls(&payload), ["call-3", "call-3", "call-5", "call-5", "rs_8", "call-8", "call-8"]);
+}
+
+#[tokio::test]
+async fn responses_answers_although_the_endpoint_cannot_read_the_reasoning() {
+    use harness_providers::keeper_http::{
+        with_native_stream_context, HttpStreamHub, NativeStreamContext, NativeStreamTracker,
+    };
+    let unreadable = r#"{"error":{"message":"The encrypted content for item rs_2 could not be verified.","type":"invalid_request_error","code":"invalid_encrypted_content"}}"#;
+    let answer = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"answer\"}\n\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n";
+    let mut req = base_prepared_request("openai", "gpt-6-sol");
+    req.messages = vec![user_text(1), reasoning_step(2, "openai"), tool_result(3, Role::Tool)];
+    for through_keeper in [false, true] {
+        let refusal = HttpStatusFailure { status: 400, retry_after_ms: None, body: unreadable.into() };
+        let transport = MockTransport::with_outcomes(vec![
+            MockOutcome::Error(HttpTransportError::Status(refusal)),
+            MockOutcome::StreamChunks { bytes: answer.into(), chunk_size: 64 },
+        ]);
+        let provider = ResponsesProvider::with_transport(responses_test_config(), transport.clone());
+        let started = provider.start(provider.prepare(req.clone()).unwrap(), CancellationToken::new());
+        let stream = if through_keeper {
+            let keeper = NativeStreamContext {
+                session_id: "session".into(),
+                run_id: "run".into(),
+                client: Arc::new(HttpStreamHub::with_transport(transport.clone())),
+                tracker: Arc::new(NativeStreamTracker::new()),
+                agy_gen_id: None,
+            };
+            with_native_stream_context(keeper, started).await
+        } else {
+            started.await
+        };
+
+        let events = collect_model_events(stream.unwrap()).await;
+        assert_eq!(events.first(), Some(&Ok(ModelEvent::TextDelta { text: "answer".into() })), "{through_keeper}");
+        assert!(events.iter().all(Result::is_ok), "{through_keeper}: {events:?}");
+        let requests = transport.seen_requests.lock().unwrap();
+        let sent: Vec<_> = requests.iter().map(|request| reasoning_and_calls(&request.body)).collect();
+        assert_eq!(sent, [vec!["rs_2", "call-2", "call-2"], vec!["call-2", "call-2"]], "{through_keeper}");
+        let next = provider.prepare(req.clone()).unwrap();
+        assert_eq!(reasoning_and_calls(&next.payload), ["call-2", "call-2"], "{through_keeper}: remembered");
+    }
+}
+
+#[tokio::test]
+async fn chat_answers_although_the_model_takes_no_pictures() {
+    let blob = BlobRef::from_bytes(b"pixels", "image/png");
+    let resolver = MapImageResolver::with_blob(&blob, b"pixels");
+    let screenshot = harness_types::ToolImage { blob, path: "shot.png".into(), width: 8, height: 4 };
+    let mut result = tool_result(3, Role::Tool);
+    if let Block::ToolResult { images, .. } = &mut result.blocks[0] {
+        images.push(screenshot);
+    }
+    let mut req = base_prepared_request("custom", "some-model");
+    req.messages = vec![user_text(1), reasoning_step(2, "custom"), result];
+
+    let refusal = r#"{"error":{"message":"messages[4].content must be a string","type":"invalid_request_error"}}"#;
+    let refusal = HttpStatusFailure { status: 400, retry_after_ms: None, body: refusal.into() };
+    let answer =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let transport = MockTransport::with_outcomes(vec![
+        MockOutcome::Error(HttpTransportError::Status(refusal)),
+        MockOutcome::StreamChunks { bytes: answer.into(), chunk_size: 64 },
+    ]);
+    let provider = ChatCompletionsProvider::with_transport(openai_chat_test_config(), transport.clone())
+        .with_image_resolver(resolver);
+    let wire = provider.prepare(req.clone()).unwrap();
+    let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
+    assert_eq!(events.first(), Some(&Ok(ModelEvent::TextDelta { text: "answer".into() })));
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let roles = |body: &Value| -> Vec<String> {
+        let messages = body["messages"].as_array().unwrap().iter();
+        messages.map(|message| message["role"].as_str().unwrap().to_owned()).collect()
+    };
+    let sent: Vec<_> = transport.seen_requests.lock().unwrap().iter().map(|request| roles(&request.body)).collect();
+    let text_only = vec!["system", "user", "assistant", "tool"];
+    assert_eq!(sent, [[text_only.clone(), vec!["user"]].concat(), text_only.clone()]);
+    assert_eq!(roles(&provider.prepare(req.clone()).unwrap().payload), text_only, "remembered for this model");
+    req.model_id = "other-model".into();
+    assert_eq!(roles(&provider.prepare(req).unwrap().payload).len(), 5, "another model is asked first");
 }
 
 #[tokio::test]

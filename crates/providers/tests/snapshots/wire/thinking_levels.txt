@@ -1,38 +1,38 @@
-anthropic anthropic/claude-fable-5-2 Off {"refused":"capability unsupported: thinking=off is not supported by model claude-fable-5-2"}
-anthropic anthropic/claude-fable-5-2 Low {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"low"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-fable-5-2 Medium {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"medium"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-fable-5-2 High {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"high"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-fable-5-2 XHigh {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-fable-5-2 Max {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"max"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-fable-5-2 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+anthropic anthropic/claude-fable-5-2 Off {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Low {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Medium {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 High {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 XHigh {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Max {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Persistent {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
 anthropic anthropic/claude-haiku-5-5 Off {"max_tokens":32000,"model":"claude-haiku-5-5","stream":true,"thinking":{"type":"disabled"}}
-anthropic anthropic/claude-haiku-5-5 Low {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"low"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-haiku-5-5 Medium {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"medium"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-haiku-5-5 High {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-haiku-5-5 XHigh {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-haiku-5-5 Max {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-haiku-5-5 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
-anthropic anthropic/claude-opus-5-6 Off {"refused":"capability unsupported: thinking=off is not supported by model claude-opus-5-6"}
-anthropic anthropic/claude-opus-5-6 Low {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-opus-5-6 Medium {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"medium"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-opus-5-6 High {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"high"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-opus-5-6 XHigh {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-opus-5-6 Max {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-opus-5-6 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
-anthropic anthropic/claude-sonnet-5-6 Off {"refused":"capability unsupported: thinking=off is not supported by model claude-sonnet-5-6"}
-anthropic anthropic/claude-sonnet-5-6 Low {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-sonnet-5-6 Medium {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"medium"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-sonnet-5-6 High {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"high"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-sonnet-5-6 XHigh {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-sonnet-5-6 Max {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/claude-sonnet-5-6 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+anthropic anthropic/claude-haiku-5-5 Low {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 Medium {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 High {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 XHigh {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 Max {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 Persistent {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Off {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Low {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Medium {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 High {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 XHigh {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Max {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Persistent {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Off {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Low {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Medium {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 High {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 XHigh {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Max {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Persistent {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
 anthropic anthropic/vendor-model-without-an-entry Off {"max_tokens":32000,"model":"vendor-model-without-an-entry","stream":true,"thinking":{"type":"disabled"}}
-anthropic anthropic/vendor-model-without-an-entry Low {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"low"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/vendor-model-without-an-entry Medium {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"medium"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/vendor-model-without-an-entry High {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"high"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/vendor-model-without-an-entry XHigh {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/vendor-model-without-an-entry Max {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"max"},"stream":true,"thinking":{"type":"adaptive"}}
-anthropic anthropic/vendor-model-without-an-entry Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+anthropic anthropic/vendor-model-without-an-entry Low {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry Medium {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry High {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry XHigh {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry Max {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry Persistent {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
 responses deepseek/deepseek-chat Off {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"none"},"stream":true}
 responses deepseek/deepseek-chat Low {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"low"},"stream":true}
 responses deepseek/deepseek-chat Medium {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"medium"},"stream":true}

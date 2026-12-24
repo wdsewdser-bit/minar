@@ -185,19 +185,21 @@ pub struct AgyBucketQuota {
 }
 
 impl AgyBucketQuota {
-    pub fn is_exhausted(&self) -> bool {
-        let fh_zero = self.five_hour.as_ref().is_some_and(|w| w.remaining_fraction <= 0.0);
-        let wk_zero = self.weekly.as_ref().is_some_and(|w| w.remaining_fraction <= 0.0);
-        fh_zero || wk_zero
+    fn windows(&self) -> impl Iterator<Item = &QuotaWindow> {
+        [&self.five_hour, &self.weekly].into_iter().flatten()
     }
 
-    pub fn earliest_reset_time(&self) -> Option<&str> {
-        let fh_zero = self.five_hour.as_ref().filter(|w| w.remaining_fraction <= 0.0).map(|w| w.reset_time.as_str());
-        let wk_zero = self.weekly.as_ref().filter(|w| w.remaining_fraction <= 0.0).map(|w| w.reset_time.as_str());
-        fh_zero
-            .or(wk_zero)
-            .or_else(|| self.five_hour.as_ref().map(|w| w.reset_time.as_str()))
-            .or_else(|| self.weekly.as_ref().map(|w| w.reset_time.as_str()))
+    pub fn is_exhausted(&self) -> bool {
+        self.windows().any(|window| window.remaining_fraction <= 0.0)
+    }
+
+    /// When the account works again: every exhausted window has to reset first. With quota left, the next reset.
+    pub fn usable_again_at(&self) -> Option<&str> {
+        self.windows()
+            .filter(|window| window.remaining_fraction <= 0.0)
+            .max_by_key(|window| chrono::DateTime::parse_from_rfc3339(&window.reset_time).ok())
+            .or_else(|| self.windows().next())
+            .map(|window| window.reset_time.as_str())
     }
 }
 
@@ -225,20 +227,16 @@ pub fn bucket_for_model(model_id: &str) -> QuotaBucketId {
     resolve_quota_bucket(&ProviderId::new("agy"), model_id, None, None)
 }
 
-pub(super) fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
-}
-
 pub fn default_agents_dir() -> Option<PathBuf> {
-    user_home_dir().map(|h| h.join(".gemini").join("config").join("agents"))
+    harness_process::user_home().map(|h| h.join(".gemini").join("config").join("agents"))
 }
 
 pub fn default_brain_dir() -> Option<PathBuf> {
-    user_home_dir().map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
+    harness_process::user_home().map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
 }
 
 pub fn default_mcp_config_path() -> Option<PathBuf> {
-    user_home_dir().map(|h| h.join(".gemini").join("config").join("mcp_config.json"))
+    harness_process::user_home().map(|h| h.join(".gemini").join("config").join("mcp_config.json"))
 }
 
 pub fn default_mcp_server_script() -> Option<PathBuf> {
@@ -734,6 +732,22 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
         argon.weekly = None;
     }
     Ok(AgyQuotaSnapshot { gemini, argon, raw_groups: Value::Array(groups.clone()) })
+}
+
+#[test]
+fn an_exhausted_quota_names_the_reset_of_its_last_empty_window() {
+    let window = |remaining_fraction, reset_time: &str| {
+        let [id, name, window] = [(); 3].map(|()| String::new());
+        Some(QuotaWindow { id, name, window, remaining_fraction, reset_time: reset_time.into() })
+    };
+    let quota = |five_hour, weekly| AgyBucketQuota { bucket_id: bucket_for_model("gemini"), five_hour, weekly };
+    let (soon, late) = ("2026-11-16T05:00:00Z", "2026-11-16T04:00:00-08:00");
+    assert_eq!(quota(window(0.0, soon), window(0.0, late)).usable_again_at(), Some(late));
+    assert_eq!(quota(window(0.0, late), window(0.0, soon)).usable_again_at(), Some(late));
+    assert_eq!(quota(window(0.0, soon), window(0.5, late)).usable_again_at(), Some(soon));
+    assert_eq!(quota(window(0.5, soon), window(0.0, late)).usable_again_at(), Some(late));
+    assert_eq!(quota(window(0.5, soon), window(0.5, late)).usable_again_at(), Some(soon));
+    assert_eq!(quota(None, None).usable_again_at(), None);
 }
 
 #[cfg(test)]

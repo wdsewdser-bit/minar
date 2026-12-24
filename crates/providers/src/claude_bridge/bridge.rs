@@ -5,14 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness_types::{
-    BackendAck, BackendCommand, BackendEvent, ModelEvent, NativeItem, OpenSession, OpenedBackend, ProviderError,
-    RequestCapabilities, ThinkingLevel,
+    BackendAck, BackendCommand, BackendEvent, ModelEvent, NativeItem, ProviderError, RequestCapabilities, ThinkingLevel,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BackendControl, BackendStream, BoxFuture, SessionBackendFactory};
+use crate::{BackendControl, BackendStream, BoxFuture};
 
 use super::config::*;
 use super::process::*;
@@ -351,7 +350,13 @@ impl ClaudeBridge {
         }
     }
 
-    /// 运行中向活跃会话发送 Steer 插话 / Send mid-turn steer message to active Claude session.
+    /// Stops the turn of this run. A run that is over, or another run of the same session, is left alone.
+    pub fn signal_run_cancel(&self, run_id: &str) -> bool {
+        let turns = self.active_turns.lock().expect("active_turns");
+        turns.values().find(|turn| turn.run_id == run_id).is_some_and(|turn| turn.cancel_tx.send(()).is_ok())
+    }
+
+    /// Hands a message to the running turn. The answer says whether the turn took it.
     pub fn signal_session_steer(
         &self,
         session_id: &str,
@@ -393,7 +398,6 @@ impl ClaudeBridge {
                         safe_rewind_anchors: Vec::new(),
                         last_safe_rewind_anchor: None,
                         last_assistant_uuid: None,
-                        pending_rewind: None,
                         start_gate: Arc::new(tokio::sync::Mutex::new(())),
                         pending_warnings: Vec::new(),
                         emitted_startup_warnings: false,
@@ -753,10 +757,7 @@ impl ClaudeBridge {
                 }
 
                 if channel == ClaudeChannel::InteractiveCli
-                    && (!options.image_content.is_empty()
-                        || options.resume_session_at.is_some()
-                        || options.use_safe_anchor
-                        || guard.pending_rewind.is_some())
+                    && (!options.image_content.is_empty() || options.resume_session_at.is_some())
                 {
                     return Err(ProviderError::CapabilityUnsupported {
                         capability: "Interactive Claude CLI does not support images or rewind; select an SDK channel"
@@ -767,8 +768,7 @@ impl ClaudeBridge {
                     let interactive = channel == ClaudeChannel::InteractiveCli;
                     let known_other_profile = guard.process_selfcheck.is_some()
                         && (guard.process_channel == ClaudeChannel::InteractiveCli) != interactive;
-                    let is_interactive_transcript = std::env::var_os("USERPROFILE")
-                        .map(PathBuf::from)
+                    let is_interactive_transcript = harness_process::user_home()
                         .and_then(|home| {
                             resolve_claude_transcript_path(
                                 native,
@@ -786,11 +786,7 @@ impl ClaudeBridge {
                 // The start gate serializes real turns and keepalive. Rewind still
                 // needs the adopted bridge's anchor/diagnostic state for this turn.
                 let mut refresh_adopted = false;
-                if !needs_spawn
-                    && guard.pending_rewind.is_none()
-                    && options.resume_session_at.is_none()
-                    && !options.use_safe_anchor
-                {
+                if !needs_spawn && options.resume_session_at.is_none() {
                     if let (Some(adopted), Some(client), Some(native_id)) =
                         (&guard.adopted_bridge, &guard.process, &guard.claude_session_id)
                     {
@@ -939,24 +935,9 @@ impl ClaudeBridge {
                     retryable: false,
                 })?;
 
-                // Explicit options are a complete reservation and take precedence over the legacy command slot.
-                let queued_rewind = guard.pending_rewind.take().filter(|_| options.resume_session_at.is_none());
-                if queued_rewind.as_ref().is_some_and(|pending| {
-                    guard.claude_session_id.as_deref() != Some(pending.native_session_id.as_str())
-                }) {
-                    return Err(ProviderError::Protocol {
-                        message: "UNSAFE_REWIND_ANCHOR: the native Claude session changed after reservation".to_owned(),
-                    });
-                }
-                let effective_resume_at = options
-                    .resume_session_at
-                    .clone()
-                    .or_else(|| queued_rewind.as_ref().map(|r| r.resume_session_at.clone()));
-                let effective_squash =
-                    options.system_squash.clone().or_else(|| queued_rewind.and_then(|r| r.system_squash));
-
+                let rewind_to = options.resume_session_at.as_deref();
                 let active_caps = &guard.process_selfcheck.as_ref().expect("live Claude selfcheck").capabilities;
-                if (effective_resume_at.is_some() || options.use_safe_anchor) && !active_caps.rewind_available {
+                if rewind_to.is_some() && !active_caps.rewind_available {
                     let reason = guard
                         .process_selfcheck
                         .as_ref()
@@ -965,7 +946,7 @@ impl ClaudeBridge {
                     return Err(ProviderError::CapabilityUnsupported { capability: format!("rewind_to: {reason}") });
                 }
 
-                let effective_prompt = match effective_squash.filter(|s| !s.trim().is_empty()) {
+                let effective_prompt = match options.system_squash.as_deref().filter(|s| !s.trim().is_empty()) {
                     Some(sq) => format!("[Rewind-Squash Summary]\n{sq}\n\n{user_prompt}"),
                     None => user_prompt.clone(),
                 };
@@ -1028,12 +1009,8 @@ impl ClaudeBridge {
                 if let Some(ref csid) = guard.claude_session_id {
                     turn_params["session_id"] = json!(csid);
                 }
-                if let Some(ref anchor) = effective_resume_at {
+                if let Some(anchor) = rewind_to {
                     turn_params["resume_session_at"] = json!(anchor);
-                } else if options.use_safe_anchor {
-                    turn_params["use_safe_anchor"] = json!(true);
-                }
-                if effective_resume_at.is_some() || options.use_safe_anchor {
                     if let Some(path) = guard.claude_session_id.as_deref().and_then(|id| {
                         resolve_claude_transcript_path(
                             id,
@@ -1053,8 +1030,7 @@ impl ClaudeBridge {
                     turn_params["mcp_config_path"] = json!(mb.mcp_config_path.to_string_lossy());
                 }
 
-                let op_name =
-                    if effective_resume_at.is_some() || options.use_safe_anchor { "rewind" } else { "send_turn" };
+                let op_name = if rewind_to.is_some() { "rewind" } else { "send_turn" };
 
                 if let Some(cb) = options.mcp_env.as_ref().and_then(|mcp| mcp.on_turn_tool_cancel.as_ref()) {
                     cb(turn_tool_cancel.clone());
@@ -1231,7 +1207,6 @@ impl ClaudeBridge {
                                     && !terminal_announced
                                     && parser.pending_finished.is_none()
                                     && parser.claude_session_id.is_some()
-                                    && guard.pending_rewind.is_none()
                                     && client.pending_rpcs.lock().unwrap().is_empty()
                                 {
                                     let batch = ClaudeRunningBatch {
@@ -1478,169 +1453,14 @@ impl ClaudeBridge {
     }
 }
 
-impl SessionBackendFactory for ClaudeBridge {
-    fn open(&self, spec: OpenSession) -> BoxFuture<Result<OpenedBackend, ProviderError>> {
-        let sid = spec.session_id.as_str().to_owned();
-        let entry = self.ensure_session_entry(&sid, &spec.model_id, &spec.workspace_root, &spec.system_layers);
-        let selfcheck_fut = self.startup_self_check();
-        let resume_ref = spec.resume_checkpoint_ref.clone();
-        let thinking = spec.thinking;
-        Box::pin(async move {
-            let report = selfcheck_fut.await;
-            {
-                let mut g = entry.state.lock().await;
-                g.thinking = thinking;
-                if let Some(ref cp) = resume_ref {
-                    g.claude_session_id = Some(cp.clone());
-                }
-                g.pending_warnings = report.warnings.clone();
-            }
-            if !report.available {
-                return Err(ProviderError::CapabilityUnsupported {
-                    capability: format!("claude_bridge: {}", report.error.as_deref().unwrap_or("unavailable")),
-                });
-            }
-            Ok(OpenedBackend {
-                session_id: spec.session_id,
-                provider_id: spec.provider_id,
-                capabilities: entry.apply_capabilities(report.capabilities),
-                backend_session_ref: resume_ref,
-            })
-        })
-    }
-}
-
 impl BackendControl for ClaudeBridge {
     fn command(&self, cmd: BackendCommand) -> BoxFuture<Result<BackendAck, ProviderError>> {
-        match cmd {
-            BackendCommand::CancelStep { run_id, .. } => {
-                let matched = {
-                    let turns = self.active_turns.lock().expect("active_turns");
-                    turns
-                        .iter()
-                        .find(|(_, c)| c.run_id == run_id.as_str())
-                        .map(|(sid, c)| (sid.clone(), c.cancel_tx.clone()))
-                };
-                if let Some((sid, tx)) = matched {
-                    let _ = tx.send(());
-                    Box::pin(async move {
-                        Ok(BackendAck {
-                            accepted: true,
-                            ack_ref: Some(sid),
-                            detail: Some("cancel signaled".to_owned()),
-                        })
-                    })
-                } else {
-                    Box::pin(async move {
-                        Ok(BackendAck {
-                            accepted: false,
-                            ack_ref: None,
-                            detail: Some("no active turn for run_id".to_owned()),
-                        })
-                    })
-                }
-            }
-            BackendCommand::Steer { run_id, text } => {
-                let matched_sid = {
-                    let turns = self.active_turns.lock().expect("active_turns");
-                    turns.iter().find(|(_, c)| c.run_id == run_id.as_str()).map(|(sid, _)| sid.clone())
-                };
-                if let Some(sid) = matched_sid {
-                    let steer_fut = self.signal_session_steer(&sid, text);
-                    Box::pin(async move {
-                        let ok = steer_fut.await?;
-                        Ok(BackendAck {
-                            accepted: ok,
-                            ack_ref: Some(sid),
-                            detail: Some(if ok { "steered" } else { "steer ignored" }.to_owned()),
-                        })
-                    })
-                } else {
-                    Box::pin(async move {
-                        Ok(BackendAck {
-                            accepted: false,
-                            ack_ref: None,
-                            detail: Some("no active turn to steer".to_owned()),
-                        })
-                    })
-                }
-            }
-            BackendCommand::RewindTo { checkpoint_id: _, backend_checkpoint_ref, system_squash } => {
-                let caps = self.capabilities();
-                if !caps.rewind_available {
-                    let reason = self
-                        .cached_self_check()
-                        .and_then(|r| r.error)
-                        .unwrap_or_else(|| "rewind_available=false (degraded to window-handoff only)".to_owned());
-                    return Box::pin(async move {
-                        Err(ProviderError::CapabilityUnsupported { capability: format!("rewind_to: {reason}") })
-                    });
-                }
-
-                // BackendControl has no caller session or checkpoint->session mapping. Never guess.
-                let Some(anchor) = backend_checkpoint_ref.as_deref() else {
-                    return Box::pin(async move {
-                        Err(ProviderError::Protocol {
-                        message: "AMBIGUOUS_REWIND_TARGET: checkpoint_id cannot identify a Claude session; provide backend_checkpoint_ref or call prepare_rewind(session_id, ...)".to_owned(),
-                    })
-                    });
-                };
-                let candidates: Option<Vec<String>> = self
-                    .sessions
-                    .lock()
-                    .expect("sessions")
-                    .iter()
-                    .map(|(sid, entry)| {
-                        entry
-                            .state
-                            .try_lock()
-                            .ok()
-                            .map(|g| g.safe_rewind_anchors.iter().any(|a| a == anchor).then(|| sid.clone()))
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .map(|items| items.into_iter().flatten().collect());
-                let sid = match candidates.as_deref() {
-                    Some([sid]) => sid.clone(),
-                    _ => {
-                        return Box::pin(async move {
-                            Err(ProviderError::Protocol {
-                        message: "AMBIGUOUS_REWIND_TARGET: cannot uniquely identify an idle Claude session for anchor".to_owned(),
-                    })
-                        })
-                    }
-                };
-                let res = self.prepare_rewind(&sid, Some(anchor), &system_squash);
-                Box::pin(async move {
-                    let uuid = res?;
-                    Ok(BackendAck {
-                        accepted: true,
-                        ack_ref: Some(uuid),
-                        detail: Some(format!("scheduled resumeSessionAt for session {sid}")),
-                    })
-                })
-            }
-            BackendCommand::UpdateThinking { thinking } => {
-                let entries: Vec<_> = self.sessions.lock().expect("sessions").values().cloned().collect();
-                for entry in entries {
-                    if let Ok(mut g) = entry.state.try_lock() {
-                        g.thinking = thinking;
-                    }
-                }
-                Box::pin(async move { Ok(BackendAck { accepted: true, ack_ref: None, detail: None }) })
-            }
-            BackendCommand::Shutdown => {
-                let sids: Vec<String> = self.sessions.lock().expect("sessions").keys().cloned().collect();
-                for sid in &sids {
-                    self.close_session(sid);
-                }
-                Box::pin(async move {
-                    Ok(BackendAck {
-                        accepted: true,
-                        ack_ref: None,
-                        detail: Some(format!("closed {} session(s)", sids.len())),
-                    })
-                })
-            }
-        }
+        let BackendCommand::CancelStep { run_id, .. } = cmd else {
+            return Box::pin(async {
+                Err(ProviderError::CapabilityUnsupported { capability: "backend command".to_owned() })
+            });
+        };
+        let accepted = self.signal_run_cancel(run_id.as_str());
+        Box::pin(async move { Ok(BackendAck { accepted, ack_ref: None, detail: None }) })
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_run_code_results_read_as_text_and_keep_problems() {

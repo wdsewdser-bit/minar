@@ -18,8 +18,6 @@ pub const DEFAULT_CLAUDE_TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_CLAUDE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// SPEC 5.2 / FEASIBILITY C3: 首轮与续接不可控固定开销常数 / Fixed overhead constants.
-pub const CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS: u64 = 870;
-pub const CLAUDE_RESUME_FIXED_DELTA_TOKENS: u64 = 620;
 pub const CLAUDE_CACHE_TTL_SECS: u64 = 3600;
 
 /// Machine-wide native Claude channel. The SDK choices share one transcript directory.
@@ -137,7 +135,6 @@ pub struct ClaudeTurnOptions {
     /// 重启后从持久化存储读回的 claude_session_id；仅在内存中尚无会话时套用。
     /// Persisted claude_session_id restored after a restart (only applied when none is live).
     pub restore_session_id: Option<String>,
-    pub use_safe_anchor: bool,
     pub system_squash: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
     pub streaming_input: bool,
@@ -161,7 +158,6 @@ impl Default for ClaudeTurnOptions {
             effort_levels: None,
             resume_session_at: None,
             restore_session_id: None,
-            use_safe_anchor: false,
             system_squash: None,
             mcp_env: None,
             streaming_input: true,
@@ -238,16 +234,6 @@ impl ClaudeSelfCheckReport {
     }
 }
 
-/// 尾部剥离执行结果 / Outcome of Idle-boundary tail thinking strip.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaudeTailStripResult {
-    pub changed: bool,
-    pub stripped_blocks: usize,
-    pub dropped_entries: usize,
-    pub backup_path: Option<String>,
-    pub reason: Option<String>,
-}
-
 /// 解析 Node 可执行文件路径 / Resolve Node.js binary path.
 pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
     if let Some(p) = configured {
@@ -289,10 +275,6 @@ pub fn default_claude_bridge_script() -> Option<PathBuf> {
     None
 }
 
-pub(super) fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
-}
-
 /// 解析 Claude 配置目录（默认 `~/.claude`）/ Resolve Claude config directory.
 pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = configured {
@@ -304,14 +286,19 @@ pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    user_home_dir().map(|h| h.join(".claude"))
+    harness_process::user_home().map(|h| h.join(".claude"))
 }
 
 /// 计算与 Node `path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-')` 一致的项目目录 slug。
 pub fn compute_claude_project_slug(cwd: &Path) -> String {
     let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cleaned = harness_process::path_for_node(&resolved);
-    cleaned.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    // JavaScript counts UTF-16 units: a character outside the basic plane becomes two dashes.
+    let units = cleaned.to_string_lossy();
+    units
+        .encode_utf16()
+        .map(|unit| u8::try_from(unit).ok().filter(u8::is_ascii_alphanumeric).map_or('-', char::from))
+        .collect()
 }
 
 /// 推导 Claude 会话转写 `.jsonl` 默认路径 / Resolve default Claude session transcript path.
@@ -334,36 +321,16 @@ pub fn normalize_claude_model(model_id: &str) -> String {
     crate::capabilities::CapabilityTable::default().normalize_claude_model(model_id)
 }
 
-/// 将 `ThinkingLevel` 映射为 Claude `effort` 与 `max_thinking_tokens`（查统一能力表）。
+/// The effort and the thinking budget that Claude Code gets for a level.
 pub fn thinking_level_to_bridge_params(model_id: &str, thinking: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
-    let table = crate::capabilities::CapabilityTable::default();
-    use crate::capabilities::{
-        anthropic_upper_effort, AnthropicMaxEffort, AnthropicThinkingMode, ProviderThinkingMode,
-    };
-    let thinking = match thinking {
-        ThinkingLevel::XHigh | ThinkingLevel::Max => {
-            let limit = match table.resolve("claude-bridge", "claude-bridge", model_id).map(|e| e.thinking_mode) {
-                Some(ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive { max_effort, .. })) => max_effort,
-                _ if model_id.to_ascii_lowercase().contains("haiku") => AnthropicMaxEffort::High,
-                _ => AnthropicMaxEffort::Max,
-            };
-            anthropic_upper_effort(limit, thinking)
-        }
-        level => level,
-    };
-    bridge_effort_params(thinking)
+    let table = crate::capabilities::CapabilityTable::shared();
+    bridge_effort_params(table.claude_level("claude-bridge", "claude-bridge", model_id, thinking))
 }
 
-pub(super) fn bridge_effort_params(thinking: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
-    match thinking {
-        ThinkingLevel::Off => (None, Some(0)),
-        ThinkingLevel::Low => (Some("low"), Some(1024)),
-        ThinkingLevel::Medium => (Some("medium"), Some(4096)),
-        ThinkingLevel::High => (Some("high"), Some(8192)),
-        ThinkingLevel::XHigh => (Some("xhigh"), Some(16384)),
-        ThinkingLevel::Max => (Some("max"), Some(16384)),
-        ThinkingLevel::Persistent => (None, None),
-    }
+/// For a level the model is known to have.
+pub(super) fn bridge_effort_params(level: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
+    let effort = (level != ThinkingLevel::Off).then(|| crate::capabilities::thinking_level_suffix(level));
+    (effort, Some(crate::capabilities::claude_thinking_budget(level)))
 }
 
 /// 剥离 `mcp__harness__` 前缀还原经典工具名 / Restore canonical tool name from MCP prefix.

@@ -3,7 +3,7 @@
 use harness_providers::claude_bridge::{SpawnedClaudeBridge, SystemClaudeBridgeRunner};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     io::{self, Read, Write},
     path::PathBuf,
     sync::{
@@ -240,20 +240,34 @@ impl BridgeBroker {
     ) -> io::Result<()> {
         match cmd {
             BridgeCommand::BridgeSpawn { bridge_id, node_bin, script_path, cwd, env_vars } => {
-                let children = self.0.clone();
+                let (children, id) = (self.0.clone(), bridge_id.clone());
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut children = children.lock().unwrap();
-                    if children.contains_key(&bridge_id) {
-                        return Err("bridge already exists".to_string());
+                    let exists = || "bridge already exists".to_string();
+                    if children.lock().unwrap().contains_key(&bridge_id) {
+                        return Err(exists());
                     }
+                    // This takes seconds on a busy machine, and every other bridge needs the table.
                     let child = SystemClaudeBridgeRunner::spawn_keeper_owned(&node_bin, &script_path, &cwd, &env_vars)
                         .map_err(|e| e.to_string())?;
-                    children.insert(bridge_id, OwnedChild::new(child));
-                    Ok(())
+                    let child = OwnedChild::new(child);
+                    match children.lock().unwrap().entry(bridge_id) {
+                        Entry::Occupied(_) => Err(exists()),
+                        Entry::Vacant(entry) => {
+                            entry.insert(child);
+                            Ok(())
+                        }
+                    }
                 })
                 .await
                 .map_err(io::Error::other)?;
-                status(&mut link, result.err()).await
+                let started = result.is_ok();
+                let answered = status(&mut link, result.err()).await;
+                if started && answered.is_err() {
+                    // Whoever asked for it has given up and counts the start as failed.
+                    let child = self.0.lock().unwrap().remove(&id);
+                    tokio::task::spawn_blocking(move || drop(child)).await.map_err(io::Error::other)?;
+                }
+                answered
             }
             BridgeCommand::BridgeGate { bridge_id, deploy_id, decision, line } => {
                 let io = self.0.lock().unwrap().get(&bridge_id).map(|child| child.io.clone());

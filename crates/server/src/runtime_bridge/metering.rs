@@ -255,163 +255,167 @@ impl RuntimeService {
 
     pub fn usage_get(&self, params: Value) -> Result<Value> {
         let mut result = crate::usage::get(&self.registry, params["refresh"] == true);
-        result["cache_ttl_remaining_ms"] = Value::Null;
-        result["cache_remaining_ms"] = Value::Null;
-        result["cache_last_activity_ms"] = Value::Null;
-        result["cache_ttl_ms"] = Value::Null;
-        result["cache_expires_at_ms"] = Value::Null;
+        for field in [
+            "cache_ttl_remaining_ms",
+            "cache_remaining_ms",
+            "cache_last_activity_ms",
+            "cache_ttl_ms",
+            "cache_expires_at_ms",
+        ] {
+            result[field] = Value::Null;
+        }
         result["turn_running"] = json!(false);
         result["cache_status"] = json!("unknown");
-
-        let live_status = params["session_id"]
-            .as_str()
-            .and_then(|sid| self.registry.cache_keepalive.status.lock().expect("cache status").get(sid).cloned());
+        let sid = params["session_id"].as_str();
+        let keepalive = sid.and_then(|sid| self.keepalive_status(sid));
         result["cache_keepalive"] =
-            live_status.clone().unwrap_or_else(|| json!({"state":"stopped","reason":"awaiting_baseline"}));
-
-        if let Some(sid) = params["session_id"].as_str() {
-            if let Some(quota) = turn_quota::recent(&self.store, sid) {
-                result["turn_quota"] = quota;
-            }
-            let children = self
-                .registry
-                .cache_keepalive
-                .child_parents
-                .lock()
-                .expect("child parents")
-                .iter()
-                .filter(|(_, p)| p.as_str() == sid)
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
-            result["cache_keepalive_subagents"] = json!(children
-                .into_iter()
-                .map(|id| json!({"child_session_id":id,"status":self.registry.cache_keepalive.status.lock().expect("cache status").get(&id).cloned()}))
-                .collect::<Vec<_>>());
-
-            let projection = self.session_usage_projection(sid)?;
-            let provider = projection.provider.as_str();
-            let last_cache_activity_ms = projection.last_cache_activity_ms;
-            let kind =
-                self.registry.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
-            let class = crate::usage::provider_class(&kind);
-
-            let ttl_secs = live_status
-                .as_ref()
-                .and_then(|s| s["ttl_secs"].as_u64())
-                .filter(|&s| s > 0)
-                .unwrap_or_else(|| self.registry.effective_cache_ttl_secs(provider, &projection.model));
-
-            let db_snap = self.load_live_cache_db(sid, provider)?;
-            let pending_sub = self.pending_submissions.lock().expect("pending").get(sid).copied().unwrap_or(0) > 0;
-            let status_says_running =
-                live_status.as_ref().is_some_and(|s| s["turn_running"] == true || s["reason"] == "turn_running");
-            let turn_running = db_snap.active_run.is_some() || pending_sub || status_says_running;
-
-            let parsed_meta = db_snap.meta_record.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok());
-
-            let resolved = resolve_live_cache_status(
-                auth::now_ms(),
-                ttl_secs,
-                turn_running,
-                db_snap.active_run.as_ref().map(|(_, started)| *started),
-                db_snap.active_run_activity_ms,
-                parsed_meta.as_ref(),
-                last_cache_activity_ms,
-                live_status.as_ref(),
-                db_snap.keepalive_hit_ms,
-                provider,
-            );
-
-            if class == "agy" {
-                result["cache_keepalive"] = json!({
-                    "state": "stopped",
-                    "reason": if resolved.turn_running {
-                        "turn_running"
-                    } else {
-                        "AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答"
-                    },
-                    "ttl_secs": resolved.ttl_secs,
-                    "ttl_source": "default",
-                    "count": 0,
-                    "max_idle_keepalives": 1
-                });
-            }
-            if class == "claude-bridge"
-                && self
-                    .registry
-                    .claude_bridge()
-                    .is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
-            {
-                result["cache_keepalive"] = json!({
-                    "state": "stopped",
-                    "reason": if resolved.turn_running {
-                        "turn_running"
-                    } else {
-                        "交互式 Claude CLI 无可验证的分叉保活，已停用"
-                    },
-                    "ttl_secs": resolved.ttl_secs,
-                    "count": 0
-                });
-            }
-
-            // Enrich `cache_keepalive` and top-level usage fields consistently.
-            if let Some(ka) = result["cache_keepalive"].as_object_mut() {
-                if resolved.turn_running && ka.get("reason").and_then(Value::as_str) == Some("awaiting_baseline") {
-                    ka.insert("reason".into(), json!("turn_running"));
-                }
-                ka.insert("turn_running".into(), json!(resolved.turn_running));
-                ka.insert("cache_status".into(), json!(resolved.cache_status));
-                ka.insert("last_activity_ms".into(), json!(resolved.last_activity_ms));
-                ka.insert("ttl_secs".into(), json!(resolved.ttl_secs));
-                ka.insert("ttl_ms".into(), json!(resolved.ttl_ms));
-                ka.insert("remaining_ms".into(), json!(resolved.remaining_ms));
-                ka.insert("expires_at_ms".into(), json!(resolved.expires_at_ms));
-            }
-
-            result["cache_ttl_remaining_ms"] = json!(resolved.remaining_ms);
-            result["cache_remaining_ms"] = json!(resolved.remaining_ms);
-            result["cache_last_activity_ms"] = json!(resolved.last_activity_ms);
-            result["cache_ttl_ms"] = json!(resolved.ttl_ms);
-            result["cache_expires_at_ms"] = json!(resolved.expires_at_ms);
-            result["turn_running"] = json!(resolved.turn_running);
-            result["cache_status"] = json!(resolved.cache_status);
-            if let Some(active_usage) = db_snap.active_run_usage {
-                result["active_turn_usage"] = json!(active_usage);
-            }
-            if let Some(session_usage) = db_snap.session_usage {
-                result["session_usage"] = json!(session_usage);
-            }
-            if let Some(backend) = resolved.cache_backend {
-                result["cache_backend"] = json!(backend);
-            }
-
-            let buckets: Vec<Value> = result["quota_buckets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|b| match class {
-                    "agy" => b["provider_id"] == "agy",
-                    "claude-bridge" => b["provider_id"] == "claude-bridge",
-                    "gpt" => b["provider_id"] == "chatgpt",
-                    _ => false,
-                })
-                .map(|b| b["quota_bucket_id"].clone())
-                .collect();
-            result["current_provider"] = json!({"provider_id":provider,"provider_class":class,"quota_bucket_ids":buckets,"selection_status":self.registry.selection_status(provider),"cache_only":class=="custom_api"});
-            // Window limits and provider availability are live settings, not part of the cached history projection.
-            result["context_usage"] = match projection.tokens {
-                Some(tokens) => {
-                    self.registry.context_usage_value(provider, &projection.model, tokens, &projection.source)
-                }
-                None => self.registry.empty_context_usage_value(provider, &projection.model),
-            };
-            result["context_usage"]["observed_at_ms"] = projection.observed_at_ms;
-            result["context_usage_view_revision"] = json!(projection.revision);
-            if let Ok(Some(ev_meter)) = self.store.evidence_read_meter(sid) {
-                result["evidence_read"] = ev_meter;
-            }
+            keepalive.clone().unwrap_or_else(|| json!({"state":"stopped","reason":"awaiting_baseline"}));
+        if let Some(sid) = sid {
+            self.add_session_usage(sid, keepalive.as_ref(), &mut result)?;
         }
         Ok(result)
+    }
+
+    fn keepalive_status(&self, sid: &str) -> Option<Value> {
+        self.registry.cache_keepalive.status.lock().expect("cache status").get(sid).cloned()
+    }
+
+    /// Everything about one session, next to the usage of all providers.
+    fn add_session_usage(&self, sid: &str, keepalive: Option<&Value>, result: &mut Value) -> Result<()> {
+        if let Some(quota) = turn_quota::recent(&self.store, sid) {
+            result["turn_quota"] = quota;
+        }
+        result["cache_keepalive_subagents"] = self.child_keepalives(sid);
+
+        let projection = self.session_usage_projection(sid)?;
+        let provider = projection.provider.as_str();
+        let entry = self.registry.list_entries().into_iter().find(|p| p.id == provider);
+        let class = crate::usage::provider_class(&entry.map(|p| p.kind).unwrap_or_default());
+        let saved = self.load_live_cache_db(sid, provider)?;
+        let cache = self.session_cache_status(sid, &projection, keepalive, &saved);
+        if let Some(stopped) = self.unsupported_keepalive(class, &cache) {
+            result["cache_keepalive"] = stopped;
+        }
+        write_cache_status(&cache, result);
+        if let Some(active_usage) = saved.active_run_usage {
+            result["active_turn_usage"] = json!(active_usage);
+        }
+        if let Some(session_usage) = saved.session_usage {
+            result["session_usage"] = json!(session_usage);
+        }
+
+        let buckets: Vec<Value> = result["quota_buckets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| match class {
+                "agy" => b["provider_id"] == "agy",
+                "claude-bridge" => b["provider_id"] == "claude-bridge",
+                "gpt" => b["provider_id"] == "chatgpt",
+                _ => false,
+            })
+            .map(|b| b["quota_bucket_id"].clone())
+            .collect();
+        result["current_provider"] = json!({"provider_id":provider,"provider_class":class,"quota_bucket_ids":buckets,"selection_status":self.registry.selection_status(provider),"cache_only":class=="custom_api"});
+        // Window limits and provider availability are live settings, not part of the cached history projection.
+        result["context_usage"] = match projection.tokens {
+            Some(tokens) => self.registry.context_usage_value(provider, &projection.model, tokens, &projection.source),
+            None => self.registry.empty_context_usage_value(provider, &projection.model),
+        };
+        result["context_usage"]["observed_at_ms"] = projection.observed_at_ms;
+        result["context_usage_view_revision"] = json!(projection.revision);
+        if let Ok(Some(meter)) = self.store.evidence_read_meter(sid) {
+            result["evidence_read"] = meter;
+        }
+        Ok(())
+    }
+
+    fn child_keepalives(&self, sid: &str) -> Value {
+        let parents = self.registry.cache_keepalive.child_parents.lock().expect("child parents");
+        let children: Vec<String> =
+            parents.iter().filter(|(_, p)| p.as_str() == sid).map(|(id, _)| id.clone()).collect();
+        drop(parents);
+        children.into_iter().map(|id| json!({"child_session_id":id,"status":self.keepalive_status(&id)})).collect()
+    }
+
+    fn session_cache_status(
+        &self,
+        sid: &str,
+        projection: &UsageProjection,
+        keepalive: Option<&Value>,
+        saved: &LiveCacheDbSnapshot,
+    ) -> ResolvedCacheStatus {
+        let ttl_secs = keepalive
+            .and_then(|s| s["ttl_secs"].as_u64())
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| self.registry.effective_cache_ttl_secs(&projection.provider, &projection.model));
+        let pending = self.pending_submissions.lock().expect("pending").get(sid).copied().unwrap_or(0) > 0;
+        let keeper_says_running = keepalive.is_some_and(|s| s["turn_running"] == true || s["reason"] == "turn_running");
+        let baseline = saved.meta_record.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok());
+        resolve_live_cache_status(
+            auth::now_ms(),
+            ttl_secs,
+            saved.active_run.is_some() || pending || keeper_says_running,
+            saved.active_run.as_ref().map(|(_, started)| *started),
+            saved.active_run_activity_ms,
+            baseline.as_ref(),
+            projection.last_cache_activity_ms,
+            keepalive,
+            saved.keepalive_hit_ms,
+            &projection.provider,
+        )
+    }
+
+    /// What to show for a channel whose cache cannot be kept warm.
+    fn unsupported_keepalive(&self, class: &str, cache: &ResolvedCacheStatus) -> Option<Value> {
+        let reason = |why: &'static str| if cache.turn_running { "turn_running" } else { why };
+        let interactive_cli = || {
+            let bridge = self.registry.claude_bridge();
+            bridge.is_some_and(|b| b.channel() == harness_providers::ClaudeChannel::InteractiveCli)
+        };
+        match class {
+            "agy" => Some(json!({
+                "state": "stopped",
+                "reason": reason("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答"),
+                "ttl_secs": cache.ttl_secs,
+                "ttl_source": "default",
+                "count": 0,
+                "max_idle_keepalives": 1
+            })),
+            "claude-bridge" if interactive_cli() => Some(json!({
+                "state": "stopped",
+                "reason": reason("交互式 Claude CLI 无可验证的分叉保活，已停用"),
+                "ttl_secs": cache.ttl_secs,
+                "count": 0
+            })),
+            _ => None,
+        }
+    }
+}
+
+/// The same facts at the top level and in `cache_keepalive`, where older clients read them.
+fn write_cache_status(cache: &ResolvedCacheStatus, result: &mut Value) {
+    if let Some(keepalive) = result["cache_keepalive"].as_object_mut() {
+        if cache.turn_running && keepalive.get("reason").and_then(Value::as_str) == Some("awaiting_baseline") {
+            keepalive.insert("reason".into(), json!("turn_running"));
+        }
+        keepalive.insert("turn_running".into(), json!(cache.turn_running));
+        keepalive.insert("cache_status".into(), json!(cache.cache_status));
+        keepalive.insert("last_activity_ms".into(), json!(cache.last_activity_ms));
+        keepalive.insert("ttl_secs".into(), json!(cache.ttl_secs));
+        keepalive.insert("ttl_ms".into(), json!(cache.ttl_ms));
+        keepalive.insert("remaining_ms".into(), json!(cache.remaining_ms));
+        keepalive.insert("expires_at_ms".into(), json!(cache.expires_at_ms));
+    }
+    result["cache_ttl_remaining_ms"] = json!(cache.remaining_ms);
+    result["cache_remaining_ms"] = json!(cache.remaining_ms);
+    result["cache_last_activity_ms"] = json!(cache.last_activity_ms);
+    result["cache_ttl_ms"] = json!(cache.ttl_ms);
+    result["cache_expires_at_ms"] = json!(cache.expires_at_ms);
+    result["turn_running"] = json!(cache.turn_running);
+    result["cache_status"] = json!(cache.cache_status);
+    if let Some(backend) = &cache.cache_backend {
+        result["cache_backend"] = json!(backend);
     }
 }
 
@@ -533,7 +537,7 @@ mod active_cache_tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn usage_get_reports_active_turn_fresh_cache_and_ignores_zero_provider_ttl() {
-        use super::super::w11_review_tests::{command, Fixture};
+        use super::super::test_support::{command, Fixture};
         let f = Fixture::new();
         let sid = f.create();
 
@@ -692,7 +696,7 @@ mod active_cache_tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn system_health_rpc_returns_real_disk_sqlite_and_hot_deploy_telemetry() {
-        use super::super::w11_review_tests::Fixture;
+        use super::super::test_support::Fixture;
         let f = Fixture::new();
         let mut hosts = Vec::new();
         let mut origins = Vec::new();

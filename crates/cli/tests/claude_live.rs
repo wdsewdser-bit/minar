@@ -1,9 +1,13 @@
 //! 真实链路验收测试（需要本机现有 Claude 登录与网络额度）：
 //!   cargo test -p harness-cli --test claude_live -- --ignored --nocapture
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -13,7 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::{AppConfig, ProviderConfig};
 use harness_providers::{
     claude_bridge::{compute_claude_project_slug, resolve_claude_config_dir},
-    BackendControl, ClaudeBridge,
+    ClaudeBridge, ClaudeTurnOptions,
 };
 use harness_server::{
     auth::{load_or_create_key, now_ms, Allowlist},
@@ -21,13 +25,14 @@ use harness_server::{
     Server,
 };
 use harness_store::{Store, StoreConfig};
-use harness_types::{BackendCommand, CheckpointId};
+use harness_types::{BackendEvent, ModelEvent, ThinkingLevel};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, Message},
     MaybeTlsStream, WebSocketStream,
 };
+use tokio_util::sync::CancellationToken;
 
 type WsConn = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -282,7 +287,7 @@ async fn claude_live_turn_continuation_and_rewind() {
     let auth_dir = root.join("auth");
     let data_dir = root.join("data");
 
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 
@@ -453,33 +458,29 @@ async fn claude_live_turn_continuation_and_rewind() {
     }
     println!("[LIVE T2] claude_session_id={:?} anchor_t2={:?}", claude.claude_session_id(&session_id), anchor_t2);
 
-    // Rewind via BackendCommand::RewindTo back to Turn 1 anchor
-    let mut rewind_res = Err(harness_types::ProviderError::Protocol { message: "not run".to_owned() });
-    for _ in 0..80 {
-        rewind_res = claude
-            .command(BackendCommand::RewindTo {
-                checkpoint_id: CheckpointId::new(format!("cp-live-{}", now_ms())),
-                backend_checkpoint_ref: Some(anchor_t1.clone()),
-                system_squash: String::new(),
-            })
-            .await;
-        if rewind_res.is_ok() {
-            break;
+    // Turn 3 starts again after the answer to turn 1, as a rewind does: turn 2 never happened.
+    let mut options = ClaudeTurnOptions::with_thinking(ThinkingLevel::Low);
+    options.resume_session_at = Some(anchor_t1.clone());
+    options.restore_session_id = Some(claude_sid_1.clone());
+    let mut rewound = claude
+        .run_turn_with_options(
+            session_id.clone(),
+            "live-rewind",
+            "haiku",
+            ws_root.to_string_lossy().into_owned(),
+            Vec::new(),
+            "What is the secret codeword we agreed on earlier? Do not use any tools. Reply with the single codeword only.",
+            options,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("a turn that starts again after turn 1");
+    let mut t3_text = String::new();
+    while let Some(event) = rewound.next().await {
+        if let BackendEvent::Model(ModelEvent::TextDelta { text }) = event.expect("rewound turn") {
+            t3_text.push_str(&text);
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    rewind_res.expect("BackendCommand::RewindTo to anchor_t1 should succeed");
-    println!("[LIVE REWIND] scheduled resumeSessionAt={anchor_t1}");
-
-    // Turn 3: ask what the codeword is after rewinding before Turn 2
-    let t3_text = run_turn_and_collect(
-        &mut ws,
-        "t3",
-        &session_id,
-        "What is the secret codeword we agreed on earlier? Do not use any tools. Reply with the single codeword only.",
-        "T3",
-    )
-    .await;
     println!("[LIVE T3] reply={t3_text:?}");
 
     assert!(

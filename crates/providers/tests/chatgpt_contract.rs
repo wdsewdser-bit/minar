@@ -268,9 +268,10 @@ async fn keyring_failure_has_no_file_or_environment_fallback() {
     );
 }
 #[tokio::test]
-async fn rotated_credentials_are_not_returned_if_keyring_commit_fails() {
+async fn a_rotated_credential_survives_a_vault_that_is_out_of_order() {
     let k = memory(Some(token(99)));
-    let t = Arc::new(OAuthFake::new(Ok(token(1000))));
+    let rotated = TokenSet { access_token: "access-new".into(), ..token(1000) };
+    let t = Arc::new(OAuthFake::new(Ok(rotated)));
     let a = manager(true, k.clone(), t.clone());
     let first = {
         let a = a.clone();
@@ -278,9 +279,33 @@ async fn rotated_credentials_are_not_returned_if_keyring_commit_fails() {
     };
     t.started.notified().await;
     k.fail.store(true, Ordering::SeqCst);
-    assert_eq!(first.await.unwrap().unwrap_err(), AuthError::KeyringUnavailable);
-    assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::KeyringUnavailable);
-    assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
+    // The old refresh token is used up: without the new credential the user would have to sign in again.
+    assert_eq!(first.await.unwrap().unwrap(), "access-new");
+    assert_eq!(a.access_token(100).await.unwrap(), "access-new");
+    // An expired credential is refreshed from memory: the vault still holds the used up one.
+    assert_eq!(a.access_token(980).await.unwrap_err(), AuthError::InvalidTokens);
+    assert_eq!(t.refreshes.load(Ordering::SeqCst), 2);
+    assert_eq!(k.writes.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn an_unsaved_credential_is_saved_once_the_vault_works_again() {
+    let k = memory(Some(token(99)));
+    let rotated = TokenSet { access_token: "access-new".into(), ..token(1000) };
+    let t = Arc::new(OAuthFake::new(Ok(rotated)));
+    let a = manager(true, k.clone(), t.clone());
+    let first = {
+        let a = a.clone();
+        tokio::spawn(async move { a.access_token(100).await })
+    };
+    t.started.notified().await;
+    k.fail.store(true, Ordering::SeqCst);
+    first.await.unwrap().unwrap();
+    k.fail.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(a.access_token(100).await.unwrap(), "access-new");
+    }
+    assert_eq!(k.tokens.lock().unwrap().as_ref().unwrap().access_token, "access-new");
+    assert_eq!(k.writes.load(Ordering::SeqCst), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn refresh_timeout_is_uncertain_not_replayed() {
@@ -333,7 +358,7 @@ async fn refresh_reloads_another_process_rotation() {
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelled_refresh_is_not_replayed_with_old_rotating_credentials() {
     let mut f = OAuthFake::new(Ok(token(1000)));
     f.delay = std::time::Duration::from_secs(90);

@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const LOG_LIMIT: usize = 8 * 1024 * 1024;
 const READ_LIMIT: usize = 64 * 1024;
@@ -280,8 +281,11 @@ impl Drop for Tree {
     }
 }
 
+/// A process under its id. Empty while it is being created.
+type Slot = Arc<Mutex<Option<Tree>>>;
+
 #[derive(Clone, Default)]
-pub(crate) struct ProcessBroker(Arc<Mutex<HashMap<String, Arc<Mutex<Tree>>>>>);
+pub(crate) struct ProcessBroker(Arc<Mutex<HashMap<String, Slot>>>);
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -295,31 +299,73 @@ pub(crate) enum CommandMessage {
 }
 
 impl ProcessBroker {
-    fn get(&self, id: &str) -> io::Result<Arc<Mutex<Tree>>> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown keeper process"))
+    fn with<T>(&self, id: &str, run: impl FnOnce(&mut Tree) -> io::Result<T>) -> io::Result<T> {
+        let unknown = || io::Error::new(io::ErrorKind::NotFound, "unknown keeper process");
+        let slot = self.0.lock().unwrap().get(id).cloned().ok_or_else(unknown)?;
+        let mut tree = slot.lock().unwrap();
+        run(tree.as_mut().ok_or_else(unknown)?)
+    }
+
+    /// Creates a process under an id that no running one has. The table stays free meanwhile: this takes seconds on a
+    /// busy machine, and every other process needs the table for its status and its output.
+    fn start(&self, id: &str, create: impl FnOnce() -> io::Result<Tree>) -> io::Result<Slot> {
+        let slot = Slot::default();
+        let mut tree = slot.lock().unwrap();
+        {
+            let mut processes = self.0.lock().unwrap();
+            if let Some(current) = processes.get(id) {
+                let status = current.lock().unwrap().as_mut().map(Tree::status).transpose()?;
+                if status.is_some_and(|status| status.running) {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "keeper process already running"));
+                }
+            }
+            processes.insert(id.to_owned(), slot.clone());
+        }
+        let created = create().map(|new| *tree = Some(new));
+        drop(tree);
+        if let Err(error) = created {
+            self.0.lock().unwrap().retain(|_, kept| !Arc::ptr_eq(kept, &slot));
+            return Err(error);
+        }
+        Ok(slot)
+    }
+
+    /// Runs a request and answers it. A new process is stopped again when the answer cannot be delivered: whoever
+    /// asked for it has given up and counts the start as failed.
+    pub(crate) async fn serve(&self, command: CommandMessage, link: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        let id = match &command {
+            CommandMessage::ProcessSpawn { spec } => Some(spec.id.clone()),
+            _ => None,
+        };
+        let broker = self.clone();
+        let result = tokio::task::spawn_blocking(move || broker.run(command)).await.map_err(io::Error::other)?;
+        let started = id.filter(|_| result.is_ok());
+        let response = result.unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+        let answered = link.write_all(format!("{response}\n").as_bytes()).await;
+        if let (Err(_), Some(id)) = (&answered, started) {
+            let broker = self.clone();
+            let _ = tokio::task::spawn_blocking(move || broker.stop(&id).and_then(|_| broker.forget(&id))).await;
+        }
+        answered
     }
 
     /// Stop everything, as a keeper exit would. Terminate explicitly: a job's
     /// deadline watcher holds its own handle, so dropping the map is not enough.
     pub(crate) async fn stop_all(&self) {
-        let trees = std::mem::take(&mut *self.0.lock().unwrap());
+        let slots = std::mem::take(&mut *self.0.lock().unwrap());
         let _ = tokio::task::spawn_blocking(move || {
-            for tree in trees.into_values() {
-                let mut tree = tree.lock().unwrap();
-                if tree.status().is_ok_and(|s| s.running) {
-                    let _ = tree.terminate();
+            for slot in slots.into_values() {
+                if let Some(tree) = slot.lock().unwrap().as_mut() {
+                    if tree.status().is_ok_and(|s| s.running) {
+                        let _ = tree.terminate();
+                    }
                 }
             }
         })
         .await;
     }
 
-    pub(crate) fn run(&self, command: CommandMessage) -> io::Result<Value> {
+    fn run(&self, command: CommandMessage) -> io::Result<Value> {
         use CommandMessage::*;
         let result = match command {
             ProcessSpawn { spec } => serde_json::to_value(self.spawn(spec)?),
@@ -376,39 +422,26 @@ impl KeeperProcesses for ProcessBroker {
             }
             ProcessOutput::Browser { profile } => (Some(profile), None),
         };
-        // Outside the lock below, so that the output of other processes can still be read.
-        if let Some(profile) = browser_profile.as_ref().filter(|_| !self.status(&spec.id).is_ok_and(|s| s.running)) {
-            browser::wait_until_free(profile, Duration::from_secs(2));
-        }
-        let handle = {
-            let mut processes = self.0.lock().unwrap();
-            if let Some(current) = processes.get(&spec.id) {
-                if current.lock().unwrap().status()?.running {
-                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "keeper process already running"));
-                }
-            }
+        let slot = self.start(&spec.id, || {
             match &browser_profile {
-                None => {
-                    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                }
+                None => cmd.stdout(Stdio::piped()).stderr(Stdio::piped()),
                 Some(profile) => {
-                    cmd.stdout(Stdio::null()).stderr(browser::prepare(profile)?);
+                    browser::wait_until_free(profile, Duration::from_secs(2));
+                    cmd.stdout(Stdio::null()).stderr(browser::prepare(profile)?)
                 }
-            }
-            let handle =
-                Arc::new(Mutex::new(Tree::spawn(&mut cmd, browser_profile.is_some(), duplex, retain_background)?));
-            processes.insert(spec.id.clone(), handle.clone());
-            handle
-        };
+            };
+            Tree::spawn(&mut cmd, browser_profile.is_some(), duplex, retain_background)
+        })?;
         if let Some(deadline) = deadline {
             // The hard timeout is independent of the brain, including while no brain is attached.
-            let watched = Arc::downgrade(&handle);
+            let watched = Arc::downgrade(&slot);
             std::thread::spawn(move || loop {
-                let Some(handle) = watched.upgrade() else {
+                let Some(slot) = watched.upgrade() else {
                     break;
                 };
                 {
-                    let mut tree = handle.lock().unwrap();
+                    let mut slot = slot.lock().unwrap();
+                    let Some(tree) = slot.as_mut() else { break };
                     let Ok(status) = tree.status() else { break };
                     if !status.running {
                         if !tree.keeps_background() {
@@ -426,13 +459,14 @@ impl KeeperProcesses for ProcessBroker {
                 std::thread::sleep(Duration::from_millis(50));
             });
         }
-        let mut tree = handle.lock().unwrap();
+        let mut slot = slot.lock().unwrap();
+        let tree = slot.as_mut().expect("the process was just created");
         if let Some(profile) = browser_profile {
-            match Self::endpoint(&mut tree, &profile) {
+            match Self::endpoint(tree, &profile) {
                 Ok(endpoint) => tree.endpoint = Some(endpoint),
                 Err(e) => {
                     if tree.terminate().is_ok() {
-                        drop(tree);
+                        drop(slot);
                         let _ = self.forget(&spec.id);
                     }
                     return Err(e);
@@ -443,19 +477,18 @@ impl KeeperProcesses for ProcessBroker {
     }
 
     fn status(&self, id: &str) -> io::Result<ProcessStatus> {
-        self.get(id)?.lock().unwrap().status()
+        self.with(id, Tree::status)
     }
 
     fn read(&self, id: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
-        let handle = self.get(id)?;
-        let tree = handle.lock().unwrap();
-        let tail = match stream {
-            OutputStream::Stdout => &tree.stdout,
-            OutputStream::Stderr => &tree.stderr,
-        };
-        let tail = tail.clone().ok_or_else(|| io::Error::other("process has no captured output"))?;
-        let reliable = matches!(stream, OutputStream::Stdout) && tree.reliable_stdout;
-        drop(tree);
+        let (tail, reliable) = self.with(id, |tree| {
+            let (tail, reliable) = match stream {
+                OutputStream::Stdout => (&tree.stdout, tree.reliable_stdout),
+                OutputStream::Stderr => (&tree.stderr, false),
+            };
+            let tail = tail.clone().ok_or_else(|| io::Error::other("process has no captured output"))?;
+            Ok((tail, reliable))
+        })?;
         let mut bytes = tail.0.lock().unwrap();
         let chunk = bytes.read(offset)?;
         if reliable {
@@ -469,26 +502,26 @@ impl KeeperProcesses for ProcessBroker {
     }
 
     fn write(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
-        let tree = self.get(id)?;
-        let stdin = tree.lock().unwrap().stdin.clone().ok_or_else(|| io::Error::other("process has no stdin"))?;
+        let stdin = self.with(id, |tree| tree.stdin.clone().ok_or_else(|| io::Error::other("process has no stdin")))?;
         let out = stdin.lock().unwrap().write_all(bytes);
         out
     }
     fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
-        let process = self.get(id)?;
-        let mut process = process.lock().unwrap();
-        process.terminate()
+        self.with(id, Tree::terminate)
     }
 
     fn forget(&self, id: &str) -> io::Result<()> {
         let mut processes = self.0.lock().unwrap();
-        if let Some(process) = processes.get(id) {
-            let mut tree = process.lock().unwrap();
-            if tree.status()?.running {
-                return Err(io::Error::other("keeper process is still running"));
+        if let Some(slot) = processes.get(id) {
+            let mut slot = slot.lock().unwrap();
+            let mut retained = Ok(());
+            if let Some(tree) = slot.as_mut() {
+                if tree.status()?.running {
+                    return Err(io::Error::other("keeper process is still running"));
+                }
+                retained = tree.retain_background();
             }
-            let retained = tree.retain_background();
-            drop(tree);
+            drop(slot);
             processes.remove(id);
             retained?;
         }
@@ -582,10 +615,11 @@ mod tests {
             assert!(Instant::now() < until, "root did not exit");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let process = broker.get(id).unwrap();
+        let slot = broker.0.lock().unwrap()[id].clone();
         broker.forget(id).unwrap();
         let stopped = {
-            let tree = process.lock().unwrap();
+            let slot = slot.lock().unwrap();
+            let tree = slot.as_ref().unwrap();
             #[cfg(windows)]
             let running = tree.job.active_process_count().unwrap() > 0;
             #[cfg(target_os = "linux")]
@@ -603,6 +637,42 @@ mod tests {
         assert!(stopped.0, "normal completion killed the group");
         stopped.1.unwrap();
         assert!(stopped.2, "session close did not kill the registered group");
+    }
+
+    #[test]
+    fn the_table_is_free_while_a_process_is_created() {
+        let broker = ProcessBroker::default();
+        let failed = broker.start("new", || {
+            assert!(broker.0.try_lock().is_ok(), "other processes can be reached");
+            Err(io::Error::other("no such program"))
+        });
+        assert!(failed.is_err());
+        assert!(broker.0.lock().unwrap().is_empty(), "a failed start leaves nothing behind");
+    }
+
+    #[tokio::test]
+    async fn a_process_is_stopped_when_nobody_waits_for_its_start_any_more() {
+        let broker = ProcessBroker::default();
+        let spawn = |id: &str| CommandMessage::ProcessSpawn {
+            spec: SpawnProcess {
+                id: id.into(),
+                program: "node".into(),
+                args: vec!["-e".into(), "setInterval(() => {}, 500)".into()],
+                windows_raw_arg: None,
+                cwd: None,
+                env: vec![],
+                output: ProcessOutput::Capture,
+            },
+        };
+        let (mut link, asker) = tokio::io::duplex(1024);
+        broker.serve(spawn("wanted"), &mut link).await.unwrap();
+        drop(asker);
+        broker.serve(spawn("given-up"), &mut link).await.unwrap_err();
+        assert_eq!(broker.status("given-up").unwrap_err().kind(), io::ErrorKind::NotFound);
+        // The same id a second time is refused, and that is no reason to stop the first.
+        broker.serve(spawn("wanted"), &mut link).await.unwrap_err();
+        assert!(broker.status("wanted").unwrap().running);
+        broker.stop_all().await;
     }
 
     #[test]

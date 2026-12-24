@@ -16,6 +16,17 @@
           "type": "message"
         },
         {
+          "encrypted_content": "enc",
+          "id": "rs_2",
+          "summary": [
+            {
+              "text": "plan",
+              "type": "summary_text"
+            }
+          ],
+          "type": "reasoning"
+        },
+        {
           "content": [
             {
               "text": "Reading two files.",
@@ -97,8 +108,8 @@
         }
       ]
     },
-    "body_blake3": "8fffb6c7cc2cf13ba5d7f2da1069bc808d12d81a97c59d3d482b809c9fa848cb",
-    "bytes": 1258,
+    "body_blake3": "14c04b48b85f0b323c371299d03e7d0b339f8706e051a8f0a8dfee9aa7ec6d0b",
+    "bytes": 1367,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"

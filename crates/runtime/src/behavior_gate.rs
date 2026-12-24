@@ -267,7 +267,7 @@ struct WindowProgress {
     stall_advised: bool,
 }
 
-/// D4 Dynamic Soft Gate state machine.
+/// What the gate remembers of each session: what each rule said, and the progress of the turn, answer and window.
 #[derive(Clone, Debug, Default)]
 pub struct BehaviorGate {
     states: HashMap<(String, RuleId), RuleState>,
@@ -404,7 +404,10 @@ impl BehaviorGate {
                 code: BEHAVIOR_SOFT_REJECT_CODE.to_owned(),
                 rule_id,
                 message,
-                retry_hint: "如需继续原操作，请直接重试同类调用即可放行并进入 30 分钟宽限期。".to_owned(),
+                retry_hint: format!(
+                    "If you still need this call, send it again: it will run, and this check will reject no other one for {} minutes.",
+                    DEFAULT_GRACE_DURATION_MS / 60_000
+                ),
                 signature,
                 grant_id,
             });

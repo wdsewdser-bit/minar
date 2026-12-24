@@ -1,6 +1,7 @@
 //! What each stream decoder makes of whole SSE events, including the ones compatible servers get wrong.
 
 use harness_providers::chat_completions::ChatCompletionsStreamDecoder;
+use harness_providers::gemini_native::GeminiNativeStreamDecoder;
 use harness_providers::responses::ResponsesStreamDecoder;
 use harness_providers::stream::{SseEvent, SseEventDecoder};
 use harness_providers::AnthropicStreamDecoder;
@@ -28,6 +29,10 @@ fn responses(frames: &[Value]) -> Vec<ModelEvent> {
 
 fn chat(frames: &[Value]) -> Vec<ModelEvent> {
     decode(ChatCompletionsStreamDecoder::new(QuotaBucketId::new("test")), frames).unwrap()
+}
+
+fn gemini(frames: &[Value]) -> Vec<ModelEvent> {
+    decode(GeminiNativeStreamDecoder::new(QuotaBucketId::new("test")), frames).unwrap()
 }
 
 fn tool_calls(events: &[ModelEvent]) -> Vec<(&str, &str, &Value)> {
@@ -145,5 +150,98 @@ fn chat_calls_without_an_index_or_with_the_same_one_stay_separate() {
             done,
         ]);
         assert_eq!(tool_calls(&events), [("call-1", "read", &a), ("call-2", "read", &b)], "index {index}");
+    }
+}
+
+#[test]
+fn chat_answers_are_complete_with_a_finish_reason_even_without_a_done_marker() {
+    let call =
+        chat_call(json!({"index": 0, "id": "call-1", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}));
+    let usage = json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7}});
+    let [finish, done] = chat_end();
+    let marked = chat(&[call.clone(), finish.clone(), usage.clone(), done]);
+    assert_eq!(tool_calls(&marked), [("call-1", "read", &json!({"path": "a"}))]);
+    assert!(matches!(&marked[1..], [ModelEvent::Usage { usage }, ModelEvent::Finished { finish_reason, .. }]
+        if usage.output_tokens == 7 && finish_reason == "tool_calls"));
+    assert_eq!(chat(&[call.clone(), finish, usage]), marked);
+
+    // Nothing says that the arguments are complete, so the call must not run.
+    let broken_off = decode(ChatCompletionsStreamDecoder::new(QuotaBucketId::new("test")), &[call]);
+    assert!(matches!(broken_off, Err(ProviderError::Protocol { .. })), "{broken_off:?}");
+}
+
+#[test]
+fn chat_reads_reasoning_from_the_field_a_server_uses() {
+    let delta = |delta: Value| json!({"choices": [{"index": 0, "delta": delta}]});
+    let [finish, done] = chat_end();
+    let events = chat(&[
+        delta(json!({"reasoning": "a"})),
+        delta(json!({"reasoning_content": "b", "reasoning": null})),
+        delta(json!({"reasoning_content": "c", "reasoning": "c", "content": "d"})),
+        finish,
+        done,
+    ]);
+    let reasoning = |text: &str| ModelEvent::ReasoningDelta { text: text.into() };
+    assert_eq!(
+        events[..4],
+        [reasoning("a"), reasoning("b"), reasoning("c"), ModelEvent::TextDelta { text: "d".into() }]
+    );
+}
+
+#[test]
+fn an_answer_ends_with_the_same_word_on_every_channel() {
+    let anthropic_end = |reason: &str| {
+        anthropic(&[
+            json!({"type": "message_delta", "delta": {"stop_reason": reason}}),
+            json!({"type": "message_stop"}),
+        ])
+    };
+    let chat_end = |reason: &str| {
+        chat(&[json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}), json!("[DONE]")])
+    };
+    let responses_end = |reason: &str| {
+        responses(&[json!({
+            "type": "response.incomplete",
+            "response": {"status": "incomplete", "incomplete_details": {"reason": reason}},
+        })])
+    };
+    let gemini_end = |reason: &str| {
+        let content = json!({"role": "model", "parts": [{"text": "text"}]});
+        gemini(&[json!({"candidates": [{"index": 0, "finishReason": reason, "content": content}]})])
+    };
+    let blocked_prompt = gemini(&[json!({"promptFeedback": {"blockReason": "OTHER"}})]);
+    for (word, answers) in [
+        ("stop", vec![anthropic_end("end_turn"), chat_end("stop"), gemini_end("STOP")]),
+        ("tool_calls", vec![anthropic_end("tool_use"), chat_end("tool_calls")]),
+        (
+            "length",
+            vec![
+                anthropic_end("max_tokens"),
+                chat_end("length"),
+                gemini_end("MAX_TOKENS"),
+                responses_end("max_output_tokens"),
+                // Whatever the reason is, an incomplete answer is not a finished one.
+                responses_end("a reason of tomorrow"),
+            ],
+        ),
+        (
+            "content_filter",
+            vec![
+                anthropic_end("refusal"),
+                chat_end("content_filter"),
+                responses_end("content_filter"),
+                gemini_end("SAFETY"),
+                gemini_end("PROHIBITED_CONTENT"),
+                blocked_prompt,
+            ],
+        ),
+        ("error", vec![chat_end("error"), gemini_end("OTHER")]),
+    ] {
+        for events in answers {
+            let Some(ModelEvent::Finished { finish_reason, .. }) = events.last() else {
+                panic!("no end in {events:?}")
+            };
+            assert_eq!(finish_reason, word, "{events:?}");
+        }
     }
 }

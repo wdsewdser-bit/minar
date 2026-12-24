@@ -5,21 +5,9 @@ pub fn map_effort(kind: &str, model: &str, effort: E) -> Option<E> {
     let table = CapabilityTable::shared();
     let entry = table.get_by_model_id(model)?;
     match (kind, entry.thinking_mode) {
-        ("claude" | "claude-bridge" | "anthropic", ProviderThinkingMode::Anthropic(mode)) => match mode {
-            AnthropicThinkingMode::None => Some(E::Off),
-            AnthropicThinkingMode::Budgeted { allow_disabled } => Some(if effort == E::Off && !allow_disabled {
-                E::Low
-            } else if effort == E::Max {
-                E::XHigh
-            } else {
-                effort
-            }),
-            AnthropicThinkingMode::Adaptive { off_behavior, max_effort } => Some(match effort {
-                E::Off if off_behavior == AnthropicOffBehavior::Unsupported => E::Low,
-                E::XHigh | E::Max => anthropic_upper_effort(max_effort, effort),
-                e => e,
-            }),
-        },
+        ("claude" | "claude-bridge" | "anthropic", ProviderThinkingMode::Anthropic(_)) => {
+            Some(entry.claude_level(effort))
+        }
         ("chatgpt" | "responses" | "chat_completions", ProviderThinkingMode::OpenAi(mode)) => match mode {
             OpenAiReasoningMode::None => Some(E::Off),
             OpenAiReasoningMode::Efforts { allow_none, allow_xhigh, allow_max } => Some(match effort {
@@ -65,6 +53,8 @@ mod tests {
     fn supported_mapping_and_unknown_fallback() {
         assert_eq!(map_effort("claude-bridge", "claude-haiku-5-5", E::XHigh), Some(E::High));
         assert_eq!(map_effort("claude-bridge", "claude-opus-5-5", E::XHigh), Some(E::XHigh));
+        assert_eq!(map_effort("anthropic", "claude-opus-5-5", E::Off), Some(E::Low));
+        assert_eq!(map_effort("anthropic", "claude-opus-5-5", E::Persistent), Some(E::Max));
         assert_eq!(map_effort("deepseek", "ds4.1f", E::Medium), Some(E::Medium));
         assert_eq!(map_effort("deepseek", "ds4.1f", E::Off), Some(E::Off));
         assert_eq!(map_effort("agy", "4h", E::High), None);

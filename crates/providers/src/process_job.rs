@@ -41,8 +41,29 @@ pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child>
     }
     #[cfg(not(windows))]
     {
-        build().spawn()
+        // `kill_process_tree` signals the process group, so every child must lead its own.
+        let mut cmd = build();
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd.spawn()
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_spawned_child_and_its_descendants_can_be_killed() {
+    use std::io::Read;
+    let mut child = spawn_child(|| {
+        let mut cmd = harness_process::command("sh");
+        cmd.args(["-c", "sleep 60 & echo ready; wait"]).stdout(std::process::Stdio::piped());
+        cmd
+    })
+    .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 6]).unwrap();
+    harness_process::kill_process_tree(child.id());
+    assert!(!child.wait().unwrap().success());
+    // EOF: the background sleep, which shares this pipe, is gone as well.
+    assert_eq!(stdout.read_to_end(&mut Vec::new()).unwrap(), 0);
 }
 
 /// Each keeper-owned tree gets a kill-on-close Job of its own, so stopping one

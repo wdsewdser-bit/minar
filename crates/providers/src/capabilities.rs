@@ -53,12 +53,8 @@ pub fn set_model_data_dir(dir: &std::path::Path) {
 }
 
 static CLAUDE_MODELS: std::sync::LazyLock<Vec<ClaudeModel>> = std::sync::LazyLock::new(|| {
-    let home = std::env::var_os("HARNESS_HOME").map(std::path::PathBuf::from).or_else(|| {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(|h| std::path::PathBuf::from(h).join(".harness"))
-    });
-    if let Some(dir) = MODEL_DIR.get().cloned().or_else(|| home.map(|p| p.join("data"))) {
+    let default_dir = || harness_process::harness_home().map(|home| home.join("data"));
+    if let Some(dir) = MODEL_DIR.get().cloned().or_else(default_dir) {
         let path = dir.join("claude-models.json");
         if let Ok(raw) = std::fs::read_to_string(path) {
             match serde_json::from_str::<Vec<ClaudeModel>>(&raw) {
@@ -255,6 +251,22 @@ impl ModelCapabilityEntry {
                 allow_max: self.supported_thinking_levels.contains(&ThinkingLevel::Max),
             },
             other => other,
+        }
+    }
+
+    /// See `CapabilityTable::claude_level`.
+    pub(crate) fn claude_level(&self, requested: ThinkingLevel) -> ThinkingLevel {
+        let levels = &self.supported_thinking_levels;
+        let can_stop_thinking = match self.thinking_mode {
+            ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive { off_behavior, .. }) => {
+                off_behavior != AnthropicOffBehavior::Unsupported
+            }
+            _ => levels.contains(&ThinkingLevel::Off),
+        };
+        match requested {
+            ThinkingLevel::Off if can_stop_thinking => ThinkingLevel::Off,
+            ThinkingLevel::Off => closest_level(levels, ThinkingLevel::Low).unwrap_or(ThinkingLevel::Low),
+            requested => closest_level(levels, requested).unwrap_or(requested),
         }
     }
 
@@ -871,6 +883,32 @@ impl CapabilityTable {
             }
         }
         self.get_by_model_id(model_id)
+    }
+
+    /// Whether a model takes pictures. One that is not in the table is asked.
+    pub(crate) fn supports_vision(&self, provider_id: &str, provider_kind: &str, model_id: &str) -> bool {
+        self.resolve(provider_id, provider_kind, model_id).is_none_or(|model| model.supports_vision())
+    }
+
+    /// The level a Claude model runs at when `requested` is asked for: the closest one it has.
+    pub(crate) fn claude_level(
+        &self,
+        provider_id: &str,
+        provider_kind: &str,
+        model_id: &str,
+        requested: ThinkingLevel,
+    ) -> ThinkingLevel {
+        let Some(model) = self.resolve(provider_id, provider_kind, model_id) else {
+            let max_effort = if model_id.to_ascii_lowercase().contains("haiku") {
+                AnthropicMaxEffort::High
+            } else {
+                AnthropicMaxEffort::Max
+            };
+            let mode = AnthropicThinkingMode::Adaptive { off_behavior: AnthropicOffBehavior::Disabled, max_effort };
+            let levels = levels_from_thinking_mode(ProviderThinkingMode::Anthropic(mode));
+            return closest_level(&levels, requested).unwrap_or(requested);
+        };
+        model.claude_level(requested)
     }
 
     /// 仅按 `model_id`（含折叠基础名或别名）查询能力项。
@@ -1521,60 +1559,35 @@ pub fn resolve_openai_reasoning_effort(
     }
 }
 
-/// 校验 Anthropic Adaptive 模型的显式 wire `effort` 字符串是否被允许（`sonnet`/`haiku` 仅允许 `<= high`）。
 /// Map Max to the highest advertised level, preserving the old XHigh spelling for
 /// providers that previously exposed a wire-only Max as XHigh.
 pub fn advertised_upper_effort(levels: &[ThinkingLevel], requested: ThinkingLevel) -> Option<ThinkingLevel> {
+    matches!(requested, ThinkingLevel::XHigh | ThinkingLevel::Max).then(|| closest_level(levels, requested)).flatten()
+}
+
+/// The level out of `levels` that comes closest to `requested`: a lower one before a higher one, and no thinking only
+/// when nothing else is left. The two highest levels stand for each other.
+fn closest_level(levels: &[ThinkingLevel], requested: ThinkingLevel) -> Option<ThinkingLevel> {
+    use ThinkingLevel::{High, Low, Max, Medium, Off, Persistent, XHigh};
     let candidates = match requested {
-        ThinkingLevel::Max => &[
-            ThinkingLevel::Max,
-            ThinkingLevel::XHigh,
-            ThinkingLevel::High,
-            ThinkingLevel::Medium,
-            ThinkingLevel::Low,
-            ThinkingLevel::Off,
-        ][..],
-        ThinkingLevel::XHigh => &[
-            ThinkingLevel::XHigh,
-            ThinkingLevel::Max,
-            ThinkingLevel::High,
-            ThinkingLevel::Medium,
-            ThinkingLevel::Low,
-            ThinkingLevel::Off,
-        ][..],
-        _ => return None,
+        Off => [Off, Low, Medium, High, XHigh, Max],
+        Low => [Low, Medium, High, XHigh, Max, Off],
+        Medium => [Medium, Low, High, XHigh, Max, Off],
+        High => [High, Medium, Low, XHigh, Max, Off],
+        XHigh => [XHigh, Max, High, Medium, Low, Off],
+        Max | Persistent => [Max, XHigh, High, Medium, Low, Off],
     };
-    candidates.iter().copied().find(|level| levels.contains(level))
+    candidates.into_iter().find(|level| levels.contains(level))
 }
 
-/// Map the two highest abstract levels onto the model’s adaptive wire efforts.
-pub(crate) fn anthropic_upper_effort(max_effort: AnthropicMaxEffort, level: ThinkingLevel) -> ThinkingLevel {
-    match (max_effort, level) {
-        (AnthropicMaxEffort::High, _) => ThinkingLevel::High,
-        (AnthropicMaxEffort::XHigh, _) => ThinkingLevel::XHigh,
-        (AnthropicMaxEffort::MaxOnly, _) => ThinkingLevel::Max,
-        (AnthropicMaxEffort::Max, level) => level,
-    }
-}
-
-/// Validate explicit Anthropic wire effort string against `AnthropicMaxEffort`.
-pub fn validate_anthropic_effort(
-    model_id: &str,
-    max_effort: AnthropicMaxEffort,
-    effort: &str,
-) -> Result<(), ProviderError> {
-    let allowed = match max_effort {
-        AnthropicMaxEffort::High => matches!(effort, "low" | "medium" | "high"),
-        AnthropicMaxEffort::XHigh => matches!(effort, "low" | "medium" | "high" | "xhigh"),
-        AnthropicMaxEffort::MaxOnly => matches!(effort, "low" | "medium" | "high" | "max"),
-        AnthropicMaxEffort::Max => matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
-    };
-    if allowed {
-        Ok(())
-    } else {
-        Err(ProviderError::CapabilityUnsupported {
-            capability: format!("effort={effort} is not supported by model {model_id}"),
-        })
+/// Thinking tokens per level, for Claude models that think on a budget instead of an effort.
+pub(crate) fn claude_thinking_budget(level: ThinkingLevel) -> u64 {
+    match level {
+        ThinkingLevel::Off => 0,
+        ThinkingLevel::Low => 1_024,
+        ThinkingLevel::Medium => 4_096,
+        ThinkingLevel::High => 8_192,
+        ThinkingLevel::XHigh | ThinkingLevel::Max | ThinkingLevel::Persistent => 16_384,
     }
 }
 
@@ -1588,6 +1601,24 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn the_closest_level_is_a_lower_one_before_a_higher_one_and_off_comes_last() {
+        use ThinkingLevel::{High, Low, Max, Medium, Off, XHigh};
+        for (levels, requested, expected) in [
+            (&[Off, Low, High][..], Medium, Some(Low)),
+            (&[Medium, High], Low, Some(Medium)),
+            (&[Off, High], Low, Some(High)),
+            (&[Low, Max], XHigh, Some(Max)),
+            (&[Low, XHigh], Max, Some(XHigh)),
+            (&[Low, High], Off, Some(Low)),
+            (&[Off], Max, Some(Off)),
+            (&[], High, None),
+        ] {
+            assert_eq!(closest_level(levels, requested), expected, "{requested:?} out of {levels:?}");
+        }
+        assert_eq!(advertised_upper_effort(&[Off, Low], Medium), None, "only the two highest levels are mapped here");
+    }
 
     #[test]
     fn effort_variant_folding_and_expansion_roundtrip() {

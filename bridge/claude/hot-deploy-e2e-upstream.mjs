@@ -16,7 +16,8 @@ const withKeeperBash = beforeGate === "--keeper-bash" || withKeeperRunCode;
 // The child is held inside one model message (no tool-batch boundary) until the new brain serves.
 const thinkingChild = beforeGate === "--thinking-child";
 const backgroundChild = beforeGate === "--background-child" || thinkingChild;
-const withChild = beforeGate === "--child" || backgroundChild;
+const busyChildren = beforeGate === "--busy-children";
+const withChild = beforeGate === "--child" || backgroundChild || busyChildren;
 const withProcesses = Boolean(beforeGate && afterGate && !withChild && !withKeeperBash);
 if (!reportPath || !releaseDir) throw Error("usage: hot-deploy-e2e-upstream.mjs <report-path> <candidate-release-dir>");
 
@@ -130,6 +131,18 @@ const save = () => {
 const emit = (res, event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 
 function reply(res, model, index, tool, answer = "hot deploy verified") {
+  const calls = tool ? [tool].flat() : [];
+  const blocks = calls.length
+    ? calls.map(({ id, name, input }) => [
+        { type: "tool_use", id, name, input: {} },
+        { type: "input_json_delta", partial_json: JSON.stringify(input) },
+      ])
+    : [
+        [
+          { type: "text", text: "" },
+          { type: "text_delta", text: answer },
+        ],
+      ];
   res.writeHead(200, { "content-type": "text/event-stream", "request-id": `req_minar_hot_${index}` });
   emit(res, {
     type: "message_start",
@@ -144,22 +157,14 @@ function reply(res, model, index, tool, answer = "hot deploy verified") {
       usage: { input_tokens: 80, output_tokens: 1, ...(withRefresh && index === 4 && { cache_read_input_tokens: 64 }) },
     },
   });
-  emit(res, {
-    type: "content_block_start",
-    index: 0,
-    content_block: tool ? { type: "tool_use", id: tool.id, name: tool.name, input: {} } : { type: "text", text: "" },
-  });
-  emit(res, {
-    type: "content_block_delta",
-    index: 0,
-    delta: tool
-      ? { type: "input_json_delta", partial_json: JSON.stringify(tool.input) }
-      : { type: "text_delta", text: answer },
-  });
-  emit(res, { type: "content_block_stop", index: 0 });
+  for (const [at, [content_block, delta]] of blocks.entries()) {
+    emit(res, { type: "content_block_start", index: at, content_block });
+    emit(res, { type: "content_block_delta", index: at, delta });
+    emit(res, { type: "content_block_stop", index: at });
+  }
   emit(res, {
     type: "message_delta",
-    delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null },
+    delta: { stop_reason: calls.length ? "tool_use" : "end_turn", stop_sequence: null },
     usage: { output_tokens: 12 },
   });
   emit(res, { type: "message_stop" });
@@ -353,6 +358,92 @@ function childPair(body, res, index) {
   reply(res, body.model, index, next, answer);
 }
 
+// Three background children whose commands overlap all the time. A (bash) and B (bash inside run_code) sit in one long
+// command each until the new brain serves; C goes from one batch of two short commands to the next.
+const busyNames = ["A", "B", "C"];
+const busyDispatch = (name) =>
+  tool(30 + busyNames.indexOf(name), "subagent", {
+    task: `Busy child ${name}: run the scripted commands and report.`,
+    tier: "low",
+    context: "fresh",
+    background: true,
+    timeout_ms: 240000,
+  });
+
+function busyBatch(name, batch) {
+  const ordinal = 1000 * (busyNames.indexOf(name) + 1) + 2 * batch;
+  const step = (slot) => `${name}-${batch}-${slot}`;
+  const cmd = (slot) => `node synthetic-busy-step.cjs ${step(slot)}${name === "C" ? "" : " long"}`;
+  const bash = (slot) => ({
+    step: step(slot),
+    call: tool(ordinal + slot, "bash", { cmd: cmd(slot), timeout_ms: 240000 }),
+  });
+  const script = (slot) => ({
+    step: step(slot),
+    call: tool(ordinal + slot, "run_code", {
+      code: `const run = await h.bash(${JSON.stringify(cmd(slot))}); return run.stdout;`,
+      timeout_ms: 240000,
+    }),
+  });
+  if (name === "C") return [bash(0), script(1)];
+  return [name === "A" ? bash(0) : script(0)];
+}
+
+// How many batches the child has finished. Every call must have exactly one result, and it must be its own.
+function busyBatchesDone(name, messages) {
+  const results = messages
+    .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    .filter((block) => block.type === "tool_result");
+  let batch = 0;
+  for (let seen = 0; seen < results.length; batch++) {
+    for (const { step, call } of busyBatch(name, batch)) {
+      const own = results.filter((block) => block.tool_use_id === call.id);
+      const text = textOf(own[0]?.content);
+      if (own.length !== 1 || own[0].is_error || !text.includes("step " + step))
+        throw Error(`command ${step} has ${own.length} results: ${text.slice(0, 300)}`);
+      seen++;
+    }
+  }
+  return batch;
+}
+
+function busyChild(body, res, index) {
+  const name = textOf(body.messages[0].content).match(/Busy child ([ABC])/)?.[1];
+  const names = body.tools.map((t) => t.name);
+  const prefix = JSON.stringify([body.system, body.tools]);
+  if (!childPrefixes.has(name)) childPrefixes.set(name, prefix);
+  if (name || !report.background_admitted) report.same_prefix &&= childPrefixes.get(name) === prefix;
+  let calls = null,
+    answer = "hot deploy verified";
+  if (index === 1) {
+    report.catalog_has_deploy = names.includes(deploy.name);
+    report.catalog_has_read = names.includes(read.name);
+    calls = busyNames.map(busyDispatch);
+  } else if (!name && !report.background_admitted) {
+    if (!busyNames.every((child) => resultFor(body.messages, busyDispatch(child).id)))
+      throw Error("a background child was not admitted");
+    report.background_admitted = true;
+    answer = "waiting for synthetic background children";
+  } else if (!name) {
+    const history = JSON.stringify(body.messages);
+    report.child_pair_finished = busyNames.every((child) => history.includes(`synthetic report of child ${child}`));
+  } else {
+    const batch = busyBatchesDone(name, body.messages);
+    if (name === "C" && batch > 0) report.gate = "child_live";
+    // C runs one whole batch after the new brain serves, so its last commands start on that brain.
+    if (name === "C" && existsSync(afterGate)) report.busy_last_batch ??= batch;
+    const last = name === "C" ? (report.busy_last_batch ?? Infinity) : 0;
+    if (batch <= last) calls = busyBatch(name, batch).map(({ call }) => call);
+    else {
+      if (name === "C") report.child_read_after_go = true;
+      answer = `synthetic report of child ${name}`;
+    }
+  }
+  report.tools.push(...(calls?.map((call) => call.name) ?? [null]));
+  save();
+  reply(res, body.model, index, calls, answer);
+}
+
 async function request(req, res) {
   const route = req.url.split("?")[0];
   if (req.method !== "POST" || !["/v1/messages", "/v1/messages/count_tokens"].includes(route)) {
@@ -386,6 +477,7 @@ async function request(req, res) {
       throw Error("unexpected request");
     }
     report.models.push(body.model);
+    if (busyChildren) return busyChild(body, res, index);
     if (withChild) return await childPair(body, res, index);
     if (withRefresh && index === 4) {
       const history = body.messages.map((m) => textOf(m.content)).join("\n");

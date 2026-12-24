@@ -1,4 +1,8 @@
 //! Real CLI + real temporary serve + local HTTP/SSE provider. Never touches port 8787.
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::AppConfig;
 use harness_server::auth::{now_ms, Auth};
@@ -105,7 +109,8 @@ fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Rece
     let prompt =
         messages.iter().rev().find(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default();
     if prompt.contains("FAIL_TEST") {
-        let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        // Not a 5xx: the server would repeat the request for half a minute.
+        let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     let has_tool = messages.iter().rev().take_while(|m| m["role"] != "user").any(|m| m["role"] == "tool");
@@ -180,7 +185,7 @@ impl Fixture {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let provider = Provider::start();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         assert_ne!(port, 8787);
         let mut cfg = serde_json::to_value(AppConfig::default()).unwrap();
         cfg["schema_version"] = json!(20);

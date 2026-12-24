@@ -5,10 +5,10 @@ use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
-pub const MAX_SESSION_USER_ATTACHMENTS: i64 = 200;
-pub const MAX_SESSION_USER_ATTACHMENT_BYTES: i64 = 200 * 1024 * 1024;
+const MAX_SESSION_USER_ATTACHMENTS: i64 = 200;
+const MAX_SESSION_USER_ATTACHMENT_BYTES: i64 = 200 * 1024 * 1024;
 pub const UNCLAIMED_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

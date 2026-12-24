@@ -291,7 +291,7 @@ pub(super) fn collect_prefetch_context(
     explicit_request: bool,
     recent_turns: Vec<String>,
 ) -> PrefetchInputs {
-    // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
+    // The scan of the workspace files and the queries over the history run at the same time: both can be slow.
     let (tracked, (SessionHistory { notes, files, tool_outputs }, db_ms), scan_ms) = std::thread::scope(|s| {
         let fs_handle = s.spawn(|| {
             let t0 = std::time::Instant::now();

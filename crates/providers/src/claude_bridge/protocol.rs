@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use harness_types::{BackendEvent, CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId, TokenUsage};
+use harness_types::{
+    BackendEvent, CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId, StopClass, TokenUsage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -53,11 +55,8 @@ impl Default for ClaudeStreamParser {
 }
 
 fn claude_finished(native_finish_reason: Option<String>) -> ModelEvent {
-    let reason = match native_finish_reason.as_deref() {
-        Some("max_tokens" | "model_context_window_exceeded" | "length") => "length",
-        _ => "stop",
-    };
-    ModelEvent::Finished { finish_reason: reason.into(), native_finish_reason }
+    let class = StopClass::of(native_finish_reason.as_deref().unwrap_or_default());
+    ModelEvent::Finished { finish_reason: class.finish_reason(false).to_owned(), native_finish_reason }
 }
 
 impl ClaudeStreamParser {

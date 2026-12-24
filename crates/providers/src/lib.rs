@@ -11,16 +11,25 @@ pub mod capabilities;
 pub mod catalog;
 pub mod chat_completions;
 pub mod chatgpt;
+mod child_output;
 pub mod claude_bridge;
 pub mod decision;
 pub mod extra_body;
+#[cfg(test)]
+#[path = "../../cli/tests/support/free_port.rs"]
+mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
+mod optional_part;
 pub mod prefetch_cost;
+mod private_file;
 pub(crate) mod process_job;
 mod response_observation;
 pub mod responses;
 pub mod stream;
+#[cfg(test)]
+#[path = "../tests/it/support/temp_dir.rs"]
+mod temp_dir;
 pub mod tool_activity;
 mod tool_images;
 
@@ -31,8 +40,8 @@ use std::sync::Mutex;
 
 use futures_core::Stream;
 use harness_types::{
-    BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, OpenSession, OpenedBackend,
-    PreparedRequest, ProviderError, ProviderId, QuotaBucketId, RequestCapabilities, TokenUsage, WireRequest,
+    BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, PreparedRequest, ProviderError, ProviderId,
+    QuotaBucketId, RequestCapabilities, TokenUsage, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,19 +60,18 @@ pub use agy_bridge::{
 };
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder};
 pub use capabilities::{
-    fold_model_id, resolve_openai_reasoning_effort, split_effort_variant, validate_anthropic_effort,
-    AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig,
-    DeepSeekThinkingMode, DynamicModelCapabilities, ModelCapabilityEntry, ModelCapabilityOverride,
-    ModelCapabilitySource, OpenAiReasoningMode, ProviderThinkingMode, CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE,
-    DEEPSEEK_FREE_POOL_MODELS, DEFAULT_NATIVE_CACHE_TTL_SECS, DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS,
+    fold_model_id, resolve_openai_reasoning_effort, split_effort_variant, AnthropicMaxEffort, AnthropicOffBehavior,
+    AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode, DynamicModelCapabilities,
+    ModelCapabilityEntry, ModelCapabilityOverride, ModelCapabilitySource, OpenAiReasoningMode, ProviderThinkingMode,
+    CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE, DEEPSEEK_FREE_POOL_MODELS, DEFAULT_NATIVE_CACHE_TTL_SECS,
+    DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS,
 };
 pub use chat_completions::{
     ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider, ChatCompletionsStreamDecoder,
 };
 pub use claude_bridge::{
     ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel, ClaudeMcpSessionEnv, ClaudeSelfCheckReport,
-    ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTailStripResult, ClaudeTurnOptions, SpawnedClaudeBridge,
-    CLAUDE_CACHE_TTL_SECS, CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS, CLAUDE_RESUME_FIXED_DELTA_TOKENS,
+    ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge, CLAUDE_CACHE_TTL_SECS,
 };
 pub mod agy_accounts;
 pub use gemini_native::{
@@ -73,7 +81,7 @@ mod quota_reset;
 pub use quota_reset::{parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
 pub use stream::{
-    classify_http_failure, parse_retry_after_ms, post_sse_with_retry, sse_bytes_to_model_stream,
+    classify_http_failure, parse_retry_after_ms, sse_bytes_to_model_stream,
     sse_bytes_to_model_stream_with_idle_timeout, ByteChunkStream, HttpRequestSpec, HttpSseResponse, HttpStatusFailure,
     HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
     SseParser,
@@ -110,11 +118,6 @@ pub trait RequestProvider: Send + Sync + 'static {
         self.prepare_with_capability_table(request, table)
     }
     fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>>;
-}
-
-/// 有状态会话后端工厂接口（SPEC 3.2）/ Stateful session backend factory trait (SPEC 3.2).
-pub trait SessionBackendFactory: Send + Sync + 'static {
-    fn open(&self, spec: OpenSession) -> BoxFuture<Result<OpenedBackend, ProviderError>>;
 }
 
 /// 会话后端控制面接口（SPEC 3.2）/ Control-plane trait for a running session backend (SPEC 3.2).

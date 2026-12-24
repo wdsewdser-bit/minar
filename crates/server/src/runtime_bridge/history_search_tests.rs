@@ -1,5 +1,5 @@
 //! Real RPC dispatch and persisted transcript; the provider is a local scripted fixture.
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use crate::{auth::Allowlist, rpc::dispatch, Server};
 use harness_types::DeviceScope::{Read, Send};

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::event_log::{append_in_tx, NewEvent};
 use crate::{Store, StoreError};
 
-/// 持久化后台作业通知记录 / Persistent background job notification row.
+/// Persistent background job notification row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobNotificationRecord {
     pub id: String,
@@ -143,7 +143,7 @@ pub fn fence_stopped_job_wakes_in_tx(
     Ok(())
 }
 
-/// 在给定写事务内幂等写入通知（按主键 id 去重）/ Enqueue notification in tx, deduplicated by id.
+/// Enqueue notification in tx, deduplicated by id.
 pub fn enqueue_job_notification_in_tx(
     tx: &Transaction<'_>,
     id: &str,
@@ -170,7 +170,7 @@ pub fn enqueue_job_notification_in_tx(
     Ok(changed > 0)
 }
 
-/// 在给定写事务内原子标记通知已送达 / Mark notification delivered atomically within tx.
+/// Mark notification delivered atomically within tx.
 pub fn mark_job_notification_delivered_in_tx(
     tx: &Transaction<'_>,
     id: &str,
@@ -411,7 +411,6 @@ pub fn settle_background_subagent_in_tx(
 }
 
 impl Store {
-    /// 写入待送达作业通知，若 id 已存在则返回 false（去重）。
     /// Persist a pending job notification; returns false if id already exists.
     pub fn enqueue_job_notification(
         &self,
@@ -428,7 +427,6 @@ impl Store {
         self.write_with(move |tx, _| enqueue_job_notification_in_tx(tx, &id, &session_id, &kind, &payload, created_at))
     }
 
-    /// 列出尚未送达的通知（按 created_at 升序）。
     /// List undelivered job notifications ordered by creation timestamp.
     pub fn list_undelivered_job_notifications(
         &self,
@@ -490,7 +488,7 @@ impl Store {
         })
     }
 
-    /// 按主键查询单条通知记录 / Fetch a single job notification record by id.
+    /// Fetch a single job notification record by id.
     pub fn get_job_notification(&self, id: &str) -> Result<Option<JobNotificationRecord>, StoreError> {
         let id = id.to_owned();
         self.read_with(move |conn| {
