@@ -336,6 +336,9 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
   }
 }
 
+/** The store merges a new value into the object it holds. An object that belongs to an event of the log must not be that one. */
+const ownCopy = <T extends object | undefined>(value: T): T => (value ? { ...value } : value);
+
 function projectEvent(session: SessionView, events: DurableEvent[], evt: DurableEvent): SessionView {
   let next: SessionView = {
     ...session,
@@ -361,7 +364,7 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         workspacePath: typeof d.workspace_path === "string" && d.workspace_path ? d.workspace_path : next.workspacePath,
         title: typeof d.title === "string" && d.title ? d.title : next.title,
         origin: typeof d.origin === "string" ? d.origin : next.origin,
-        auto_tier_selection: d.auto_tier_selection as SessionView["auto_tier_selection"],
+        auto_tier_selection: ownCopy(d.auto_tier_selection as SessionView["auto_tier_selection"]),
         baseline_tier: (d.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (d.active_tier as Tier) ?? next.active_tier,
         model: typeof d.model === "string" ? d.model : next.model,
@@ -385,7 +388,7 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         thinking: patch.thinking !== undefined ? (patch.thinking as SessionView["thinking"]) : next.thinking,
         policyId: typeof patch.policy_id === "string" ? patch.policy_id : next.policyId,
         auto_tier_selection:
-          (patch.auto_tier_selection as SessionView["auto_tier_selection"]) ?? next.auto_tier_selection,
+          ownCopy(patch.auto_tier_selection as SessionView["auto_tier_selection"]) ?? next.auto_tier_selection,
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };
@@ -423,7 +426,7 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         (!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0) &&
         canApplyContextUsage(next.contextUsage, usage)
       ) {
-        next = { ...next, contextUsage: usage, contextUsageSeq: evt.seq };
+        next = { ...next, contextUsage: ownCopy(usage), contextUsageSeq: evt.seq };
       }
       break;
     }

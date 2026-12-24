@@ -1,5 +1,5 @@
 import { batch, createComputed, createMemo, createSignal } from "solid-js";
-import { $RAW, createStore, unwrap } from "solid-js/store";
+import { $RAW, createStore, produce, unwrap } from "solid-js/store";
 import { nextLiveBlock } from "./state/liveBlocks.ts";
 import { createInitialState, reduceState, type StateAction } from "./stateCore.ts";
 import type { AppState, SessionView } from "./types.ts";
@@ -58,8 +58,6 @@ const SESSION_KEYS: ReadonlyArray<keyof SessionView> = [
   "explicit_model",
   "thinkingByModel",
   "historyBeforeSeq",
-  "seenGseqs",
-  "seenEventIds",
   "foldedMessageIds",
   "liveBlocks",
   "messages",
@@ -99,15 +97,26 @@ export function createAppStore(initial?: AppState) {
     } else {
       setStore("sessions", sid, "events", next.events);
     }
+    // The dedupe tables hold thousands of keys and nothing on the page reads them. Replace them: merged with the old
+    // table, a baseline of a restored database would still know its reused numbers and drop new events.
+    if (prev.seenGseqs !== next.seenGseqs || prev.seenEventIds !== next.seenEventIds) {
+      setStore(
+        "sessions",
+        sid,
+        produce((session: SessionView) => {
+          session.seenGseqs = next.seenGseqs;
+          session.seenEventIds = next.seenEventIds;
+        }),
+      );
+    }
     // The typed overloads cannot express a path of computed keys.
     const setPath = setStore as (...path: unknown[]) => void;
     for (const key of SESSION_KEYS) {
       const before = prev[key],
         after = next[key];
       if (before === after) continue;
-      // setStore 对对象只合并、不删旧键，先清掉新值里没有的键。去重表有上万个键，多留无害，不逐个比对。
-      // setStore merges objects and never drops keys, so remove the ones the new value lost. The dedupe tables are huge and safe to over-keep.
-      if (key !== "seenGseqs" && key !== "seenEventIds" && isKeyed(before) && isKeyed(after)) {
+      // setStore merges objects and never drops keys, so remove the ones the new value lost.
+      if (isKeyed(before) && isKeyed(after)) {
         for (const old of Object.keys(before)) if (!(old in after)) setPath("sessions", sid, key, old, undefined);
       }
       setPath("sessions", sid, key, after);
