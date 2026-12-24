@@ -6,10 +6,10 @@ import type { HarnessRpcClient } from "../../rpc/client.ts";
 import { RpcError } from "../../rpc/codec.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { AppState, DurableEvent, SessionView, SubagentItem, TeamBoard } from "../../types.ts";
-import type { SubagentLiveInfo } from "../timeline/ToolActivity.tsx";
+import type { SubagentLiveInfo } from "../timeline/toolContext.ts";
 import { buildChildSessionView } from "./childView.ts";
 import { createChildSession } from "./createChildSession.ts";
-import type { ListMemory } from "./SubagentPanel.tsx";
+import type { ListMemory } from "./SubagentList.tsx";
 import { mergeSubagentItems, SubagentRefreshGate, subagentPanelPoll } from "./subagentPoll.ts";
 import { splitSubagents } from "./subagents.ts";
 

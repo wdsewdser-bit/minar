@@ -1,7 +1,7 @@
 import { For, Show } from "solid-js";
 import { CommitInput } from "../../components/CommitInput.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
-import { Toggle } from "../../components/ui.tsx";
+import { Toggle } from "../../components/Toggle.tsx";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import type { ModelPoolItem } from "../../types.ts";
 import { formatDurationInput } from "../usage/cacheKeepalive.ts";

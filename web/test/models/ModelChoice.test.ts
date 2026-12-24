@@ -13,8 +13,9 @@ import {
 } from "../helpers/mountNodes.ts";
 
 const { load, nodes } = await mountServer();
-const { Select } = await load("/src/components/ui.tsx");
-const { ModelChoice, ModelThinkingPanel } = await load("/src/features/models/ModelChoice.tsx");
+const { Select } = await load("/src/components/Select.tsx");
+const { ModelChoice } = await load("/src/features/models/ModelChoice.tsx");
+const { ModelThinkingPanel } = await load("/src/features/models/ModelThinkingPanel.tsx");
 
 const options = (root: MountedNode) => findAll(root, (node) => node.props.role === "option");
 const provider = (fields: object) => ({

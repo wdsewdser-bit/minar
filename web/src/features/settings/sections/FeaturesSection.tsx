@@ -1,7 +1,8 @@
 import { For, type JSX, Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
+import { Select } from "../../../components/Select.tsx";
 import { NumberRow, SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Select, Toggle } from "../../../components/ui.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
 import { validateHandoffThresholds } from "../../../state/features.ts";
 import type { HarnessFeatures } from "../../../types.ts";
 import { CacheKeepaliveSettings } from "../cards/CacheKeepaliveCard.tsx";

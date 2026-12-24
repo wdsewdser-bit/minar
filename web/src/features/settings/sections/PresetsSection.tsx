@@ -1,6 +1,6 @@
 import { For, Show } from "solid-js";
+import { Icon } from "../../../components/Icon.tsx";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
-import { Icon } from "../../../components/ui.tsx";
 import type { FeaturePreset } from "../../../types.ts";
 import type { SystemHealthInfo } from "../../usage/systemHealth.ts";
 import type { FeatureDraft } from "../drafts/createFeatureDraft.ts";

@@ -7,7 +7,9 @@ import { toolDisplayName } from "../../lib/toolNames.ts";
 import { createQuiet } from "../../state/store.ts";
 import type { DurableEvent } from "../../types.ts";
 import { Thinking } from "./Thinking.tsx";
-import { cleanRationale, firstLine, isInteractiveTool, ToolCard, toolActivity } from "./ToolActivity.tsx";
+import { ToolCard } from "./ToolCard.tsx";
+import { toolActivity } from "./toolCalls.ts";
+import { cleanRationale, firstLine, isInteractiveTool } from "./toolText.ts";
 import { groupTimeline } from "./toolTimeline.ts";
 import type { GroupChildSegment } from "./turnFlow.ts";
 

@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
 import { NumberRow, SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Toggle } from "../../../components/ui.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
 import type { DecisionSettings } from "../../../rpc/wire.ts";
 import type { DecisionDraft } from "../drafts/createDecisionDraft.ts";
 import { usesDecisionApi } from "./decision.ts";

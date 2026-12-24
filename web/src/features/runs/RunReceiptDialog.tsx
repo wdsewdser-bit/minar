@@ -1,5 +1,5 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { Dialog } from "../../components/ui.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
 import { errorText } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
@@ -9,6 +9,7 @@ import { RECEIPT_TOKEN_FIELDS, readRunReceipt, receiptBillingProfile, receiptTok
 import "./run-receipt.css";
 
 const STATUS = { complete: "完整记录", partial: "部分记录", unknown: "未知" } as const;
+
 const RUN_STATE: Record<string, string> = {
   starting: "启动中",
   running: "运行中",

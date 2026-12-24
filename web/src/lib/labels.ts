@@ -43,3 +43,14 @@ export const TIER_LABELS: Record<Tier, string> = {
 const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
 
 export const roleLabel = (role: string | undefined) => ROLE_LABELS[role ?? "assistant"] ?? role ?? "助手";
+
+export const CONNECTION_LABELS: Record<string, string> = {
+  connected: "已连接",
+  connecting: "正在连接",
+  disconnected: "已断开",
+  reconnecting: "正在重连",
+  error: "连接出错",
+  idle: "未连接",
+};
+
+export const connectionLabel = (status: string) => CONNECTION_LABELS[status] ?? status;

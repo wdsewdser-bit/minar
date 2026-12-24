@@ -1,9 +1,10 @@
 import { Show } from "solid-js";
-import { Choices } from "../components/Choices.tsx";
-import { Dialog, Select } from "../components/ui.tsx";
-import { zhOnly } from "../lib/text.ts";
-import { workspaceOptionLabel } from "../state/selectors.ts";
-import type { WorkspaceInfo } from "../types.ts";
+import { Choices } from "../../components/Choices.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
+import { Select } from "../../components/Select.tsx";
+import { zhOnly } from "../../lib/text.ts";
+import { workspaceOptionLabel } from "../../state/selectors.ts";
+import type { WorkspaceInfo } from "../../types.ts";
 
 export function CreateSessionDialog(props: {
   open: boolean;
@@ -105,78 +106,6 @@ export function CreateSessionDialog(props: {
             {zhOnly(props.error)}
           </p>
         </Show>
-      </Dialog>
-    </Show>
-  );
-}
-
-export function DeleteSessionDialog(props: {
-  target: { session_id: string; title: string; lastSeq: string } | null;
-  deleting: boolean;
-  onClose: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <Show when={props.target}>
-      {(target) => (
-        <Dialog
-          title="确认删除会话"
-          busy={props.deleting}
-          onClose={props.onClose}
-          footer={
-            <>
-              <button type="button" class="btn-secondary" disabled={props.deleting} onClick={props.onClose}>
-                取消
-              </button>
-              <button type="button" class="btn-danger" disabled={props.deleting} onClick={props.onConfirm}>
-                {props.deleting ? "删除中…" : "永久删除"}
-              </button>
-            </>
-          }
-        >
-          <p>
-            确定要永久删除会话「<strong>{target().title || "未命名会话"}</strong>」吗？
-          </p>
-          <p class="row-d">
-            删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。只想收起它可以改用“归档”。
-          </p>
-        </Dialog>
-      )}
-    </Show>
-  );
-}
-
-export function RenameSessionDialog(props: {
-  open: boolean;
-  text: string;
-  renaming: boolean;
-  onText: (v: string) => void;
-  onClose: () => void;
-  onSubmit: (e: Event) => void;
-}) {
-  return (
-    <Show when={props.open}>
-      <Dialog
-        title="重命名会话"
-        as="form"
-        busy={props.renaming}
-        onClose={props.onClose}
-        onSubmit={props.onSubmit}
-        footer={
-          <>
-            <button type="button" class="btn-secondary" disabled={props.renaming} onClick={props.onClose}>
-              取消
-            </button>
-            <button type="submit" class="btn-primary" disabled={props.renaming || !props.text.trim()}>
-              {props.renaming ? "保存中…" : "保存"}
-            </button>
-          </>
-        }
-      >
-        <label class="field">
-          <span>会话标题</span>
-          <input type="text" value={props.text} onInput={(e) => props.onText(e.currentTarget.value)} />
-        </label>
       </Dialog>
     </Show>
   );

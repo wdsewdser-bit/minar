@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { Icon } from "../../components/ui.tsx";
+import { Icon } from "../../components/Icon.tsx";
 
 /**
  * 顶栏子代理入口。徽标只数运行中的子代理，没有运行中就不显示数字：

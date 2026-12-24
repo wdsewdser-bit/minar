@@ -1,20 +1,9 @@
-import { For, type JSX, Show } from "solid-js";
-import { StatusDot } from "../../components/StatusDot.tsx";
-import { Icon, Popover } from "../../components/ui.tsx";
+import { For, Show } from "solid-js";
 import { formatTime } from "../../lib/format/time.ts";
+import { connectionLabel } from "../../lib/labels.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../types.ts";
 import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepalive.ts";
-import { formatQuotaPool, type PromptCacheState, quotaWindowLabel, worstQuotaPercent } from "./usage.ts";
-
-export const CONNECTION_LABELS: Record<string, string> = {
-  connected: "已连接",
-  connecting: "正在连接",
-  disconnected: "已断开",
-  reconnecting: "正在重连",
-  error: "连接出错",
-  idle: "未连接",
-};
-export const connectionLabel = (status: string) => CONNECTION_LABELS[status] ?? status;
+import { formatQuotaPool, type PromptCacheState, quotaWindowLabel } from "./usage.ts";
 
 export interface QuotaProps {
   order: string[];
@@ -34,7 +23,7 @@ export interface QuotaProps {
   refreshing?: boolean;
 }
 
-const CLASS_LABELS: Record<string, string> = {
+export const CLASS_LABELS: Record<string, string> = {
   "claude-bridge": "Claude 订阅",
   gpt: "GPT 订阅",
   agy: "AGY",
@@ -182,89 +171,5 @@ export function QuotaDetails(props: QuotaProps) {
         </b>
       </div>
     </div>
-  );
-}
-
-/** 侧栏底部的额度条：只显示当前供应商那一项（自定义 API 只显示缓存），点开看明细 / One resident indicator for the current provider. */
-export function QuotaIndicator(props: QuotaProps) {
-  const ids = () => currentBucketIds(props);
-  const worst = () => worstQuotaPercent((ids() ?? props.order).map((id) => props.buckets[id]));
-  const showQuota = () => !props.current?.cache_only;
-  const label = () => {
-    const cur = props.current;
-    if (!cur) return "额度";
-    const first = cur.quota_bucket_ids.map((id) => props.buckets[id]?.label).find(Boolean);
-    return first ?? CLASS_LABELS[cur.provider_class] ?? "额度";
-  };
-  const percent = () => (worst() === null ? "—" : `${Math.round(worst()!)}%`);
-  const inWords = () =>
-    [connectionLabel(props.connection), showQuota() && `${label()} ${percent()}`, `缓存 ${props.cacheState.shortLabel}`]
-      .filter(Boolean)
-      .join("，");
-  return (
-    <Popover
-      ariaLabel="额度、缓存与连接详情"
-      value={inWords()}
-      title="额度、缓存与连接"
-      triggerClass="quota-pill"
-      placement="top-start"
-      width={320}
-      label={
-        <>
-          <StatusDot class={`status-dot status-${props.connection}`} />
-          <Show when={showQuota()}>
-            <span>{label()}</span>
-            <Show when={props.current?.provider_id === "chatgpt" && props.chatGptFast}>
-              <small>Fast</small>
-            </Show>
-            <span class="meter" aria-hidden="true">
-              <i style={{ width: `${worst() ?? 0}%` }} />
-            </span>
-            <span class="mono">{percent()}</span>
-            <span class="sep" aria-hidden="true" />
-          </Show>
-          <span>缓存</span>
-          <span class="mono">{props.cacheState.shortLabel}</span>
-        </>
-      }
-    >
-      {() => <QuotaDetails {...props} />}
-    </Popover>
-  );
-}
-
-/** 顶栏标题；点开看工作区、生效档位与模型等会话详情 / Title opens a session detail popover. */
-export function TitleButton(props: { title: string; details?: Array<[string, JSX.Element]> }) {
-  return (
-    <Show when={props.details && props.details.length > 0} fallback={<span class="top-title">{props.title}</span>}>
-      <Popover
-        ariaLabel="会话详情"
-        value={props.title}
-        title="会话详情"
-        triggerClass="top-title as-button"
-        placement="bottom-start"
-        width={340}
-        label={
-          <>
-            <span class="truncate">{props.title}</span>
-            <Icon name="down" size={13} class="muted" />
-          </>
-        }
-      >
-        {() => (
-          <div class="quota-details">
-            <div class="pop-h">会话详情</div>
-            <For each={props.details}>
-              {([k, v]) => (
-                <div class="kv">
-                  <span>{k}</span>
-                  <b class="kv-v wrap">{v}</b>
-                </div>
-              )}
-            </For>
-          </div>
-        )}
-      </Popover>
-    </Show>
   );
 }

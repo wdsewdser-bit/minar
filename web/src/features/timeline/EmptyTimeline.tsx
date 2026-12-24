@@ -1,5 +1,5 @@
 import { type JSX, Show } from "solid-js";
-import { Icon } from "../../components/ui.tsx";
+import { Icon } from "../../components/Icon.tsx";
 
 export function NoProviderHint(props: { onConfigure: () => void }) {
   return (

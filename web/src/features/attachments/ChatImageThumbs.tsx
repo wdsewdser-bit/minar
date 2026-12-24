@@ -1,59 +1,11 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { Portal, render } from "solid-js/web";
-import { Backdrop } from "../../components/Backdrop.tsx";
-import { registerModal } from "../../lib/modalStack.ts";
-import { type ToolPreview, toolPreviews } from "./toolPreviews.ts";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { Portal } from "solid-js/web";
+import { openChatLightbox } from "./ChatLightbox.tsx";
+import { galleryPos, sessionImages, setOwners } from "./gallery.ts";
+import { toolPreviews } from "./toolPreviews.ts";
 import "./chat-image-preview.css";
 
-/** 聊天内图片预览开关（来自 enable_chat_image_preview，默认开）/ Chat image preview switch, synced from features. */
-export const [chatImagePreviewOn, setChatImagePreviewOn] = createSignal(true);
-
-type GalleryItem = { key: string; preview: ToolPreview; name: string };
-type Owner = { id: string; items: GalleryItem[] };
-const [owners, setOwners] = createSignal<Owner[]>([]);
 let seq = 0;
-
-/** 会话范围内的全部工具图片，按卡片挂载顺序 / All tool images in the session, in card mount order. */
-export function sessionImages(): GalleryItem[] {
-  return owners().flatMap((o) => o.items);
-}
-const galleryPos = (key: string) => sessionImages().findIndex((x) => x.key === key) + 1;
-
-// 新事件会让工具卡重新挂载、卡片 id 随之改变，所以灯箱同时记住内容寻址的图片地址 /
-// New events can remount tool cards and change their ids, so the lightbox also remembers the content-addressed URL.
-const [opened, setOpened] = createSignal<GalleryItem | null>(null);
-function openedItem(): GalleryItem | undefined {
-  const cur = opened();
-  if (!cur) return undefined;
-  const list = sessionImages();
-  // 卡片被折叠或卸载时仍显示打开时的那张，只有用户能关闭 / Only the user closes it, even if the card unmounts.
-  return (
-    list.find((x) => x.key === cur.key && x.preview.url === cur.preview.url) ??
-    list.find((x) => x.preview.url === cur.preview.url) ??
-    cur
-  );
-}
-let lightboxHost: HTMLElement | null = null;
-export function openChatLightbox(key: string) {
-  const item = sessionImages().find((x) => x.key === key);
-  if (!item) return;
-  setOpened(item);
-  if (!lightboxHost) {
-    lightboxHost = document.createElement("div");
-    document.body.appendChild(lightboxHost);
-    render(() => <ChatLightbox />, lightboxHost);
-  }
-}
-function stepLightbox(delta: number) {
-  const list = sessionImages();
-  const cur = openedItem();
-  const i = list.findIndex((x) => x.key === cur?.key);
-  if (list.length === 0) return;
-  setOpened(list[(Math.max(i, 0) + delta + list.length) % list.length]);
-}
-function closeLightbox() {
-  setOpened(null);
-}
 
 const baseName = (p: unknown) => (typeof p === "string" ? (p.split(/[\\/]/).pop() ?? "") : "");
 
@@ -161,61 +113,6 @@ export function ChatImageThumbs(props: { name: () => string; images: unknown; gr
           )}
         </Show>
       </span>
-    </Show>
-  );
-}
-
-function ChatLightbox() {
-  let root: HTMLDivElement | undefined;
-  const visible = createMemo(() => !!openedItem());
-  createEffect(() => {
-    if (!visible()) return;
-    const modal = registerModal({ root: () => root, close: closeLightbox, initial: 'button[aria-label="关闭"]' });
-    onCleanup(modal.dispose);
-  });
-  const onKey = (e: KeyboardEvent) => {
-    if (!opened()) return;
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      stepLightbox(-1);
-    } else if (e.key === "ArrowRight") {
-      e.preventDefault();
-      stepLightbox(1);
-    }
-  };
-  return (
-    <Show when={openedItem()}>
-      {(it) => (
-        <div
-          ref={root}
-          class="chat-lightbox"
-          tabindex={-1}
-          role="dialog"
-          aria-modal="true"
-          aria-label="会话图片预览"
-          onKeyDown={onKey}
-        >
-          <Backdrop onClose={closeLightbox} />
-          <div class="chat-lightbox-body">
-            <img src={it().preview.url} alt="" />
-            <div class="chat-lightbox-bar">
-              <button type="button" aria-label="上一张" onClick={() => stepLightbox(-1)}>
-                &lsaquo;
-              </button>
-              <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
-              <button type="button" aria-label="下一张" onClick={() => stepLightbox(1)}>
-                &rsaquo;
-              </button>
-              <a href={it().preview.url} target="_blank" rel="noopener noreferrer">
-                原图
-              </a>
-              <button type="button" aria-label="关闭" onClick={closeLightbox}>
-                &times;
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </Show>
   );
 }

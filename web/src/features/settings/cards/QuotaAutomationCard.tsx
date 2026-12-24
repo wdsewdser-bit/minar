@@ -1,7 +1,7 @@
 import { onMount, Show } from "solid-js";
 import { DraftPending } from "../../../components/LoadError.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Toggle } from "../../../components/ui.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
 import type { createQuotaDraft } from "../drafts/createQuotaDraft.ts";
 
 export function QuotaAutomationSettings(props: { state: ReturnType<typeof createQuotaDraft>; saving: boolean }) {

@@ -1,5 +1,5 @@
 import { createMemo, For, Show } from "solid-js";
-import { Icon } from "../../components/ui.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import { SETTINGS_SECTIONS, type SettingsSection, searchSettings } from "./settingsIndex.ts";
 
 interface SearchProps {

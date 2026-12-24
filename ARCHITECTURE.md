@@ -209,7 +209,7 @@ flowchart TB
 ## 9. 子代理、Ultra 团队与定时自动化
 
 - **子代理**：`crates/server/src/runtime_bridge/subagent.rs` 创建受控子会话，收集输出、工具摘要与用量；超时可回收部分结果。`enable_subagents` 默认启用；关闭后不暴露子代理和团队工具，并在宿主限制调用，但不关闭普通后台作业。
-- **Ultra**：主会话、组长、一次性成员、常驻成员与审核角色可各用不同默认档位。团队卡片、定向通知和成员回执把协作状态送到主线与 Web 看板；常驻成员可在原会话继续。见 `crates/server/src/agy_mcp/team.rs`、`crates/server/src/runtime_bridge/team_receipts.rs`、`web/src/features/subagents/SubagentPanel.tsx`。
+- **Ultra**：主会话、组长、一次性成员、常驻成员与审核角色可各用不同默认档位。团队卡片、定向通知和成员回执把协作状态送到主线与 Web 看板；常驻成员可在原会话继续。见 `crates/server/src/agy_mcp/team.rs`、`crates/server/src/runtime_bridge/team_receipts.rs`、`web/src/features/subagents/TeamCards.tsx`。
 - **通用定时自动化引擎**：`crates/server/src/runtime_bridge/automation.rs` 提供 `WorkflowAutomation` 调度器、`ChildRouteOverride`（子代理路由/槽位覆盖）与 `TurnLifecycleHook`（回合完成标记归档与投递钩子），支持 `hourly`、`interval`、`cron` 与 `manual` 触发方式，可按任务设置并发上限、工作区路径、提示词模板及主/子代理模型与思考强度覆盖，经 `automation.list` / `automation.save` / `automation.delete` / `automation.run` 管理。
 
 ---

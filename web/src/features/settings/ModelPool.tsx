@@ -1,7 +1,8 @@
 import { Show } from "solid-js";
+import { Icon } from "../../components/Icon.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
-import { Icon, Popover } from "../../components/ui.tsx";
+import { Popover } from "../../components/Popover.tsx";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import { createModelPool, type ModelPoolSource, type ModelPoolState } from "./createModelPool.ts";
 import { ModelPoolGroup } from "./ModelPoolGroup.tsx";

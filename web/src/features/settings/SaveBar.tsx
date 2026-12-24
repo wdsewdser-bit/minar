@@ -1,5 +1,5 @@
 import { For, Show } from "solid-js";
-import { Icon } from "../../components/ui.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import type { createSaveBar } from "./createSaveBar.ts";
 
 /** Names what is not saved yet, saves it, and reports the result of each part. */

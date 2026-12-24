@@ -1,6 +1,6 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
+import { Icon } from "../../components/Icon.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
-import { Icon } from "../../components/ui.tsx";
 import { formatTime } from "../../lib/format/time.ts";
 import { readStored, writeStored } from "../../lib/stored.ts";
 import type { CurrentProvider, QuotaBucketStatus } from "../../types.ts";

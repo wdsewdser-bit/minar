@@ -30,3 +30,18 @@ export function splitSubagents(items: readonly SubagentItem[]): { running: Subag
   for (const item of items) (item.state === "running" ? running : finished).push(item);
   return { running, finished };
 }
+
+export const subagentKey = (item: SubagentItem) => item.child_id || item.call_id || "";
+
+export const modelText = (item: SubagentItem) =>
+  [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
+
+export const triggerTag = (item: SubagentItem) =>
+  item.automatic ? (item.trigger === "prefetch" ? "预取" : "防滑坡") : "";
+
+export const residentPhaseLabel = {
+  running: "运行中",
+  standby: "待命",
+  quota_paused: "额度暂停",
+  released: "已释放",
+} as const;

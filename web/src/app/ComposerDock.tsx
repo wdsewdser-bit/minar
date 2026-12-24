@@ -1,9 +1,13 @@
 import { Show } from "solid-js";
+import { ApprovalCards } from "../features/approvals/ApprovalCards.tsx";
+import { PermissionTag } from "../features/approvals/PermissionTag.tsx";
 import { AttachmentPicker } from "../features/attachments/AttachmentPicker.tsx";
-import { ApprovalCards, Composer, ContextMeter, PermissionTag, QuotaExpiry } from "../features/composer/Composer.tsx";
+import { Composer } from "../features/composer/Composer.tsx";
 import { SessionConstraintCard } from "../features/composer/SessionConstraintCard.tsx";
 import { constraintPatch } from "../features/composer/sessionConstraint.ts";
-import { ModelThinkingPill } from "../features/models/ModelChoice.tsx";
+import { ModelThinkingPill } from "../features/models/ModelThinkingPill.tsx";
+import { ContextMeter } from "../features/usage/ContextMeter.tsx";
+import { QuotaExpiry } from "../features/usage/QuotaExpiry.tsx";
 import { shortcut } from "../lib/shortcut.ts";
 import { useApp } from "./context.ts";
 

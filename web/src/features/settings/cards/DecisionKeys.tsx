@@ -1,7 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { confirmDialog } from "../../../components/ConfirmDialog.tsx";
+import { Icon } from "../../../components/Icon.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Icon } from "../../../components/ui.tsx";
 import { errorText } from "../../../lib/errors.ts";
 import { formatTime } from "../../../lib/format/time.ts";
 import type { DecisionSettings } from "../../../rpc/wire.ts";

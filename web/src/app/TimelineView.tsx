@@ -1,9 +1,9 @@
 import { For, Show } from "solid-js";
-import { Select } from "../components/ui.tsx";
+import { Select } from "../components/Select.tsx";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { idleBackgroundNote } from "../features/runs/runStatus.ts";
 import { MessageList } from "../features/timeline/MessageList.tsx";
-import { ChildSessionOpener, SubagentLive, ToolContentReader } from "../features/timeline/ToolActivity.tsx";
+import { ChildSessionOpener, SubagentLive, ToolContentReader } from "../features/timeline/toolContext.ts";
 import { stateLabel } from "../lib/labels.ts";
 import { workspaceOptionLabel } from "../state/selectors.ts";
 import { useApp } from "./context.ts";

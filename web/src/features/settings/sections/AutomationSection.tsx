@@ -2,7 +2,7 @@ import { Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
 import type { ProviderStatus } from "../../../rpc/wire.ts";
 import type { ModelPoolItem } from "../../../types.ts";
-import { AutomationsCard } from "../../automations/AutomationList.tsx";
+import { AutomationsCard } from "../../automations/AutomationsCard.tsx";
 import type { Automations } from "../../automations/createAutomations.ts";
 import { DecisionCard } from "../cards/DecisionCard.tsx";
 import { QuotaAutomationSettings } from "../cards/QuotaAutomationCard.tsx";

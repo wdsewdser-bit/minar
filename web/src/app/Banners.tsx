@@ -1,7 +1,7 @@
 import { For, Show } from "solid-js";
 import { ErrorText } from "../components/ErrorNote.tsx";
-import { Icon } from "../components/ui.tsx";
-import { QuotaBanners } from "../features/usage/QuotaBanner.tsx";
+import { Icon } from "../components/Icon.tsx";
+import { QuotaBanners } from "../features/usage/QuotaBanners.tsx";
 import { quotaWarnings } from "../features/usage/quotaWarning.ts";
 import { zhOnly } from "../lib/text.ts";
 import { useApp } from "./context.ts";
