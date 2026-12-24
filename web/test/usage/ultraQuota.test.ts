@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { selectExpiringQuotaWindow } from "../../src/features/usage/usage.ts";
+import { selectExpiringQuotaWindow } from "../../src/features/usage/quota.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
 import type { DurableEvent, QuotaBucketStatus } from "../../src/types.ts";

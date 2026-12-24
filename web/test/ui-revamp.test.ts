@@ -14,7 +14,7 @@ import {
   runSaveItems,
   summarizeSave,
 } from "../src/features/settings/settingsSave.ts";
-import { worstQuotaPercent } from "../src/features/usage/usage.ts";
+import { worstQuotaPercent } from "../src/features/usage/quota.ts";
 import { resolveTheme } from "../src/lib/prefs.ts";
 import { zhOnly } from "../src/lib/text.ts";
 import { applyPreset, detectPreset, normalizeFeatures, PRESET_FEATURES } from "../src/state/features.ts";

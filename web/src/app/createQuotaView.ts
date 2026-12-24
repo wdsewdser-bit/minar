@@ -1,7 +1,7 @@
 import { createMemo } from "solid-js";
 import { getSessionTimelineProjection } from "../features/timeline/projection.ts";
 import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
-import { latestChatGptFast, selectExpiringQuotaWindow } from "../features/usage/usage.ts";
+import { latestChatGptFast, selectExpiringQuotaWindow } from "../features/usage/quota.ts";
 import type { AppState, DurableEvent, SessionView, TierBindingTarget, TurnUsageSummary } from "../types.ts";
 
 const QUOTA_ORDER = ["agy:gemini", "claude:weekly", "gpt:subscription"];

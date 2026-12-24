@@ -3,7 +3,8 @@ import { formatTime } from "../../lib/format/time.ts";
 import { connectionLabel } from "../../lib/labels.ts";
 import type { CacheKeepaliveStatus, CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../types.ts";
 import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepalive.ts";
-import { formatQuotaPool, type PromptCacheState, quotaWindowLabel } from "./usage.ts";
+import type { PromptCacheState } from "./promptCache.ts";
+import { formatQuotaPool, quotaWindowLabel } from "./quota.ts";
 
 export interface QuotaProps {
   order: string[];

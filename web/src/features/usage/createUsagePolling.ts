@@ -19,9 +19,9 @@ import type {
   UsageResult,
 } from "../../types.ts";
 import { selectContextUsage } from "./contextUsage.ts";
+import { type PromptCacheState, resolvePromptCacheState } from "./promptCache.ts";
 import { normalizeSystemHealth, type SystemHealthInfo } from "./systemHealth.ts";
 import { parseTurnUsage } from "./turnUsage.ts";
-import { type PromptCacheState, resolvePromptCacheState } from "./usage.ts";
 
 interface ServerCacheMeta {
   cacheStatus: string | null;

@@ -62,7 +62,7 @@ test("restored usage wins over replay, but later settled readings can decrease",
   assert.equal(selectContextUsage(undefined, undefined, { usage: restored }), restored);
 });
 
-import { quotaWindowLabel } from "../src/features/usage/usage.ts";
+import { quotaWindowLabel } from "../src/features/usage/quota.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
