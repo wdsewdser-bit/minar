@@ -1,8 +1,6 @@
 //! Targeted regression tests for runtime & context audit fixes, repaired features,
 //! and performance/concurrency optimizations.
 
-mod support;
-
 use std::collections::BTreeSet;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -36,7 +34,7 @@ use serde_json::{json, Value};
 use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
 
-use support::stored_config;
+use crate::support::stored_config;
 
 fn init_test_store(root: &std::path::Path, ws: &std::path::Path, sid: &SessionId, wid: &WorkspaceId) -> Arc<Store> {
     let store = Arc::new(Store::open(StoreConfig::new(root.join("store"))).unwrap());

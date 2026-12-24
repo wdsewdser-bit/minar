@@ -1,5 +1,3 @@
-mod support;
-
 use harness_runtime::{
     actor::{BoxFuture, ModelStream},
     early_stop::*,
@@ -13,7 +11,7 @@ use std::sync::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use support::stored_config;
+use crate::support::stored_config;
 
 fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
     let agy = ProviderId("agy".to_string());

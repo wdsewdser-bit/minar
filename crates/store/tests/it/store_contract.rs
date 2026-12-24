@@ -1,6 +1,7 @@
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
+use crate::support::insert_device;
 use harness_store::{
     apply_migrations_with,
     event_log::{append_in_tx, NewEvent},
@@ -12,10 +13,7 @@ use harness_types::{
 };
 use rusqlite::Connection;
 use serde_json::json;
-use support::insert_device;
 use tempfile::TempDir;
-
-mod support;
 
 fn read_slice(
     store: &Store,

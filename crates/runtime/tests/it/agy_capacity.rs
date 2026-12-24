@@ -1,11 +1,9 @@
 //! 模型容量与字节上限交接 / Model capacity and byte-limit handoff.
-mod support;
-
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
 
-use support::stored_config;
+use crate::support::stored_config;
 #[test]
 fn agy_handoff_uses_model_capacity_and_leaves_headroom() {
     let mut engine = TowerEngine::new(ContextAssemblyConfig::default());

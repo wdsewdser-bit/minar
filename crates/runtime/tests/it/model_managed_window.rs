@@ -1,11 +1,9 @@
 //! 模型自己管理窗口时仅超限强制 / Model-managed windows force only past the limit.
-mod support;
-
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
 
-use support::stored_config;
+use crate::support::stored_config;
 
 #[test]
 fn model_managed_window_forces_only_at_the_limit() {

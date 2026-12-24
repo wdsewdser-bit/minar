@@ -1,5 +1,3 @@
-mod support;
-
 use harness_runtime::{
     actor::{BoxFuture, ModelStream},
     cache_keepalive::*,
@@ -15,7 +13,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-use support::stored_config;
+use crate::support::stored_config;
 struct B {
     fake: FakeBackend,
     n: Arc<AtomicUsize>,

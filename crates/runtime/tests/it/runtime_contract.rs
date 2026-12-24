@@ -1,8 +1,7 @@
 //! harness-runtime 契约测试（W05）。
 //! Contract test suite for harness-runtime (W05).
 
-mod support;
-
+use crate::support;
 #[path = "cases/capability_downgrades.rs"]
 mod capability_downgrades;
 #[path = "cases/tool_images.rs"]
@@ -29,7 +28,7 @@ use harness_types::{
 use serde_json::json;
 use tokio::sync::Notify;
 
-use support::stored_config;
+use crate::support::stored_config;
 
 fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
     let agy = ProviderId("agy".to_string());

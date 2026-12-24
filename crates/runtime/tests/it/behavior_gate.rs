@@ -1,8 +1,6 @@
 //! D4 动态软闸门离线验收矩阵（路线图 §23.11、§24.3、§25.3）。
 //! Offline acceptance matrix for D4 Dynamic Soft Gate (no real model calls).
 
-mod support;
-
 use std::sync::Arc;
 
 use harness_runtime::actor::{BoxFuture, ModelStream, RuntimeBackend};
@@ -23,7 +21,7 @@ use serde_json::Value;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use support::stored_config;
+use crate::support::stored_config;
 
 fn soft_gate_on() -> HarnessFeatures {
     let mut f = HarnessFeatures::ultra_saver();

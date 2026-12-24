@@ -1,5 +1,4 @@
 //! Fixtures shared by the runtime tests.
-#![allow(dead_code, reason = "every test program uses its own part of this module")]
 
 use std::cell::RefCell;
 use std::path::Path;

@@ -1,5 +1,3 @@
-mod support;
-
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -30,7 +28,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use support::{open_store_with_session, stored_config};
+use crate::support::{open_store_with_session, stored_config};
 
 #[path = "cases/request_bytes.rs"]
 mod request_bytes;

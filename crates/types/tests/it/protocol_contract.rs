@@ -21,11 +21,11 @@ use harness_types::tiers::{ModelSelector, OverrideDuration, ThinkingLevel, Tier,
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const FIXTURE_RPC_ERRORS: &str = include_str!("fixtures/rpc_error_codes.json");
-const FIXTURE_REJECTION_CODES: &str = include_str!("fixtures/rejection_codes.json");
-const FIXTURE_FEATURES_PRESETS: &str = include_str!("fixtures/features_presets.json");
-const FIXTURE_TOOL_SURFACE_COMPACT2: &str = include_str!("fixtures/tool_surface_compact_2.json");
-const FIXTURE_TOOL_SURFACE_CLASSIC: &str = include_str!("fixtures/tool_surface_classic_tools.json");
+const FIXTURE_RPC_ERRORS: &str = include_str!("../fixtures/rpc_error_codes.json");
+const FIXTURE_REJECTION_CODES: &str = include_str!("../fixtures/rejection_codes.json");
+const FIXTURE_FEATURES_PRESETS: &str = include_str!("../fixtures/features_presets.json");
+const FIXTURE_TOOL_SURFACE_COMPACT2: &str = include_str!("../fixtures/tool_surface_compact_2.json");
+const FIXTURE_TOOL_SURFACE_CLASSIC: &str = include_str!("../fixtures/tool_surface_classic_tools.json");
 
 fn roundtrip<T>(value: &T) -> T
 where

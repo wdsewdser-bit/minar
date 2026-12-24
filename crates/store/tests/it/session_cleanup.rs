@@ -1,9 +1,7 @@
+use crate::support::insert_device;
 use harness_store::{delete_session_in_tx, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD};
 use harness_types::WorkspaceId;
-use support::insert_device;
 use tempfile::TempDir;
-
-mod support;
 
 #[test]
 fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_shared() {

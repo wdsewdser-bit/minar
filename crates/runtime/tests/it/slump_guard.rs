@@ -1,5 +1,3 @@
-mod support;
-
 use harness_runtime::{
     actor::{BoxFuture, ModelStream, RuntimeBackend, ToolExecResult},
     FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
@@ -8,7 +6,7 @@ use harness_types::*;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use support::stored_config;
+use crate::support::stored_config;
 struct Backend {
     fake: FakeBackend,
     results: Mutex<Vec<(CallId, String, ToolExecResult)>>,

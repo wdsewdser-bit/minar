@@ -2,6 +2,7 @@ use std::fs;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
+use crate::support::insert_device;
 use harness_store::{
     apply_migrations_with, meta, AppendEventRequest, BlobStorageKind, CreateSessionRequest, IdempotentCommand,
     Migration, RecordFileChangeRequest, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
@@ -9,10 +10,7 @@ use harness_store::{
 use harness_types::{BlobRef, ChangeId, CommandId, DeviceId, EventId, SessionId, StreamId, Tier, WorkspaceId};
 use rusqlite::Connection;
 use serde_json::json;
-use support::insert_device;
 use tempfile::TempDir;
-
-mod support;
 
 fn setup_base(store: &Store) -> (DeviceId, WorkspaceId, SessionId) {
     let device_id = insert_device(store, "dev-1");
