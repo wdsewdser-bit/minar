@@ -1296,15 +1296,18 @@ impl SessionToolRunner {
                 .unwrap_or_else(|| "medium".to_owned());
             Ok((meta.provider_id.clone(), meta.model_id.clone(), default_thinking))
         } else {
-            self.store.read_with(|c| {
-                let mut q = c.prepare(
-                    "SELECT primary_provider_id, primary_model_id, default_thinking FROM tier_binding WHERE tier = ?1 AND ((scope = 'machine' AND owner_id = 'default') OR (scope = 'project' AND owner_id = ?2)) ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1",
-                )?;
-                Ok(q.query_row(
-                    (serde_json::to_value(resolved_tier).unwrap().as_str().unwrap(), &self.workspace_id),
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-                )?)
-            }).map_err(|e| e.to_string())
+            match session_settings::tier_target(&self.store, resolved_tier, &self.workspace_id) {
+                Ok(Some(target)) => Ok((
+                    target.provider_id.to_string(),
+                    target.model_id,
+                    thinking_to_str(target.default_thinking).to_owned(),
+                )),
+                Ok(None) => Err(format!(
+                    "no model is bound to the tier '{}'; choose one in the settings",
+                    tier_to_str(resolved_tier)
+                )),
+                Err(error) => Err(error.to_string()),
+            }
         };
 
         let mut total_changes = 0usize;
@@ -1579,7 +1582,7 @@ impl SessionToolRunner {
                         has_partial = result.partial;
                         has_child_session = result.child_session || !child_name.is_empty();
                         was_cancelled = result.cancelled;
-                        api_error = result.failure_reason;
+                        api_error = result.raw_error;
                         resume_fallback_reason = result.resume_fallback_reason;
                         result.output
                     } else {
@@ -1625,18 +1628,12 @@ impl SessionToolRunner {
                             self.workspace_root.clone(),
                         );
                         let mut features = child.features.lock().expect("features").clone();
-                        features.enable_anti_slump = false;
-                        features.soft_gate = false;
-                        features.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
+                        let settings = api::ChildSettings { readonly, max_rollovers: 0, native_claude: false };
+                        settings.restrict(&mut features);
                         features.enable_browser = child.browser.enabled();
                         child.features = Arc::new(Mutex::new(features.clone()));
-                        let schema = if let Some(parent_schema) = fork_tools_schema {
-                            parent_schema
-                        } else if readonly {
-                            build_readonly_subagent_schema()
-                        } else {
-                            build_writable_subagent_schema(&features, &self.mcp_tools_schema())
-                        };
+                        let schema = fork_tools_schema
+                            .unwrap_or_else(|| settings.schema_with_mcp(&features, &self.mcp_tools_schema()));
                         let session_prep = if insert_row {
                             sessions::insert_bridge_child_session(
                                 &self.dispatcher,
@@ -1959,7 +1956,7 @@ impl SessionToolRunner {
             actual_model,
             timed_out,
             cancelled: was_cancelled,
-            failure_reason: api_error,
+            raw_error: api_error,
             partial: has_partial,
             child_session: has_child_session,
             resume_fallback_reason,
@@ -2018,7 +2015,7 @@ impl SessionToolRunner {
             actual_model,
             timed_out,
             cancelled: was_cancelled,
-            failure_reason: api_error,
+            raw_error: api_error,
             partial: has_partial,
             child_session: has_child_session,
             resume_fallback_reason,
