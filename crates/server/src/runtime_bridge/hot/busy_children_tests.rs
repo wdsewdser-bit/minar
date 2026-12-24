@@ -15,6 +15,9 @@ fn fixture_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hot-busy-bridge.mjs")
 }
 
+/// Each of these tests keeps a dozen processes busy. All at the same time they would starve one another.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 struct Busy {
     f: Fixture,
     keeper: Keeper,
@@ -23,6 +26,7 @@ struct Busy {
     deploy: AtomicU64,
     /// Tools of the children in a brain that has handed them over.
     left: Mutex<Vec<Arc<SessionToolRunner>>>,
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Drop for Busy {
@@ -36,6 +40,7 @@ impl Drop for Busy {
 
 impl Busy {
     async fn start() -> Self {
+        let slot = SLOTS.acquire().await.unwrap();
         let f = Fixture::new();
         let workspace = f._dir.path().join("data/workspaces/isolated");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -52,7 +57,7 @@ impl Busy {
         let parent = created["session_id"].as_str().unwrap().to_owned();
         let text = json!({"session_id":parent, "skip_prefetch":true, "content":[{"type":"text","text":"DISPATCH"}]});
         f.service.turn_send(&f.admin, command("busy-dispatch", text)).await.unwrap();
-        let busy = Self { f, keeper, parent, workspace, deploy: 80.into(), left: Default::default() };
+        let busy = Self { f, keeper, parent, workspace, deploy: 80.into(), left: Default::default(), _slot: slot };
         busy.until("both children run commands", || busy.finished("A") >= 2 && busy.finished("B") >= 2).await;
         busy
     }
