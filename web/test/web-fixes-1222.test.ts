@@ -592,6 +592,9 @@ test("B6. a code block keeps its coloured part while it streams and recolours ev
   const settled = firstWord();
   setText(text() + "\nlet c = 3;");
   assert.ok(firstWord() === settled, "a delta does not rebuild the coloured part");
+  t.mock.timers.tick(100);
+  assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"]);
+  assert.ok(firstWord() === settled, "nor does the next colouring rebuild finished lines");
   setText(text() + "\n```\n\n完");
   assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"], "a finished block is coloured right away");
   dispose();
