@@ -145,13 +145,10 @@ fn recover_rewind_file(store: &Store, root: &Path, file: &RewindIntentFile) -> R
     }
     let lock = file_write_lock(path)?;
     let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-    let current = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && !is_reparse_or_symlink(&meta) => {
-            Some(blake3::hash(&fs::read(path)?).to_hex().to_string())
-        }
-        Ok(_) => return Ok(Some("rewind target is no longer a regular file".into())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
+    let current = match read_regular_file(path) {
+        Ok(found) => found.map(|file| file.blake3),
+        Err(DiskProblem::NotAFile(_)) => return Ok(Some("rewind target is no longer a regular file".into())),
+        Err(DiskProblem::Metadata(err) | DiskProblem::Read(err)) => return Err(err.into()),
     };
     if current == file.original_blob {
         return Ok(None);

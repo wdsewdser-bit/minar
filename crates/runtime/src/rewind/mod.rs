@@ -44,15 +44,16 @@ mod turn_window;
 mod tx_helpers;
 mod types;
 
-use file_restore::{apply_prepared_file_restores, compensate_restored_files, prepare_file_restores};
+use file_restore::{
+    apply_prepared_file_restores, compensate_restored_files, prepare_file_restores, read_regular_file, DiskProblem,
+};
 use recovery_journal::{
     clear_rewind_intent, persist_rewind_intent, rewind_intent_key, REWIND_COMPLETE, REWIND_PENDING,
 };
 use session_tx::{change_session, SessionTx};
 use turn_window::{load_spec, WindowRefs};
 use tx_helpers::{
-    build_context_spec_payload, is_reparse_or_symlink, query_file_changes_after_cut, resolve_target_from_store,
-    REWIND_FILE_SOURCES,
+    build_context_spec_payload, query_file_changes_after_cut, resolve_target_from_store, REWIND_FILE_SOURCES,
 };
 use types::{checked_preflight_status, PlannedFileRestore, PreparedFileRestore};
 

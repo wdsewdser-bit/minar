@@ -442,16 +442,7 @@ impl Store {
                  WHERE delivered_at IS NULL AND (?1 IS NULL OR session_id = ?1)
                  ORDER BY created_at ASC, rowid ASC",
             )?;
-            let rows = stmt.query_map([&sid], |row| {
-                Ok(JobNotificationRecord {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    payload: row.get(3)?,
-                    created_at: row.get(4)?,
-                    delivered_at: row.get(5)?,
-                })
-            })?;
+            let rows = stmt.query_map([&sid], notification_record)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         })
     }
@@ -508,16 +499,7 @@ impl Store {
                  FROM job_notification
                  WHERE id = ?1",
                 [&id],
-                |row| {
-                    Ok(JobNotificationRecord {
-                        id: row.get(0)?,
-                        session_id: row.get(1)?,
-                        kind: row.get(2)?,
-                        payload: row.get(3)?,
-                        created_at: row.get(4)?,
-                        delivered_at: row.get(5)?,
-                    })
-                },
+                notification_record,
             )
             .optional()
             .map_err(StoreError::from)
