@@ -4,12 +4,16 @@ mod anti_slump;
 #[path = "subagent_api.rs"]
 pub(super) mod api;
 mod child_guard;
+mod execution;
+mod hot_child;
 mod partial;
 mod plan;
 mod prompt;
 mod request;
 mod route;
+mod settings;
 mod settle;
+mod supervise;
 mod wait;
 use super::*;
 pub(super) use anti_slump::SlumpContext;
