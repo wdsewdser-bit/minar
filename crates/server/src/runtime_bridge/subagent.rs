@@ -6,7 +6,7 @@ mod partial;
 mod prompt;
 use super::*;
 use child_guard::{ChildGuard, LiveChild};
-use harness_store::team::TeamKind;
+use harness_store::{meta, team::TeamKind};
 use harness_types::features::{tool_surface_for_features, AntiSlumpMode};
 use harness_types::TokenUsage;
 use partial::SubagentPartialState;
@@ -327,7 +327,9 @@ impl SessionToolRunner {
     ) -> BoxFuture<ToolExecResult> {
         let runner = self.clone();
         Box::pin(async move {
-            let mut result = runner.execute_once(call_id.clone(), name.clone(), input.clone(), cancel.clone()).await;
+            // The input can hold a whole file: keep only what a diagnosis quotes, and only if one can follow.
+            let arguments = if runner.diagnoses_failures() { bounded(&input.to_string(), 2000) } else { String::new() };
+            let mut result = runner.execute_once(call_id.clone(), name.clone(), input, cancel.clone()).await;
             if !result.images.is_empty() {
                 let (owner, call, tool) = (runner.clone(), call_id.clone(), name.clone());
                 result = off_worker(move || {
@@ -339,8 +341,7 @@ impl SessionToolRunner {
             if name == "subagent" || result.is_behavior_soft_reject() {
                 return result;
             }
-            let features = runner.features.lock().expect("features").clone();
-            if !features.enable_anti_slump || features.anti_slump_mode != AntiSlumpMode::Subagent {
+            if !runner.diagnoses_failures() {
                 runner.slump_context.lock().expect("slump context").failures.clear();
                 return result;
             }
@@ -370,8 +371,7 @@ impl SessionToolRunner {
                     if let Some(signal) = outcome {
                         let label = signal.label().to_owned();
                         let detail = format!(
-                            "Tool: {name}\nArguments: {}\nFailure: {label}\nOutput excerpt:\n{}",
-                            bounded(&input.to_string(), 2000),
+                            "Tool: {name}\nArguments: {arguments}\nFailure: {label}\nOutput excerpt:\n{}",
                             bounded(&result.output, 2500)
                         );
                         context.failures.push((label, detail));
@@ -438,6 +438,12 @@ impl SessionToolRunner {
             }
             result
         })
+    }
+
+    /// Whether repeated tool failures of this session start a read-only child that looks for the cause.
+    fn diagnoses_failures(&self) -> bool {
+        let features = self.features.lock().expect("features");
+        features.enable_anti_slump && features.anti_slump_mode == AntiSlumpMode::Subagent
     }
 
     /// The files this session worked on last, each with its first lines. Reads files: not on an async worker.
@@ -517,17 +523,7 @@ impl SessionToolRunner {
     fn with_rollover_context(&self, brief: String, resumed: Option<&str>, done_when: Option<&str>) -> String {
         let stored = |key: &str| {
             resumed
-                .and_then(|child| {
-                    self.store
-                        .read_with(|c| {
-                            Ok(c.query_row(
-                                "SELECT value_json FROM meta WHERE key=?1",
-                                [format!("{key}:{child}")],
-                                |r| r.get::<_, String>(0),
-                            )?)
-                        })
-                        .ok()
-                })
+                .and_then(|child| self.store.read_with(|c| meta::get_raw(c, &format!("{key}:{child}"))).ok().flatten())
                 .and_then(|value| serde_json::from_str::<String>(&value).ok())
         };
         let mut out = String::new();
@@ -546,20 +542,29 @@ impl SessionToolRunner {
         out
     }
 
-    fn remember_rollover_context(&self, child: &str, paused: bool, done_when: Option<&str>) {
+    /// Keeps what a resume of this child needs: whether a window limit stopped it, and its completion criteria.
+    pub(super) fn remember_rollover_context(&self, child: &str, paused: bool, done_when: Option<&str>) {
         let paused_key = format!("subagent_paused:{child}");
-        let done = done_when
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(|v| (format!("subagent_done_when:{child}"), json!(v).to_string()));
-        let result = self.store.write_with(move |tx, _| {
-            const UPSERT: &str = "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json";
-            if paused { tx.execute(UPSERT, (&paused_key, "\"1\""))?; }
-            else { tx.execute("DELETE FROM meta WHERE key=?1", [&paused_key])?; }
-            if let Some((key, value)) = &done { tx.execute(UPSERT, (key, value))?; }
-            Ok(())
+        let done_when = done_when.map(str::trim).filter(|v| !v.is_empty());
+        let remembered = self.store.read_with(|c| meta::get_raw(c, &paused_key)).and_then(|was_paused| {
+            // Most children have nothing to keep: do not queue behind every other write for that.
+            if !paused && was_paused.is_none() && done_when.is_none() {
+                return Ok(());
+            }
+            let done = done_when.map(|text| (format!("subagent_done_when:{child}"), text.to_owned()));
+            self.store.write_with(move |tx, _| {
+                if paused {
+                    meta::set(tx, &paused_key, "1")?;
+                } else {
+                    meta::delete(tx, &paused_key)?;
+                }
+                if let Some((key, text)) = &done {
+                    meta::set(tx, key, text)?;
+                }
+                Ok(())
+            })
         });
-        if let Err(error) = result {
+        if let Err(error) = remembered {
             eprintln!("could not record subagent rollover context: {error}");
         }
     }
@@ -1543,6 +1548,7 @@ impl SessionToolRunner {
                             .run_api_child(api::Dispatch {
                                 registry,
                                 child_id,
+                                run_seq: child_run_seq,
                                 call_id: &call_id,
                                 usage_request_key: &usage_request_key,
                                 done_when: input["done_when"].as_str(),

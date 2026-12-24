@@ -240,6 +240,8 @@ impl Execution {
 pub(super) struct Dispatch<'a> {
     pub registry: Arc<ProviderRegistry>,
     pub child_id: String,
+    /// The number of this run of the child: 1 for a fresh child.
+    pub run_seq: u64,
     pub call_id: &'a CallId,
     pub usage_request_key: &'a str,
     pub done_when: Option<&'a str>,
@@ -462,8 +464,6 @@ impl SessionToolRunner {
         if let Some(bg) = dispatch.background.as_deref_mut() {
             bg.admit(dispatch.child_name, dispatch.task_summary, self.makefun_receipt(dispatch.context));
         }
-        let initial_run_seq =
-            if dispatch.is_resume { sessions::next_run_seq_for_stream(&self.store, child_id) } else { 1 };
         let mut resume_fallback_reason: Option<String> = None;
         let mut effective_brief = dispatch.brief.clone();
         let reconstructed = if dispatch.is_resume && !dispatch.insert_row {
@@ -540,7 +540,7 @@ impl SessionToolRunner {
             Arc::clone(registry),
             Arc::clone(&execution),
             dispatch.approvals.take().unwrap_or_else(|| Arc::clone(&self.permissions)),
-            initial_run_seq,
+            dispatch.run_seq,
             reconstructed,
         ) {
             Ok(pair) => pair,

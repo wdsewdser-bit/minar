@@ -4386,3 +4386,25 @@ async fn a_tier_stands_for_the_model_of_the_project_and_else_of_the_machine() {
     bind("project", "ws", "here");
     assert_eq!((model("ws").as_deref(), model("other").as_deref()), (Some("here"), Some("everywhere")));
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_child_writes_only_what_a_resume_needs() {
+    let (f, _, sid) = setup_tiered_fixture("standard").await;
+    let runner = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+    let stored =
+        |key: &str| f.service.store.read_with(|c| harness_store::meta::get_raw(c, &format!("{key}:kid"))).unwrap();
+    runner.remember_rollover_context("kid", true, Some(" tests pass "));
+    assert_eq!(stored("subagent_paused").as_deref(), Some("\"1\""));
+    runner.remember_rollover_context("kid", false, None);
+    assert_eq!((stored("subagent_paused"), stored("subagent_done_when").as_deref()), (None, Some("\"tests pass\"")));
+    // Nothing to keep: the writer is not asked, so a held one does not matter.
+    let held = permissions::hot_tests::hold_writer(&f.service.store);
+    let (done, quick) = std::sync::mpsc::channel();
+    let quiet = runner.clone();
+    std::thread::spawn(move || {
+        quiet.remember_rollover_context("other", false, Some("  "));
+        let _ = done.send(());
+    });
+    assert!(quick.recv_timeout(Duration::from_secs(30)).is_ok(), "an empty end waited for the writer");
+    drop(held);
+}
