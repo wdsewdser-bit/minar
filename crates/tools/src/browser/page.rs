@@ -463,7 +463,7 @@ impl Browser {
                 if let Some(text) = s["text"].as_str() {
                     let query = serde_json::to_string(text).unwrap();
                     loop {
-                        if self.eval(&sid, &format!("document.body.innerText.includes({query})")).await? == true {
+                        if self.eval(&sid, &format!("document.body?.innerText.includes({query})")).await? == true {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(30)).await;
