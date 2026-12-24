@@ -684,6 +684,36 @@ async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {
     assert_eq!(prefetch_stack_seeds(&outputs, &paths).len(), 1);
 }
 
+/// Reading the candidates can take long, and every session shares the async workers.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_lookup_reads_files_off_the_async_worker() {
+    use futures_util::FutureExt;
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f._dir.path().to_owned();
+    std::fs::write(root.join("worker.rs"), "// line\n".repeat(60)).unwrap();
+    let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+    let model = ProviderPrefetchModel {
+        registry: f.service.registry.clone(),
+        session_id: sid,
+        workspace_root: root,
+        timings: Default::default(),
+        tool_runner: None,
+    };
+    let prompt = PrefetchPrompt {
+        target: router.active().clone(),
+        ledger_and_notes: String::new(),
+        hot_files: vec![],
+        recent_text_turns: vec![],
+        recent_tool_outputs: vec![],
+        user_text: "worker.rs:40-44".into(),
+    };
+    let mut decision = Box::pin(model.decision_or_low(prompt));
+    assert!(decision.as_mut().now_or_never().is_none(), "the files were read on the async worker");
+    let Ok(PrefetchDecision::LocalNote { slices, .. }) = decision.await else { panic!("nothing was found") };
+    assert_eq!((slices[0].path.as_str(), slices[0].start_line), ("worker.rs", 40));
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_slices() {
     use super::decision_settings_tests::{config, mock};

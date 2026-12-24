@@ -264,19 +264,11 @@ Hot files:
             }
             let mut progress = config.prefetch_next.then(|| prefetch_next::Progress::new(self));
             let locate_start = std::time::Instant::now();
-            let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
-            let (mut exact, explicit_files) = harness_runtime::prefetch_precise::locate_with_explicit_revisions(
-                &self.workspace_root,
-                &all,
-                &prompt.user_text,
-            );
-            if exact.is_empty() {
-                exact = prefetch_stack_seeds(std::slice::from_ref(&prompt.user_text), &all);
-            }
+            let (exact, explicit_files) = self.locate_exact(&prompt, &[]).await;
             {
                 let mut t = self.timings.lock().expect("timings");
                 t.locate_ms = locate_start.elapsed().as_millis() as u64;
-                t.locate_candidates = all.len() as u64;
+                t.locate_candidates = prompt.hot_files.len() as u64;
                 t.locate_slices = exact.len() as u64;
                 t.prefetch_stages.exact_slices = Some(exact.len());
                 t.resolved_path = "local".into();
@@ -344,33 +336,15 @@ Hot files:
         let dec_start = std::time::Instant::now();
         let cached = self.timings.lock().expect("timings").turn_decision.clone();
         let from_cache = cached.is_some();
-        let mut pre_exact: Option<(Vec<SliceCoordinate>, Vec<HotFile>)> = None;
-        let dec_res = if let Some(cached) = cached {
-            cached
+        let (dec_res, pre_exact) = if let Some(cached) = cached {
+            (cached, None)
         } else if config.prefetch_next {
-            // 并发执行决策 API 与本地精确定位/堆栈线索提取，消除决策后串行扫盘等待。
-            let ws_root = self.workspace_root.clone();
-            let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
-            let user_text_bg = prompt.user_text.clone();
-            let tool_outputs_bg = prompt.recent_tool_outputs.clone();
-            let local_fut = tokio::task::spawn_blocking(move || {
-                let (mut exact, explicit_files) =
-                    harness_runtime::prefetch_precise::locate_with_explicit_revisions(&ws_root, &all, &user_text_bg);
-                if exact.is_empty() {
-                    exact = prefetch_stack_seeds(&[user_text_bg], &all);
-                }
-                if exact.is_empty() {
-                    exact = prefetch_stack_seeds(&tool_outputs_bg, &all);
-                }
-                (exact, explicit_files)
-            });
-            let (dec_res, local_res) = tokio::join!(self.request_merged(&prompt), local_fut);
-            if let Ok(pair) = local_res {
-                pre_exact = Some(pair);
-            }
-            dec_res
+            // The local lookup runs next to the decision request, so it costs no time of its own.
+            let (decision, exact) =
+                tokio::join!(self.request_merged(&prompt), self.locate_exact(&prompt, &prompt.recent_tool_outputs));
+            (decision, Some(exact))
         } else {
-            self.request_merged(&prompt).await
+            (self.request_merged(&prompt).await, None)
         };
         if !from_cache {
             self.timings.lock().expect("timings").decision_api_ms = dec_start.elapsed().as_millis() as u64;
@@ -383,10 +357,10 @@ Hot files:
                     return Ok(PrefetchDecision::Pass);
                 }
                 return match mode.as_str() {
-                    "local" => self.run_local_locate(
-                        &prompt,
-                        prompt.hot_files.iter().take(config.max_files).map(|f| f.path.clone()).collect(),
-                    ),
+                    "local" => {
+                        let files = prompt.hot_files.iter().take(config.max_files).map(|f| f.path.clone()).collect();
+                        self.run_local_locate(&prompt, files).await
+                    }
                     "low" => self.decide_low(prompt).await,
                     _ => Ok(PrefetchDecision::Pass),
                 };
@@ -416,22 +390,9 @@ Hot files:
         let candidates: Vec<String> = ranked.iter().take(config.max_files).map(|(_, _, f)| f.path.clone()).collect();
         let mut progress = config.prefetch_next.then(|| prefetch_next::Progress::new(self));
         if let Some(p) = &mut progress {
-            let (mut exact, explicit_files) = if let Some(pair) = pre_exact {
-                pair
-            } else {
-                let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
-                let (mut exact, explicit_files) = harness_runtime::prefetch_precise::locate_with_explicit_revisions(
-                    &self.workspace_root,
-                    &all,
-                    &prompt.user_text,
-                );
-                if exact.is_empty() {
-                    exact = prefetch_stack_seeds(std::slice::from_ref(&prompt.user_text), &all);
-                }
-                if exact.is_empty() {
-                    exact = prefetch_stack_seeds(&prompt.recent_tool_outputs, &all);
-                }
-                (exact, explicit_files)
+            let (mut exact, explicit_files) = match pre_exact {
+                Some(found) => found,
+                None => self.locate_exact(&prompt, &prompt.recent_tool_outputs).await,
             };
             p.located("exact", exact.len());
             if !exact.is_empty() && decision.multi_hop_probability.is_some_and(|p| p < 0.5) {
@@ -459,22 +420,14 @@ Hot files:
             if cost_blocked || mode != "agent" {
                 if cost_blocked && exact.is_empty() && !candidates.is_empty() {
                     // Same-price models can receive anchored evidence, never fuzzy head fallback.
-                    let locate_start = std::time::Instant::now();
-                    let (slices, diagnostics) = harness_runtime::prefetch_locate::locate_matches_in_workspace(
-                        &self.workspace_root,
-                        &candidates,
-                        &prompt.user_text,
-                        &prompt.ledger_and_notes,
-                    );
-                    {
-                        let mut t = self.timings.lock().expect("timings");
-                        t.locate_ms = locate_start.elapsed().as_millis() as u64;
-                        t.locate_candidates = candidates.len() as u64;
-                        t.locate_slices = slices.len() as u64;
-                        t.locate_diagnostics = diagnostics.len() as u64;
-                    }
-                    p.located("ranked", slices.len());
-                    exact = slices;
+                    exact = self
+                        .locate_ranked(
+                            &prompt,
+                            &candidates,
+                            harness_runtime::prefetch_locate::locate_matches_in_workspace,
+                        )
+                        .await;
+                    p.located("ranked", exact.len());
                 }
                 if cost_blocked {
                     p.skip_agent_for_cost(estimate.reason);
@@ -493,50 +446,38 @@ Hot files:
             return self.decide_low(prompt).await;
         }
         if mode == "local" {
-            return self.run_local_locate(&prompt, candidates);
+            return self.run_local_locate(&prompt, candidates).await;
         }
-        let locate_start = std::time::Instant::now();
-        let (mut seed_slices, diagnostics) = harness_runtime::prefetch_locate::locate_in_workspace(
-            &self.workspace_root,
-            &candidates,
-            &prompt.user_text,
-            &prompt.ledger_and_notes,
-        );
-        let stack_seeds = prefetch_stack_seeds(&prompt.recent_tool_outputs, &candidates);
-        if !stack_seeds.is_empty() {
-            let stack_paths: BTreeSet<_> = stack_seeds.iter().map(|s| s.path.clone()).collect();
-            seed_slices.retain(|s| !stack_paths.contains(&s.path));
-            seed_slices.splice(0..0, stack_seeds);
-        }
-        {
-            let mut t = self.timings.lock().expect("timings");
-            t.locate_ms = locate_start.elapsed().as_millis() as u64;
-            t.locate_candidates = candidates.len() as u64;
-            t.locate_slices = seed_slices.len() as u64;
-            t.locate_diagnostics = diagnostics.len() as u64;
-        }
+        let outputs = prompt.recent_tool_outputs.clone();
+        let seed_slices = self
+            .locate_ranked(&prompt, &candidates, move |root, candidates, user_text, ledger| {
+                let (mut seeds, diagnostics) =
+                    harness_runtime::prefetch_locate::locate_in_workspace(root, candidates, user_text, ledger);
+                let framed = prefetch_stack_seeds(&outputs, candidates);
+                let framed_paths: BTreeSet<_> = framed.iter().map(|s| s.path.clone()).collect();
+                seeds.retain(|s| !framed_paths.contains(&s.path));
+                seeds.splice(0..0, framed);
+                (seeds, diagnostics)
+            })
+            .await;
         let Some(runner) = &self.tool_runner else {
             return Ok(PrefetchDecision::Pass);
         };
         let ranked_pairs: Vec<(f64, String)> =
             ranked.iter().take(config.max_files).map(|(score, _, f)| (*score, f.path.clone())).collect();
-        let seed_entries: Vec<(SliceCoordinate, String)> = seed_slices
-            .into_iter()
-            .map(|c| {
-                let body = harness_tools::files::read_file(
-                    &self.workspace_root,
-                    &c.path,
-                    harness_tools::files::ReadOptions {
-                        start: Some(c.start_line as usize),
-                        end: Some(c.end_line as usize),
-                        outline_only: false,
-                    },
-                )
-                .map(|r| r.content)
-                .unwrap_or_default();
-                (c, body)
-            })
-            .collect();
+        let root = self.workspace_root.clone();
+        let seed_entries: Vec<(SliceCoordinate, String)> = off_worker(move || {
+            let read = |c: &SliceCoordinate| {
+                let lines = harness_tools::files::ReadOptions {
+                    start: Some(c.start_line as usize),
+                    end: Some(c.end_line as usize),
+                    outline_only: false,
+                };
+                harness_tools::files::read_file(&root, &c.path, lines).map(|r| r.content).unwrap_or_default()
+            };
+            seed_slices.into_iter().map(|c| (c.clone(), read(&c))).collect()
+        })
+        .await;
         let brief = build_prefetch_agent_brief(&prompt, &ranked_pairs, &seed_entries);
         let call_id = CallId::new(format!("prefetch-agent-{}", auth::random_secret().unwrap_or_else(|_| "0".into())));
         let (exec_res, meta) = runner
@@ -581,19 +522,17 @@ Hot files:
             t.subagent_timed_out = meta.timed_out;
             t.subagent_partial = meta.partial;
         }
-        let all_candidates: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
         // 子代理彻底失败（非超时）时不注入任何通告，按“不预取”回退，避免误导主模型。
         // A hard subagent failure (not a timeout) injects nothing and falls back to no prefetch.
         if exec_res.is_error && !meta.timed_out {
             return Ok(PrefetchDecision::Pass);
         }
-        let cited_slices: Vec<SliceCoordinate> = crate::prefetch_outcome::extract_cited_slices_from_conclusion(
-            &exec_res.output,
-            &self.workspace_root,
-            &all_candidates,
-        );
         // Runtime materializes trusted source windows and formats the final note from this raw finding.
         let conclusion = exec_res.output;
+        let (text, root, files) = (conclusion.clone(), self.workspace_root.clone(), hot_paths(&prompt));
+        let cited_slices =
+            off_worker(move || crate::prefetch_outcome::extract_cited_slices_from_conclusion(&text, &root, &files))
+                .await;
         Ok(PrefetchDecision::AgentNote(PrefetchAgentResult {
             conclusion,
             cited_slices,
@@ -604,30 +543,59 @@ Hot files:
         }))
     }
 
-    fn run_local_locate(
+    async fn run_local_locate(
         &self,
         prompt: &PrefetchPrompt,
         candidates: Vec<String>,
     ) -> std::result::Result<PrefetchDecision, String> {
-        let locate_start = std::time::Instant::now();
-        let (slices, diagnostics) = harness_runtime::prefetch_locate::locate_in_workspace(
-            &self.workspace_root,
-            &candidates,
-            &prompt.user_text,
-            &prompt.ledger_and_notes,
-        );
-        {
-            let mut t = self.timings.lock().expect("timings");
-            t.locate_ms = locate_start.elapsed().as_millis() as u64;
-            t.locate_candidates = candidates.len() as u64;
-            t.locate_slices = slices.len() as u64;
-            t.locate_diagnostics = diagnostics.len() as u64;
-        }
+        let slices =
+            self.locate_ranked(prompt, &candidates, harness_runtime::prefetch_locate::locate_in_workspace).await;
         if slices.is_empty() {
             return Ok(PrefetchDecision::Pass);
         }
         Ok(PrefetchDecision::Prefetch { slices })
     }
+
+    /// The places that the user, or else a traceback in `outputs`, names by file and line.
+    async fn locate_exact(&self, prompt: &PrefetchPrompt, outputs: &[String]) -> (Vec<SliceCoordinate>, Vec<HotFile>) {
+        let (root, files) = (self.workspace_root.clone(), hot_paths(prompt));
+        let (user_text, outputs) = (prompt.user_text.clone(), outputs.to_vec());
+        off_worker(move || {
+            let (mut exact, explicit_files) =
+                harness_runtime::prefetch_precise::locate_with_explicit_revisions(&root, &files, &user_text);
+            if exact.is_empty() {
+                exact = prefetch_stack_seeds(&[user_text], &files);
+            }
+            if exact.is_empty() {
+                exact = prefetch_stack_seeds(&outputs, &files);
+            }
+            (exact, explicit_files)
+        })
+        .await
+    }
+
+    /// Searches the ranked files off the async worker, and notes what the search cost and found.
+    async fn locate_ranked(
+        &self,
+        prompt: &PrefetchPrompt,
+        candidates: &[String],
+        search: impl FnOnce(&Path, &[String], &str, &str) -> (Vec<SliceCoordinate>, Vec<String>) + Send + 'static,
+    ) -> Vec<SliceCoordinate> {
+        let started = std::time::Instant::now();
+        let (root, files) = (self.workspace_root.clone(), candidates.to_vec());
+        let (user_text, ledger) = (prompt.user_text.clone(), prompt.ledger_and_notes.clone());
+        let (slices, diagnostics) = off_worker(move || search(&root, &files, &user_text, &ledger)).await;
+        let mut t = self.timings.lock().expect("timings");
+        t.locate_ms = started.elapsed().as_millis() as u64;
+        t.locate_candidates = candidates.len() as u64;
+        t.locate_slices = slices.len() as u64;
+        t.locate_diagnostics = diagnostics.len() as u64;
+        slices
+    }
+}
+
+fn hot_paths(prompt: &PrefetchPrompt) -> Vec<String> {
+    prompt.hot_files.iter().map(|f| f.path.clone()).collect()
 }
 
 impl PrefetchModel for ProviderPrefetchModel {
