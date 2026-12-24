@@ -5520,6 +5520,7 @@ async fn machine_agy_gateway_propagates_to_existing_sessions_and_step_one_bounda
         session_id: sid.clone(),
         provider: Mutex::new("agy".to_owned()),
         api_child: None,
+        observations: Default::default(),
     };
     assert_eq!(
         backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy"), &RunId::new("unpinned-step-1")),

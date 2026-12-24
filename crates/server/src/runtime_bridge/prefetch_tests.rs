@@ -438,6 +438,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
         f.service.permissions.clone(),
     );
     runner.attach_observations(observations.clone());
+    observations.begin("run");
     let ranged = runner
         .execute(
             CallId::new("r1"),
@@ -468,7 +469,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
         )
         .await;
     assert!(!other.is_error, "{}", other.output);
-    let (reads, tool_inputs) = observations.drain();
+    let (reads, tool_inputs) = observations.take("run");
     assert_eq!(reads.len(), 2, "only successful read/h.read calls are observed: {reads:?}");
     assert_eq!((reads[0].path.as_str(), reads[0].start_line, reads[0].end_line), ("source.rs", Some(10), Some(20)));
     assert_eq!((reads[1].path.as_str(), reads[1].start_line, reads[1].end_line), ("source.rs", None, None));

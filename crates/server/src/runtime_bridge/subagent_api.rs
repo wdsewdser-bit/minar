@@ -737,6 +737,7 @@ impl SessionToolRunner {
             session_id: child_id.clone(),
             provider: Mutex::new(recipe.provider_id.clone()),
             api_child: Some(Arc::clone(&execution)),
+            observations: Default::default(),
         });
         let runner = Arc::new(runner);
         let handle = match SessionActorHandle::spawn(cfg, backend, runner.clone()) {

@@ -589,7 +589,9 @@ impl RuntimeService {
                     let saved = mcp.snapshot_hot_session(&sid).await?;
                     let supervisor = match self.registry.hot_child_snapshot(&sid) {
                         Some(child) => Supervisor::Child { child },
-                        None => Supervisor::User { user: self.hot_user_epilogue(&sid, actor.input_id())? },
+                        None => Supervisor::User {
+                            user: self.hot_user_epilogue(&sid, actor.run_id().as_str(), actor.input_id())?,
+                        },
                     };
                     turns.push(Parked { actor, mcp: saved, supervisor });
                 } else if native.iter().any(|(s, _)| s == &sid) {
@@ -625,7 +627,7 @@ impl RuntimeService {
                             .ok_or("native child supervisor stopped before the fence")?;
                         (None, Some(child))
                     } else {
-                        (Some(self.hot_user_epilogue(&sid, actor.input_id())?), None)
+                        (Some(self.hot_user_epilogue(&sid, actor.run_id().as_str(), actor.input_id())?), None)
                     };
                     let live = if actor.is_native_stream_fence() {
                         serde_json::from_value::<TurnLiveState>(actor.backend["live"]["state"].clone())
@@ -864,7 +866,7 @@ impl RuntimeService {
             let (handle, cancel, supervisor) = match turn.supervisor {
                 Supervisor::User { user } => {
                     let handle = self.ensure_session(sid).map_err(serr)?;
-                    let owner = self.restore_user_epilogue(sid, user)?;
+                    let owner = self.restore_user_epilogue(sid, actor.run_id().as_str(), user)?;
                     (handle, CancellationToken::new(), PreparedSupervisor::User(owner))
                 }
                 Supervisor::Child { child } => {
@@ -922,7 +924,8 @@ impl RuntimeService {
                 }
                 (Some(user), None) => {
                     let handle = self.ensure_session(sid).map_err(serr)?;
-                    (handle, PreparedSupervisor::User(self.restore_user_epilogue(sid, user)?))
+                    let owner = self.restore_user_epilogue(sid, actor.run_id().as_str(), user)?;
+                    (handle, PreparedSupervisor::User(owner))
                 }
                 (None, None) => return Err("native turn has no completion supervisor".into()),
             };
