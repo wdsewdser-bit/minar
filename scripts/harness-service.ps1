@@ -82,7 +82,7 @@ switch ($Action) {
                 $logBase = Join-Path $HarnessHome "logs/$Port-$($desc.commit.Substring(0,[Math]::Min(12,$desc.commit.Length)))-manual-$stamp"
                 Say "启动（无 keeper 协议，普通模式）$($desc.exe)"
                 $running = Start-HarnessInstance $desc $logBase
-                $health = Wait-HarnessHealth $running $Port 60 $desc.commit
+                $health = Wait-HarnessHealth $running $Port 60 (Get-HarnessBuildId $desc)
                 Say "已启动：PID $($running.id)，版本 $($health.backend_commit)"
                 Say "本机 http://127.0.0.1:$Port    日志 $logBase.err"
             }

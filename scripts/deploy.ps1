@@ -939,7 +939,7 @@ function StartRelease($Desc, [switch]$AsManaged) {
     return $running
 }
 function WaitReleaseHealth($Started, $Desc) {
-    $null = Wait-HarnessHealth $Started $Port $SmokeTimeoutSeconds $Desc.commit
+    $null = Wait-HarnessHealth $Started $Port $SmokeTimeoutSeconds (Get-HarnessBuildId $Desc)
     $keeper = RunningKeeper $Started
     if (!$keeper) { return $Started }
     $owner = WaitManagedOwner ([pscustomobject]@{keeper=$keeper;current=$Desc;previous=$null}) $keeper $Started.process
@@ -1006,7 +1006,7 @@ function WaitHotResult($Keeper, $Id) {
     } while ($clock.Elapsed.TotalSeconds -lt 450)
     throw "Hot deploy $Id verdict still unavailable after polling; query keeper status with that ID; no cold fallback"
 }
-function Smoke($Running, [string]$ExpectedCommit) {
+function Smoke($Running, $Release) {
     Assert-HarnessListener $Running $Port
     foreach ($file in @($Running.stdout,$Running.stderr)) {
         if ($file -and (Test-Path -LiteralPath $file)) {
@@ -1014,7 +1014,7 @@ function Smoke($Running, [string]$ExpectedCommit) {
             if ($bad) { throw "Smoke log failure: $($bad.Line) [$file]" }
         }
     }
-    Invoke-HarnessSmoke $Port $HarnessHome $ExpectedCommit -RequireClaudeReady:$RequireClaudeReady
+    Invoke-HarnessSmoke $Port $HarnessHome (Get-HarnessBuildId $Release) -RequireClaudeReady:$RequireClaudeReady
     Assert-HarnessListener $Running $Port
     Log "Smoke passed: correct PID and clean startup logs"
 }
@@ -1158,7 +1158,7 @@ try {
         }
         $running = [pscustomobject]@{id=$verified.brain_id; ticks=$verified.brain_ticks; keeper=$managedOwner; stdout=$null; stderr=$null}
         AssertHotDeploymentState $verified.descriptor $owner.descriptor $running
-        Smoke $running $Hash
+        Smoke $running $Target
         InstallCli $verified.descriptor
         WriteHistory 'hot-switched'
         exit 0
@@ -1240,7 +1240,7 @@ try {
         $StopToHealthMs = $switchTimer.ElapsedMilliseconds
         Log "Stop-to-health: ${StopToHealthMs} ms (smoke follows)"
     } else { Log "Start-to-health (no previous listener): $($switchTimer.ElapsedMilliseconds) ms" }
-    Smoke $NewProcess $Target.commit
+    Smoke $NewProcess $Target
     InstallCli $Target
     SaveDeployment $Target $NextPrevious $NewProcess
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
@@ -1262,7 +1262,7 @@ try {
                 try {
                     $restored = WaitReleaseHealth $restored $Previous
                     $RequireClaudeReady = $false # Fallback can predate the strict smoke contract.
-                    Smoke $restored $Previous.commit
+                    Smoke $restored $Previous
                 } catch {
                     StopOwned $restored
                     throw

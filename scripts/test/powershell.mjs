@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import path from "node:path";
+
+export const scripts = path.dirname(import.meta.dirname);
+export const repo = path.dirname(scripts);
+export const powershell = process.env.PWSH || (process.platform === "win32" ? "powershell.exe" : "pwsh");
+
+/** A PowerShell string literal. */
+export const quote = (text) => `'${text.replaceAll("'", "''")}'`;
+
+/** PowerShell code that loads a script of functions, for example "instance-tools.ps1". */
+export const load = (file) => `. ${quote(path.join(scripts, file))}\n`;
+
+/** PowerShell code that defines functions exactly as `file` contains them, without running the script itself. */
+export const functionsOf = (file, names) => `
+$parseErrors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(${quote(path.join(scripts, file))}, [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw $parseErrors[0] }
+foreach ($name in @(${names.map(quote).join(", ")})) {
+  $found = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+  if (!$found) { throw "${file} does not define $name" }
+  Invoke-Expression $found.Extent.Text
+}
+`;
+
+/** Runs code with the strictness of the deploy scripts. Does not block, so a test can serve requests meanwhile. */
+export async function runPowerShell(code, { cwd = repo, timeout = 30_000 } = {}) {
+  const strict = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Set-StrictMode -Version Latest\n${code}`;
+  const child = spawn(
+    powershell,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-OutputFormat",
+      "Text",
+      "-EncodedCommand",
+      Buffer.from(strict, "utf16le").toString("base64"),
+    ],
+    { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], timeout },
+  );
+  const output = { stdout: "", stderr: "" };
+  for (const name of ["stdout", "stderr"])
+    child[name].setEncoding("utf8").on("data", (text) => {
+      output[name] += text;
+    });
+  const [status] = await once(child, "close");
+  return { status, ...output, out: output.stdout + output.stderr };
+}
+
+/** Like `runPowerShell`, but the code must succeed. Returns its standard output. */
+export async function powerShellOutput(code, options) {
+  const result = await runPowerShell(code, options);
+  assert.equal(result.status, 0, result.out);
+  return result.stdout;
+}

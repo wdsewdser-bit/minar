@@ -109,6 +109,16 @@ function Start-HarnessInstance($Descriptor, [string]$LogBase) {
     }
     return [pscustomobject]@{id=$p.Id; ticks=$p.StartTime.ToUniversalTime().Ticks; process=$p; stdout="$LogBase.out"; stderr="$LogBase.err"}
 }
+# The backend_commit that the executable of a release reports. The keeper and the deploy state name a dev build
+# (hot-dev.ps1) by the commit it was made on, but its executable reports its own stamp.
+function Get-HarnessBuildId($Descriptor) {
+    $manifest = Join-Path $Descriptor.release 'deploy-release.json'
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+        $meta = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($meta.PSObject.Properties['dev_build'] -and $meta.dev_build) { return [string]$meta.dev_stamp }
+    }
+    return [string]$Descriptor.commit
+}
 function Wait-HarnessHealth($Running, [int]$InstancePort, [int]$TimeoutSeconds, [string]$ExpectedCommit = '') {
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     do {

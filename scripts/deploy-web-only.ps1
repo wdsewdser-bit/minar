@@ -1,7 +1,7 @@
 # The managed brain exposes an instance id, not an arbitrary filesystem path.
 function Get-WebOnlyHealth($Owner) {
     $brain = Get-Process -Id $Owner.brain_id -ErrorAction Stop
-    $health = Wait-HarnessHealth ([pscustomobject]@{process=$brain; stderr='the managed keeper log'}) $Port 10 $Owner.descriptor.commit
+    $health = Wait-HarnessHealth ([pscustomobject]@{process=$brain; stderr='the managed keeper log'}) $Port 10 (Get-HarnessBuildId $Owner.descriptor)
     if (!$health.PSObject.Properties['frontend_overlay_id'] -or $health.frontend_overlay_id -cnotmatch '^[0-9a-f]{32}$') {
         throw 'Running brain does not support -WebOnly; fully deploy a release with WebOnly support first'
     }
