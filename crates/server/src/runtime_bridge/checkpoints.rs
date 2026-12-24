@@ -92,6 +92,31 @@ pub(super) fn clear_backend_resume(store: &Store, backend_kind: &str, session_id
     }
 }
 
+/// Meta key of the model that wrote the native Claude conversation of a session.
+pub(super) fn native_model_key(session_id: &str) -> String {
+    format!("claude_native_model:{session_id}")
+}
+
+/// Record the model that is about to use the native conversation. A switch drops the stored resume ref in the
+/// same transaction: when the first turn on the new model fails, the next one must not resume the old conversation.
+pub(super) fn claim_native_model(
+    store: &Store,
+    backend_kind: &str,
+    session_id: &str,
+    model_id: &str,
+    switched: bool,
+) -> std::result::Result<(), harness_store::StoreError> {
+    let resume_key = backend_resume_key(backend_kind, session_id);
+    let model_key = native_model_key(session_id);
+    let model_id = model_id.to_owned();
+    store.write_with(move |tx, _| {
+        if switched {
+            harness_store::meta::delete(tx, &resume_key)?;
+        }
+        harness_store::meta::set(tx, &model_key, &model_id)
+    })
+}
+
 impl BackendCheckpointSink {
     pub(super) fn persist(&self, native_ref: &str, run: &str) -> bool {
         persist_backend_resume(&self.store, &self.backend_kind, &self.session_id, native_ref, run)

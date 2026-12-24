@@ -1352,7 +1352,7 @@ impl ProviderRegistry {
                     }
                 }
                 // A native resume carries the previous model's thinking/signatures. Never reuse it across models.
-                let model_key = format!("claude_native_model:{session_id}");
+                let model_key = checkpoints::native_model_key(&session_id);
                 let previous_model = resume_store
                     .as_ref()
                     .and_then(|store| {
@@ -1402,8 +1402,8 @@ impl ProviderRegistry {
                     note_context_rebuilt(&dispatcher, &session_id, &run_id_ev, continues);
                 }
                 if let Some(store) = &resume_store {
-                    let model = json!(request.model_id).to_string();
-                    store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
+                    checkpoints::claim_native_model(store, &entry.kind, &session_id, &request.model_id, switched_model)
+                        .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
                 }
                 if !reset {
                     if let (Some(store), Some(native_ref)) = (resume_store.as_ref(), resume_ref.as_deref()) {
