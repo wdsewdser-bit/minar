@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
 import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
-import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
+import { formatElapsed } from "../src/lib/format/time.ts";
+import { idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
 import {

@@ -10,7 +10,7 @@ import {
   type ScopedHit,
   searchHistoryBatch,
 } from "./historySearchCore.ts";
-import { formatMessageTime } from "./messageTime.ts";
+import { formatTime } from "./lib/format/time.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import { Dialog, Icon } from "./ui.tsx";
 import "./history-search.css";
@@ -226,7 +226,7 @@ export function HistorySearchDialog(props: {
                   <button class="btn-secondary history-hit" type="button" onClick={() => viewHit(hit)}>
                     <span class="history-hit-meta">
                       {cross() && (hit.target.title || "未命名会话") + " · "}
-                      {roleLabel(hit)} · {formatMessageTime(hit.at_ms)}
+                      {roleLabel(hit)} · {formatTime(hit.at_ms)}
                       <Show when={hit.archived}> · 曾折叠或回退</Show>
                     </span>
                     <HitSnippet hit={hit} />
@@ -259,7 +259,7 @@ export function HistorySearchDialog(props: {
             </button>
             <p class="muted">
               {cross() && (hit().target.title || "未命名会话") + " · "}
-              {roleLabel(hit())} · {formatMessageTime(hit().at_ms)} · #{hit().seq}
+              {roleLabel(hit())} · {formatTime(hit().at_ms)} · #{hit().seq}
               <Show when={hit().archived}> · 曾折叠或回退，不会恢复到模型上下文</Show>
             </p>
             <HitSnippet hit={hit()} />

@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   absolutePairUrl,
   describeScopes,
-  formatCountdown,
   formatPairCode,
   isLanEntry,
   isRevoked,
@@ -50,8 +49,6 @@ test("countdown and entry helpers", () => {
   assert.equal(pairRemainingMs(10_000, 4_000), 6_000);
   assert.equal(pairRemainingMs(1_000, 9_000), 0);
   assert.equal(pairRemainingMs(null, 9_000), 0);
-  assert.equal(formatCountdown(90_000), "01:30");
-  assert.equal(formatCountdown(-5), "00:00");
   assert.equal(isLanEntry("192.168.1.6"), true);
   assert.equal(isLanEntry("localhost"), false);
   assert.equal(isLanEntry("127.0.0.1"), false);

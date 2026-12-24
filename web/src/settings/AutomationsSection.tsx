@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { LoadError } from "../components/LoadError.tsx";
+import { formatTime } from "../lib/format/time.ts";
 import { ModelChoice } from "../ModelChoice.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../types.ts";
@@ -436,7 +437,7 @@ export function AutomationsSection(props: AutomationsSectionProps) {
                       )}
                     </Show>
                     <Show when={auto.enabled && auto.status?.next_run_at_ms}>
-                      {(next) => <span>下次 {new Date(next()).toLocaleString("zh-CN")}</span>}
+                      {(next) => <span>下次 {formatTime(next())}</span>}
                     </Show>
                   </div>
 

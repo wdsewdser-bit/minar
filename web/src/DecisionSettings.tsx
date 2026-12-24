@@ -2,6 +2,7 @@ import { createSignal, For, Show } from "solid-js";
 import { LoadError } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
 import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
+import { formatTime } from "./lib/format/time.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
 /**
@@ -302,7 +303,7 @@ export function DecisionSection(props: {
                           {k.status}
                           <Show when={k.cooldown_until_ms > Date.now()}>
                             {" "}
-                            · 冷却至 {new Date(k.cooldown_until_ms).toLocaleString("zh-CN")}
+                            · 冷却至 {formatTime(k.cooldown_until_ms)}
                           </Show>
                         </span>
                       </div>

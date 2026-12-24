@@ -1,3 +1,4 @@
+import { formatTime } from "./lib/format/time.ts";
 export function chatGptAuthorizationUrl(value: unknown): string {
   if (typeof value !== "string") throw new Error("授权地址无效");
   const parsed = new URL(value);
@@ -25,6 +26,6 @@ export function chatGptWindowLabel(account: ChatGptAccount, minutes: 300 | 10080
   const label = minutes === 300 ? "5 小时" : "周额度";
   const window = account.quota.windows.find((w) => w.limit_id === "codex" && w.window_minutes === minutes);
   if (!window) return `${label}：暂无数据`;
-  const reset = window.reset_at_ms ? `（${new Date(window.reset_at_ms).toLocaleString()} 重置）` : "";
+  const reset = window.reset_at_ms ? `（${formatTime(window.reset_at_ms)} 重置）` : "";
   return `${label}：剩余 ${Math.round(100 - window.used_percent)}%${reset}`;
 }

@@ -39,6 +39,7 @@ import { canWithdrawInput, type InputWithdrawal, withdrawInput } from "./inputCa
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
+import { formatElapsed } from "./lib/format/time.ts";
 import { MessageList, revealMessage } from "./Messages.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
 import { hasActiveModal } from "./modalStack.ts";
@@ -69,13 +70,7 @@ import {
   type SessionDirectory,
 } from "./rpc.tsx";
 import { receiptAvailable } from "./runReceiptCore.ts";
-import {
-  formatElapsed,
-  idleBackgroundNote,
-  liveThinkingProgress,
-  runActivity,
-  waitingSinceMs,
-} from "./runStatusCore.ts";
+import { idleBackgroundNote, liveThinkingProgress, runActivity, waitingSinceMs } from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";

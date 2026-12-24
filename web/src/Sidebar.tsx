@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import { Choices } from "./components/Choices.tsx";
+import { formatExactTime, relativeTime } from "./lib/format/time.ts";
 import { sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
 import { shortcut } from "./shortcut.ts";
 import { shortWorkspaceLabel } from "./state.tsx";
@@ -7,7 +8,7 @@ import { sessionSortAtMs } from "./stateCore.ts";
 import { ThemeSwitcher } from "./ThemeSwitcher.tsx";
 import type { SessionView } from "./types.ts";
 import { Dialog, Icon, type MenuItem, MoreMenu } from "./ui.tsx";
-import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
+import { activityGroup, filterSessions, type SessionFilter } from "./uiCore.ts";
 
 export interface SessionPanelProps {
   parts: { active: SessionView[]; archived: SessionView[] };
@@ -222,9 +223,7 @@ export function SessionPanel(props: SessionPanelProps) {
                         class="session-main"
                         aria-current={id === props.activeSessionId ? "true" : undefined}
                         title={
-                          sess().lastActivityAtMs
-                            ? `最近活跃：${new Date(sess().lastActivityAtMs!).toLocaleString("zh-CN")}`
-                            : undefined
+                          sess().lastActivityAtMs ? `最近活跃：${formatExactTime(sess().lastActivityAtMs!)}` : undefined
                         }
                         onClick={() => props.onSelect(sess())}
                       >

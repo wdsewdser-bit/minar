@@ -1,4 +1,5 @@
 import { createSignal, onCleanup, Show } from "solid-js";
+import { formatTime } from "./lib/format/time.ts";
 import { explainError } from "./providerCore.ts";
 import {
   CONSTRAINT_MAX_BYTES,
@@ -160,7 +161,7 @@ export function SessionConstraintCard(props: {
                   {(card) => (
                     <p class="muted" title={card.source.device_id}>
                       来源：{card.source.device_label || "管理设备"}确认 · 修订 {card.source.seq} ·{" "}
-                      {new Date(card.source.at_ms).toLocaleString()}
+                      {formatTime(card.source.at_ms)}
                     </p>
                   )}
                 </Show>

@@ -1,5 +1,6 @@
 import { For, type JSX, Show } from "solid-js";
 import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepaliveCore.ts";
+import { formatTime } from "./lib/format/time.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "./types.ts";
 import { Icon, Popover } from "./ui.tsx";
 import { worstQuotaPercent } from "./uiCore.ts";
@@ -74,15 +75,7 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
                 <b>{Math.round(window.used_percent!)}%</b>
               </Show>
               <Show when={window.reset_at_ms != null}>
-                <small class="muted">
-                  {new Date(window.reset_at_ms!).toLocaleString("zh-CN", {
-                    month: "numeric",
-                    day: "numeric",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}{" "}
-                  重置
-                </small>
+                <small class="muted">{formatTime(window.reset_at_ms)} 重置</small>
               </Show>
             </span>
           </div>
@@ -91,13 +84,7 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
       <Show when={props.qb?.stale && props.qb?.observed_at_ms}>
         <div class="kv">
           <small class="muted">
-            更新于{" "}
-            {new Date(props.qb!.observed_at_ms!).toLocaleString("zh-CN", {
-              month: "numeric",
-              day: "numeric",
-              hour: "2-digit",
-              minute: "2-digit",
-            })}
+            更新于 {formatTime(props.qb!.observed_at_ms)}
             ，可能已过时
           </small>
         </div>

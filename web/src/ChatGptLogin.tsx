@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { type ChatGptAccount, chatGptAuthorizationUrl, chatGptWindowLabel } from "./chatgptCore.ts";
+import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
 import type { FieldDrafts } from "./settingsDraft.ts";
 
@@ -159,7 +160,7 @@ export function ChatGptLogin(props: {
                 <Show when={account.cooldown_until}>
                   {(until) => (
                     <div class="row-d">
-                      冷却至 {new Date(until()).toLocaleString()}
+                      冷却至 {formatTime(until())}
                       {account.cooldown_estimated ? "（本地估计）" : ""}
                     </div>
                   )}

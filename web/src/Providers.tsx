@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { formatTime } from "./lib/format/time.ts";
 import { zhOnly, zhReason } from "./prefs.ts";
 import { type ProviderStatus, providerAvailability, unavailableProviderLabel } from "./providerCore.ts";
 import {
@@ -445,7 +446,7 @@ export function ProvidersSection(props: {
                     <dt>检测时间</dt>
                     <dd>
                       {p().checked_at_ms
-                        ? new Date(p().checked_at_ms!).toLocaleString("zh-CN")
+                        ? formatTime(p().checked_at_ms)
                         : providerAvailability(p()) === "checking"
                           ? "检测中"
                           : "—"}

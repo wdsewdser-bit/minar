@@ -2,15 +2,6 @@ import { type AppendCacheEntry, compareDecimal, runAppendCache } from "./stateCo
 import { toolDisplayName } from "./toolOutputCore.ts";
 import type { DurableEvent } from "./types.ts";
 
-/** 秒数转中文时长 / Seconds as a short Chinese duration. */
-export function formatElapsed(seconds: number): string {
-  const sec = Math.max(0, Math.floor(seconds));
-  if (sec < 60) return `${sec} 秒`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分 ${sec % 60} 秒`;
-  return `${Math.floor(min / 60)} 小时 ${min % 60} 分`;
-}
-
 /** A message sent from this page. */
 export interface SentMark {
   atMs: number;

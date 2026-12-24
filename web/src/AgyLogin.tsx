@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { type AgyAccount, agyAuthorizationUrl } from "./agyCore.ts";
 import { LoadError } from "./components/LoadError.tsx";
+import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
 import { errorText } from "./settingsSave.ts";
 
@@ -227,7 +228,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
                 <Show when={account.cooldown_until}>
                   {(until) => (
                     <div class="row-d">
-                      冷却至 {new Date(until()).toLocaleString()}
+                      冷却至 {formatTime(until())}
                       {account.cooldown_estimated ? "（本地估计）" : ""}
                     </div>
                   )}

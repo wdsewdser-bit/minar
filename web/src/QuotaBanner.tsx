@@ -1,8 +1,9 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
+import { formatTime } from "./lib/format/time.ts";
 import { currentQuotaWarning, type QuotaWarning, quotaWarningPlan } from "./quotaWarning.ts";
 import type { CurrentProvider, QuotaBucketStatus } from "./types.ts";
 import { Icon } from "./ui.tsx";
-import { formatQuotaResetClock, quotaWindowName } from "./usageCore.ts";
+import { quotaWindowName } from "./usageCore.ts";
 
 const CLOSED_KEY = "harness.closedQuotaWarnings";
 
@@ -47,7 +48,7 @@ export function QuotaBanners(props: {
                 <div class="banner-text">
                   <strong>
                     {state().label} {quotaWindowName(warning.window)}额度已用 {Math.round(state().usedPercent)}%，
-                    {formatQuotaResetClock(warning.resetAtMs, props.nowMs)} 重置
+                    {formatTime(warning.resetAtMs, props.nowMs)} 重置
                   </strong>
                   <Show when={plan}>
                     <div>{plan}</div>

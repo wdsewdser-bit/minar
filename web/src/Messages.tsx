@@ -18,11 +18,11 @@ import { copyText } from "./clipboard.ts";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.ts";
 import { copyMessageText } from "./interactionCore.ts";
+import { formatDuration, formatElapsed, formatExactTime, formatTime } from "./lib/format/time.ts";
 import { Markdown } from "./Markdown.tsx";
 import { SLOT_MARGIN_PX, SlotWindow, slotInitiallyMounted, slotPinned } from "./renderWindow.ts";
-import { formatElapsed, formatThinkingTokensHint } from "./runStatusCore.ts";
+import { formatThinkingTokensHint } from "./runStatusCore.ts";
 import { createLogMemo, createQuiet } from "./state.tsx";
-import { formatDurationMs } from "./subagentCore.ts";
 import { Thinking } from "./Thinking.tsx";
 import {
   cleanRationale,
@@ -258,7 +258,6 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
   );
 }
 
-import { formatMessageTime } from "./messageTime.ts";
 import { showTimePref, zhOnly } from "./prefs.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { squashInfo, squashLabel } from "./squashCore.ts";
@@ -922,12 +921,8 @@ function QuotaText(props: { lines: string[] }) {
 function MessageTime(props: { at?: number }) {
   return (
     <Show when={showTimePref() && props.at}>
-      <time
-        class="msg-time"
-        dateTime={new Date(props.at!).toISOString()}
-        title={new Date(props.at!).toLocaleString("zh-CN")}
-      >
-        {formatMessageTime(props.at!)}
+      <time class="msg-time" dateTime={new Date(props.at!).toISOString()} title={formatExactTime(props.at!)}>
+        {formatTime(props.at!)}
       </time>
     </Show>
   );
@@ -1174,7 +1169,7 @@ function ToolGroup(props: {
             <For each={timeline().marks}>{(mark) => <i class={"tl-mark is-" + mark} />}</For>
           </span>
           <Show when={timeline().totalMs > 0}>
-            <span class="t tl-total">{formatDurationMs(Math.round(timeline().totalMs))}</span>
+            <span class="t tl-total">{formatDuration(Math.round(timeline().totalMs))}</span>
           </Show>
         </summary>
         <Show when={toggled() || open()}>

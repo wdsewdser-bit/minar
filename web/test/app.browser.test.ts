@@ -303,7 +303,7 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
           const texts = await evaluate(visible);
           return texts.length === 2 && texts;
         }, "both warnings");
-        assert.match(both[0], /5 小时额度已用 90%，\d\d:\d\d 重置/);
+        assert.match(both[0], /5 小时额度已用 90%，(\d+月\d+日 )?\d\d:\d\d 重置/);
         assert.match(both[1], /7 天额度已用 90%/);
         await seen(`${visible}.length === 1`, "the end of the window that was reset");
         assert.match((await evaluate(visible))[0], /5 小时/);

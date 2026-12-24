@@ -1,9 +1,9 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { formatCountdown, formatTime } from "./lib/format/time.ts";
 import {
   absolutePairUrl,
   type DeviceRow,
   describeScopes,
-  formatCountdown,
   formatPairCode,
   groupLocalBrowsers,
   isRevoked,
@@ -22,11 +22,6 @@ export interface DevicesProps {
   listDevices: () => Promise<DeviceRow[]>;
   revokeDevice: (deviceId: string) => Promise<void>;
   onNotice: (message: string) => void;
-}
-
-function formatTime(ms: number | null | undefined): string {
-  if (!ms) return "—";
-  return new Date(ms).toLocaleString();
 }
 
 /** 电脑端配对与设备管理页：一次性短码 + 二维码 + 撤销 / Desktop pairing and device management. */
