@@ -316,15 +316,9 @@ impl LiveBridgeStream {
 
     /// The window handoff reads this event at the next tool call, so it is committed before the stream goes on.
     async fn report_context(&mut self, tokens: u64) {
-        let StepWindow { tokens: window, source, physical, clamped } = &self.window;
-        let used_percent = window.filter(|w| *w > 0).map(|w| tokens as f64 / w as f64 * 100.0);
-        let usage = json!({
-            "provider_id": self.provider_id, "model_id": self.model_id, "context_tokens": tokens,
-            "context_window": window, "context_window_source": source, "physical_window": physical,
-            "clamped": clamped, "used_percent": used_percent,
-            "source": "reported_canonical", "observed_at_ms": now_ms(),
-        });
-        self.queue("context.usage", usage);
+        let (provider, model) = (&self.provider_id, &self.model_id);
+        let sample = context_usage::usage_sample(provider, model, &self.window, Some(tokens), "reported_canonical");
+        self.queue("context.usage", sample);
         self.settle().await;
     }
 

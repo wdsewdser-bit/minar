@@ -924,9 +924,6 @@ impl ProviderRegistry {
         let resolved_window =
             provider.as_ref().map(|(entry, _)| self.resolve_context_window(&entry.id, &request.model_id));
         let context_window = resolved_window.map(|r| r.tokens);
-        let context_window_source = resolved_window.map(|r| r.source.as_str().to_owned());
-        let physical_window = resolved_window.and_then(|r| r.physical_window);
-        let clamped = resolved_window.is_some_and(|r| r.clamped);
 
         Box::pin(async move {
             let (entry, cache_registration) = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -1001,12 +998,7 @@ impl ProviderRegistry {
                 model_id: request.model_id.clone(),
                 effective_model_id: expanded_model.clone(),
                 quota_bucket_id: metering_bucket,
-                window: StepWindow {
-                    tokens: context_window,
-                    source: context_window_source,
-                    physical: physical_window,
-                    clamped,
-                },
+                window: resolved_window.map(StepWindow::from).unwrap_or_default(),
                 thinking: request.thinking,
                 route: route.to_owned(),
                 billing_profile,
