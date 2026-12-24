@@ -38,6 +38,7 @@ mod mutations;
 mod recovery_journal;
 mod replay;
 mod revert;
+mod revert_plan;
 mod session_tx;
 mod turn_commit;
 mod turn_window;
@@ -48,7 +49,7 @@ use file_restore::{
     apply_prepared_file_restores, compensate_restored_files, prepare_file_restores, read_regular_file, DiskProblem,
 };
 use recovery_journal::{
-    clear_rewind_intent, persist_rewind_intent, rewind_intent_key, REWIND_COMPLETE, REWIND_PENDING,
+    clear_rewind_intent, complete_rewind_intent, persist_rewind_intent, REWIND_COMPLETE, REWIND_PENDING,
 };
 use session_tx::{change_session, SessionTx};
 use turn_window::{load_spec, WindowRefs};

@@ -12,7 +12,7 @@ fn rewind_journal_stream_id(workspace_id: &WorkspaceId) -> String {
     format!("{REWIND_JOURNAL}:{}", workspace_id.as_str())
 }
 
-pub(super) fn rewind_intent_key(id: &str) -> String {
+fn rewind_intent_key(id: &str) -> String {
     format!("rewind_intent:{id}")
 }
 
@@ -113,6 +113,17 @@ pub(super) fn persist_rewind_intent(
         }
         Ok(id)
     })?))
+}
+
+/// Marks the file restore as committed, in the transaction that records its result.
+pub(super) fn complete_rewind_intent(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    let completed =
+        tx.execute("UPDATE event SET type=?1 WHERE event_id=?2 AND type=?3", (REWIND_COMPLETE, id, REWIND_PENDING))?;
+    if completed != 1 {
+        return Err(StoreError::InvalidArgument(format!("missing pending rewind intent {id}")));
+    }
+    meta::delete(tx, &rewind_intent_key(id))?;
+    Ok(())
 }
 
 pub(super) fn clear_rewind_intent(store: &Store, id: &str, kind: &'static str) -> Result<(), StoreError> {
