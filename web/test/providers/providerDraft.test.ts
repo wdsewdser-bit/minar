@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { button, click, findAll, labelled, mountServer, mountWith, textOf, type } from "../helpers/mountNodes.ts";
+import { provider as providerStatus } from "../helpers/provider.ts";
 
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
@@ -9,16 +10,7 @@ const { ConfirmHost } = await load("/src/components/ConfirmDialog.tsx");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-const provider = (id: string) => ({
-  provider_id: id,
-  kind: "responses",
-  base_url: `https://${id}.example/v1`,
-  api_key_env: "DEMO_KEY",
-  key_set: true,
-  available: true,
-  models: [],
-  models_source: "api",
-});
+const provider = (id: string) => providerStatus({ provider_id: id, base_url: `https://${id}.example/v1` });
 
 test("an edited provider form survives a refresh of the list and its own save", async (t) => {
   const [items, setItems] = createSignal([provider("one"), provider("two")]);

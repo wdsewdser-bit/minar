@@ -13,24 +13,17 @@ import {
 import type { ProviderStatus } from "../../src/rpc/wire.ts";
 import type { ModelPoolItem } from "../../src/types.ts";
 import { htmlOf } from "../helpers/html.ts";
+import { provider } from "../helpers/provider.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
 const { ModelChoice } = await load("/src/features/models/ModelChoice.tsx");
 
 test("web folds -high/-low/-medium variants across providers and keeps non-variant names", () => {
-  const custom: ProviderStatus = {
+  const custom = provider({
     provider_id: "custom",
-    kind: "responses",
-    base_url: "https://example.test/v1",
-    api_key_env: "X",
     models: ["gemini-4-argon-high", "gemini-4-argon-low", "gemini-4-argon-medium", "model-low", "model-xhigh"],
-    available: true,
-    reason: "ready",
-    checked_at_ms: 1,
-    models_source: "api",
-    key_set: true,
-  };
+  });
   assert.deepEqual(modelChoices(custom), ["gemini-4-argon", "model-low", "model-xhigh"]);
   assert.deepEqual(thinkingChoices(custom, "gemini-4-argon"), ["low", "medium", "high"]);
   assert.deepEqual(
@@ -65,9 +58,9 @@ test("web folds -high/-low/-medium variants across providers and keeps non-varia
 test("web uses server unified pool capabilities for display name, thinking levels, and vision", () => {
   const pool: ModelPoolItem[] = [
     {
-      provider_id: "moyuu",
+      provider_id: "demo",
       model_id: "gpt-6.2-sol",
-      alias: "moyuu/gpt-6.2-sol",
+      alias: "demo/gpt-6.2-sol",
       display_name: "GPT-6.2 Sol",
       default_thinking: "medium",
       supported_thinking_levels: ["off", "low", "medium", "high"],
@@ -78,27 +71,16 @@ test("web uses server unified pool capabilities for display name, thinking level
       source: "override",
     },
   ];
-  const moyuu: ProviderStatus = {
-    provider_id: "moyuu",
-    kind: "responses",
-    base_url: "https://moyuu.cc/v1",
-    api_key_env: "HARNESS_KEY_MOYUU",
-    models: ["gpt-6.2-sol"],
-    available: true,
-    reason: "ready",
-    checked_at_ms: 1,
-    models_source: "api",
-    key_set: true,
-  };
-  assert.equal(modelLabel("gpt-6.2-sol", pool, "moyuu", moyuu), "GPT-6.2 Sol");
-  assert.deepEqual(thinkingChoices(moyuu, "gpt-6.2-sol", pool), ["off", "low", "medium", "high"]);
-  assert.equal(modelVisionSupport(moyuu, "gpt-6.2-sol", pool), false);
-  assert.match(visionNotice("responses", "gpt-6.2-sol", modelVisionSupport(moyuu, "gpt-6.2-sol", pool))!, /不支持看图/);
+  const demo = provider({ provider_id: "demo", models: ["gpt-6.2-sol"] });
+  assert.equal(modelLabel("gpt-6.2-sol", pool, "demo", demo), "GPT-6.2 Sol");
+  assert.deepEqual(thinkingChoices(demo, "gpt-6.2-sol", pool), ["off", "low", "medium", "high"]);
+  assert.equal(modelVisionSupport(demo, "gpt-6.2-sol", pool), false);
+  assert.match(visionNotice("responses", "gpt-6.2-sol", modelVisionSupport(demo, "gpt-6.2-sol", pool))!, /不支持看图/);
 
   const html = htmlOf(() =>
     ModelChoice({
-      target: { provider_id: "moyuu", model_id: "gpt-6.2-sol", default_thinking: "medium" },
-      providers: [moyuu],
+      target: { provider_id: "demo", model_id: "gpt-6.2-sol", default_thinking: "medium" },
+      providers: [demo],
       pool,
       onChange: () => {},
       onConfigure: () => {},

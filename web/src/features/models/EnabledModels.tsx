@@ -171,7 +171,7 @@ function ProviderHead(props: { provider: ProviderStatus; onRecheck: (id: string)
         type="button"
         class="icon-btn mt-recheck"
         aria-label={`重新检测 ${props.provider.provider_id}`}
-        title={`重新检测（当前：${zhReason(props.provider.reason)}）`}
+        title={`重新检测（当前：${zhReason(props.provider.reason, props.provider.available)}）`}
         onClick={() => void props.onRecheck(props.provider.provider_id)}
       >
         <Icon name="refresh" size={12} />
