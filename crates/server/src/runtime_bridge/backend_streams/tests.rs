@@ -1,5 +1,6 @@
 use super::super::w11_review_tests::Fixture;
 use super::*;
+use std::{future::Future, time::Instant};
 
 type Item = std::result::Result<ModelEvent, ProviderError>;
 
@@ -71,13 +72,13 @@ fn backend_stream(f: &Fixture, sid: &str, ack: Option<u64>, events: Vec<BackendE
 }
 
 /// A transaction that keeps the writer busy until it is told to go on.
-struct SlowCommit {
+pub(in crate::runtime_bridge) struct SlowCommit {
     release: std::sync::mpsc::SyncSender<()>,
     writer: std::thread::JoinHandle<()>,
 }
 
 impl SlowCommit {
-    fn start(f: &Fixture) -> Self {
+    pub(in crate::runtime_bridge) fn start(f: &Fixture) -> Self {
         let (holding, held) = std::sync::mpsc::sync_channel(1);
         let (release, released) = std::sync::mpsc::sync_channel(1);
         let store = f.service.store.clone();
@@ -93,9 +94,31 @@ impl SlowCommit {
         Self { release, writer }
     }
 
-    fn finish(self) {
+    pub(in crate::runtime_bridge) fn finish(self) {
         self.release.send(()).unwrap();
         self.writer.join().unwrap();
+    }
+}
+
+/// Poll a future to its end while no transaction can commit. A poll that waits for one is stuck until the slow commit
+/// gives up. `after_poll` sees what is already committed at that point.
+pub(in crate::runtime_bridge) async fn poll_with_a_busy_writer<F: Future>(
+    f: &Fixture,
+    future: F,
+    after_poll: impl Fn(),
+) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    loop {
+        let slow = SlowCommit::start(f);
+        let started = Instant::now();
+        let polled = futures_util::poll!(future.as_mut());
+        assert!(started.elapsed() < Duration::from_secs(5), "the worker thread waited for the database");
+        after_poll();
+        slow.finish();
+        match polled {
+            Poll::Ready(output) => return output,
+            Poll::Pending => tokio::time::sleep(Duration::from_millis(2)).await,
+        }
     }
 }
 

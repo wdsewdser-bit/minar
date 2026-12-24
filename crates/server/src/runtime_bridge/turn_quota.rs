@@ -187,9 +187,16 @@ pub(super) fn on_turn_start(registry: &ProviderRegistry, sid: &str, run: &str, e
 }
 
 /// A run initially routed elsewhere may fall back to Claude before using its subscription.
-pub(super) fn on_claude_route(dispatcher: &Dispatcher, store: &Store, sid: &str, run: &str, bridge: &ClaudeBridge) {
+pub(super) async fn on_claude_route(
+    dispatcher: &Dispatcher,
+    store: &Store,
+    sid: &str,
+    run: &str,
+    bridge: &ClaudeBridge,
+) {
     if enabled(store, Some(sid)) && load_start(store, sid, run).is_none() {
-        record_start(dispatcher, sid, run, Some(bridge));
+        let start = snapshot(&bridge.cached_usage(), auth::now_ms(), false);
+        persistence::observe_stream_event(dispatcher, sid, STARTED, run, start).await;
     }
 }
 

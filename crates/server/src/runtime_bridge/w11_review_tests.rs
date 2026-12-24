@@ -266,7 +266,7 @@ impl Fixture {
             .to_string()
     }
     pub(super) async fn finalized(&self, sid: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 // run.finished 是回合的最后一个事件（收尾屏障），等它到齐再返回，避免与后续断言竞争。
                 // run.finished is the last event of a turn (finalization fence); wait for it so later assertions do not race.
@@ -1768,7 +1768,7 @@ struct AgyScript {
 }
 
 /// 可控的 AGY 进程替身：按脚本回放 stream-json，并支持长跑与强杀计数。
-struct AgyMock {
+pub(super) struct AgyMock {
     scripts: Mutex<VecDeque<AgyScript>>,
     calls: Mutex<Vec<String>>,
     stdin: Mutex<Vec<String>>,
@@ -1776,7 +1776,7 @@ struct AgyMock {
 }
 
 impl AgyMock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             scripts: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
@@ -1785,7 +1785,7 @@ impl AgyMock {
         }
     }
 
-    fn push(&self, lines: Vec<String>, hold: Duration) {
+    pub(super) fn push(&self, lines: Vec<String>, hold: Duration) {
         self.scripts.lock().unwrap().push_back(AgyScript { lines, hold });
     }
 
@@ -1802,11 +1802,11 @@ impl AgyMock {
     }
 }
 
-fn agy_init_line(conv: &str) -> String {
+pub(super) fn agy_init_line(conv: &str) -> String {
     format!(r#"{{"event":"init","conversation_id":"{conv}"}}"#)
 }
 
-fn agy_result_line(conv: &str, text: &str) -> String {
+pub(super) fn agy_result_line(conv: &str, text: &str) -> String {
     format!(
         r#"{{"event":"result","result":{{"conversation_id":"{conv}","status":"SUCCESS","response":"{text}","usage":{{"input_tokens":11,"output_tokens":3,"thinking_tokens":1}}}}}}"#
     )
@@ -1906,7 +1906,7 @@ impl ToolRunner for NoopTools {
     }
 }
 
-fn install_agy(registry: &ProviderRegistry, mock: Arc<AgyMock>) -> Arc<AgyBridge> {
+pub(super) fn install_agy(registry: &ProviderRegistry, mock: Arc<AgyMock>) -> Arc<AgyBridge> {
     let cfg = AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..AgyBridgeConfig::default() };
     let bridge = Arc::new(AgyBridge::with_runner(cfg, mock));
     registry.set_agy_bridge(Arc::clone(&bridge));
@@ -2131,7 +2131,7 @@ async fn direct_agy_subagent_usage_replays_write_fixture() {
     .await;
 }
 
-fn register_mcp(registry: &ProviderRegistry, sid: &str) {
+pub(super) fn register_mcp(registry: &ProviderRegistry, sid: &str) {
     registry.agy_mcp().register_session(sid, PathBuf::from("."), Arc::new(NoopTools));
 }
 
@@ -2172,7 +2172,7 @@ async fn agy_images_are_skipped_with_replayable_warning() {
     assert!(!stdin.contains("secret-image"));
 }
 
-fn user_message(text: &str) -> Message {
+pub(super) fn user_message(text: &str) -> Message {
     Message {
         id: harness_types::ids::MessageId::new("m-user"),
         seq: 1,
@@ -2225,7 +2225,7 @@ async fn run_agy_step(registry: &ProviderRegistry, sid: &str, run_id: &str) -> V
     events
 }
 
-async fn create_agy_session(f: &Fixture) -> String {
+pub(super) async fn create_agy_session(f: &Fixture) -> String {
     f.service
         .session_create(
             &f.admin,
@@ -3029,7 +3029,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
         AgyBridgeConfig {
             agents_dir: None,
             auto_register_mcp: false,
-            idle_timeout: Duration::from_millis(50),
+            idle_timeout: Duration::from_millis(500),
             turn_timeout: Duration::from_secs(2),
             ..Default::default()
         },

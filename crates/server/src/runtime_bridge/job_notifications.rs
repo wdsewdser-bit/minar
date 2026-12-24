@@ -1107,6 +1107,22 @@ mod tests {
             .unwrap();
     }
 
+    /// Wait until the notice is queued behind the running turn, whose request is out by then.
+    async fn queued_behind_the_run(f: &Fixture, sid: &str, handle: &SessionActorHandle) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.events(sid, "input.enqueued").is_empty()
+                || handle.snapshot().await.unwrap().pending_turns != 1
+                || f.model.requests.lock().unwrap().is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the notice was not queued while the turn was running");
+        assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+    }
+
     fn script_reply(f: &Fixture) {
         f.model
             .scripts
@@ -1411,20 +1427,8 @@ mod tests {
             jobs.register_bridge_job(JobKind::Exec, "busy completion".into(), CancelToken::new(), "detached-origin");
         assert!(jobs.promote(&id).unwrap());
         jobs.finish_job(&id, JobState::Succeeded, Some(0), vec![], None);
-        let queued = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let inputs = f.events(&sid, "input.enqueued");
-                if !inputs.is_empty() && handle.snapshot().await.unwrap().pending_turns == 1 {
-                    return inputs;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the completion notice was not queued while the turn was running");
-        assert_eq!(queued[0]["role"], "system_notification");
-        assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
-        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        queued_behind_the_run(&f, &sid, &handle).await;
+        assert_eq!(f.events(&sid, "input.enqueued")[0]["role"], "system_notification");
         release.notify_one();
         assert_eq!(busy.await.unwrap().unwrap().status, RunStatus::Succeeded);
         wait_round(&mut rounds, 1).await;
@@ -1472,14 +1476,7 @@ mod tests {
             Some("MID_RUN_COMMAND_OUTPUT".into()),
             0,
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while f.events(&sid, "input.enqueued").is_empty() || handle.snapshot().await.unwrap().pending_turns != 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the notice was not queued while the run was active");
-        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        queued_behind_the_run(&f, &sid, &handle).await;
         release.notify_one();
         let first = first.await.unwrap().unwrap();
         assert_eq!(first.status, RunStatus::Succeeded);
@@ -3576,15 +3573,7 @@ mod tests {
         let job = jobs.register_job(JobKind::Exec, "finish during the turn", CancelToken::default());
         jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
         // The notice is queued behind the running turn at once, so its card and tool-boundary delivery do not wait for idle.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while f.events(&sid, "input.enqueued").is_empty() || handle.snapshot().await.unwrap().pending_turns != 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the notice was not queued while the turn was running");
-        assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
-        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        queued_behind_the_run(&f, &sid, &handle).await;
         assert_eq!(*rounds.borrow(), 0);
         release.notify_one();
         assert_eq!(active.await.unwrap().unwrap().status, RunStatus::Succeeded);

@@ -14,7 +14,7 @@ async fn an_unreadable_native_conversation_is_an_error_and_not_a_missing_one() {
     let f = Fixture::new();
     let store = &f.service.store;
     assert!(persist_backend_resume(store, "claude-bridge", "session", "native-1", "run"));
-    claim_native_model(store, "claude-bridge", "session", "opus", false).unwrap();
+    claim_native_model(store, "claude-bridge", "session", "opus", false).await.unwrap();
     assert_eq!(load_backend_resume(store, "claude-bridge", "session").unwrap().as_deref(), Some("native-1"));
     assert_eq!(native_model(store, "session").unwrap().as_deref(), Some("opus"));
     assert_eq!(load_backend_resume(store, "claude-bridge", "other").unwrap(), None);
