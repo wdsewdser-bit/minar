@@ -3,18 +3,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_core::Stream;
-use harness_types::{
-    BackendAck, BackendCommand, BackendEvent, ModelEvent, OpenSession, OpenedBackend, ProviderError,
-    RequestCapabilities, ThinkingLevel, TokenUsage,
-};
+use harness_types::{BackendAck, BackendCommand, BackendEvent, ModelEvent, ProviderError, TokenUsage};
 use serde_json::Value;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BackendControl, BackendStream, BoxFuture, SessionBackendFactory};
+use crate::{BackendControl, BackendStream, BoxFuture};
 
 use super::config::*;
 use super::process::*;
@@ -23,16 +20,12 @@ use super::resident::*;
 use super::resident_stream::{self, kill_and_remove_resident, run_resident_turn_attempt, Residents};
 #[derive(Clone, Debug)]
 pub(super) struct AgySessionState {
-    #[allow(dead_code)]
-    pub(super) session_id: String,
     pub(super) model_id: String,
-    pub(super) thinking: ThinkingLevel,
     pub(super) workspace_root: String,
     pub(super) system_layers: Vec<String>,
     pub(super) conversation_id: Option<String>,
     pub(super) was_interrupted: bool,
     pub(super) last_active_tool: Option<String>,
-    pub(super) pending_steer_text: Option<String>,
     pub(super) extra_allow_rules: Vec<String>,
 }
 
@@ -59,7 +52,25 @@ impl Stream for ChannelBackendStream {
     }
 }
 
-/// AGY 官方 CLI 订阅桥接控制器 / Official `agy` CLI bridge controller.
+/// What `agy --version` said, and for which state of the program file. Asking starts a process.
+#[derive(Default)]
+struct KnownVersion(Mutex<Option<(Option<SystemTime>, String)>>);
+
+impl KnownVersion {
+    /// Asks once, and again after an update has replaced the file. A bare program name has no file to look at.
+    fn of(&self, bin: &Path, ask: impl FnOnce() -> Result<String, ProviderError>) -> Result<String, ProviderError> {
+        let written = std::fs::metadata(bin).and_then(|file| file.modified()).ok();
+        let mut known = self.0.lock().expect("agy version");
+        if let Some((_, version)) = known.as_ref().filter(|(at, _)| *at == written) {
+            return Ok(version.clone());
+        }
+        let version = ask()?;
+        *known = Some((written, version.clone()));
+        Ok(version)
+    }
+}
+
+/// What the last turn of a session was started with, for a request that only keeps the cache warm.
 #[derive(Clone)]
 struct AgyLaunch {
     args: Vec<String>,
@@ -81,6 +92,7 @@ impl Drop for ProbeProcessGuard {
         }
     }
 }
+/// Runs turns on the official `agy` command line client.
 pub struct AgyBridge {
     keepalive_launches: Arc<Mutex<HashMap<String, AgyLaunch>>>,
     config: AgyBridgeConfig,
@@ -89,8 +101,7 @@ pub struct AgyBridge {
     /// 按账号登录目录各有一个额度探针；`usage_probe` 是本机默认登录。
     /// One quota probe per account login directory; `usage_probe` is the default login.
     account_usage: Mutex<HashMap<PathBuf, Arc<crate::agy_usage::UsageProbe>>>,
-    agy_version: Mutex<Option<String>>,
-    mcp_checked: Mutex<bool>,
+    version: Arc<KnownVersion>,
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
@@ -120,8 +131,7 @@ impl AgyBridge {
             keepalive_launches: Default::default(),
             usage_probe,
             account_usage: Default::default(),
-            agy_version: Mutex::new(None),
-            mcp_checked: Mutex::new(false),
+            version: Arc::default(),
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
@@ -133,24 +143,6 @@ impl AgyBridge {
 
     pub fn config(&self) -> &AgyBridgeConfig {
         &self.config
-    }
-
-    /// 记录并返回 `agy --version` / Record and return `agy --version`.
-    pub fn record_version(&self) -> Result<String, ProviderError> {
-        {
-            let guard = self.agy_version.lock().expect("agy_version");
-            if let Some(v) = guard.as_ref() {
-                return Ok(v.clone());
-            }
-        }
-        let bin = resolve_agy_bin(self.config.agy_bin.as_deref());
-        let ver = self.runner.version(&bin)?;
-        *self.agy_version.lock().expect("agy_version") = Some(ver.clone());
-        Ok(ver)
-    }
-
-    pub fn cached_version(&self) -> Option<String> {
-        self.agy_version.lock().expect("agy_version").clone()
     }
 
     /// 兼容旧调用：未知会话存活状态时不清理。/ Legacy call: never clean without session-liveness evidence.
@@ -167,30 +159,6 @@ impl AgyBridge {
             (Some(dir), Some(owner)) => cleanup_owned_harness_agents(dir, owner, sessions),
             _ => Ok(0),
         }
-    }
-
-    /// 确保 `harness` MCP 服务器已全局注册（不动其他服务器）。
-    pub fn ensure_mcp_registered(&self) -> Result<bool, ProviderError> {
-        if !self.config.auto_register_mcp {
-            return Ok(false);
-        }
-        {
-            let checked = self.mcp_checked.lock().expect("mcp_checked");
-            if *checked {
-                return Ok(false);
-            }
-        }
-        let (Some(cfg_path), Some(script_path)) =
-            (self.config.mcp_config_path.as_deref(), self.config.mcp_server_script.as_deref())
-        else {
-            return Ok(false);
-        };
-        let bin = resolve_agy_bin(self.config.agy_bin.as_deref());
-        let runner = Arc::clone(&self.runner);
-        let added =
-            ensure_harness_mcp_registered_with(cfg_path, script_path, |abs_script| runner.mcp_add(&bin, abs_script))?;
-        *self.mcp_checked.lock().expect("mcp_checked") = true;
-        Ok(added)
     }
 
     /// 查询 `agy usage --json` 并解析双桶配额。
@@ -376,15 +344,12 @@ impl AgyBridge {
             map.entry(session_id.to_owned())
                 .or_insert_with(|| {
                     Arc::new(Mutex::new(AgySessionState {
-                        session_id: session_id.to_owned(),
                         model_id: String::new(),
-                        thinking: ThinkingLevel::Medium,
                         workspace_root: String::new(),
                         system_layers: Vec::new(),
                         conversation_id: None,
                         was_interrupted: false,
                         last_active_tool: None,
-                        pending_steer_text: None,
                         extra_allow_rules: Vec::new(),
                     }))
                 })
@@ -504,15 +469,12 @@ impl AgyBridge {
             .entry(session_id.to_owned())
             .or_insert_with(|| {
                 Arc::new(Mutex::new(AgySessionState {
-                    session_id: session_id.to_owned(),
                     model_id: model_id.to_owned(),
-                    thinking: ThinkingLevel::Medium,
                     workspace_root: workspace_root.to_owned(),
                     system_layers: system_layers.to_vec(),
                     conversation_id: None,
                     was_interrupted: false,
                     last_active_tool: None,
-                    pending_steer_text: None,
                     extra_allow_rules: Vec::new(),
                 }))
             })
@@ -733,8 +695,7 @@ impl AgyBridge {
         let keepalive_launches = Arc::clone(&self.keepalive_launches);
         let usage_probe = Arc::clone(&self.usage_probe);
 
-        let agy_version = self.cached_version();
-        let mcp_checked = *self.mcp_checked.lock().expect("mcp_checked");
+        let known_version = Arc::clone(&self.version);
         let session_state = self.ensure_session_state(&session_id, &model_id, &workspace_root, &system_layers);
 
         Box::pin(async move {
@@ -742,8 +703,8 @@ impl AgyBridge {
             let setup_config = config.clone();
             let setup = tokio::task::spawn_blocking(move || {
                 let bin = resolve_agy_bin(setup_config.agy_bin.as_deref());
-                let version = agy_version.map(Ok).unwrap_or_else(|| setup_runner.version(&bin))?;
-                if setup_config.auto_register_mcp && !mcp_checked {
+                let version = known_version.of(&bin, || setup_runner.version(&bin))?;
+                if setup_config.auto_register_mcp {
                     if let (Some(cfg), Some(script)) =
                         (setup_config.mcp_config_path.as_deref(), setup_config.mcp_server_script.as_deref())
                     {
@@ -802,23 +763,12 @@ impl AgyBridge {
 
             let (conv_id, effective_prompt, allow_rules) = {
                 let mut g = session_state.lock().expect("session_state");
-                let steer = g.pending_steer_text.take().filter(|s| !s.trim().is_empty());
-                let combined_prompt = match steer {
-                    Some(steer_txt) if !user_prompt.contains(&steer_txt) => {
-                        if user_prompt.trim().is_empty() {
-                            steer_txt
-                        } else {
-                            format!("[Steer]: {steer_txt}\n\n{user_prompt}")
-                        }
-                    }
-                    _ => user_prompt.clone(),
-                };
                 let prompt = if g.was_interrupted {
                     g.was_interrupted = false;
                     let tool = g.last_active_tool.take();
-                    format_interrupted_resume_prefix(tool.as_deref(), &combined_prompt)
+                    format_interrupted_resume_prefix(tool.as_deref(), &user_prompt)
                 } else {
-                    combined_prompt
+                    user_prompt
                 };
                 let mut rules = config.extra_allow_rules.clone();
                 for r in &g.extra_allow_rules {
@@ -1339,140 +1289,22 @@ impl AgyBridge {
     }
 }
 
-impl SessionBackendFactory for AgyBridge {
-    fn open(&self, spec: OpenSession) -> BoxFuture<Result<OpenedBackend, ProviderError>> {
-        let sid = spec.session_id.as_str().to_owned();
-        let ver_res = self.record_version();
-        let reg_res = self.ensure_mcp_registered();
-        let state = self.ensure_session_state(&sid, &spec.model_id, &spec.workspace_root, &spec.system_layers);
-        {
-            let mut g = state.lock().expect("session_state");
-            g.thinking = spec.thinking;
-            if let Some(ref cp) = spec.resume_checkpoint_ref {
-                g.conversation_id = Some(cp.clone());
-            }
-        }
-        let agent_write_res = self.config.agents_dir.as_deref().map(|dir| {
-            let md = build_agent_markdown(&agent_name_for_session(&sid), &spec.system_layers, &spec.workspace_root);
-            write_owned_session_agent(dir, &sid, &md, self.config.agent_owner.as_deref())
-        });
-
-        Box::pin(async move {
-            let _ = ver_res?;
-            let _ = reg_res?;
-            if let Some(res) = agent_write_res {
-                res?;
-            }
-            Ok(OpenedBackend {
-                session_id: spec.session_id,
-                provider_id: spec.provider_id,
-                capabilities: RequestCapabilities::agy_cli(),
-                backend_session_ref: spec.resume_checkpoint_ref,
-            })
-        })
-    }
-}
-
 impl BackendControl for AgyBridge {
     fn command(&self, cmd: BackendCommand) -> BoxFuture<Result<BackendAck, ProviderError>> {
-        match cmd {
-            BackendCommand::CancelStep { run_id, .. } => {
-                let matched_sid = {
-                    let turns = self.active_turns.lock().expect("active_turns");
-                    turns
-                        .iter()
-                        .find(|(_, c)| c.run_id == run_id.as_str())
-                        .map(|(sid, c)| (sid.clone(), c.cancel_tx.clone()))
-                };
-                if let Some((sid, tx)) = matched_sid {
-                    let _ = tx.send(());
-                    Box::pin(async move {
-                        Ok(BackendAck {
-                            accepted: true,
-                            ack_ref: Some(sid),
-                            detail: Some("cancel signaled".to_owned()),
-                        })
-                    })
-                } else {
-                    Box::pin(async move {
-                        Ok(BackendAck {
-                            accepted: false,
-                            ack_ref: None,
-                            detail: Some("no active turn for run_id".to_owned()),
-                        })
-                    })
-                }
-            }
-            BackendCommand::Steer { run_id, text } => {
-                let matched_sid = {
-                    let turns = self.active_turns.lock().expect("active_turns");
-                    turns
-                        .iter()
-                        .find(|(_, c)| c.run_id == run_id.as_str())
-                        .map(|(sid, c)| (sid.clone(), c.cancel_tx.clone()))
-                };
-                if let Some((sid, tx)) = matched_sid {
-                    let trimmed = text.trim();
-                    let has_steer_text = !trimmed.is_empty();
-                    if has_steer_text {
-                        if let Some(state) = self.sessions.lock().expect("sessions").get(&sid).cloned() {
-                            let mut g = state.lock().expect("session_state");
-                            match &mut g.pending_steer_text {
-                                Some(existing) => {
-                                    existing.push_str("\n\n");
-                                    existing.push_str(trimmed);
-                                }
-                                slot @ None => *slot = Some(trimmed.to_owned()),
-                            }
-                        }
-                    }
-                    let _ = tx.send(());
-                    Box::pin(async move {
-                        Ok(BackendAck {
-                            accepted: true,
-                            ack_ref: Some(sid),
-                            detail: Some(if has_steer_text {
-                                "steer interrupt signaled; steer text queued for next turn".to_owned()
-                            } else {
-                                "steer interrupt signaled".to_owned()
-                            }),
-                        })
-                    })
-                } else {
-                    Box::pin(async move {
-                        Ok(BackendAck {
-                            accepted: false,
-                            ack_ref: None,
-                            detail: Some("no active turn to steer".to_owned()),
-                        })
-                    })
-                }
-            }
+        let run_id = match cmd {
+            // AGY cannot read more input in a running turn: both end the turn, and the caller starts the next one.
+            BackendCommand::CancelStep { run_id, .. } | BackendCommand::Steer { run_id, .. } => run_id,
             BackendCommand::RewindTo { .. } => {
-                Box::pin(
-                    async move { Err(ProviderError::CapabilityUnsupported { capability: "rewind_to".to_owned() }) },
-                )
-            }
-            BackendCommand::UpdateThinking { thinking } => {
-                let sessions = self.sessions.lock().expect("sessions");
-                for st in sessions.values() {
-                    st.lock().expect("session_state").thinking = thinking;
-                }
-                Box::pin(async move { Ok(BackendAck { accepted: true, ack_ref: None, detail: None }) })
-            }
-            BackendCommand::Shutdown => {
-                let sids: Vec<String> = self.sessions.lock().expect("sessions").keys().cloned().collect();
-                for sid in &sids {
-                    self.close_session(sid);
-                }
-                Box::pin(async move {
-                    Ok(BackendAck {
-                        accepted: true,
-                        ack_ref: None,
-                        detail: Some(format!("closed {} session(s)", sids.len())),
-                    })
+                return Box::pin(async {
+                    Err(ProviderError::CapabilityUnsupported { capability: "rewind_to".to_owned() })
                 })
             }
-        }
+        };
+        let session = {
+            let turns = self.active_turns.lock().expect("active_turns");
+            turns.iter().find(|(_, turn)| turn.run_id == run_id.as_str()).map(|(session, _)| session.clone())
+        };
+        let accepted = session.is_some_and(|session| self.signal_run_cancel(&session, run_id.as_str()));
+        Box::pin(async move { Ok(BackendAck { accepted, ack_ref: None, detail: None }) })
     }
 }

@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Context;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_core::Stream;
 use harness_providers::agy_bridge::{
@@ -13,11 +13,7 @@ use harness_providers::agy_bridge::{
     read_new_thinking_from_transcript, AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, AgyStreamParser,
     SpawnedAgyTurn, SystemAgyCommandRunner,
 };
-use harness_providers::{BackendControl, SessionBackendFactory};
-use harness_types::{
-    BackendCommand, BackendEvent, ModelEvent, OpenSession, ProviderError, ProviderId, RunId, SessionId, StepId,
-    ThinkingLevel,
-};
+use harness_types::{BackendEvent, ModelEvent, ProviderError};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -460,7 +456,8 @@ struct RecordedCall {
 }
 
 struct MockRunner {
-    version_str: String,
+    /// How often the program was asked for its version: each time starts a process.
+    versions_asked: AtomicUsize,
     usage_responses: Mutex<VecDeque<String>>,
     spawns: Mutex<VecDeque<ScriptedSpawn>>,
     recorded_calls: Mutex<Vec<RecordedCall>>,
@@ -470,7 +467,7 @@ struct MockRunner {
 impl MockRunner {
     fn new() -> Self {
         Self {
-            version_str: "1.5.9-mock".to_owned(),
+            versions_asked: AtomicUsize::new(0),
             usage_responses: Mutex::new(VecDeque::new()),
             spawns: Mutex::new(VecDeque::new()),
             recorded_calls: Mutex::new(Vec::new()),
@@ -481,7 +478,8 @@ impl MockRunner {
 
 impl AgyCommandRunner for MockRunner {
     fn version(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
-        Ok(self.version_str.clone())
+        self.versions_asked.fetch_add(1, Ordering::SeqCst);
+        Ok("1.5.9-mock".to_owned())
     }
 
     fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
@@ -1113,52 +1111,37 @@ async fn handles_429_resource_exhausted_with_usage_refresh_and_backoff_or_rate_l
 }
 
 #[tokio::test]
-async fn session_backend_factory_and_backend_control_lifecycle() {
-    let tmp = TempDir::new("factory");
-    let agents_dir = tmp.path.join("agents");
+async fn a_session_has_its_agent_file_until_it_is_closed_and_the_version_is_asked_once() {
+    let tmp = TempDir::new("agent_file");
+    let bin = tmp.path.join("agy.exe");
+    std::fs::write(&bin, "one").unwrap();
+    let agent = tmp.path.join("agents/harness-ses-open-1/agent.md");
     let runner = Arc::new(MockRunner::new());
     let cfg = AgyBridgeConfig {
-        agents_dir: Some(agents_dir.clone()),
+        agy_bin: Some(bin.clone()),
+        agents_dir: Some(tmp.path.join("agents")),
         auto_register_mcp: false,
         ..AgyBridgeConfig::default()
     };
-    let bridge = AgyBridge::with_runner(cfg, runner);
-
-    let opened = bridge
-        .open(OpenSession {
-            session_id: SessionId::new("ses-open-1"),
-            provider_id: ProviderId::new("agy"),
-            model_id: "gemini-4-hydrogen-low".to_owned(),
-            thinking: ThinkingLevel::Medium,
-            workspace_root: tmp.path.to_string_lossy().into_owned(),
-            system_layers: vec!["Follow strict rules.".to_owned()],
-            tools_schema: json!({}),
-            resume_checkpoint_ref: None,
-        })
-        .await
-        .expect("open");
-    assert!(!opened.capabilities.rewind_available);
-    assert!(!opened.capabilities.reports_cache_write);
-    assert!(agents_dir.join("harness-ses-open-1/agent.md").is_file());
-
-    let rewind_res = bridge
-        .command(BackendCommand::RewindTo {
-            checkpoint_id: harness_types::CheckpointId::new("cp-1"),
-            backend_checkpoint_ref: None,
-            system_squash: "s".to_owned(),
-        })
-        .await;
-    assert!(matches!(rewind_res, Err(ProviderError::CapabilityUnsupported { .. })));
-
-    let ack = bridge
-        .command(BackendCommand::CancelStep { run_id: RunId::new("missing-run"), step_id: StepId::new("step-1") })
-        .await
-        .unwrap();
-    assert!(!ack.accepted);
-
-    let shutdown = bridge.command(BackendCommand::Shutdown).await.unwrap();
-    assert!(shutdown.accepted);
-    assert!(!agents_dir.join("harness-ses-open-1").exists());
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    // What the turn answers does not matter here: the agent file and the version come before it.
+    let turn = async || {
+        let folder = tmp.path.to_string_lossy().into_owned();
+        let layers = vec!["Follow strict rules.".to_owned()];
+        let model = "gemini-4-hydrogen-low";
+        let started = bridge.run_turn("ses-open-1", "run", model, folder, layers, "hi", None, CancellationToken::new());
+        if let Ok(mut stream) = started.await {
+            while next_item(&mut stream).await.is_some() {}
+        }
+        runner.versions_asked.load(Ordering::SeqCst)
+    };
+    assert_eq!(turn().await, 1);
+    assert!(std::fs::read_to_string(&agent).unwrap().contains("Follow strict rules."));
+    assert_eq!(turn().await, 1, "asking again would start a process before every turn");
+    std::fs::File::options().write(true).open(&bin).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    assert_eq!(turn().await, 2, "an update has replaced the program");
+    bridge.close_session("ses-open-1");
+    assert!(!agent.parent().unwrap().exists());
 }
 
 // ── W14 r1 回归：usage 汇总 / 限流重放 / 重启续接 / 退出清理 ──

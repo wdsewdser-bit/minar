@@ -108,13 +108,12 @@ pub trait JobAssigner: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemJobAssigner;
 
-/// 可注入的挂起线程恢复接口（用于测试 ResumeThread 失败返回值处理）。
-/// Injectable suspended-thread resumer (enables testing ResumeThread failure handling).
+/// Lets a child run that was created suspended. Tests inject one that fails.
 pub trait ThreadResumer: Send + Sync {
-    fn resume_threads(&self, pid: u32) -> io::Result<()>;
+    fn resume_threads(&self, process_handle: usize) -> io::Result<()>;
 }
 
-/// 默认系统线程恢复实现 / Default OS thread resumer checking ResumeThread == u32::MAX.
+/// The resumer that asks the system.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemThreadResumer;
 
@@ -242,12 +241,11 @@ mod win_impl {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_MORE_DATA, FALSE, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, TRUE,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, RtlNtStatusToDosError, ERROR_MORE_DATA, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+        NTSTATUS, STILL_ACTIVE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
@@ -255,9 +253,9 @@ mod win_impl {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, SetEvent, TerminateProcess,
-        WaitForMultipleObjects, WaitForSingleObject, CREATE_SUSPENDED, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+        CreateEventW, GetExitCodeProcess, OpenProcess, SetEvent, TerminateProcess, WaitForMultipleObjects,
+        WaitForSingleObject, CREATE_SUSPENDED, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE,
     };
     use windows_sys::Win32::System::IO::CancelIoEx;
 
@@ -559,8 +557,8 @@ mod win_impl {
     }
 
     impl ThreadResumer for SystemThreadResumer {
-        fn resume_threads(&self, pid: u32) -> io::Result<()> {
-            resume_process_threads(pid)
+        fn resume_threads(&self, process_handle: usize) -> io::Result<()> {
+            resume_process(process_handle as HANDLE)
         }
     }
 
@@ -611,57 +609,17 @@ mod win_impl {
         }
     }
 
-    /// 检查 ResumeThread 返回值（u32::MAX 表示失败，必须立即读取 GetLastError 并走回收路径）。
-    /// Resume all threads of a suspended process; checks ResumeThread != u32::MAX.
-    pub fn resume_process_threads(pid: u32) -> io::Result<()> {
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: HANDLE) -> NTSTATUS;
+    }
 
-        let mut entry: THREADENTRY32 = unsafe { zeroed() };
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-
-        let mut resumed = 0usize;
-        let mut first_err: Option<io::Error> = None;
-        if unsafe { Thread32First(snap, &mut entry) } != 0 {
-            loop {
-                if entry.th32OwnerProcessID == pid {
-                    let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID) };
-                    if th.is_null() {
-                        if first_err.is_none() {
-                            first_err = Some(io::Error::last_os_error());
-                        }
-                    } else {
-                        let prev_count = unsafe { ResumeThread(th) };
-                        let resume_err = if prev_count == u32::MAX { Some(io::Error::last_os_error()) } else { None };
-                        unsafe {
-                            CloseHandle(th);
-                        }
-                        if let Some(err) = resume_err {
-                            unsafe {
-                                CloseHandle(snap);
-                            }
-                            return Err(err);
-                        }
-                        resumed += 1;
-                    }
-                }
-                entry.dwSize = size_of::<THREADENTRY32>() as u32;
-                if unsafe { Thread32Next(snap, &mut entry) } == 0 {
-                    break;
-                }
-            }
-        }
-
-        unsafe {
-            CloseHandle(snap);
-        }
-
-        if resumed == 0 {
-            return Err(
-                first_err.unwrap_or_else(|| io::Error::other(format!("no threads found for suspended process {pid}")))
-            );
+    /// Lets a process run that was created suspended. `ResumeThread` needs the main thread, which std keeps to itself:
+    /// to find it takes a snapshot of all threads of the machine, a third of a second for each command on a busy one.
+    fn resume_process(process: HANDLE) -> io::Result<()> {
+        let status = unsafe { NtResumeProcess(process) };
+        if status < 0 {
+            return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
         }
         Ok(())
     }
@@ -909,7 +867,7 @@ mod win_impl {
     }
 
     /// 带可注入钩子的安全派生：先挂起创建 -> 尝试绑入 Job（失败则降级 ToolHelp + 告警，不致命退出）
-    /// -> 恢复线程（严格校验 ResumeThread != u32::MAX，失败立即终止回收并返回 Err）。
+    /// -> 恢复运行（失败立即终止回收并返回 Err）。
     /// Spawn suspended -> try Job assignment (degrades to ToolHelp with warning on failure) -> resume threads.
     pub fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
         spawn_tree(cmd, hooks, Arc::new(JobObject::new()?), false)
@@ -934,8 +892,8 @@ mod win_impl {
             )),
         };
 
-        if let Err(err) = hooks.thread_resumer.resume_threads(pid) {
-            // ResumeThread 失败：立即强杀挂起子进程并限时回收，绝不放行返回成功。
+        if let Err(err) = hooks.thread_resumer.resume_threads(proc_handle) {
+            // It never ran: end it, and collect it within the time for cleaning up.
             let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
             if degraded_warning.is_none() {
                 let _ = job.terminate(1);
@@ -985,7 +943,6 @@ mod win_impl {
     ) -> io::Result<Child> {
         set_spawn_flags(cmd, breakaway);
         let mut child = cmd.spawn()?;
-        let pid = child.id();
         let proc_handle = child.as_raw_handle() as HANDLE;
 
         if let Err(err) = job.assign_process(proc_handle) {
@@ -993,7 +950,7 @@ mod win_impl {
             let _ = bounded_wait_child(&mut child, Instant::now() + DEFAULT_CLEANUP_TIMEOUT);
             return Err(err);
         }
-        if let Err(err) = resume_process_threads(pid) {
+        if let Err(err) = resume_process(proc_handle) {
             let _ = job.terminate(1);
             let _ = child.kill();
             let _ = bounded_wait_child(&mut child, Instant::now() + DEFAULT_CLEANUP_TIMEOUT);
@@ -1630,7 +1587,7 @@ mod unix_impl {
     }
 
     impl ThreadResumer for SystemThreadResumer {
-        fn resume_threads(&self, _pid: u32) -> io::Result<()> {
+        fn resume_threads(&self, _process_handle: usize) -> io::Result<()> {
             Ok(())
         }
     }
@@ -1894,8 +1851,8 @@ mod unix_impl {
 pub use win_impl::read_available;
 #[cfg(windows)]
 pub use win_impl::{
-    is_process_alive, resume_process_threads, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, JobObject,
+    is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks, terminate_process_tree_toolhelp,
+    JobObject,
 };
 #[cfg(windows)]
 pub(crate) use win_impl::{process_creation_time, spawn_in_job_with_breakaway};

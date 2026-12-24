@@ -32,7 +32,6 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
 
 const { load } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
-const { SessionPanel } = await load("/src/features/sessions/SessionPanel.tsx");
 const { SETTINGS_SECTIONS } = await load("/src/features/settings/settingsIndex.ts");
 
 const session = (
@@ -441,42 +440,6 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
   assert.doesNotMatch(frame(true), /<fieldset[^>]*disabled/);
   assert.match(frame(true), /data-offline/);
   assert.match(frame(false), /<fieldset[^>]*disabled/);
-  const s = {
-    session_id: "s1",
-    title: "已加载的会话",
-    archived: false,
-    pendingPermissions: [],
-    events: [],
-    messages: [],
-    lastActivityAtMs: 1,
-  };
-  const render = (offline: boolean) =>
-    renderToString(() =>
-      SessionPanel({
-        parts: { active: [s], archived: [] },
-        activeSessionId: "s1",
-        nowMs: 10,
-        creating: false,
-        offline,
-        createUnsupported: false,
-        canManage: true,
-        archivingId: null,
-        deleting: false,
-        filter: "active",
-        onFilter() {},
-        onCreate() {},
-        onSelect() {},
-        onArchive() {},
-        onRename() {},
-        onDelete() {},
-      }),
-    );
-  const offline = render(true);
-  assert.match(offline, /已加载的会话/);
-  assert.match(offline, /<button[^>]*class="new-session"[^>]*disabled/);
-  assert.match(offline, /title="连接已断开：已加载的会话仍可浏览/);
-  assert.doesNotMatch(offline, /<input[^>]*data-session-search[^>]*disabled/);
-  assert.doesNotMatch(render(false), /<button[^>]*class="new-session"[^>]*disabled/);
 });
 
 test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {

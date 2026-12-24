@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use harness_types::{
     Block, CallId, Message, ModelEvent, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities, Role,
-    ThinkingLevel, ThinkingTextAvailability, TokenUsage, ToolImage, WireRequest,
+    StopClass, ThinkingLevel, ThinkingTextAvailability, TokenUsage, ToolImage, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -691,11 +691,11 @@ impl ChatCompletionsStreamDecoder {
         }
         out.extend(self.latest_usage.take().map(|usage| ModelEvent::Usage { usage }));
         let refused = self.refusal.values().any(|text| !text.is_empty());
-        let finish_reason = match self.finish_reason.as_deref() {
-            Some("stop") if refused => "refusal".to_owned(),
-            native => map_chat_finish_reason(native),
-        };
-        out.push(ModelEvent::Finished { finish_reason, native_finish_reason: self.finish_reason.clone() });
+        let native_finish_reason = self.finish_reason.clone();
+        let native = native_finish_reason.as_deref().unwrap_or_default();
+        let class = if refused && native == "stop" { StopClass::Safety } else { StopClass::of(native) };
+        let finish_reason = class.finish_reason(matches!(native, "tool_calls" | "function_call")).to_owned();
+        out.push(ModelEvent::Finished { finish_reason, native_finish_reason });
         out
     }
 
@@ -727,16 +727,6 @@ impl ChatCompletionsStreamDecoder {
             call.name.push_str(name);
         }
         call.arguments.push_str(fragment["function"]["arguments"].as_str().unwrap_or(""));
-    }
-}
-
-fn map_chat_finish_reason(native: Option<&str>) -> String {
-    match native {
-        Some("tool_calls") => "tool_calls".to_owned(),
-        Some("length") => "length".to_owned(),
-        Some("stop") => "stop".to_owned(),
-        Some(other) if !other.is_empty() => other.to_owned(),
-        _ => "stop".to_owned(),
     }
 }
 

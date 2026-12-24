@@ -134,7 +134,7 @@ export function ModelChoice(props: {
             inherited()
               ? props.inherit?.label
               : selected()
-                ? `${selected()!.provider_id}：${zhReason(selected()!.reason)}`
+                ? `${selected()!.provider_id}：${zhReason(selected()!.reason, selected()!.available)}`
                 : "供应商未配置"
           }
         />
@@ -161,7 +161,7 @@ export function ModelChoice(props: {
               class="icon-btn mc-recheck"
               disabled={props.disabled}
               aria-label={`重新检测 ${p().provider_id}`}
-              title={`重新检测 ${p().provider_id}（当前：${zhReason(p().reason)}）`}
+              title={`重新检测 ${p().provider_id}（当前：${zhReason(p().reason, p().available)}）`}
               onClick={() => void props.onRecheck(p().provider_id)}
             >
               <Icon name="refresh" size={14} />

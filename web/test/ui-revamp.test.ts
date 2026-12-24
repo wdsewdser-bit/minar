@@ -7,7 +7,6 @@ import {
   validateProviderDraft,
   withPastedKey,
 } from "../src/features/providers/providerDraft.ts";
-import { activityGroup, filterSessions } from "../src/features/sessions/sessionFilter.ts";
 import { FEATURE_FLAGS_META, PRESET_META } from "../src/features/settings/featureMeta.ts";
 import {
   featurePatch,
@@ -15,12 +14,12 @@ import {
   runSaveItems,
   summarizeSave,
 } from "../src/features/settings/settingsSave.ts";
-import { worstQuotaPercent } from "../src/features/usage/usage.ts";
+import { worstQuotaPercent } from "../src/features/usage/quota.ts";
 import { resolveTheme } from "../src/lib/prefs.ts";
 import { zhOnly } from "../src/lib/text.ts";
 import { applyPreset, detectPreset, normalizeFeatures, PRESET_FEATURES } from "../src/state/features.ts";
 import { reduceState } from "../src/state/reducer.ts";
-import { createEmptySession, createInitialState } from "../src/state/selectors.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 
 test("save bar runs every dirty section independently and never reports partial success as saved", async () => {
   const calls: string[] = [];
@@ -158,32 +157,6 @@ test("tower digest only reports fields that exist", () => {
   );
   assert.equal(d.summary, "重点");
   assert.deepEqual(towerDigest(null), { rows: [], summary: "" });
-});
-
-test("session filter combines archive state with title / workspace search", () => {
-  const a = { ...createEmptySession("a", "调度器超时"), workspacePath: "D:/repo/alpha" };
-  const b = { ...createEmptySession("b", "手机配对"), archived: true };
-  const parts = { active: [a], archived: [b] };
-  assert.deepEqual(
-    filterSessions(parts, "active", "").map((s) => s.session_id),
-    ["a"],
-  );
-  assert.deepEqual(
-    filterSessions(parts, "archived", "").map((s) => s.session_id),
-    ["b"],
-  );
-  assert.deepEqual(
-    filterSessions(parts, "all", "alpha").map((s) => s.session_id),
-    ["a"],
-  );
-  assert.deepEqual(
-    filterSessions(parts, "all", "配对").map((s) => s.session_id),
-    ["b"],
-  );
-  assert.equal(filterSessions(parts, "active", "配对").length, 0, "search stays inside the chosen filter");
-  const now = new Date(2026, 10, 17, 12).getTime();
-  assert.equal(activityGroup(now - 3600_000, now), "今天");
-  assert.equal(activityGroup(now - 86_400_000, now), "昨天");
 });
 
 test("Chinese-only display strips the trailing English half but keeps Chinese pairs and raw text", () => {

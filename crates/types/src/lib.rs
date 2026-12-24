@@ -15,14 +15,15 @@ pub mod ids;
 pub mod live;
 pub mod message;
 pub mod rpc;
+pub mod stop_reason;
 pub mod text;
 pub mod tiers;
 pub mod tool_schema;
 
 pub use backend::{
     decode_tool_arguments, invalid_tool_arguments, is_agy_kind, is_claude_kind, BackendAck, BackendCommand,
-    BackendEvent, ModelEvent, OpenSession, OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities,
-    SquashStrategy, ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
+    BackendEvent, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
+    ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode};
@@ -44,6 +45,7 @@ pub use message::{
     format_harness_note, BlobRef, Block, Message, NativeItem, NoteTag, PrefetchedSlice, Provenance, Role,
 };
 pub use rpc::{ClientInfo, CompactMode, DeviceScope, InitializeParams, ProtocolVersionRange, RevertMode, RpcMethod};
+pub use stop_reason::StopClass;
 pub use tiers::{
     ModelPoolItem, ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };

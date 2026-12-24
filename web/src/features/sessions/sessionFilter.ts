@@ -1,15 +1,21 @@
+import { shortWorkspaceLabel } from "../../state/selectors.ts";
 import type { SessionView } from "../../types.ts";
 
-export type SessionFilter = "active" | "archived" | "all";
+export type SessionFilter = "active" | "archived";
 
-/** 会话筛选与搜索：标题、工作区路径都参与匹配 / Filter by archive state, then match title or workspace. */
+export const isAutomated = (s: SessionView) => s.origin === "auto_makefun" || s.origin === "automation";
+
+/** The name of the project folder, or nothing for a session in the default folder. */
+export const projectName = (s: SessionView | undefined) =>
+  s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : undefined;
+
+/** Filter by archive state, then match title or workspace. */
 export function filterSessions(
   parts: { active: SessionView[]; archived: SessionView[] },
   filter: SessionFilter,
   query: string,
 ): SessionView[] {
-  const base =
-    filter === "active" ? parts.active : filter === "archived" ? parts.archived : [...parts.active, ...parts.archived];
+  const base = parts[filter];
   const q = query.trim().toLowerCase();
   if (!q) return base;
   return base.filter((s) =>
@@ -17,7 +23,7 @@ export function filterSessions(
   );
 }
 
-/** 按最近活跃分组：今天 / 昨天 / 七天内 / 更早 / Group by last activity day. */
+/** The heading of a session by the day it was last active. */
 export function activityGroup(atMs: number | undefined, nowMs: number): string {
   if (!atMs) return "更早";
   const day = (ms: number) => {

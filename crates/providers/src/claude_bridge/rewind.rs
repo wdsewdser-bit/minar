@@ -16,16 +16,6 @@ use super::process::*;
 use super::session::*;
 
 impl ClaudeBridge {
-    /// Legacy in-memory command API. Runtime checkpoints use explicit turn options instead.
-    pub fn prepare_rewind(
-        &self,
-        session_id: &str,
-        anchor_uuid: Option<&str>,
-        system_squash: &str,
-    ) -> Result<String, ProviderError> {
-        self.observed_rewind(session_id, anchor_uuid, system_squash, true)
-    }
-
     /// Validate membership of an already sealed anchor in the current native transcript.
     /// The caller is responsible for obtaining the anchor from this session's sealed checkpoints.
     pub fn validate_transcript_rewind(&self, native: &str, cwd: &Path, anchor: &str) -> Result<(), ProviderError> {
@@ -60,135 +50,6 @@ impl ClaudeBridge {
 
     pub(super) fn rewind_config_dir(&self) -> Option<&Path> {
         self.config.effective_claude_config_dir()
-    }
-
-    /// For callers with a live session entry; durable callers use validate_transcript_rewind.
-    pub fn validate_rewind(&self, session_id: &str, anchor: &str) -> Result<String, ProviderError> {
-        self.observed_rewind(session_id, Some(anchor), "", false)
-    }
-
-    fn observed_rewind(
-        &self,
-        session_id: &str,
-        anchor_uuid: Option<&str>,
-        system_squash: &str,
-        schedule: bool,
-    ) -> Result<String, ProviderError> {
-        let caps = self.capabilities();
-        if !caps.rewind_available {
-            let reason = self
-                .cached_self_check()
-                .and_then(|r| r.error)
-                .unwrap_or_else(|| "rewind_available=false (degraded to window-handoff only)".to_owned());
-            return Err(ProviderError::CapabilityUnsupported { capability: format!("rewind_to: {reason}") });
-        }
-        let entry = self.sessions.lock().expect("sessions").get(session_id).cloned().ok_or_else(|| {
-            ProviderError::Protocol {
-                message: format!("UNSAFE_REWIND_ANCHOR: no native session reference for {session_id}"),
-            }
-        })?;
-        let mut g = entry.state.try_lock().map_err(|_| ProviderError::Protocol {
-            message: format!("claude session {session_id} is busy; cannot schedule rewind during active turn"),
-        })?;
-        let gate = g.start_gate.clone();
-        let _idle = gate.try_lock().map_err(|_| ProviderError::Protocol {
-            message: format!("claude session {session_id} is starting; cannot schedule rewind"),
-        })?;
-        let target_uuid = anchor_uuid
-            .filter(|s| !s.trim().is_empty())
-            .or(g.last_safe_rewind_anchor.as_deref())
-            .ok_or_else(|| ProviderError::Protocol {
-                message: "UNSAFE_REWIND_ANCHOR: no checkpoint UUID supplied or observed".to_owned(),
-            })?
-            .to_owned();
-        let native = g.claude_session_id.as_deref().ok_or_else(|| ProviderError::Protocol {
-            message: "UNSAFE_REWIND_ANCHOR: no current native Claude session".to_owned(),
-        })?;
-        // This legacy API has no sealed-checkpoint store; require tool-closed observation
-        // for provenance, but not a live process. The runtime passes sealed anchors in options.
-        if !g.safe_rewind_anchors.contains(&target_uuid) {
-            return Err(ProviderError::Protocol {
-                message: "UNSAFE_REWIND_ANCHOR: no tool-closed checkpoint provenance".to_owned(),
-            });
-        }
-        self.validate_transcript_rewind(native, Path::new(&g.workspace_root), &target_uuid)?;
-        let squash = if system_squash.trim().is_empty() { None } else { Some(system_squash.to_owned()) };
-        if schedule {
-            g.pending_rewind = Some(PendingRewind {
-                native_session_id: native.to_owned(),
-                resume_session_at: target_uuid.clone(),
-                system_squash: squash,
-            });
-        }
-        Ok(target_uuid)
-    }
-
-    /// 显式在 `Idle` 边界执行一次转写尾部思考剥离 / Explicitly trigger Idle-boundary tail thinking strip.
-    pub fn strip_tail(
-        &self,
-        session_id: &str,
-        transcript_path: Option<&Path>,
-        dry_run: bool,
-    ) -> BoxFuture<Result<ClaudeTailStripResult, ProviderError>> {
-        let session_id = session_id.to_owned();
-        let entry = {
-            let map = self.sessions.lock().expect("sessions");
-            map.get(&session_id).cloned()
-        };
-        let explicit_path = transcript_path.map(Path::to_path_buf);
-        let config = self.config.clone();
-        let caps = self.capabilities();
-        Box::pin(async move {
-            if !config.enable_thinking_tail_strip || !caps.can_tail_strip_thinking {
-                return Err(ProviderError::CapabilityUnsupported {
-                    capability: "tail_strip_thinking (disabled or degraded)".to_owned(),
-                });
-            }
-            let entry = entry.ok_or_else(|| ProviderError::Protocol {
-                message: format!("claude session not found: {session_id}"),
-            })?;
-            let g = entry.state.lock().await;
-            if !entry.apply_capabilities(caps).can_tail_strip_thinking {
-                return Err(ProviderError::CapabilityUnsupported {
-                    capability: "tail_strip_thinking (degraded after cache miss)".to_owned(),
-                });
-            }
-            let proc_client = g.process.clone().ok_or_else(|| ProviderError::Transport {
-                message: format!("claude-bridge process not running for session {session_id}"),
-                retryable: false,
-            })?;
-            let resolved_path = explicit_path.or_else(|| {
-                g.claude_session_id.as_deref().and_then(|csid| {
-                    resolve_claude_transcript_path(
-                        csid,
-                        Path::new(&g.workspace_root),
-                        config.effective_claude_config_dir(),
-                    )
-                })
-            });
-            let Some(tpath) = resolved_path else {
-                return Err(ProviderError::Protocol {
-                    message: "transcript_path could not be resolved for tail strip".to_owned(),
-                });
-            };
-            let res = proc_client
-                .call_rpc(
-                    "strip_tail",
-                    json!({
-                        "transcript_path": tpath.to_string_lossy(),
-                        "dry_run": dry_run,
-                    }),
-                    config.rpc_timeout,
-                )
-                .await?;
-            Ok(ClaudeTailStripResult {
-                changed: res.get("changed").and_then(Value::as_bool).unwrap_or(false),
-                stripped_blocks: res.get("strippedBlocks").and_then(Value::as_u64).unwrap_or(0) as usize,
-                dropped_entries: res.get("droppedEntries").and_then(Value::as_u64).unwrap_or(0) as usize,
-                backup_path: res.get("backupPath").and_then(Value::as_str).map(str::to_owned),
-                reason: res.get("reason").and_then(Value::as_str).map(str::to_owned),
-            })
-        })
     }
 
     /// The last completed SDK prefix, without prompts or credentials.
@@ -226,7 +87,6 @@ impl ClaudeBridge {
                     .expect("active turns")
                     .get(&session)
                     .is_some_and(|turn| !turn.finished.load(Ordering::Acquire))
-                    || state.pending_rewind.is_some()
                     || state.claude_session_id.as_ref().is_some_and(|id| id != &baseline.native_id)
                 {
                     return Err(mismatch());

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use harness_types::{CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId, TokenUsage};
+use harness_types::{CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId, StopClass, TokenUsage};
 use serde_json::{json, Value};
 
 use super::errors::{classify_parsed_gemini_error, extract_gemini_error_info};
@@ -67,6 +67,7 @@ pub struct GeminiNativeStreamDecoder {
     pending_tool_calls: Vec<PendingGeminiToolCall>,
     next_synthetic_call_index: usize,
     finish_reason: Option<String>,
+    prompt_blocked: bool,
     latest_usage: Option<TokenUsage>,
 }
 
@@ -84,20 +85,9 @@ impl GeminiNativeStreamDecoder {
             pending_tool_calls: Vec::new(),
             next_synthetic_call_index: 0,
             finish_reason: None,
+            prompt_blocked: false,
             latest_usage: None,
         }
-    }
-}
-
-fn map_gemini_finish_reason(native: Option<&str>, has_tool_calls: bool) -> String {
-    if has_tool_calls && matches!(native, Some("STOP") | None) {
-        return "tool_calls".to_owned();
-    }
-    match native {
-        Some("STOP") => "stop".to_owned(),
-        Some("MAX_TOKENS") => "length".to_owned(),
-        Some(other) if !other.is_empty() => other.to_ascii_lowercase(),
-        _ => "stop".to_owned(),
     }
 }
 
@@ -124,7 +114,9 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
         if let Some(block_reason) =
             val.pointer("/promptFeedback/blockReason").and_then(Value::as_str).filter(|s| !s.is_empty())
         {
-            return Err(ProviderError::Protocol { message: format!("Gemini prompt blocked: {block_reason}") });
+            // Nothing was generated. The turn treats it like any other answer a safety filter withheld.
+            self.prompt_blocked = true;
+            self.finish_reason = Some(block_reason.to_owned());
         }
 
         let mut out = Vec::new();
@@ -250,8 +242,9 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
             out.push(ModelEvent::Usage { usage });
         }
 
+        let class = if self.prompt_blocked { StopClass::Safety } else { StopClass::of(&native_finish) };
         out.push(ModelEvent::Finished {
-            finish_reason: map_gemini_finish_reason(Some(&native_finish), has_tool_calls),
+            finish_reason: class.finish_reason(has_tool_calls).to_owned(),
             native_finish_reason: Some(native_finish),
         });
 

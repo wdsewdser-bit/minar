@@ -3,7 +3,7 @@ import { Popover } from "../../components/Popover.tsx";
 import { StatusDot } from "../../components/StatusDot.tsx";
 import { connectionLabel } from "../../lib/labels.ts";
 import { CLASS_LABELS, currentBucketIds, QuotaDetails, type QuotaProps } from "./QuotaDetails.tsx";
-import { worstQuotaPercent } from "./usage.ts";
+import { worstQuotaPercent } from "./quota.ts";
 
 /** 侧栏底部的额度条：只显示当前供应商那一项（自定义 API 只显示缓存），点开看明细 / One resident indicator for the current provider. */
 export function QuotaIndicator(props: QuotaProps) {

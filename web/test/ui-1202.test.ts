@@ -8,7 +8,7 @@ import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
 import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
 import { callInBackground, callRunEnded, turnFlow } from "../src/features/timeline/turnFlow.ts";
 import { cacheKeepaliveText } from "../src/features/usage/cacheKeepalive.ts";
-import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/features/usage/usage.ts";
+import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/features/usage/promptCache.ts";
 import { formatElapsed } from "../src/lib/format/time.ts";
 import { reduceState } from "../src/state/reducer.ts";
 import { createInitialState } from "../src/state/selectors.ts";

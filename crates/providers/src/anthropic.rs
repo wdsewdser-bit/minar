@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use harness_types::{
     Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities,
-    Role, ThinkingLevel, TokenUsage, WireRequest,
+    Role, StopClass, ThinkingLevel, TokenUsage, WireRequest,
 };
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -821,16 +821,6 @@ impl AnthropicStreamDecoder {
     }
 }
 
-fn map_anthropic_stop_reason(native: Option<&str>) -> String {
-    match native {
-        Some("tool_use") => "tool_calls".to_owned(),
-        Some("max_tokens") => "length".to_owned(),
-        Some("end_turn") | Some("stop_sequence") => "stop".to_owned(),
-        Some(other) if !other.is_empty() => other.to_owned(),
-        _ => "stop".to_owned(),
-    }
-}
-
 impl SseEventDecoder for AnthropicStreamDecoder {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
         let trimmed = event.data.trim();
@@ -981,10 +971,10 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                 }
                 if !self.emitted_finished {
                     self.emitted_finished = true;
-                    out.push(ModelEvent::Finished {
-                        finish_reason: map_anthropic_stop_reason(self.stop_reason.as_deref()),
-                        native_finish_reason: self.stop_reason.clone(),
-                    });
+                    let native_finish_reason = self.stop_reason.clone();
+                    let native = native_finish_reason.as_deref().unwrap_or_default();
+                    let finish_reason = StopClass::of(native).finish_reason(native == "tool_use").to_owned();
+                    out.push(ModelEvent::Finished { finish_reason, native_finish_reason });
                 }
             }
             "error" => {
