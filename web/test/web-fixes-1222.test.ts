@@ -559,6 +559,7 @@ test("B16. an unconfirmed “继续” keeps its command for a retry instead of 
     assert.deepEqual(sent[1], sent[0], "the retry confirms the same command");
     assert.equal(composer.currentUnconfirmedSend(), undefined);
     assert.equal(composer.composerText(), "正在写的下一条", "the user's own draft is untouched");
+    assert.equal(composer.sendingSince().s1.afterSeq, "4", "a run after event 4 answers this send");
 
     answer = () => {
       throw new PageRpcError(-32000, "SESSION_BUSY", "turn.send", "SESSION_BUSY");

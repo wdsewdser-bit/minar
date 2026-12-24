@@ -11,6 +11,34 @@ export function formatElapsed(seconds: number): string {
   return `${Math.floor(min / 60)} 小时 ${min % 60} 分`;
 }
 
+/** A message sent from this page. */
+export interface SentMark {
+  atMs: number;
+  /** The newest event of the session that this page knew when it sent. */
+  afterSeq: string;
+}
+
+/**
+ * When the wait in the status line began: the start of the run or, until that run starts, the send.
+ * A run event newer than the send answers it. Sequence numbers decide that, because the browser clock
+ * may be ahead of the server clock, and the wait would then outlive the run.
+ */
+export function waitingSinceMs(
+  events: readonly DurableEvent[],
+  runId: string | null | undefined,
+  sent?: SentMark,
+): number | null {
+  let answered = false;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e.type !== "run.started" && e.type !== "run.finished") continue;
+    if (runId && e.type === "run.started" && e.run_id === runId) return e.at_ms;
+    if (sent && compareDecimal(e.seq, sent.afterSeq) > 0) answered = true;
+    if (!runId) break;
+  }
+  return sent && !answered ? sent.atMs : null;
+}
+
 export interface RunActivity {
   /** 当前在做什么 / What the run is doing now. */
   activity: string;

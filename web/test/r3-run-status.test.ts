@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { explainError } from "../src/providerCore.ts";
-import { formatThinkingTokensHint, liveThinkingProgress, runActivity } from "../src/runStatusCore.ts";
+import { formatThinkingTokensHint, liveThinkingProgress, runActivity, waitingSinceMs } from "../src/runStatusCore.ts";
 import {
   backendNotices,
   createInitialState,
@@ -129,6 +129,31 @@ test("provider retry phase is visible mid-turn, excluded from alert banner, and 
 
   const afterOutput = [...events, ev(101, "message.part", { kind: "reasoning", text: "resumed" })];
   assert.equal(runPhaseLabel(afterOutput, "r", true), null);
+});
+
+test("the wait for a sent message ends with its run, even when the browser clock is ahead", () => {
+  const before = [ev(1, "run.started", {}), ev(2, "run.finished", { status: "succeeded" })];
+  // The server stamps events with 1 to 9. The browser sent at 5000, far ahead of the server clock.
+  const sent = { atMs: 5000, afterSeq: "2" };
+  assert.equal(waitingSinceMs(before, null, sent), 5000);
+
+  const started = { ...ev(4, "run.started", {}), run_id: "r2" };
+  assert.equal(waitingSinceMs([...before, started], "r2", sent), 4);
+
+  const finished = { ...ev(9, "run.finished", { status: "succeeded" }), run_id: "r2" };
+  assert.equal(waitingSinceMs([...before, started, finished], null, sent), null);
+});
+
+test("a browser clock that is behind still shows the wait for a sent message", () => {
+  const before = [ev(1000, "run.started", {}), ev(2000, "run.finished", { status: "succeeded" })];
+  assert.equal(waitingSinceMs(before, null, { atMs: 5, afterSeq: "2000" }), 5);
+  assert.equal(waitingSinceMs(before, null), null);
+  assert.equal(waitingSinceMs([], null, { atMs: 5, afterSeq: "0" }), 5);
+});
+
+test("a run whose start is not loaded falls back to the send of this page", () => {
+  assert.equal(waitingSinceMs([ev(7, "message.part", { text: "x" })], "r9", { atMs: 5, afterSeq: "6" }), 5);
+  assert.equal(waitingSinceMs([ev(7, "message.part", { text: "x" })], "r9"), null);
 });
 
 test("live thinking_tokens updates status hint, heartbeat timestamp, and clears when text arrives", () => {

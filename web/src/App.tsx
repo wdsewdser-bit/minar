@@ -70,7 +70,13 @@ import {
   type SessionDirectory,
 } from "./rpc.tsx";
 import { receiptAvailable } from "./runReceiptCore.ts";
-import { formatElapsed, idleBackgroundNote, liveThinkingProgress, runActivity } from "./runStatusCore.ts";
+import {
+  formatElapsed,
+  idleBackgroundNote,
+  liveThinkingProgress,
+  runActivity,
+  waitingSinceMs,
+} from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
 import { createDocked } from "./SidePanel.tsx";
@@ -1055,19 +1061,7 @@ export function App() {
 
   const waitingSince = createMemo(() => {
     const sid = activeSessionId();
-    if (!sid) return null;
-    const evs = activeEvents();
-    const rid = activeRunId();
-    let startedAt: number | undefined;
-    let endedAt = 0;
-    for (let i = evs.length - 1; i >= 0; i--) {
-      const e = evs[i];
-      if (startedAt === undefined && rid && e.type === "run.started" && e.run_id === rid) startedAt = e.at_ms;
-      if (endedAt === 0 && e.type === "run.finished") endedAt = e.at_ms ?? 0;
-      if ((startedAt !== undefined || !rid) && endedAt !== 0) break;
-    }
-    const optimistic = composer.sendingSince()[sid];
-    return startedAt ?? (optimistic && optimistic > endedAt ? optimistic : null);
+    return sid ? waitingSinceMs(activeEvents(), activeRunId(), composer.sendingSince()[sid]) : null;
   });
 
   const waitingMeta = createMemo(() => {
