@@ -1214,7 +1214,9 @@ pub(super) fn finalize_turn_outcome(
         return finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, terminal_committed);
     }
 
-    let valid_seqs = load_session_seqs(store, sid);
+    // Only a note refers to other events. Most replies have none, and a long session has many events.
+    let has_notes = features.enable_inline_notes && outcome.assistant_text.contains("<note");
+    let valid_seqs = if has_notes { load_session_seqs(store, sid) } else { BTreeSet::new() };
     let mut note_res = extract_notes_with_seqs(&outcome.assistant_text, features, &valid_seqs);
     let mut attribute_diagnostics = Vec::new();
     for note in &mut note_res.notes {

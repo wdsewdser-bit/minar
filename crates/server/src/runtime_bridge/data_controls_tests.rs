@@ -308,7 +308,7 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
         "id":"deepseek-flash", "context_window":1048576, "max_output_tokens":393216
     }]));
     registry.catalog.set_test_state("ds", json!({"available":true, "model_capabilities":caps}));
-    let table = registry.physical_capability_table();
+    let table = registry.capabilities().physical;
     let cap = table.get("ds", "deepseek-flash").unwrap();
     assert_eq!(cap.context_window, 1_048_576);
     assert_eq!(cap.max_output_tokens, 393_216);
@@ -1260,7 +1260,10 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
     assert_eq!(r_opus_dyn.tokens, 256_000);
     assert_eq!(r_opus_dyn.source.as_str(), "global");
     assert_eq!(r_opus_dyn.physical_window, Some(1_000_000));
-    assert_eq!(f.service.registry.model_context_window_override("claude-bridge", "claude-opus-5-5"), None);
+    assert_eq!(
+        f.service.registry.capabilities().model_context_window_override("claude-bridge", "claude-opus-5-5"),
+        None
+    );
 
     // 2. Opus 5.5 模型单独设 800k 时生效 800k、不截断
     f.service

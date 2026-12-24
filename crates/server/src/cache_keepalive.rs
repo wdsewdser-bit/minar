@@ -810,9 +810,16 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn keeper_policy(&self, req: &PreparedRequest) -> Policy {
+        self.keeper_policy_with(&self.capability_table(), req)
+    }
+
+    pub(crate) fn keeper_policy_with(
+        &self,
+        table: &harness_providers::CapabilityTable,
+        req: &PreparedRequest,
+    ) -> Policy {
         let entry = self.get_provider(req.provider_id.as_str());
         let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
-        let table = self.capability_table();
         let table_ttl = table
             .resolve(req.provider_id.as_str(), kind, &req.model_id)
             .map(|e| e.default_cache_ttl_secs())

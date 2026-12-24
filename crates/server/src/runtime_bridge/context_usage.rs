@@ -1,3 +1,4 @@
+use super::provider_registry::CapabilitySnapshot;
 use super::stored_settings::stored_setting;
 use super::*;
 use harness_types::is_agy_kind;
@@ -95,38 +96,6 @@ impl ProviderRegistry {
             .unwrap_or(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
     }
 
-    /// 用户给某模型单独设置的输出上限（meta 优先于配置文件）/ Per-model output cap set by the user (meta beats config file).
-    pub(crate) fn model_max_output_override(&self, provider: &str, model: &str) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let table = self.capability_table();
-        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
-        let canonical = table.resolve(provider, &kind, model).map(|e| e.model_id.as_str()).unwrap_or(model);
-        self.model_max_output_override_for_canonical(provider, model, canonical)
-    }
-
-    pub(crate) fn model_max_output_override_for_canonical(
-        &self,
-        provider: &str,
-        model: &str,
-        canonical: &str,
-    ) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let pick = |map: &BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>| {
-            map.get(provider).and_then(|m| {
-                m.get(model)
-                    .and_then(|o| o.max_output_tokens)
-                    .or_else(|| m.get(canonical).and_then(|o| o.max_output_tokens))
-                    .filter(|n| *n > 0)
-            })
-        };
-        pick(&self.meta_model_overrides())
-            .or_else(|| pick(&self.config_model_overrides.lock().expect("config_model_overrides")))
-    }
-
     pub(crate) fn global_context_window(&self) -> u64 {
         let configured = self
             .store()
@@ -151,8 +120,7 @@ impl ProviderRegistry {
                 return tokens;
             }
         }
-        let is_agy = provider == "agy"
-            || self.list_entries().into_iter().find(|p| p.id == provider).is_some_and(|p| is_agy_kind(&p.kind));
+        let is_agy = provider == "agy" || self.get_provider(provider).is_some_and(|p| is_agy_kind(&p.kind));
         if is_agy {
             Some(AGY_DEFAULT_CONTEXT_WINDOW_TOKENS)
         } else {
@@ -160,78 +128,8 @@ impl ProviderRegistry {
         }
     }
 
-    pub(crate) fn model_context_window_override(&self, provider: &str, model: &str) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let table = self.capability_table();
-        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
-        let canonical = table.resolve(provider, &kind, model).map(|e| e.model_id.as_str()).unwrap_or(model);
-        let meta = self.meta_model_overrides();
-        if let Some(map) = meta.get(provider) {
-            if let Some(w) = map
-                .get(model)
-                .and_then(|o| o.context_window)
-                .or_else(|| map.get(canonical).and_then(|o| o.context_window))
-                .filter(|n| *n > 0)
-            {
-                return Some(w);
-            }
-        }
-        let cfg = self.config_model_overrides.lock().expect("config_model_overrides").clone();
-        if let Some(map) = cfg.get(provider) {
-            if let Some(w) = map
-                .get(model)
-                .and_then(|o| o.context_window)
-                .or_else(|| map.get(canonical).and_then(|o| o.context_window))
-                .filter(|n| *n > 0)
-            {
-                return Some(w);
-            }
-        }
-        if is_agy_kind(&kind) {
-            if let Some(agy) = self.agy_bridge() {
-                if let Some(w) = agy
-                    .config()
-                    .context_windows
-                    .get(model)
-                    .or_else(|| agy.config().context_windows.get(canonical))
-                    .copied()
-                    .filter(|n| *n > 0)
-                {
-                    return Some(w);
-                }
-            }
-        }
-        // 动态目录报的 context_window 是物理窗口，只在 physical_context_window 里用于截断，不算用户设置；
-        // 否则 Claude 目录报 1M 会绕过全局 256k 默认。
-        // Dynamic catalog windows are physical limits (clamp only), never a user override.
-        None
-    }
-
-    pub(crate) fn physical_context_window(&self, provider: &str, model: &str) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
-        self.physical_capability_table().context_window_for(provider, &kind, model).filter(|&w| w > 0)
-    }
-
-    /// 唯一的三级上下文窗口解析函数：先按 模型 > 供应商 > 全局 解析设置值，再与已知物理上限取较小值。
     pub(crate) fn resolve_context_window(&self, provider: &str, model: &str) -> ResolvedContextWindow {
-        let (configured, source) = if let Some(tokens) = self.model_context_window_override(provider, model) {
-            (tokens, ContextWindowSource::Model)
-        } else if let Some(tokens) = self.provider_context_window_override(provider) {
-            (tokens, ContextWindowSource::Provider)
-        } else {
-            (self.global_context_window(), ContextWindowSource::Global)
-        };
-        let physical_window = self.physical_context_window(provider, model);
-        let (tokens, clamped) = match physical_window {
-            Some(phys) if configured > phys => (phys, true),
-            _ => (configured, false),
-        };
-        ResolvedContextWindow { tokens, source, physical_window, clamped }
+        self.capabilities().resolve_context_window(provider, model)
     }
 
     pub(crate) fn model_window(&self, provider: &str, model: &str) -> Option<u64> {
@@ -246,6 +144,40 @@ impl ProviderRegistry {
     pub(crate) fn empty_context_usage_value(&self, provider: &str, model: &str) -> Value {
         let window = self.resolve_context_window(provider, model).into();
         usage_sample(provider, model, &window, None, "none")
+    }
+}
+
+impl CapabilitySnapshot<'_> {
+    /// The window that the user set for one model. What a model list reports is a physical limit, never a setting:
+    /// a list that says 1M must not lift the global default.
+    pub(crate) fn model_context_window_override(&self, provider: &str, model: &str) -> Option<u64> {
+        self.override_of(provider, model, |patch| patch.context_window).or_else(|| {
+            let agy = self.registry.agy_bridge().filter(|_| is_agy_kind(self.kind(provider)))?;
+            let windows = &agy.config().context_windows;
+            windows.get(model).or_else(|| windows.get(self.canonical(provider, model))).copied().filter(|n| *n > 0)
+        })
+    }
+
+    fn physical_context_window(&self, provider: &str, model: &str) -> Option<u64> {
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        self.physical.context_window_for(provider, self.kind(provider), model).filter(|&w| w > 0)
+    }
+
+    /// The one place that decides how much context a model gets: the setting of the model, else of the provider,
+    /// else the global one, and never more than the model can take.
+    pub(crate) fn resolve_context_window(&self, provider: &str, model: &str) -> ResolvedContextWindow {
+        let (configured, source) = if let Some(tokens) = self.model_context_window_override(provider, model) {
+            (tokens, ContextWindowSource::Model)
+        } else if let Some(tokens) = self.registry.provider_context_window_override(provider) {
+            (tokens, ContextWindowSource::Provider)
+        } else {
+            (self.registry.global_context_window(), ContextWindowSource::Global)
+        };
+        let physical_window = self.physical_context_window(provider, model);
+        let tokens = physical_window.map_or(configured, |physical| configured.min(physical));
+        ResolvedContextWindow { tokens, source, physical_window, clamped: tokens < configured }
     }
 }
 
