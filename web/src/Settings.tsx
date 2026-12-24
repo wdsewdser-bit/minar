@@ -9,9 +9,8 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import type { AgyAction } from "./AgyLogin.tsx";
+import type { AccountAction, AccountCardProps } from "./AccountPool.tsx";
 import { createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
-import type { ChatGptAction } from "./ChatGptLogin.tsx";
 import { type ClaudeChannel, createChannelDraft } from "./ClaudeChannelSettings.tsx";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { confirmDialog } from "./components/ConfirmDialog.tsx";
@@ -170,8 +169,8 @@ export interface SettingsProps {
   reconnectMcp?: (server?: string) => Promise<McpStateResponse>;
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
-  chatgptAction?: ChatGptAction;
-  agyAction?: AgyAction;
+  accountAction?: AccountAction;
+  onAccountsChanged?: AccountCardProps["onChanged"];
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
@@ -1040,8 +1039,8 @@ export function Settings(props: SettingsProps) {
             <Show when={props.section === "providers"}>
               <ProvidersSettingsSection
                 providers={props.providers}
-                chatgptAction={props.chatgptAction}
-                agyAction={props.agyAction}
+                accountAction={props.accountAction}
+                onAccountsChanged={props.onAccountsChanged}
                 fields={fields}
                 channel={channel}
                 hasClaudeChannel={Boolean(props.loadClaudeChannel && props.saveClaudeChannel)}

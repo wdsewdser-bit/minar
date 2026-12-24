@@ -82,7 +82,8 @@ test("the settings page", { timeout: 110_000 }, async (t) => {
       await evaluate(`${labelled("mock-model 上下文上限")}.dispatchEvent(new FocusEvent("blur"))`);
       await click(labelled("管理可用模型"));
       await section("providers");
-      await click("document.querySelector('[aria-label=\"ChatGPT 订阅登录\"] input[type=checkbox]')");
+      for (const card of ["ChatGPT 订阅登录", "AGY 账号池"])
+        await click(`document.querySelector('[aria-label="${card}"] input[type=checkbox]')`);
       assert.deepEqual(
         await evaluate("[probe.dirty, probe.keep, probe.quota, probe.modelWrites, probe.rotationWrites]"),
         [true, [], [], [], []],
@@ -97,7 +98,10 @@ test("the settings page", { timeout: 110_000 }, async (t) => {
           ["mock", "mock-model", false],
           ["mock", "mock-model", 32_000],
         ],
-        [{ enabled: false }],
+        [
+          { method: "chatgpt.set_auto_rotate", enabled: false },
+          { method: "agy.set_auto_rotate", enabled: false },
+        ],
       ]);
     });
 

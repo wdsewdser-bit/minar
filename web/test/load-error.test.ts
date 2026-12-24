@@ -30,6 +30,8 @@ async function recovers(root: any, loaded: RegExp) {
 /** Drafts belong to the settings page, so they are created outside of the card. */
 const owned = <T>(create: () => T): T => createRoot(() => create());
 
+const fields = { read: (_: string, saved: unknown) => saved, edit() {} };
+
 const keepalive = {
   enabled: true,
   max_idle_keepalives: 1,
@@ -44,7 +46,14 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     loaded: /已配置 0 个 AGY 账号/,
     mount: async () => {
       const { AgyLogin } = await load("/src/AgyLogin.tsx");
-      return mountWith(nodes, AgyLogin, { action: flaky({ accounts: [], login_state: "idle" }), canManage: true });
+      return mountWith(nodes, AgyLogin, { action: flaky({ accounts: [] }), canManage: true, fields });
+    },
+  },
+  "ChatGPT accounts": {
+    loaded: /已配置 0 个 ChatGPT 账号/,
+    mount: async () => {
+      const { ChatGptLogin } = await load("/src/ChatGptLogin.tsx");
+      return mountWith(nodes, ChatGptLogin, { action: flaky({ accounts: [] }), canManage: true, fields });
     },
   },
   "MCP servers": {

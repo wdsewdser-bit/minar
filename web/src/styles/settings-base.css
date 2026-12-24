@@ -208,6 +208,15 @@
   flex-wrap: wrap;
   gap: var(--s2);
 }
+.settings-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+.settings-entry > input {
+  flex: 1;
+  min-width: 0;
+}
 .settings .row > .settings-actions {
   flex: 0 1 52%;
   min-width: 0;

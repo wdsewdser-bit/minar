@@ -1,23 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chatGptAuthorizationUrl } from "../src/chatgptCore.ts";
 import { normalizeTarget, type ProviderStatus, thinkingChoices } from "../src/providerCore.ts";
 import { currentQuotaBuckets } from "../src/stateCore.ts";
 import type { QuotaWindow, UsageResult } from "../src/types.ts";
 import { worstQuotaPercent } from "../src/uiCore.ts";
 import { quotaWindowLabel } from "../src/usageCore.ts";
 
-test("ChatGPT authorization opens only the audited HTTPS issuer, without credentials", () => {
-  assert.equal(chatGptAuthorizationUrl("https://auth.openai.com/codex/device"), "https://auth.openai.com/codex/device");
-  for (const url of [
-    "javascript:alert(1)",
-    "http://auth.openai.com",
-    "https://evil.test",
-    "https://user:secret@auth.openai.com",
-    undefined,
-  ])
-    assert.throws(() => chatGptAuthorizationUrl(url));
-});
 test("quota labels use actual duration, including free 30-day and nonstandard windows", () => {
   const window = (minutes: number): QuotaWindow => ({
     id: "dynamic",

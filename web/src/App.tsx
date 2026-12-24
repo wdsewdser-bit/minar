@@ -1907,16 +1907,8 @@ export function App() {
                       onSection={setSettingsSection}
                       systemHealth={usage.systemHealth()}
                       providers={bootstrap.providers()}
-                      chatgptAction={async (method, params = {}, refreshOnComplete = false) => {
-                        const value = await client.call<Record<string, unknown>>(method, params);
-                        if (
-                          ["chatgpt.import", "chatgpt.switch", "chatgpt.delete"].includes(method) ||
-                          (refreshOnComplete && value.login_state === "complete")
-                        )
-                          await bootstrap.refreshProviders();
-                        return value;
-                      }}
-                      agyAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
+                      accountAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
+                      onAccountsChanged={() => safeRpc(bootstrap.refreshProviders)}
                       onRecheck={async (id) => {
                         await client.call("provider.check", { provider_id: id });
                         await bootstrap.refreshProviders();

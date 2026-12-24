@@ -96,8 +96,8 @@ render(
             setModelContextWindow={async (...args) => {
               probe.modelWrites.push(args);
             }}
-            chatgptAction={async (method, params) => {
-              if (method === "chatgpt.set_auto_rotate") probe.rotationWrites.push(params);
+            accountAction={async (method, params) => {
+              if (method.endsWith(".set_auto_rotate")) probe.rotationWrites.push({ method, ...params });
               return { auto_rotate: true };
             }}
             loadDecision={async () => decision}
