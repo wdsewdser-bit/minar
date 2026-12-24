@@ -6,7 +6,7 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::config::*;
+use super::{is_auth_error_text, parse_claude_usage, restore_mcp_tool_name, TailStripGuard};
 use crate::quota_reset::is_rate_limit_text;
 
 /// Reads the lines of the stdio bridge (`stream-json`).

@@ -11,8 +11,6 @@ use tokio_util::sync::CancellationToken;
 use super::config::HARNESS_MCP_SERVER_NAME;
 use super::protocol::{is_signed_out, tail_utf8_bytes};
 use super::resident_stream::{spawn_system_resident, SpawnedAgyResident};
-/// Kills a process tree.
-pub use harness_process::kill_process_tree;
 
 /// Starts `agy`. Tests use a fake one.
 pub trait AgyCommandRunner: Send + Sync + 'static {
@@ -223,7 +221,7 @@ fn run_command(
         if job.terminate(1).is_ok() {
             return;
         }
-        kill_process_tree(pid);
+        harness_process::kill_process_tree(pid);
     };
     let status = loop {
         if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
@@ -382,7 +380,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
             }
         });
 
-        let stderr_handle = watch_stderr(stderr, move || kill_process_tree(pid));
+        let stderr_handle = watch_stderr(stderr, move || harness_process::kill_process_tree(pid));
 
         if let Some(mut stdin) = stdin {
             let payload = stdin_payload.as_bytes().to_vec();
@@ -395,7 +393,13 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
 
         let wait_handle = std::thread::spawn(move || child.wait().ok().and_then(|st| st.code()));
 
-        Ok(SpawnedAgyTurn { pid, stdout_lines: rx, stderr_handle, wait_handle, kill_fn: Box::new(kill_process_tree) })
+        Ok(SpawnedAgyTurn {
+            pid,
+            stdout_lines: rx,
+            stderr_handle,
+            wait_handle,
+            kill_fn: Box::new(harness_process::kill_process_tree),
+        })
     }
 
     fn spawn_resident(

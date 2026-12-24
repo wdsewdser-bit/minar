@@ -11,13 +11,19 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BackendControl, BackendStream, BoxFuture};
-
-use super::config::*;
-use super::process::*;
-use super::protocol::*;
-use super::resident::*;
 use super::resident_stream::{self, kill_and_remove_resident, run_resident_turn_attempt, Residents};
+use super::{
+    agent_name_for_session, bucket_for_model, build_agent_markdown, build_turn_argv, build_turn_settings,
+    cleanup_owned_harness_agents, conversation_data_bytes, default_harness_tools, emit_resident_rate_limited,
+    encode_stdin_user_message, ensure_harness_mcp_registered_with, format_interrupted_resume_prefix, kill_off_worker,
+    model_context_window, remove_session_agent, resolve_agy_bin, warn_resident_fallback, without_browser,
+    write_owned_session_agent, IncrementalTranscriptReader, KillTree, ResidentTurnOutcome, SystemAgyCommandRunner,
+};
+use crate::{
+    AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, AgyQuotaSnapshot, AgyStreamParser, AgyTurnOptions,
+    BackendControl, BackendStream, BoxFuture, SpawnedAgyTurn,
+};
+
 #[derive(Clone, Debug)]
 pub(super) struct AgySessionState {
     pub(super) model_id: String,
@@ -395,7 +401,7 @@ impl AgyBridge {
             }
         }
         let remaining = self.live_child_pids();
-        let kill: KillTree = Arc::new(kill_process_tree);
+        let kill: KillTree = Arc::new(harness_process::kill_process_tree);
         for pid in &remaining {
             kill_off_worker(&kill, *pid).await;
         }

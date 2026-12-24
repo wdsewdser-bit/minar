@@ -11,13 +11,13 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::config::*;
 use super::protocol::classify_claude_error;
+use super::session::CACHE_PREFIX_CHANGED;
+use super::{resolve_node_bin, sanitize_path_token};
+use crate::{ClaudeBridgeConfig, ClaudeMcpSessionEnv};
+
 #[cfg(test)]
 use super::protocol::ClaudeStreamParser;
-use super::session::CACHE_PREFIX_CHANGED;
-/// Kills a process tree.
-pub use harness_process::kill_process_tree;
 #[cfg(test)]
 use harness_types::{BackendEvent, ModelEvent};
 
@@ -265,10 +265,10 @@ impl SystemClaudeBridgeRunner {
                     eprintln!("[claude-bridge {pid}] job still has processes after terminate");
                 }
             } else {
-                kill_process_tree(pid);
+                harness_process::kill_process_tree(pid);
             }
             #[cfg(not(windows))]
-            kill_process_tree(pid);
+            harness_process::kill_process_tree(pid);
             if let Some(mut c) = child_kill.lock().expect("child").take() {
                 let _ = c.kill();
                 let _ = c.wait();

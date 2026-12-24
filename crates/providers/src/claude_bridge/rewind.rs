@@ -8,12 +8,12 @@ use harness_types::{ProviderError, QuotaBucketId, TokenUsage};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::BoxFuture;
-
 use super::bridge::ClaudeBridge;
-use super::config::*;
-use super::process::*;
-use super::session::*;
+use super::{
+    parse_claude_usage, resolve_claude_transcript_path, resolve_node_bin, BridgeProcessClient, ClaudeCacheBaseline,
+    PreparedClaudeBatch, CACHE_PREFIX_CHANGED,
+};
+use crate::{BoxFuture, ClaudeChannel};
 
 impl ClaudeBridge {
     /// Validate membership of an already sealed anchor in the current native transcript.

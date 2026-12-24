@@ -11,12 +11,19 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BackendControl, BackendStream, BoxFuture};
+use super::{
+    apply_turn_sample, bridge_effort_params, build_mcp_bundle, check_bridge_dependencies, normalize_claude_model,
+    parse_selfcheck_from_init_result, resolve_claude_transcript_path, resolve_node_bin,
+    thinking_level_to_bridge_params, update_quota_cache, ActiveClaudeTurnControl, AdoptedBridge, BridgeOutputFrame,
+    BridgeProcessClient, ChannelBackendStream, ClaudeCacheBaseline, ClaudeRunningBatch, ClaudeSessionEntry,
+    ClaudeSessionState, PreparedClaudeBatch, QuotaCache, RunningKills, StartingClaudeTurn, SystemClaudeBridgeRunner,
+    TailStripGuard,
+};
+use crate::{
+    BackendControl, BackendStream, BoxFuture, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel,
+    ClaudeMcpSessionEnv, ClaudeSelfCheckReport, ClaudeStreamParser, ClaudeTurnOptions,
+};
 
-use super::config::*;
-use super::process::*;
-use super::protocol::*;
-use super::session::*;
 /// Official Claude subscription bridge controller.
 pub struct ClaudeBridge {
     pub(super) config: ClaudeBridgeConfig,

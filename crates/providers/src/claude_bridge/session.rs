@@ -8,15 +8,16 @@ use std::task::{Context, Poll};
 use futures_core::Stream;
 use harness_types::{BackendEvent, ProviderError, RequestCapabilities, ThinkingLevel};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::json;
 use serde_json::Value;
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::config::*;
-use super::process::*;
 use super::protocol::ClaudeStreamParser;
+use super::{BridgeProcessClient, TailStripGuard};
+use crate::{ClaudeChannel, ClaudeSelfCheckReport, ClaudeSelfCheckWarning, SpawnedClaudeBridge};
+
+#[cfg(test)]
+use serde_json::json;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ClaudeCacheBaseline {
