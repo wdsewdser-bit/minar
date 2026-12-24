@@ -339,6 +339,10 @@ impl Store {
         Ok(())
     }
 
+    fn sender(&self) -> Result<SyncSender<StoreCommand>, StoreError> {
+        self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)
+    }
+
     /// A store opened from a supplied database file: nothing may write to it or leave its directory.
     pub(crate) fn is_offline(&self) -> bool {
         self.inner.read_pool.quiet
@@ -400,8 +404,7 @@ impl Store {
         let slot_writer = Arc::clone(&slot);
         let (ack_tx, ack_rx) = sync_channel(1);
 
-        let sender =
-            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
+        let sender = self.sender()?;
         sender
             .send(StoreCommand::WriteTx {
                 op: Box::new(move |tx, cfg, created| {
@@ -437,8 +440,7 @@ impl Store {
         if !self.inner.writes_enabled.load(Ordering::Acquire) {
             return Err(StoreError::ChannelClosed);
         }
-        let sender =
-            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
+        let sender = self.sender()?;
         let pending = Arc::clone(&self.inner.pending_parts);
         pending.fetch_add(1, Ordering::Release);
         if sender
@@ -463,8 +465,7 @@ impl Store {
             return Ok(());
         }
         let (ack, done) = sync_channel(1);
-        let sender =
-            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
+        let sender = self.sender()?;
         sender.send(StoreCommand::Barrier(ack)).map_err(|_| StoreError::ChannelClosed)?;
         done.recv().map_err(|_| StoreError::ChannelClosed)
     }
@@ -474,8 +475,7 @@ impl Store {
             return Err(StoreError::ChannelClosed);
         }
         let (ack_tx, ack_rx) = sync_channel(1);
-        let sender =
-            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
+        let sender = self.sender()?;
         sender.send(StoreCommand::Flush { ack: ack_tx }).map_err(|_| StoreError::ChannelClosed)?;
         ack_rx.recv().map_err(|_| StoreError::ChannelClosed)?
     }
