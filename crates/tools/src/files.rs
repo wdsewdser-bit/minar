@@ -317,6 +317,11 @@ fn is_directory_link(path: &Path, meta: &fs::Metadata) -> bool {
     meta.is_dir() && meta.file_attributes() & 0x400 != 0 && fs::read_link(path).is_ok()
 }
 
+/// Folders that no walk of a workspace enters: version control, build output and installed packages.
+pub fn is_skipped_dir(name: &str) -> bool {
+    matches!(name, ".git" | "target" | "node_modules" | ".venv")
+}
+
 pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     // Directory junctions are handled separately; a reparse attribute alone is not a link.
     meta.file_type().is_symlink()
@@ -1105,10 +1110,8 @@ fn collect_files_with_cancel(
             }
             match entry.file_type() {
                 Some(ft) if ft.is_dir() => {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if matches!(name, ".git" | "target" | "node_modules" | ".venv") {
-                            return false;
-                        }
+                    if entry.file_name().to_str().is_some_and(is_skipped_dir) {
+                        return false;
                     }
                     let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
                         return false;

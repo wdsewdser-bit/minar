@@ -1507,7 +1507,7 @@ pub fn broken_json_since(root: &Path, since: std::time::SystemTime) -> Vec<Prefl
         .hidden(false)
         .require_git(false)
         .git_global(false)
-        .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "target" | "node_modules" | ".venv")))
+        .filter_entry(|e| !e.file_name().to_str().is_some_and(crate::files::is_skipped_dir))
         .build();
     let mut found = Vec::new();
     for entry in walk {

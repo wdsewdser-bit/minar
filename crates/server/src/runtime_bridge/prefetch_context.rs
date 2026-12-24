@@ -56,7 +56,8 @@ fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limi
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if meta.is_dir() {
-            if matches!(name, ".git" | "target" | "node_modules" | ".next" | "dist") {
+            // No .gitignore is read here, so the usual names of build output are skipped as well.
+            if harness_tools::files::is_skipped_dir(name) || matches!(name, ".next" | "dist") {
                 continue;
             }
             walk_workspace_recursive(root, &p, out, limit);
