@@ -1,7 +1,7 @@
 //! What a caller asks for, checked before anything is read, queued or started.
 
 use super::*;
-use harness_context::sandwich::{find_ultra_review_perspective, UltraReviewPerspective};
+use harness_context::ultra_review::{find_ultra_review_perspective, UltraReviewPerspective};
 
 pub(super) struct Request {
     pub input: Value,
