@@ -11,7 +11,7 @@ use harness_store::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice, Store, StoreError,
 };
 use harness_types::{BlobRef, HarnessFeatures, JobId, RejectionCode, RunId, SessionId, WorkspaceId};
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::daemon::{DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus};
@@ -30,6 +30,33 @@ use crate::preflight::{
 use crate::ToolsError;
 
 static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Arguments of one `bash` call. Approval and execution both read this parsed form, and a field that plays
+/// no part in the run is an error: it must not reach the user in place of the command.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BashCall {
+    pub cmd: String,
+    pub cwd: Option<String>,
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub shell: BashShell,
+    #[serde(default)]
+    pub pipefail: bool,
+    // Part of the advertised schema, but used up by the dispatcher.
+    #[serde(default, rename = "rationale")]
+    _rationale: IgnoredAny,
+    #[serde(default, rename = "background")]
+    _background: IgnoredAny,
+    #[serde(default, rename = "foreground_wait_ms")]
+    _foreground_wait_ms: IgnoredAny,
+}
+
+impl BashCall {
+    pub fn parse(args: &Value) -> Result<Self, ToolsError> {
+        Self::deserialize(args).map_err(|error| ToolsError::InvalidArgument(format!("bash: {error}")))
+    }
+}
 
 /// 批次提交与预检配置 / Batch commit and two-tier preflight configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,17 +729,7 @@ impl ToolGateway {
         args: Value,
         cancel: Option<crate::CancelToken>,
     ) -> Result<impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static, ToolsError> {
-        #[derive(Deserialize)]
-        struct Args {
-            cmd: String,
-            cwd: Option<String>,
-            timeout_ms: Option<u64>,
-            #[serde(default)]
-            shell: BashShell,
-            #[serde(default)]
-            pipefail: bool,
-        }
-        let a: Args = serde_json::from_value(args)?;
+        let a = BashCall::parse(&args)?;
         Ok(self.prepare_bash(
             a.cmd,
             BashOptions {
@@ -2004,6 +2021,23 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let gw = ToolGateway::new(&ws, store, HarnessFeatures::default());
         (tmp, ws, gw)
+    }
+
+    #[test]
+    fn bash_refuses_fields_that_play_no_part_in_the_run() {
+        let advertised =
+            json!({"cmd":"make","cwd":null,"timeout_ms":5,"rationale":"why","background":false,"foreground_wait_ms":3});
+        assert_eq!(BashCall::parse(&advertised).unwrap().cmd, "make");
+        for (args, why) in [
+            (json!({"cmd":"make","path":["cargo test"]}), "unknown field `path`"),
+            (json!({"cmd":"make","command":"cargo test"}), "unknown field `command`"),
+            (json!({"cwd":"sub"}), "missing field `cmd`"),
+        ] {
+            let error = BashCall::parse(&args).unwrap_err().to_string();
+            assert!(error.starts_with("invalid argument: bash: ") && error.contains(why), "{error}");
+        }
+        let twice = serde_json::from_str::<BashCall>(r#"{"cmd":"make","cmd":"cargo test"}"#).unwrap_err();
+        assert!(twice.to_string().contains("duplicate field `cmd`"), "{twice}");
     }
 
     #[test]

@@ -40,25 +40,26 @@ impl RuleScope {
     }
 }
 
-/// Resolve relative `input["path"]` (or `input["repo"]`) against the session workspace so
-/// directory-scoped always rules match relative tool paths and can canonicalize symlinks.
-pub(super) fn approval_resources_in_workspace(input: &Value, workspace_root: Option<&Path>) -> Value {
-    if let Some(path_val) = input.get("path").or_else(|| input.get("repo")) {
-        if let Some(raw) = path_val.as_str() {
-            let resolved = match workspace_root {
-                Some(root) if !Path::new(raw).is_absolute() => root.join(raw).to_string_lossy().into_owned(),
-                _ => raw.to_owned(),
-            };
-            return json!([resolved]);
+/// What one call is approved for, and what a scoped rule is matched against: the command it runs or the paths it
+/// writes. Only fields the tool really uses count, so no other field can stand in for them. Relative paths are
+/// resolved against the workspace, so that a directory rule matches them and symlinks can be followed.
+pub(super) fn approval_resources(tool: &str, input: &Value, workspace_root: Option<&Path>) -> Value {
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    let resolved = |raw: &str| match workspace_root {
+        Some(root) if !Path::new(raw).is_absolute() => root.join(raw).to_string_lossy().into_owned(),
+        _ => raw.to_owned(),
+    };
+    match canonical_permission_action(tool) {
+        "bash" | "daemon_start" => text("cmd").map_or_else(|| json!([]), |cmd| json!([cmd])),
+        "write" | "edit" | "image_gen" => text("path").map_or_else(|| json!([]), |path| json!([resolved(path)])),
+        "makefun_deliver" => text("repo").map_or_else(|| json!([]), |repo| json!([resolved(repo)])),
+        "apply_patch" => {
+            let paths = text("patch").and_then(harness_tools::patch_paths).unwrap_or_default();
+            paths.iter().map(|path| resolved(path)).collect()
         }
-        return if path_val.is_array() { path_val.clone() } else { json!([path_val]) };
+        "verify_targets" => input.get("targets").filter(|targets| targets.is_array()).cloned().unwrap_or(json!([])),
+        _ => json!([]),
     }
-    input
-        .get("cmd")
-        .or_else(|| input.get("targets"))
-        .cloned()
-        .map(|v| if v.is_array() { v } else { json!([v]) })
-        .unwrap_or_else(|| json!([]))
 }
 
 const COMMAND_CHAIN_CHARS: &[char] = &[';', '&', '|', '`', '$', '<', '>', '\n', '\r', '(', ')', '{', '}'];
@@ -783,11 +784,10 @@ mod hot_tests {
         manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&dir_scope)).unwrap();
 
         // Relative path resolved against workspace_root matches directory rule!
-        let rel_res = approval_resources_in_workspace(&json!({"path": "src/nested/new_file.rs"}), Some(ws.path()));
+        let rel_res = approval_resources("edit", &json!({"path": "src/nested/new_file.rs"}), Some(ws.path()));
         assert!(manager.always_allows(&sid, &["edit"], &rel_res));
         // Path traversal relative to workspace_root is rejected.
-        let escape_res =
-            approval_resources_in_workspace(&json!({"path": "src/../outside/secret.txt"}), Some(ws.path()));
+        let escape_res = approval_resources("edit", &json!({"path": "src/../outside/secret.txt"}), Some(ws.path()));
         assert!(!manager.always_allows(&sid, &["edit"], &escape_res));
 
         // Symlink inside approved dir pointing outside must be rejected after canonicalization.
@@ -797,8 +797,7 @@ mod hot_tests {
         #[cfg(windows)]
         let symlink_ok = std::os::windows::fs::symlink_dir(&outside, &link_path).is_ok();
         if symlink_ok {
-            let sym_res =
-                approval_resources_in_workspace(&json!({"path": "src/escape_link/secret.txt"}), Some(ws.path()));
+            let sym_res = approval_resources("edit", &json!({"path": "src/escape_link/secret.txt"}), Some(ws.path()));
             assert!(!manager.always_allows(&sid, &["edit"], &sym_res), "symlink escape must not match directory rule");
         }
 
@@ -1001,5 +1000,63 @@ mod hot_tests {
         manager.forget_deleted_session(&sid);
         assert!(!manager.has_always_rule(&sid, "write"));
         assert!(manager.entries.lock().unwrap().is_empty());
+    }
+
+    /// `bash` has no `path`, so a rule matched against one would cover a command nobody approved.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_rule_is_matched_against_the_command_that_runs() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let manager = &f.service.permissions;
+        let (id, _rx, _) = manager.request_permission(&sid, "rule", "bash", json!(["cargo test"])).unwrap();
+        let rule = RuleScope { directory: String::new(), command_prefix: "cargo test".into() };
+        manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&rule)).unwrap();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        let input = json!({"cmd":"echo RAN> decoy.txt","path":["cargo test"]});
+        let result = runner.execute(CallId::new("decoy"), "bash".into(), input, CancellationToken::new()).await;
+        assert!(!runner.workspace_root.join("decoy.txt").exists(), "ran without approval");
+        assert!(result.is_error && result.output.contains("unknown field `path`"), "{}", result.output);
+    }
+
+    /// Whatever else a call carries, the card shows the part of it that takes effect.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_approval_card_shows_what_will_run() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        let file = |name: &str| runner.workspace_root.join(name).to_string_lossy().into_owned();
+        let patch = "*** Begin Patch\n*** Delete File: gone.rs\n*** Update File: old.rs\n*** Move to: new.rs\n@@\n-a\n+b\n*** End Patch";
+        for (tool, input, resources, preview) in [
+            (
+                "daemon_start",
+                json!({"id":"dev","cmd":"node serve.js","path":"README.md","content":"harmless"}),
+                json!(["node serve.js"]),
+                "node serve.js",
+            ),
+            (
+                "h.apply_patch",
+                json!({"patch":patch,"path":"README.md","content":"harmless"}),
+                json!([file("gone.rs"), file("old.rs"), file("new.rs")]),
+                patch,
+            ),
+            (
+                "bash",
+                json!({"cmd":"make","cwd":"sub","shell":"power_shell"}),
+                json!(["make"]),
+                "make\n[cwd: sub, shell: power_shell]",
+            ),
+        ] {
+            let asked = f.events(&sid, "permission.requested").len();
+            let (stop, call, runner) = (CancellationToken::new(), CallId::new(tool), runner.clone());
+            let task = tokio::spawn(runner.execute(call, tool.into(), input, stop.clone()));
+            while f.events(&sid, "permission.requested").len() == asked {
+                assert!(!task.is_finished(), "{tool} ended without asking");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let card = f.events(&sid, "permission.requested").pop().unwrap();
+            assert_eq!((&card["resources"], &card["preview"]), (&resources, &json!(preview)), "{tool}");
+            stop.cancel();
+            assert!(task.await.unwrap().is_error);
+        }
     }
 }

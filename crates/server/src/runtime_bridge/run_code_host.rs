@@ -557,10 +557,11 @@ impl SessionRunCodeHost {
             }
             return browser::call_sync(self, args, cancel, keeper);
         }
-        if matches!(tool, "bash" | "h.bash")
-            && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some())
-        {
-            return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
+        if matches!(tool, "bash" | "h.bash") {
+            if args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some() {
+                return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
+            }
+            harness_tools::BashCall::parse(&args)?;
         }
         if !is_supported_gateway_tool(tool) {
             return Err(ToolsError::CapabilityUnsupported(format!(
@@ -604,7 +605,7 @@ impl SessionRunCodeHost {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
             let ws_root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
-            let resources = permissions::approval_resources_in_workspace(&args, Some(&ws_root));
+            let resources = permissions::approval_resources(tool, &args, Some(&ws_root));
             let always =
                 !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
             let policy = if detached {
