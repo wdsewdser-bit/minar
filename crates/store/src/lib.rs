@@ -23,6 +23,7 @@ pub mod session_cleanup;
 mod sessions;
 pub mod team;
 mod tx_blobs;
+mod update_copy;
 pub mod writer;
 
 use harness_types::RpcErrorCode;

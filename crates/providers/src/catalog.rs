@@ -345,12 +345,16 @@ pub fn discovered_claude_models(raw: &Value) -> Vec<String> {
     }
     models
 }
-async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<String>, Value), String> {
-    let script = crate::claude_bridge::default_claude_bridge_script()
-        .unwrap_or_else(|| "bridge/claude/main.mjs".into())
-        .with_file_name("models.mjs");
-    let mut command = harness_process::command("node");
+/// The script of the Claude bridge that answers questions about models and login.
+fn claude_models_command(channel: crate::ClaudeChannel) -> Result<std::process::Command, String> {
+    let script =
+        harness_process::resource("bridge/claude/models.mjs").ok_or("安装目录里没有 bridge/claude/models.mjs")?;
+    let mut command = harness_process::command(harness_process::node_bin());
     command.arg(script).env("HARNESS_CLAUDE_CHANNEL", channel.as_str());
+    Ok(command)
+}
+async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<String>, Value), String> {
+    let mut command = claude_models_command(channel)?;
     // Subscription discovery must not inherit the caller's unrelated native API overrides.
     for key in [
         "ANTHROPIC_AUTH_TOKEN",
@@ -564,13 +568,14 @@ pub async fn inspect_with_key(
         return result;
     }
     if p.kind.starts_with("claude") && channel == crate::ClaudeChannel::InteractiveCli {
-        let script = crate::claude_bridge::default_claude_bridge_script()
-            .unwrap_or_else(|| "bridge/claude/main.mjs".into())
-            .with_file_name("models.mjs");
-        let mut command = harness_process::command("node");
-        command.arg(script).arg("--interactive-status").env("HARNESS_CLAUDE_CHANNEL", channel.as_str());
-        let status = probe_cli(command, Duration::from_secs(12))
-            .await
+        let answer = match claude_models_command(channel) {
+            Ok(mut command) => {
+                command.arg("--interactive-status");
+                probe_cli(command, Duration::from_secs(12)).await
+            }
+            Err(reason) => Err(reason),
+        };
+        let status = answer
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())

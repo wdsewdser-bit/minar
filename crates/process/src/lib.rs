@@ -2,8 +2,16 @@
 
 pub mod browser;
 mod home;
+mod identity;
 pub mod keeper;
+mod node;
+mod private;
+mod resource;
 pub use home::{harness_home, harness_home_in, user_home, user_home_in};
+pub use identity::process_start;
+pub use node::node_bin;
+pub use private::{restrict_to_user, Access};
+pub use resource::resource;
 use std::{borrow::Cow, ffi::OsStr, path::Path, process::Command};
 
 #[cfg(windows)]

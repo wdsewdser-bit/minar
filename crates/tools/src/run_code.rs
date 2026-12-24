@@ -47,12 +47,8 @@ pub struct RunCodeConfig {
 
 impl Default for RunCodeConfig {
     fn default() -> Self {
-        let node_binary = std::env::var_os("HARNESS_NODE_BIN")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("node"));
         Self {
-            node_binary,
+            node_binary: harness_process::node_bin(),
             runner_script: None,
             default_timeout: Duration::from_secs(30),
             startup_timeout: Duration::from_secs(60),
@@ -915,27 +911,6 @@ pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsEr
         return Err(ToolsError::NotFound { path: p.display().to_string() });
     }
 
-    let rel = Path::new("runners").join("run-code").join("runner.mjs");
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(5) {
-            let candidate = ancestor.join(&rel);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().take(6) {
-            let candidate = ancestor.join(&rel);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    let manifest_fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(&rel);
-    if manifest_fallback.is_file() {
-        return Ok(manifest_fallback);
-    }
-
-    Err(ToolsError::NotFound { path: rel.display().to_string() })
+    const RUNNER: &str = "runners/run-code/runner.mjs";
+    harness_process::resource(RUNNER).ok_or_else(|| ToolsError::NotFound { path: RUNNER.to_owned() })
 }

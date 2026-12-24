@@ -234,16 +234,7 @@ impl ClaudeSelfCheckReport {
 
 /// 解析 Node 可执行文件路径 / Resolve Node.js binary path.
 pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
-    if let Some(p) = configured {
-        return p.to_path_buf();
-    }
-    if let Ok(env_bin) = std::env::var("HARNESS_NODE_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    PathBuf::from("node")
+    configured.map(Path::to_path_buf).unwrap_or_else(harness_process::node_bin)
 }
 
 pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str = "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
@@ -258,19 +249,9 @@ pub fn check_bridge_dependencies(bridge_script: Option<&Path>) -> Option<String>
     None
 }
 
-/// 定位 `bridge/claude/main.mjs` / Locate `bridge/claude/main.mjs`.
+/// The entry point of the Claude bridge in this installation.
 pub fn default_claude_bridge_script() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("bridge/claude/main.mjs"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/main.mjs"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            let resolved = std::fs::canonicalize(&c).unwrap_or(c);
-            return Some(harness_process::path_for_node(&resolved).into_owned());
-        }
-    }
-    None
+    harness_process::resource("bridge/claude/main.mjs")
 }
 
 /// 解析 Claude 配置目录（默认 `~/.claude`）/ Resolve Claude config directory.

@@ -417,7 +417,7 @@ impl DeliverConfig {
             log_dir: auto.join("deliver-logs"),
             secrets,
             timeout: TOTAL_TIMEOUT,
-            node: "node".to_owned(),
+            node: harness_process::node_bin().to_string_lossy().into_owned(),
         }
     }
 }

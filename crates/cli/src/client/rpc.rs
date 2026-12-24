@@ -1,5 +1,5 @@
 //! Native RPC transport: same handshake and command envelope as the web client.
-use super::{Error, ErrorKind, Result};
+use super::{auth, endpoint::RunEndpoint, live_blocks::LiveBlocks, string, Error, ErrorKind, Result};
 use futures_util::{SinkExt, StreamExt};
 use harness_server::replay::Cursor;
 use harness_types::events::LIVE_BLOCK_DELTA_V1;
@@ -95,11 +95,11 @@ impl Drop for Rpc {
     }
 }
 impl Rpc {
-    pub(super) fn endpoint(&self) -> super::RunEndpoint<'_> {
-        super::RunEndpoint { url: &self.url, token: &self.token }
+    pub(super) fn endpoint(&self) -> RunEndpoint<'_> {
+        RunEndpoint { url: &self.url, token: &self.token }
     }
     pub async fn connect(url: &str, token: &str) -> Result<Self> {
-        let ws = format!("{}/rpc", super::auth::transport_url(url).replacen("http", "ws", 1));
+        let ws = format!("{}/rpc", auth::transport_url(url).replacen("http", "ws", 1));
         let mut request = ws.into_client_request().map_err(|_| Error::client("Invalid WebSocket URL"))?;
         request.headers_mut().insert(
             "Authorization",
@@ -155,7 +155,7 @@ impl Rpc {
         let mut rpc =
             Self { url: url.to_owned(), token: token.to_owned(), client, events, reader, log_epoch: String::new() };
         let initialized = rpc.call("initialize", json!({"client":{"name":"CLI","version":env!("CARGO_PKG_VERSION")},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":["ephemeral_blocks_v1",LIVE_BLOCK_DELTA_V1],"client_instance_id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?})).await?;
-        rpc.log_epoch = super::string(&initialized, "log_epoch");
+        rpc.log_epoch = string(&initialized, "log_epoch");
         Ok(rpc)
     }
     pub fn client(&self) -> RpcClient {
@@ -179,9 +179,9 @@ impl Rpc {
         )
         .await
     }
-    pub(super) async fn subscribe(&mut self, session: &str) -> Result<(Cursor, super::LiveBlocks)> {
+    pub(super) async fn subscribe(&mut self, session: &str) -> Result<(Cursor, LiveBlocks)> {
         self.start_subscription(session, None).await?;
-        let mut live_blocks = super::LiveBlocks::default();
+        let mut live_blocks = LiveBlocks::default();
         // Drain the baseline before submitting input. Historical turns must not end a new run.
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), self.events.recv())
