@@ -179,12 +179,8 @@ fn parent_report(store: &Store, parent: &str, text: &str) -> (String, Option<Str
                 &blob.blake3,
                 harness_store::EvidenceHandleMeta {
                     captured_bytes: text.len(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    stdout_lossy: false,
-                    stderr_lossy: false,
-                    streams_merged_not_interleaved: false,
                     source_tool: harness_store::SUBAGENT_REPORT_SOURCE.to_owned(),
+                    ..Default::default()
                 },
             )
         })

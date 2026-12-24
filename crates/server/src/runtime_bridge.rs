@@ -427,11 +427,6 @@ struct SessionRunCodeHost {
     pub(super) h_summary: run_code_host::HSummaryTracker,
 }
 
-struct RpcCancelHookGuard {
-    cancel: Option<CancelToken>,
-    hook_id: Option<u64>,
-}
-
 struct ActiveSessionState {
     handle: SessionActorHandle,
     workspace_id: String,
