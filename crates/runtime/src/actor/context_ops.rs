@@ -69,15 +69,10 @@ where
                 file_change_cut,
                 migration,
             )?;
-            turn.events.extend(out.persisted_events.into_iter().map(|(_, ev)| ev));
+            turn.add_stored_events(out.persisted_events);
             turn.forget_window_samples();
             self.last_file_change_cut = out.sealed_checkpoint.file_change_cut;
-            apply_checkpoint_sealed(
-                &mut self.checkpoints,
-                &mut self.active_checkpoint,
-                &mut self.tx_start_checkpoint,
-                out.sealed_checkpoint,
-            );
+            self.adopt_checkpoint(out.sealed_checkpoint);
             if std::mem::take(&mut self.safety_switch_pending) {
                 self.safety_window_switched = true;
             }
@@ -246,12 +241,7 @@ where
                 self.next_msg_seq = self.next_msg_seq.max(last_seq + 1);
             }
             if let Some(new_cp) = outcome.new_checkpoint.clone() {
-                apply_checkpoint_sealed(
-                    &mut self.checkpoints,
-                    &mut self.active_checkpoint,
-                    &mut self.tx_start_checkpoint,
-                    new_cp,
-                );
+                self.adopt_checkpoint(new_cp);
             }
             if let (Some(engine), Some(ts)) = (self.tower_engine.as_mut(), outcome.tower_state.clone()) {
                 engine.replace_state(ts);
@@ -381,12 +371,7 @@ where
                 )?;
                 persisted_events.extend(s_out.persisted_events);
                 if let Some(entry) = s_out.sealed_checkpoint {
-                    apply_checkpoint_sealed(
-                        &mut self.checkpoints,
-                        &mut self.active_checkpoint,
-                        &mut self.tx_start_checkpoint,
-                        entry,
-                    );
+                    self.adopt_checkpoint(entry);
                 }
                 let out = s_out.outcome;
 
@@ -415,12 +400,7 @@ where
                     self.last_file_change_cut,
                 )?;
                 persisted_events.extend(out.persisted_events);
-                apply_checkpoint_sealed(
-                    &mut self.checkpoints,
-                    &mut self.active_checkpoint,
-                    &mut self.tx_start_checkpoint,
-                    out.sealed_checkpoint,
-                );
+                self.adopt_checkpoint(out.sealed_checkpoint);
                 let handoff = out.handoff;
                 self.invalidate_cache("context_changed");
                 self.adopt_window(handoff.retained_messages.clone(), 0);

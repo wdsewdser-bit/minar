@@ -90,13 +90,7 @@ where
         let injection_allowed = self.may_take_waiting_input(turn, &active);
         turn.route_to(&active);
         turn.step_ran_with_once = self.tier_router.active_override_duration() == Some(OverrideDuration::Once);
-        let window = self.backend.context_window_for(&active.provider_id, &active.model_id);
-        let native_bytes = self.backend.session_data_bytes(&self.session_id);
-        let serialized_bytes =
-            if window.is_some() { estimate_serialized_window_bytes(&self.window_messages) } else { 0 };
-        if let Some(engine) = self.tower_engine.as_mut() {
-            engine.update_routed_context(window, native_bytes.max(serialized_bytes));
-        }
+        let window = self.update_routed_window(&active);
         let step_num = turn.steps_executed + 1;
         let caps = self.backend.capabilities_for(&active.provider_id);
 

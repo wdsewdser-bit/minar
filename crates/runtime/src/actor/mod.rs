@@ -51,7 +51,7 @@ use self::stream_runner::{
 };
 use self::tool_batch::{prune_read_reports, ToolBatch};
 use self::tool_runner::ReportedStop;
-use self::turn_finish::compute_exploration_tokens;
+use self::turn_seal::compute_exploration_tokens;
 use self::turn_state::{
     parse_tool_loop_diagnosis, render_deferred_job, reply_closed_to_command, AbortOnDrop, ActiveProgress, ActiveTurn,
     CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase, QueuedTurn, SessionActor,
@@ -90,6 +90,7 @@ mod effort;
 mod error;
 mod finish_reason;
 mod hot;
+mod idle_squash;
 mod keepalive;
 mod notes;
 mod queue;
@@ -107,6 +108,7 @@ mod tool_batch;
 mod tool_images;
 mod tool_runner;
 mod turn_finish;
+mod turn_seal;
 mod turn_start;
 mod window;
 mod window_size;
