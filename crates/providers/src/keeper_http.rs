@@ -1071,7 +1071,7 @@ fn open_and_attach(
                 let _ = client.cancel(previous).await;
             }
             let rx = client.attach(opened.id.clone(), 0).await?;
-            Ok((opened, rx))
+            Ok::<_, ProviderError>((opened, rx))
         };
         let _ = answer.send(result.await);
     });

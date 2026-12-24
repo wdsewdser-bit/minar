@@ -474,6 +474,10 @@ fn helpers_slug_model_and_thinking_mapping_are_consistent() {
     assert_eq!(thinking_level_to_bridge_params("fable", ThinkingLevel::Max), (Some("max"), Some(16384)));
     assert_eq!(thinking_level_to_bridge_params("claude-opus-4-6", ThinkingLevel::XHigh), (Some("max"), Some(16384)));
     assert_eq!(thinking_level_to_bridge_params("haiku", ThinkingLevel::Max), (Some("high"), Some(8192)));
+    assert_eq!(thinking_level_to_bridge_params("haiku", ThinkingLevel::Off), (None, Some(0)));
+    assert_eq!(thinking_level_to_bridge_params("opus", ThinkingLevel::Off), (Some("low"), Some(1024)));
+    assert_eq!(thinking_level_to_bridge_params("opus", ThinkingLevel::Persistent), (Some("max"), Some(16384)));
+    assert_eq!(thinking_level_to_bridge_params("some-haiku", ThinkingLevel::Max), (Some("high"), Some(8192)));
 
     let tmp = TempDir::new("slug");
     let slug = compute_claude_project_slug(&tmp.path);
@@ -973,6 +977,12 @@ fn parser_ignores_junk_and_eof_without_result_is_explicit() {
     assert!(evs.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
     assert!(done.has_finished());
     assert!(done.finish_on_eof(None).is_empty());
+}
+
+/// Claude Code names the transcript folder in JavaScript, where an emoji counts as two characters.
+#[test]
+fn a_project_folder_name_counts_characters_like_node() {
+    assert_eq!(compute_claude_project_slug(Path::new("/w/项目 🚀/a")), "-w-------a");
 }
 
 #[test]

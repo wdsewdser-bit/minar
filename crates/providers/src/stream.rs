@@ -388,6 +388,27 @@ pub struct HttpStatusFailure {
     pub body: String,
 }
 
+/// Whether an upstream says that the conversation no longer fits into the context window of the model. Some name the
+/// output cap in the same sentence, so ask this before `is_max_tokens_rejection`.
+fn is_context_overflow(text: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "context_length_exceeded",
+        "context limit",
+        "context length",
+        "context window",
+        "prompt is too long",
+        "input token count",
+    ];
+    let lower = text.to_ascii_lowercase();
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+fn context_overflow(upstream: &str) -> ProviderError {
+    ProviderError::Protocol {
+        message: format!("对话内容超出了模型的上下文窗口。请换到新的上下文窗口或新建会话后再试。上游返回：{upstream}"),
+    }
+}
+
 /// 判断 4xx 响应体是否在抱怨 max_tokens 过大 / Whether a 4xx body complains that the requested max_tokens is too large.
 pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
@@ -480,6 +501,9 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             true,
             failure.retry_after_ms,
         ),
+        400 | 413 | 422 if is_context_overflow(&failure.body) => {
+            (context_overflow(&format!("HTTP {}: {summary}", failure.status)), false, None)
+        }
         400 | 413 | 422 if is_max_tokens_rejection(&failure.body) => (
             ProviderError::Protocol {
                 message: format!(
@@ -497,6 +521,27 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             false,
             None,
         ),
+    }
+}
+
+#[test]
+fn a_full_context_is_not_blamed_on_the_output_cap() {
+    for upstream in [
+        "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length or `max_tokens` and try again",
+        "prompt is too long: 208310 tokens > 200000 maximum",
+        "This model's maximum context length is 128000 tokens. However, you requested 140000 tokens (120000 in the messages, 20000 in the completion).",
+        "Your input exceeds the context window of this model. Please adjust your input and try again.",
+        "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+    ] {
+        let body = serde_json::json!({"error": {"message": upstream}}).to_string();
+        let (rejected, retryable, _) =
+            classify_http_failure(HttpStatusFailure { status: 400, retry_after_ms: None, body });
+        assert!(!retryable);
+        for error in [rejected, classify_inband_error(&Value::Null, upstream.into())] {
+            let ProviderError::Protocol { message } = error else { panic!("{error:?}") };
+            assert!(message.contains("上下文窗口") && !message.contains("输出上限"), "{message}");
+            assert!(message.contains(&upstream[..40]), "{message}");
+        }
     }
 }
 
@@ -608,6 +653,8 @@ pub(crate) fn classify_inband_error(error: &Value, message: String) -> ProviderE
         "529",
     ]) {
         ProviderError::Transport { message, retryable: true }
+    } else if named(&["context_length_exceeded"]) || is_context_overflow(&message) {
+        context_overflow(&message)
     } else {
         ProviderError::Protocol { message }
     }

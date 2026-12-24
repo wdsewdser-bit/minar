@@ -26,6 +26,20 @@ async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
         .unwrap();
 }
 
+/// The receipt of a notice, once a turn has taken it. `rounds` does not count a delivery to a busy session.
+async fn delivered(f: &Fixture, id: &str) -> JobNotificationRecord {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match f.service.store.get_job_notification(id).unwrap() {
+                Some(notice) if notice.delivered_at.is_some() => return notice,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{id} was not delivered"))
+}
+
 /// Wait until the notice is queued behind the running turn, whose request is out by then.
 async fn queued_behind_the_run(f: &Fixture, sid: &str, handle: &SessionActorHandle) {
     tokio::time::timeout(Duration::from_secs(30), async {

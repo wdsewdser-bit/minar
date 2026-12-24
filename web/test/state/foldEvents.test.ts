@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { turnParts } from "../../src/features/timeline/projection.ts";
+import { turnParts } from "../../src/features/timeline/turnParts.ts";
 import { createFoldCache, foldEvents } from "../../src/state/foldEvents.ts";
 import type { DurableEvent } from "../../src/types.ts";
 

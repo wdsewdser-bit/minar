@@ -4,8 +4,8 @@ use crate::{clock_util, ResolvedModelTarget, TierRouter};
 use harness_tools::files::{read_file, resolve_workspace_path, ReadOptions};
 use harness_types::{
     events::{PrefetchAction, PrefetchSliceRef},
-    BlobRef, HarnessFeatures, InputId, ModelSelector, OverrideDuration, PersistentEvent, PrefetchedSlice,
-    RequestCapabilities, ThinkingLevel, Tier, TokenUsage,
+    HarnessFeatures, InputId, ModelSelector, OverrideDuration, PersistentEvent, PrefetchedSlice, RequestCapabilities,
+    ThinkingLevel, Tier, TokenUsage,
 };
 use harness_types::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
@@ -40,9 +40,6 @@ pub struct PrefetchInput {
     pub recent_text_turns: Vec<String>,
     pub recent_tool_outputs: Vec<String>,
     pub user_text: String,
-    /// Not read: no caller has images here. Both fields go when crates/server stops filling them.
-    pub screenshots: Vec<BlobRef>,
-    pub main_supports_vision: bool,
 }
 #[derive(Clone, Debug)]
 pub struct PrefetchPrompt {

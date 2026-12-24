@@ -4,7 +4,7 @@ import { getSessionTimelineProjection } from "../../src/features/timeline/projec
 import type { DurableEvent } from "../../src/types.ts";
 
 const callEvents = (events: DurableEvent[], owner: string) =>
-  (getSessionTimelineProjection(events).byOwner.get(owner) ?? []).filter((e) => e.data.call_id);
+  (getSessionTimelineProjection(events).byAnchor.get(owner) ?? []).filter((e) => e.data.call_id);
 
 test("prefetch before run.started belongs below second user message on live and replay", () => {
   const e = (seq: number, type: string, data: Record<string, unknown>) =>

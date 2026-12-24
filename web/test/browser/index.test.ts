@@ -10,5 +10,6 @@ import "./number-field.ts";
 import "./open-session.ts";
 import "./popovers.ts";
 import "./revert.ts";
+import "./sessions.ts";
 import "./settings.ts";
 import "./thinking-scroll.ts";

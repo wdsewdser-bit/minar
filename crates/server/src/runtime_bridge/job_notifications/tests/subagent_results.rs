@@ -109,13 +109,7 @@ async fn subagent_completions_keep_waking_without_user_input_after_twenty_turns(
         enqueue_subagent_result(&f, &sid, &child, &child, &result, false, n);
         jobs.wake_notifications();
         // Settle each result before enqueueing the next so all 21 wakes are separate.
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("completion {n} did not wake the session"));
+        delivered(&f, &id).await;
     }
     let inputs = f.events(&sid, "input.enqueued");
     assert_eq!(inputs.len(), 21);

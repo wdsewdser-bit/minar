@@ -93,8 +93,6 @@ fn input(dir: &TempDir) -> PrefetchInput {
         recent_text_turns: vec!["old".into(), "previous".into(), "latest".into()],
         recent_tool_outputs: vec![],
         user_text: "fix source".into(),
-        screenshots: vec![],
-        main_supports_vision: true,
     }
 }
 fn coord(path: &str, start_line: u32, end_line: u32) -> SliceCoordinate {

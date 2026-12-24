@@ -1,6 +1,7 @@
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { DurableEvent, LiveBlock } from "../../types.ts";
-import { handoffDetail, type SessionTimelineProjection } from "./projection.ts";
+import type { SessionTimelineProjection } from "./projection.ts";
+import { handoffDetail, isWindowSwitch } from "./windowSwitch.ts";
 
 /**
  * 工具所在的回合是否已经结束。回合被打断（比如服务重启）时工具收不到结束事件，
@@ -49,15 +50,6 @@ export const ofKind = <K extends FlowSegment["kind"]>(segment: FlowSegment, kind
 /** A controlled quota wrap ends the model turn, not its background work. */
 export const isQuotaWrapFinish = (e: DurableEvent) =>
   e.type === "run.finished" && e.data.reason === "quota_paused" && e.data.status === "cancelled";
-
-export const isWindowSwitch = (e: DurableEvent) =>
-  e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
-
-export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {
-  return handoffDetail(
-    events.find((e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id),
-  );
-}
 
 /** 正文里的 <note> 是账本记录，不展示；代码里的原样保留 / Inline notes are ledger records; keep ones quoted in code. */
 export const stripNotes = (text: string) =>

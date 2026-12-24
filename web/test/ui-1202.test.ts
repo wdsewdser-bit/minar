@@ -376,7 +376,7 @@ test("mid-run inputs only split display, preserving tool lifecycles and adjacent
     ev("message.part", { message_id: "m", kind: "reasoning", text: "继续分析" }, "r1"),
   ];
   const layout = getSessionTimelineProjection([...events].reverse());
-  assert.deepEqual([...layout.byOwner.keys()], ["u1"]);
+  assert.deepEqual([...layout.partTurns], ["u1"], "the whole run still belongs to its first input");
   assert.deepEqual(layout.byAnchor.get("u1"), [events[2], events[3], events[5], events[6]]);
   assert.deepEqual(layout.byAnchor.get("u2"), events.slice(7));
   assert.deepEqual(turnFlow(layout.byAnchor.get("u1")!).at(-1), {
@@ -584,7 +584,7 @@ test("a tool handed to the background by a steer shows as running in the backgro
   // 结果在下一回合进行中才到：仍记在原来那次调用上，下一回合结束后也不会变回“已中断”。
   // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted once that run ends.
   const toolStates = (owner: string, list: DurableEvent[]) =>
-    (getSessionTimelineProjection(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+    (getSessionTimelineProjection(list).byAnchor.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", done), 2);
   assert.equal(toolStates("u2", done), 0);
   assert.equal(getSessionTimelineProjection(done).callRuns.get("long"), "r1");
@@ -609,7 +609,7 @@ test("an older handoff whose job event has no call id still gets its result on t
     ev("run.finished", { status: "succeeded" }, "r2"),
   ];
   const toolStates = (owner: string, list: DurableEvent[]) =>
-    (getSessionTimelineProjection(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+    (getSessionTimelineProjection(list).byAnchor.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", events), 2);
   assert.equal(toolStates("u2", events), 0);
   assert.doesNotMatch(renderSession(events, null), /已中断/);

@@ -570,6 +570,15 @@ impl DecisionBackend {
         *self.states.lock().expect("key states") = states;
         *self.state_sink.lock().expect("state sink") = Some(sink);
     }
+    /// The database is written without the state lock, which every request and the settings page need. The copy is made
+    /// under the sink lock, so a slow save cannot put an older state over a newer one.
+    fn remember_key_state(&self, fingerprint: String, state: KeyState) -> Result<(), String> {
+        self.states.lock().expect("key states").insert(fingerprint, state);
+        let sink = self.state_sink.lock().expect("state sink");
+        let Some(save) = sink.as_ref() else { return Ok(()) };
+        let states = self.states.lock().expect("key states").clone();
+        save(&states)
+    }
     pub fn set_audit_sink(&self, sink: AuditSink) {
         *self.sink.lock().expect("decision audit") = Some(sink);
     }
@@ -802,35 +811,22 @@ impl DecisionBackend {
                 let mut delay_ms = 60000;
                 quota_fields(&details, &mut daily, &mut delay_ms);
                 let now = now_ms();
-                let mut states = self.states.lock().expect("key states");
-                states.insert(
-                    fingerprint,
-                    if daily {
-                        KeyState { exhausted_until_ms: next_pacific_midnight_ms(now), cooldown_until_ms: 0 }
-                    } else {
-                        KeyState { exhausted_until_ms: 0, cooldown_until_ms: now.saturating_add(delay_ms.max(1)) }
-                    },
-                );
-                if let Some(sink) = self.state_sink.lock().expect("state sink").as_ref() {
-                    if sink(&states).is_err() {
-                        return self.unavailable("决策 key 状态保存失败，已回退");
-                    }
+                let state = if daily {
+                    KeyState { exhausted_until_ms: next_pacific_midnight_ms(now), cooldown_until_ms: 0 }
+                } else {
+                    KeyState { exhausted_until_ms: 0, cooldown_until_ms: now.saturating_add(delay_ms.max(1)) }
+                };
+                if self.remember_key_state(fingerprint, state).is_err() {
+                    return self.unavailable("决策 key 状态保存失败，已回退");
                 }
                 // No sleeping and no extra decision questions: retry the identical batch with the next key.
                 continue;
             }
             if matches!(code, 401 | 403) {
                 last_auth_code = Some(code);
-                let now = now_ms();
-                let mut states = self.states.lock().expect("key states");
-                states.insert(
-                    fingerprint,
-                    KeyState { exhausted_until_ms: 0, cooldown_until_ms: now.saturating_add(600_000) },
-                );
-                if let Some(sink) = self.state_sink.lock().expect("state sink").as_ref() {
-                    if sink(&states).is_err() {
-                        return self.unavailable("决策 key 状态保存失败，已回退");
-                    }
+                let state = KeyState { exhausted_until_ms: 0, cooldown_until_ms: now_ms().saturating_add(600_000) };
+                if self.remember_key_state(fingerprint, state).is_err() {
+                    return self.unavailable("决策 key 状态保存失败，已回退");
                 }
                 // Rotate to the next configured key instead of aborting on the first invalid key.
                 continue;
@@ -1298,6 +1294,22 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1, "a disabled backend must never issue a request");
         task.abort();
+    }
+
+    #[test]
+    fn a_key_state_is_saved_without_blocking_its_readers() {
+        let backend = Arc::new(DecisionBackend::default());
+        let saves = Arc::new(Mutex::new(Vec::new()));
+        let (reader, log) = (Arc::downgrade(&backend), Arc::clone(&saves));
+        let save = move |states: &KeyStates| {
+            log.lock().unwrap().push((states.len(), reader.upgrade().unwrap().states.try_lock().is_ok()));
+            Ok(())
+        };
+        backend.set_key_state_store(KeyStates::new(), Arc::new(save));
+        for key in ["a", "b"] {
+            backend.remember_key_state(key.into(), KeyState::default()).unwrap();
+        }
+        assert_eq!(*saves.lock().unwrap(), [(1, true), (2, true)]);
     }
 
     #[tokio::test]

@@ -75,8 +75,6 @@ async fn run(coords: Vec<SliceCoordinate>) -> PrefetchOutcome {
                 recent_text_turns: vec![],
                 recent_tool_outputs: vec![],
                 user_text: "检查 scheduler.rs".into(),
-                screenshots: vec![],
-                main_supports_vision: true,
             },
         )
         .await
@@ -147,8 +145,6 @@ async fn local_note_is_numbered_disk_only_without_child_metadata() {
         recent_text_turns: vec![],
         recent_tool_outputs: vec![],
         user_text: "scheduler.rs:480".into(),
-        screenshots: vec![],
-        main_supports_vision: true,
     };
     let out = SmartSlicePrefetcher::new(Arc::new(LocalModel), Arc::new(Events::default()))
         .run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router(), input)

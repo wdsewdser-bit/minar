@@ -93,26 +93,25 @@ test("parts and tools interleave by seq; adjacent parts coalesce; one slot per c
   assert.equal((flow[0] as { text: string }).text, "先看");
 });
 
-test("turn ownership follows run.started input ids, and a reused call id stays in its own run", () => {
+test("a run belongs to the input it started with, and a call id used again stays in its own run", () => {
   const events = [
     ev(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
     ev(2, "run.started", { input_ids: ["i1"] }, "r1"),
-    ev(3, "input.enqueued", { message_id: "u2", input_id: "i2" }),
-    ev(4, "tool.state", { call_id: "call_read_1", state: "running" }, "r1"),
-    ev(5, "message.part", { message_id: "m1", kind: "text", text: "a" }, "r1"),
-    ev(6, "run.started", { input_ids: ["i2"] }, "r2"),
-    ev(7, "tool.state", { call_id: "call_read_1", state: "running" }, "r2"),
-    ev(8, "prefetch.completed", { input_id: "i2", action: "pass" }),
+    ev(3, "tool.state", { call_id: "call_read_1", state: "running" }, "r1"),
+    ev(4, "message.part", { message_id: "m1", kind: "text", text: "a" }, "r1"),
+    ev(5, "input.enqueued", { message_id: "u2", input_id: "i2" }),
+    ev(6, "input.enqueued", { message_id: "u3", input_id: "i3" }),
+    ev(7, "run.started", { input_ids: ["i2"] }, "r2"),
+    ev(8, "tool.state", { call_id: "call_read_1", state: "running" }, "r2"),
+    ev(9, "prefetch.completed", { input_id: "i2", action: "pass" }),
   ];
-  const turns = getSessionTimelineProjection(events).byOwner;
-  assert.deepEqual(
-    turns.get("u1")!.map((e) => e.seq),
-    ["4", "5"],
-  );
-  assert.deepEqual(
-    turns.get("u2")!.map((e) => e.seq),
-    ["7", "8"],
-  );
+  const { byAnchor, runOwners } = getSessionTimelineProjection(events);
+  const shown = [...byAnchor].map(([message, list]) => [message, list.map((e) => e.seq)]);
+  assert.deepEqual(Object.fromEntries(runOwners), { r1: "u1", r2: "u2" });
+  assert.deepEqual(shown, [
+    ["u1", ["3", "4"]],
+    ["u2", ["8", "9"]],
+  ]);
 });
 
 test("prefetch phases and the authoritative outcome merge into one card without raw reason codes", () => {

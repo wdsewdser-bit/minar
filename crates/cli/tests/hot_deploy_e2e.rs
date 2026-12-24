@@ -38,7 +38,8 @@ fn copy_tree(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let dest = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
+        // Not entry.file_type(): in a git worktree node_modules may be a link to the one of another checkout.
+        if entry.path().is_dir() {
             copy_tree(&entry.path(), &dest);
         } else if fs::hard_link(entry.path(), &dest).is_err() {
             fs::copy(entry.path(), dest).unwrap();
@@ -46,7 +47,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-fn stage(root: &Path, repo: &Path, label: &str, link_only: bool) -> PathBuf {
+fn stage(root: &Path, repo: &Path, label: &str) -> PathBuf {
     let release = root.join(label);
     fs::create_dir_all(release.join("web/dist")).unwrap();
     fs::write(release.join("web/dist/index.html"), "synthetic").unwrap();
@@ -56,13 +57,7 @@ fn stage(root: &Path, repo: &Path, label: &str, link_only: bool) -> PathBuf {
     )
     .unwrap();
     let exe = release.join(if cfg!(windows) { "harness.exe" } else { "harness" });
-    match fs::hard_link(HARNESS, &exe) {
-        Ok(()) => (),
-        Err(error) if link_only => panic!("expected a same-volume harness link: {error}"),
-        Err(_) => {
-            fs::copy(HARNESS, &exe).unwrap();
-        }
-    }
+    fs::hard_link(HARNESS, &exe).unwrap();
     copy_tree(&repo.join("bridge"), &release.join("bridge"));
     copy_tree(&repo.join("runners/run-code"), &release.join("runners/run-code"));
     release
@@ -251,6 +246,13 @@ async fn hot_deploy_adopts_a_claude_child_stalled_inside_one_model_message() {
     run_hot_deploy(FixtureMode::ThinkingChild).await;
 }
 
+// Subagents that always have a command running: the switch has to take the running commands over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_takes_over_the_commands_of_three_busy_children() {
+    run_hot_deploy(FixtureMode::BusyChildren).await;
+}
+
 async fn external_hot(new: &Path, endpoint: &str) {
     let output =
         Command::new(HARNESS).args(["deploy", "--hot"]).arg(new).args(["--keeper-ipc", endpoint]).output().unwrap();
@@ -285,6 +287,34 @@ enum FixtureMode {
     Child,
     BackgroundChild,
     ThinkingChild,
+    BusyChildren,
+}
+
+/// Every started child ran one turn to its end. Of a background child the parent has one settled job and one delivered
+/// notice. Returns the records of the child.
+fn check_child(store: &Store, parent: &str, started: &str, background: bool) -> Vec<(String, Option<String>, String)> {
+    let started: Value = serde_json::from_str(started).unwrap();
+    let child_id = started["child_id"].as_str().unwrap();
+    if background {
+        let counts = store.read_with(|db| {
+            let jobs: u64 = db.query_row("SELECT COUNT(*) FROM job WHERE session_id=?1 AND kind='subagent' AND json_extract(spec_json,'$.child_id')=?2", (parent,child_id), |r| r.get(0))?;
+            let receipts: u64 = db.query_row("SELECT COUNT(*) FROM job j JOIN job_notification n ON n.id='notif-subagent-'||j.id
+                WHERE j.session_id=?1 AND json_extract(j.spec_json,'$.child_id')=?2 AND j.state='succeeded'
+                AND n.session_id=?1 AND n.kind='job.subagent' AND n.delivered_at IS NOT NULL", (parent,child_id), |r| r.get(0))?;
+            Ok((jobs, receipts))
+        }).unwrap();
+        assert_eq!(counts, (1, 1), "must settle and deliver the original parent job exactly once");
+    }
+    let child = turn_records(store, child_id);
+    let runs: Vec<_> = child.iter().filter(|(kind, _, _)| kind == "run.started").collect();
+    let terminals: Vec<_> = child
+        .iter()
+        .filter(|(kind, _, _)| matches!(kind.as_str(), "run.finished" | "run.failed" | "run.cancelled"))
+        .collect();
+    assert_eq!((runs.len(), terminals.len()), (1, 1), "{child:?}");
+    assert_eq!(terminals[0].0, "run.finished");
+    assert_eq!(runs[0].1, terminals[0].1);
+    child
 }
 
 async fn run_hot_deploy(mode: FixtureMode) {
@@ -292,8 +322,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let with_approval = mode == FixtureMode::Approval;
     let with_refresh = mode == FixtureMode::BridgeRefresh;
     let thinking = mode == FixtureMode::ThinkingChild;
-    let with_child = matches!(mode, FixtureMode::Child | FixtureMode::BackgroundChild | FixtureMode::ThinkingChild);
-    let background = mode == FixtureMode::BackgroundChild || thinking;
+    let busy = mode == FixtureMode::BusyChildren;
+    let background = mode == FixtureMode::BackgroundChild || thinking || busy;
+    let with_child = mode == FixtureMode::Child || background;
+    let children = if busy { 3 } else { 1 };
     let with_keeper_wait = mode == FixtureMode::KeeperWait;
     let cancel_run_code = mode == FixtureMode::CancelKeeperRunCode;
     let timer = mode == FixtureMode::TimerKeeperRunCode;
@@ -305,16 +337,11 @@ async fn run_hot_deploy(mode: FixtureMode) {
         bridge.join("node_modules/@anthropic-ai/claude-agent-sdk").is_dir(),
         "Run npm ci --include=optional in bridge/claude"
     );
-    // Stage beside the built binary for this test so release executables can
-    // always be hard links. The fixture uses the installed node in place.
-    let tmp = if with_keeper_bash || with_refresh {
-        tempfile::tempdir_in(Path::new(HARNESS).parent().unwrap()).unwrap()
-    } else {
-        tempfile::tempdir().unwrap()
-    };
+    // Beside the built binary, so that the staged releases are hard links: node_modules alone has 350 MB.
+    let tmp = tempfile::tempdir_in(Path::new(HARNESS).parent().unwrap()).unwrap();
     let root = tmp.path();
-    let old = stage(root, &repo, OLD, with_keeper_bash || with_refresh);
-    let new = stage(root, &repo, NEW, with_keeper_bash || with_refresh);
+    let old = stage(root, &repo, OLD);
+    let new = stage(root, &repo, NEW);
     let bridge_turns = root.join("bridge-turns.jsonl");
     if with_refresh {
         for (release, version) in [(&old, OLD), (&new, NEW)] {
@@ -365,6 +392,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
             fs::write(work.join("timer-gate.txt"), "waiting").unwrap();
         }
     }
+    if busy {
+        fs::write(work.join("synthetic-busy-step.cjs"), include_str!("fixtures/busy-step.cjs")).unwrap();
+    }
     let mut upstream_cmd = Command::new("node");
     upstream_cmd
         .arg(harness_process::path_for_node(&bridge.join("hot-deploy-e2e-upstream.mjs")).as_os_str())
@@ -377,7 +407,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     if with_child {
         upstream_cmd
-            .arg(if thinking {
+            .arg(if busy {
+                "--busy-children"
+            } else if thinking {
                 "--thinking-child"
             } else if background {
                 "--background-child"
@@ -733,8 +765,20 @@ async fn run_hot_deploy(mode: FixtureMode) {
             .await
             .expect("owner did not go idle before the background child was transferred");
         }
+        let steps = || fs::read_to_string(work.join("busy-steps.log")).unwrap_or_default();
+        if busy {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !["start A-0-0", "start B-0-0", "end C-0-1"].iter().all(|step| steps().contains(step)) {
+                assert!(Instant::now() < deadline, "the children are not busy: {}", steps());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         external_hot(&new, &endpoint).await;
         assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
+        if busy {
+            assert!(!steps().contains("end A-0-0") && !steps().contains("end B-0-0"), "{}", steps());
+            fs::write(work.join("finish-busy-steps"), "").unwrap();
+        }
         fs::write(&after_gate, "new brain serving").unwrap();
     }
 
@@ -790,7 +834,16 @@ async fn run_hot_deploy(mode: FixtureMode) {
             assert_eq!(wire["stalled_stream_finished"], true, "{wire}");
         }
         let tools = wire["tools"].as_array().unwrap();
-        assert_eq!(tools.iter().filter(|t| **t == "mcp__harness__subagent").count(), 1, "{wire}");
+        assert_eq!(tools.iter().filter(|t| **t == "mcp__harness__subagent").count(), children, "{wire}");
+    }
+    if busy {
+        let log = fs::read_to_string(work.join("busy-steps.log")).unwrap();
+        let mut steps: Vec<_> = log.lines().collect();
+        steps.sort_unstable();
+        steps.dedup();
+        assert_eq!(steps.len(), log.lines().count(), "a command ran twice: {log}");
+        let of = |what: &str| steps.iter().filter_map(|step| step.strip_prefix(what)).collect::<Vec<_>>();
+        assert_eq!(of("start "), of("end "), "a command never ended: {log}");
     }
     let expected_tools = if with_child {
         None // arbitrary number of real batch boundaries before the keeper reports switched
@@ -927,31 +980,12 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let events = turn_records(&store, sid);
     if with_child {
         let related: Vec<_> = events.iter().filter(|(kind, _, _)| kind == "subagent.started").collect();
-        assert_eq!(related.len(), 1, "child dispatch admitted twice: {related:?}");
-        let evt: Value = serde_json::from_str(&related[0].2).unwrap();
-        let child_id = evt["child_id"].as_str().unwrap();
-        let child = turn_records(&store, child_id);
-        if background {
-            let counts = store.read_with(|db| {
-                let jobs: u64 = db.query_row("SELECT COUNT(*) FROM job WHERE session_id=?1 AND kind='subagent' AND json_extract(spec_json,'$.child_id')=?2", (sid,child_id), |r| r.get(0))?;
-                let receipts: u64 = db.query_row("SELECT COUNT(*) FROM job j JOIN job_notification n ON n.id='notif-subagent-'||j.id
-                    WHERE j.session_id=?1 AND json_extract(j.spec_json,'$.child_id')=?2 AND j.state='succeeded'
-                    AND n.session_id=?1 AND n.kind='job.subagent' AND n.delivered_at IS NOT NULL", (sid,child_id), |r| r.get(0))?;
-                Ok((jobs, receipts))
-            }).unwrap();
-            assert_eq!(counts, (1, 1), "must settle and deliver the original parent job exactly once");
-        }
-        let runs: Vec<_> = child.iter().filter(|(kind, _, _)| kind == "run.started").collect();
-        let terminals: Vec<_> = child
-            .iter()
-            .filter(|(kind, _, _)| matches!(kind.as_str(), "run.finished" | "run.failed" | "run.cancelled"))
-            .collect();
-        assert_eq!((runs.len(), terminals.len()), (1, 1), "{child:?}");
-        assert_eq!(terminals[0].0, "run.finished");
-        assert_eq!(runs[0].1, terminals[0].1);
+        assert_eq!(related.len(), children, "child dispatch admitted twice: {related:?}");
+        let records: Vec<_> =
+            related.iter().map(|(_, _, started)| check_child(&store, sid, started, background)).collect();
         if thinking {
             // No streamed delta lost or repeated across the cut, and the post-cut tool ran once.
-            let texts: Vec<String> = child
+            let texts: Vec<String> = records[0]
                 .iter()
                 .filter(|(kind, _, _)| kind == "message.finalized")
                 .filter_map(|(_, _, payload)| {
@@ -1024,8 +1058,13 @@ async fn run_hot_deploy(mode: FixtureMode) {
     } else {
         1
     }; // dispatch turn + exactly one owner notification
-    assert_eq!(started.len(), expected_runs, "{events:?}");
-    assert_eq!(finished.len(), expected_runs, "{events:?}");
+    if busy {
+        // Notices that arrive together share one turn.
+        assert!((2..=1 + children).contains(&started.len()), "{events:?}");
+    } else {
+        assert_eq!(started.len(), expected_runs, "{events:?}");
+    }
+    assert_eq!(finished.len(), started.len(), "{events:?}");
     for (begin, end) in started.iter().zip(&finished) {
         assert_eq!(begin.1, end.1);
     }

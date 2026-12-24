@@ -34,6 +34,7 @@ export function ComposerDock() {
     ready,
     revert,
     running,
+    runStop,
     scopes,
     changeSession,
     currentTarget,
@@ -119,9 +120,9 @@ export function ComposerDock() {
         running={running()}
         delivery={composer.delivery()}
         onDelivery={composer.setDelivery}
-        stopping={composer.stopping()}
+        stopping={runStop.stopping()}
         stopUnsupported={isUnsupported("turn.interrupt")}
-        onStop={() => void composer.handleStopRun()}
+        onStop={() => void runStop.stopRun()}
         ultra={
           activeSession()
             ? {

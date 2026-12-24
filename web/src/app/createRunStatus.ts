@@ -1,9 +1,7 @@
 import { createMemo } from "solid-js";
-import {
-  type createComposerSubmit,
-  ROUTE_CHECKING_HINT,
-  UNCONFIRMED_SEND_HINT,
-} from "../features/composer/createComposerSubmit.ts";
+import type { createComposerSubmit } from "../features/composer/createComposerSubmit.ts";
+import { ROUTE_CHECKING_HINT } from "../features/composer/createSendChecks.ts";
+import { UNCONFIRMED_SEND_HINT } from "../features/composer/createSendState.ts";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { liveThinkingProgress, runActivity, waitingSinceMs } from "../features/runs/runStatus.ts";
 import { formatElapsed } from "../lib/format/time.ts";

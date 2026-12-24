@@ -1,9 +1,10 @@
+use harness_providers::capabilities::ModelCapabilityOverride;
 use harness_providers::{
-    AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider, ImageResolver, ResponsesConfig,
-    ResponsesProvider,
+    AnthropicConfig, AnthropicProvider, CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider, ImageResolver,
+    ResponsesConfig, ResponsesProvider,
 };
 use harness_types::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 struct Resolver;
 impl ImageResolver for Resolver {
@@ -11,24 +12,27 @@ impl ImageResolver for Resolver {
         Ok(b"pixels".to_vec())
     }
 }
-fn request(provider: &str, model: &str) -> PreparedRequest {
-    let image = ToolImage {
-        blob: BlobRef::from_bytes(b"pixels", "image/png"),
-        path: "screenshot.png".into(),
-        width: 160,
-        height: 120,
-    };
-    let message = Message {
+
+fn screenshot(path: &str) -> ToolImage {
+    ToolImage { blob: BlobRef::from_bytes(b"pixels", "image/png"), path: path.into(), width: 160, height: 120 }
+}
+
+fn result(call: &str, images: Vec<ToolImage>) -> Block {
+    Block::ToolResult {
+        call_id: CallId::new(call),
+        content: "captured".into(),
+        is_error: false,
+        artifact_ref: None,
+        images,
+    }
+}
+
+fn message(role: Role, blocks: Vec<Block>) -> Message {
+    Message {
         id: MessageId::new("tool"),
         seq: 1,
-        role: Role::Tool,
-        blocks: vec![Block::ToolResult {
-            call_id: CallId::new("call"),
-            content: "captured".into(),
-            is_error: false,
-            artifact_ref: None,
-            images: vec![image],
-        }],
+        role,
+        blocks,
         extracted_notes: vec![],
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
@@ -36,7 +40,10 @@ fn request(provider: &str, model: &str) -> PreparedRequest {
         is_pinned: false,
         complete: true,
         native_items: vec![],
-    };
+    }
+}
+
+fn request(provider: &str, model: &str) -> PreparedRequest {
     PreparedRequest {
         session_id: SessionId::new("s"),
         run_id: RunId::new("r"),
@@ -47,7 +54,7 @@ fn request(provider: &str, model: &str) -> PreparedRequest {
         thinking: ThinkingLevel::Medium,
         quota_bucket_id: QuotaBucketId::new("q"),
         system_layers: vec![],
-        messages: vec![message],
+        messages: vec![message(Role::Tool, vec![result("call", vec![screenshot("screenshot.png")])])],
         tools_schema: json!({"tools":[]}),
         max_output_tokens: 1024,
     }
@@ -85,14 +92,91 @@ fn missing_resolver_is_explicit_not_silent() {
         .build_payload(&request("anthropic", "claude-haiku-5-5"))
         .is_err());
     assert!(ResponsesProvider::new(ResponsesConfig::default()).build_payload(&request("openai", "gpt-5")).is_err());
+    let chat = ChatCompletionsProvider::new(ChatCompletionsConfig::default());
+    assert!(chat.build_payload(&request("openai", "gpt-5")).is_err());
 }
+
+fn chat(config: ChatCompletionsConfig) -> ChatCompletionsProvider {
+    ChatCompletionsProvider::new(config).with_image_resolver(Arc::new(Resolver))
+}
+
+/// The user, or the list of models of the provider, says that this model takes no pictures.
+fn without_vision(provider: &str, kind: &str, model: &str) -> CapabilityTable {
+    let mut table = CapabilityTable::default();
+    let text_only = ModelCapabilityOverride { supports_vision: Some(false), ..Default::default() };
+    table.apply_override(provider, kind, model, &text_only);
+    table
+}
+
 #[test]
-fn text_only_chat_downgrades_to_saved_path_and_dimensions() {
-    let p = ChatCompletionsProvider::new(ChatCompletionsConfig::default())
-        .build_payload(&request("openai", "gpt-5"))
-        .unwrap();
-    let s = p.to_string();
-    assert!(s.contains("模型不可见"));
-    assert!(s.contains("160x120"));
-    assert!(!s.contains("base64"));
+fn a_model_without_vision_reads_the_saved_path_and_the_dimensions() {
+    let deepseek = chat(ChatCompletionsConfig::deepseek()).build_payload(&request("deepseek", "deepseek-chat"));
+    let openai = chat(ChatCompletionsConfig::openai())
+        .with_capability_table(without_vision("openai", "chat_completions", "gpt-5"))
+        .build_payload(&request("openai", "gpt-5"));
+    let responses = ResponsesProvider::new(ResponsesConfig::default())
+        .with_image_resolver(Arc::new(Resolver))
+        .with_capability_table(without_vision("openai", "responses", "gpt-5"))
+        .build_payload(&request("openai", "gpt-5"));
+    let anthropic = AnthropicProvider::new(AnthropicConfig::default())
+        .with_image_resolver(Arc::new(Resolver))
+        .with_capability_table(without_vision("anthropic", "anthropic", "claude-haiku-5-5"))
+        .build_payload(&request("anthropic", "claude-haiku-5-5"));
+    for (list, payload) in [("messages", deepseek), ("messages", openai), ("input", responses), ("messages", anthropic)]
+    {
+        let payload = payload.unwrap();
+        assert_eq!(payload[list].as_array().unwrap().len(), 1);
+        let s = payload.to_string();
+        assert!(s.contains("模型不可见"));
+        assert!(s.contains("160x120"));
+        assert!(!s.contains("base64"));
+    }
+}
+
+fn chat_messages(messages: Vec<Message>) -> Vec<Value> {
+    let request = PreparedRequest { messages, ..request("openai", "gpt-5") };
+    let payload = chat(ChatCompletionsConfig::openai()).build_payload(&request).unwrap();
+    payload["messages"].as_array().unwrap().clone()
+}
+
+fn pictures(paths: &str, count: usize) -> Value {
+    let note = format!("<harness_note source=\"tool_images\">\n以上工具结果的图片，依次为：{paths}\n</harness_note>");
+    let mut content = vec![json!({"type": "text", "text": note})];
+    let picture = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,cGl4ZWxz"}});
+    content.resize(1 + count, picture);
+    json!({"role": "user", "content": content})
+}
+
+#[test]
+fn chat_shows_the_pictures_of_a_batch_in_one_user_message_behind_its_last_result() {
+    let note = Block::HarnessNote { source: "clock".into(), text: "noon".into() };
+    let messages = chat_messages(vec![
+        message(Role::Tool, vec![result("a", vec![screenshot("1.png")]), result("b", vec![])]),
+        message(Role::Tool, vec![result("c", vec![screenshot("2.png")])]),
+        message(Role::User, vec![note]),
+        message(Role::Tool, vec![result("d", vec![screenshot("3.png")])]),
+    ]);
+    let saved =
+        |path: &str| format!("captured\n截图已保存：{path}，160x120；图片附在这批工具结果之后，没有附上则模型不可见");
+    let tool = |call: &str, content: String| json!({"role": "tool", "tool_call_id": call, "content": content});
+    let expected = [
+        tool("a", saved("1.png")),
+        tool("b", "captured".into()),
+        tool("c", saved("2.png")),
+        pictures("1.png、2.png", 2),
+        json!({"role": "user", "content": "<harness_note source=\"clock\">\nnoon\n</harness_note>"}),
+        tool("d", saved("3.png")),
+        pictures("3.png", 1),
+    ];
+    assert_eq!(messages, expected);
+}
+
+#[test]
+fn chat_puts_the_results_of_a_mixed_message_right_behind_their_calls() {
+    let text = Block::Text { text: "Go on.".into() };
+    let messages = chat_messages(vec![message(Role::User, vec![text, result("a", vec![screenshot("1.png")])])]);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["tool_call_id"], "a");
+    assert_eq!(messages[1], pictures("1.png", 1));
+    assert_eq!(messages[2], json!({"role": "user", "content": "Go on."}));
 }
