@@ -460,6 +460,16 @@ where
         )
     }
 
+    /// Adds a block that the harness wrote. The model gets it as a user message.
+    pub(super) fn push_synthetic(&mut self, turn: &mut ActiveTurn, block: Block) {
+        let message = self.make_message(Role::User, vec![block], Provenance::CoreSynthetic);
+        turn.messages.push(message);
+    }
+
+    pub(super) fn push_note(&mut self, turn: &mut ActiveTurn, source: &str, text: String) {
+        self.push_synthetic(turn, Block::HarnessNote { source: source.to_owned(), text });
+    }
+
     pub(super) fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {
         self.make_message_with_id(role, blocks, source, None)
     }

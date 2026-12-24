@@ -38,6 +38,158 @@ where
         }
         engine.state_mut().hot_files = hot_files;
     }
+
+    pub(super) async fn on_tools_done(&mut self, mut turn: ActiveTurn, batch: ToolBatch) {
+        let ToolBatch { executed, skipped, streak, end } = batch;
+        turn.tool_failure_streak = streak;
+        if turn.cancel.is_cancelled() {
+            self.keep_results_of_cancelled_batch(&mut turn, executed).await;
+            self.finish_turn(turn, RunStatus::Cancelled, None).await;
+            return;
+        }
+        // An override that the user set for one step while the tools ran belongs to the next step.
+        if std::mem::take(&mut turn.step_ran_with_once) {
+            turn.note_tier_revert(self.tier_router.on_step_finished());
+        }
+        self.settle_tool_results(&mut turn, executed, skipped).await;
+
+        if turn.end_reason.as_deref() == Some("user_steered") {
+            turn.closed_for_steer = true;
+            turn.cancel.cancel();
+            self.finish_turn(turn, RunStatus::Cancelled, None).await;
+            return;
+        }
+        let diagnose = matches!(end, Some(BatchEnd::Diagnose));
+        if let Some(BatchEnd::Stop(reason)) = end {
+            self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
+            return;
+        }
+        if self.queued_input_needs_its_own_run(&turn) {
+            // The tool results are complete; the queued input follows them in the next run.
+            turn.end_reason = Some("batch_boundary".to_string());
+            self.finish_turn(turn, RunStatus::Succeeded, None).await;
+            return;
+        }
+        if let Some(reason) = self.step_limit_reached(&turn) {
+            self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
+            return;
+        }
+        match turn.tool_failure_streak.as_ref().filter(|_| diagnose).map(ToolFailureStreak::diagnosis_prompt) {
+            Some(prompt) => self.start_tool_loop_diagnosis(turn, prompt),
+            None => self.continue_after_tools(turn).await,
+        }
+    }
+
+    /// Calls that ran keep their results and the others get one that says so, because the stored history must not
+    /// have a call without a result.
+    async fn keep_results_of_cancelled_batch(
+        &mut self,
+        turn: &mut ActiveTurn,
+        executed: Vec<(CollectedToolCall, CallOutcome)>,
+    ) {
+        let mut results = Vec::with_capacity(executed.len());
+        let mut hot_files = Vec::new();
+        for (call, outcome) in executed {
+            let CallOutcome::Ran(mut result) = outcome else { continue };
+            book_tool_effects(turn, &mut result, &mut hot_files);
+            results.push(record_tool_result(turn, call, result, None));
+        }
+        self.record_tool_hot_files(hot_files).await;
+        self.close_open_tool_calls(turn, results, "tool batch stopped");
+    }
+
+    /// Adds the message with all results of the step, and one with the notes that came along.
+    async fn settle_tool_results(
+        &mut self,
+        turn: &mut ActiveTurn,
+        executed: Vec<(CollectedToolCall, CallOutcome)>,
+        skipped: Vec<CallId>,
+    ) {
+        let mut results = Vec::with_capacity(executed.len() + skipped.len());
+        let mut notes = Vec::new();
+        let mut hot_files = Vec::new();
+        for (call, outcome) in executed {
+            let mut result = match outcome {
+                CallOutcome::Ran(result) => result,
+                CallOutcome::Effort => {
+                    let result = self.apply_effort_tool_call(turn, &call.input);
+                    results.push(record_tool_result(turn, call, result, None));
+                    continue;
+                }
+            };
+            book_tool_effects(turn, &mut result, &mut hot_files);
+            let asks_for_squash =
+                result.squash_requested || call.input.get("squash_transaction").and_then(Value::as_bool) == Some(true);
+            if asks_for_squash && !result.is_error && !result.is_behavior_soft_reject() {
+                turn.explicit_squash_requested = true;
+            }
+            let escalation = self.observe_tool_slump(turn, &call.name, &mut result);
+            for (source, text) in std::mem::take(&mut result.harness_notes) {
+                if !text.trim().is_empty() {
+                    notes.push(Block::HarnessNote { source, text });
+                }
+            }
+            results.push(record_tool_result(turn, call, result, escalation));
+        }
+        results.extend(
+            skipped
+                .into_iter()
+                .map(|call_id| unanswered_call(call_id, "NOT_STARTED: tool batch ended before this call".to_owned())),
+        );
+        self.record_tool_hot_files(hot_files).await;
+        let message = self.make_message(Role::Tool, results, Provenance::CoreSynthetic);
+        turn.messages.push(message);
+        if !notes.is_empty() {
+            let message = self.make_message(Role::User, notes, Provenance::CoreSynthetic);
+            turn.messages.push(message);
+        }
+    }
+
+    fn start_tool_loop_diagnosis(&mut self, mut turn: ActiveTurn, prompt: String) {
+        let target = self.tier_router.active().clone();
+        let request = self.tool_loop_diagnosis_request(&turn, &target, prompt);
+        self.state = SessionActorState::Running;
+        turn.phase = InFlightPhase::DiagnosingToolLoop(tokio::spawn(execute_shadow_consult(
+            Arc::clone(&self.backend),
+            request,
+            turn.cancel.child_token(),
+            self.metered_store(),
+            self.clock.clone(),
+        )));
+        self.active_turn = Some(turn);
+    }
+
+    pub(super) async fn on_tool_loop_diagnosed(&mut self, mut turn: ActiveTurn, result: Result<String, ProviderError>) {
+        if turn.cancel.is_cancelled() {
+            self.finish_turn(turn, RunStatus::Cancelled, None).await;
+            return;
+        }
+        let (is_loop, hint) = match result {
+            Ok(text) => parse_tool_loop_diagnosis(&text),
+            Err(_) => (false, TOOL_LOOP_DEFAULT_HINT.to_owned()),
+        };
+        if is_loop {
+            let reason = format!("tool loop: diagnosis judged it a loop: {hint}");
+            self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
+            return;
+        }
+        if let Some(streak) = turn.tool_failure_streak.as_mut() {
+            streak.reset_after_diagnosis();
+        }
+        let text = format!("Tool-failure diagnosis (not a user instruction): {hint}");
+        self.push_note(&mut turn, "tool_loop_diagnosis", text);
+        self.continue_after_tools(turn).await;
+    }
+
+    async fn continue_after_tools(&mut self, mut turn: ActiveTurn) {
+        if let Err(error) = self.maybe_roll_over(&mut turn, false).await {
+            self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
+            return;
+        }
+        self.state = SessionActorState::Running;
+        turn.tool_boundary = true;
+        self.go_on(turn).await;
+    }
 }
 
 /// What a batch did.

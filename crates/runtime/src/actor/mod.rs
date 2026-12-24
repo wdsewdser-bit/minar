@@ -49,6 +49,7 @@ use self::stream_runner::{
     collect_step, execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation,
 };
 use self::tool_batch::{prune_read_reports, ToolBatch};
+use self::tool_runner::ReportedStop;
 use self::turn_finish::compute_exploration_tokens;
 use self::turn_state::{
     parse_tool_loop_diagnosis, partial_usage_gate_context, render_deferred_job, reply_closed_to_command, AbortOnDrop,
@@ -71,7 +72,7 @@ use crate::rewind::{
 };
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
-    OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRouter, TierRouterConfig, TierRouterError,
+    OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRevertOutcome, TierRouter, TierRouterConfig, TierRouterError,
 };
 use crate::tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};
 

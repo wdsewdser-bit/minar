@@ -62,6 +62,6 @@ pub use rewind::{
 };
 pub use slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_THRESHOLD, SLUMP_HEADER};
 pub use tier_router::{
-    OverrideOutcome, ResolvedModelTarget, RevertOutcome as TierRevertOutcome, RoutingMode, TierRouter, TierRouterConfig,
+    OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRevertOutcome, TierRouter, TierRouterConfig,
 };
 pub use tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};

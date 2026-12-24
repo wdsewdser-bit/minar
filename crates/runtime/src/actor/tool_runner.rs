@@ -29,6 +29,9 @@ pub struct ToolExecResult {
     pub hot_files: Vec<HotFileEntry>,
 }
 
+/// The tool that stopped the turn, its text, and the reason stored with the finished run.
+pub type ReportedStop = (&'static str, String, String);
+
 impl ToolExecResult {
     /// A call that worked and changed nothing.
     pub fn ok_readonly(output: impl Into<String>) -> Self {
@@ -66,7 +69,7 @@ impl ToolExecResult {
     }
 
     /// A successful report_blocker / report_safety_block result: (tool name, text, durable run.finished reason).
-    pub fn reported_stop(&self) -> Option<(&'static str, String, String)> {
+    pub fn reported_stop(&self) -> Option<ReportedStop> {
         self.harness_notes.iter().find_map(|(source, text)| {
             if self.is_error {
                 return None;

@@ -443,6 +443,23 @@ pub(super) struct SessionActor<B, T> {
     pub(super) job_wake_deferred: bool,
 }
 
+impl ActiveTurn {
+    /// Tells the user now and keeps it in the history of the session.
+    pub(super) fn warn(&mut self, code: &str, message: String) {
+        self.events.push(PersistentEvent::ProviderWarning { code: code.to_owned(), message: message.clone() });
+        self.warnings.push(EphemeralNotification::ServerWarning { code: code.to_owned(), message });
+    }
+
+    /// Books the end of a temporary override.
+    pub(super) fn note_tier_revert(&mut self, revert: TierRevertOutcome) {
+        if revert.reverted {
+            self.reverted_in_turn = true;
+            self.reverted_tier_name = Some(format!("{:?}", revert.to.tier).to_lowercase());
+        }
+        self.events.extend(revert.event);
+    }
+}
+
 /// Aborts the wrapped task when dropped, so cancelling a batch also stops its in-flight call.
 pub(super) struct AbortOnDrop<T>(pub(super) JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {

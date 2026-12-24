@@ -9,238 +9,191 @@ where
     T: ToolRunner,
 {
     pub(super) async fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
-        let mut blocker = None;
-        let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
-        let completed = self.backend.take_completed_tools(&self.session_id);
-        for (call, name, mut res) in completed {
-            if blocker.is_none() {
-                blocker = res.reported_stop();
-            }
-            self.archive_tool_images(&mut turn, call, &name, &res);
-            book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
-            if !res.is_error && !res.is_behavior_soft_reject() && res.squash_requested {
-                turn.explicit_squash_requested = true;
-            }
-            self.observe_tool_slump(&mut turn, &name, &mut res);
-        }
-        self.record_tool_hot_files(step_hot_files).await;
-        let (assistant_len_before, reasoning_len_before) = (turn.assistant_text.len(), turn.reasoning_text.len());
-        if !output.reasoning_text.is_empty() {
-            if !turn.reasoning_text.is_empty() {
-                turn.reasoning_text.push('\n');
-            }
-            turn.reasoning_text.push_str(&output.reasoning_text);
-        }
-        if !output.text.is_empty() {
-            if !turn.assistant_text.is_empty() {
-                turn.assistant_text.push('\n');
-            }
-            turn.assistant_text.push_str(&output.text);
-        }
-
-        if let Some(stop) = blocker {
+        let (_, stop) = self.absorb_native_tools(&mut turn).await;
+        let (assistant_len, reasoning_len) = (turn.assistant_text.len(), turn.reasoning_text.len());
+        append_paragraph(&mut turn.reasoning_text, &output.reasoning_text);
+        append_paragraph(&mut turn.assistant_text, &output.text);
+        if let Some(stop) = stop {
             self.finish_native_blocker(turn, stop).await;
             return;
         }
-
         if output.safety_blocked {
-            // Never dispatch this step's calls, even when retrying is disabled or exhausted.
-            if self.safety_retry_or_stop(&mut turn, false) {
-                turn.assistant_text.truncate(assistant_len_before);
-                turn.reasoning_text.truncate(reasoning_len_before);
-                self.backend.discard_step_output(&turn.run_id, &output.text, &output.reasoning_text);
-                self.before_next_step(&mut turn).await;
-                self.active_turn = Some(turn);
+            // The calls of a blocked step never run, also when it is not tried again.
+            if !self.safety_retry_or_stop(&mut turn, false) {
+                self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into())).await;
                 return;
             }
-            self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into())).await;
+            turn.assistant_text.truncate(assistant_len);
+            turn.reasoning_text.truncate(reasoning_len);
+            self.backend.discard_step_output(&turn.run_id, &output.text, &output.reasoning_text);
+            self.go_on(turn).await;
             return;
         }
         if output.tool_calls.is_empty() {
-            if let Some(reason) = output.truncated.clone() {
-                if self.auto_continue_on_truncation
-                    && turn.auto_continues < MAX_AUTO_CONTINUES
-                    && !output.text.is_empty()
-                    && !turn.cancel.is_cancelled()
-                    && self.pending_turns.is_empty()
-                {
-                    turn.auto_continues += 1;
-                    let active = turn.last_executed_target.as_ref().expect("executed target").clone();
-                    let mut assistant_msg = self.make_message(
-                        Role::Assistant,
-                        vec![Block::Text { text: output.text.clone() }],
-                        Provenance::Model {
-                            provider_id: active.provider_id,
-                            model_id: active.model_id,
-                            tier: active.tier,
-                        },
-                    );
-                    assistant_msg.native_items = output.native_items.clone();
-                    turn.messages.push(assistant_msg);
-                    turn.messages.push(self.make_message(
-                        Role::User,
-                        vec![Block::Text {
-                            text: "上一条回复因输出长度上限被截断，请从中断处继续，不要重复已写内容。".into(),
-                        }],
-                        Provenance::CoreSynthetic,
-                    ));
-                    self.before_next_step(&mut turn).await;
-                    self.active_turn = Some(turn);
-                    return;
-                }
-                turn.truncation = Some(reason);
-            } else {
-                turn.truncation = None;
+            self.finish_without_tools(turn, output).await;
+        } else {
+            self.run_tools(turn, output).await;
+        }
+    }
+
+    /// Books the tools that a bridge ran by itself during the step. Returns whether there were any, and the stop
+    /// that the first of them reported.
+    pub(super) async fn absorb_native_tools(&mut self, turn: &mut ActiveTurn) -> (bool, Option<ReportedStop>) {
+        let completed = self.backend.take_completed_tools(&self.session_id);
+        let ran_any = !completed.is_empty();
+        let mut stop = None;
+        let mut hot_files = Vec::new();
+        for (call, name, mut result) in completed {
+            stop = stop.or_else(|| result.reported_stop());
+            self.archive_tool_images(turn, call, &name, &result);
+            book_tool_effects(turn, &mut result, &mut hot_files);
+            if !result.is_error && !result.is_behavior_soft_reject() && result.squash_requested {
+                turn.explicit_squash_requested = true;
             }
-            if output.batch_boundary_end {
-                turn.end_reason = Some("batch_boundary".to_string());
-            }
-            let (has_notes, note_only) = if self.in_turn_rollover_limit.is_some() {
-                let notes = extract_notes_with_seqs(&output.text, &self.features, &BTreeSet::new());
-                let has_notes = !notes.notes.is_empty();
-                (has_notes, has_notes && notes.cleaned_text.trim().is_empty())
-            } else {
-                (false, false)
-            };
-            let early_stop = !output.batch_boundary_end
-                && self.in_turn_rollover_limit.is_none()
-                && self.backend.early_stop_enabled();
-            let context = EarlyStopContext {
-                session_id: self.session_id.clone(),
-                run_id: turn.run_id.clone(),
-                step_id: StepId(format!("{}-step-{}", turn.run_id.0, turn.steps_executed)),
-                user_input: turn.request.user_input.clone(),
-                final_text: output.text.clone(),
-            };
-            if (self.tower_engine.is_some() || early_stop)
-                && (!output.text.is_empty() || !output.reasoning_text.is_empty())
-            {
-                let mut blocks = Vec::new();
-                if !output.reasoning_text.is_empty() {
-                    blocks.push(Block::Reasoning { text: output.reasoning_text, signature: None });
-                }
-                if !output.text.is_empty() {
-                    blocks.push(Block::Text { text: output.text });
-                }
-                let active = turn.last_executed_target.as_ref().expect("executed target").clone();
-                let mut assistant_msg = self.make_message(
-                    Role::Assistant,
-                    blocks,
-                    Provenance::Model { provider_id: active.provider_id, model_id: active.model_id, tier: active.tier },
-                );
-                assistant_msg.native_items = output.native_items;
-                turn.messages.push(assistant_msg);
-            }
-            // Notes on a no-tool response can mark a rollover even when the model also wrote prose.
-            // A report without notes is terminal regardless of context usage.
-            if has_notes {
-                let rolled_over = match self.maybe_roll_over(&mut turn, true).await {
-                    Ok(rolled_over) => rolled_over,
-                    Err(error) => {
-                        self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
-                        return;
-                    }
-                };
-                if rolled_over || note_only {
-                    if !rolled_over && turn.note_only_without_rollover {
-                        self.finish_turn(
-                            turn,
-                            RunStatus::Failed,
-                            Some("子代理连续两次只记录笔记，任务未完成，已交回主代理".into()),
-                        )
-                        .await;
-                        return;
-                    }
-                    turn.note_only_without_rollover = !rolled_over;
-                    // End on a user message, including in the newly activated window.
-                    turn.messages.push(self.make_message(Role::User, vec![Block::Text {
-                        text: "请继续原任务；任务未完成时继续用工具执行，不要写交接稿。完成后给出不含笔记的公开报告。".into(),
-                    }], Provenance::CoreSynthetic));
-                    self.before_next_step(&mut turn).await;
-                    self.active_turn = Some(turn);
-                    return;
-                }
-            }
-            turn.final_assistant_text = context.final_text[output.final_window_text_start..].to_owned();
-            if early_stop {
-                let blocked = if turn.early_stop_resumed {
-                    Some("resume_limit")
-                } else if !output.finished_normally {
-                    Some("non_normal_finish")
-                } else if context.final_text.trim().is_empty() {
-                    Some("empty_text")
-                } else if !harness_types::early_stop::has_continuation_signal(&context.final_text) {
-                    Some("no_continuation_structure")
-                } else if !self.pending_turns.is_empty() {
-                    Some("user_interrupted")
-                } else if turn.steps_executed >= self.max_steps_per_turn {
-                    Some("step_limit")
-                } else {
-                    None
-                };
-                if let Some(reason) = blocked {
-                    self.backend.record_early_stop(&context, &EarlyStopDecision::unavailable(reason), false, reason);
-                } else {
-                    let backend = Arc::clone(&self.backend);
-                    let cancel = turn.cancel.child_token();
-                    turn.phase = InFlightPhase::DecidingEarlyStop(tokio::spawn(async move {
-                        let started = std::time::Instant::now();
-                        let mut decision = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => EarlyStopDecision::unavailable("cancelled"),
-                            result = tokio::time::timeout(Duration::from_secs(10), backend.decide_early_stop(context.clone())) =>
-                                result.unwrap_or_else(|_| EarlyStopDecision::unavailable("decision_timeout")),
-                        };
-                        decision.duration_ms = started.elapsed().as_millis() as u64;
-                        (context, decision)
-                    }));
-                    self.active_turn = Some(turn);
-                    return;
-                }
-            }
-            self.finish_turn(turn, RunStatus::Succeeded, None).await;
+            self.observe_tool_slump(turn, &name, &mut result);
+        }
+        self.record_tool_hot_files(hot_files).await;
+        (ran_any, stop)
+    }
+
+    pub(super) async fn finish_native_blocker(&mut self, mut turn: ActiveTurn, (source, text, reason): ReportedStop) {
+        self.push_note(&mut turn, source, text);
+        self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
+    }
+
+    async fn finish_without_tools(&mut self, mut turn: ActiveTurn, mut output: StepModelOutput) {
+        if output.truncated.is_some()
+            && self.auto_continue_on_truncation
+            && turn.auto_continues < MAX_AUTO_CONTINUES
+            && !output.text.is_empty()
+            && !turn.cancel.is_cancelled()
+            && self.pending_turns.is_empty()
+        {
+            turn.auto_continues += 1;
+            self.push_assistant_message(&mut turn, vec![Block::Text { text: output.text }], output.native_items);
+            self.push_synthetic(
+                &mut turn,
+                Block::Text {
+                    text: "上一条回复因输出长度上限被截断，请从中断处继续，不要重复已写内容。".into()
+                },
+            );
+            self.go_on(turn).await;
             return;
         }
+        turn.truncation = output.truncated.take();
+        if output.batch_boundary_end {
+            turn.end_reason = Some("batch_boundary".to_string());
+        }
+        let early_stop =
+            !output.batch_boundary_end && self.in_turn_rollover_limit.is_none() && self.backend.early_stop_enabled();
+        let context = EarlyStopContext {
+            session_id: self.session_id.clone(),
+            run_id: turn.run_id.clone(),
+            step_id: StepId(format!("{}-step-{}", turn.run_id.0, turn.steps_executed)),
+            user_input: turn.request.user_input.clone(),
+            final_text: output.text.clone(),
+        };
+        let blocks = reply_blocks(output.reasoning_text, output.text);
+        if (self.tower_engine.is_some() || early_stop) && !blocks.is_empty() {
+            self.push_assistant_message(&mut turn, blocks, output.native_items);
+        }
+        let Some(mut turn) = self.roll_over_after_notes(turn, &context.final_text).await else { return };
+        turn.final_assistant_text = context.final_text[output.final_window_text_start..].to_owned();
+        if early_stop {
+            let Some(reason) = self.early_stop_blocker(&turn, &context, output.finished_normally) else {
+                self.start_early_stop_decision(turn, context);
+                return;
+            };
+            self.backend.record_early_stop(&context, &EarlyStopDecision::unavailable(reason), false, reason);
+        }
+        self.finish_turn(turn, RunStatus::Succeeded, None).await;
+    }
 
-        turn.note_only_without_rollover = false;
-        let mut blocks = Vec::new();
-        if !output.reasoning_text.is_empty() {
-            blocks.push(Block::Reasoning { text: output.reasoning_text, signature: None });
+    /// In a delegated window an answer with notes can ask for a new window, also when it contains other text. An
+    /// answer without notes is the report, however full the window is. `None`: the turn went on or ended here.
+    async fn roll_over_after_notes(&mut self, mut turn: ActiveTurn, text: &str) -> Option<ActiveTurn> {
+        if self.in_turn_rollover_limit.is_none() {
+            return Some(turn);
         }
-        if !output.text.is_empty() {
-            blocks.push(Block::Text { text: output.text });
+        let notes = extract_notes_with_seqs(text, &self.features, &BTreeSet::new());
+        if notes.notes.is_empty() {
+            return Some(turn);
         }
-        for tc in &output.tool_calls {
-            let rationale = tc
-                .input
-                .get("rationale")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            blocks.push(Block::ToolUse {
-                call_id: tc.call_id.clone(),
-                name: tc.name.clone(),
-                input: tc.input.clone(),
-                rationale,
-            });
+        let rolled_over = match self.maybe_roll_over(&mut turn, true).await {
+            Ok(rolled_over) => rolled_over,
+            Err(error) => {
+                self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
+                return None;
+            }
+        };
+        if !rolled_over && !notes.cleaned_text.trim().is_empty() {
+            return Some(turn);
         }
-        let active = turn.last_executed_target.as_ref().expect("executed target").clone();
-        let mut assistant_msg = self.make_message(
-            Role::Assistant,
-            blocks,
-            Provenance::Model { provider_id: active.provider_id, model_id: active.model_id, tier: active.tier },
+        if !rolled_over && turn.note_only_without_rollover {
+            let reason = "子代理连续两次只记录笔记，任务未完成，已交回主代理";
+            self.finish_turn(turn, RunStatus::Failed, Some(reason.into())).await;
+            return None;
+        }
+        turn.note_only_without_rollover = !rolled_over;
+        // The next request must end on a user message, in a new window as well.
+        self.push_synthetic(
+            &mut turn,
+            Block::Text {
+                text: "请继续原任务；任务未完成时继续用工具执行，不要写交接稿。完成后给出不含笔记的公开报告。".into(),
+            },
         );
-        assistant_msg.native_items = output.native_items;
-        turn.messages.push(assistant_msg);
+        self.go_on(turn).await;
+        None
+    }
 
-        if turn.steps_executed >= self.max_steps_per_turn {
-            self.finish_turn(
-                turn,
-                RunStatus::Failed,
-                Some(format!("max steps per turn ({}) exceeded", self.max_steps_per_turn)),
-            )
-            .await;
+    /// Why the turn ends without asking whether the model stopped too early.
+    fn early_stop_blocker(
+        &self,
+        turn: &ActiveTurn,
+        context: &EarlyStopContext,
+        finished_normally: bool,
+    ) -> Option<&'static str> {
+        if turn.early_stop_resumed {
+            Some("resume_limit")
+        } else if !finished_normally {
+            Some("non_normal_finish")
+        } else if context.final_text.trim().is_empty() {
+            Some("empty_text")
+        } else if !harness_types::early_stop::has_continuation_signal(&context.final_text) {
+            Some("no_continuation_structure")
+        } else if !self.pending_turns.is_empty() {
+            Some("user_interrupted")
+        } else if turn.steps_executed >= self.max_steps_per_turn {
+            Some("step_limit")
+        } else {
+            None
+        }
+    }
+
+    fn start_early_stop_decision(&mut self, mut turn: ActiveTurn, context: EarlyStopContext) {
+        let backend = Arc::clone(&self.backend);
+        let cancel = turn.cancel.child_token();
+        turn.phase = InFlightPhase::DecidingEarlyStop(tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let decide = tokio::time::timeout(Duration::from_secs(10), backend.decide_early_stop(context.clone()));
+            let mut decision = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => EarlyStopDecision::unavailable("cancelled"),
+                result = decide => result.unwrap_or_else(|_| EarlyStopDecision::unavailable("decision_timeout")),
+            };
+            decision.duration_ms = started.elapsed().as_millis() as u64;
+            (context, decision)
+        }));
+        self.active_turn = Some(turn);
+    }
+
+    async fn run_tools(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+        turn.note_only_without_rollover = false;
+        let mut blocks = reply_blocks(output.reasoning_text, output.text);
+        blocks.extend(output.tool_calls.iter().map(tool_use_block));
+        self.push_assistant_message(&mut turn, blocks, output.native_items);
+        if let Some(reason) = self.step_limit_reached(&turn) {
+            self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
             return;
         }
 
@@ -255,5 +208,55 @@ where
         let streak = turn.tool_failure_streak.take();
         turn.phase = InFlightPhase::RunningTools(tokio::spawn(runner.run(output.tool_calls, streak)));
         self.active_turn = Some(turn);
+    }
+
+    pub(super) fn step_limit_reached(&self, turn: &ActiveTurn) -> Option<String> {
+        (turn.steps_executed >= self.max_steps_per_turn)
+            .then(|| format!("max steps per turn ({}) exceeded", self.max_steps_per_turn))
+    }
+
+    fn push_assistant_message(
+        &mut self,
+        turn: &mut ActiveTurn,
+        blocks: Vec<Block>,
+        native_items: Vec<harness_types::NativeItem>,
+    ) {
+        let target = turn.last_executed_target.as_ref().expect("executed target");
+        let source = Provenance::Model {
+            provider_id: target.provider_id.clone(),
+            model_id: target.model_id.clone(),
+            tier: target.tier,
+        };
+        let mut message = self.make_message(Role::Assistant, blocks, source);
+        message.native_items = native_items;
+        turn.messages.push(message);
+    }
+}
+
+fn append_paragraph(text: &mut String, more: &str) {
+    if !text.is_empty() && !more.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(more);
+}
+
+fn reply_blocks(reasoning: String, text: String) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    if !reasoning.is_empty() {
+        blocks.push(Block::Reasoning { text: reasoning, signature: None });
+    }
+    if !text.is_empty() {
+        blocks.push(Block::Text { text });
+    }
+    blocks
+}
+
+fn tool_use_block(call: &CollectedToolCall) -> Block {
+    let rationale = call.input.get("rationale").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    Block::ToolUse {
+        call_id: call.call_id.clone(),
+        name: call.name.clone(),
+        input: call.input.clone(),
+        rationale: rationale.map(str::to_owned),
     }
 }

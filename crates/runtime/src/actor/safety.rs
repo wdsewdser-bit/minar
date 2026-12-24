@@ -18,16 +18,12 @@ where
     /// Otherwise (API refusal / content_filter) the blocked step is simply dropped from the next request.
     /// Continue the current turn, never restart it: completed tools stay in the API history or bridge ledger.
     pub(super) fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, bridge_error: bool) -> bool {
-        let stop = |turn: &mut ActiveTurn, code: &str, message: String| {
-            turn.events.push(PersistentEvent::ProviderWarning { code: code.into(), message: message.clone() });
-            turn.warnings.push(EphemeralNotification::ServerWarning { code: code.into(), message });
-        };
         if self.safety_window_switched {
-            stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "新窗口仍被拦截，已停止；建议检查任务内容或开新会话 / Still blocked in the new window; stopped. Review the task or start a new session".into());
+            turn.warn(SAFETY_RETRY_EXHAUSTED_CODE, "新窗口仍被拦截，已停止；建议检查任务内容或开新会话 / Still blocked in the new window; stopped. Review the task or start a new session".into());
             return false;
         }
         if !self.auto_retry_safety_block || turn.cancel.is_cancelled() || !self.pending_turns.is_empty() {
-            stop(turn, "SAFETY_BLOCK_STOPPED", "回复被拦截，未自动重试。".into());
+            turn.warn("SAFETY_BLOCK_STOPPED", "回复被拦截，未自动重试。".into());
             return false;
         }
         if turn.safety_retries < MAX_SAFETY_RETRIES {
@@ -37,7 +33,7 @@ where
                     && self.features.enable_skeletal_handoff
                     && self.tower_engine.is_some();
                 if !can_switch || !self.backend.arm_safety_window_switch(&self.session_id) {
-                    stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
+                    turn.warn(SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
                     return false;
                 }
                 self.safety_switch_pending = true;
@@ -49,19 +45,12 @@ where
             } else {
                 (SAFETY_BLOCK_NOTICE_API, format!("回复被安全分类器拦截，已丢弃被拦步骤并重试（第 {k} 次） / Reply blocked by the safety classifier; blocked step dropped, retrying (attempt {k})"))
             };
-            turn.messages.push(self.make_message(
-                Role::User,
-                vec![Block::HarnessNote { source: "safety_block".into(), text: notice.into() }],
-                Provenance::CoreSynthetic,
-            ));
-            turn.events
-                .push(PersistentEvent::ProviderWarning { code: SAFETY_RETRY_CODE.into(), message: message.clone() });
-            turn.warnings.push(EphemeralNotification::ServerWarning { code: SAFETY_RETRY_CODE.into(), message });
+            self.push_note(turn, "safety_block", notice.into());
+            turn.warn(SAFETY_RETRY_CODE, message);
             return true;
         }
         let n = turn.safety_retries + 1;
-        stop(
-            turn,
+        turn.warn(
             SAFETY_RETRY_EXHAUSTED_CODE,
             format!("连续被拦截 {n} 次，已停止自动重试 / Blocked {n} times in a row; automatic retry stopped"),
         );

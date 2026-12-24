@@ -75,7 +75,7 @@ pub struct OverrideOutcome {
 
 /// What the end of a step or turn did to a temporary override.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RevertOutcome {
+pub struct TierRevertOutcome {
     pub reverted: bool,
     pub from: ResolvedModelTarget,
     pub to: ResolvedModelTarget,
@@ -397,7 +397,7 @@ impl TierRouter {
     }
 
     /// Call this after every step: an override for one step ends here.
-    pub fn on_step_finished(&mut self) -> RevertOutcome {
+    pub fn on_step_finished(&mut self) -> TierRevertOutcome {
         if self.active_override_duration == Some(OverrideDuration::Once) {
             self.revert_to_baseline("once_override_consumed")
         } else {
@@ -406,7 +406,7 @@ impl TierRouter {
     }
 
     /// Call this at the end of every turn, however it ended. A cache check of a pinned switch stays open.
-    pub fn on_turn_finished(&mut self) -> RevertOutcome {
+    pub fn on_turn_finished(&mut self) -> TierRevertOutcome {
         if matches!(self.active_override_duration, Some(OverrideDuration::Turn | OverrideDuration::Once)) {
             return self.revert_to_baseline("turn_idle_revert");
         }
@@ -415,11 +415,11 @@ impl TierRouter {
         self.stay()
     }
 
-    fn stay(&self) -> RevertOutcome {
-        RevertOutcome { reverted: false, from: self.active.clone(), to: self.active.clone(), event: None }
+    fn stay(&self) -> TierRevertOutcome {
+        TierRevertOutcome { reverted: false, from: self.active.clone(), to: self.active.clone(), event: None }
     }
 
-    fn revert_to_baseline(&mut self, reason: &str) -> RevertOutcome {
+    fn revert_to_baseline(&mut self, reason: &str) -> TierRevertOutcome {
         // A check that is still open means that no request ran on the changed thinking level.
         let never_used = self.cache_guard.pending_check().is_some_and(|check| check.is_temporary);
         self.cache_guard.clear_temporary_pending();
@@ -429,7 +429,7 @@ impl TierRouter {
         let from = std::mem::replace(&mut self.active, to.clone());
         // Low for one turn on a middle baseline, then escalated: there is nothing to announce.
         if from == to {
-            return RevertOutcome { reverted: false, from, to, event: None };
+            return TierRevertOutcome { reverted: false, from, to, event: None };
         }
 
         // Going back is a thinking switch in place too, so its first cache read is checked like that of the way there.
@@ -441,7 +441,7 @@ impl TierRouter {
         if let PersistentEvent::EffortChanged { auto_reverted, .. } = &mut event {
             *auto_reverted = true;
         }
-        RevertOutcome { reverted: true, from, to, event: Some(event) }
+        TierRevertOutcome { reverted: true, from, to, event: Some(event) }
     }
 
     /// `base` is what a selector that names only a thinking level starts from.

@@ -281,11 +281,7 @@ where
                     Some(WindowVerdict::Switch) => managed = true,
                     Some(WindowVerdict::Stay(notice)) => {
                         if let Some(text) = notice {
-                            turn.messages.push(self.make_message(
-                                Role::User,
-                                vec![Block::HarnessNote { source: "context_window".into(), text }],
-                                Provenance::CoreSynthetic,
-                            ));
+                            self.push_note(turn, "context_window", text);
                         }
                         return Ok(false);
                     }
@@ -363,11 +359,7 @@ where
                 })
                 .collect();
             if let Some(text) = self.tools.window_switched(&turn.run_id, retained).await {
-                turn.messages.push(self.make_message(
-                    Role::User,
-                    vec![Block::HarnessNote { source: "context_window".into(), text }],
-                    Provenance::CoreSynthetic,
-                ));
+                self.push_note(turn, "context_window", text);
             }
         }
         Ok(true)

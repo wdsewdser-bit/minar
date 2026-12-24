@@ -15,13 +15,14 @@ where
             return;
         }
         if let Some(text) = turn.pending_verdict.take() {
-            turn.messages.push(self.make_message(
-                Role::User,
-                vec![Block::HarnessNote { source: "hot_deploy".into(), text }],
-                Provenance::CoreSynthetic,
-            ));
+            self.push_note(turn, "hot_deploy", text);
         }
         self.launch_next_step(turn).await;
+    }
+
+    pub(super) async fn go_on(&mut self, mut turn: ActiveTurn) {
+        self.before_next_step(&mut turn).await;
+        self.active_turn = Some(turn);
     }
 
     /// Whether moving between these targets rewrites the prefix the provider has cached.
