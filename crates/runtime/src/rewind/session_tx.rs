@@ -272,3 +272,139 @@ impl SessionTx<'_, '_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use harness_store::StoreConfig;
+    use harness_types::DeviceId;
+
+    use super::*;
+
+    fn store_with_session() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        store
+            .write_with(|tx, _| {
+                tx.execute_batch(
+                    "INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','w','w',1);
+                     INSERT INTO stream(id,kind) VALUES('s','session');
+                     INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,
+                                         settings_json,state,created_at_ms,updated_at_ms)
+                         VALUES('s','w','test','test','one','{}','{}','{}','idle',1,1);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        (dir, store)
+    }
+
+    fn warning(code: &str) -> PersistentEvent {
+        PersistentEvent::ProviderWarning { code: code.to_owned(), message: String::new() }
+    }
+
+    fn user_message(text: String) -> Message {
+        Message {
+            id: MessageId::new("m"),
+            seq: 0,
+            role: Role::User,
+            blocks: vec![Block::Text { text }],
+            extracted_notes: Vec::new(),
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::User { device_id: DeviceId::new("d") },
+            is_pinned: false,
+            complete: true,
+            native_items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn events_come_back_with_the_numbers_they_have_in_the_store() {
+        let (_dir, store) = store_with_session();
+        let sid = SessionId::new("s");
+        change_session(&store, &sid, 1, |session| session.append(warning("earlier"))).unwrap();
+
+        let (seen, reported) = change_session(&store, &sid, 2, |session| {
+            session.run_id = Some(RunId::new("r"));
+            session.append(warning("first"))?;
+            session.append_unreported("session.changed", &json!({"patch": 1}))?;
+            session.append(warning("last"))?;
+            Ok((session.last_seq(), session.latest_gseq()?))
+        })
+        .unwrap();
+
+        assert_eq!(reported, [(2, warning("first")), (4, warning("last"))]);
+        let stored: Vec<(u64, u64, String, String, Option<String>, i64)> = store
+            .read_with(|c| {
+                let mut q =
+                    c.prepare("SELECT seq,gseq,type,payload_json,run_id,at_ms FROM event WHERE seq>1 ORDER BY seq")?;
+                let rows =
+                    q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        let kinds: Vec<_> = stored.iter().map(|row| (row.0, row.2.as_str())).collect();
+        assert_eq!(kinds, [(2, "provider.warning"), (3, "session.changed"), (4, "provider.warning")]);
+        assert_eq!(serde_json::from_str::<Value>(&stored[0].3).unwrap(), json!({"code": "first", "message": ""}));
+        assert!(stored.iter().all(|row| row.4.as_deref() == Some("r") && row.5 == 2));
+        assert_eq!(seen, (4, stored[2].1));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_failed_change_leaves_no_event_and_no_blob_file() {
+        let (dir, store) = store_with_session();
+        let result = change_session(&store, &SessionId::new("s"), 1, |session| -> Result<(), _> {
+            session.store_message(&mut user_message("x".repeat(1 << 20)))?;
+            Err(StoreError::InvalidArgument("the next step failed".into()))
+        });
+
+        assert!(matches!(result, Err(StoreError::InvalidArgument(_))));
+        let (events, messages, last_seq): (u64, u64, u64) = store
+            .read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM event), (SELECT COUNT(*) FROM message),
+                            (SELECT last_seq FROM stream WHERE id='s')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!((events, messages, last_seq), (0, 0, 0));
+        let files = fs::read_dir(dir.path().join("blobs")).map_or(0, Iterator::count);
+        assert_eq!(files, 0);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_unknown_session_is_reported_and_not_created() {
+        let (_dir, store) = store_with_session();
+        let result = change_session(&store, &SessionId::new("gone"), 1, |session| session.append(warning("lost")));
+        assert!(matches!(result, Err(StoreError::NotFound { entity: "stream", id }) if id == "gone"));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_message_that_is_stored_again_moves_to_its_newest_event() {
+        let (_dir, store) = store_with_session();
+        let sid = SessionId::new("s");
+        change_session(&store, &sid, 1, |session| session.store_message(&mut user_message("draft".into()))).unwrap();
+        change_session(&store, &sid, 2, |session| session.store_message(&mut user_message("final".into()))).unwrap();
+
+        let rows: Vec<(u64, String)> = store
+            .read_with(|c| {
+                let mut q = c.prepare(
+                    "SELECT m.finalized_seq, m.body_hash FROM message m
+                     JOIN event e ON e.event_id=m.source_event_id AND e.seq=m.finalized_seq",
+                )?;
+                let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 2);
+        let body: Message = serde_json::from_slice(&store.get_blob(&rows[0].1).unwrap().unwrap()).unwrap();
+        assert_eq!(body, Message { seq: 2, ..user_message("final".into()) });
+        store.shutdown().unwrap();
+    }
+}
