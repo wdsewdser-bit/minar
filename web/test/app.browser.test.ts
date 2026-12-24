@@ -50,6 +50,88 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
       assert.equal(await evaluate("!document.querySelector('.back-link')"), true, "the settings page is left");
     });
 
+    await t.test("the first message opens one session and is sent once", async () => {
+      await tab.resize(1440, 900);
+      await start(
+        `
+        window.release = {};
+        const answered = (method, answer) => {
+          backend.replies[method] = (params) => new Promise((done) => { release[method] = () => done(answer(params)); });
+        };
+        answered("session.create", ({ title }) => (backend.addSession("first", title), { session_id: "first", seq: "1" }));
+        answered("turn.send", () => ({ seq: "2" }))`,
+        "document.querySelector('.home')",
+      );
+      const card = (state: string) => `document.querySelector('.attachment-card.${state}')`;
+      const attach = (name: string) =>
+        evaluate(`((input, files) => {
+          files.items.add(new File(["text"], "${name}", { type: "text/plain" }));
+          input.files = files.files;
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        })(document.querySelector(".composer input[type=file]"), new DataTransfer())`);
+      const field = "document.querySelector('[aria-label=消息输入框]')";
+      const write = (text: string) =>
+        evaluate(`${field}.value = "${text}"; ${field}.dispatchEvent(new Event("input", { bubbles: true }))`);
+      const submit = () => evaluate("document.querySelector('form.composer').requestSubmit()");
+      const pick = (id: string) => evaluate(`document.querySelector('[data-session-id=${id}] .session-main').click()`);
+      const calls = (method: string) => `backend.calls.filter((call) => call.method === "${method}")`;
+
+      await attach("plan.txt");
+      await seen(card("is-staged"), "the file waits for its session");
+      await write("submitted once");
+      await submit();
+      await seen("release['session.create']", "the request for a session");
+      await submit();
+      await evaluate("release['session.create']()");
+      await seen("release['turn.send']", "the message is sent");
+      assert.equal(
+        await evaluate("document.querySelector('.send-btn').disabled"),
+        true,
+        "the lock moves to the session",
+      );
+      await submit();
+
+      await write("next message");
+      await attach("next.txt");
+      await seen(card("is-ready"), "the next file is uploaded");
+      await evaluate(`backend.addSession("other", "Other session"); undefined`);
+      await seen("document.querySelector('[data-session-id=other]')", "the other session");
+      await pick("other");
+      await seen(`${field}.value === ""`, "the composer of the other session");
+      await write("other draft");
+      await evaluate("release['turn.send']()");
+      await seen(`!document.querySelector('.send-btn').disabled`, "the other session can send");
+      assert.equal(await evaluate(`${field}.value`), "other draft");
+      await pick("first");
+      await seen(`${field}.value === "next message"`, "the draft written during the sending");
+      assert.equal(await evaluate(`!!${card("is-ready")}`), true, "with its file");
+      assert.equal(await evaluate(`${calls("session.create")}.length`), 1);
+      assert.deepEqual(
+        await evaluate(
+          `${calls("turn.send")}.map(({ params }) => [params.session_id, params.content, params.attachments])`,
+        ),
+        [["first", [{ type: "text", text: "submitted once" }], ["first/plan.txt"]]],
+      );
+    });
+
+    await t.test("the inspector opens from the bottom bar while the session list closes", async () => {
+      await tab.resize(390, 844);
+      await start('backend.addSession("one", "Kept session")');
+      const item = (name: string) =>
+        `[...document.querySelectorAll('.bottom-nav-item')].find((b) => b.innerText.trim() === '${name}')`;
+      await seen(item("会话"), "the bottom bar");
+      await evaluate(`${item("会话")}.click()`);
+      await seen("document.querySelector('.sheet')", "the session list");
+      await evaluate(`${item("检查器")}.click()`);
+      await seen("!document.querySelector('.sheet')", "the list closes");
+      // The list steps back in the history a moment later, which must not close the inspector.
+      await evaluate("new Promise((done) => setTimeout(done, 300))");
+      assert.equal(await evaluate("!!document.querySelector('.wb-inspector.drawer')"), true);
+      await evaluate("history.back()");
+      await seen("!document.querySelector('.wb-inspector')", "Back closes the inspector");
+      assert.equal(await evaluate("!!document.querySelector('.bottom-nav')"), true, "and stays in the App");
+    });
+
     for (const previews of [true, false]) {
       await t.test(
         `tool images open in a viewer over the whole page, previews ${previews ? "on" : "off"}`,

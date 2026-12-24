@@ -85,6 +85,7 @@ export class FakeBackend {
           super(backend);
         }
       },
+      XMLHttpRequest: Upload,
     });
   }
 
@@ -134,6 +135,34 @@ export class FakeBackend {
       });
     }
     socket.notify("subscription.synced", { subscription_key, gseq });
+  }
+}
+
+/** The request that uploads an attachment. Every file is accepted. */
+class Upload {
+  readonly upload = {};
+  status = 0;
+  responseText = "";
+  onload?: () => void;
+  onabort?: () => void;
+  private session_id = "";
+
+  open(_method: string, path: string) {
+    this.session_id = decodeURIComponent(path.split("/")[3]!);
+  }
+
+  setRequestHeader() {}
+
+  send({ name, size, type }: File) {
+    const { session_id } = this;
+    const blob = { blake3: "hash", bytes: size, media_type: type };
+    this.status = 200;
+    this.responseText = JSON.stringify({ id: `${session_id}/${name}`, session_id, name, blob });
+    queueMicrotask(() => this.onload?.());
+  }
+
+  abort() {
+    this.onabort?.();
   }
 }
 
