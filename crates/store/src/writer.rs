@@ -1757,6 +1757,9 @@ impl Store {
                 "after_blake3": &after_blake3,
                 "call_id": call_id.as_ref().map(|c| c.as_str()),
             });
+            if phase == "applied" {
+                describe_applied_change(&mut fc_payload, &path_display, &unified_diff);
+            }
             let metadata = if let Some((job, run)) = origin {
                 fc_payload["bridge_job_id"] = serde_json::json!(job);
                 fc_payload["origin_run_id"] = serde_json::json!(run);
@@ -1897,15 +1900,18 @@ impl Store {
         let CompletePreparedFileChangeRequest { change_id, session_id, unified_diff, event_id, at_ms, .. } = req;
 
         self.write_with_config(move |tx, cfg, created| {
-            let existing: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
+            let existing: Option<(String, String, String, String, Option<String>, Option<String>, String)> = tx
                 .query_row(
-                    "SELECT workspace_id, path_key, operation, phase, before_blake3, call_id
+                    "SELECT workspace_id, path_key, operation, phase, before_blake3, call_id, path_display
                      FROM file_change WHERE id = ?1",
                     params![change_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                    |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+                    },
                 )
                 .optional()?;
-            let Some((fc_ws, fc_path_key, operation, phase, fc_before_blake3, fc_call_id)) = existing else {
+            let Some((fc_ws, fc_path_key, operation, phase, fc_before_blake3, fc_call_id, fc_path_display)) = existing
+            else {
                 return Err(StoreError::NotFound { entity: "file_change", id: change_id.to_string() });
             };
             if phase != "prepared" {
@@ -1954,7 +1960,7 @@ impl Store {
 
             let next_seq = current_seq + 1;
             tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
-            let applied_payload = serde_json::json!({
+            let mut applied_payload = serde_json::json!({
                 "change_id": change_id.as_str(),
                 "workspace_id": &fc_ws,
                 "path_key": &fc_path_key,
@@ -1962,8 +1968,9 @@ impl Store {
                 "before_blake3": &fc_before_blake3,
                 "after_blake3": &after_blake3,
                 "call_id": &fc_call_id,
-            })
-            .to_string();
+            });
+            describe_applied_change(&mut applied_payload, &fc_path_display, &unified_diff);
+            let applied_payload = applied_payload.to_string();
             tx.execute(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
@@ -2210,6 +2217,16 @@ fn validate_file_change_params(req: &RecordFileChangeRequest) -> Result<(), Stor
             "invalid file_change phase: {other}"
         ))),
     }
+}
+
+/// Lets a client list a change without the tool result, which may be truncated or not replayed:
+/// the path as the user spells it (path_key is lower case on Windows) and the size of the edit.
+fn describe_applied_change(payload: &mut Value, path_display: &str, unified_diff: &str) {
+    // Everything before the first hunk is a file header, not an edit.
+    let hunks = || unified_diff.lines().skip_while(|line| !line.starts_with("@@ "));
+    payload["path"] = path_display.into();
+    payload["lines_added"] = hunks().filter(|line| line.starts_with('+')).count().into();
+    payload["lines_removed"] = hunks().filter(|line| line.starts_with('-')).count().into();
 }
 
 pub(crate) fn normalize_workspace_path_key(raw: &str) -> Result<String, StoreError> {
