@@ -163,7 +163,7 @@ pub(super) struct Fixture {
     pub(super) service: Arc<RuntimeService>,
     pub(super) model: Arc<Model>,
     pub(super) admin: Device,
-    restarts: Restarts,
+    pub(super) restarts: Restarts,
     pub(super) _dir: FixtureDir,
 }
 impl Fixture {

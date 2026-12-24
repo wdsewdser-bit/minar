@@ -323,6 +323,27 @@ fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
     f.events(parent, "input.enqueued").into_iter().find(|e| e["notification"]["status"] == status)
 }
 
+/// Start the fence while the children still wait at their gates, then let them run into it.
+async fn parked_manifest(old: &Arc<RuntimeService>, deploy: u64, gates: &[Arc<tokio::sync::Notify>]) -> Vec<u8> {
+    let fence = {
+        let old = old.clone();
+        tokio::spawn(async move { old.hot_fence_manifest(deploy, &crate::HotWriteGate::default()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gates.iter().for_each(|gate| gate.notify_one());
+    tokio::time::timeout(Duration::from_secs(20), fence).await.unwrap().unwrap().unwrap()
+}
+
+/// The next brain on the same store, before it binds a manifest.
+fn next_brain(old: &RuntimeService) -> Arc<RuntimeService> {
+    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+    registry.register(old.registry.get_provider("tiered").unwrap());
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let bindings = old.default_bindings.lock().unwrap().clone();
+    Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher, registry, bindings))
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_new_version() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
@@ -349,29 +370,13 @@ async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_ne
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
     let child_requests = || provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == child).count();
     wait_for(|| (child_requests() == 1).then_some(())).await;
-    // The old gate would refuse here with "subagent job has not settled".
-    let fence = {
-        let old = old.clone();
-        tokio::spawn(async move { old.hot_fence_manifest(61, &crate::HotWriteGate::default()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    release.notify_one();
-    let manifest = tokio::time::timeout(Duration::from_secs(20), fence).await.unwrap().unwrap().unwrap();
+    let manifest = parked_manifest(&old, 61, &[release]).await;
     let packed: Value = serde_json::from_slice(&manifest).unwrap();
     assert_eq!(packed["native_turns"][0]["child"]["child_id"], child.as_str());
     assert_eq!(child_requests(), 1, "the next step must wait for the new version");
     assert!(notice(&f, &sid, "succeeded").is_none());
     old.hot_commit_detach(61, &manifest).await.unwrap();
-    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
-    registry.register(old.registry.get_provider("tiered").unwrap());
-    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
-    let new = Arc::new(RuntimeService::assemble_pre_resume(
-        old.store.clone(),
-        dispatcher,
-        registry,
-        old.default_bindings.lock().unwrap().clone(),
-    ));
+    let new = next_brain(&old);
     new.hot_bind_manifest(&manifest).await.unwrap();
     new.hot_attach_after_go(&manifest).await.unwrap();
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_SAW_CHILD".into() }]);
@@ -422,13 +427,7 @@ async fn hot_deploy_refused_at_commit_keeps_the_other_subagent_on_the_old_versio
     let [kept, stopped] = [0, 1].map(|i| started[i]["child_id"].as_str().unwrap().to_owned());
     let child_requests = || provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() != sid).count();
     wait_for(|| (child_requests() == 2).then_some(())).await;
-    let fence = {
-        let old = old.clone();
-        tokio::spawn(async move { old.hot_fence_manifest(62, &crate::HotWriteGate::default()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    gates.iter().for_each(|gate| gate.notify_one());
-    let manifest = tokio::time::timeout(Duration::from_secs(20), fence).await.unwrap().unwrap().unwrap();
+    let manifest = parked_manifest(&old, 62, &gates).await;
     let mut packed: Value = serde_json::from_slice(&manifest).unwrap();
     // The stopped child comes last, so an early change to the other one would show.
     packed["native_turns"].as_array_mut().unwrap().sort_by_key(|turn| turn["child"]["child_id"] == stopped.as_str());
@@ -444,6 +443,50 @@ async fn hot_deploy_refused_at_commit_keeps_the_other_subagent_on_the_old_versio
     assert_eq!(done["notification"]["child_id"], kept.as_str());
     assert!(done["notification"]["output"].as_str().unwrap().contains("KEPT_DONE_ON_OLD"));
     f.shutdown().await;
+}
+
+/// The switch goes on without a child whose session refuses its run, and its parent hears about it once.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_deploy_reports_a_subagent_that_the_new_version_cannot_adopt() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let old = f.service.clone();
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(
+        gate.clone(),
+        tool_call_events(
+            "child-read",
+            "read",
+            json!({"path":"missing.txt", "rationale":"inspect a file before the hot switch"}),
+        ),
+    ));
+    provider.push_low(tool_call_events("bg-refused", "subagent", json!({"brief":"scan", "context":"fresh"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent idle".into() }]);
+    send(&f, &sid, "hot-refused-child").await;
+    f.finalized(&sid).await;
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    wait_for(|| provider.requests.lock().unwrap().iter().any(|r| r.session_id.as_str() == child).then_some(())).await;
+    let manifest = parked_manifest(&old, 63, &[gate]).await;
+    old.hot_commit_detach(63, &manifest).await.unwrap();
+    let new = next_brain(&old);
+    new.hot_bind_manifest(&manifest).await.unwrap();
+    let (_, session, _) = new.hot_sessions().into_iter().find(|(id, ..)| *id == child).unwrap();
+    session.shutdown().await.unwrap();
+
+    new.hot_attach_after_go(&manifest).await.unwrap();
+
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent read the notice".into() }]);
+    let error = new.hot_resume_native(63, None, Some("[部署 63] 已切换到 next。")).await.unwrap_err();
+    assert!(error.contains(&child), "the broken session is named: {error}");
+    let ended = wait_for(|| notice(&f, &sid, "failed")).await;
+    assert_eq!(ended["notification"]["child_id"], child.as_str());
+    wait_for(|| (f.events(&sid, "run.finished").len() >= 2).then_some(())).await;
+    let notices =
+        f.events(&sid, "input.enqueued").into_iter().filter(|e| e["notification"]["child_id"] == child.as_str());
+    assert_eq!(notices.count(), 1);
+    assert_eq!(f.events(&child, "run.finished").len(), 1);
+    assert!(new.registry.subagent_runs.lock().unwrap().is_empty());
+    new.shutdown().await;
 }
 
 #[harness_fixture_test::test]

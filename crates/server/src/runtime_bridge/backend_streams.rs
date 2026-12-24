@@ -2,6 +2,62 @@
 
 use super::*;
 
+/// `backend["live"]` of a parked step: what the next brain needs to go on writing the same live message.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct LiveHandoff {
+    pub state: TurnLiveState,
+    step: String,
+    session: String,
+    run: String,
+    provider: String,
+    model: String,
+    window: Option<u64>,
+    source: Option<String>,
+    physical: Option<u64>,
+    clamped: bool,
+    sampled: bool,
+}
+
+impl LiveHandoff {
+    pub(super) fn route(&self) -> (&str, &str) {
+        (&self.provider, &self.model)
+    }
+
+    /// The wrapper of the parked step around the stream that carries on with it.
+    pub(super) fn resume(self, inner: ModelStream, dispatcher: Dispatcher) -> LiveBridgeStream {
+        LiveBridgeStream {
+            inner,
+            dispatcher,
+            session_id: self.session,
+            step_id: self.step,
+            run_id: self.run,
+            live_state: Arc::new(Mutex::new(self.state)),
+            provider_id: self.provider,
+            model_id: self.model,
+            context_window: self.window,
+            context_window_source: self.source,
+            physical_window: self.physical,
+            clamped: self.clamped,
+            has_context_snapshot: self.sampled,
+            hot_durable: true,
+            part_failure: None,
+            pending_event: None,
+            stream_open: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+/// `backend["adapter"]` of a parked Claude step: the state of its native conversation reference.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct AdapterHandoff {
+    pub expected: Option<String>,
+    pub persisted: Option<String>,
+    pub warned: bool,
+    pub ack: Option<u64>,
+    /// Always set for a step that can be parked; reading a manifest without it fails.
+    pub kind: Option<String>,
+}
+
 impl Stream for LiveBridgeStream {
     type Item = std::result::Result<ModelEvent, ProviderError>;
 
@@ -22,13 +78,7 @@ impl Stream for LiveBridgeStream {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
-                    item.payload["live"] = json!({
-                        "state": *self.live_state.lock().unwrap(), "step":self.step_id,
-                        "session":self.session_id, "run":self.run_id,
-                        "provider":self.provider_id,"model":self.model_id,
-                        "window":self.context_window,"source":self.context_window_source,
-                        "physical":self.physical_window,"clamped":self.clamped,"sampled":self.has_context_snapshot,
-                    });
+                    item.payload["live"] = json!(self.handoff());
                 }
             }
             let context_tokens = match &event {
@@ -159,6 +209,22 @@ impl Stream for LiveBridgeStream {
 }
 
 impl LiveBridgeStream {
+    fn handoff(&self) -> LiveHandoff {
+        LiveHandoff {
+            state: self.live_state.lock().unwrap().clone(),
+            step: self.step_id.clone(),
+            session: self.session_id.clone(),
+            run: self.run_id.clone(),
+            provider: self.provider_id.clone(),
+            model: self.model_id.clone(),
+            window: self.context_window,
+            source: self.context_window_source.clone(),
+            physical: self.physical_window,
+            clamped: self.clamped,
+            sampled: self.has_context_snapshot,
+        }
+    }
+
     fn flush_parts(&mut self) {
         let Some(failure) = self.part_failure.take() else { return };
         let flush = self.dispatcher.flush_stream_parts();
@@ -273,10 +339,12 @@ impl Stream for AgyModelStreamAdapter {
                                 if !self.checkpoints_committed {
                                     continue;
                                 }
-                                item.payload["adapter"] = json!({
-                                    "expected":self.expected_resume_ref,"persisted":self.persisted_ref,
-                                    "warned":self.warned_divergence,"ack":self.pending_context_ack,
-                                    "kind":self.checkpoint_sink.as_ref().map(|s| &s.backend_kind)
+                                item.payload["adapter"] = json!(AdapterHandoff {
+                                    expected: self.expected_resume_ref.clone(),
+                                    persisted: self.persisted_ref.clone(),
+                                    warned: self.warned_divergence,
+                                    ack: self.pending_context_ack,
+                                    kind: self.checkpoint_sink.as_ref().map(|s| s.backend_kind.clone()),
                                 });
                             }
                         }
