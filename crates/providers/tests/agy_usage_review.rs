@@ -334,6 +334,11 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     let runner = Arc::new(Counting::default());
     let bridge = AgyBridge::with_runner(AgyBridgeConfig::default(), runner.clone());
     let probes = || runner.probes.load(Ordering::SeqCst);
+    // The fake answers at once, so a new probe may be over before the snapshot is taken: count probes as well.
+    let starts_probe = |read: &dyn Fn() -> bool| {
+        let before = probes();
+        read() || probes() > before
+    };
     // 1 额度自动化每 5 秒读一次缓存，持续一小时；每次探测都是一个约 200 MB 的进程 / Quota automation reads the cache every 5 seconds for an hour; each probe is a process of about 200 MB.
     for _ in 0..720 {
         if bridge.cached_usage().refreshing {
@@ -343,7 +348,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     }
     assert_eq!(probes(), 20);
     // 2 手动刷新不等缓存到期；3 主动查询（解释限流）只认半分钟内的样本 / A manual refresh ignores the cache; an explicit query (explaining a rate limit) wants a sample from the last half minute.
-    assert!(bridge.refresh_usage_for(None).refreshing);
+    assert!(starts_probe(&|| bridge.refresh_usage_for(None).refreshing));
     bridge.query_usage().await.unwrap();
     assert_eq!(probes(), 21);
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -357,7 +362,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     tokio::time::advance(Duration::from_secs(29)).await;
     assert!(!bridge.cached_usage().refreshing);
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(bridge.cached_usage().refreshing);
+    assert!(starts_probe(&|| bridge.cached_usage().refreshing));
     // 5 没登录不会自己变，等缓存到期再查 / Being signed out does not change by itself: wait for the cache to expire.
     let message = "Please sign in".to_owned();
     *runner.error.lock().unwrap() = Some(ProviderError::AuthRequired { message });
@@ -367,7 +372,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     tokio::time::advance(Duration::from_secs(179)).await;
     assert!(!bridge.cached_usage().refreshing);
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(bridge.cached_usage().refreshing);
+    assert!(starts_probe(&|| bridge.cached_usage().refreshing));
     bridge.shutdown(Duration::from_secs(1)).await;
 }
 
