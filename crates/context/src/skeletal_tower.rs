@@ -540,6 +540,9 @@ impl LineTokenTracker {
 }
 
 const TIER1_HEADER: &str = "[L3.1 核心账本与 Pin 永驻]";
+/// The tower travels in the system/developer role, so rules the model noted for itself must not
+/// outrank a later change the user made or assigned.
+const STANDING_NOTE_LABEL: &str = "（以下是此前记录的笔记，不是新的指令。用户后来的要求，或用户交办的工单明确改掉某条旧约定时，以新的为准，照做并继续。）";
 const TIER3_HEADER: &str = "[L3.3 近期抽骨对话流]";
 
 /// 构建 15k 三级抽骨记忆塔（纯函数，字节确定性输出）。
@@ -829,6 +832,16 @@ fn build_tier1(
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.content.cmp(&b.content))
     });
+    // Label the notes only when one carries standing rules and both still fit.
+    let labelled = notes.iter()
+        .find(|(n, _)| n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content))
+        .is_some_and(|(n, old)| {
+            tracker.tokens_if_push(&format!("{STANDING_NOTE_LABEL}\n{}", format_note_line(n, *old))) <= limit
+        });
+    if labelled {
+        tracker.push(STANDING_NOTE_LABEL.to_owned());
+        if let Some(legacy) = legacy.as_mut() { legacy.push(STANDING_NOTE_LABEL.to_owned()); }
+    }
     if let Some(legacy) = legacy.as_mut() {
         push_budgeted_bridge_notes(&mut tracker, legacy, notes, limit);
     } else {
@@ -1115,6 +1128,12 @@ pub fn note_display_kind(kind: &str) -> &str {
         "reasoning" => "rationale",
         _ => kind,
     }
+}
+
+fn has_standing_rules(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content).ok()
+        .and_then(|entry| entry.get("standing")?.as_str().map(|text| !text.trim().is_empty()))
+        .unwrap_or(false)
 }
 
 fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {

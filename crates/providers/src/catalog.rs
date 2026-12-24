@@ -94,7 +94,6 @@ impl ProviderConfig {
         out
     }
 
-    /// Process-local opt-in for the native API adapter, not a saved provider field.
     pub fn same_origin(&self, other: &Self) -> bool {
         match (reqwest::Url::parse(&self.base_url), reqwest::Url::parse(&other.base_url)) {
             (Ok(a), Ok(b)) => a.origin() == b.origin(),
@@ -102,9 +101,11 @@ impl ProviderConfig {
         }
     }
 
+    /// The stable developer prefix is on unless the server process sets the variable to 0;
+    /// this is not a saved provider field.
     pub fn responses_config(&self, api_key: String) -> ResponsesConfig {
         let enabled = std::env::var("HARNESS_OPENAI_STABLE_DEVELOPER_PREFIX")
-            .is_ok_and(|value| value == "1");
+            .map_or(true, |value| value.trim() != "0");
         self.responses_config_with_opt_in(api_key, enabled)
     }
 

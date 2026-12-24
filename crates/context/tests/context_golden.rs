@@ -2080,3 +2080,31 @@ fn shorter_historical_decision_does_not_evict_current_bridge_step() {
     assert!(tower.tier1_tokens <= 650);
 
 }
+
+#[test]
+fn standing_rules_in_a_ledger_note_are_labelled_as_replaceable() {
+    let render = |content: &str, tier1_tokens: u64| build_skeletal_tower(
+        &SkeletalTowerInput {
+            budget: TowerBudget { total_tokens: 4000, tier1_tokens, tier2_tokens: 500, tier3_tokens: 500 },
+            core_ledger_summary: String::new(),
+            pinned_items: vec![],
+            notes: vec![LedgerNoteEntry {
+                id: "bridge-ledger-one".into(), kind: "progress".into(), task_key: Some("queue".into()),
+                status: Some("active".into()), content: content.into(), evidence_seq: Some(1), is_pinned: false,
+            }],
+            hot_files: vec![],
+            chapter_cards: vec![],
+            messages: vec![make_user_msg(1, vec![Block::Text { text: "处理工单".into() }])],
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        },
+        &HarnessFeatures::ultra_saver(),
+    ).tier1_text;
+    let rules = r#"{"task_id":"queue","standing":"User's 8 rules apply"}"#;
+    let text = render(rules, 2000);
+    let label = text.find("以新的为准").expect("label");
+    assert!(label < text.find("User's 8 rules apply").unwrap());
+    assert!(!render(r#"{"task_id":"queue","text":"done"}"#, 2000).contains("以新的为准"));
+    // A tight budget drops the label, never the note.
+    let tight = render(rules, 60);
+    assert!(tight.contains("User's 8 rules apply") && !tight.contains("以新的为准"));
+}

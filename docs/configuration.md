@@ -129,7 +129,7 @@ Minar starts the gateway itself and sets most of these. They matter when it is r
 
 | Variable | What it does |
 |---|---|
-| `HARNESS_OPENAI_STABLE_DEVELOPER_PREFIX` | Set to 1 to try the [stable developer prefix](responses-stable-prefix.md) |
+| `HARNESS_OPENAI_STABLE_DEVELOPER_PREFIX` | Set to 0 to turn off the [stable developer prefix](responses-stable-prefix.md), which is on by default |
 | `HARNESS_CLAUDE_EVENT_TRACE` | File to append the type and size of every Claude event to, without any content |
 | `HARNESS_BUILD_COMMIT_OVERRIDE` | Commit recorded in the binary at build time |
 
