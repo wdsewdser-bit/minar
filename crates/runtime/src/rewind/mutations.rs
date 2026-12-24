@@ -263,7 +263,7 @@ pub fn execute_store_upsert_hot_files(
 
             let mut events = Vec::with_capacity(files.len());
             for file in files {
-                let path_key = file.path_display.replace('\\', "/").to_lowercase();
+                let path_key = crate::tower::hot_file_path_key(&file.path_display);
                 // 调用方（在线 Actor）已完成唯一一次合并：此处与事件载荷都原样写入，
                 // 不再参照库内旧行的 is_pinned 二次合并，避免表行/事件与在线内存状态分叉。
                 // The live actor already performed the single merge: persist the payload verbatim so the
@@ -376,10 +376,7 @@ pub fn query_tx_writes_and_preflight(
                 saw_preflight_event = true;
                 let payload_str: String = row.get(0)?;
                 if let Ok(payload_val) = serde_json::from_str::<Value>(&payload_str) {
-                    if let Ok(ev) = serde_json::from_value::<PersistentEvent>(json!({
-                        "type": "preflight.checked",
-                        "data": payload_val,
-                    })) {
+                    if let Ok(ev) = PersistentEvent::decode("preflight.checked", payload_val) {
                         if let PersistentEvent::PreflightChecked {
                             tier1_syntax_passed,
                             tier1_syntax_failed,

@@ -137,33 +137,25 @@ pub fn reconstruct_session_context_up_to(
     for (idx, rec) in events.iter().enumerate().rev() {
         if rec.event_type == "checkpoint.sealed" {
             if let Ok(PersistentEvent::CheckpointSealed { context_hash, .. }) =
-                serde_json::from_value::<PersistentEvent>(json!({
-                    "type": rec.event_type,
-                    "data": rec.payload_json,
-                }))
+                PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
             {
-                if let Some(bytes) = store.get_blob(&context_hash)? {
-                    if let Ok(spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                        if !spec.active_messages.is_empty()
-                            || !events[..idx].iter().any(|e| {
-                                matches!(
-                                    e.event_type.as_str(),
-                                    "message.finalized" | "checkpoint.sealed" | "context.activated"
-                                )
-                            })
-                        {
-                            baseline = Some((idx, spec, false));
-                            break;
-                        }
+                if let Some(spec) = load_spec(store, &context_hash)? {
+                    if !spec.active_messages.is_empty()
+                        || !events[..idx].iter().any(|e| {
+                            matches!(
+                                e.event_type.as_str(),
+                                "message.finalized" | "checkpoint.sealed" | "context.activated"
+                            )
+                        })
+                    {
+                        baseline = Some((idx, spec, false));
+                        break;
                     }
                 }
             }
         } else if rec.event_type == "context.activated" {
             if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
-                serde_json::from_value::<PersistentEvent>(json!({
-                    "type": rec.event_type,
-                    "data": rec.payload_json,
-                }))
+                PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
             {
                 if matches!(
                     reason,
@@ -171,11 +163,9 @@ pub fn reconstruct_session_context_up_to(
                         | ContextActivationReason::Revert
                         | ContextActivationReason::RewindSquash
                 ) {
-                    if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
-                        if let Ok(spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                            baseline = Some((idx, spec, true));
-                            break;
-                        }
+                    if let Some(spec) = load_spec(store, &context_spec_ref.blake3)? {
+                        baseline = Some((idx, spec, true));
+                        break;
                     }
                 }
             }
@@ -211,10 +201,7 @@ pub fn reconstruct_session_context_up_to(
                 }
                 if rec.event_type == "checkpoint.sealed" {
                     if let Ok(PersistentEvent::CheckpointSealed { context_hash, .. }) =
-                        serde_json::from_value::<PersistentEvent>(json!({
-                            "type": rec.event_type,
-                            "data": rec.payload_json,
-                        }))
+                        PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
                     {
                         if let Some(bytes) = store.get_blob(&context_hash)? {
                             if let Ok(prev_spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
@@ -235,10 +222,7 @@ pub fn reconstruct_session_context_up_to(
                     }
                 } else if rec.event_type == "context.activated" {
                     if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
-                        serde_json::from_value::<PersistentEvent>(json!({
-                            "type": rec.event_type,
-                            "data": rec.payload_json,
-                        }))
+                        PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
                     {
                         if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
                             if let Ok(prev_spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
@@ -286,10 +270,7 @@ pub fn reconstruct_session_context_up_to(
         {
             continue;
         }
-        let Ok(ev) = serde_json::from_value::<PersistentEvent>(json!({
-            "type": rec.event_type,
-            "data": rec.payload_json,
-        })) else {
+        let Ok(ev) = PersistentEvent::decode(&rec.event_type, rec.payload_json) else {
             continue;
         };
 
@@ -393,10 +374,8 @@ pub fn reconstruct_session_context_up_to(
                 } else {
                     let spec_opt = if at_baseline {
                         baseline_spec.take().map(|(s, _)| s)
-                    } else if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
-                        serde_json::from_slice::<ContextSpecPayload>(&bytes).ok()
                     } else {
-                        None
+                        load_spec(store, &context_spec_ref.blake3)?
                     };
                     if let Some(spec) = spec_opt {
                         if matches!(
@@ -443,10 +422,8 @@ pub fn reconstruct_session_context_up_to(
                 if !before_baseline {
                     let spec_opt = if at_baseline {
                         baseline_spec.take().map(|(s, _)| s)
-                    } else if let Some(bytes) = store.get_blob(&context_hash)? {
-                        serde_json::from_slice::<ContextSpecPayload>(&bytes).ok()
                     } else {
-                        None
+                        load_spec(store, &context_hash)?
                     };
                     if let Some(spec) = spec_opt {
                         if let Some(ts) = spec.last_cache_activity_ms {

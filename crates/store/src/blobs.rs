@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::StoreError;
+use crate::{CachedSql, StoreError};
 
 pub const INLINE_BLOB_THRESHOLD: usize = 32 * 1024;
 pub const DEFAULT_FAIL_CLOSED_FREE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -261,12 +261,14 @@ pub(crate) fn commit_staged_blob_in_tx(
     match staged {
         StagedBlob::Inline { blob_ref, bytes } => {
             let existing: Option<String> = tx
-                .query_row("SELECT storage FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| row.get(0))
+                .query_row_cached("SELECT storage FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             if existing.as_deref() == Some("inline") {
                 return Ok(blob_ref);
             }
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)
                  ON CONFLICT(hash) DO UPDATE SET
@@ -281,9 +283,11 @@ pub(crate) fn commit_staged_blob_in_tx(
             let relpath = format!("blobs/{}", blob_ref.blake3);
             let final_path = root_dir.join(&relpath);
             let existing: Option<(String, Option<String>)> = tx
-                .query_row("SELECT storage, relpath FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
+                .query_row_cached(
+                    "SELECT storage, relpath FROM blob WHERE hash = ?1",
+                    params![blob_ref.blake3],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
                 .optional()?;
             let had_file_row = matches!(existing.as_ref(), Some((s, Some(r))) if s == "file" && r == &relpath);
 
@@ -326,7 +330,7 @@ pub(crate) fn commit_staged_blob_in_tx(
                 }
             }
 
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)
                  ON CONFLICT(hash) DO UPDATE SET
@@ -375,7 +379,7 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
     }
 
     let existing: Option<(String, Option<String>)> = tx
-        .query_row("SELECT storage, relpath FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| {
+        .query_row_cached("SELECT storage, relpath FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()?;
@@ -384,7 +388,7 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
         if matches!(existing.as_ref(), Some((s, _)) if s == "inline") {
             return Ok(blob_ref);
         }
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)
              ON CONFLICT(hash) DO UPDATE SET
@@ -427,7 +431,7 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
     }
 
     if !had_file_row {
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)
              ON CONFLICT(hash) DO UPDATE SET
@@ -528,7 +532,7 @@ fn create_unique_tmp_path(blobs_dir: &Path, blake3_hex: &str) -> Result<PathBuf,
 
 pub fn get_blob_with_conn(conn: &Connection, root_dir: &Path, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
     let row: Option<(String, Option<Vec<u8>>, Option<String>)> = conn
-        .query_row("SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1", params![hash], |r| {
+        .query_row_cached("SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1", params![hash], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?;
@@ -553,6 +557,7 @@ pub fn get_blob_with_conn(conn: &Connection, root_dir: &Path, hash: &str) -> Res
 /// Read an immutable reference under a strict allocation cap. Treat a stale,
 /// corrupt, evicted or unreadable body as unavailable; never load an oversized
 /// file just to discover that its length no longer matches the database.
+/// The media type is not compared: equal bytes share one row, which keeps the type of whoever stored them first.
 pub fn read_verified_blob_with_conn(
     conn: &Connection,
     root_dir: &Path,
@@ -567,10 +572,10 @@ pub fn read_verified_blob_with_conn(
     }
     let mut stmt = conn.prepare_cached(
         "SELECT storage, CASE WHEN storage='inline' AND octet_length(inline_data)=byte_len THEN inline_data END
-         FROM blob WHERE hash=?1 AND byte_len=?2 AND media_type=?3
+         FROM blob WHERE hash=?1 AND byte_len=?2
            AND (storage='inline' OR (storage='file' AND relpath='blobs/'||hash))",
     )?;
-    let mut rows = stmt.query(params![hash, reference.bytes, reference.media_type])?;
+    let mut rows = stmt.query(params![hash, reference.bytes])?;
     let Some(row) = rows.next()? else { return Ok(None) };
     let bytes = if row.get::<_, String>(0)? == "inline" {
         let Some(data) = row.get::<_, Option<Vec<u8>>>(1)? else { return Ok(None) };
@@ -588,7 +593,7 @@ pub fn read_verified_blob_with_conn(
 
 pub fn get_blob_meta_with_conn(conn: &Connection, hash: &str) -> Result<Option<BlobRecord>, StoreError> {
     let row: Option<(String, String, i64, String, String, Option<String>, i64)> = conn
-        .query_row(
+        .query_row_cached(
             "SELECT hash, rev_short, byte_len, media_type, storage, relpath, created_at_ms
              FROM blob WHERE hash = ?1",
             params![hash],
@@ -619,7 +624,7 @@ pub fn link_event_blob_in_tx(
     if event_id.is_empty() || blob_hash.is_empty() || purpose.is_empty() {
         return Ok(());
     }
-    tx.execute(
+    tx.execute_cached(
         "INSERT OR IGNORE INTO event_blob (event_id, blob_hash, purpose)
          SELECT ?1, hash, ?3 FROM blob WHERE hash = ?2",
         params![event_id, blob_hash, purpose],
@@ -700,7 +705,7 @@ pub fn issue_evidence_handle_in_tx(
         blake3::hash(format!("evh-nonce:{pid}:{now}:{seq}:{rand_bits}:{session_id}:{blob_hash}").as_bytes()).to_hex();
     let handle = format!("evh_{}", &digest[..24]);
     let source_tool = if meta.source_tool.trim().is_empty() { "bash" } else { meta.source_tool.trim() };
-    tx.execute(
+    tx.execute_cached(
         "INSERT INTO evidence_handle(
             handle, session_id, blob_hash, captured_bytes,
             stdout_truncated, stderr_truncated, stdout_lossy, stderr_lossy,
@@ -744,7 +749,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
 
     // 1. Lookup handle in session-scoped ledger. Do not leak existence across sessions.
     let row = tx
-        .query_row(
+        .query_row_cached(
             "SELECT blob_hash, captured_bytes, stdout_truncated, stderr_truncated,
                     stdout_lossy, stderr_lossy, streams_merged_not_interleaved, read_bytes, source_tool
              FROM evidence_handle
@@ -791,7 +796,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
     let rem_quota = if is_exempt {
         usize::MAX
     } else {
-        let session_read_i64: i64 = tx.query_row(
+        let session_read_i64: i64 = tx.query_row_cached(
             "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
                AND handle NOT IN (
                    SELECT handle FROM evidence_handle
@@ -858,7 +863,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
         }
         BlobStorageKind::Inline => {
             let inline_data: Option<Vec<u8>> = tx
-                .query_row("SELECT inline_data FROM blob WHERE hash = ?1", params![&blob_hash], |r| r.get(0))
+                .query_row_cached("SELECT inline_data FROM blob WHERE hash = ?1", params![&blob_hash], |r| r.get(0))
                 .optional()?
                 .flatten();
             let Some(data) = inline_data else {
@@ -910,11 +915,11 @@ pub fn read_evidence_slice_by_handle_in_tx(
     // 7. Record read-back metering in handle table, read log, and meta summary.
     let now = now_ms_blobs();
     let caller = if req.caller.trim().is_empty() { "gateway" } else { req.caller.trim() };
-    tx.execute(
+    tx.execute_cached(
         "UPDATE evidence_handle SET read_bytes = read_bytes + ?1 WHERE handle = ?2",
         params![i64::try_from(bytes_read).unwrap_or(i64::MAX), handle],
     )?;
-    tx.execute(
+    tx.execute_cached(
         "INSERT INTO evidence_read_log(
             session_id, handle, caller, anchor, slice_start, slice_end, bytes_read, created_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -929,7 +934,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
             now,
         ],
     )?;
-    let (total_read_bytes, total_calls): (i64, i64) = tx.query_row(
+    let (total_read_bytes, total_calls): (i64, i64) = tx.query_row_cached(
         "SELECT COALESCE(SUM(bytes_read), 0), COUNT(*) FROM evidence_read_log WHERE session_id = ?1",
         params![session_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -942,7 +947,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
         "last_caller": caller,
         "updated_at_ms": now,
     });
-    tx.execute(
+    tx.execute_cached(
         "INSERT INTO meta(key, value_json) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
         params![format!("evidence_read_meter:{session_id}"), meter_val.to_string()],
@@ -982,7 +987,7 @@ fn record_evidence_read_in_tx(
 ) -> Result<(), StoreError> {
     let now = now_ms_blobs();
     let caller = if caller.trim().is_empty() { "gateway" } else { caller.trim() };
-    tx.execute(
+    tx.execute_cached(
         "INSERT INTO evidence_read_log(
             session_id, handle, caller, anchor, slice_start, slice_end, bytes_read, created_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -997,7 +1002,7 @@ fn record_evidence_read_in_tx(
             now,
         ],
     )?;
-    let (total_read_bytes, total_calls): (i64, i64) = tx.query_row(
+    let (total_read_bytes, total_calls): (i64, i64) = tx.query_row_cached(
         "SELECT COALESCE(SUM(bytes_read), 0), COUNT(*) FROM evidence_read_log WHERE session_id = ?1",
         params![session_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1010,7 +1015,7 @@ fn record_evidence_read_in_tx(
         "last_caller": caller,
         "updated_at_ms": now,
     });
-    tx.execute(
+    tx.execute_cached(
         "INSERT INTO meta(key, value_json) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
         params![format!("evidence_read_meter:{session_id}"), meter_val.to_string()],
@@ -1040,7 +1045,7 @@ pub fn read_evidence_slice_in_tx(
     max_session_bytes: Option<usize>,
 ) -> Result<EvidenceSlice, StoreError> {
     let sid = session_id.trim();
-    let session_read_i64: i64 = tx.query_row(
+    let session_read_i64: i64 = tx.query_row_cached(
         "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
            AND handle NOT IN (
                SELECT handle FROM evidence_handle
@@ -1089,7 +1094,7 @@ fn read_evidence_slice_core(
     }
 
     let event_ids: Vec<String> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT e.event_id
              FROM event_blob eb
              JOIN event e ON e.event_id = eb.event_id
@@ -1131,7 +1136,7 @@ fn read_evidence_slice_core(
         }
         BlobStorageKind::Inline => {
             let inline_data: Option<Vec<u8>> = conn
-                .query_row("SELECT inline_data FROM blob WHERE hash = ?1", params![blob_hash], |r| r.get(0))
+                .query_row_cached("SELECT inline_data FROM blob WHERE hash = ?1", params![blob_hash], |r| r.get(0))
                 .optional()?
                 .flatten();
             let Some(data) = inline_data else {
@@ -1182,6 +1187,16 @@ fn read_evidence_slice_core(
         content_type: record.blob_ref.media_type,
         clipped,
     })
+}
+
+/// Checks a large evidence file before the writer is taken, because hashing it would hold up every
+/// other write. The page digests stay cached, so the transaction only checks the pages it returns.
+/// A failure is left to the transaction, which repeats every check.
+pub(crate) fn verify_evidence_file(conn: &Connection, root_dir: &Path, blob_hash: &str) {
+    let Ok(Some(record)) = get_blob_meta_with_conn(conn, blob_hash) else { return };
+    let (BlobStorageKind::File, Some(relpath)) = (record.storage, record.relpath) else { return };
+    let Ok(len) = usize::try_from(record.blob_ref.bytes) else { return };
+    let _ = evidence_window(&root_dir.join(relpath), len, blob_hash, EvidenceAnchor::Head, 0);
 }
 
 // Files are content-addressed. Cache only page digests derived from a verified

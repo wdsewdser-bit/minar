@@ -2,7 +2,7 @@
 //! 4-layer deterministic sandwich context assembler (SPEC 4.1 & DESIGN 5.3).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::io::BufWriter;
 
 use harness_types::backend::{RequestCapabilities, SquashStrategy};
 use harness_types::events::{BlobRef, Block, Message, PrefetchedSlice, Provenance, Role};
@@ -13,9 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::note_parser::strip_historical_thinking;
-use crate::skeletal_tower::{
-    build_skeletal_tower, effective_context_limit, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
-};
+use crate::skeletal_tower::{build_skeletal_tower, effective_context_limit, SkeletalTowerInput, TowerBudget};
 use crate::{estimate_message_tokens, estimate_tokens, normalize_message, normalize_newlines};
 
 /// Layer 1 推荐体积上限（SPEC 4.1：<= 1,800 Tokens）/ Layer 1 recommended budget ceiling.
@@ -126,58 +124,41 @@ pub fn build_review_subagent_brief(shared_prefix: &str, perspective: &UltraRevie
     }
 }
 
-/// 三明治拼装纯函数输入 / Pure input for 4-layer sandwich assembly.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Everything one request is assembled from.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SandwichInput {
     pub epoch_no: u64,
     pub features: HarnessFeatures,
     pub capabilities: RequestCapabilities,
-    #[serde(default)]
     pub limits: ContextLimits,
     pub model_window: u64,
     pub max_output_reserve: u64,
-    /// Layer 1 核心工程纪律提示词 / Layer 1 engineering discipline prompt.
+    /// Layer 1: engineering discipline prompt.
     pub core_discipline: String,
-    /// Layer 2 项目规则摘要（CLAUDE.md / AGENTS.md）/ Layer 2 project instructions summary.
+    /// Layer 2: project instructions (CLAUDE.md / AGENTS.md).
     pub project_instructions: String,
-    /// Layer 2 顶层目录树 / Layer 2 top-level workspace tree.
+    /// Layer 2: top-level workspace tree.
     pub directory_tree: String,
-    /// Layer 2 已挂载 MCP / Skills 单行索引 / Layer 2 mounted MCP/Skills single-line entries.
-    #[serde(default)]
+    /// Layer 2: one line per mounted MCP server or skill.
     pub mcp_skills_index: Vec<String>,
-    /// Layer 2 当前四档位可用模型别名清单（使用 BTreeMap 保证顺序确定性）。
-    /// Layer 2 available 4-tier model alias list (BTreeMap for deterministic order).
-    #[serde(default)]
+    /// Layer 2: model aliases per tier. The map keeps their order stable.
     pub available_tier_models: BTreeMap<Tier, Vec<String>>,
-    /// 当前 epoch 已锁定的 Layer 3 静态底座文本（若提供则原样复用保证字节锁定）。
-    /// Pre-sealed Layer 3 text locked for the current epoch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Layer 3 text locked for the current epoch; reused verbatim when present.
     pub sealed_layer3_text: Option<String>,
-    /// 若未提供 sealed_layer3_text，可现场由抽骨输入构建 Layer 3 / Optional skeletal tower input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Source for Layer 3 when no locked text exists yet.
     pub skeletal_tower: Option<SkeletalTowerInput>,
-    /// Layer 4 当前窗口内活跃增量消息 / Layer 4 in-window incremental messages.
-    #[serde(default)]
+    /// Layer 4: messages of the current window.
     pub window_messages: Vec<Message>,
-    /// 本轮前置预取切片（仅在 enable_prefetch == true 时挂载）/ Turn prefetched slices.
-    #[serde(default)]
+    /// Source slices prefetched for this turn; used only while `enable_prefetch` is on.
     pub prefetched_slices: Vec<PrefetchedSlice>,
-    /// 本轮实时插话（[USER STEER]）/ Real-time user steer notes.
-    #[serde(default)]
+    /// What the user added while the turn was running ([USER STEER]).
     pub user_steer_notes: Vec<String>,
-    /// 是否会话首轮（用于 claude-bridge 870/620 固定开销口径统计）/ Whether first turn in session.
-    #[serde(default)]
+    /// The bridge adds a different fixed overhead to the first turn of a session.
     pub is_first_turn_in_session: bool,
-    /// 图片活跃窗口保留轮数（默认 3）/ Active-window image TTL in turns (default 3).
-    #[serde(default = "default_image_ttl")]
+    /// User turns an image stays in the window before a window switch folds it.
     pub image_ttl_turns: u64,
-    /// 额外注入的工具定义（如 MCP 工具），拼装时按 (server, tool) 稳定排序以保持缓存前缀稳定。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Extra tools (MCP), appended in (server, tool) order so the prefix stays cacheable.
     pub extra_tools: Vec<Value>,
-}
-
-fn default_image_ttl() -> u64 {
-    DEFAULT_IMAGE_TTL_TURNS
 }
 
 /// 订阅桥接固定开销与最小前缀缓存报告 / Bridge fixed overhead & min-cacheable prefix report.
@@ -239,21 +220,6 @@ impl LayerBudgetUsage {
     }
 }
 
-mod serde_arc_bytes {
-    use std::sync::Arc;
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
-        bytes.as_ref().serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
-        let vec = Vec::<u8>::deserialize(deserializer)?;
-        Ok(Arc::from(vec))
-    }
-}
-
 /// 确定性拼装结果 / Deterministic assembled context output.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssembledContext {
@@ -265,10 +231,11 @@ pub struct AssembledContext {
     pub messages: Vec<Message>,
     /// 随请求挂载的顶层工具 Schema / Top-level tool surface schema.
     pub tools_schema: Value,
-    /// 规范序列化字节（同输入 100% 一致，Arc 零拷贝共享）/ Canonical serialized bytes (100% deterministic, Arc-shared).
-    #[serde(with = "serde_arc_bytes")]
-    pub canonical_bytes: Arc<[u8]>,
-    /// 整体规范字节 BLAKE3 引用 / BLAKE3 BlobRef of canonical_bytes.
+    /// Always empty. Releases before 1.0 kept the serialized request here and still expect the field when
+    /// they take over a running turn.
+    #[serde(skip_deserializing)]
+    canonical_bytes: [u8; 0],
+    /// Hash of the whole request as JSON ([`CanonicalEnvelope`]).
     pub canonical_blob: BlobRef,
     /// 前缀锁定区（system_layers + tools_schema）BLAKE3 引用，用于校验同窗口前缀字节锁定。
     /// BLAKE3 BlobRef of locked prefix (system_layers + tools_schema) for epoch stability checks.
@@ -292,29 +259,34 @@ struct CanonicalPrefix<'a> {
     tools_schema: &'a Value,
 }
 
+/// Hash the JSON form of `value` while it is written, so a long prompt never exists as one more buffer.
+fn json_blob(value: &impl Serialize) -> BlobRef {
+    // serde_json writes a few bytes at a time and blake3 is much faster on large blocks.
+    let mut out = BufWriter::with_capacity(64 * 1024, blake3::Hasher::new());
+    serde_json::to_writer(&mut out, value).expect("a request always serializes");
+    let hasher = out.into_inner().expect("hashing cannot fail");
+    BlobRef::from_hash(hasher.finalize(), hasher.count(), "application/json")
+}
+
+fn canonical_blobs(
+    epoch_no: u64,
+    system_layers: &[String],
+    tools_schema: &Value,
+    messages: &[Message],
+) -> (BlobRef, BlobRef) {
+    (
+        json_blob(&CanonicalEnvelope { epoch_no, system_layers, tools_schema, messages }),
+        json_blob(&CanonicalPrefix { epoch_no, system_layers, tools_schema }),
+    )
+}
+
 /// Preserve a previously sent prefix verbatim while rebuilding only the active tail.
 pub fn retain_epoch_prefix(assembled: &mut AssembledContext, system_layers: Vec<String>, tools_schema: Value) {
     assembled.budget.refresh_prefix(&system_layers, &tools_schema);
     assembled.system_layers = system_layers;
     assembled.tools_schema = tools_schema;
-    let canonical_bytes: Arc<[u8]> = Arc::from(
-        serde_json::to_vec(&CanonicalEnvelope {
-            epoch_no: assembled.epoch_no,
-            system_layers: &assembled.system_layers,
-            tools_schema: &assembled.tools_schema,
-            messages: &assembled.messages,
-        })
-        .expect("canonical envelope"),
-    );
-    assembled.canonical_blob = BlobRef::from_bytes(&canonical_bytes, "application/json");
-    assembled.canonical_bytes = canonical_bytes;
-    let prefix = serde_json::to_vec(&CanonicalPrefix {
-        epoch_no: assembled.epoch_no,
-        system_layers: &assembled.system_layers,
-        tools_schema: &assembled.tools_schema,
-    })
-    .expect("canonical prefix");
-    assembled.prefix_blob = BlobRef::from_bytes(&prefix, "application/json");
+    (assembled.canonical_blob, assembled.prefix_blob) =
+        canonical_blobs(assembled.epoch_no, &assembled.system_layers, &assembled.tools_schema, &assembled.messages);
 }
 
 fn split_mcp_sort_key(name: &str) -> (&str, &str) {
@@ -342,18 +314,15 @@ pub fn append_sorted_extra_tools(tools_schema: &mut Value, extra_tools: &[Value]
     }
 }
 
-/// 四层三明治确定性拼装纯函数（SPEC 4.1 & DESIGN 5.3）。
-/// Pure deterministic 4-layer sandwich assembly function (SPEC 4.1 & DESIGN 5.3).
+/// Assemble the four layers of one request. The same input always gives the same bytes.
 pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
-    assemble_sandwich_with_prefix_and_patch(input, None, None, |_| {})
+    assemble_sandwich_with_prefix_and_patch(input.clone(), None, None, |_| {})
 }
 
-/// 与 [`assemble_sandwich`] 等价，但允许调用方提前注入已锁定的系统前缀 / 工具表或在唯一一次
-/// `CanonicalEnvelope` 序列化与 BLAKE3 哈希之前修补工具表，避免重复序列化整窗消息。
-/// Equivalent to [`assemble_sandwich`], accepting optional retained system layers / tools schema
-/// and an optional tools-schema patch callback so `CanonicalEnvelope` + BLAKE3 run only once.
+/// Like [`assemble_sandwich`], but keeps the locked system layers or tool catalog of the epoch and lets the
+/// caller change the catalog before it is measured and hashed. The window moves into the result.
 pub fn assemble_sandwich_with_prefix_and_patch<F>(
-    input: &SandwichInput,
+    mut input: SandwichInput,
     system_layers_override: Option<Vec<String>>,
     tools_schema_override: Option<Value>,
     patch_tools: F,
@@ -376,11 +345,12 @@ where
         Some(layers) => layers,
         None => {
             let layer1 = build_layer1(
-                input,
+                &input.core_discipline,
+                &input.features,
                 base_tools_schema.as_ref().expect("base_tools_schema computed when building layer1"),
             );
-            let layer2 = build_layer2(input);
-            let layer3 = build_layer3(input, tower_budget);
+            let layer2 = build_layer2(&input);
+            let layer3 = build_layer3(&mut input, tower_budget);
             let mut layers = vec![layer1, layer2];
             if let Some(l3) = layer3 {
                 if !l3.is_empty() {
@@ -397,10 +367,7 @@ where
     };
     patch_tools(&mut tools_schema);
 
-    // -------------------------------------------------------------------------
-    // Layer 4: 窗口内活跃增量（图片 TTL 折叠 + 按开关/能力处理 thinking/prefetch/squash）
-    // -------------------------------------------------------------------------
-    let messages = build_layer4(input);
+    let messages = build_layer4(&mut input);
 
     let mut budget = LayerBudgetUsage {
         effective_limit_tokens: effective_limit,
@@ -419,44 +386,26 @@ where
     };
     budget.refresh_prefix(&system_layers, &tools_schema);
 
-    // 确定性规范字节序列化（单次序列化 + Arc 共享）/ Deterministic canonical byte serialization (single pass, Arc-shared).
-    let canonical_bytes: Arc<[u8]> = Arc::from(
-        serde_json::to_vec(&CanonicalEnvelope {
-            epoch_no: input.epoch_no,
-            system_layers: &system_layers,
-            tools_schema: &tools_schema,
-            messages: &messages,
-        })
-        .expect("canonical context serialization cannot fail"),
-    );
-    let canonical_blob = BlobRef::from_bytes(&canonical_bytes, "application/json");
-
-    let prefix_bytes = serde_json::to_vec(&CanonicalPrefix {
-        epoch_no: input.epoch_no,
-        system_layers: &system_layers,
-        tools_schema: &tools_schema,
-    })
-    .expect("canonical prefix serialization cannot fail");
-    let prefix_blob = BlobRef::from_bytes(&prefix_bytes, "application/json");
+    let (canonical_blob, prefix_blob) = canonical_blobs(input.epoch_no, &system_layers, &tools_schema, &messages);
 
     AssembledContext {
         epoch_no: input.epoch_no,
         system_layers,
         messages,
         tools_schema,
-        canonical_bytes,
+        canonical_bytes: [],
         canonical_blob,
         prefix_blob,
         budget,
     }
 }
 
-fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
+fn build_layer1(core_discipline: &str, features: &HarnessFeatures, tools_schema: &Value) -> String {
     let mut sections = Vec::new();
     sections.push("[Layer 1: 全局核提示词]".to_string());
     // Unconditional static contract: feature toggles never churn this prefix in a session.
     sections.push("[PREFETCH_CONTRACT] Harness 可能在用户消息之后、你作答之前，由只读子代理提前调查，并以 <harness_note source=\"harness_runtime\"> 注入本轮。它是针对当前这条用户消息的调查结果，不是上一轮的内容。请区分两类内容：(a) 标为 Harness 从磁盘读取、带行号的原文窗口，是当前文件内容，可以直接引用，无需再 read/grep 重读核对；(b) 子代理写的结论或推断只是线索，可以采纳，但不是事实。结论与当前问题不符、自称‘未完成 / 无法判断’，或与 (a) 的原文矛盾时，须自行调查，不可直接把推断当事实。仅有 文件:行号 的子代理文字不等于 Harness 原文窗口。此说明不表示每轮一定预取。".to_string());
-    let core = normalize_newlines(input.core_discipline.trim());
+    let core = normalize_newlines(core_discipline.trim());
     if !core.is_empty() {
         sections.push(core);
     }
@@ -474,7 +423,7 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
     }
 
     // 按 HarnessFeatures 开关注入或裁剪 <note> 规范 / Inline note spec is feature-gated.
-    if input.features.enable_inline_notes {
+    if features.enable_inline_notes {
         sections.push(
             "[INLINE_NOTES_SPEC] 可在非代码正文末尾附带 <note kind=\"decision|progress|constraint\" task=\"...\" status=\"todo|active|done|blocked\" evidence=\"<seq>\">...</note> 记录阶段结论与证据序号。".to_string()
         );
@@ -523,14 +472,11 @@ mod bridge_surface_tests {
 
     #[test]
     fn layer1_asks_for_periodic_concurrent_reports_with_images_when_report_is_exposed() {
-        let input: SandwichInput = serde_json::from_value(serde_json::json!({
-            "epoch_no": 0, "features": HarnessFeatures::ultra_saver(), "capabilities": RequestCapabilities::native_api(0),
-            "model_window": 200000, "max_output_reserve": 8000, "core_discipline": "", "project_instructions": "", "directory_tree": ""
-        })).unwrap();
-        let with = build_layer1(
-            &input,
-            &serde_json::json!({"mode":"compact_2","tools":[{"name":"run_code"}, {"name":"report"}]}),
-        );
+        let layer1 = |tools: Value| {
+            let schema = serde_json::json!({"mode": "compact_2", "tools": tools});
+            build_layer1("", &HarnessFeatures::ultra_saver(), &schema)
+        };
+        let with = layer1(serde_json::json!([{"name":"run_code"}, {"name":"report"}]));
         assert!(
             with.contains("[REPORT_SPEC]")
                 && with.contains("每隔几步调用一次 report")
@@ -539,7 +485,7 @@ mod bridge_surface_tests {
                 && with.contains("简体中文"),
             "{with}"
         );
-        let without = build_layer1(&input, &serde_json::json!({"mode":"compact_2","tools":[{"name":"run_code"}]}));
+        let without = layer1(serde_json::json!([{"name":"run_code"}]));
         assert!(!without.contains("[REPORT_SPEC]"));
     }
 }
@@ -644,76 +590,48 @@ fn build_layer2(input: &SandwichInput) -> String {
     sections.join("\n\n")
 }
 
-fn build_layer3(input: &SandwichInput, tower_budget: TowerBudget) -> Option<String> {
+fn build_layer3(input: &mut SandwichInput, tower_budget: TowerBudget) -> Option<String> {
     if !input.features.enable_skeletal_handoff {
         return None;
     }
-    if let Some(ref sealed) = input.sealed_layer3_text {
+    if let Some(sealed) = &input.sealed_layer3_text {
         return Some(normalize_newlines(sealed));
     }
-    if let Some(ref tower_input) = input.skeletal_tower {
-        let mut scoped_input = tower_input.clone();
-        scoped_input.budget = tower_budget;
-        let tower = build_skeletal_tower(&scoped_input, &input.features);
-        if tower.enabled && !tower.rendered_text.is_empty() {
-            return Some(tower.rendered_text);
-        }
-    }
-    None
+    let mut tower_input = input.skeletal_tower.take()?;
+    tower_input.budget = tower_budget;
+    let tower = build_skeletal_tower(&tower_input, &input.features);
+    (tower.enabled && !tower.rendered_text.is_empty()).then_some(tower.rendered_text)
 }
 
-fn build_layer4(input: &SandwichInput) -> Vec<Message> {
-    // 0. 跨平台换行符归一化 / Normalize newlines across all input messages.
-    let normalized: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
+/// Layer 4: the window as the model sees it. Takes the messages out of `input` and edits them in place.
+fn build_layer4(input: &mut SandwichInput) -> Vec<Message> {
+    let mut out = std::mem::take(&mut input.window_messages);
+    out.iter_mut().for_each(normalize_message);
 
-    // 1. 严禁在活跃窗口内原地折叠旧图片：修改历史消息会立刻击穿整段 KV 缓存前缀。
-    //    图片 TTL 折叠仅在换窗 / 抽骨塔构建 / 压缩边界执行（skeletal_tower / execute_handoff / rewind_squash）。
-    // 1. Never mutate cached active-window image prefixes mid-epoch; image TTL folding runs strictly
-    //    at window transitions and compaction boundaries so live KV-cache stays 100% append-only.
-    let after_images = normalized;
+    // Expired images stay as they are. Changing an earlier message breaks the provider's cache for all that
+    // follows, so images fold only when the window changes (skeletal_tower, execute_handoff, rewind_squash).
+    strip_historical_thinking(&mut out, &input.features, &input.capabilities);
 
-    // 2. 按 enable_rationale 与 can_strip_thinking_in_window 决定是否剥离历史 thinking
-    // 2. Strip historical thinking only when enabled AND backend supports in-window stripping.
-    let after_thinking = strip_historical_thinking(&after_images, &input.features, &input.capabilities);
+    out.retain_mut(|msg| {
+        let before_len = msg.blocks.len();
+        msg.blocks.retain(|b| match b {
+            Block::PrefetchedContext { .. } => input.features.enable_prefetch,
+            Block::SystemSquash { .. } => input.features.enable_rewind_squash,
+            _ => true,
+        });
+        if msg.blocks.len() != before_len {
+            msg.canonical_bytes_ref = None;
+        }
+        !msg.blocks.is_empty()
+    });
 
-    // 3. 按开关裁剪 PrefetchedContext 与 SystemSquash 块，清理失效 canonical_bytes_ref 并移除空消息
-    // 3. Crop blocks per feature toggles, invalidate stale canonical_bytes_ref, drop empty messages.
-    let mut out: Vec<Message> = after_thinking
-        .into_iter()
-        .filter_map(|mut msg| {
-            let before_len = msg.blocks.len();
-            msg.blocks.retain(|b| match b {
-                Block::PrefetchedContext { .. } => input.features.enable_prefetch,
-                Block::SystemSquash { .. } => input.features.enable_rewind_squash,
-                _ => true,
-            });
-            if msg.blocks.len() != before_len {
-                msg.canonical_bytes_ref = None;
-            }
-            if msg.blocks.is_empty() {
-                None
-            } else {
-                Some(msg)
-            }
-        })
-        .collect();
-
-    let normalized_slices: Vec<PrefetchedSlice> = input
-        .prefetched_slices
-        .iter()
-        .map(|s| {
-            let mut c = s.clone();
-            c.verbatim_lines = normalize_newlines(&c.verbatim_lines);
-            c.reason = normalize_newlines(&c.reason);
-            c
-        })
-        .collect();
-
-    // 4. 严禁原地修改已封口或非末尾的用户消息：仅当末尾为未封口 Role::User 时追加，否则追加新末尾用户消息
-    // 4. Never mutate sealed/earlier messages: attach only to trailing incomplete User message, else append.
-    if input.features.enable_prefetch && !normalized_slices.is_empty() {
-        let slice_block = Block::PrefetchedContext { slices: normalized_slices };
-        append_to_active_tail_user(&mut out, slice_block);
+    let mut slices = std::mem::take(&mut input.prefetched_slices);
+    if input.features.enable_prefetch && !slices.is_empty() {
+        for slice in &mut slices {
+            slice.verbatim_lines = normalize_newlines(&slice.verbatim_lines);
+            slice.reason = normalize_newlines(&slice.reason);
+        }
+        append_to_active_tail_user(&mut out, Block::PrefetchedContext { slices });
     }
 
     if !input.user_steer_notes.is_empty() {
@@ -729,6 +647,7 @@ fn build_layer4(input: &SandwichInput) -> Vec<Message> {
     out
 }
 
+/// Add a block to the last user message while it is still open; a finished message must never change.
 fn append_to_active_tail_user(out: &mut Vec<Message>, block: Block) {
     let can_append_in_place = out.last().map(|m| m.role == Role::User && !m.complete).unwrap_or(false);
     if can_append_in_place {

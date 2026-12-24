@@ -41,8 +41,13 @@ fn fresh_prefix_has_optional_rationale_and_legacy_prefix_is_preserved_until_new_
         assert!(!parameters["required"].as_array().unwrap().iter().any(|field| field == "rationale"));
     };
     assert_optional(&fresh.tools_schema);
-    // Simulate a real prior canonical envelope, not a rewritten active prefix.
-    let mut old: serde_json::Value = serde_json::from_slice(&fresh.canonical_bytes).unwrap();
+    // The request as an earlier release stored it.
+    let mut old = serde_json::json!({
+        "epoch_no": fresh.epoch_no,
+        "system_layers": fresh.system_layers,
+        "tools_schema": fresh.tools_schema,
+        "messages": fresh.messages,
+    });
     old["system_layers"][0] =
         serde_json::json!("old epoch contract: 已排除死胡同\n\n[RATIONALE_SPEC] rationale is required");
     let old_params = &mut old["tools_schema"]["tools"][0]["parameters"];

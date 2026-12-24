@@ -820,7 +820,7 @@ mod hot_tests {
         let manager = &f.service.permissions;
         let (id, _rx, _) = manager.request_permission(&sid, "atomic-call", "write", json!(["fixture"])).unwrap();
         f.service.store.write_with(|tx, _| {
-            tx.execute_batch("CREATE TRIGGER fail_perm_atomic BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'boom'); END")?;
+            tx.execute_batch("CREATE TEMP TRIGGER fail_perm_atomic BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'boom'); END")?;
             Ok(())
         }).unwrap();
         let cmd = json!({
@@ -909,7 +909,7 @@ mod hot_tests {
         let manager = &f.service.permissions;
         let (id, mut rx, _) = manager.request_permission(&sid, "synthetic-call", "write", json!(["fixture"])).unwrap();
         f.service.store.write_with(|tx,_| {
-            tx.execute_batch("CREATE TRIGGER fail_approval BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")?;
+            tx.execute_batch("CREATE TEMP TRIGGER fail_approval BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")?;
             Ok(())
         }).unwrap();
         assert!(manager.reply(&f.admin, &id, PermissionDecisionKind::Always).is_err());

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use harness_store::{
     apply_migrations_with, AppendEventRequest, BlobStorageKind, CreateCheckpointRequest, CreateSessionRequest,
-    IdempotentCommand, MessageSearchEntry, Migration, RecordFileChangeRequest, RecordMessageRequest,
-    SearchMessagesQuery, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
+    IdempotentCommand, Migration, RecordFileChangeRequest, RecordMessageRequest, Store, StoreConfig, StoreError,
+    INLINE_BLOB_THRESHOLD, MIGRATIONS,
 };
 use harness_types::{
     BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId, RevertMode, SessionId,
@@ -451,145 +451,6 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
 }
 
 #[test]
-fn high4_fts5_escaping_dedup_and_trigger_sync() {
-    let tmp = TempDir::new().expect("tempdir");
-    let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
-    let (_d, _w, sess) = setup_base(&store);
-
-    // 1. Insert via record_message with special characters and rationale.
-    store
-        .record_message(RecordMessageRequest {
-            message_id: MessageId::new("msg-punct"),
-            session_id: sess.clone(),
-            run_id: None,
-            role: "assistant".to_owned(),
-            body_bytes: b"body".to_vec(),
-            media_type: "text/plain".to_owned(),
-            skeletal_summary: "call foo-bar and fn() plus a:b".to_owned(),
-            rationale_text: "secret_rationale_alpha".to_owned(),
-            is_pinned: false,
-            complete: true,
-            at_ms: 2_000,
-            event_id: EventId::new("ev-punct"),
-        })
-        .expect("record message");
-
-    for q in ["foo-bar", "fn()", "a:b", "secret_rationale_alpha"] {
-        let hits = store
-            .search_messages(&SearchMessagesQuery {
-                session_id: Some(sess.clone()),
-                query: q.to_owned(),
-                from_seq: None,
-                to_seq: None,
-                limit: 10,
-            })
-            .expect("query with punctuation must succeed");
-        assert_eq!(hits.len(), 1, "expected 1 hit for query {q:?}");
-        assert_eq!(hits[0].message_id.as_str(), "msg-punct");
-    }
-
-    // Punctuation-only / unbalanced quotes must not trigger fts5 syntax error.
-    for q in ["", "   ", "---", r#"\""#, "((()))", "AND OR NOT"] {
-        let res = store.search_messages(&SearchMessagesQuery {
-            session_id: Some(sess.clone()),
-            query: q.to_owned(),
-            from_seq: None,
-            to_seq: None,
-            limit: 10,
-        });
-        assert!(res.is_ok(), "query {q:?} must not fail: {:?}", res);
-    }
-
-    // 2. Re-indexing via index_message_search_batch must deduplicate.
-    store
-        .index_message_search_batch(vec![
-            MessageSearchEntry {
-                message_id: MessageId::new("msg-punct"),
-                session_id: sess.clone(),
-                seq: 2,
-                skeletal_text: "updated_dedup_token".to_owned(),
-                rationale_text: "secret_rationale_beta".to_owned(),
-            },
-            MessageSearchEntry {
-                message_id: MessageId::new("msg-punct"),
-                session_id: sess.clone(),
-                seq: 2,
-                skeletal_text: "updated_dedup_token".to_owned(),
-                rationale_text: "secret_rationale_beta".to_owned(),
-            },
-        ])
-        .expect("reindex");
-    let dedup_hits = store
-        .search_messages(&SearchMessagesQuery {
-            session_id: Some(sess.clone()),
-            query: "updated_dedup_token".to_owned(),
-            from_seq: None,
-            to_seq: None,
-            limit: 10,
-        })
-        .expect("search dedup");
-    assert_eq!(dedup_hits.len(), 1);
-
-    // 3. Trigger sync: updating message (squashing + pruning thinking) updates message_search,
-    //    and deleting message removes it from message_search.
-    store
-        .write_with(|tx, _| {
-            tx.execute(
-                "UPDATE message SET skeletal_summary = 'squashed_marker', is_squashed = 1, is_thinking_pruned = 1 WHERE id = 'msg-punct'",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("squash and prune");
-    assert_eq!(
-        store
-            .search_messages(&SearchMessagesQuery {
-                session_id: Some(sess.clone()),
-                query: "secret_rationale_beta".to_owned(),
-                from_seq: None,
-                to_seq: None,
-                limit: 10,
-            })
-            .expect("pruned rationale")
-            .len(),
-        0
-    );
-    assert_eq!(
-        store
-            .search_messages(&SearchMessagesQuery {
-                session_id: Some(sess.clone()),
-                query: "squashed_marker".to_owned(),
-                from_seq: None,
-                to_seq: None,
-                limit: 10,
-            })
-            .expect("squashed summary")
-            .len(),
-        1
-    );
-
-    store
-        .write_with(|tx, _| {
-            tx.execute("DELETE FROM message WHERE id = 'msg-punct'", [])?;
-            Ok(())
-        })
-        .expect("delete message");
-    assert_eq!(
-        store
-            .search_messages(&SearchMessagesQuery {
-                session_id: Some(sess),
-                query: "squashed_marker".to_owned(),
-                from_seq: None,
-                to_seq: None,
-                limit: 10,
-            })
-            .expect("deleted message")
-            .len(),
-        0
-    );
-}
-
-#[test]
 fn medium5_revert_plan_excludes_restored_and_includes_crossing_cut_in_single_snapshot() {
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
@@ -967,17 +828,6 @@ fn boundary_empty_inputs_rejected_deterministically() {
         store.create_workspace(WorkspaceId::new("w1"), "D:/a", "   ", 1),
         Err(StoreError::InvalidArgument(_))
     ));
-    assert!(matches!(store.index_message_search_batch(vec![]), Ok(0)));
-    assert!(matches!(
-        store.index_message_search_batch(vec![MessageSearchEntry {
-            message_id: MessageId::new(""),
-            session_id: SessionId::new("s"),
-            seq: 1,
-            skeletal_text: "x".to_owned(),
-            rationale_text: String::new(),
-        }]),
-        Err(StoreError::InvalidArgument(_))
-    ));
     assert!(matches!(
         store.append_event_idempotent(
             IdempotentCommand {
@@ -1130,76 +980,4 @@ fn round2_same_length_tampered_blob_repaired_and_rollback_cleans_rewritten_inval
         .expect_err("colliding event_id must fail and roll back");
     assert!(matches!(err, StoreError::Sqlite(_)));
     assert!(!orphan_path.exists(), "rewritten invalid disk file must be cleaned up on tx rollback");
-}
-
-#[test]
-fn round2_index_message_search_batch_dedups_preexisting_multi_duplicates() {
-    let tmp = TempDir::new().expect("tempdir");
-    let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
-    let (_d, _w, sess) = setup_base(&store);
-
-    // Seed two duplicate rows for the same message_id directly in message_search.
-    store
-        .write_with({
-            let sess = sess.clone();
-            move |tx, _| {
-                for tag in ["legacy_dup_one", "legacy_dup_two"] {
-                    tx.execute(
-                        "INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
-                         VALUES ('msg-multi-dup', ?1, 2, ?2, 'old_rationale')",
-                        params![sess.as_str(), tag],
-                    )?;
-                }
-                Ok(())
-            }
-        })
-        .expect("seed duplicate fts rows");
-
-    let pre_count: i64 = store
-        .read_with(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'", [], |r| r.get(0))
-                .map_err(StoreError::from)
-        })
-        .expect("pre count");
-    assert_eq!(pre_count, 2);
-
-    store
-        .index_message_search_batch(vec![MessageSearchEntry {
-            message_id: MessageId::new("msg-multi-dup"),
-            session_id: sess.clone(),
-            seq: 2,
-            skeletal_text: "clean_rebuilt_token".to_owned(),
-            rationale_text: "new_rationale".to_owned(),
-        }])
-        .expect("rebuild message_search");
-
-    let post_count: i64 = store
-        .read_with(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'", [], |r| r.get(0))
-                .map_err(StoreError::from)
-        })
-        .expect("post count");
-    assert_eq!(post_count, 1);
-
-    let hits = store
-        .search_messages(&SearchMessagesQuery {
-            session_id: Some(sess.clone()),
-            query: "clean_rebuilt_token".to_owned(),
-            from_seq: None,
-            to_seq: None,
-            limit: 10,
-        })
-        .expect("search rebuilt");
-    assert_eq!(hits.len(), 1);
-
-    let old_hits = store
-        .search_messages(&SearchMessagesQuery {
-            session_id: Some(sess),
-            query: "legacy_dup_one".to_owned(),
-            from_seq: None,
-            to_seq: None,
-            limit: 10,
-        })
-        .expect("search old");
-    assert!(old_hits.is_empty());
 }

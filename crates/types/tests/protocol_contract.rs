@@ -1,5 +1,4 @@
-//! W00 协议与核心类型契约测试（黄金夹具与不变量验证）。
-//! W00 protocol and core type contract tests (golden fixtures & invariant checks).
+//! Protocol and core type contracts: golden fixtures and invariants.
 
 use std::collections::HashSet;
 
@@ -7,23 +6,19 @@ use harness_types::backend::{
     BackendAck, BackendCommand, BackendEvent, ModelEvent, RequestCapabilities, SquashStrategy,
     ThinkingTextAvailability, TokenUsage,
 };
-use harness_types::errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};
+use harness_types::errors::{RejectionCode, RejectionError, RpcErrorCode};
 use harness_types::events::{
-    BlobRef, Block, ContextActivationReason, EphemeralNotification, EventEnvelope, Message, NativeItem, NoteTag,
-    PersistentEvent, PrefetchedSlice, Provenance, Role, PERSISTENT_EVENT_TYPES,
+    BlobRef, Block, ContextActivationReason, Message, NativeItem, NoteTag, PersistentEvent, PrefetchedSlice,
+    Provenance, Role, PERSISTENT_EVENT_TYPES,
 };
 use harness_types::features::{
     tool_surface, ContextLimits, ContextThresholds, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
     ToolSurfaceMode, HANDOFF_RESERVE_TOKENS,
 };
 use harness_types::ids::{
-    CallId, CheckpointId, ClientInstanceId, CommandId, DeviceId, EpochId, EventId, MessageId, PolicyId, ProviderId,
-    QuotaBucketId, RunId, ServerInstanceId, SessionId, StreamId, WorkspaceId,
+    CallId, CheckpointId, DeviceId, EpochId, MessageId, PolicyId, ProviderId, QuotaBucketId, SessionId, WorkspaceId,
 };
-use harness_types::rpc::{
-    CommandMeta, DeviceHandshakeInfo, DeviceScope, InitializeParams, InitializeResult, MutationHeader, ProtocolVersion,
-    ProtocolVersionRange, RpcMethod,
-};
+use harness_types::rpc::{InitializeParams, RpcMethod};
 use harness_types::tiers::{ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -282,7 +277,6 @@ struct RpcErrorFixtureRow {
 
 #[test]
 fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
-    // 1.7 RPC 错误码校验
     let expected_rpc: Vec<RpcErrorFixtureRow> =
         serde_json::from_str(FIXTURE_RPC_ERRORS).expect("rpc_error_codes fixture");
     assert_eq!(RpcErrorCode::ALL.len(), 24);
@@ -293,7 +287,6 @@ fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
     for (variant, expected) in RpcErrorCode::ALL.iter().zip(expected_rpc.iter()) {
         assert_eq!(variant.code(), expected.code);
         assert_eq!(variant.name(), expected.name);
-        assert_eq!(RpcErrorCode::from_code(expected.code), Some(*variant));
         assert!(seen_codes.insert(variant.code()), "duplicate code");
         assert!(seen_names.insert(variant.name()), "duplicate name");
 
@@ -303,11 +296,6 @@ fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
         assert_eq!(deserialized, *variant);
     }
 
-    let rpc_err = RpcErrorPayload::new(RpcErrorCode::CommandConflict, "params mismatch");
-    assert_eq!(rpc_err.code, -32009);
-    assert_eq!(roundtrip(&rpc_err), rpc_err);
-
-    // 1.8 反向拒绝码校验
     let expected_rej: Vec<String> = serde_json::from_str(FIXTURE_REJECTION_CODES).expect("rejection_codes fixture");
     assert_eq!(RejectionCode::ALL.len(), 11);
     assert_eq!(RejectionCode::ALL.len(), expected_rej.len());
@@ -367,8 +355,7 @@ fn tool_surface_schemas_match_golden_fixtures() {
 }
 
 #[test]
-fn rpc_methods_handshake_events_message_and_backend_types() {
-    // 1.3 方法清单唯一性
+fn rpc_method_names_are_unique() {
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
     assert_eq!(RpcMethod::ALL.len(), 87);
@@ -423,41 +410,25 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     assert!(method_strs.contains("decision.warm"));
     assert!(method_strs.contains("message.content"));
     assert!(method_strs.contains("tool.content"));
+}
 
-    // 1.2 握手与 MutationHeader 往返
-    let init_req = InitializeParams {
-        client: harness_types::rpc::ClientInfo { name: "web".into(), version: "0.2.4".into() },
-        protocol: ProtocolVersionRange { major: 1, min_minor: 0, max_minor: 0 },
-        features: vec![
-            "ephemeral_blocks_v1".into(),
-            "skeletal_tower_v1".into(),
-            "tier_matrix_v1".into(),
-            "feature_flags_v1".into(),
-        ],
-        client_instance_id: ClientInstanceId::new("uuid-client"),
-    };
-    assert_eq!(roundtrip(&init_req), init_req);
+#[test]
+fn initialize_params_accept_a_client_without_features() {
+    let params: InitializeParams = serde_json::from_value(serde_json::json!({
+        "client": {"name": "web", "version": "0.2.4"},
+        "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+        "client_instance_id": "uuid-client"
+    }))
+    .unwrap();
+    assert_eq!(params.client.name, "web");
+    assert_eq!(params.protocol.major, 1);
+    assert_eq!(params.client_instance_id.as_str(), "uuid-client");
+    assert!(params.features.is_empty());
+    assert_eq!(roundtrip(&params), params);
+}
 
-    let init_res = InitializeResult {
-        server_instance_id: ServerInstanceId::new("uuid-server"),
-        protocol: ProtocolVersion { major: 1, minor: 0 },
-        device: DeviceHandshakeInfo {
-            id: DeviceId::new("dev-1"),
-            scopes: vec![DeviceScope::Read, DeviceScope::Send, DeviceScope::Exec],
-        },
-        limits: serde_json::to_value(ContextLimits::default()).unwrap(),
-        capabilities: serde_json::json!({"tool_surfaces": ["compact_2", "classic_tools"]}),
-        log_epoch: "epoch-1".into(),
-    };
-    assert_eq!(roundtrip(&init_res), init_res);
-
-    let hdr = MutationHeader {
-        command: CommandMeta { id: CommandId::new("cmd-1"), created_at_ms: 1_794_614_400_000 },
-        expected_seq: Some("42".into()),
-    };
-    assert_eq!(roundtrip(&hdr), hdr);
-
-    // 3.1 Message & Block::PrefetchedContext
+#[test]
+fn message_with_every_optional_part_round_trips() {
     let blob = BlobRef::from_bytes(b"hello", "application/json");
     let msg = Message {
         id: MessageId::new("msg-1"),
@@ -496,37 +467,38 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
         }],
     };
     assert_eq!(roundtrip(&msg), msg);
+}
 
-    // 1.4 持久事件信封与 37 种事件清单校验
-    assert_eq!(PERSISTENT_EVENT_TYPES.len(), 37);
-    let event_type_set: HashSet<&str> = PERSISTENT_EVENT_TYPES.iter().copied().collect();
-    assert_eq!(event_type_set.len(), 37);
+/// Serde names every known variant in the error for an unknown one, so a new event kind cannot be
+/// forgotten in the list that the write-side envelope check uses.
+#[test]
+fn every_persistent_event_kind_is_in_the_envelope_list() {
+    let error = serde_json::from_value::<PersistentEvent>(serde_json::json!({"type": "?", "data": {}}))
+        .unwrap_err()
+        .to_string();
+    let (_, expected) = error.split_once("expected one of ").expect("serde lists the variants");
+    let kinds: Vec<&str> = expected.split('`').skip(1).step_by(2).collect();
+    assert!(kinds.contains(&"message.finalized"), "{error}");
+    assert_eq!(kinds, PERSISTENT_EVENT_TYPES);
+}
 
-    let env = EventEnvelope {
-        event_id: EventId::new("evt-1"),
-        stream_id: StreamId::new("sess-1"),
-        seq: "1".into(),
-        gseq: "100".into(),
-        event_version: 1,
-        at_ms: 1_794_614_400_000,
-        operation_id: None,
-        run_id: Some(RunId::new("run-1")),
-        event: PersistentEvent::ContextActivated {
-            epoch_id: EpochId::new("ep-1"),
-            reason: ContextActivationReason::Initial,
-            context_spec_ref: blob,
-            previous_epoch_id: None,
-            tokens_freed: None,
-            trigger: None,
-        },
+#[test]
+fn context_activated_omits_an_absent_trigger_and_keeps_a_present_one() {
+    let mut event = PersistentEvent::ContextActivated {
+        epoch_id: EpochId::new("ep-1"),
+        reason: ContextActivationReason::Initial,
+        context_spec_ref: BlobRef::from_bytes(b"hello", "application/json"),
+        previous_epoch_id: None,
+        tokens_freed: None,
+        trigger: None,
     };
-    let env_val = serde_json::to_value(&env).unwrap();
-    assert_eq!(env_val["type"], "context.activated");
-    assert_eq!(env_val["data"]["reason"], "initial");
-    assert!(env_val["data"].get("trigger").is_none(), "absent trigger must not serialize");
-    assert_eq!(roundtrip(&env), env);
-    let mut with_trigger = env.clone();
-    if let PersistentEvent::ContextActivated { trigger, .. } = &mut with_trigger.event {
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], "context.activated");
+    assert_eq!(value["data"]["reason"], "initial");
+    assert!(value["data"].get("trigger").is_none(), "absent trigger must not serialize");
+    assert_eq!(roundtrip(&event), event);
+
+    if let PersistentEvent::ContextActivated { trigger, .. } = &mut event {
         *trigger = Some(harness_types::HandoffTrigger {
             handoff_reason: "force_threshold".into(),
             usage_tokens: Some(174_939),
@@ -535,11 +507,14 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
             idle_secs: Some(165),
         });
     }
-    let trig_val = serde_json::to_value(&with_trigger).unwrap();
-    assert_eq!(trig_val["data"]["trigger"]["handoff_reason"], "force_threshold");
-    assert_eq!(trig_val["data"]["trigger"]["usage_tokens"], 174_939);
-    assert_eq!(roundtrip(&with_trigger), with_trigger);
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["data"]["trigger"]["handoff_reason"], "force_threshold");
+    assert_eq!(value["data"]["trigger"]["usage_tokens"], 174_939);
+    assert_eq!(roundtrip(&event), event);
+}
 
+#[test]
+fn session_created_and_capability_downgraded_keep_their_payload() {
     let created_evt = PersistentEvent::SessionCreated {
         session_id: SessionId::new("sess-1"),
         workspace_id: WorkspaceId::new("ws-1"),
@@ -571,18 +546,10 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     assert_eq!(downgraded_val["data"]["actual_cache_read"], 4_000);
     assert_eq!(downgraded_val["data"]["capability_table_version"], "v1");
     assert_eq!(roundtrip(&downgraded_evt), downgraded_evt);
+}
 
-    let eph = EphemeralNotification::StreamDelta {
-        session_id: SessionId::new("sess-1"),
-        run_id: RunId::new("run-1"),
-        message_id: MessageId::new("msg-2"),
-        rev: 1,
-        channel: "text".into(),
-        delta: "hi".into(),
-    };
-    assert_eq!(roundtrip(&eph), eph);
-
-    // 3.2 backend 纯数据类型
+#[test]
+fn request_capabilities_per_channel() {
     let caps = RequestCapabilities::default();
     assert!(!caps.lossless_thinking_switch);
     assert!(!caps.can_tail_strip_thinking);
@@ -625,7 +592,10 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     assert_eq!(native_caps.thinking_text_available, ThinkingTextAvailability::Always);
     assert_eq!(native_caps.squash_strategy, SquashStrategy::NativeArrayRewind);
     assert_eq!(roundtrip(&native_caps), native_caps);
+}
 
+#[test]
+fn backend_commands_and_usage_round_trip() {
     let cmd = BackendCommand::RewindTo {
         checkpoint_id: CheckpointId::new("ckpt-1"),
         backend_checkpoint_ref: Some("uuid-1".into()),

@@ -2398,7 +2398,7 @@ mod tests {
         std::fs::write(root.join("crash-side-effect.txt"), "written once").unwrap();
         let before_notification = register();
         store.write_with(|tx, _| {
-            tx.execute_batch("CREATE TRIGGER fail_bridge_notice BEFORE INSERT ON job_notification
+            tx.execute_batch("CREATE TEMP TRIGGER fail_bridge_notice BEFORE INSERT ON job_notification
                 WHEN NEW.kind='job.bridge' BEGIN SELECT RAISE(ABORT, 'failpoint: before terminal and notification commit'); END;")?;
             Ok(())
         }).unwrap();
@@ -2423,7 +2423,7 @@ mod tests {
         store
             .write_with(|tx, _| {
                 tx.execute_batch(
-                    "CREATE TRIGGER fail_bridge_event BEFORE INSERT ON event WHEN NEW.type='job.changed'
+                    "CREATE TEMP TRIGGER fail_bridge_event BEFORE INSERT ON event WHEN NEW.type='job.changed'
                 AND json_extract(NEW.payload_json,'$.state')='succeeded'
                 BEGIN SELECT RAISE(ABORT, 'failpoint: after terminal and notification commit'); END;",
                 )?;
@@ -3241,7 +3241,7 @@ mod tests {
             .store
             .write_with(|tx, _| {
                 tx.execute_batch(
-                    "CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
+                    "CREATE TEMP TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
                  BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;",
                 )?;
                 Ok(())
@@ -3286,7 +3286,7 @@ mod tests {
             .store
             .write_with(|tx, _| {
                 tx.execute_batch(
-                    "CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
+                    "CREATE TEMP TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
                 BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;",
                 )?;
                 Ok(())

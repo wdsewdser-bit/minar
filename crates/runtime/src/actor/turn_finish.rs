@@ -7,7 +7,7 @@ where
 {
     // API tools are paired by close_open_tool_calls before this point. A bridge owns
     // its transcript and prompts with the trailing user run, so keep its old boundary.
-    pub(super) fn keep_interrupted_input(
+    pub(super) async fn keep_interrupted_input(
         &mut self,
         turn: &mut ActiveTurn,
         status: RunStatus,
@@ -64,7 +64,7 @@ where
             return Ok(());
         }
         let prefix = if failed { "ckpt-failed" } else { "ckpt-cancelled" };
-        self.persist_turn_segment(turn, prefix, self.last_canonical_input_usage)
+        self.persist_turn_segment(turn, prefix, self.last_canonical_input_usage).await
     }
 
     pub(super) async fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
@@ -200,7 +200,7 @@ where
         // A member wake uses the atomic notification checkpoint below even on
         // failure. It persists completed tool actions without the unprocessed notice.
         if self.in_turn_rollover_limit.is_some() && !lead_member_wake && status != RunStatus::Succeeded {
-            if let Err(error) = self.persist_delegation_segment(&mut turn) {
+            if let Err(error) = self.persist_delegation_segment(&mut turn).await {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(),
                     message: error.to_string(),
@@ -232,18 +232,7 @@ where
             if let Some(message) = turn_messages.iter_mut().rev().find(|m| m.role == Role::Assistant) {
                 message.id = MessageId::new(format!("msg_{}", turn.run_id.as_str()));
             }
-            let stored_seqs = if let Some(store) = self.store.clone() {
-                let sid = self.session_id.to_string();
-                tokio::task::spawn_blocking(move || {
-                    store
-                        .read_with(|c| harness_store::part_compaction::session_seqs(c, &sid, u64::MAX))
-                        .unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default()
-            } else {
-                BTreeSet::new()
-            };
+            let stored_seqs = self.stored_note_evidence(&turn_messages).await;
             let mut extracted_notes =
                 self.extract_turn_notes_with_stored(&mut turn_messages, &mut turn.rejections, stored_seqs);
 
@@ -543,13 +532,10 @@ where
                     // A newly committed native window cannot rewind to the
                     // old UUID. The first automatic squash has no safe cut
                     // until a new native turn is sealed; this is expected.
-                    if !turn.explicit_squash_requested
-                        && tx_anchor.is_none()
-                        && tx_cp.as_ref().is_some_and(|cp| cp.checkpoint_id.as_str().starts_with("ckpt-handoff-"))
+                    if turn.explicit_squash_requested
+                        || tx_anchor.is_some()
+                        || !tx_cp.as_ref().is_some_and(|cp| cp.checkpoint_id.as_str().starts_with("ckpt-handoff-"))
                     {
-                        tracing::info!(session_id = %self.session_id.0,
-                            "Automatic squash skipped: the fresh window has no native rewind anchor yet");
-                    } else {
                         turn.events.push(PersistentEvent::ProviderWarning {
                             code: "REWIND_SQUASH_SKIPPED".into(),
                             message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),
@@ -804,14 +790,14 @@ where
             && turn.quota_recovery_scheduled
             && effective_target.thinking == ThinkingLevel::Persistent
         {
-            if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None) {
+            if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None).await {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(),
                     message: error.to_string(),
                 });
             }
         } else if ordinary_turn && !reported_blocker && matches!(status, RunStatus::Cancelled | RunStatus::Failed) {
-            if let Err(error) = self.keep_interrupted_input(&mut turn, status) {
+            if let Err(error) = self.keep_interrupted_input(&mut turn, status).await {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(),
                     message: error.to_string(),
@@ -1002,6 +988,30 @@ impl std::io::Write for CountingWriter {
     }
 }
 
+/// Sequence numbers of the session's stored messages. When they cannot be read the set is empty,
+/// and a note that points at one of them is stored as unverified.
+pub(super) fn stored_message_seqs(store: &Store, session: &str) -> BTreeSet<u64> {
+    store.read_with(|c| harness_store::part_compaction::session_seqs(c, session, u64::MAX)).unwrap_or_else(|err| {
+        eprintln!(
+            "session {session}: could not read the stored sequence numbers, note evidence stays unverified: {err}"
+        );
+        BTreeSet::new()
+    })
+}
+
+/// Approximate JSON length of `value`, without formatting numbers or escapes.
+fn rough_json_len(value: &Value) -> u64 {
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 8,
+        Value::String(text) => 2 + text.len() as u64,
+        Value::Array(items) => 2 + items.iter().map(|item| 1 + rough_json_len(item)).sum::<u64>(),
+        Value::Object(fields) => {
+            2 + fields.iter().map(|(key, field)| 4 + key.len() as u64 + rough_json_len(field)).sum::<u64>()
+        }
+    }
+}
+
 /// Fast zero-allocation window JSON byte estimator; only runs a zero-alloc streaming JSON count
 /// when the rough size approaches the 20 MiB byte cap (>= 3 MiB), eliminating per-step `to_vec`.
 pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
@@ -1018,9 +1028,10 @@ pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
                 Block::Reasoning { text, signature } => {
                     48 + text.len() as u64 + signature.as_deref().map_or(0, |s| s.len() as u64)
                 }
-                Block::ToolUse { call_id, name, rationale, .. } => {
+                Block::ToolUse { call_id, name, input, rationale, .. } => {
                     128 + call_id.0.len() as u64
                         + name.len() as u64
+                        + rough_json_len(input)
                         + rationale.as_deref().map_or(0, |r| r.len() as u64)
                 }
                 Block::ToolResult { call_id, content, images, .. } => {
@@ -1036,7 +1047,9 @@ pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
             });
         }
         for item in &msg.native_items {
-            rough = rough.saturating_add(64 + item.backend.len() as u64 + item.kind.len() as u64);
+            rough = rough.saturating_add(
+                64 + item.backend.len() as u64 + item.kind.len() as u64 + rough_json_len(&item.payload),
+            );
         }
         for note in &msg.extracted_notes {
             rough = rough.saturating_add(64 + note.content.len() as u64);
@@ -1069,5 +1082,40 @@ pub(super) fn to_preflight_gate_status(status: Option<PreflightCompileStatus>) -
             PreflightGateStatus::Failed { diagnostics: vec!["preflight compile/typecheck failed".to_string()] }
         }
         Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_types::NativeItem;
+
+    fn assistant_message(blocks: Vec<Block>, native_items: Vec<NativeItem>) -> Message {
+        Message {
+            id: MessageId::new("m1"),
+            seq: 1,
+            role: Role::Assistant,
+            blocks,
+            extracted_notes: Vec::new(),
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::CoreSynthetic,
+            is_pinned: false,
+            complete: true,
+            native_items,
+        }
+    }
+
+    #[test]
+    fn window_size_includes_tool_inputs_and_native_payloads() {
+        // Above the size from which the window is counted exactly.
+        let large = json!({"text": "x".repeat(4 * 1024 * 1024)});
+        let call =
+            Block::ToolUse { call_id: CallId::new("c1"), name: "write".into(), input: large.clone(), rationale: None };
+        let native = NativeItem { backend: "claude-bridge".into(), kind: "message".into(), payload: large };
+        for window in [vec![assistant_message(vec![call], vec![])], vec![assistant_message(vec![], vec![native])]] {
+            let exact = serde_json::to_vec(&window).unwrap().len() as u64;
+            assert_eq!(estimate_serialized_window_bytes(&window), exact);
+        }
     }
 }

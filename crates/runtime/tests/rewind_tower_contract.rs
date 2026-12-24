@@ -28,8 +28,12 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[path = "cases/request_bytes.rs"]
+mod request_bytes;
 #[path = "cases/rewind_squash_cost.rs"]
 mod rewind_squash_cost;
+#[path = "cases/turn_window.rs"]
+mod turn_window;
 
 // cpA -> cpB -> both(cpA) -> both(cpB) 必须在副作用前拒绝 / Reject an undone forward file branch before any side effects.
 #[tokio::test]
@@ -766,7 +770,7 @@ fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
             ('evidence-done','evidence',4,'run.finished',1,4,'r','{}');
             UPDATE stream SET last_seq=4 WHERE id='evidence';"#)?;
         assert_eq!(compact_run(tx, "evidence", "r")?, 1);
-        tx.execute_batch("CREATE TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
+        tx.execute_batch("CREATE TEMP TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
         Ok(())
     }).unwrap();
     let note = LedgerNoteEntry {
@@ -1501,7 +1505,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     // 同输入多次 assemble_current_context：100% 字节确定性
     let a1 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
     let a2 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert_eq!(a1.canonical_bytes, a2.canonical_bytes);
+    assert_eq!(a1.canonical_blob, a2.canonical_blob);
     assert_eq!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
     assert!(a1.budget.layer3_within_cap);
     assert!(a1.budget.layer3_cap_tokens <= 15_000);
@@ -3660,6 +3664,45 @@ async fn notification_turn_over_step_limit_pairs_every_tool_call() {
 }
 
 #[test]
+fn a_damaged_revert_record_stops_neither_the_start_nor_the_other_records() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let sid = SessionId::new("damaged-rewind");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("work"));
+    let good = serde_json::json!({"session_id": sid, "workspace_root": root, "files": [], "conflicts": []}).to_string();
+    let left: Vec<(String, String)> = store
+        .write_with(move |tx, _| {
+            tx.execute("INSERT INTO stream(id,kind) VALUES ('@rewind-recovery:work','session')", [])?;
+            // Recovery takes the newest record first, so the damaged ones come before the good one.
+            for (seq, id, data) in [(1, "good", Some(good.as_str())), (2, "no-data", None), (3, "garbage", Some("{}"))]
+            {
+                tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                     VALUES (?1,'@rewind-recovery:work',?2,'rewind.intent.pending',1,0,'{}')",
+                    (id, seq),
+                )?;
+                if let Some(data) = data {
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES ('rewind_intent:'||?1,?2)", (id, data))?;
+                }
+            }
+            Ok(())
+        })
+        .and_then(|()| harness_runtime::rewind::recover_interrupted_reverts(&store))
+        .and_then(|()| {
+            store.read_with(|c| {
+                let mut rows =
+                    c.prepare("SELECT event_id,type FROM event WHERE stream_id='@rewind-recovery:work' ORDER BY seq")?;
+                let left = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                Ok(left)
+            })
+        })
+        .unwrap();
+    let set_aside = |id: &str| (id.to_owned(), "rewind.intent.conflict".to_owned());
+    assert_eq!(left, [set_aside("no-data"), set_aside("garbage")]);
+}
+
+#[test]
 fn rewind_crash_recovery_respects_the_commit_boundary() {
     use harness_runtime::rewind::recover_interrupted_reverts;
 
@@ -3775,8 +3818,7 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                             c.query_row("SELECT group_concat(phase) FROM file_change", [], |r| r.get(0))?;
                         let records: (u64, u64, Option<String>) = c.query_row(
                             "SELECT sum(type='rewind.intent.pending'), sum(type='rewind.intent.completed'),
-                     max(CASE WHEN type='rewind.intent.conflict' THEN m.value_json END)
-                     FROM event e LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id",
+                     max(CASE WHEN type='provider.warning' THEN payload_json END) FROM event",
                             [],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )?;
@@ -3795,16 +3837,18 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
             let mut first_state = None;
             for _ in 0..2 {
                 recover_interrupted_reverts(&restarted).unwrap();
-                let (phases, (pending, completed, conflict)) = db_state(&restarted);
+                let (phases, (pending, completed, notice)) = db_state(&restarted);
                 assert_eq!(phases, expected_phases);
                 assert_eq!((pending, completed), (0, 0));
                 if external_edit {
-                    let payload: Value = serde_json::from_str(conflict.as_deref().unwrap()).unwrap();
-                    assert_eq!(payload["conflicts"].as_array().unwrap().len(), 1);
-                    assert!(payload["conflicts"][0]["path"].as_str().unwrap().ends_with("a.txt"));
+                    // The user learns which file kept its state, and only that one.
+                    let notice: Value = serde_json::from_str(notice.as_deref().unwrap()).unwrap();
+                    assert_eq!(notice["code"], "REVERT_INCOMPLETE");
+                    let message = notice["message"].as_str().unwrap();
+                    assert!(message.contains("a.txt") && !message.contains("b.txt"), "{message}");
                     assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"user edit");
                 } else {
-                    assert!(conflict.is_none());
+                    assert!(notice.is_none());
                     assert_eq!(
                         fs::read(root.join("a.txt")).unwrap(),
                         if committed { b"old".as_slice() } else { &large_after }
@@ -3822,11 +3866,11 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                     assert!(context.window_messages.len() < before.window_messages.len());
                     assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no + 1);
                 } else {
-                    assert_eq!(context.last_seq, before.last_seq);
+                    assert_eq!(context.last_seq, before.last_seq + u64::from(external_edit), "only the notice is new");
                     assert_eq!(context.window_messages, before.window_messages);
                     assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no);
                 }
-                let state = (context.last_seq, conflict);
+                let state = (context.last_seq, notice);
                 if let Some(first) = &first_state {
                     assert_eq!(first, &state);
                 }
@@ -5061,7 +5105,7 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
     store
         .write_with(|tx, _| {
             tx.execute_batch(
-                "CREATE TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
+                "CREATE TEMP TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
                           BEGIN SELECT RAISE(ABORT,'synthetic usage persistence failure'); END;",
             )?;
             Ok(())
@@ -5197,6 +5241,37 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     assert_eq!(backend.recorded_requests().len(), 3);
     assert_eq!(tools.executed_calls().len(), 1);
     assert_eq!(out.tool_outputs[0].output, "first result");
+}
+
+#[tokio::test]
+async fn failed_step_after_a_handoff_does_not_report_the_old_window_size() {
+    use harness_runtime::FakeStepScript;
+    use tokio::sync::Notify;
+    const OLD_WINDOW_TOKENS: u64 = 150_000;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut measured = FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), json!({"path":"x"}))]);
+    measured.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens: OLD_WINDOW_TOKENS }));
+    let mut failing =
+        FakeStepScript::error(ProviderError::Transport { message: "connection reset".into(), retryable: false });
+    // The bridge commits its new window while the second step is in flight.
+    failing.on_start = Some(started.clone());
+    failing.wait_for_release = Some(release.clone());
+    let (_tmp, _backend, tools, handle) = safety_handoff_fixture("stale-size", vec![measured, failing]).await;
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    simulate_bridge_switch(&handle, "stale-size-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    let after = handle.context_snapshot().await.unwrap();
+    assert!(
+        after.effective_window_tokens < OLD_WINDOW_TOKENS,
+        "the new window was reported with the old window's {} tokens",
+        after.effective_window_tokens
+    );
 }
 
 #[tokio::test]

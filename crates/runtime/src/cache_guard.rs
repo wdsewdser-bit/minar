@@ -329,19 +329,15 @@ impl FileCapabilityDowngradeStore {
         match serde_json::from_str::<CapabilityDowngradeFile>(&raw) {
             Ok(parsed) if parsed.schema_version == 1 => Ok(parsed.entries),
             Ok(parsed) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    schema_version = parsed.schema_version,
-                    "capability downgrade file has unsupported schema_version; self-healing on next write"
+                eprintln!(
+                    "{}: unknown schema_version {}; the next write replaces the file",
+                    self.path.display(),
+                    parsed.schema_version
                 );
                 Ok(Vec::new())
             }
             Err(err) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    error = %err,
-                    "capability downgrade file contains corrupt JSON; self-healing on next write"
-                );
+                eprintln!("{}: not valid JSON ({err}); the next write replaces the file", self.path.display());
                 Ok(Vec::new())
             }
         }

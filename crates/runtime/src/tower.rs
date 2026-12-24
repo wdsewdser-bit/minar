@@ -15,10 +15,19 @@ use harness_types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// 热文件路径归一化键（反斜杠归一 + 小写），在线合并与事件重放共用同一口径。
-/// Normalized hot-file path key shared by the live merge and event replay.
-fn hot_file_path_key(path_display: &str) -> String {
-    path_display.replace('\\', "/").to_lowercase()
+/// Paths with equal keys are one hot file. The live merge, event replay and the `file_workset` rows share it.
+pub(crate) fn hot_file_path_key(path_display: &str) -> String {
+    path_key(path_display, cfg!(windows))
+}
+
+/// Elsewhere `Makefile` and `makefile` are two files.
+fn path_key(path: &str, ignore_case: bool) -> String {
+    let path = path.replace('\\', "/");
+    if ignore_case {
+        path.to_lowercase()
+    } else {
+        path
+    }
 }
 
 /// 会话级上下文拼装与抽骨塔静态配置 / Per-session configuration for sandwich & skeletal tower assembly.
@@ -633,7 +642,7 @@ impl TowerEngine {
         self.assemble_request_with_mcp_and_tools_patch(
             features,
             capabilities,
-            window_messages,
+            window_messages.to_vec(),
             prefetched_slices,
             user_steer_notes,
             is_first_turn_in_session,
@@ -643,13 +652,13 @@ impl TowerEngine {
         )
     }
 
-    /// 与 [`Self::assemble_request_with_mcp`] 等价，并允许在唯一一次 `CanonicalEnvelope` 序列化与 BLAKE3
-    /// 哈希之前应用工具表修补（如 `deploy_hot`），避免重复序列化整窗消息。
+    /// Like [`Self::assemble_request_with_mcp`], but takes the window by value because the request keeps it,
+    /// and lets the caller change the tool catalog (`deploy_hot`) before it is measured and hashed.
     pub(crate) fn assemble_request_with_mcp_and_tools_patch<F>(
         &mut self,
         features: &HarnessFeatures,
         capabilities: &RequestCapabilities,
-        window_messages: &[Message],
+        window_messages: Vec<Message>,
         prefetched_slices: &[PrefetchedSlice],
         user_steer_notes: &[String],
         is_first_turn_in_session: bool,
@@ -676,7 +685,7 @@ impl TowerEngine {
         let tower_input = if !features.enable_skeletal_handoff {
             None
         } else if self.state.sealed_layer3_text.is_none() {
-            Some(self.build_tower_input(budget, window_messages, image_ttl_turns))
+            Some(self.build_tower_input(budget, &window_messages, image_ttl_turns))
         } else {
             None
         };
@@ -703,7 +712,7 @@ impl TowerEngine {
                 None
             },
             skeletal_tower: tower_input,
-            window_messages: window_messages.to_vec(),
+            window_messages,
             prefetched_slices: prefetched_slices.to_vec(),
             user_steer_notes: user_steer_notes.to_vec(),
             is_first_turn_in_session,
@@ -736,7 +745,7 @@ impl TowerEngine {
                 (None, self.delegation_tools_schema.clone(), false)
             };
 
-        let assembled = assemble_sandwich_with_prefix_and_patch(&input, layers_override, schema_override, patch_tools);
+        let assembled = assemble_sandwich_with_prefix_and_patch(input, layers_override, schema_override, patch_tools);
 
         if self.state.legacy_prompt_prefix.is_none() {
             let needs_store = !cache_hit
@@ -896,9 +905,8 @@ impl TowerEngine {
         let image_ttl_turns = features.effective_image_ttl_turns(self.config.image_ttl_turns);
         // Fold expired unpinned images strictly at this window transition (epoch boundary),
         // computing turn age against the full pre-handoff window before selecting retained messages.
-        let folded_window = fold_expired_images(window_messages, image_ttl_turns);
-        let folded_combined = fold_expired_images(&combined_messages, image_ttl_turns);
         let retained_messages = if live_briefs && self.delegation_tools_schema.is_none() {
+            let folded_window = fold_expired_images(window_messages, image_ttl_turns);
             let mut keep = vec![false; folded_window.len()];
             let trigger_idx = folded_window
                 .iter()
@@ -933,6 +941,7 @@ impl TowerEngine {
             mark_resumed_turn_trigger(&folded_window, &mut retained);
             retained
         } else if self.delegation_tools_schema.is_some() {
+            let folded_combined = fold_expired_images(&combined_messages, image_ttl_turns);
             let mut keep = vec![false; folded_combined.len()];
             for (idx, msg) in folded_combined.iter().enumerate() {
                 if msg.is_pinned {
@@ -1229,6 +1238,13 @@ impl TowerEngine {
         window_messages: &[Message],
         image_ttl_turns: u64,
     ) -> SkeletalTowerInput {
+        // The handoff message carries the standing rules of open tasks; a finished task keeps its own.
+        // The last note of a task holds its status.
+        let task_status: BTreeMap<_, _> = if self.omit_standing_notes {
+            self.state.notes.iter().map(|note| (note.task_key.as_deref(), note.status.as_deref())).collect()
+        } else {
+            BTreeMap::new()
+        };
         SkeletalTowerInput {
             budget,
             core_ledger_summary: self.state.core_ledger_summary.clone(),
@@ -1239,15 +1255,9 @@ impl TowerEngine {
                 .iter()
                 .cloned()
                 .map(|mut note| {
-                    // Only open tasks: the handoff message carries theirs, not a finished task's.
-                    let open = self
-                        .state
-                        .notes
-                        .iter()
-                        .rev()
-                        .find(|n| n.task_key == note.task_key)
-                        .is_some_and(|n| matches!(n.status.as_deref(), Some("active" | "blocked")));
-                    if self.omit_standing_notes && open && note.id.starts_with("bridge-ledger-") {
+                    let status = task_status.get(&note.task_key.as_deref()).copied().flatten();
+                    let open = matches!(status, Some("active" | "blocked"));
+                    if open && note.id.starts_with("bridge-ledger-") {
                         if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&note.content) {
                             entry.remove("standing");
                             note.content = serde_json::Value::Object(entry).to_string();
@@ -1303,5 +1313,17 @@ impl TowerEngine {
             content,
             source_seq: Some(msg.seq),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_key;
+
+    #[test]
+    fn only_windows_treats_names_that_differ_in_case_as_one_file() {
+        assert_eq!(path_key("Src\\Makefile", true), path_key("src/makefile", true));
+        assert_ne!(path_key("Makefile", false), path_key("makefile", false));
+        assert_eq!(path_key("src\\Makefile", false), "src/Makefile");
     }
 }

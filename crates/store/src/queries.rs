@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    part_compaction::{read_event, record, slice_event, EventBounds, EVENT_COLS},
+    part_compaction::{push_records, EventBounds, EVENT_COLS},
     StoreError,
 };
 
@@ -169,24 +169,6 @@ pub struct RevertPlanQueryResult {
     pub file_changes_after: Vec<FileChangeRecord>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchMessagesQuery {
-    pub session_id: Option<SessionId>,
-    pub query: String,
-    pub from_seq: Option<u64>,
-    pub to_seq: Option<u64>,
-    pub limit: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MessageSearchHit {
-    pub message_id: MessageId,
-    pub session_id: SessionId,
-    pub seq: u64,
-    pub snippet: String,
-    pub rank: f64,
-}
-
 pub fn query_revert_plan(
     conn: &Connection,
     session_id: &SessionId,
@@ -298,68 +280,17 @@ pub fn query_revert_plan(
     })
 }
 
-pub fn search_messages(conn: &Connection, query: &SearchMessagesQuery) -> Result<Vec<MessageSearchHit>, StoreError> {
-    let escaped_query = escape_fts5_query(&query.query);
-    if escaped_query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let limit = if query.limit == 0 { 100 } else { query.limit.min(500) } as i64;
-    let session_filter = query.session_id.as_ref().map(|s| s.as_str().to_owned());
-    let from_seq = query.from_seq.map(|v| v as i64);
-    let to_seq = query.to_seq.map(|v| v as i64);
-
-    let mut stmt = conn.prepare_cached(
-        "SELECT message_id,
-                session_id,
-                CAST(seq AS INTEGER) AS seq_num,
-                snippet(message_search, -1, '[', ']', '...', 16) AS frag,
-                bm25(message_search) AS rank
-         FROM message_search
-         WHERE message_search MATCH ?1
-           AND (?2 IS NULL OR session_id = ?2)
-           AND (?3 IS NULL OR CAST(seq AS INTEGER) >= ?3)
-           AND (?4 IS NULL OR CAST(seq AS INTEGER) <= ?4)
-         ORDER BY rank ASC, seq_num ASC
-         LIMIT ?5",
-    )?;
-
-    let rows = stmt
-        .query_map(params![escaped_query, session_filter, from_seq, to_seq, limit], |row| {
-            Ok(MessageSearchHit {
-                message_id: MessageId::new(row.get::<_, String>(0)?),
-                session_id: SessionId::new(row.get::<_, String>(1)?),
-                seq: row.get::<_, i64>(2)? as u64,
-                snippet: row.get(3)?,
-                rank: row.get(4)?,
-            })
-        })
-        .map_err(map_fts_query_err)?;
-
-    let mut hits = Vec::new();
-    for r in rows {
-        hits.push(r.map_err(map_fts_query_err)?);
-    }
-    Ok(hits)
-}
-
-fn escape_fts5_query(raw: &str) -> String {
-    raw.split_whitespace().map(|tok| format!("\"{}\"", tok.replace('"', "\"\""))).collect::<Vec<_>>().join(" ")
-}
-
-fn map_fts_query_err(err: rusqlite::Error) -> StoreError {
-    let msg = err.to_string();
-    if msg.contains("fts5:") {
-        StoreError::InvalidArgument(format!("invalid search query: {msg}"))
-    } else {
-        StoreError::Sqlite(err)
-    }
-}
-
 pub fn get_stream_last_seq(conn: &Connection, stream_id: &str) -> Result<Option<u64>, StoreError> {
     let val: Option<i64> =
         conn.query_row("SELECT last_seq FROM stream WHERE id = ?1", params![stream_id], |row| row.get(0)).optional()?;
     Ok(val.map(|v| v as u64))
 }
+
+/// The rows that can hold a logical event inside `EventBounds` (?2 to ?5). A packed row carries the
+/// sequence of its last part, so the first row past an upper bound may still belong to the range.
+const IN_BOUNDS: &str = "stream_id=?1 AND seq>?2 AND gseq>?3
+    AND seq<=IFNULL((SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4),?4)
+    AND gseq<=IFNULL((SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5),?5)";
 
 pub fn list_events(
     conn: &Connection,
@@ -380,9 +311,8 @@ pub fn list_event_range(
     raw: bool,
 ) -> Result<Vec<EventRecord>, StoreError> {
     let clamp = |n| i64::try_from(n).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare_cached(&format!("SELECT {EVENT_COLS} FROM event
-        WHERE stream_id=?1 AND seq>?2 AND gseq>?3 AND (seq<=?4 OR seq=(SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4))
-        AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5)) ORDER BY seq LIMIT ?6"))?;
+    let mut stmt =
+        conn.prepare_cached(&format!("SELECT {EVENT_COLS} FROM event WHERE {IN_BOUNDS} ORDER BY seq LIMIT ?6"))?;
     let mut rows = stmt.query((
         stream_id,
         clamp(bounds.after_seq),
@@ -391,15 +321,11 @@ pub fn list_event_range(
         clamp(bounds.through_gseq.unwrap_or(u64::MAX)),
         limit,
     ))?;
+    let limit = limit as usize;
     let mut events = Vec::new();
-    while let Some(row) = rows.next()? {
-        let (event, meta) = read_event(row)?;
-        for event in slice_event(event, meta.as_deref(), bounds, raw)?.take(limit as usize - events.len()) {
-            events.push(record(event?)?);
-            if events.len() == limit as usize {
-                return Ok(events);
-            }
-        }
+    while events.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        push_records(row, bounds, raw, limit, &mut events)?;
     }
     Ok(events)
 }
@@ -415,42 +341,46 @@ pub fn list_context_events_up_to(
     let clamp = |n| i64::try_from(n).unwrap_or(i64::MAX);
     let seq_cap = clamp(bounds.through_seq.unwrap_or(u64::MAX));
     let gseq_cap = clamp(bounds.through_gseq.unwrap_or(u64::MAX));
-    let mut last_seq = 0u64;
+    let mut tail = Vec::new();
     {
-        let mut tail_stmt = conn.prepare_cached(&format!(
-            "SELECT {EVENT_COLS} FROM event
-             WHERE stream_id=?1 AND seq>?2 AND gseq>?3
-               AND (seq<=?4 OR seq=(SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4))
-               AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5))
-             ORDER BY gseq DESC LIMIT 2"
-        ))?;
+        let mut tail_stmt = conn
+            .prepare_cached(&format!("SELECT {EVENT_COLS} FROM event WHERE {IN_BOUNDS} ORDER BY gseq DESC LIMIT 2"))?;
         let mut tail_rows =
             tail_stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq), seq_cap, gseq_cap))?;
         while let Some(row) = tail_rows.next()? {
-            let (event, meta) = read_event(row)?;
-            for logical in slice_event(event, meta.as_deref(), bounds, false)? {
-                let rec = record(logical?)?;
-                last_seq = last_seq.max(rec.seq);
-            }
+            push_records(row, bounds, false, usize::MAX, &mut tail)?;
         }
     }
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {EVENT_COLS} FROM event
-         WHERE stream_id=?1 AND seq>?2 AND gseq>?3
-           AND (seq<=?4 OR seq=(SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4))
-           AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5))
+        "SELECT {EVENT_COLS} FROM event WHERE {IN_BOUNDS}
            AND type NOT IN ('message.part','tool.state','job.changed','context.usage','usage.recorded','context.bridge_action','file.preflight')
          ORDER BY seq"
     ))?;
     let mut rows = stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq), seq_cap, gseq_cap))?;
     let mut events = Vec::new();
     while let Some(row) = rows.next()? {
-        let (event, meta) = read_event(row)?;
-        for logical in slice_event(event, meta.as_deref(), bounds, false)? {
-            let rec = record(logical?)?;
-            last_seq = last_seq.max(rec.seq);
-            events.push(rec);
-        }
+        push_records(row, bounds, false, usize::MAX, &mut events)?;
     }
+    let last_seq = tail.iter().chain(&events).map(|record| record.seq).max().unwrap_or(0);
     Ok((last_seq, events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_page_ends_at_its_upper_bound_and_not_at_the_end_of_the_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(crate::StoreConfig::new(dir.path())).unwrap();
+        let plan: Vec<String> = store
+            .read_with(|c| {
+                let sql = format!("EXPLAIN QUERY PLAN SELECT {EVENT_COLS} FROM event WHERE {IN_BOUNDS} ORDER BY seq");
+                let mut q = c.prepare(&sql)?;
+                let rows = q.query_map(("s", 1, 1, 9, 9), |r| r.get(3))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(plan[0].contains("(stream_id=? AND seq>? AND seq<?)"), "{plan:#?}");
+    }
 }

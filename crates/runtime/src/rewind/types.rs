@@ -234,13 +234,23 @@ pub struct CheckpointEntry {
 
 /// Resolve a sealed checkpoint to the native anchor and the sequence of its seal.
 /// An anchorless squash refers back to its basis; its own seal is not the native cut.
+///
+/// A failed read also answers `None`: the caller can then only go on without the native
+/// transcript. The log tells that case apart from a checkpoint that has no anchor.
 pub fn sealed_checkpoint_native_ref(store: &Store, session: &str, checkpoint: &str) -> Option<(String, u64)> {
+    find_native_ref(store, session, checkpoint).unwrap_or_else(|err| {
+        eprintln!("session {session}: could not read the native anchor of checkpoint {checkpoint}: {err}");
+        None
+    })
+}
+
+fn find_native_ref(store: &Store, session: &str, checkpoint: &str) -> Result<Option<(String, u64)>, RuntimeError> {
     let mut checkpoint = checkpoint.to_owned();
     let mut before = None;
     loop {
-        let (anchor, seq, hash) = store
-            .read_with(|c| {
-                let row = c.query_row(
+        let sealed = store.read_with(|c| {
+            let row = c
+                .query_row(
                     "SELECT json_extract(payload_json,'$.backend_checkpoint_ref'), seq,
                         json_extract(payload_json,'$.context_hash')
                  FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
@@ -248,32 +258,34 @@ pub fn sealed_checkpoint_native_ref(store: &Store, session: &str, checkpoint: &s
                  ORDER BY seq DESC LIMIT 1",
                     (session, &checkpoint),
                     |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?, r.get::<_, String>(2)?)),
-                )?;
-                let crossed_handoff = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND (
+                )
+                .optional()?;
+            let Some(row) = row else { return Ok(None) };
+            let crossed_handoff = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND (
                    type='context.bridge_handoff' OR (type='context.activated'
                      AND json_extract(payload_json,'$.reason')='skeletal_handoff'))) ",
-                    (session, row.1),
-                    |r| r.get::<_, bool>(0),
-                )?;
-                Ok((!crossed_handoff).then_some(row))
-            })
-            .ok()
-            .flatten()?;
+                (session, row.1),
+                |r| r.get::<_, bool>(0),
+            )?;
+            Ok((!crossed_handoff).then_some(row))
+        })?;
+        let Some((anchor, seq, hash)) = sealed else { return Ok(None) };
         if before.is_some_and(|upper| seq >= upper) || checkpoint.starts_with("ckpt-handoff") {
-            return None;
+            return Ok(None);
         }
         if let Some(anchor) = anchor.filter(|a| !a.trim().is_empty()) {
-            return Some((anchor, seq));
+            return Ok(Some((anchor, seq)));
         }
         if !checkpoint.starts_with("ckpt-squash") {
-            return None;
+            return Ok(None);
         }
-        let spec: ContextSpecPayload = serde_json::from_slice(&store.get_blob(&hash).ok()??).ok()?;
-        if spec.reason != ContextActivationReason::RewindSquash {
-            return None;
-        }
-        checkpoint = spec.rewound_to_checkpoint_id?.0;
+        let Some(spec) = store.get_blob(&hash)? else { return Ok(None) };
+        let spec: ContextSpecPayload =
+            serde_json::from_slice(&spec).map_err(|err| RuntimeError::Store(format!("context spec {hash}: {err}")))?;
+        let basis = spec.rewound_to_checkpoint_id.filter(|_| spec.reason == ContextActivationReason::RewindSquash);
+        let Some(basis) = basis else { return Ok(None) };
+        checkpoint = basis.0;
         before = Some(seq);
     }
 }
@@ -490,4 +502,50 @@ pub(super) struct PlannedFileRestore {
     pub(super) pre_revert_disk_bytes: Option<Arc<[u8]>>,
     pub(super) restored_disk_blake3: Option<String>,
     pub(super) last_change_id: ChangeId,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_store::StoreConfig;
+
+    /// A squash checkpoint without its own anchor, whose context spec is `spec`.
+    fn store_with_squash(spec: &[u8]) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path().join("store"))).unwrap();
+        let hash = store.put_blob(spec, "application/json").unwrap().blake3;
+        store
+            .write_with(move |tx, _| {
+                tx.execute("INSERT INTO stream(id,kind) VALUES('s','session')", [])?;
+                append_in_tx(
+                    tx,
+                    &NewEvent {
+                        event_id: "sealed",
+                        stream_id: "s",
+                        kind: "checkpoint.sealed",
+                        at_ms: 1,
+                        operation_id: None,
+                        run_id: None,
+                        payload: &json!({"checkpoint_id": "ckpt-squash-1", "context_hash": hash}),
+                    },
+                )
+            })
+            .unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn unreadable_context_spec_is_an_error_and_not_a_missing_anchor() {
+        let (_dir, store) = store_with_squash(b"not json");
+        assert!(find_native_ref(&store, "s", "ckpt-squash-1").is_err());
+        assert_eq!(sealed_checkpoint_native_ref(&store, "s", "ckpt-squash-1"), None);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn unknown_checkpoint_has_no_anchor() {
+        let (_dir, store) = store_with_squash(b"not json");
+        assert_eq!(find_native_ref(&store, "s", "ckpt-turn-9").unwrap(), None);
+        store.shutdown().unwrap();
+    }
 }

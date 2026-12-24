@@ -106,7 +106,7 @@ use turn_lifecycle::{consult_prefix, parse_effort_selector, prune_read_reports};
 pub(crate) use turn_finish::now_unix_ms_actor;
 use turn_finish::{
     compute_exploration_tokens, estimate_local_window_tokens, estimate_serialized_window_bytes, is_safety_block,
-    is_safety_block_error, truncation_reason,
+    is_safety_block_error, stored_message_seqs, truncation_reason,
 };
 
 use stream_runner::{

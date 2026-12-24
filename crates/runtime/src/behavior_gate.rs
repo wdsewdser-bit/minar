@@ -1,11 +1,10 @@
-//! D4 动态软闸门离线状态机与跨后端事件规范化（路线图 §23、§24.3、§25.3）。
-//! D4 Dynamic Soft Gate offline state machine and cross-backend event normalization.
+//! Soft gate: reminds the model of an unproductive habit, and rejects a call at most once.
 //!
-//! 设计约束（已封板）：
-//! - 禁止永久惩罚字段（无 `permanently_disabled` 或永久黑名单）。
-//! - 禁止流式主动断流与 `run_code` 执行中 JS 中断器。
-//! - 前置严格次序：权限/路径安全校验 -> 参数结构 -> BehaviorGate -> 实际工具执行。
-//! - `BehaviorSoftReject` 与 `ToolsError/PreflightFailed`、`observe_tool_slump`、子代理 `execute_observed` 完全隔离。
+//! - No permanent penalty: every state expires.
+//! - It never cuts a stream and never interrupts a running `run_code` program.
+//! - Order before a tool runs: permission and path checks, arguments, this gate, the tool.
+//! - A soft reject is not a tool error: it does not count for `observe_tool_slump`, and a subagent
+//!   started through `execute_observed` never sees it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -13,85 +12,52 @@ use harness_types::HarnessFeatures;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// 默认 30 分钟宽限期（毫秒）/ Default 30-minute grace period in milliseconds.
+/// Default 30-minute grace period in milliseconds.
 pub const DEFAULT_GRACE_DURATION_MS: u64 = 30 * 60 * 1000;
-/// 默认 60 分钟滚动命中窗口（毫秒）/ Default 60-minute rolling hit window in milliseconds.
+/// Default 60-minute rolling hit window in milliseconds.
 pub const DEFAULT_ROLLING_WINDOW_MS: u64 = 60 * 60 * 1000;
-/// 默认 5 分钟一次性重试放行凭证有效期（毫秒）/ Default 5-minute retry grant TTL in milliseconds.
+/// Default 5-minute retry grant TTL in milliseconds.
 pub const DEFAULT_RETRY_GRANT_TTL_MS: u64 = 5 * 60 * 1000;
-/// 软拒绝规范码 / Canonical soft-reject code.
+/// Canonical soft-reject code.
 pub const BEHAVIOR_SOFT_REJECT_CODE: &str = "BEHAVIOR_SOFT_REJECT";
-/// 纯文本有界提示最大长度（字符）/ Max bounded plain-text hint length in chars.
+/// Hits in a row, inside the rolling window, that turn a warning into a soft reject.
+const SOFT_REJECT_HITS: u32 = 2;
+/// Max bounded plain-text hint length in chars.
 pub const MAX_TEXT_HINT_CHARS: usize = 240;
-/// 每会话 MicroHintOnly 最大提示注入次数 / Max MicroHintOnly hints injected per session.
+/// Max MicroHintOnly hints injected per session.
 pub const MICRO_HINT_MAX_PER_SESSION: u32 = 3;
 
-/// 软闸门规则标识 / Behavior gate rule identifier.
+/// Behavior gate rule identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleId {
-    /// 高上下文长程主会话持续滞留（软拒绝白名单）/ High-context long-session stall.
+    /// High-context long-session stall.
     HighContextStall,
-    /// 可复现的无状态变化重复调用（软拒绝白名单）/ Reproducible no-state-change repeat.
+    /// Reproducible no-state-change repeat.
     NoStateChangeRepeat,
-    /// 可委派任务滞留（受用户明确不委派指令约束）/ Subagent delegation stall.
+    /// Subagent delegation stall.
     SubagentDelegation,
-    /// 微观行为仅提示规则（如 `h.grep` 无上下文、单工具 `run_code`、重复测试）/ Hint-only micro-behavior.
+    /// Hint-only micro-behavior.
     MicroHintOnly,
-    /// 可扩展规则 / Custom rule identifier.
-    Custom(String),
 }
 
 impl RuleId {
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::HighContextStall => "high_context_stall",
             Self::NoStateChangeRepeat => "no_state_change_repeat",
             Self::SubagentDelegation => "subagent_delegation",
             Self::MicroHintOnly => "micro_hint_only",
-            Self::Custom(s) => s.as_str(),
         }
     }
 
-    pub fn default_policy(&self) -> RulePolicy {
-        match self {
-            Self::MicroHintOnly => RulePolicy { allow_soft_reject: false, ..RulePolicy::default() },
-            _ => RulePolicy::default(),
-        }
+    /// Micro habits only ever get a hint.
+    fn allows_soft_reject(&self) -> bool {
+        !matches!(self, Self::MicroHintOnly)
     }
 }
 
-/// 规则策略配置（不含任何永久禁用开关）/ Per-rule policy (no permanent disable).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RulePolicy {
-    /// 是否允许升级为顶层软拒绝（微观规则必须为 false）/ Whether soft-reject is allowed.
-    pub allow_soft_reject: bool,
-    /// 从 Warned 进入 PendingRetry 所需的连续命中次数 / Consecutive hits before soft-reject.
-    pub hit_threshold: u32,
-    /// 短滚动窗口（毫秒）/ Rolling hit window in milliseconds.
-    pub rolling_window_ms: u64,
-    /// 重试放行后的宽限时长（默认 30 分钟）/ Grace duration after retry consumption.
-    pub grace_duration_ms: u64,
-    /// 一次性放行凭证短有效期（毫秒）/ Retry grant TTL in milliseconds.
-    pub retry_grant_ttl_ms: u64,
-    /// 可选有界短期退避（绝非永久）/ Optional bounded temporary suppression, never permanent.
-    pub short_backoff_ms: Option<u64>,
-}
-
-impl Default for RulePolicy {
-    fn default() -> Self {
-        Self {
-            allow_soft_reject: true,
-            hit_threshold: 2,
-            rolling_window_ms: DEFAULT_ROLLING_WINDOW_MS,
-            grace_duration_ms: DEFAULT_GRACE_DURATION_MS,
-            retry_grant_ttl_ms: DEFAULT_RETRY_GRANT_TTL_MS,
-            short_backoff_ms: None,
-        }
-    }
-}
-
-/// 状态机阶段（§23.3）/ Gate phase per session_id × RuleId.
+/// Gate phase per session_id × RuleId.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatePhase {
@@ -102,7 +68,7 @@ pub enum GatePhase {
     Grace,
 }
 
-/// 逻辑操作签名（不要求原始 JSON 字节级相同，允许模型按提示修正参数）/ Logical action signature.
+/// Logical action signature.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ActionSignature {
     pub logical_category: String,
@@ -114,9 +80,9 @@ impl ActionSignature {
         Self { logical_category: logical_category.into(), controlled_params_key: controlled_params_key.into() }
     }
 
-    /// 同类逻辑操作且受控目标在路径/命令分隔符边界兼容即可匹配，允许模型补充/修正参数，
-    /// 同时杜绝空键通配或把 `src/app` 误匹配为 `src/app_v2.rs`。
-    /// Matches same logical category and separator-bounded compatible target key.
+    /// The same kind of action on the same target, or on one inside it at a path or word boundary.
+    /// The model may add or correct arguments, but `src/app` never matches `src/app_v2.rs` and an
+    /// empty key matches nothing else.
     pub fn matches(&self, other: &Self) -> bool {
         if self.logical_category != other.logical_category {
             return false;
@@ -140,7 +106,7 @@ impl ActionSignature {
     }
 }
 
-/// 一次性有界重试放行凭证（§23.4）/ One-time bounded retry grant.
+/// One-time bounded retry grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRetryGrant {
     pub grant_id: u64,
@@ -149,7 +115,7 @@ pub struct PendingRetryGrant {
     pub expires_at_ms: u64,
 }
 
-/// 每会话 × 规则的状态（无永久惩罚字段）/ Per (session_id, RuleId) state.
+/// Per (session_id, RuleId) state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleState {
     pub phase: GatePhase,
@@ -158,12 +124,11 @@ pub struct RuleState {
     pub pending_retry: Option<PendingRetryGrant>,
     pub grace_until_ms: Option<u64>,
     pub last_warned_ms: Option<u64>,
-    pub short_backoff_until_ms: Option<u64>,
     #[serde(default)]
     pub hint_emit_count: u32,
 }
 
-/// 附加给模型的简短可操作提示 / Brief actionable hint attached to tool result.
+/// Brief actionable hint attached to tool result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoftGateHint {
     pub rule_id: RuleId,
@@ -173,7 +138,7 @@ pub struct SoftGateHint {
     pub suggested_api: Option<String>,
 }
 
-/// 独立行为软拒绝分类（不与 ToolsError/PreflightFailed 混淆）/ Independent soft-reject outcome.
+/// Independent soft-reject outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BehaviorSoftReject {
     pub code: String,
@@ -184,16 +149,16 @@ pub struct BehaviorSoftReject {
     pub grant_id: u64,
 }
 
-/// 前置校验上下文（严格按 §23.5 次序传入）/ Pre-execution check context.
+/// Pre-execution check context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrecheckContext {
     pub permission_ok: bool,
     pub params_and_rationale_ok: bool,
-    /// 是否处于 `compact_2` `run_code` 批次内部 `h.*` 调用中 / Inside PTC `run_code` batch.
+    /// Inside PTC `run_code` batch.
     pub in_ptc_inner: bool,
-    /// 用户是否明确要求由主模型亲自执行、不委派 / User explicitly forbids delegation.
+    /// User explicitly forbids delegation.
     pub user_forbids_delegation: bool,
-    /// 用户明确要求只读/只分析/只审查，不改文件 / User explicitly asked for a read-only session.
+    /// User explicitly asked for a read-only session.
     pub user_readonly_intent: bool,
     pub now_ms: u64,
 }
@@ -211,18 +176,18 @@ impl PrecheckContext {
     }
 }
 
-/// 前置评估决策 / Pre-execution evaluation decision.
+/// Pre-execution evaluation decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreExecDecision {
-    /// `features.soft_gate == false`：完全关闭，不改变任何状态或输出。
+    /// `features.soft_gate` is off: no state and no output changes.
     Disabled,
-    /// 权限/路径安全校验未通过：绝不消耗重试凭证，绝不转为 BehaviorSoftReject。
+    /// Permission or path check failed. Never spends a retry grant, never becomes a soft reject.
     BlockedBySafetyOrPermission,
-    /// 参数结构校验未通过：绝不提前消耗重试凭证。
+    /// Invalid arguments. Never spends a retry grant.
     BlockedByParamsOrRationale,
-    /// 放行执行（可能原子消费了一次性重试凭证，或附带后置提示）。
+    /// Run the tool. May have spent the one-time retry grant, or carry a hint for the result.
     Allow { consumed_retry_grant: bool, pending_hint: Option<SoftGateHint> },
-    /// 顶层执行前软拒绝一次，无任何工具副作用。
+    /// Rejected once before it ran, without side effects.
     BehaviorSoftReject(BehaviorSoftReject),
 }
 
@@ -244,11 +209,10 @@ struct WindowProgress {
     stall_advised: bool,
 }
 
-/// D4 动态软闸门状态机 / D4 Dynamic Soft Gate state machine.
+/// D4 Dynamic Soft Gate state machine.
 #[derive(Clone, Debug, Default)]
 pub struct BehaviorGate {
     states: HashMap<(String, RuleId), RuleState>,
-    policies: HashMap<RuleId, RulePolicy>,
     next_grant_id: u64,
     no_write_streak: HashMap<String, u32>,
     seen_since_write: HashMap<String, HashSet<String>>,
@@ -260,7 +224,9 @@ pub struct BehaviorGate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HotGateState {
     states: Vec<((String, RuleId), RuleState)>,
-    policies: Vec<(RuleId, RulePolicy)>,
+    /// Always empty; builds before 1.0 refuse a manifest without the field.
+    #[serde(default)]
+    policies: Vec<Value>,
     next_grant_id: u64,
     no_write_streak: HashMap<String, u32>,
     seen_since_write: HashMap<String, HashSet<String>>,
@@ -270,11 +236,22 @@ pub(crate) struct HotGateState {
     windows: HashMap<String, WindowProgress>,
 }
 
+/// The key of a tool call holds its whole arguments. A read-only session never clears the set, so a
+/// long key is kept as its hash.
+fn bounded_key(key: String) -> String {
+    const LONGEST: usize = 96;
+    if key.len() <= LONGEST {
+        key
+    } else {
+        blake3::hash(key.as_bytes()).to_hex().to_string()
+    }
+}
+
 impl BehaviorGate {
     pub(crate) fn hot_state(&self) -> HotGateState {
         HotGateState {
             states: self.states.clone().into_iter().collect(),
-            policies: self.policies.clone().into_iter().collect(),
+            policies: Vec::new(),
             next_grant_id: self.next_grant_id,
             no_write_streak: self.no_write_streak.clone(),
             seen_since_write: self.seen_since_write.clone(),
@@ -284,10 +261,13 @@ impl BehaviorGate {
     }
     pub(crate) fn restore_hot(&mut self, s: HotGateState) {
         self.states = s.states.into_iter().collect();
-        self.policies = s.policies.into_iter().collect();
         self.next_grant_id = s.next_grant_id;
         self.no_write_streak = s.no_write_streak;
-        self.seen_since_write = s.seen_since_write;
+        self.seen_since_write = s
+            .seen_since_write
+            .into_iter()
+            .map(|(session, keys)| (session, keys.into_iter().map(bounded_key).collect()))
+            .collect();
         self.responses = s.responses;
         self.windows = s.windows;
     }
@@ -297,19 +277,11 @@ impl BehaviorGate {
         Self::default()
     }
 
-    pub fn set_policy(&mut self, rule_id: RuleId, policy: RulePolicy) {
-        self.policies.insert(rule_id, policy);
-    }
-
-    pub fn policy_for(&self, rule_id: &RuleId) -> RulePolicy {
-        self.policies.get(rule_id).cloned().unwrap_or_else(|| rule_id.default_policy())
-    }
-
     pub fn state(&self, session_id: &str, rule_id: &RuleId) -> Option<&RuleState> {
         self.states.get(&(session_id.to_owned(), rule_id.clone()))
     }
 
-    /// 评估工具调用前的软闸门状态（严格遵守 §23.5 前置次序与 §23.6 隔离约束）。
+    /// Decides about one call before it runs. The checks below keep their order.
     pub fn evaluate_pre_exec(
         &mut self,
         features: &HarnessFeatures,
@@ -324,23 +296,21 @@ impl BehaviorGate {
         if !features.soft_gate {
             return PreExecDecision::Disabled;
         }
-        // §23.5 硬不变量：权限/路径安全校验 -> 参数与 rationale 校验 -> BehaviorGate
+        // Permission and path checks, then arguments, then this gate.
         if !ctx.permission_ok {
             return PreExecDecision::BlockedBySafetyOrPermission;
         }
         if !ctx.params_and_rationale_ok {
             return PreExecDecision::BlockedByParamsOrRationale;
         }
-        // §23.6：禁止在 compact_2 run_code 内部 h.* 中途发生行为软拒绝
+        // An `h.*` call inside a running `run_code` program is never rejected half way.
         if ctx.in_ptc_inner {
             return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
 
-        let policy = self.policy_for(&rule_id);
         let key = (session_id.to_owned(), rule_id.clone());
         let state = self.states.entry(key).or_default();
 
-        // 清理过期 pending_retry
         if let Some(grant) = &state.pending_retry {
             if ctx.now_ms >= grant.expires_at_ms {
                 state.pending_retry = None;
@@ -350,7 +320,7 @@ impl BehaviorGate {
             }
         }
 
-        // 处理 Grace 到期：恢复可提醒资格，清零 streak，不因历史累计立即突袭
+        // After the grace period old hits no longer count, so the next one only warns again.
         if state.phase == GatePhase::Grace {
             if let Some(until) = state.grace_until_ms {
                 if ctx.now_ms >= until {
@@ -362,18 +332,17 @@ impl BehaviorGate {
             }
         }
 
-        // 处理 PendingRetry：仅当签名匹配时一次性原子消费；并发无关调用不误过期凭证
+        // Only a matching call spends the grant; an unrelated parallel call leaves it in place.
         if state.phase == GatePhase::PendingRetry {
             if let Some(grant) = state.pending_retry.as_ref() {
                 if grant.signature.matches(&signature) {
                     let _consumed = state.pending_retry.take();
                     state.phase = GatePhase::Grace;
-                    state.grace_until_ms = Some(ctx.now_ms.saturating_add(policy.grace_duration_ms));
+                    state.grace_until_ms = Some(ctx.now_ms.saturating_add(DEFAULT_GRACE_DURATION_MS));
                     state.streak = 0;
                     state.recent_hits.clear();
                     return PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None };
                 } else {
-                    // 无关调用或并发读取先执行：保留 pending_retry，直接放行
                     return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
                 }
             } else {
@@ -381,12 +350,11 @@ impl BehaviorGate {
             }
         }
 
-        // 尊重用户明确不委派要求
         if ctx.user_forbids_delegation && rule_id == RuleId::SubagentDelegation {
             return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
 
-        // 只读会话没有可写的目标，“连续未写入”不是空转
+        // A read-only task has nothing to write, so steps without a write are not a stall.
         if ctx.user_readonly_intent && rule_id == RuleId::HighContextStall {
             return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
@@ -395,8 +363,7 @@ impl BehaviorGate {
             return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
 
-        // 裁剪滚动窗口并记录本次命中
-        let window_start = ctx.now_ms.saturating_sub(policy.rolling_window_ms);
+        let window_start = ctx.now_ms.saturating_sub(DEFAULT_ROLLING_WINDOW_MS);
         while let Some(&front) = state.recent_hits.front() {
             if front < window_start {
                 state.recent_hits.pop_front();
@@ -404,7 +371,7 @@ impl BehaviorGate {
                 break;
             }
         }
-        // 若滚动窗口已完全清空且处于 Warned（例如隔夜/一周后新任务），回到 Normal 逐级提醒
+        // No hit left in the window (a new task the next day): start again with a warning.
         if state.recent_hits.is_empty() && state.phase == GatePhase::Warned {
             state.phase = GatePhase::Normal;
             state.streak = 0;
@@ -430,23 +397,20 @@ impl BehaviorGate {
 
         match state.phase {
             GatePhase::Grace => {
-                // 30 分钟宽限期内允许提示，绝不触发同规则再次软拒绝
+                // Hints stay possible during the grace period, a second reject does not.
                 let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Grace));
                 PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
             }
             GatePhase::Normal => {
-                // Normal -> Warned：首次命中正常执行并附带简短可操作提示
                 state.phase = GatePhase::Warned;
                 state.last_warned_ms = Some(ctx.now_ms);
                 let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Warned));
                 PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
             }
             GatePhase::Warned => {
-                let in_backoff = state.short_backoff_until_ms.is_some_and(|until| ctx.now_ms < until);
-                if policy.allow_soft_reject
-                    && !in_backoff
-                    && state.streak >= policy.hit_threshold
-                    && state.recent_hits.len() as u32 >= policy.hit_threshold
+                if rule_id.allows_soft_reject()
+                    && state.streak >= SOFT_REJECT_HITS
+                    && state.recent_hits.len() as u32 >= SOFT_REJECT_HITS
                 {
                     self.next_grant_id = self.next_grant_id.saturating_add(1);
                     let grant_id = self.next_grant_id;
@@ -455,11 +419,8 @@ impl BehaviorGate {
                         grant_id,
                         rule_id: rule_id.clone(),
                         signature: signature.clone(),
-                        expires_at_ms: ctx.now_ms.saturating_add(policy.retry_grant_ttl_ms),
+                        expires_at_ms: ctx.now_ms.saturating_add(DEFAULT_RETRY_GRANT_TTL_MS),
                     });
-                    if let Some(backoff) = policy.short_backoff_ms {
-                        state.short_backoff_until_ms = Some(ctx.now_ms.saturating_add(backoff));
-                    }
                     PreExecDecision::BehaviorSoftReject(BehaviorSoftReject {
                         code: BEHAVIOR_SOFT_REJECT_CODE.to_owned(),
                         rule_id,
@@ -477,20 +438,10 @@ impl BehaviorGate {
         }
     }
 
-    /// 正向替代采纳：清理对应规则的 streak（不永久关闭规则）。
+    /// The model switched to the better way: its streak for this rule starts over.
     pub fn record_positive_adoption(&mut self, session_id: &str, rule_id: &RuleId) {
         if let Some(state) = self.states.get_mut(&(session_id.to_owned(), rule_id.clone())) {
             state.streak = 0;
-        }
-    }
-
-    /// 用户取消、权限变更或切换明显替代方案时失效待消费放行凭证。
-    pub fn invalidate_pending_retry(&mut self, session_id: &str, rule_id: &RuleId) {
-        if let Some(state) = self.states.get_mut(&(session_id.to_owned(), rule_id.clone())) {
-            state.pending_retry = None;
-            if state.phase == GatePhase::PendingRetry {
-                state.phase = GatePhase::Warned;
-            }
         }
     }
 
@@ -599,12 +550,12 @@ impl BehaviorGate {
         *entry
     }
 
-    /// 获取当前会话连续无有效文件修改步数。
+    /// Steps in a row without an effective file change.
     pub fn no_write_streak(&self, session_id: &str) -> u32 {
         self.no_write_streak.get(session_id).copied().unwrap_or(0)
     }
 
-    /// 记录一次有效文件修改：清零无写入计数与重复操作集合，并重置滞留/重复规则 streak。
+    /// An effective file change ends a stall and makes every earlier call worth repeating.
     pub fn record_effective_write(&mut self, session_id: &str) {
         if let Some(response) = self.responses.get_mut(session_id) {
             response.counted = true;
@@ -616,17 +567,17 @@ impl BehaviorGate {
         self.record_positive_adoption(session_id, &RuleId::NoStateChangeRepeat);
     }
 
-    /// 判断逻辑键自上次有效文件修改以来是否已经执行过（只读判定，不记录）。
+    /// Whether the same call already ran since the last effective file change.
     pub fn check_repeat_since_write(&self, session_id: &str, key: &str) -> bool {
-        self.seen_since_write.get(session_id).is_some_and(|set| set.contains(key))
+        self.seen_since_write.get(session_id).is_some_and(|set| set.contains(&bounded_key(key.to_owned())))
     }
 
-    /// 在确认允许执行后记录已执行的逻辑键（软拒绝时不调用，避免污染重复计数）。
+    /// Call this once the call may run, not after a soft reject: a rejected call did not run.
     pub fn record_executed_key(&mut self, session_id: &str, key: String) {
-        self.seen_since_write.entry(session_id.to_owned()).or_default().insert(key);
+        self.seen_since_write.entry(session_id.to_owned()).or_default().insert(bounded_key(key));
     }
 
-    /// 查找是否存在匹配当前动作签名的未过期一次性放行凭证。
+    /// The rule whose unexpired retry grant fits this call.
     pub fn has_matching_pending_retry(
         &self,
         session_id: &str,
@@ -645,7 +596,7 @@ impl BehaviorGate {
         })
     }
 
-    /// 执行后结果评价（用于 `MicroHintOnly` 等仅提示规则，绝不触发软拒绝）。
+    /// Judges a finished call. For hint-only rules, so it never rejects.
     pub fn evaluate_post_result(
         &mut self,
         features: &HarnessFeatures,
@@ -671,10 +622,8 @@ impl BehaviorGate {
     }
 }
 
-/// 后置结果提示注入（§23.10）：
-/// - `features.soft_gate == false` 或 `is_replay == true` 时逐字节不变。
-/// - JSON 对象增加 `_harness_hint` 字段，保持 JSON 合法。
-/// - 纯文本响应追加有界提示文本。
+/// Adds the hint to a tool result: as the field `_harness_hint` of a JSON object, else as a bounded
+/// text line. With the gate off, or on replay, the result stays byte-identical.
 pub fn apply_hint_to_output(
     features: &HarnessFeatures,
     output: &str,
@@ -714,5 +663,47 @@ pub fn apply_hint_to_output(
         format!("[harness_hint: {bounded_msg}]")
     } else {
         format!("{output}\n[harness_hint: {bounded_msg}]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_call_key_is_kept_at_a_fixed_size_and_still_matches() {
+        let key = format!("bash:{{\"cmd\":\"{}\"}}", "x".repeat(4000));
+        let mut gate = BehaviorGate::new();
+        gate.record_executed_key("s", key.clone());
+        assert!(gate.check_repeat_since_write("s", &key));
+        assert!(!gate.check_repeat_since_write("s", &format!("{key} ")));
+        assert!(serde_json::to_string(&gate.hot_state()).unwrap().len() < 400);
+    }
+
+    /// A build before 1.0 writes these fields and refuses a manifest without `policies`.
+    #[test]
+    fn gate_state_moves_between_this_build_and_an_older_one() {
+        let long = "y".repeat(500);
+        let old = json!({
+            "states": [[["s", "high_context_stall"], {
+                "phase": "pending_retry", "recent_hits": [5], "streak": 2,
+                "pending_retry": {"grant_id": 7, "rule_id": "high_context_stall",
+                    "signature": {"logical_category": "read", "controlled_params_key": "src/a.rs"}, "expires_at_ms": 100},
+                "grace_until_ms": null, "last_warned_ms": 5, "short_backoff_until_ms": null, "hint_emit_count": 1
+            }]],
+            "policies": [["micro_hint_only", {"allow_soft_reject": false, "hit_threshold": 2, "rolling_window_ms": 1,
+                "grace_duration_ms": 1, "retry_grant_ttl_ms": 1, "short_backoff_ms": null}]],
+            "next_grant_id": 7,
+            "no_write_streak": {"s": 6},
+            "seen_since_write": {"s": [long, "observed:short"]}
+        });
+        let mut gate = BehaviorGate::new();
+        gate.restore_hot(serde_json::from_value(old).unwrap());
+        let signature = ActionSignature::new("read", "src/a.rs");
+        assert_eq!(gate.has_matching_pending_retry("s", &signature, 50), Some(RuleId::HighContextStall));
+        assert_eq!(gate.no_write_streak("s"), 6);
+        assert!(gate.check_repeat_since_write("s", &long));
+        assert!(gate.check_repeat_since_write("s", "observed:short"));
+        assert_eq!(serde_json::to_value(gate.hot_state()).unwrap()["policies"], json!([]));
     }
 }

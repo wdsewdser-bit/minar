@@ -672,6 +672,56 @@ async fn turn_override_fable_medium_reverts_on_cancel() {
 }
 
 #[tokio::test]
+async fn a_stopped_tool_batch_still_reports_what_its_finished_calls_did() {
+    struct WriteThenHang {
+        hanging: Arc<Notify>,
+    }
+    impl harness_runtime::ToolRunner for WriteThenHang {
+        fn execute(
+            &self,
+            call_id: CallId,
+            _name: String,
+            _input: serde_json::Value,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> harness_runtime::actor::BoxFuture<ToolExecResult> {
+            let hanging = Arc::clone(&self.hanging);
+            Box::pin(async move {
+                if call_id.as_str() == "writes" {
+                    return ToolExecResult { applied_file_changes: 2, ..ToolExecResult::ok_readonly("written") };
+                }
+                hanging.notify_one();
+                cancel.cancelled().await;
+                ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("stopped") }
+            })
+        }
+    }
+
+    let backend = Arc::new(FakeBackend::default());
+    let call = |id: &str| (CallId::new(id), "h.write".to_string(), json!({"path": id}));
+    backend.push_scripts([FakeStepScript::tool_calls(vec![call("writes"), call("hangs")])]);
+    let hanging = Arc::new(Notify::new());
+    let actor = SessionActorHandle::spawn(
+        SessionActorConfig::new(
+            SessionId::new("sess-test"),
+            HarnessFeatures::ultra_saver(),
+            test_router_config(Tier::Med),
+        ),
+        backend,
+        Arc::new(WriteThenHang { hanging: Arc::clone(&hanging) }),
+    )
+    .unwrap();
+    let turn = actor.submit_turn_channel(TurnRequest::new("edit two files")).await.unwrap();
+    hanging.notified().await;
+    assert!(actor.cancel_active_turn().await.unwrap());
+
+    let outcome = turn.await.unwrap().unwrap();
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert_eq!(outcome.applied_file_changes, 2);
+    assert_eq!(outcome.tool_outputs[0].call_id, CallId::new("writes"));
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn pinned_override_persists_and_once_override_reverts_after_step() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());

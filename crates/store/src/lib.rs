@@ -1,7 +1,8 @@
-//! harness-store: SQLite persistence, content-addressed blobs, migrations, and FTS5 queries (W02).
+//! harness-store: SQLite persistence, content-addressed blobs and migrations (W02).
 
 pub mod attachments;
 pub mod blobs;
+mod cached_sql;
 mod event_contract;
 pub mod event_log;
 pub mod job_notifications;
@@ -26,19 +27,21 @@ pub use blobs::{
     DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, INLINE_BLOB_THRESHOLD,
     MAX_EVIDENCE_SLICE_BYTES, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE,
 };
+pub use cached_sql::CachedSql;
 pub use job_notifications::{
     enqueue_job_notification_in_tx, mark_job_notification_delivered_in_tx, withdraw_reverted_job_notifications,
     JobNotificationRecord,
 };
 pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migration, MIGRATIONS};
-pub use queries::{
-    EventRecord, FileChangeRecord, MessageRecord, MessageSearchHit, RevertPlanQueryResult, SearchMessagesQuery,
-};
+pub use queries::{EventRecord, FileChangeRecord, MessageRecord, RevertPlanQueryResult};
+/// The transaction type of `Store::write_with` and the helper that turns "no row" into `None`,
+/// for callers that split their work into functions.
+pub use rusqlite::{OptionalExtension, Transaction};
 pub use session_cleanup::{delete_session_in_tx, DeleteSessionResult, DeletedSessionFiles};
 pub use writer::{
     AppendEventRequest, AppendEventResult, CommandOutcome, CompletePreparedFileChangeRequest, CreateCheckpointRequest,
-    CreateSessionRequest, CreateSessionResult, DiskSpaceStatus, IdempotentCommand, MessageSearchEntry,
-    RecordFileChangeRequest, RecordMessageRequest, RecordMessageResult, Store, StoreConfig,
+    CreateSessionRequest, CreateSessionResult, DiskSpaceStatus, IdempotentCommand, RecordFileChangeRequest,
+    RecordMessageRequest, RecordMessageResult, Store, StoreConfig,
 };
 
 #[derive(Debug, Error)]

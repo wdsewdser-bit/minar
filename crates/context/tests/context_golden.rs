@@ -6,17 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use harness_context::{
     assemble_rewind_squash, assemble_sandwich, build_skeletal_tower, dehydrate_long_code_blocks,
     effective_context_limit, evaluate_handoff, extract_notes_with_seqs, fold_expired_images, should_mark_tx_start,
-    strip_historical_thinking, ChapterCard, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem,
-    PreflightGateStatus, RewindSquashInput, SandwichInput, SkeletalTowerInput, SquashOutcome, SquashedFileDiff,
-    TowerBudget, DEFAULT_IMAGE_TTL_TURNS, SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
+    strip_historical_thinking, AssembledContext, ChapterCard, HandoffAction, HandoffReason, HotFileEntry,
+    LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput, SandwichInput, SkeletalTowerInput,
+    SquashOutcome, SquashedFileDiff, TowerBudget, DEFAULT_IMAGE_TTL_TURNS, SQUASH_EXCERPT_SIDE_CHARS,
+    SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 use harness_types::backend::{BackendCommand, RequestCapabilities};
 use harness_types::events::{BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role};
 use harness_types::features::{ContextLimits, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch};
 use harness_types::ids::{CallId, CheckpointId, DeviceId, MessageId};
 use harness_types::tiers::Tier;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 const FIXTURE_NOTES: &str = include_str!("fixtures/note_parser_cases.json");
 const FIXTURE_SANDWICH: &str = include_str!("fixtures/sandwich_features_cases.json");
@@ -140,6 +141,39 @@ fn make_assistant_msg(seq: u64, blocks: Vec<Block>, complete: bool) -> Message {
     }
 }
 
+/// Stored sessions find their old prompt by these hashes, so they must stay the hash of exactly this JSON.
+fn assert_blobs_hash_the_request(request: &AssembledContext) {
+    #[derive(Serialize)]
+    struct Prefix<'a> {
+        epoch_no: u64,
+        system_layers: &'a [String],
+        tools_schema: &'a Value,
+    }
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        epoch_no: u64,
+        system_layers: &'a [String],
+        tools_schema: &'a Value,
+        messages: &'a [Message],
+    }
+    let AssembledContext { epoch_no, system_layers, tools_schema, messages, .. } = request;
+    let blob = |bytes: Vec<u8>| BlobRef::from_bytes(&bytes, "application/json");
+    let prefix = Prefix { epoch_no: *epoch_no, system_layers, tools_schema };
+    let envelope = Envelope { epoch_no: *epoch_no, system_layers, tools_schema, messages };
+    assert_eq!(request.prefix_blob, blob(serde_json::to_vec(&prefix).unwrap()));
+    assert_eq!(request.canonical_blob, blob(serde_json::to_vec(&envelope).unwrap()));
+}
+
+fn without_historical_thinking(
+    messages: &[Message],
+    features: &HarnessFeatures,
+    capabilities: &RequestCapabilities,
+) -> Vec<Message> {
+    let mut messages = messages.to_vec();
+    strip_historical_thinking(&mut messages, features, capabilities);
+    messages
+}
+
 #[test]
 fn golden_note_parser_cases() {
     let fixture: NoteFixtureFile = serde_json::from_str(FIXTURE_NOTES).expect("parse note fixture");
@@ -182,18 +216,18 @@ fn golden_optional_rationale_schema_and_thinking_stripping() {
 
     // 原生 API + enable_rationale=true -> 剥离已封口历史 thinking
     let native = RequestCapabilities::native_api(300);
-    assert_eq!(strip_historical_thinking(&msgs, &on, &native), msgs);
+    assert_eq!(without_historical_thinking(&msgs, &on, &native), msgs);
     msgs.push(make_user_msg(3, vec![Block::Text { text: "next turn".into() }]));
-    let stripped = strip_historical_thinking(&msgs, &on, &native);
+    let stripped = without_historical_thinking(&msgs, &on, &native);
     assert!(!stripped[0].blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })));
 
     // enable_rationale=false -> 完整保留 thinking
-    let preserved_off = strip_historical_thinking(&msgs, &off, &native);
+    let preserved_off = without_historical_thinking(&msgs, &off, &native);
     assert!(preserved_off[0].blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })));
 
     // 订阅桥接 can_strip_thinking_in_window=false -> 窗口内保留 thinking
     let claude = RequestCapabilities::claude_subscription();
-    let preserved_bridge = strip_historical_thinking(&msgs, &on, &claude);
+    let preserved_bridge = without_historical_thinking(&msgs, &on, &claude);
     assert!(preserved_bridge[0].blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })));
 }
 
@@ -232,14 +266,14 @@ fn thinking_strip_preserves_two_completed_tool_steps_in_the_active_turn() {
         msgs[idx].canonical_bytes_ref = Some(BlobRef::from_bytes(b"signed assistant bytes", "application/json"));
     }
     let features = HarnessFeatures { enable_rationale: true, ..HarnessFeatures::default() };
-    let stripped = strip_historical_thinking(&msgs, &features, &RequestCapabilities::native_api(300));
+    let stripped = without_historical_thinking(&msgs, &features, &RequestCapabilities::native_api(300));
     assert_eq!(stripped.len(), msgs.len());
     assert_eq!(stripped[1].blocks, msgs[1].blocks[1..]); // Historical rationale survives.
     assert_eq!(stripped[3..], msgs[3..]); // Both signed thinking blocks and rationales survive.
 
     let mut mid_loop = RequestCapabilities::native_api(300);
     mid_loop.can_strip_thinking_mid_tool_loop = true;
-    let stripped = strip_historical_thinking(&msgs, &features, &mid_loop);
+    let stripped = without_historical_thinking(&msgs, &features, &mid_loop);
     assert_eq!(stripped.len(), msgs.len());
     for idx in [1, 4, 6] {
         assert_eq!(stripped[idx].blocks, msgs[idx].blocks[1..]); // Rationale is part of ToolUse.
@@ -317,7 +351,7 @@ fn golden_sandwich_features_and_byte_determinism() {
         // 纯函数确定性验证：连续执行两次，字节必须 100% 相同
         let out1 = assemble_sandwich(&input);
         let out2 = assemble_sandwich(&input);
-        assert_eq!(out1.canonical_bytes, out2.canonical_bytes, "case={}", case.name);
+        assert_blobs_hash_the_request(&out1);
         assert_eq!(out1.canonical_blob, out2.canonical_blob, "case={}", case.name);
         assert_eq!(out1.prefix_blob, out2.prefix_blob, "case={}", case.name);
         for clause in [
@@ -489,19 +523,47 @@ fn golden_skeletal_tower_handoff_and_budget_scaling() {
     }
 }
 
+fn small_input(capabilities: RequestCapabilities) -> SandwichInput {
+    SandwichInput {
+        epoch_no: 1,
+        features: HarnessFeatures::default(),
+        capabilities,
+        limits: ContextLimits::default(),
+        model_window: 200_000,
+        max_output_reserve: 4096,
+        core_discipline: "keep evidence".into(),
+        project_instructions: String::new(),
+        directory_tree: String::new(),
+        mcp_skills_index: vec![],
+        available_tier_models: BTreeMap::new(),
+        sealed_layer3_text: None,
+        skeletal_tower: None,
+        window_messages: vec![make_user_msg(1, vec![Block::Text { text: "ask".into() }])],
+        prefetched_slices: vec![],
+        user_steer_notes: vec![],
+        is_first_turn_in_session: false,
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        extra_tools: vec![],
+    }
+}
+
+/// A hot switch hands the last request of a running turn to the other release as JSON, in either direction.
+#[test]
+fn an_assembled_request_can_move_between_this_release_and_older_ones() {
+    let assembled = assemble_sandwich(&small_input(RequestCapabilities::native_api(300)));
+    let mut stored = serde_json::to_value(&assembled).unwrap();
+    assert_eq!(stored["canonical_bytes"], json!([]), "an older release refuses the state without this field");
+
+    stored["canonical_bytes"] = json!([123, 125]); // what an older release writes
+    assert_eq!(serde_json::from_value::<AssembledContext>(stored).unwrap(), assembled);
+}
+
 #[test]
 fn retained_prefix_refreshes_the_budget_for_final_system_and_selected_tools() {
     use harness_context::sandwich::{estimate_tool_schema_tokens, retain_epoch_prefix};
     let mut caps = RequestCapabilities::claude_subscription();
     caps.min_cacheable_prefix_tokens = Some(1024);
-    let input: SandwichInput = serde_json::from_value(json!({
-        "epoch_no": 1, "features": HarnessFeatures::default(), "capabilities": caps,
-        "model_window": 200_000, "max_output_reserve": 4096,
-        "core_discipline": "keep evidence", "project_instructions": "", "directory_tree": "",
-        "window_messages": [make_user_msg(1, vec![Block::Text { text: "ask".into() }])],
-    }))
-    .unwrap();
-    let mut assembled = assemble_sandwich(&input);
+    let mut assembled = assemble_sandwich(&small_input(caps));
     let layer4 = assembled.budget.layer4_tokens;
     let layers = vec!["字".repeat(9_000), "rules".into(), "tower".into(), "extra".into()];
     let schema = json!({"mode":"retained","tools":[{"name":"lookup","description":"工".repeat(1100)}]});
@@ -514,9 +576,9 @@ fn retained_prefix_refreshes_the_budget_for_final_system_and_selected_tools() {
     assert!(!assembled.budget.layer1_within_cap);
     assert_eq!(assembled.budget.tool_schema_tokens, estimate_tool_schema_tokens(&schema));
     assert_eq!(assembled.budget.total_tokens, system + overhead + layer4 + estimate_tool_schema_tokens(&schema));
-    let envelope: serde_json::Value = serde_json::from_slice(&assembled.canonical_bytes).unwrap();
-    assert_eq!(envelope["system_layers"], json!(layers));
-    assert_eq!(envelope["tools_schema"], schema);
+    assert_eq!(assembled.system_layers, layers);
+    assert_eq!(assembled.tools_schema, schema);
+    assert_blobs_hash_the_request(&assembled);
 
     retain_epoch_prefix(&mut assembled, vec!["OK".into()], json!({"tools":[]}));
     assert!(!assembled.budget.bridge_overhead.meets_min_cacheable_prefix);
@@ -1214,7 +1276,7 @@ fn regression_crlf_normalization_and_layer4_safety() {
     };
     let out_lf = assemble_sandwich(&make_input("\n"));
     let out_crlf = assemble_sandwich(&make_input("\r\n"));
-    assert_eq!(out_lf.canonical_bytes, out_crlf.canonical_bytes);
+    assert_blobs_hash_the_request(&out_crlf);
     assert_eq!(out_lf.canonical_blob, out_crlf.canonical_blob);
     assert_eq!(out_lf.prefix_blob, out_crlf.prefix_blob);
 

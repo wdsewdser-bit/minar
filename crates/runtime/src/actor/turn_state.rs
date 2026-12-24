@@ -431,9 +431,10 @@ pub(super) struct SessionActor<B, T> {
     pub(super) auto_slump_protection: u8,
     pub(super) pending_slump: bool,
     pub(super) cache_keeper: crate::cache_keepalive::Keeper,
-    pub(super) cache_request: Option<(PreparedRequest, tokio::time::Instant)>,
+    /// Shared with the running step, because a prompt can be megabytes.
+    pub(super) cache_request: Option<(Arc<PreparedRequest>, tokio::time::Instant)>,
     pub(super) pending_cache_request:
-        Option<(PreparedRequest, tokio::time::Instant, Option<crate::cache_keepalive::Policy>)>,
+        Option<(Arc<PreparedRequest>, tokio::time::Instant, Option<crate::cache_keepalive::Policy>)>,
     pub(super) cache_policy: Option<crate::cache_keepalive::Policy>,
     pub(super) cache_probe: Option<CacheProbe>,
     pub(super) job_wake: Arc<Notify>,

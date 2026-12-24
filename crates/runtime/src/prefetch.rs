@@ -443,6 +443,14 @@ fn materialize(root: PathBuf, hot: Vec<HotFile>, coords: Vec<SliceCoordinate>) -
     let mut slices = vec![];
     let mut diagnostics = vec![];
     let mut output_bytes = MAX_OUTPUT_BYTES;
+    if coords.is_empty() {
+        return (slices, diagnostics);
+    }
+    // The revision this context knows of each file, by the resolved path.
+    let known: Vec<(String, String)> = hot
+        .into_iter()
+        .filter_map(|file| Some((resolve_workspace_path(&root, &file.path).ok()?.key, file.current_blob_hash)))
+        .collect();
     for c in coords.into_iter().take(MAX_SLICES) {
         let result = (|| {
             if c.start_line == 0 || c.end_line < c.start_line || c.path.len() > 512 {
@@ -451,8 +459,7 @@ fn materialize(root: PathBuf, hot: Vec<HotFile>, coords: Vec<SliceCoordinate>) -
             // 只接受工作集中的已知修订，且复用 W04 路径约束。
             // Accept only known workset revisions and reuse W04 confinement.
             let wp = resolve_workspace_path(&root, &c.path).ok()?;
-            let expected =
-                hot.iter().find(|h| resolve_workspace_path(&root, &h.path).ok().is_some_and(|p| p.key == wp.key))?;
+            let (_, expected) = known.iter().find(|(key, _)| *key == wp.key)?;
             if std::fs::metadata(&wp.abs).ok()?.len() > MAX_FILE_BYTES {
                 return None;
             }
@@ -463,7 +470,7 @@ fn materialize(root: PathBuf, hot: Vec<HotFile>, coords: Vec<SliceCoordinate>) -
                 ReadOptions { start: Some(c.start_line as usize), end: Some(end), outline_only: false },
             )
             .ok()?;
-            if read.blake3 != expected.current_blob_hash
+            if read.blake3 != *expected
                 || read.bytes > MAX_FILE_BYTES
                 || c.start_line as usize > read.total_lines
                 || read.content.len() > output_bytes
