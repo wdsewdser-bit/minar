@@ -1,16 +1,7 @@
 import { type HarnessRpcClient, RpcError } from "./rpcCore.ts";
 
-export const INPUT_CANCEL_METHOD = "input.cancel";
 export const INPUT_WITHDRAWN_LABEL = "已撤回 · 未投递";
 export type InputWithdrawal = "cancelled" | "not_pending" | "unconfirmed";
-
-export function canWithdrawInput(
-  methods: readonly string[],
-  unsupported: Readonly<Record<string, boolean>>,
-  scopes: readonly string[],
-): boolean {
-  return scopes.includes("send") && methods.includes(INPUT_CANCEL_METHOD) && !unsupported[INPUT_CANCEL_METHOD];
-}
 
 export async function withdrawInput(
   client: Pick<HarnessRpcClient, "mutate">,
@@ -18,7 +9,7 @@ export async function withdrawInput(
   inputId: string,
 ): Promise<InputWithdrawal> {
   try {
-    const reply = await client.mutate<{ input_id: string; status: string }>(INPUT_CANCEL_METHOD, {
+    const reply = await client.mutate<{ input_id: string; status: string }>("input.cancel", {
       session_id: sessionId,
       input_id: inputId,
     });

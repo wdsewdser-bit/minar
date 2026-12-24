@@ -10,7 +10,7 @@ import {
 import { FEATURE_FLAGS_META } from "../src/settingsCore.ts";
 import { orderMessagesByRun } from "../src/turnCore.ts";
 import type { DurableEvent, TimelineMessage } from "../src/types.ts";
-import { fallbackAutomationsFromMakefun, fallbackJobsFromEvents, supportsRpcMethod } from "../src/workbenchRpc.ts";
+import { fallbackAutomationsFromMakefun, fallbackJobsFromEvents } from "../src/workbenchRpc.ts";
 import { reactiveServer } from "./viteServer.ts";
 
 class StubSocket implements WsLike {
@@ -338,11 +338,7 @@ test("orderMessagesByRun scales linearly and moves late-finalized messages befor
   assert.ok(dt < 500, `orderMessagesByRun on ${N * 2} messages should be linear & fast, took ${dt.toFixed(1)}ms`);
 });
 
-test("workbenchRpc capability checks and local fallback projections work cleanly", () => {
-  assert.equal(supportsRpcMethod(["session.fork", "job.list"], {}, "session.fork"), true);
-  assert.equal(supportsRpcMethod(["session.fork"], { "session.fork": true }, "session.fork"), false);
-  assert.equal(supportsRpcMethod(["job.list"], {}, "session.fork"), false);
-
+test("workbenchRpc local fallback projections work cleanly", () => {
   const events: DurableEvent[] = [
     makeEvent("3", "3", "job.changed", {
       background: true,

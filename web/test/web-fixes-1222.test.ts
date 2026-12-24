@@ -278,8 +278,7 @@ const inspectorData = (client: unknown, overrides: Record<string, unknown> = {})
     inspectorTab: () => "ledger",
     activeSession: () => ({ session_id: "s1" }),
     activeEvents: () => [],
-    advertisedMethods: () => ["ledger.update", "job.list", "daemon.list", "automation.list"],
-    unsupportedMethods: () => ({}),
+    can: () => true,
     autoMakefun: () => undefined,
     setActionFeedback: () => {},
     refreshSessionDirectory: async () => true,
@@ -305,19 +304,19 @@ test("A3. ledger note buttons work while idle and pause only during an action", 
     await settled();
     assert.equal(data.ledgerNoteActions().disabled, false);
     assert.deepEqual(sent, [{ session_id: "s1", action: "upsert", note_id: "n1", status: "done" }]);
-    assert.equal(inspectorData({}, { advertisedMethods: () => [] }).ledgerNoteActions(), undefined);
+    assert.equal(inspectorData({}, { can: () => false }).ledgerNoteActions(), undefined);
   });
 });
 
 /** Session actions against a stub server; a test overrides only what it observes. */
 const sessionCrud = (overrides: Record<string, unknown>, state = createInitialState()) => {
-  state.connection.advertisedMethods = ["session.fork"];
   return useSessionCrud({
     client: {},
     safeRpc: createSafeRpc(() => {}),
     state: () => state,
     dispatch: () => {},
     ready: () => true,
+    can: () => true,
     canManage: () => true,
     activeSession: () => ({ session_id: "s1", title: "原会话" }),
     activeSessions: () => [],

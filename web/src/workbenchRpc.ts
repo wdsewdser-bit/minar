@@ -17,15 +17,6 @@ import type {
   SessionForkResponse,
 } from "./workbenchTypes.ts";
 
-/** Strict capability check: only returns true when explicitly advertised and not failed as unsupported. */
-export function supportsRpcMethod(
-  advertisedMethods: readonly string[],
-  unsupportedMethods: Readonly<Record<string, boolean>>,
-  method: string,
-): boolean {
-  return advertisedMethods.includes(method) && !unsupportedMethods[method];
-}
-
 export function listJobsRpc(
   client: HarnessRpcClient,
   params: { session_id?: string; include_finished?: boolean; limit?: number } = {},

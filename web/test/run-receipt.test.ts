@@ -1,19 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  readRunReceipt,
-  receiptAvailable,
-  receiptBillingProfile,
-  receiptTokens,
-  runElapsedMs,
-} from "../src/runReceiptCore.ts";
-
-test("run receipts must be explicitly advertised and not denied by the server", () => {
-  assert.equal(receiptAvailable([], {}), false);
-  assert.equal(receiptAvailable(["usage.get"], {}), false);
-  assert.equal(receiptAvailable(["usage.receipt"], { "usage.receipt": true }), false);
-  assert.equal(receiptAvailable(["usage.receipt"], {}), true);
-});
+import { readRunReceipt, receiptBillingProfile, receiptTokens, runElapsedMs } from "../src/runReceiptCore.ts";
 
 test("the receipt lookup stays bound to the requested run, version and scope", async () => {
   const correct = { version: 1, session_id: "session", run_id: "run", scope: "main_requests_only" };

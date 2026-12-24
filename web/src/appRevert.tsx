@@ -7,7 +7,7 @@ import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
 import { type ReviewedRevert, readRevertPreview, revertReviewedParams } from "./revertPreviewCore.ts";
 import { type HarnessRpcClient, RpcError } from "./rpc.tsx";
 import type { StateAction } from "./stateCore.ts";
-import type { AppState, AuthSessionInfo, DurableEvent, RevertMode, SessionView } from "./types.ts";
+import type { AppState, DurableEvent, RevertMode, SessionView } from "./types.ts";
 import { Dialog } from "./ui.tsx";
 
 export function createRevert({
@@ -15,7 +15,7 @@ export function createRevert({
   safeRpc,
   state,
   dispatch,
-  authSession,
+  scopes,
   activeSession,
   activeSessionId,
   activeArchived,
@@ -33,7 +33,7 @@ export function createRevert({
   safeRpc: SafeRpc;
   state: () => AppState;
   dispatch: (action: StateAction) => void;
-  authSession: () => AuthSessionInfo | null;
+  scopes: () => readonly string[];
   activeSession: () => SessionView | null;
   activeSessionId: () => string | null;
   activeArchived: () => boolean;
@@ -60,7 +60,7 @@ export function createRevert({
   const [readingRevertPreview, setReadingRevertPreview] = createSignal(false);
   let revertPreviewGeneration = 0;
   let refilled: { sessionId: string; text: string } | undefined;
-  const canRestoreFiles = () => (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("exec");
+  const canRestoreFiles = () => scopes().includes("exec");
   const hasRevertPreview = () => !isUnsupported("session.revert.preview");
   const resetRevertReview = () => {
     revertPreviewGeneration++;
