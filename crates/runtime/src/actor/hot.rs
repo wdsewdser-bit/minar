@@ -198,19 +198,13 @@ impl ActorHandoff {
 }
 
 pub(super) enum HotCommand {
-    Snapshot(u64, oneshot::Sender<Result<Option<ActorHandoff>, RuntimeError>>),
-    ArmNative(u64, oneshot::Sender<Result<Option<RunId>, RuntimeError>>),
-    NativeParked(u64, oneshot::Sender<Result<Option<RunId>, RuntimeError>>),
-    Release(u64, Option<String>, oneshot::Sender<Result<(), RuntimeError>>),
-    Detach(u64, oneshot::Sender<Result<(), RuntimeError>>),
-    FinishForHotContinue(u64, oneshot::Sender<Result<(), RuntimeError>>),
-    Attach(
-        ActorHandoff,
-        AttachPoint,
-        CancellationToken,
-        Arc<crate::TurnInputControl>,
-        oneshot::Sender<Result<TurnReply, RuntimeError>>,
-    ),
+    Snapshot(u64, Reply<Option<ActorHandoff>>),
+    ArmNative(u64, Reply<Option<RunId>>),
+    NativeParked(u64, Reply<Option<RunId>>),
+    Release(u64, Option<String>, Reply<()>),
+    Detach(u64, Reply<()>),
+    FinishForHotContinue(u64, Reply<()>),
+    Attach(ActorHandoff, AttachPoint, CancellationToken, Arc<crate::TurnInputControl>, Reply<TurnReply>),
 }
 
 pub(super) enum AttachPoint {
@@ -241,13 +235,8 @@ impl HotCommand {
 }
 
 impl SessionActorHandle {
-    async fn hot_cmd<T>(
-        &self,
-        build: impl FnOnce(oneshot::Sender<Result<T, RuntimeError>>) -> HotCommand,
-    ) -> Result<T, RuntimeError> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(ActorCommand::Hot(Box::new(build(tx)))).await.map_err(|_| RuntimeError::ActorClosed)?;
-        rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    async fn hot_cmd<T>(&self, build: impl FnOnce(Reply<T>) -> HotCommand) -> Result<T, RuntimeError> {
+        handle::request(&self.tx, |reply| ActorCommand::Hot(Box::new(build(reply)))).await
     }
 
     pub async fn hot_snapshot(&self, deploy_id: u64) -> Result<Option<ActorHandoff>, RuntimeError> {

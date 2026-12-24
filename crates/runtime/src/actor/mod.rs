@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use self::commands::{ActorCommand, DeferredInput, TurnReply};
+use self::commands::{ActorCommand, DeferredInput, Reply, TurnReply};
 use self::consult::consult_prefix;
 use self::contracts::MAX_AUTO_CONTINUES;
 use self::effort::parse_effort_selector;
@@ -92,6 +92,7 @@ mod hot;
 mod keepalive;
 mod notes;
 mod run_loop;
+mod start;
 mod step_input;
 mod step_launch;
 mod step_result;

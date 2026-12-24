@@ -5,7 +5,7 @@ pub(super) struct QueuedTurn {
     pub(super) device_id: DeviceId,
     pub(super) request: TurnRequest,
     pub(super) deferred: Option<DeferredInput>,
-    pub(super) reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
+    pub(super) reply: Reply<TurnOutcome>,
 }
 
 impl QueuedTurn {
@@ -283,7 +283,7 @@ macro_rules! active_turn {
             pub(super) cancel_deadline: Option<tokio::time::Instant>,
             pub(super) interrupted_text: String,
             pub(super) dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>, Vec<RejectionError>)>,
-            pub(super) reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
+            pub(super) reply: Option<Reply<TurnOutcome>>,
             pub(super) cancel: CancellationToken,
             pub(super) phase: InFlightPhase,
             pub(super) cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
@@ -314,7 +314,7 @@ macro_rules! active_turn {
             pub(super) fn attach(self, phase: InFlightPhase, fence: FenceSlot, input_control: Arc<crate::TurnInputControl>,
                 cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
                 observations: mpsc::Receiver<CacheRequestObservation>,
-                reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
+                reply: Reply<TurnOutcome>) -> ActiveTurn {
                 ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
                     cache_observations: Some(observations), reply: Some(reply), dispatching: None, cancel_deadline: None, interrupted_text: String::new() }
             }
