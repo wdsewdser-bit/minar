@@ -1488,14 +1488,14 @@ impl ProviderRegistry {
                     .await?;
                 let claude_cb = Arc::clone(&claude);
                 let claude_sid_cb = session_id.clone();
-                let resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+                let resume_ref_of: backend_streams::ResumeRefOf =
                     Arc::new(move |_raw: &str| claude_cb.claude_session_id(&claude_sid_cb));
                 let checkpoint_sink = resume_store.as_ref().map(|store| BackendCheckpointSink {
                     store: store.clone(),
                     session_id: session_id.clone(),
                     backend_kind: entry.kind.clone(),
                 });
-                let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
+                let inner: ModelStream = AgyModelStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
@@ -1507,9 +1507,10 @@ impl ProviderRegistry {
                     warned_divergence: false,
                     checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
-                });
+                }
+                .into_stream();
                 let wrapped: ModelStream =
-                    Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+                    LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
                 let stream = with_request_backend(wrapped, identity);
                 let stream = stream.map(move |event| {
                     // Let the bridge capture the last prefix before reporting the delegation as incomplete.
@@ -1647,7 +1648,7 @@ impl ProviderRegistry {
                 }
                 identity.route = "agy_gateway".to_owned();
                 let wrapped: ModelStream =
-                    Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+                    LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
                 return Ok(with_request_backend(wrapped, identity));
             }
             if entry.kind == "agy" {
@@ -1860,14 +1861,14 @@ impl ProviderRegistry {
                         cancel,
                     )
                     .await?;
-                let resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+                let resume_ref_of: backend_streams::ResumeRefOf =
                     Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
                 let checkpoint_sink = resume_store.as_ref().map(|store| BackendCheckpointSink {
                     store: store.clone(),
                     session_id: session_id.clone(),
                     backend_kind: entry.kind.clone(),
                 });
-                let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
+                let inner: ModelStream = AgyModelStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
@@ -1879,9 +1880,10 @@ impl ProviderRegistry {
                     warned_divergence: false,
                     checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
-                });
+                }
+                .into_stream();
                 let wrapped: ModelStream =
-                    Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+                    LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
                 return Ok(with_request_backend(wrapped, identity));
             }
 
@@ -2041,7 +2043,8 @@ impl ProviderRegistry {
                 dispatcher: dispatcher.clone(),
                 session_id: session_id.clone(),
             });
-            let wrapped: ModelStream = Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+            let wrapped: ModelStream =
+                LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
             Ok(with_request_backend(wrapped, identity))
         })
     }

@@ -2397,7 +2397,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         .unwrap();
     let (seq, spec) = pending_backend_context(&f.service.store, &sid, "claude").unwrap().unwrap();
     assert_eq!(spec.reason, harness_types::events::ContextActivationReason::SkeletalHandoff);
-    let mut failed = AgyModelStreamAdapter {
+    let failed = AgyModelStreamAdapter {
         inner: Box::pin(futures_util::stream::iter(vec![Err(ProviderError::Protocol {
             message: "injected failure".into(),
         })])),
@@ -2416,10 +2416,10 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         checkpoints_committed: true,
         pending_context_ack: Some(seq),
     };
-    assert!(failed.next().await.unwrap().is_err());
+    assert!(failed.into_stream().next().await.unwrap().is_err());
     let restarted = f.restart();
     assert_eq!(pending_backend_context(&restarted.store, &sid, "claude").unwrap().unwrap().0, seq);
-    let mut succeeded = AgyModelStreamAdapter {
+    let succeeded = AgyModelStreamAdapter {
         inner: Box::pin(futures_util::stream::iter(vec![Ok(BackendEvent::Model(ModelEvent::Finished {
             finish_reason: "stop".into(),
             native_finish_reason: None,
@@ -2439,7 +2439,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         checkpoints_committed: true,
         pending_context_ack: Some(seq),
     };
-    assert!(succeeded.next().await.unwrap().is_ok());
+    assert!(succeeded.into_stream().next().await.unwrap().is_ok());
     assert!(pending_backend_context(&restarted.store, &sid, "claude").unwrap().is_none());
     assert!(pending_backend_context(&restarted.store, &sid, "agy").unwrap().is_some());
 }

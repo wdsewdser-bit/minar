@@ -1132,7 +1132,7 @@ impl RuntimeService {
         let inner = match bridge.attach_running_batch(batch, transport, opts, turn.cancel.clone()).await {
             Ok(stream) => {
                 let (bridge, resumed) = (bridge.clone(), sid.clone());
-                Box::pin(AgyModelStreamAdapter {
+                AgyModelStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: self.dispatcher.clone(),
                     session_id: sid.clone(),
@@ -1148,7 +1148,8 @@ impl RuntimeService {
                         session_id: sid.clone(),
                         backend_kind,
                     }),
-                }) as ModelStream
+                }
+                .into_stream()
             }
             Err(error) => {
                 // The kept process still runs this query; the next turn needs a new one.
@@ -1194,7 +1195,7 @@ impl RuntimeService {
         let stream = live.resume(inner, self.dispatcher.clone());
         let (run, state) = stream.live();
         self.registry.run_live_states.lock().unwrap().insert(run, state);
-        Box::pin(stream)
+        stream.into_stream()
     }
 
     /// Give an adopted turn to its actor and to the supervisor that reports its end.

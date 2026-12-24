@@ -1,3 +1,4 @@
+use super::backend_streams::tests::live_stream;
 use super::w11_review_tests::Fixture;
 use super::*;
 use harness_types::TokenUsage;
@@ -13,34 +14,6 @@ async fn ui2_wait(f: &Fixture, sid: &str) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("run did not finish");
-}
-/// The live stream of one step that answers with `events`.
-fn live_stream(
-    f: &Fixture,
-    sid: &str,
-    run: &str,
-    events: Vec<std::result::Result<ModelEvent, ProviderError>>,
-) -> LiveBridgeStream {
-    let identity = StepIdentity {
-        provider_id: "test".into(),
-        kind: "test".into(),
-        ttl_secs: 0,
-        model_id: "one".into(),
-        effective_model_id: "one".into(),
-        quota_bucket_id: QuotaBucketId::new("test:api"),
-        window: StepWindow::default(),
-        thinking: ThinkingLevel::Off,
-        route: "api".into(),
-        billing_profile: harness_types::UsageBillingProfile::Unknown,
-        session_constraint_revision: None,
-    };
-    LiveBridgeStream::new(
-        Box::pin(futures_util::stream::iter(events)),
-        f.service.dispatcher.clone(),
-        StepIds { session: sid.into(), run: run.into(), step: "step".into() },
-        Arc::new(Mutex::new(TurnLiveState::new(sid, format!("msg_{run}")))),
-        &identity,
-    )
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion() {

@@ -66,7 +66,6 @@ mod backend_streams;
 use backend_streams::{AgyModelStreamAdapter, LiveBridgeStream, StepIdentity, StepIds, StepWindow, TurnLiveState};
 mod checkpoints;
 mod ready_deltas;
-use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;
 use checkpoints::load_backend_resume;
 use checkpoints::pending_backend_context;
