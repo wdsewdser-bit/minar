@@ -34,6 +34,8 @@ pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migrati
 pub use queries::{
     EventRecord, FileChangeRecord, MessageRecord, MessageSearchHit, RevertPlanQueryResult, SearchMessagesQuery,
 };
+/// The transaction type of `Store::write_with`, for callers that split their work into functions.
+pub use rusqlite::Transaction;
 pub use session_cleanup::{delete_session_in_tx, DeleteSessionResult, DeletedSessionFiles};
 pub use writer::{
     AppendEventRequest, AppendEventResult, CommandOutcome, CompletePreparedFileChangeRequest, CreateCheckpointRequest,

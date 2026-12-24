@@ -2,6 +2,7 @@ use super::*;
 
 // The event holds the commit state and pins snapshots without advancing a session's
 // expected_seq. Keep paths in private store metadata, not in replayable event payloads.
+// `REWIND_CONFLICT` sets a record aside that cannot be read; nothing retries it.
 pub(super) const REWIND_JOURNAL: &str = "@rewind-recovery";
 pub(super) const REWIND_PENDING: &str = "rewind.intent.pending";
 pub(super) const REWIND_COMPLETE: &str = "rewind.intent.completed";
@@ -113,16 +114,18 @@ pub(super) fn persist_rewind_intent(
 
 pub(super) fn clear_rewind_intent(store: &Store, id: &str, kind: &'static str) -> Result<(), StoreError> {
     let id = id.to_owned();
-    store.write_with(move |tx, _| {
-        tx.execute(
-            "DELETE FROM event_blob WHERE event_id IN (SELECT event_id FROM event WHERE event_id=?1 AND type=?2)",
-            (&id, kind),
-        )?;
-        if tx.execute("DELETE FROM event WHERE event_id=?1 AND type=?2", (&id, kind))? == 1 {
-            tx.execute("DELETE FROM meta WHERE key=?1", [rewind_intent_key(&id)])?;
-        }
-        Ok(())
-    })
+    store.write_with(move |tx, _| clear_rewind_intent_in_tx(tx, &id, kind))
+}
+
+fn clear_rewind_intent_in_tx(tx: &Transaction<'_>, id: &str, kind: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM event_blob WHERE event_id IN (SELECT event_id FROM event WHERE event_id=?1 AND type=?2)",
+        (id, kind),
+    )?;
+    if tx.execute("DELETE FROM event WHERE event_id=?1 AND type=?2", (id, kind))? == 1 {
+        tx.execute("DELETE FROM meta WHERE key=?1", [rewind_intent_key(id)])?;
+    }
+    Ok(())
 }
 
 // A conflict is terminal for this file; an I/O or snapshot failure is retried on the next startup.
@@ -199,44 +202,75 @@ pub fn recover_interrupted_reverts(store: &Store) -> Result<(), StoreError> {
             clear_rewind_intent(store, &id, REWIND_COMPLETE)?;
             continue;
         }
-        let payload =
-            payload.ok_or_else(|| StoreError::NotFound { entity: "rewind intent metadata", id: id.clone() })?;
-        let mut intent: RewindIntent = serde_json::from_str(&payload)?;
+        let mut intent = match payload.as_deref().map(serde_json::from_str::<RewindIntent>) {
+            Some(Ok(intent)) => intent,
+            damaged => {
+                // One bad record must not keep the service from starting, nor block later reverts in its workspace.
+                let reason =
+                    damaged.and_then(Result::err).map_or_else(|| "its data is missing".into(), |e| e.to_string());
+                eprintln!("interrupted revert {id} cannot be recovered: {reason}");
+                store.write_with(move |tx, _| {
+                    tx.execute("UPDATE event SET type=?1 WHERE event_id=?2", (REWIND_CONFLICT, &id))?;
+                    Ok(())
+                })?;
+                continue;
+            }
+        };
         let mut retry = Vec::new();
         for file in std::mem::take(&mut intent.files).into_iter().rev() {
             match recover_rewind_file(store, &intent.workspace_root, &file) {
                 Ok(None) => {}
                 Ok(Some(reason)) => {
-                    tracing::warn!(intent_id = %id, session_id = %intent.session_id, path = %file.path.display(), %reason, "rewind recovery conflict");
                     intent.conflicts.push(RewindRecoveryConflict { path: file.path, reason });
                 }
                 Err(err) => {
-                    tracing::warn!(intent_id = %id, path = %file.path.display(), %err, "rewind recovery will retry on next startup");
+                    eprintln!("revert {id}: {} is restored on the next start: {err}", file.path.display());
                     retry.push(file);
                 }
             }
         }
-        if retry.is_empty() && intent.conflicts.is_empty() {
-            clear_rewind_intent(store, &id, REWIND_PENDING)?;
+        if retry.is_empty() {
+            store.write_with(move |tx, _| {
+                if !intent.conflicts.is_empty() {
+                    report_unrestored_files_in_tx(tx, &id, &intent)?;
+                }
+                clear_rewind_intent_in_tx(tx, &id, REWIND_PENDING)
+            })?;
         } else {
             retry.reverse();
             intent.files = retry;
-            let next_kind = if intent.files.is_empty() { REWIND_CONFLICT } else { REWIND_PENDING };
             let payload = serde_json::to_string(&intent)?;
             store.write_with(move |tx, _| {
-                if tx.execute(
-                    "UPDATE event SET type=?1 WHERE event_id=?2 AND type=?3",
-                    (next_kind, &id, REWIND_PENDING),
-                )? == 1
-                {
-                    tx.execute("UPDATE meta SET value_json=?1 WHERE key=?2", (&payload, rewind_intent_key(&id)))?;
-                    if next_kind == REWIND_CONFLICT {
-                        tx.execute("DELETE FROM event_blob WHERE event_id=?1", [&id])?;
-                    }
-                }
+                tx.execute("UPDATE meta SET value_json=?1 WHERE key=?2", (&payload, rewind_intent_key(&id)))?;
                 Ok(())
             })?;
         }
     }
     Ok(())
+}
+
+/// The revert was undone as far as possible. Only its session can tell the user which files kept their state.
+fn report_unrestored_files_in_tx(tx: &Transaction<'_>, id: &str, intent: &RewindIntent) -> Result<(), StoreError> {
+    let files: Vec<_> = intent
+        .conflicts
+        .iter()
+        .map(|c| format!("{} ({})", c.path.strip_prefix(&intent.workspace_root).unwrap_or(&c.path).display(), c.reason))
+        .collect();
+    let notice = NewEvent {
+        event_id: &format!("{id}-notice"),
+        stream_id: intent.session_id.as_str(),
+        kind: "provider.warning",
+        at_ms: now_unix_ms(),
+        operation_id: None,
+        run_id: None,
+        payload: &json!({
+            "code": "REVERT_INCOMPLETE",
+            "message": format!("上次回退中途被打断，以下文件未能恢复，保持现状：{}", files.join("；")),
+        }),
+    };
+    match append_in_tx(tx, &notice) {
+        // The session may have been deleted meanwhile.
+        Ok(_) | Err(StoreError::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
 }

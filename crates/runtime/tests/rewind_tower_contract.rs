@@ -3660,6 +3660,45 @@ async fn notification_turn_over_step_limit_pairs_every_tool_call() {
 }
 
 #[test]
+fn a_damaged_revert_record_stops_neither_the_start_nor_the_other_records() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let sid = SessionId::new("damaged-rewind");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("work"));
+    let good = serde_json::json!({"session_id": sid, "workspace_root": root, "files": [], "conflicts": []}).to_string();
+    let left: Vec<(String, String)> = store
+        .write_with(move |tx, _| {
+            tx.execute("INSERT INTO stream(id,kind) VALUES ('@rewind-recovery:work','session')", [])?;
+            // Recovery takes the newest record first, so the damaged ones come before the good one.
+            for (seq, id, data) in [(1, "good", Some(good.as_str())), (2, "no-data", None), (3, "garbage", Some("{}"))]
+            {
+                tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                     VALUES (?1,'@rewind-recovery:work',?2,'rewind.intent.pending',1,0,'{}')",
+                    (id, seq),
+                )?;
+                if let Some(data) = data {
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES ('rewind_intent:'||?1,?2)", (id, data))?;
+                }
+            }
+            Ok(())
+        })
+        .and_then(|()| harness_runtime::rewind::recover_interrupted_reverts(&store))
+        .and_then(|()| {
+            store.read_with(|c| {
+                let mut rows =
+                    c.prepare("SELECT event_id,type FROM event WHERE stream_id='@rewind-recovery:work' ORDER BY seq")?;
+                let left = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                Ok(left)
+            })
+        })
+        .unwrap();
+    let set_aside = |id: &str| (id.to_owned(), "rewind.intent.conflict".to_owned());
+    assert_eq!(left, [set_aside("no-data"), set_aside("garbage")]);
+}
+
+#[test]
 fn rewind_crash_recovery_respects_the_commit_boundary() {
     use harness_runtime::rewind::recover_interrupted_reverts;
 
@@ -3775,8 +3814,7 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                             c.query_row("SELECT group_concat(phase) FROM file_change", [], |r| r.get(0))?;
                         let records: (u64, u64, Option<String>) = c.query_row(
                             "SELECT sum(type='rewind.intent.pending'), sum(type='rewind.intent.completed'),
-                     max(CASE WHEN type='rewind.intent.conflict' THEN m.value_json END)
-                     FROM event e LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id",
+                     max(CASE WHEN type='provider.warning' THEN payload_json END) FROM event",
                             [],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )?;
@@ -3795,16 +3833,18 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
             let mut first_state = None;
             for _ in 0..2 {
                 recover_interrupted_reverts(&restarted).unwrap();
-                let (phases, (pending, completed, conflict)) = db_state(&restarted);
+                let (phases, (pending, completed, notice)) = db_state(&restarted);
                 assert_eq!(phases, expected_phases);
                 assert_eq!((pending, completed), (0, 0));
                 if external_edit {
-                    let payload: Value = serde_json::from_str(conflict.as_deref().unwrap()).unwrap();
-                    assert_eq!(payload["conflicts"].as_array().unwrap().len(), 1);
-                    assert!(payload["conflicts"][0]["path"].as_str().unwrap().ends_with("a.txt"));
+                    // The user learns which file kept its state, and only that one.
+                    let notice: Value = serde_json::from_str(notice.as_deref().unwrap()).unwrap();
+                    assert_eq!(notice["code"], "REVERT_INCOMPLETE");
+                    let message = notice["message"].as_str().unwrap();
+                    assert!(message.contains("a.txt") && !message.contains("b.txt"), "{message}");
                     assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"user edit");
                 } else {
-                    assert!(conflict.is_none());
+                    assert!(notice.is_none());
                     assert_eq!(
                         fs::read(root.join("a.txt")).unwrap(),
                         if committed { b"old".as_slice() } else { &large_after }
@@ -3822,11 +3862,11 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                     assert!(context.window_messages.len() < before.window_messages.len());
                     assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no + 1);
                 } else {
-                    assert_eq!(context.last_seq, before.last_seq);
+                    assert_eq!(context.last_seq, before.last_seq + u64::from(external_edit), "only the notice is new");
                     assert_eq!(context.window_messages, before.window_messages);
                     assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no);
                 }
-                let state = (context.last_seq, conflict);
+                let state = (context.last_seq, notice);
                 if let Some(first) = &first_state {
                     assert_eq!(first, &state);
                 }

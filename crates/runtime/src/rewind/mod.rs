@@ -13,7 +13,8 @@ use harness_context::{
     assemble_rewind_squash, normalize_newlines, ChapterCard, HandoffInputUsage, HandoffReason, HotFileEntry,
     LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput, SquashOutcome,
 };
-use harness_store::{FileChangeRecord, Store, StoreError, INLINE_BLOB_THRESHOLD};
+use harness_store::event_log::{append_in_tx, NewEvent};
+use harness_store::{FileChangeRecord, Store, StoreError, Transaction, INLINE_BLOB_THRESHOLD};
 use harness_tools::files::{atomic_remove_file, atomic_write_bytes_cas, file_write_lock, resolve_workspace_path};
 use harness_tools::ToolsError;
 use harness_types::events::{
