@@ -1,6 +1,15 @@
 import { createWeakAppendCache, runWeakAppendCache } from "./state/cache.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "./types.ts";
 
+/** What became of the notice that asks a running subagent to finish its work. */
+export type ChildNoticeState = "told" | "not_reached" | "overdue";
+
+export interface QuotaChild {
+  id: string;
+  name: string;
+  state: ChildNoticeState;
+}
+
 /** The server's warning that a subscription window is nearly used up. */
 export interface QuotaWarning {
   /** Id of the event: a later warning about the same window is a new one. */
@@ -11,9 +20,8 @@ export interface QuotaWarning {
   usedPercent: number;
   resetAtMs: number;
   message: string;
-  /** Subagents that were told to wrap up, and those the notice did not reach. */
-  told: string[];
-  notReached: string[];
+  /** The running subagents that use this quota. */
+  children: QuotaChild[];
   /** The session itself used this quota, not one of its subagents. */
   own: boolean;
 }
@@ -21,14 +29,10 @@ export interface QuotaWarning {
 /** The field of a quota bucket that holds the current reading of a window. */
 const READING_FIELD: Record<string, "five_hour" | "weekly"> = { five_hour: "five_hour", seven_day: "weekly" };
 
-function subagentNames(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => String(item?.name ?? item?.id ?? item ?? "")).filter(Boolean);
-}
-
 function parseQuotaWarning(event: DurableEvent, backend: string | undefined): QuotaWarning | null {
   const data = event.data ?? {};
-  if (event.type !== "provider.warning" || data.code !== "QUOTA_HIGH") return null;
+  const aboutChild = data.code === "QUOTA_CHILD_NOTICE";
+  if (event.type !== "provider.warning" || !(aboutChild || data.code === "QUOTA_HIGH")) return null;
   if (typeof data.used_percent !== "number" || typeof data.reset_at_ms !== "number") return null;
   const providerId = String(data.provider_id ?? "");
   return {
@@ -38,11 +42,21 @@ function parseQuotaWarning(event: DurableEvent, backend: string | undefined): Qu
     window: String(data.window ?? ""),
     usedPercent: data.used_percent,
     resetAtMs: data.reset_at_ms,
-    message: String(data.message ?? ""),
-    told: subagentNames(data.told),
-    notReached: subagentNames(data.not_reached),
-    own: providerId === backend,
+    message: aboutChild ? "" : String(data.message ?? ""),
+    children: aboutChild
+      ? [{ id: String(data.child_id), name: String(data.child_name), state: data.state as ChildNoticeState }]
+      : [],
+    own: !aboutChild && providerId === backend,
   };
+}
+
+/** The server reports the session and each of its subagents in separate events, in any order. */
+function joinWarnings(known: QuotaWarning | undefined, next: QuotaWarning): QuotaWarning {
+  // A window that was still open at the time of the new event is the same window.
+  if (!known || known.resetAtMs <= next.atMs) return next;
+  const [child] = next.children;
+  if (!child) return { ...next, children: known.children };
+  return { ...known, children: [...known.children.filter((c) => c.id !== child.id), child] };
 }
 
 const warningsCache = createWeakAppendCache<{
@@ -66,8 +80,8 @@ export function quotaWarnings(events: DurableEvent[]): QuotaWarning[] {
       } else {
         const warning = parseQuotaWarning(event, st.backend);
         if (!warning) return;
-        const others = st.latest.filter((w) => w.providerId !== warning.providerId || w.window !== warning.window);
-        st.latest = [...others, warning];
+        const known = st.latest.find((w) => w.providerId === warning.providerId && w.window === warning.window);
+        st.latest = [...st.latest.filter((w) => w !== known), joinWarnings(known, warning)];
       }
       // Kept in `latest`: the server warns once per window, so the warning has to come back with the provider.
       st.out = st.latest.filter((w) => !w.own || w.providerId === st.backend);
