@@ -281,7 +281,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
                 cmd
             },
             &CancellationToken::new(),
-            Duration::from_secs(10),
+            crate::process_job::START_LIMIT,
         )
     }
 
@@ -337,7 +337,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
                 cmd
             },
             &CancellationToken::new(),
-            Duration::from_secs(10),
+            crate::process_job::START_LIMIT,
         )
         .map(|_| ())
     }
