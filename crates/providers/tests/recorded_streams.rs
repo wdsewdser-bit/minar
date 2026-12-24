@@ -925,80 +925,144 @@ fn folded_variant_wire_payload_uses_only_the_advertised_model_id() {
     assert_eq!(payload["reasoning_effort"], "none");
 }
 
+/// A tool step of a reasoning model, as the runtime stores it.
+fn reasoning_step(seq: u64, provider_id: &str) -> Message {
+    let rationale = format!("tool rationale {seq}");
+    let call = Block::ToolUse {
+        call_id: CallId::new(format!("call-{seq}")),
+        name: "run_code".into(),
+        input: json!({"rationale": rationale}),
+        rationale: Some(rationale),
+    };
+    let mut msg = sample_message("assistant", seq, Role::Assistant, vec![call], true, false);
+    let native = |kind: &str, payload| NativeItem { backend: "responses".into(), kind: kind.into(), payload };
+    msg.native_items = vec![
+        native("request_backend", json!({ "provider_id": provider_id })),
+        native("reasoning", json!({"id": format!("rs_{seq}"), "encrypted_content": format!("enc-{seq}")})),
+    ];
+    msg
+}
+
+fn tool_result(seq: u64, role: Role) -> Message {
+    let result = Block::ToolResult {
+        call_id: CallId::new(format!("call-{}", seq - 1)),
+        content: "ok".into(),
+        is_error: false,
+        images: Vec::new(),
+        artifact_ref: None,
+    };
+    sample_message("result", seq, role, vec![result], true, false)
+}
+
+fn user_text(seq: u64) -> Message {
+    sample_message("user", seq, Role::User, vec![Block::Text { text: format!("turn {seq}") }], true, false)
+}
+
+/// The id of every reasoning item and tool call of a Responses request, in order.
+fn reasoning_and_calls(payload: &Value) -> Vec<&str> {
+    let items = payload["input"].as_array().unwrap().iter();
+    items
+        .filter_map(|item| (if item["type"] == "reasoning" { &item["id"] } else { &item["call_id"] }).as_str())
+        .collect()
+}
+
 #[test]
-fn responses_strips_native_reasoning_from_every_tool_step_by_default() {
+fn responses_sends_back_the_encrypted_reasoning_of_the_running_turn() {
     let mut req = base_prepared_request("openai", "gpt-6-sol");
-    let user =
-        |seq| sample_message("user", seq, Role::User, vec![Block::Text { text: format!("turn {seq}") }], true, false);
-    let assistant = |seq| {
-        let rationale = format!("tool rationale {seq}");
-        let mut msg = sample_message(
-            "assistant",
-            seq,
-            Role::Assistant,
-            vec![Block::ToolUse {
-                call_id: CallId::new(format!("call-{seq}")),
-                name: "run_code".into(),
-                input: json!({"rationale": rationale}),
-                rationale: Some(rationale),
-            }],
-            true,
-            false,
-        );
-        msg.native_items.push(NativeItem {
-            backend: "responses".into(),
-            kind: "reasoning".into(),
-            payload: json!({"id": format!("rs_{seq}"), "encrypted_content": format!("enc-{seq}")}),
-        });
-        msg
-    };
-    let result = |seq, role| {
-        sample_message(
-            "result",
-            seq,
-            role,
-            vec![Block::ToolResult {
-                call_id: CallId::new(format!("call-{}", seq - 1)),
-                content: "ok".into(),
-                is_error: false,
-                images: Vec::new(),
-                artifact_ref: None,
-            }],
-            true,
-            false,
-        )
-    };
     // Sandwich/actor may append a synthetic User message during a tool loop.
-    let mut synthetic = user(9);
+    let mut synthetic = user_text(9);
     synthetic.source = Provenance::CoreSynthetic;
     req.messages = vec![
-        user(1),
-        assistant(2),
-        result(3, Role::Tool),
-        user(4),
-        assistant(5),
-        result(6, Role::User),
-        assistant(7),
-        result(8, Role::User),
+        user_text(1),
+        reasoning_step(2, "openai"),
+        tool_result(3, Role::Tool),
+        user_text(4),
+        reasoning_step(5, "openai"),
+        tool_result(6, Role::User),
+        reasoning_step(7, "openai"),
+        tool_result(8, Role::User),
         synthetic,
     ];
     let provider = ResponsesProvider::new(responses_test_config());
-    assert!(provider.capabilities().can_strip_thinking_mid_tool_loop);
+    assert!(!provider.capabilities().can_strip_thinking_mid_tool_loop, "the context keeps it, too");
     let payload = provider.build_payload(&req).unwrap();
+    assert_eq!(
+        reasoning_and_calls(&payload),
+        ["call-2", "call-2", "rs_5", "call-5", "call-5", "rs_7", "call-7", "call-7"]
+    );
     let items = payload["input"].as_array().unwrap();
-    assert!(items.iter().all(|item| item["type"] != "reasoning"));
-    let results: Vec<_> = items
-        .iter()
-        .filter(|item| item["type"] == "function_call_output")
-        .map(|item| item["call_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(results, ["call-2", "call-5", "call-7"]);
+    assert_eq!(items[4], json!({"type": "reasoning", "id": "rs_5", "encrypted_content": "enc-5"}));
     let rationales: Vec<_> = items
         .iter()
         .filter(|item| item["type"] == "function_call")
         .map(|item| serde_json::from_str::<Value>(item["arguments"].as_str().unwrap()).unwrap()["rationale"].clone())
         .collect();
     assert_eq!(rationales, ["tool rationale 2", "tool rationale 5", "tool rationale 7"]);
+}
+
+#[test]
+fn responses_leaves_out_reasoning_that_the_endpoint_would_refuse() {
+    let mut elsewhere = reasoning_step(3, "another-provider");
+    elsewhere.native_items[1].payload["id"] = json!("rs_of_another_provider");
+    let mut plain = reasoning_step(5, "openai");
+    plain.native_items[1].payload = json!({"id": "rs_without_encrypted_content", "summary": []});
+    let mut unanswered = reasoning_step(7, "openai");
+    unanswered.blocks = vec![Block::Reasoning { text: "broken off".into(), signature: None }];
+    let mut req = base_prepared_request("openai", "gpt-6-sol");
+    req.messages = vec![
+        user_text(1),
+        elsewhere,
+        tool_result(4, Role::Tool),
+        plain,
+        tool_result(6, Role::Tool),
+        unanswered,
+        reasoning_step(8, "openai"),
+        tool_result(9, Role::Tool),
+    ];
+    let payload = ResponsesProvider::new(responses_test_config()).build_payload(&req).unwrap();
+    assert_eq!(reasoning_and_calls(&payload), ["call-3", "call-3", "call-5", "call-5", "rs_8", "call-8", "call-8"]);
+}
+
+#[tokio::test]
+async fn responses_answers_although_the_endpoint_cannot_read_the_reasoning() {
+    use harness_providers::keeper_http::{
+        with_native_stream_context, HttpStreamHub, NativeStreamContext, NativeStreamTracker,
+    };
+    let unreadable = r#"{"error":{"message":"The encrypted content for item rs_2 could not be verified.","type":"invalid_request_error","code":"invalid_encrypted_content"}}"#;
+    let answer = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"answer\"}\n\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n";
+    let mut req = base_prepared_request("openai", "gpt-6-sol");
+    req.messages = vec![user_text(1), reasoning_step(2, "openai"), tool_result(3, Role::Tool)];
+    for through_keeper in [false, true] {
+        let refusal = HttpStatusFailure { status: 400, retry_after_ms: None, body: unreadable.into() };
+        let transport = MockTransport::with_outcomes(vec![
+            MockOutcome::Error(HttpTransportError::Status(refusal)),
+            MockOutcome::StreamChunks { bytes: answer.into(), chunk_size: 64 },
+        ]);
+        let provider = ResponsesProvider::with_transport(responses_test_config(), transport.clone());
+        let started = provider.start(provider.prepare(req.clone()).unwrap(), CancellationToken::new());
+        let stream = if through_keeper {
+            let keeper = NativeStreamContext {
+                session_id: "session".into(),
+                run_id: "run".into(),
+                client: Arc::new(HttpStreamHub::with_transport(transport.clone())),
+                tracker: Arc::new(NativeStreamTracker::new()),
+                agy_gen_id: None,
+            };
+            with_native_stream_context(keeper, started).await
+        } else {
+            started.await
+        };
+
+        let events = collect_model_events(stream.unwrap()).await;
+        assert_eq!(events.first(), Some(&Ok(ModelEvent::TextDelta { text: "answer".into() })), "{through_keeper}");
+        assert!(events.iter().all(Result::is_ok), "{through_keeper}: {events:?}");
+        let requests = transport.seen_requests.lock().unwrap();
+        let sent: Vec<_> = requests.iter().map(|request| reasoning_and_calls(&request.body)).collect();
+        assert_eq!(sent, [vec!["rs_2", "call-2", "call-2"], vec!["call-2", "call-2"]], "{through_keeper}");
+        let next = provider.prepare(req.clone()).unwrap();
+        assert_eq!(reasoning_and_calls(&next.payload), ["call-2", "call-2"], "{through_keeper}: remembered");
+    }
 }
 
 #[tokio::test]
