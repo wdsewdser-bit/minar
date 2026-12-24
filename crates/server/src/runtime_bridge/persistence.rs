@@ -75,7 +75,7 @@ pub(super) fn record_runtime_error(
     }
 }
 
-/// 运行时错误映射保留协议错误类别 / Preserve protocol rejection classes.
+/// Preserve protocol rejection classes.
 pub(super) fn runtime_rpc_error(e: RuntimeError) -> Error {
     match e {
         RuntimeError::NotFound(_) => Error::not_found(),
@@ -363,7 +363,7 @@ pub(super) fn parse_idempotent_command(device: &Device, method: &str, params: &V
         return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
     }
     let expected_seq = params.get("expected_seq").and_then(Value::as_str).map(decimal).transpose()?;
-    // command 的时间戳是重试元数据，不属于业务参数 / Retry timestamps are not business parameters.
+    // The timestamp of a command is retry metadata, not a business parameter.
     let mut business_params = params.clone();
     if let Some(object) = business_params.as_object_mut() {
         object.remove("command");

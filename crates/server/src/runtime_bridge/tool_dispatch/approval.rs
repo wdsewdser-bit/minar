@@ -1,15 +1,12 @@
 //! The approval of a tool call.
 
 use super::*;
-use permissions::{ApprovalPolicy, Gate};
-
-/// An approval that waits for the user: its id, the answer, and when it expires.
-pub(super) type OpenApproval = (String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant);
+use permissions::{ApprovalPolicy, Gate, MovedApproval, OpenApproval};
 
 impl ToolCall {
-    /// Returns once the call may run. `resumed` is an approval that was open when a hot switch moved the call here.
-    pub(super) async fn approve(self: &Arc<Self>, resumed: Option<OpenApproval>) -> CallResult<()> {
-        if let Some(approval) = resumed {
+    /// Returns once the call may run.
+    pub(super) async fn approve(self: &Arc<Self>, moved: Option<MovedApproval>) -> CallResult<()> {
+        if let Some((_, approval)) = moved {
             return self.await_answer(approval).await;
         }
         let policy = ApprovalPolicy::from(self.policy.as_str());
@@ -39,13 +36,20 @@ impl ToolCall {
     /// Shows the call to the user and waits for the answer.
     pub(super) async fn ask(&self, resources: Value, preview: Value) -> CallResult<()> {
         let (permissions, session) = (&self.runner.permissions, self.runner.permission_session());
-        match permissions.open_request(session, self.id.as_str(), &self.name, resources, preview).await {
+        let (id, movable) = (self.id.as_str(), self.is_movable());
+        match permissions.open_request(session, id, &self.name, resources, preview, movable).await {
             Ok(approval) => self.await_answer(approval).await,
             Err(_) => Err(self.fail("PERMISSION_DENIED: failed to open permission request")),
         }
     }
 
-    async fn await_answer(&self, (id, answer, deadline): OpenApproval) -> CallResult<()> {
+    /// Whether a call that has only asked so far can go on in the next process. A background job is a task of its own,
+    /// which stays behind when the handler of the call lets go.
+    pub fn is_movable(&self) -> bool {
+        self.job.is_none()
+    }
+
+    pub(super) async fn await_answer(&self, (id, answer, deadline): OpenApproval) -> CallResult<()> {
         match self.runner.permissions.await_decision(&id, answer, deadline, &self.cancel, None).await {
             Ok(PermissionDecisionKind::Reject) => {
                 Err(self.fail(format!("PERMISSION_DENIED: '{}' was not approved", self.name)))

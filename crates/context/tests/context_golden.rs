@@ -12,9 +12,9 @@ use harness_context::{
     SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 use harness_types::backend::{BackendCommand, RequestCapabilities};
-use harness_types::events::{BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role};
 use harness_types::features::{ContextLimits, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch};
 use harness_types::ids::{CallId, CheckpointId, DeviceId, MessageId};
+use harness_types::message::{BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role};
 use harness_types::tiers::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -198,7 +198,7 @@ fn golden_optional_rationale_schema_and_thinking_stripping() {
     let off = HarnessFeatures { enable_rationale: false, ..HarnessFeatures::ultra_saver() };
 
     for features in [&on, &off] {
-        let schema = harness_types::features::tool_surface_for_features(features);
+        let schema = harness_types::tool_schema::tool_surface_for_features(features);
         let params = &schema["tools"][0]["parameters"];
         assert_eq!(params["properties"]["rationale"]["type"], "string");
         assert!(params["properties"]["rationale"]["minLength"].is_null());

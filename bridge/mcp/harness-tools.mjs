@@ -15,6 +15,8 @@ export const DEFAULT_CATALOG_TIMEOUT_MS = 3_000;
 // A lost connection, a cancel or a closed pipe still ends the request at once.
 export const DEFAULT_CALL_TIMEOUT_MS = 24 * 3_600_000;
 export const DEFAULT_HANDOFF_TIMEOUT_MS = 60_000;
+// Nobody listens for a moment while one brain hands the port to the next.
+const CONNECT_RETRY_MS = 10_000;
 const PROGRESS_INTERVAL_MS = 30_000;
 
 function parseTimeoutMs(raw, fallback) {
@@ -65,6 +67,9 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
       parsedUrl,
       {
         signal,
+        // A connection of its own for each request: a pooled one may lead to a brain that has just handed over. It is
+        // closed then, and the request breaks off although no brain has read it.
+        agent: false,
         method: list ? "GET" : "POST",
         headers: {
           "X-Harness-Mcp-Token": token,
@@ -114,7 +119,7 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
     }, effectiveTimeoutMs);
     timer.unref?.();
 
-    req.on("error", (err) => finish(reject, new Error(`MCP_TRANSPORT_ERROR: ${err.message}`)));
+    req.on("error", (err) => finish(reject, new Error(`MCP_TRANSPORT_ERROR: ${err.message}`, { cause: err })));
     req.end(body);
   });
 }
@@ -231,16 +236,27 @@ export async function forwardToolCall(endpoint, token, payload, catalog, sdkId, 
     let reattach = false;
     let data;
     let handoffDeadline = null;
+    let refusedSince;
     for (;;) {
-      data = await requestHarness(endpoint, token, {
-        payload,
-        catalog,
-        key,
-        reattach,
-        sdkId,
-        signal,
-        timeoutMs: callTimeoutMs,
-      });
+      try {
+        data = await requestHarness(endpoint, token, {
+          payload,
+          catalog,
+          key,
+          reattach,
+          sdkId,
+          signal,
+          timeoutMs: callTimeoutMs,
+        });
+      } catch (err) {
+        // Only a refused connection proves that no brain has seen the call.
+        if (err.cause?.code !== "ECONNREFUSED") throw err;
+        refusedSince ??= Date.now();
+        if (Date.now() - refusedSince >= Math.min(CONNECT_RETRY_MS, handoffTimeoutMs)) throw err;
+        await delay(100, undefined, signal ? { signal } : undefined);
+        continue;
+      }
+      refusedSince = undefined;
       const h = data.handoff;
       if (!h || !["not_started", "reattach"].includes(h.resend)) break;
       reattach ||= h.resend === "reattach";

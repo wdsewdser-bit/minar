@@ -86,7 +86,6 @@ test("Vite proxies interrupt and attachment uploads without changing the method,
       optimizeDeps: { noDiscovery: true },
       server: {
         host: "127.0.0.1",
-        port: 0,
         ws: false,
         watch: null,
         proxy: { "/api": { ...api, target: "http://127.0.0.1:" + addr.port } },

@@ -1,6 +1,10 @@
-use super::*;
+//! Rebuilds the context of a session from its events and content-addressed blobs alone.
 
-pub(super) fn decode_message_from_blob(
+use super::*;
+use harness_store::part_compaction::EventBounds;
+use harness_store::EventRecord;
+
+fn decode_message_from_blob(
     store: &Store,
     message_id: &MessageId,
     role: Role,
@@ -8,51 +12,11 @@ pub(super) fn decode_message_from_blob(
     content_ref: &BlobRef,
     complete: bool,
 ) -> Result<Message, RuntimeError> {
-    let Some(bytes) = store.get_blob(&content_ref.blake3)? else {
-        return Ok(Message {
-            id: message_id.clone(),
-            seq,
-            role,
-            blocks: Vec::new(),
-            extracted_notes: Vec::new(),
-            skeletal_summary: String::new(),
-            canonical_bytes_ref: None,
-            source: Provenance::CoreSynthetic,
-            is_pinned: false,
-            complete,
-            native_items: Vec::new(),
-        });
-    };
-
-    if content_ref.media_type == "application/json" {
-        if let Ok(mut msg) = serde_json::from_slice::<Message>(&bytes) {
-            msg.seq = seq;
-            msg.id = message_id.clone();
-            return Ok(msg);
-        }
-        if let Ok(blocks) = serde_json::from_slice::<Vec<Block>>(&bytes) {
-            return Ok(Message {
-                id: message_id.clone(),
-                seq,
-                role,
-                blocks,
-                extracted_notes: Vec::new(),
-                skeletal_summary: String::new(),
-                canonical_bytes_ref: None,
-                source: Provenance::CoreSynthetic,
-                is_pinned: false,
-                complete,
-                native_items: Vec::new(),
-            });
-        }
-    }
-
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(Message {
+    let message = |blocks: Vec<Block>| Message {
         id: message_id.clone(),
         seq,
         role,
-        blocks: vec![Block::Text { text }],
+        blocks,
         extracted_notes: Vec::new(),
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
@@ -60,12 +24,23 @@ pub(super) fn decode_message_from_blob(
         is_pinned: false,
         complete,
         native_items: Vec::new(),
-    })
+    };
+    let Some(bytes) = store.get_blob(&content_ref.blake3)? else {
+        return Ok(message(Vec::new()));
+    };
+    if content_ref.media_type == "application/json" {
+        if let Ok(stored) = serde_json::from_slice::<Message>(&bytes) {
+            return Ok(Message { id: message_id.clone(), seq, ..stored });
+        }
+        if let Ok(blocks) = serde_json::from_slice::<Vec<Block>>(&bytes) {
+            return Ok(message(blocks));
+        }
+    }
+    Ok(message(vec![Block::Text { text: String::from_utf8_lossy(&bytes).into_owned() }]))
 }
 
-// 提醒去重和待发提示只属于当前窗口，包括规格缺失的降级路径。
-// Advice deduplication and pending prompts belong only to the current epoch, even without a spec.
-pub(super) fn apply_epoch_into_tower_state(epoch_id: EpochId, tower_state: &mut TowerStateSnapshot) {
+/// Advice that was given or is still waiting belongs to one epoch only, also when the snapshot of the next is missing.
+fn apply_epoch_into_tower_state(epoch_id: EpochId, tower_state: &mut TowerStateSnapshot) {
     if tower_state.epoch_id != epoch_id {
         tower_state.handoff_advice_level = 0;
         tower_state.handoff_advice_prompt = None;
@@ -73,10 +48,7 @@ pub(super) fn apply_epoch_into_tower_state(epoch_id: EpochId, tower_state: &mut 
     tower_state.epoch_id = epoch_id;
 }
 
-pub(super) fn apply_spec_into_tower_state(
-    spec: ContextSpecPayload,
-    tower_state: &mut TowerStateSnapshot,
-) -> Vec<Message> {
+fn apply_spec_into_tower_state(spec: ContextSpecPayload, tower_state: &mut TowerStateSnapshot) -> Vec<Message> {
     apply_epoch_into_tower_state(spec.epoch_id, tower_state);
     tower_state.epoch_no = spec.epoch_no;
     tower_state.sealed_layer3_text = spec.sealed_layer3_text;
@@ -104,201 +76,220 @@ pub fn reconstruct_session_context_from_events(
     reconstruct_session_context_up_to(store, session_id, None, None)
 }
 
-/// 将会话事件流精确重放至指定切点 (max_seq / max_gseq)，用于启动恢复及 Context/Both 回退历史重建。
-/// Replay session events strictly up to an optional cut point (max_seq / max_gseq).
+/// The same up to a cut, for a revert. `max_gseq` wins over `max_seq`.
 pub fn reconstruct_session_context_up_to(
     store: &Store,
     session_id: &SessionId,
     max_seq: Option<u64>,
     max_gseq: Option<u64>,
 ) -> Result<ReconstructedSessionContext, RuntimeError> {
-    let bounds = harness_store::part_compaction::EventBounds {
+    let bounds = EventBounds {
         through_gseq: max_gseq,
         through_seq: if max_gseq.is_none() { max_seq } else { None },
         ..Default::default()
     };
-    let (cp_meta_map, mut last_seq, events) = store.read_with(|conn| {
+    let (checkpoint_rows, mut last_seq, events) = store.read_with(|conn| {
         let snapshot = conn.unchecked_transaction()?;
         let mut stmt =
             snapshot.prepare("SELECT id, has_applied_writes, epoch_no FROM checkpoint WHERE session_id = ?1")?;
-        let mut rows = stmt.query([session_id.as_str()])?;
-        let mut meta = BTreeMap::<String, (bool, u64)>::new();
-        while let Some(row) = rows.next()? {
-            meta.insert(row.get(0)?, (row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)?.max(0) as u64));
-        }
+        let rows = stmt.query_map([session_id.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, (row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)?.max(0) as u64)))
+        })?;
+        let rows = rows.collect::<Result<BTreeMap<_, _>, _>>()?;
         let (last_seq, events) =
             harness_store::queries::list_context_events_up_to(&snapshot, session_id.as_str(), bounds)?;
-        Ok((meta, last_seq, events))
+        Ok((rows, last_seq, events))
     })?;
 
-    // Seek backwards to locate the latest self-contained ContextSpecPayload baseline so we skip
-    // reading & deserializing every superseded historical ContextSpecPayload/MessageFinalized blob.
-    let mut baseline: Option<(usize, ContextSpecPayload, bool)> = None;
-    for (idx, rec) in events.iter().enumerate().rev() {
-        if rec.event_type == "checkpoint.sealed" {
-            if let Ok(PersistentEvent::CheckpointSealed { context_hash, .. }) =
-                PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
-            {
-                if let Some(spec) = load_spec(store, &context_hash)? {
-                    if !spec.active_messages.is_empty()
-                        || !events[..idx].iter().any(|e| {
-                            matches!(
-                                e.event_type.as_str(),
-                                "message.finalized" | "checkpoint.sealed" | "context.activated"
-                            )
-                        })
-                    {
-                        baseline = Some((idx, spec, false));
-                        break;
-                    }
-                }
+    let baseline = find_baseline(store, &events)?;
+    let mut replay = Replay::new(store, checkpoint_rows, baseline);
+    replay.backfill_carry_over(&events)?;
+    for (index, event) in events.into_iter().enumerate() {
+        last_seq = last_seq.max(event.seq);
+        replay.apply(index, event)?;
+    }
+    rename_message_aliases(store, session_id, [&mut replay.window, &mut replay.tower.recent_skeletal_history])?;
+    Ok(ReconstructedSessionContext {
+        session_id: session_id.clone(),
+        last_seq,
+        completed_turns: replay.completed_turns,
+        tower_state: replay.tower,
+        window_messages: replay.window,
+        checkpoints: replay.checkpoints,
+        active_checkpoint_id: replay.active_checkpoint.map(|c| c.checkpoint_id),
+        tx_start_checkpoint_id: replay.tx_start_checkpoint.map(|c| c.checkpoint_id),
+        last_cache_activity_ms: replay.last_cache_activity_ms,
+        last_canonical_input_usage: replay.last_canonical_input_usage,
+    })
+}
+
+/// The snapshot that a checkpoint or an activation points to.
+struct SnapshotRef {
+    hash: String,
+    is_activation: bool,
+    /// The messages before it are not part of the window any more. Never set for a checkpoint.
+    resets_window: bool,
+}
+
+impl SnapshotRef {
+    fn of(event: &EventRecord) -> Option<Self> {
+        if !matches!(event.event_type.as_str(), "checkpoint.sealed" | "context.activated") {
+            return None;
+        }
+        match PersistentEvent::decode(&event.event_type, event.payload_json.clone()).ok()? {
+            PersistentEvent::CheckpointSealed { context_hash, .. } => {
+                Some(Self { hash: context_hash, is_activation: false, resets_window: false })
             }
-        } else if rec.event_type == "context.activated" {
-            if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
-                PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
-            {
-                if matches!(
-                    reason,
-                    ContextActivationReason::SkeletalHandoff
-                        | ContextActivationReason::Revert
-                        | ContextActivationReason::RewindSquash
-                ) {
-                    if let Some(spec) = load_spec(store, &context_spec_ref.blake3)? {
-                        baseline = Some((idx, spec, true));
-                        break;
-                    }
-                }
+            PersistentEvent::ContextActivated { reason, context_spec_ref, .. } => {
+                Some(Self { hash: context_spec_ref.blake3, is_activation: true, resets_window: reason.resets_window() })
             }
+            _ => None,
+        }
+    }
+}
+
+/// The newest snapshot that describes a whole window. The replay does not read the blobs of older events.
+struct Baseline {
+    index: usize,
+    /// Taken when the replay gets to `index`.
+    spec: Option<ContextSpecPayload>,
+    /// It belongs to an activation: where that has no cache time, there was none.
+    is_activation: bool,
+}
+
+fn find_baseline(store: &Store, events: &[EventRecord]) -> Result<Option<Baseline>, RuntimeError> {
+    for (index, event) in events.iter().enumerate().rev() {
+        let Some(snapshot) =
+            SnapshotRef::of(event).filter(|snapshot| !snapshot.is_activation || snapshot.resets_window)
+        else {
+            continue;
+        };
+        let Some(spec) = load_spec(store, &snapshot.hash)? else {
+            continue;
+        };
+        // A checkpoint without messages is only believed if nothing before it could have put one in the window.
+        let is_whole = snapshot.is_activation
+            || !spec.active_messages.is_empty()
+            || !events[..index].iter().any(|event| {
+                matches!(event.event_type.as_str(), "message.finalized" | "checkpoint.sealed" | "context.activated")
+            });
+        if is_whole {
+            return Ok(Some(Baseline { index, spec: Some(spec), is_activation: snapshot.is_activation }));
+        }
+    }
+    Ok(None)
+}
+
+/// Where an event stands relative to the baseline. Without a baseline every event is `After`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Before,
+    At,
+    After,
+}
+
+/// The state of a session at the current event of the replay.
+struct Replay<'a> {
+    store: &'a Store,
+    /// Whether files were written since the last one, and the epoch, by checkpoint id.
+    checkpoint_rows: BTreeMap<String, (bool, u64)>,
+    baseline: Option<Baseline>,
+    features: HarnessFeatures,
+    completed_turns: u64,
+    tower: TowerStateSnapshot,
+    window: Vec<Message>,
+    checkpoints: Vec<CheckpointEntry>,
+    active_checkpoint: Option<CheckpointEntry>,
+    tx_start_checkpoint: Option<CheckpointEntry>,
+    /// Belongs to the next checkpoint.
+    preflight_status: Option<PreflightCompileStatus>,
+    last_cache_activity_ms: Option<i64>,
+    last_canonical_input_usage: Option<HandoffInputUsage>,
+}
+
+impl<'a> Replay<'a> {
+    fn new(store: &'a Store, checkpoint_rows: BTreeMap<String, (bool, u64)>, baseline: Option<Baseline>) -> Self {
+        Self {
+            store,
+            checkpoint_rows,
+            baseline,
+            features: HarnessFeatures::default(),
+            completed_turns: 0,
+            tower: TowerStateSnapshot::default(),
+            window: Vec::new(),
+            checkpoints: Vec::new(),
+            active_checkpoint: None,
+            tx_start_checkpoint: None,
+            preflight_status: None,
+            last_cache_activity_ms: None,
+            last_canonical_input_usage: None,
         }
     }
 
-    let baseline_idx = baseline.as_ref().map(|(idx, _, _)| *idx);
-    let mut baseline_spec = baseline.map(|(_, spec, resets_cache)| (spec, resets_cache));
-
-    let mut completed_turns = 0u64;
-    let mut tower_state = TowerStateSnapshot::default();
-    let mut window_messages: Vec<Message> = Vec::new();
-    let mut checkpoints: Vec<CheckpointEntry> = Vec::new();
-    let mut active_checkpoint: Option<CheckpointEntry> = None;
-    let mut tx_start_checkpoint: Option<CheckpointEntry> = None;
-    let mut last_cache_activity_ms: Option<i64> = None;
-    let mut last_canonical_input_usage: Option<HandoffInputUsage> = None;
-    let mut pending_preflight_status: Option<PreflightCompileStatus> = None;
-    let mut current_features = HarnessFeatures::default();
-
-    // If the baseline CheckpointSealed omitted optional carry-over fields (last_cache_activity_ms,
-    // last_prefix_blake3, last_canonical_blake3), resolve ONLY those missing fields by walking
-    // backwards until populated (zero extra reads on ordinary snapshots where they are present).
-    if let (Some(b_idx), Some((ref b_spec, resets_cache))) = (baseline_idx, baseline_spec.as_ref()) {
-        let mut need_cache_ts = !*resets_cache && b_spec.last_cache_activity_ms.is_none();
-        let mut need_prefix = b_spec.last_prefix_blake3.is_none();
-        let mut need_canonical = b_spec.last_canonical_blake3.is_none();
-        if need_cache_ts || need_prefix || need_canonical {
-            for rec in events[..b_idx].iter().rev() {
-                if !need_cache_ts && !need_prefix && !need_canonical {
-                    break;
-                }
-                if rec.event_type == "checkpoint.sealed" {
-                    if let Ok(PersistentEvent::CheckpointSealed { context_hash, .. }) =
-                        PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
-                    {
-                        if let Some(bytes) = store.get_blob(&context_hash)? {
-                            if let Ok(prev_spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                                if need_cache_ts && prev_spec.last_cache_activity_ms.is_some() {
-                                    last_cache_activity_ms = prev_spec.last_cache_activity_ms;
-                                    need_cache_ts = false;
-                                }
-                                if need_prefix && prev_spec.last_prefix_blake3.is_some() {
-                                    tower_state.last_prefix_blake3 = prev_spec.last_prefix_blake3;
-                                    need_prefix = false;
-                                }
-                                if need_canonical && prev_spec.last_canonical_blake3.is_some() {
-                                    tower_state.last_canonical_blake3 = prev_spec.last_canonical_blake3;
-                                    need_canonical = false;
-                                }
-                            }
-                        }
-                    }
-                } else if rec.event_type == "context.activated" {
-                    if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
-                        PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
-                    {
-                        if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
-                            if let Ok(prev_spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                                let resets = matches!(
-                                    reason,
-                                    ContextActivationReason::SkeletalHandoff
-                                        | ContextActivationReason::Revert
-                                        | ContextActivationReason::RewindSquash
-                                );
-                                if need_cache_ts && (resets || prev_spec.last_cache_activity_ms.is_some()) {
-                                    last_cache_activity_ms = prev_spec.last_cache_activity_ms;
-                                    need_cache_ts = false;
-                                }
-                                if need_prefix && prev_spec.last_prefix_blake3.is_some() {
-                                    tower_state.last_prefix_blake3 = prev_spec.last_prefix_blake3;
-                                    need_prefix = false;
-                                }
-                                if need_canonical && prev_spec.last_canonical_blake3.is_some() {
-                                    tower_state.last_canonical_blake3 = prev_spec.last_canonical_blake3;
-                                    need_canonical = false;
-                                }
-                            }
-                        }
-                    }
-                }
+    /// The baseline can lack the cache time and the two prefix hashes. Takes what is missing, and only that, from the
+    /// newest older snapshot that has it.
+    fn backfill_carry_over(&mut self, events: &[EventRecord]) -> Result<(), RuntimeError> {
+        let Some(Baseline { index, spec: Some(spec), is_activation }) = &self.baseline else {
+            return Ok(());
+        };
+        let mut need_cache_time = !is_activation && spec.last_cache_activity_ms.is_none();
+        let mut need_prefix = spec.last_prefix_blake3.is_none();
+        let mut need_canonical = spec.last_canonical_blake3.is_none();
+        for event in events[..*index].iter().rev() {
+            if !(need_cache_time || need_prefix || need_canonical) {
+                break;
+            }
+            let Some(snapshot) = SnapshotRef::of(event) else {
+                continue;
+            };
+            // Not load_spec: that reads the messages as well.
+            let older = self.store.get_blob(&snapshot.hash)?;
+            let Some(older) = older.and_then(|bytes| serde_json::from_slice::<ContextSpecPayload>(&bytes).ok()) else {
+                continue;
+            };
+            if need_cache_time && (snapshot.resets_window || older.last_cache_activity_ms.is_some()) {
+                self.last_cache_activity_ms = older.last_cache_activity_ms;
+                need_cache_time = false;
+            }
+            if need_prefix && older.last_prefix_blake3.is_some() {
+                self.tower.last_prefix_blake3 = older.last_prefix_blake3;
+                need_prefix = false;
+            }
+            if need_canonical && older.last_canonical_blake3.is_some() {
+                self.tower.last_canonical_blake3 = older.last_canonical_blake3;
+                need_canonical = false;
             }
         }
+        Ok(())
     }
 
-    for (idx, rec) in events.into_iter().enumerate() {
-        let before_baseline = baseline_idx.is_some_and(|b_idx| idx < b_idx);
-        let at_baseline = baseline_idx == Some(idx);
-
-        last_seq = last_seq.max(rec.seq);
-        // 桥接的 run.started 可为精简载荷；先消费单次提示，不依赖完整枚举解码 / Bridge run.started can be minimal; consume advice before typed decoding.
-        if rec.event_type == "run.started" {
-            tower_state.handoff_advice_prompt = None;
+    fn apply(&mut self, index: usize, event: EventRecord) -> Result<(), RuntimeError> {
+        let position = match &self.baseline {
+            Some(baseline) if index < baseline.index => Position::Before,
+            Some(baseline) if index == baseline.index => Position::At,
+            _ => Position::After,
+        };
+        // The run.started of a bridge can be too short to decode, but it uses up the advice all the same.
+        if event.event_type == "run.started" {
+            self.tower.handoff_advice_prompt = None;
         }
-        // Skip blob-heavy/superseded content events prior to the latest baseline snapshot.
-        if before_baseline
+        // The baseline replaces what these events would add.
+        if position == Position::Before
             && matches!(
-                rec.event_type.as_str(),
+                event.event_type.as_str(),
                 "message.finalized" | "note.recorded" | "pin.changed" | "chapter.sealed"
             )
         {
-            continue;
+            return Ok(());
         }
-        let Ok(ev) = PersistentEvent::decode(&rec.event_type, rec.payload_json) else {
-            continue;
+        let Ok(decoded) = PersistentEvent::decode(&event.event_type, event.payload_json) else {
+            return Ok(());
         };
-
-        match ev {
-            PersistentEvent::SessionCreated { features, .. } => {
-                current_features = features;
-            }
-            PersistentEvent::RunFinished { .. } => {
-                completed_turns += 1;
-            }
+        match decoded {
+            PersistentEvent::SessionCreated { features, .. } => self.features = features,
+            PersistentEvent::RunFinished { .. } => self.completed_turns += 1,
             PersistentEvent::SessionChanged { patch, revision_reason, .. } => {
-                if revision_reason == "hot_file_upsert" {
-                    if !before_baseline {
-                        if let Some(hf_val) = patch.get("hot_file") {
-                            if let Ok(hf) = serde_json::from_value::<HotFileEntry>(hf_val.clone()) {
-                                // 事件载荷已是在线 Actor 合并后的唯一来源，重放不再二次合并 Pin。
-                                TowerEngine::apply_hot_file_event(&mut tower_state.hot_files, hf);
-                            }
-                        }
-                    }
-                } else if revision_reason == "tx_start_marked" {
-                    if let Some(cp_id_str) = patch.get("tx_start_checkpoint_id").and_then(Value::as_str) {
-                        let target_cp = CheckpointId(cp_id_str.to_string());
-                        if let Some(cp) = checkpoints.iter_mut().find(|c| c.checkpoint_id == target_cp) {
-                            cp.is_tx_start = true;
-                            tx_start_checkpoint = Some(cp.clone());
-                        }
-                    }
-                }
+                self.session_changed(&patch, &revision_reason, position);
             }
             PersistentEvent::PreflightChecked {
                 tier1_syntax_passed,
@@ -306,102 +297,38 @@ pub fn reconstruct_session_context_up_to(
                 tier2_compile_status,
                 ..
             } => {
-                pending_preflight_status =
+                self.preflight_status =
                     Some(checked_preflight_status(tier1_syntax_passed, tier1_syntax_failed, tier2_compile_status));
             }
             PersistentEvent::MessageFinalized { message_id, role, content_ref, complete, .. } => {
-                let msg = decode_message_from_blob(store, &message_id, role, rec.seq, &content_ref, complete)?;
-                if let Some(existing) = window_messages.iter_mut().find(|m| m.id == msg.id) {
-                    *existing = msg;
-                } else {
-                    window_messages.push(msg);
+                let msg = decode_message_from_blob(self.store, &message_id, role, event.seq, &content_ref, complete)?;
+                match self.window.iter_mut().find(|m| m.id == msg.id) {
+                    Some(existing) => *existing = msg,
+                    None => self.window.push(msg),
                 }
             }
             PersistentEvent::NoteRecorded {
                 note_id, kind, task_key, status, content, evidence_seq, is_pinned, ..
             } => {
-                let entry = LedgerNoteEntry { id: note_id.0, kind, task_key, status, content, evidence_seq, is_pinned };
-                if let Some(existing) = tower_state.notes.iter_mut().find(|n| n.id == entry.id) {
-                    *existing = entry;
-                } else {
-                    tower_state.notes.push(entry);
+                let note = LedgerNoteEntry { id: note_id.0, kind, task_key, status, content, evidence_seq, is_pinned };
+                match self.tower.notes.iter_mut().find(|n| n.id == note.id) {
+                    Some(existing) => *existing = note,
+                    None => self.tower.notes.push(note),
                 }
             }
             PersistentEvent::PinChanged { target_kind, target_id, pinned, .. } => {
-                let mut engine = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), tower_state);
-                engine.toggle_pin(&current_features, &mut window_messages, target_kind, &target_id, pinned);
-                tower_state = engine.state().clone();
+                let tower = std::mem::take(&mut self.tower);
+                let mut engine = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), tower);
+                engine.toggle_pin(&self.features, &mut self.window, target_kind, &target_id, pinned);
+                self.tower = engine.state().clone();
             }
-            PersistentEvent::ContextHandoffAdvised { epoch_id, level, .. } => {
-                if tower_state.epoch_id == epoch_id {
-                    tower_state.handoff_advice_level =
-                        tower_state.handoff_advice_level.max(if level == "urge" { 2 } else { 1 });
-                }
+            PersistentEvent::ContextHandoffAdvised { epoch_id, level, .. } if self.tower.epoch_id == epoch_id => {
+                let level = if level == "urge" { 2 } else { 1 };
+                self.tower.handoff_advice_level = self.tower.handoff_advice_level.max(level);
             }
-            PersistentEvent::ChapterSealed { card_ref, .. } => {
-                if let Some(bytes) = store.get_blob(&card_ref.blake3)? {
-                    if let Ok(card) = serde_json::from_slice::<ChapterCard>(&bytes) {
-                        if !tower_state
-                            .chapter_cards
-                            .iter()
-                            .any(|c| c.start_seq == card.start_seq && c.end_seq == card.end_seq)
-                        {
-                            tower_state.chapter_cards.push(card);
-                        }
-                    }
-                }
-            }
+            PersistentEvent::ChapterSealed { card_ref, .. } => self.chapter_sealed(&card_ref.blake3)?,
             PersistentEvent::ContextActivated { epoch_id, reason, context_spec_ref, .. } => {
-                if before_baseline {
-                    apply_epoch_into_tower_state(epoch_id, &mut tower_state);
-                    if matches!(
-                        reason,
-                        ContextActivationReason::RewindSquash
-                            | ContextActivationReason::SkeletalHandoff
-                            | ContextActivationReason::Revert
-                    ) {
-                        tx_start_checkpoint = None;
-                        pending_preflight_status = None;
-                    }
-                } else {
-                    let spec_opt = if at_baseline {
-                        baseline_spec.take().map(|(s, _)| s)
-                    } else {
-                        load_spec(store, &context_spec_ref.blake3)?
-                    };
-                    if let Some(spec) = spec_opt {
-                        if matches!(
-                            reason,
-                            ContextActivationReason::SkeletalHandoff
-                                | ContextActivationReason::Revert
-                                | ContextActivationReason::RewindSquash
-                        ) {
-                            // Squash 规格里的规范用量就是 None：必须照采，不能被旧值残留覆盖。
-                            last_cache_activity_ms = spec.last_cache_activity_ms;
-                            last_canonical_input_usage = spec.last_canonical_input_usage;
-                        } else {
-                            if let Some(ts) = spec.last_cache_activity_ms {
-                                last_cache_activity_ms = Some(ts);
-                            }
-                            if let Some(u) = spec.last_canonical_input_usage {
-                                last_canonical_input_usage = Some(u);
-                            }
-                        }
-                        let msgs = apply_spec_into_tower_state(spec, &mut tower_state);
-                        if matches!(
-                            reason,
-                            ContextActivationReason::RewindSquash
-                                | ContextActivationReason::SkeletalHandoff
-                                | ContextActivationReason::Revert
-                        ) {
-                            window_messages = msgs;
-                            tx_start_checkpoint = None;
-                            pending_preflight_status = None;
-                        }
-                    } else {
-                        apply_epoch_into_tower_state(epoch_id, &mut tower_state);
-                    }
-                }
+                self.context_activated(epoch_id, reason.resets_window(), &context_spec_ref.blake3, position)?;
             }
             PersistentEvent::CheckpointSealed {
                 checkpoint_id,
@@ -411,59 +338,145 @@ pub fn reconstruct_session_context_up_to(
                 file_change_cut,
                 is_tx_start,
             } => {
-                if !before_baseline {
-                    let spec_opt = if at_baseline {
-                        baseline_spec.take().map(|(s, _)| s)
-                    } else {
-                        load_spec(store, &context_hash)?
-                    };
-                    if let Some(spec) = spec_opt {
-                        if let Some(ts) = spec.last_cache_activity_ms {
-                            last_cache_activity_ms = Some(ts);
-                        }
-                        last_canonical_input_usage = spec.last_canonical_input_usage;
-                        let spec_tx_start = spec.tx_start_checkpoint_id.clone();
-                        let msgs = apply_spec_into_tower_state(spec, &mut tower_state);
-                        if !msgs.is_empty() || window_messages.is_empty() {
-                            window_messages = msgs;
-                        }
-                        if let Some(ref tx_id) = spec_tx_start {
-                            if let Some(cp) = checkpoints.iter_mut().find(|c| &c.checkpoint_id == tx_id) {
-                                cp.is_tx_start = true;
-                                tx_start_checkpoint = Some(cp.clone());
-                            }
-                        }
-                    }
+                if position != Position::Before {
+                    self.restore_checkpoint_spec(&context_hash, position)?;
                 }
-                let cut = file_change_cut.parse::<u64>().unwrap_or(0);
-                let (has_applied_writes, db_epoch_no) =
-                    cp_meta_map.get(&checkpoint_id.0).copied().unwrap_or((false, tower_state.epoch_no));
-                let entry_epoch_no = if before_baseline { db_epoch_no } else { tower_state.epoch_no };
+                let row = self.checkpoint_rows.get(&checkpoint_id.0);
+                let (has_applied_writes, stored_epoch) = row.copied().unwrap_or((false, self.tower.epoch_no));
                 let entry = CheckpointEntry {
                     checkpoint_id,
                     through_seq,
-                    through_gseq: rec.gseq,
-                    epoch_no: entry_epoch_no,
-                    file_change_cut: cut,
+                    through_gseq: event.gseq,
+                    // The tower is not up to date before the baseline.
+                    epoch_no: if position == Position::Before { stored_epoch } else { self.tower.epoch_no },
+                    file_change_cut: file_change_cut.parse::<u64>().unwrap_or(0),
                     is_tx_start,
                     context_hash,
                     backend_checkpoint_ref,
                     has_applied_writes,
-                    preflight_status: pending_preflight_status.take(),
+                    preflight_status: self.preflight_status.take(),
                 };
-                apply_checkpoint_sealed(&mut checkpoints, &mut active_checkpoint, &mut tx_start_checkpoint, entry);
+                apply_checkpoint_sealed(
+                    &mut self.checkpoints,
+                    &mut self.active_checkpoint,
+                    &mut self.tx_start_checkpoint,
+                    entry,
+                );
             }
             _ => {}
         }
+        Ok(())
     }
 
-    // Context blobs stay immutable; normalize repaired IDs after replaying snapshots.
-    let aliases: BTreeMap<String, String> = store.read_with(|c| {
-        let mut q = c.prepare("SELECT duplicate_id,canonical_id FROM message_alias WHERE session_id=?1")?;
-        let rows = q.query_map([session_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    fn session_changed(&mut self, patch: &Value, reason: &str, position: Position) {
+        if reason == "hot_file_upsert" && position != Position::Before {
+            // The actor merged the pin into this entry before it stored the event: take it as it is.
+            let file = patch.get("hot_file").and_then(|file| HotFileEntry::deserialize(file).ok());
+            if let Some(file) = file {
+                TowerEngine::apply_hot_file_event(&mut self.tower.hot_files, file);
+            }
+        } else if reason == "tx_start_marked" {
+            if let Some(id) = patch.get("tx_start_checkpoint_id").and_then(Value::as_str) {
+                self.mark_tx_start(id);
+            }
+        }
+    }
+
+    fn mark_tx_start(&mut self, checkpoint_id: &str) {
+        if let Some(checkpoint) = self.checkpoints.iter_mut().find(|c| c.checkpoint_id.0 == checkpoint_id) {
+            checkpoint.is_tx_start = true;
+            self.tx_start_checkpoint = Some(checkpoint.clone());
+        }
+    }
+
+    fn chapter_sealed(&mut self, hash: &str) -> Result<(), RuntimeError> {
+        let card = self.store.get_blob(hash)?.and_then(|bytes| serde_json::from_slice::<ChapterCard>(&bytes).ok());
+        let cards = &mut self.tower.chapter_cards;
+        if let Some(card) = card {
+            if !cards.iter().any(|c| c.start_seq == card.start_seq && c.end_seq == card.end_seq) {
+                cards.push(card);
+            }
+        }
+        Ok(())
+    }
+
+    fn context_activated(
+        &mut self,
+        epoch_id: EpochId,
+        resets_window: bool,
+        spec_hash: &str,
+        position: Position,
+    ) -> Result<(), RuntimeError> {
+        if position == Position::Before {
+            apply_epoch_into_tower_state(epoch_id, &mut self.tower);
+            if resets_window {
+                self.forget_open_transaction();
+            }
+            return Ok(());
+        }
+        let Some(spec) = self.spec_at(spec_hash, position)? else {
+            apply_epoch_into_tower_state(epoch_id, &mut self.tower);
+            return Ok(());
+        };
+        // A squash does not know the usage of its window. That None counts as well: the old number would be wrong.
+        if resets_window || spec.last_cache_activity_ms.is_some() {
+            self.last_cache_activity_ms = spec.last_cache_activity_ms;
+        }
+        if resets_window || spec.last_canonical_input_usage.is_some() {
+            self.last_canonical_input_usage = spec.last_canonical_input_usage;
+        }
+        let messages = apply_spec_into_tower_state(spec, &mut self.tower);
+        if resets_window {
+            self.window = messages;
+            self.forget_open_transaction();
+        }
+        Ok(())
+    }
+
+    fn forget_open_transaction(&mut self) {
+        self.tx_start_checkpoint = None;
+        self.preflight_status = None;
+    }
+
+    fn restore_checkpoint_spec(&mut self, spec_hash: &str, position: Position) -> Result<(), RuntimeError> {
+        let Some(spec) = self.spec_at(spec_hash, position)? else {
+            return Ok(());
+        };
+        if spec.last_cache_activity_ms.is_some() {
+            self.last_cache_activity_ms = spec.last_cache_activity_ms;
+        }
+        self.last_canonical_input_usage = spec.last_canonical_input_usage;
+        let tx_start = spec.tx_start_checkpoint_id.clone();
+        let messages = apply_spec_into_tower_state(spec, &mut self.tower);
+        if !messages.is_empty() || self.window.is_empty() {
+            self.window = messages;
+        }
+        if let Some(id) = tx_start {
+            self.mark_tx_start(id.as_str());
+        }
+        Ok(())
+    }
+
+    fn spec_at(&mut self, hash: &str, position: Position) -> Result<Option<ContextSpecPayload>, RuntimeError> {
+        match &mut self.baseline {
+            Some(baseline) if position == Position::At => Ok(baseline.spec.take()),
+            _ => load_spec(self.store, hash),
+        }
+    }
+}
+
+/// Stored snapshots never change, so messages whose id was repaired later get their valid id here.
+fn rename_message_aliases(
+    store: &Store,
+    session_id: &SessionId,
+    lists: [&mut Vec<Message>; 2],
+) -> Result<(), RuntimeError> {
+    let aliases: BTreeMap<String, String> = store.read_with(|conn| {
+        let mut query = conn.prepare("SELECT duplicate_id,canonical_id FROM message_alias WHERE session_id=?1")?;
+        let rows = query.query_map([session_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     })?;
-    for messages in [&mut window_messages, &mut tower_state.recent_skeletal_history] {
+    for messages in lists {
         let mut seen = BTreeSet::new();
         for message in messages.iter_mut() {
             if let Some(id) = aliases.get(message.id.as_str()) {
@@ -472,16 +485,5 @@ pub fn reconstruct_session_context_up_to(
         }
         messages.retain(|message| seen.insert(message.id.clone()));
     }
-    Ok(ReconstructedSessionContext {
-        session_id: session_id.clone(),
-        last_seq,
-        completed_turns,
-        tower_state,
-        window_messages,
-        checkpoints,
-        active_checkpoint_id: active_checkpoint.map(|c| c.checkpoint_id),
-        tx_start_checkpoint_id: tx_start_checkpoint.map(|c| c.checkpoint_id),
-        last_cache_activity_ms,
-        last_canonical_input_usage,
-    })
+    Ok(())
 }

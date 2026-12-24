@@ -20,7 +20,7 @@ const event = (type: string, data: Record<string, unknown>): DurableEvent => {
 
 const hash = (digit: string) => digit.repeat(64);
 
-/** The applied event written by describe_applied_change in crates/store/src/writer.rs. */
+/** The applied event written by describe_applied_change in crates/store/src/file_changes.rs. */
 const applied = (id: string, path: string, add: number, del: number, extra: Record<string, unknown> = {}) =>
   event("file.change", {
     change_id: id,

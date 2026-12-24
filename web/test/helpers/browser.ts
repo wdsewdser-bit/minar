@@ -117,7 +117,7 @@ async function startServer() {
         },
       },
     ],
-    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
+    server: { host: "127.0.0.1", hmr: false, watch: null },
   });
   await server.listen();
   return {

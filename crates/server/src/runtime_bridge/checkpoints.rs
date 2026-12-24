@@ -7,7 +7,6 @@ use harness_types::is_claude_kind;
 
 type StoreResult<T> = std::result::Result<T, harness_store::StoreError>;
 
-/// 后端原生会话引用的持久化键：按后端种类与会话区分，重启后据此续接。
 /// Meta key for a backend-native resume ref, scoped by backend kind and session.
 fn backend_resume_key(backend_kind: &str, session_id: &str) -> String {
     format!("provider_resume:{backend_kind}:{session_id}")
@@ -44,7 +43,7 @@ pub(super) fn load_claude_resume_system_prompt(
     Ok(saved.and_then(|saved| saved["system_prompt"].as_str().map(str::to_owned)))
 }
 
-/// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
+/// Persist the native resume ref of a session.
 pub(super) fn persist_backend_resume(
     store: &Store,
     backend_kind: &str,
@@ -93,7 +92,7 @@ fn saved_backend_resume(backend_kind: &str, session_id: &str, saved: StoreResult
     saved.is_ok()
 }
 
-/// 清除某会话持久化的后端原生会话引用（用于路由切换后强制新开原生会话）。
+/// Drop the native resume ref of a session, so that a route switch starts a new native conversation.
 pub(super) async fn clear_backend_resume(store: &Store, backend_kind: &str, session_id: &str) {
     let key = backend_resume_key(backend_kind, session_id);
     let cleared = persistence::write_in_order(store, move |tx| meta::delete(tx, &key).map(|_| ()));
@@ -165,7 +164,6 @@ impl BackendCheckpointSink {
     }
 }
 
-/// 持久激活事件就是后端同步发件箱，ACK 持久化后不重复闪回。
 /// Durable activation events form the backend synchronization outbox.
 pub(super) fn pending_backend_context(
     store: &Store,
@@ -626,7 +624,6 @@ impl RuntimeService {
         .await
     }
 
-    /// 最新一次激活是纯上下文回退且之后没有发消息时，返回它的操作号与回退前序号
     /// The latest activation when it is an unsent context-only revert: its operation id and the preceding seq.
     fn undoable_revert(&self, sid: &str) -> Result<Option<(String, u64)>> {
         Ok(self.store.read_with(|c| {

@@ -3912,11 +3912,20 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
     let admit = |call: &str, args: Value| {
         runner.dispatch_subagent(CallId::new(call), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
     };
-    async fn completed(f: &Fixture, result: ToolExecResult) -> String {
+    // The report of a card wakes its parent, and each step of that turn sets the team access of the session anew.
+    // A card dispatched in the middle of the turn would be refused.
+    async fn completed(f: &Fixture, parent: &str, result: ToolExecResult) -> String {
         assert!(!result.is_error, "{}", result.output);
         let id = result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+        let reports = "SELECT COUNT(*) FROM job_notification WHERE session_id=?1";
         tokio::time::timeout(Duration::from_secs(30), async {
-            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
+            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id)
+                || f.service
+                    .store
+                    .read_with(|db| Ok(db.query_row(reports, [parent], |r| r.get::<_, usize>(0))?))
+                    .unwrap()
+                    > f.events(parent, "run.finished").len()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -3938,7 +3947,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
             })
             .unwrap()
     };
-    let first = completed(&f, admit("new", json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
+    let first = completed(&f, &sid, admit("new", json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
     let low = json!(["low", "tiered", "model-low", "off"]).to_string();
     let med = json!(["med", "tiered", "model-med", "medium"]).to_string();
     let high = json!(["high", "tiered", "model-high", "high"]).to_string();
@@ -3976,7 +3985,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
 
     for (call, tier) in [("same", None), ("overridden", Some("med")), ("inherit-override", None)] {
         let result = admit(call, json!({"resume":first,"tier":tier,"task":"Continue card"})).await;
-        assert_eq!(completed(&f, result).await, first);
+        assert_eq!(completed(&f, &sid, result).await, first);
     }
     assert_eq!(snapshots(&first), [low.clone(), low, med.clone(), med.clone()]);
     for (args, why) in [
@@ -3988,14 +3997,18 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
         assert!(result.is_error && result.output.contains(why), "{}", result.output);
     }
     assert_eq!(snapshots(&first).len(), 4, "no rejected override created a job");
-    let next = completed(&f, admit("next", json!({"kind":"one_shot","task":"New default"})).await).await;
-    let explicit =
-        completed(&f, admit("explicit", json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await)
-            .await;
+    let next = completed(&f, &sid, admit("next", json!({"kind":"one_shot","task":"New default"})).await).await;
+    let explicit = completed(
+        &f,
+        &sid,
+        admit("explicit", json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await,
+    )
+    .await;
     assert_eq!(snapshots(&next), [high.clone()]);
     assert_eq!(snapshots(&explicit), [med]);
     let review =
-        completed(&f, admit("old-lens", json!({"perspective":"correctness","task":"Review fixture"})).await).await;
+        completed(&f, &sid, admit("old-lens", json!({"perspective":"correctness","task":"Review fixture"})).await)
+            .await;
     assert_eq!(snapshots(&review), [high], "legacy Ultra lenses also use the review default");
     assert_eq!(
         f.service.store.read_with(|db| harness_store::team::kind_for_card(db, &review)).unwrap(),
@@ -4355,4 +4368,56 @@ async fn main_api_window_switches_at_once_at_the_hard_limit() {
     assert_eq!((requests.len(), switches), (2, 1));
     let second = request_text(&requests[1]);
     assert!(second.contains(HANDOFF_TEXT) && !second.contains(NEED_LEDGER_TEXT), "{second}");
+}
+
+#[harness_fixture_test::test]
+async fn a_tier_stands_for_the_model_of_the_project_and_else_of_the_machine() {
+    let f = Fixture::new();
+    let store = &f.service.store;
+    let bind = |scope: &'static str, owner: &'static str, model: &'static str| {
+        store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT INTO tier_binding(scope,owner_id,tier,primary_provider_id,primary_model_id,default_thinking,updated_at_ms) VALUES (?1,?2,'high','p',?3,'low',1)",
+                    [scope, owner, model],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let model = |workspace: &str| {
+        session_settings::tier_target(store, Tier::High, workspace).unwrap().map(|target| target.model_id)
+    };
+    store
+        .write_with(|tx, _| {
+            tx.execute("DELETE FROM tier_binding", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(model("ws"), None);
+    bind("machine", "default", "everywhere");
+    bind("project", "ws", "here");
+    assert_eq!((model("ws").as_deref(), model("other").as_deref()), (Some("here"), Some("everywhere")));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_child_writes_only_what_a_resume_needs() {
+    let (f, _, sid) = setup_tiered_fixture("standard").await;
+    let runner = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+    let stored =
+        |key: &str| f.service.store.read_with(|c| harness_store::meta::get_raw(c, &format!("{key}:kid"))).unwrap();
+    runner.remember_rollover_context("kid", true, Some(" tests pass "));
+    assert_eq!(stored("subagent_paused").as_deref(), Some("\"1\""));
+    runner.remember_rollover_context("kid", false, None);
+    assert_eq!((stored("subagent_paused"), stored("subagent_done_when").as_deref()), (None, Some("\"tests pass\"")));
+    // Nothing to keep: the writer is not asked, so a held one does not matter.
+    let held = permissions::hot_tests::hold_writer(&f.service.store);
+    let (done, quick) = std::sync::mpsc::channel();
+    let quiet = runner.clone();
+    std::thread::spawn(move || {
+        quiet.remember_rollover_context("other", false, Some("  "));
+        let _ = done.send(());
+    });
+    assert!(quick.recv_timeout(Duration::from_secs(30)).is_ok(), "an empty end waited for the writer");
+    drop(held);
 }

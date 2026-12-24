@@ -42,15 +42,14 @@ pub use behavior_gate::{
     MICRO_HINT_MAX_PER_SESSION,
 };
 pub use cache_guard::{
-    default_capability_downgrades_path, BeforeRenameHook, CacheDowngradeEvent, CacheInvalidationGuard,
-    CapabilityDowngradeKey, CapabilityDowngradeLoadResult, CapabilityDowngradeStore, Clock, DowngradeRecord,
-    FileCapabilityDowngradeStore, ManualClock, ModelChannelKey, PendingSwitchCheck, PersistDowngradeTask, SystemClock,
-    CACHE_DROP_THRESHOLD_PERCENT, CACHE_INVALIDATION_WARNING_CODE, CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
+    load_downgrades, save_downgrade, CacheDowngradeEvent, CacheInvalidationGuard, DowngradeRecord, ModelChannelKey,
+    PendingSwitchCheck, CACHE_DROP_THRESHOLD_PERCENT, CACHE_INVALIDATION_WARNING_CODE,
     CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_DOWNGRADE_TTL_MS,
-    CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, DEFAULT_CAPABILITY_STORE_LOCK_TIMEOUT, DEFAULT_CAPABILITY_TABLE_VERSION,
+    CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, CAPABILITY_TABLE_VERSION,
 };
 pub use fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 pub use harness_context::{compute_handoff_input_usage, HandoffInputUsage};
+pub use harness_types::{Clock, ManualClock, SystemClock};
 pub use policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason};
 pub use rewind::{
     apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note, execute_store_revert,
@@ -63,6 +62,6 @@ pub use rewind::{
 };
 pub use slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_THRESHOLD, SLUMP_HEADER};
 pub use tier_router::{
-    OverrideOutcome, ResolvedModelTarget, RevertOutcome as TierRevertOutcome, RoutingMode, TierRouter, TierRouterConfig,
+    OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRevertOutcome, TierRouter, TierRouterConfig,
 };
 pub use tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};

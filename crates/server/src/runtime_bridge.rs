@@ -113,6 +113,7 @@ mod run_code_host;
 use harness_server_export::{makefun_atif, makefun_deliver};
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
+use run_code_host::SessionRunCodeHost;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod background_tests;
 #[cfg(test)]
@@ -338,32 +339,6 @@ pub struct SessionToolRunner {
     behavior_gate_readonly_intent: Arc<AtomicBool>,
     #[cfg(test)]
     subagent_timeout_override_ms: Arc<Mutex<Option<u64>>>,
-}
-
-struct SessionRunCodeHost {
-    child_runner: Option<SessionToolRunner>,
-    /// Accounts for h.image_gen.
-    chatgpt: Option<Arc<harness_providers::chatgpt::session::ChatGptSession>>,
-    job_execution: Option<harness_tools::jobs::JobExecution>,
-    pinned_policy: Option<String>,
-    readonly_tool_access: Option<bool>,
-    managed_timeout_ms: Option<u64>,
-    images: Vec<harness_types::ToolImage>,
-    session_id: String,
-    /// 审批挂靠的会话：API 子代理是父会话，其余同 session_id / Session approvals belong to: the parent for an API child, otherwise session_id.
-    permission_session: String,
-    call_id: String,
-    policy: Arc<Mutex<String>>,
-    permissions: Arc<PermissionManager>,
-    gateway: Arc<Mutex<ToolGateway>>,
-    browser: harness_tools::browser::BrowserSession,
-    store: Store,
-    tokio_handle: tokio::runtime::Handle,
-    async_cancel: CancellationToken,
-    tracked_op_succeeded: bool,
-    slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
-    observations: crate::prefetch_outcome::TurnObservations,
-    pub(super) h_summary: run_code_host::HSummaryTracker,
 }
 
 struct ActiveSessionState {

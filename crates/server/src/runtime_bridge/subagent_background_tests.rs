@@ -359,8 +359,16 @@ fn has_tool_result(request: &PreparedRequest, id: &str, expected: &str, is_error
     })
 }
 
+/// The card that brings the parent a child's result. Results that are ready together share one card: it is
+/// narrowed to the matching one.
 fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
-    f.events(parent, "input.enqueued").into_iter().find(|e| e["notification"]["status"] == status)
+    f.events(parent, "input.enqueued").into_iter().find_map(|mut card| {
+        let jobs = card["notification"]["jobs"].as_array().cloned().unwrap_or_default();
+        if let Some(job) = jobs.into_iter().find(|job| job["status"] == status) {
+            card["notification"] = job;
+        }
+        (card["notification"]["status"] == status).then_some(card)
+    })
 }
 
 /// Start the fence while the children still wait at their gates, then let them run into it.
@@ -481,9 +489,11 @@ async fn hot_deploy_refused_at_commit_keeps_the_other_subagent_on_the_old_versio
         provider.push_low(vec![ModelEvent::TextDelta { text: "parent read the notice".into() }]);
     }
     old.hot_abort(62, None, "[部署 62] 未切换").await.unwrap();
-    let done = wait_for(|| notice(&f, &sid, "succeeded")).await;
-    assert_eq!(done["notification"]["child_id"], kept.as_str());
-    assert!(done["notification"]["output"].as_str().unwrap().contains("KEPT_DONE_ON_OLD"));
+    // Both children end at about the same time. Then one message tells the parent about both.
+    wait_for(|| f.events(&sid, "input.enqueued").into_iter().find(|e| e.to_string().contains("KEPT_DONE_ON_OLD")))
+        .await;
+    let done = f.events(&sid, "subagent.completed");
+    assert_eq!(done.iter().map(|e| e["child_id"].as_str().unwrap()).collect::<Vec<_>>(), [kept.as_str()]);
     f.shutdown().await;
 }
 

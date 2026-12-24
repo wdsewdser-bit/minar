@@ -2,12 +2,22 @@ import { rmSync } from "node:fs";
 import { after } from "node:test";
 import { type InlineConfig, createServer as start } from "vite";
 import solid from "vite-plugin-solid";
+import { freePort } from "./freePort.ts";
 
 let count = 0;
 
-/** Test files run at the same time. With one shared node_modules/.vite they replace each other's cache and fail at random on Windows. */
+/**
+ * Test files run at the same time. With one shared node_modules/.vite they replace each other's cache and fail at random
+ * on Windows. A server that listens gets a free port: Vite reads `port: 0` as "none given", counts up from 5173 and gives
+ * up at the first port that Windows refuses.
+ */
 export async function createServer(config: InlineConfig) {
-  const server = await start({ cacheDir: `node_modules/.vite-test/${process.pid}-${++count}`, ...config });
+  const port = config.server?.middlewareMode ? undefined : await freePort();
+  const server = await start({
+    cacheDir: `node_modules/.vite-test/${process.pid}-${++count}`,
+    ...config,
+    server: { port, ...config.server },
+  });
   process.on("exit", () => {
     try {
       rmSync(server.config.cacheDir, { recursive: true, force: true });

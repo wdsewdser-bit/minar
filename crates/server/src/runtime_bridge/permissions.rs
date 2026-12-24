@@ -9,6 +9,16 @@ pub(super) use preview::tool_permission_preview;
 
 const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The kind of a wait for an approval in the handoff to the next process. The name is older than the approvals of other
+/// tools than `write` and `edit`.
+const APPROVAL_WAIT: &str = "file_approval";
+
+/// An approval that waits for the user: its id, the answer, and when it expires.
+pub(super) type OpenApproval = (String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant);
+
+/// An approval that was open when a hot switch moved its call to this process, with the action it is for.
+pub(super) type MovedApproval = (String, OpenApproval);
+
 /// One approval. What it asks for never changes; how it was answered is in `state`.
 ///
 /// Lock order: `answering`, then the map of all approvals, then `state`.
@@ -18,6 +28,8 @@ pub(super) struct PendingPermission {
     pub(super) background_child: Option<String>,
     pub(super) action: String,
     pub(super) expires_at_ms: i64,
+    /// The call has done nothing but ask, so the next process can run it again from the start.
+    movable: bool,
     /// Held while the request or an answer to it is being stored, so that a second answer waits for the first.
     /// Other approvals, and whoever only looks at the state, do not wait for that commit.
     answering: Mutex<()>,
@@ -40,6 +52,7 @@ impl PendingPermission {
         action: &str,
         background_child: Option<String>,
         expires_at_ms: i64,
+        movable: bool,
         state: PermissionState,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -48,6 +61,7 @@ impl PendingPermission {
             background_child,
             action: action.to_owned(),
             expires_at_ms,
+            movable,
             answering: Mutex::default(),
             state: Mutex::new(state),
         })
@@ -501,11 +515,12 @@ impl PermissionManager {
         call_id: &str,
         action: &str,
         resources: Value,
-    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
-        self.request_permission_details(session_id, call_id, action, resources, Value::Null)
+    ) -> Result<OpenApproval> {
+        self.request(session_id, call_id, action, resources, Value::Null, true)
     }
 
-    /// `request_permission_details` for async code: storing the request waits for the disk.
+    /// Opens an approval from async code: storing the request waits for the disk. `movable` says that the call has done
+    /// nothing but ask, so that a hot switch can move it together with its approval.
     pub(super) async fn open_request(
         &self,
         session_id: &str,
@@ -513,11 +528,11 @@ impl PermissionManager {
         action: &str,
         resources: Value,
         preview: Value,
-    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
+        movable: bool,
+    ) -> Result<OpenApproval> {
         let (manager, action) = (self.clone(), action.to_owned());
         let (session_id, call_id) = (session_id.to_owned(), call_id.to_owned());
-        crate::blocking(move || manager.request_permission_details(&session_id, &call_id, &action, resources, preview))
-            .await
+        crate::blocking(move || manager.request(&session_id, &call_id, &action, resources, preview, movable)).await
     }
 
     pub fn request_permission_details(
@@ -527,7 +542,19 @@ impl PermissionManager {
         action: &str,
         resources: Value,
         preview: Value,
-    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
+    ) -> Result<OpenApproval> {
+        self.request(session_id, call_id, action, resources, preview, false)
+    }
+
+    fn request(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        action: &str,
+        resources: Value,
+        preview: Value,
+        movable: bool,
+    ) -> Result<OpenApproval> {
         let session_id = self.approval_session(session_id);
         let background_child = self.background_child.as_ref().map(|(_, child)| child.clone());
         let permission_id = format!("perm_{}", auth::random_secret()?);
@@ -549,7 +576,8 @@ impl PermissionManager {
             "expires_at_ms": expires_at_ms,
         });
         let state = PermissionState { waiter: Some(tx), ..Default::default() };
-        let entry = PendingPermission::new(session_id, call_id, action, background_child, expires_at_ms, state);
+        let entry =
+            PendingPermission::new(session_id, call_id, action, background_child, expires_at_ms, movable, state);
         // Whoever finds the entry now, for example a turn that is being cancelled, waits until the request is stored.
         let _answering = entry.answering();
         self.entries.lock().expect("permissions").insert(permission_id.clone(), entry.clone());
@@ -577,37 +605,34 @@ impl PermissionManager {
         harness_runtime::clock_util::sleep_until(self.clock.as_ref(), deadline).await;
     }
 
-    /// The HTTP handler has stopped polling its tool future. Only the ordinary top-level
-    /// file gate has performed no observable action beyond tool.state and permission.requested.
+    /// The approval that a call waits for, if the call can go on in the next process. Its HTTP handler has stopped
+    /// polling the call by now.
     pub(super) fn hot_wait_ref(&self, session: &str, call: &CallId) -> Option<Value> {
         let waits: Vec<_> = {
             let entries = self.entries.lock().expect("permissions");
             let of_call = entries.iter().filter(|(_, e)| {
-                e.session_id == session
-                    && e.call_id == call.as_str()
-                    && e.background_child.is_none()
-                    && matches!(e.action.as_str(), "write" | "edit")
+                e.movable && e.session_id == session && e.call_id == call.as_str() && e.background_child.is_none()
             });
             of_call.map(|(id, e)| (id.clone(), e.clone())).collect()
         };
         waits.into_iter().find_map(|(id, e)| {
             let seq = e.settled(|state| (state.decision.is_none() && state.waiter.is_some()).then_some(state.seq))?;
             Some(json!({
-                "kind":"file_approval", "id":id, "action":e.action, "expires_at_ms":e.expires_at_ms, "seq":seq
+                "kind":APPROVAL_WAIT, "id":id, "action":e.action, "expires_at_ms":e.expires_at_ms, "seq":seq
             }))
         })
     }
 
     pub(super) fn restore_hot_wait(&self, session: &str, call: &CallId, v: &Value) -> std::result::Result<(), String> {
-        let action = v["action"].as_str().ok_or("missing approval action")?;
-        if v["kind"] != "file_approval" || !matches!(action, "write" | "edit") {
+        if v["kind"] != APPROVAL_WAIT {
             return Err("unsupported approval continuation".into());
         }
+        let action = v["action"].as_str().ok_or("missing approval action")?;
         let id = v["id"].as_str().ok_or("missing permission id")?;
         let expires = v["expires_at_ms"].as_i64().ok_or("missing permission deadline")?;
         let seq = v["seq"].as_u64().ok_or("missing permission event")?;
         let state = PermissionState { seq, ..Default::default() };
-        let restored = PendingPermission::new(session, call.as_str(), action, None, expires, state);
+        let restored = PendingPermission::new(session, call.as_str(), action, None, expires, true, state);
         let entry = self.entries.lock().expect("permissions").entry(id.to_owned()).or_insert(restored).clone();
         if entry.session_id != session || entry.call_id != call.as_str() || entry.action != action {
             return Err("approval continuation identity mismatch".into());
@@ -619,15 +644,8 @@ impl PermissionManager {
         Ok(())
     }
 
-    pub(super) fn take_hot_wait(
-        &self,
-        session: &str,
-        call: &CallId,
-        action: &str,
-    ) -> Option<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
-        if !matches!(action, "write" | "edit") {
-            return None;
-        }
+    /// The approval that came here together with this call. The call has to wait for its answer instead of asking again.
+    pub(super) fn take_hot_wait(&self, session: &str, call: &CallId) -> Option<MovedApproval> {
         // Same order as restore/prune: no gap between unpinning and reading.
         let (id, e) = {
             let entries = self.entries.lock().expect("permissions");
@@ -636,7 +654,6 @@ impl PermissionManager {
             (id, entry)
         };
         debug_assert_eq!(e.session_id, session);
-        debug_assert_eq!(e.action, action);
         let (tx, rx) = oneshot::channel();
         let mut state = e.state();
         if let Some(decision) = &state.decision {
@@ -646,7 +663,8 @@ impl PermissionManager {
         }
         drop(state);
         let remaining = e.expires_at_ms.saturating_sub(self.clock.now_ms()).max(0) as u64;
-        Some((id, rx, harness_runtime::clock_util::now(self.clock.as_ref()) + Duration::from_millis(remaining)))
+        let deadline = harness_runtime::clock_util::now(self.clock.as_ref()) + Duration::from_millis(remaining);
+        Some((e.action.clone(), (id, rx, deadline)))
     }
 
     /// The caller holds `entry.answering`.
@@ -1106,11 +1124,11 @@ pub(super) mod hot_tests {
         next.restore_hot_wait(&sid, &call, &wait).unwrap();
         // Original UI approval can arrive immediately after GO, before the adapter resends.
         next.reply(&f.admin, &id, PermissionDecisionKind::Once).unwrap();
-        let (restored, rx, new_deadline) = next.take_hot_wait(&sid, &call, "write").unwrap();
-        assert_eq!(id, restored);
+        let (action, (restored, rx, new_deadline)) = next.take_hot_wait(&sid, &call).unwrap();
+        assert_eq!((action.as_str(), id), ("write", restored));
         assert_eq!(new_deadline, deadline);
         assert_eq!(rx.await.unwrap(), PermissionDecisionKind::Once);
-        assert!(next.take_hot_wait(&sid, &call, "write").is_none());
+        assert!(next.take_hot_wait(&sid, &call).is_none());
         assert_eq!(f.events(&sid, "permission.requested").len(), 1);
         assert_eq!(f.events(&sid, "permission.resolved").len(), 1);
     }
@@ -1158,7 +1176,8 @@ pub(super) mod hot_tests {
         assert!(manager.entries.lock().unwrap().contains_key(&pending));
         assert!(matches!(pending_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         assert!(manager.has_always_rule(&sid, "write"));
-        assert_eq!(manager.take_hot_wait(&sid, &call, "write").unwrap().1.await.unwrap(), PermissionDecisionKind::Once);
+        let (_, (_, answer, _)) = manager.take_hot_wait(&sid, &call).unwrap();
+        assert_eq!(answer.await.unwrap(), PermissionDecisionKind::Once);
         assert_eq!(f.events(&sid, "permission.resolved").len(), 2);
         manager.forget_deleted_session(&sid);
         assert!(!manager.has_always_rule(&sid, "write"));

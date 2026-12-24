@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
+const MIN_INTERVAL_SECS: u64 = 30;
+/// One week, the longest cache lifetime a setting may name.
+const MAX_TTL_SECS: u64 = 604_800;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -18,11 +22,11 @@ pub struct Settings {
     pub providers: BTreeMap<String, u64>,
     /// Provider ID -> (exact model ID -> TTL seconds). Zero disables this model.
     pub models: BTreeMap<String, BTreeMap<String, u64>>,
-    /// 全局保活间隔（秒），None 表示按 TTL 自动计算 / Global keepalive interval in seconds (None = auto from TTL).
+    /// Seconds between two keep-alive requests. None: derived from the TTL.
     pub keepalive_interval_secs: Option<u64>,
-    /// 按供应商保活间隔（秒）/ Provider ID -> keepalive interval in seconds.
+    /// Provider ID -> seconds between two keep-alive requests.
     pub provider_keepalive_intervals: BTreeMap<String, u64>,
-    /// 按模型保活间隔（秒）/ Provider ID -> (exact model ID -> keepalive interval in seconds).
+    /// Provider ID -> (exact model ID -> seconds between two keep-alive requests).
     pub model_keepalive_intervals: BTreeMap<String, BTreeMap<String, u64>>,
 }
 impl Default for Settings {
@@ -45,7 +49,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    /// 校验配置合法性，返回清晰的静态错误信息 / Validate settings and return a clear error message.
+    /// Checks a user's settings. The error text is shown to them as it is.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.max_idle_keepalives > 10000
             || self.subagent_max_idle_keepalives > 10000
@@ -67,25 +71,15 @@ impl Settings {
             .providers
             .values()
             .chain(self.models.values().flat_map(|m| m.values()))
-            .any(|t| *t != 0 && !(31..=604800).contains(t))
+            .any(|t| *t != 0 && !(MIN_INTERVAL_SECS + 1..=MAX_TTL_SECS).contains(t))
         {
             return Err("缓存 TTL 必须为 0 或 31~604800 秒 / Cache TTL must be 0 or 31..=604800 seconds");
         }
         if let Some(iv) = self.keepalive_interval_secs {
-            if iv < 30 {
-                return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
-            }
-            if iv >= 604800 {
-                return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
-            }
+            check_interval(iv)?;
         }
         for (provider, &iv) in &self.provider_keepalive_intervals {
-            if iv < 30 {
-                return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
-            }
-            if iv >= 604800 {
-                return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
-            }
+            check_interval(iv)?;
             if self.providers.get(provider).is_some_and(|&ttl| ttl > 0 && iv >= ttl) {
                 return Err(
                     "供应商保活间隔必须小于对应缓存 TTL / Provider keepalive interval must be less than provider TTL",
@@ -94,12 +88,7 @@ impl Settings {
         }
         for (provider, models) in &self.model_keepalive_intervals {
             for (model, &iv) in models {
-                if iv < 30 {
-                    return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
-                }
-                if iv >= 604800 {
-                    return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
-                }
+                check_interval(iv)?;
                 let ttl = self
                     .models
                     .get(provider)
@@ -151,8 +140,9 @@ impl Settings {
             .or_else(|| self.provider_keepalive_intervals.get(provider).copied().map(|iv| (iv, "provider")))
             .or_else(|| self.keepalive_interval_secs.map(|iv| (iv, "global")))
         {
-            // 运行时若继承组合导致间隔 >= TTL 或低于 30s，回退到自动阈值。
-            Some((iv, src)) if iv >= 30 && ttl > 0 && iv < ttl => (iv, src),
+            // An inherited interval and a TTL from another level can contradict each other: then the interval
+            // follows from the TTL.
+            Some((iv, src)) if iv >= MIN_INTERVAL_SECS && ttl > 0 && iv < ttl => (iv, src),
             _ => (threshold_secs(ttl), "auto"),
         };
         Policy {
@@ -178,6 +168,15 @@ impl Settings {
         }
     }
 }
+fn check_interval(secs: u64) -> Result<(), &'static str> {
+    if secs < MIN_INTERVAL_SECS {
+        return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
+    }
+    if secs >= MAX_TTL_SECS {
+        return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
+    }
+    Ok(())
+}
 /// Linear interpolation through (300,55) and (3600,480), clamped to 30..480s.
 /// Integer arithmetic is conservative; exact anchors: 245s and 3120s.
 pub fn threshold_secs(ttl: u64) -> u64 {
@@ -200,10 +199,9 @@ pub struct Policy {
     pub cache_metrics_note: Option<String>,
 }
 impl Policy {
-    /// 运行时有效保活间隔：自定义值需 >= 30s 且 < TTL，否则回退到自动阈值。
-    /// Effective keepalive interval: custom value must be >= 30s and < TTL, else auto threshold.
+    /// Seconds between two keep-alive requests: the custom value where the TTL allows it.
     pub fn effective_interval_secs(&self) -> u64 {
-        if self.interval_secs >= 30 && self.ttl_secs > 0 && self.interval_secs < self.ttl_secs {
+        if self.interval_secs >= MIN_INTERVAL_SECS && self.ttl_secs > 0 && self.interval_secs < self.ttl_secs {
             self.interval_secs
         } else {
             threshold_secs(self.ttl_secs)

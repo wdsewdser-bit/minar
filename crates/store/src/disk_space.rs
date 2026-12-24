@@ -4,7 +4,10 @@ use std::path::Path;
 
 use crate::StoreError;
 
+/// Below this much free space new tool output is refused.
 pub const DEFAULT_FAIL_CLOSED_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Below this much free space the health view warns.
+pub const DEFAULT_WARN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskSpaceBudget {
