@@ -975,6 +975,12 @@ fn parser_ignores_junk_and_eof_without_result_is_explicit() {
     assert!(done.finish_on_eof(None).is_empty());
 }
 
+/// Claude Code names the transcript folder in JavaScript, where an emoji counts as two characters.
+#[test]
+fn a_project_folder_name_counts_characters_like_node() {
+    assert_eq!(compute_claude_project_slug(Path::new("/w/项目 🚀/a")), "-w-------a");
+}
+
 #[test]
 fn transcript_path_rejects_unsafe_session_ids() {
     let tmp = TempDir::new("txpath");

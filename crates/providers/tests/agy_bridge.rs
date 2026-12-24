@@ -1524,6 +1524,46 @@ async fn shutdown_kills_live_child_processes() {
     assert!(!bridge.has_active_turn("ses-shutdown"));
 }
 
+/// A new turn waits until the tool of the previous one had its grace period. Stop has to end that wait too.
+#[tokio::test]
+async fn a_turn_that_waits_for_the_previous_one_can_be_cancelled() {
+    let tmp = TempDir::new("cancel-wait");
+    let runner = Arc::new(MockRunner::new());
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![r#"{"event":"step_update","step_update":{"conversation_id":"conv-wait","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"bash","Arguments":{"cmd":"sleep 90"}}}}}"#.to_owned()],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: true,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    let config = AgyBridgeConfig {
+        agents_dir: None,
+        auto_register_mcp: false,
+        tool_grace_period: Duration::from_secs(90),
+        ..Default::default()
+    };
+    let bridge = AgyBridge::with_runner(config, runner);
+    let workspace = tmp.path.to_string_lossy();
+    let turn = |run, cancel| {
+        bridge.run_turn("wait", run, "gemini-4-hydrogen-low", workspace.as_ref(), vec![], "hello", None, cancel)
+    };
+    let mut first = turn("run1", CancellationToken::new()).await.unwrap();
+    while !matches!(next_item(&mut first).await.unwrap(), Ok(BackendEvent::Model(ModelEvent::ToolCall { .. }))) {}
+
+    let stop = CancellationToken::new();
+    let stop_once_it_waits = async {
+        while !bridge.is_turn_cancelling("wait") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let both = async { tokio::join!(turn("run2", stop.clone()), stop_once_it_waits).0 };
+    let second = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the wait ignored the cancellation");
+    assert!(matches!(second.err(), Some(ProviderError::Cancelled)));
+    assert!(bridge.has_active_turn("wait"), "the second turn waited for the first one to end");
+}
+
 #[tokio::test]
 async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
     let tmp = TempDir::new("deadline");

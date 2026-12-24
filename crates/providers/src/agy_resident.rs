@@ -264,7 +264,7 @@ pub(super) async fn emit_resident_rate_limited(
     }
     let bucket_id = bucket_for_model(model_id);
     let snap = usage_probe.query().await.ok();
-    let reset_time = snap.as_ref().and_then(|s| s.bucket_for_model(model_id).earliest_reset_time().map(str::to_owned));
+    let reset_time = snap.as_ref().and_then(|s| s.bucket_for_model(model_id).usable_again_at().map(str::to_owned));
     let continuation_hint = if had_side_effects {
         let mut g = session_state.lock().expect("session_state");
         g.was_interrupted = true;

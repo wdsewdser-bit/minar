@@ -307,7 +307,12 @@ pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
 pub fn compute_claude_project_slug(cwd: &Path) -> String {
     let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cleaned = harness_process::path_for_node(&resolved);
-    cleaned.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    // JavaScript counts UTF-16 units: a character outside the basic plane becomes two dashes.
+    let units = cleaned.to_string_lossy();
+    units
+        .encode_utf16()
+        .map(|unit| u8::try_from(unit).ok().filter(u8::is_ascii_alphanumeric).map_or('-', char::from))
+        .collect()
 }
 
 /// 推导 Claude 会话转写 `.jsonl` 默认路径 / Resolve default Claude session transcript path.
