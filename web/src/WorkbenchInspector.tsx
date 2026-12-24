@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import { type CacheKeepaliveStatus, cacheKeepaliveText } from "./cacheKeepaliveCore.ts";
+import { KeyedFor } from "./components/KeyedFor.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import { InspectorShell } from "./InspectorShell.tsx";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
@@ -499,33 +500,33 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               </Show>
             }
           >
-            <For each={props.jobs}>
+            <KeyedFor each={props.jobs} by={(job) => job.job_id}>
               {(job) => {
-                const active = () => job.state === "running" || job.state === "queued";
+                const active = () => job().state === "running" || job().state === "queued";
                 return (
                   <div class="panel-card">
                     <div class="kv-row">
                       <span class="k" style={{ color: "var(--text)", "font-weight": 600 }}>
                         <span class={`s-dot${active() ? " run-dot dot-live" : ""}`} />
-                        <span>{job.kind}</span>
+                        <span>{job().kind}</span>
                       </span>
-                      <span class={`micro-badge${active() ? " accent" : job.state === "failed" ? " warn" : ""}`}>
-                        {job.state}
+                      <span class={`micro-badge${active() ? " accent" : job().state === "failed" ? " warn" : ""}`}>
+                        {job().state}
                       </span>
                     </div>
-                    <Show when={job.command || job.summary}>
-                      <div class="mono job-cmd">{job.command ?? job.summary}</div>
+                    <Show when={job().command || job().summary}>
+                      <div class="mono job-cmd">{job().command ?? job().summary}</div>
                     </Show>
                     <div class="kv-row">
                       <span class="mono muted" style={{ "font-size": "11px" }}>
-                        {job.job_id.slice(0, 14)}
+                        {job().job_id.slice(0, 14)}
                       </span>
                       <Show when={active() && props.canCancelJob}>
                         <button
                           type="button"
                           class="op-link danger"
-                          disabled={props.busyAction === `job:${job.job_id}`}
-                          onClick={() => props.onCancelJob(job.job_id)}
+                          disabled={props.busyAction === `job:${job().job_id}`}
+                          onClick={() => props.onCancelJob(job().job_id)}
                         >
                           停止
                         </button>
@@ -534,42 +535,44 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   </div>
                 );
               }}
-            </For>
+            </KeyedFor>
 
-            <For each={props.daemons}>
+            <KeyedFor each={props.daemons} by={(dm) => JSON.stringify([dm.workspace_id, dm.daemon_id])}>
               {(dm) => (
                 <div class="panel-card">
                   <div class="kv-row">
                     <span class="k" style={{ color: "var(--text)", "font-weight": 600 }}>
-                      <span class={`s-dot${dm.state === "running" ? " run-dot dot-live" : ""}`} />
-                      <span>daemon · {dm.daemon_id}</span>
+                      <span class={`s-dot${dm().state === "running" ? " run-dot dot-live" : ""}`} />
+                      <span>daemon · {dm().daemon_id}</span>
                     </span>
-                    <span class="micro-badge ok">
-                      {dm.state}
-                      {dm.port ? ` :${dm.port}` : ""}
+                    <span
+                      class={`micro-badge${dm().state === "running" ? " ok" : dm().state === "failed" ? " warn" : ""}`}
+                    >
+                      {dm().state}
+                      {dm().port ? ` :${dm().port}` : ""}
                     </span>
                   </div>
-                  <div class="mono job-cmd">{dm.cmd}</div>
+                  <div class="mono job-cmd">{dm().cmd}</div>
                   <Show when={props.canControlDaemon}>
                     <div class="daemon-ops">
-                      <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "logs")}>
+                      <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm(), "logs")}>
                         日志
                       </button>
-                      <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "restart")}>
+                      <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm(), "restart")}>
                         重启
                       </button>
                       <button
                         type="button"
                         class="op-link danger"
-                        onClick={() => props.onControlDaemon(dm, dm.state === "running" ? "stop" : "start")}
+                        onClick={() => props.onControlDaemon(dm(), dm().state === "running" ? "stop" : "start")}
                       >
-                        {dm.state === "running" ? "停止" : "启动"}
+                        {dm().state === "running" ? "停止" : "启动"}
                       </button>
                     </div>
                   </Show>
                 </div>
               )}
-            </For>
+            </KeyedFor>
           </Show>
 
           <Show when={props.daemonLogs}>

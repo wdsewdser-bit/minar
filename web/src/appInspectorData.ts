@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
 import { extractDiffFilesFromEvents } from "./diffFiles.ts";
+import { createPoll } from "./poll.ts";
 import { explainError } from "./providerCore.ts";
 import { type HarnessRpcClient, RpcError } from "./rpcCore.ts";
 import type { AutoMakefunSettings, DurableEvent, SessionView } from "./types.ts";
@@ -25,6 +26,8 @@ const readError = (err: unknown) =>
   err instanceof RpcError && err.isCapabilityUnsupported
     ? ""
     : explainError(err instanceof Error ? err.message : String(err));
+
+const JOBS_POLL_MS = 5000;
 
 export function createInspectorData(opts: {
   client: HarnessRpcClient;
@@ -101,47 +104,34 @@ export function createInspectorData(opts: {
     return fallbackAutomationsFromMakefun(opts.autoMakefun());
   });
 
-  const refreshJobsAndDaemons = async () => {
-    if (!opts.ready()) return;
-    const sid = opts.activeSession()?.session_id;
-    const wsId = opts.activeSession()?.workspaceId;
-    // 切走后才回来的结果不要 / An answer that arrives after switching sessions is dropped.
-    const current = () => opts.activeSession()?.session_id === sid;
-    let error = "";
-    setJobsLoading(true);
-    try {
-      const tasks: Promise<unknown>[] = [];
-      if (hasJobList()) {
-        tasks.push(
-          listJobsRpc(opts.client, { session_id: sid, include_finished: true, limit: 50 })
-            .then((res) => {
-              if (current()) setServerJobs(Array.isArray(res?.jobs) ? res.jobs : []);
-            })
-            .catch((err) => {
-              error ||= readError(err);
-            }),
-        );
-      } else {
-        setServerJobs(null);
-      }
-      if (hasDaemonList()) {
-        tasks.push(
-          listDaemonsRpc(opts.client, { session_id: sid, workspace_id: wsId })
-            .then((res) => {
-              if (current()) setDaemons(Array.isArray(res?.daemons) ? res.daemons : []);
-            })
-            .catch((err) => {
-              error ||= readError(err);
-            }),
-        );
-      } else {
-        setDaemons([]);
-      }
-      await Promise.all(tasks);
-      if (current()) setJobsError(error);
-    } finally {
+  // The session object changes with every event; only another session is a reason to ask again.
+  const sessionId = createMemo(() => opts.activeSession()?.session_id);
+  const showsTab = (tab: WorkbenchTab) => opts.ready() && opts.inspectorOpen() && opts.inspectorTab() === tab;
+  const showsJobs = createMemo(() => showsTab("jobs"));
+  const showsAutomations = createMemo(() => showsTab("auto"));
+
+  const jobsPoll = createPoll({
+    load: () => {
+      setJobsLoading(true);
+      const session_id = sessionId();
+      const workspace_id = opts.activeSession()?.workspaceId;
+      return Promise.allSettled([
+        hasJobList() ? listJobsRpc(opts.client, { session_id, include_finished: true, limit: 50 }) : null,
+        hasDaemonList() ? listDaemonsRpc(opts.client, { session_id, workspace_id }) : null,
+      ]);
+    },
+    // A list that could not be read keeps its last known rows.
+    apply: ([jobs, daemons]) => {
+      if (jobs.status === "fulfilled") setServerJobs(jobs.value && (jobs.value.jobs ?? []));
+      if (daemons.status === "fulfilled") setDaemons(daemons.value?.daemons ?? []);
+      const errors = [jobs, daemons].map((result) => (result.status === "rejected" ? readError(result.reason) : ""));
+      setJobsError(errors.find(Boolean) ?? "");
       setJobsLoading(false);
-    }
+      return JOBS_POLL_MS;
+    },
+  });
+  const refreshJobsAndDaemons = async () => {
+    if (showsJobs()) await jobsPoll.refresh();
   };
 
   const refreshAutomations = async () => {
@@ -164,28 +154,24 @@ export function createInspectorData(opts: {
 
   createEffect(
     on(
-      () => opts.activeSession()?.session_id,
-      () => {
-        setServerJobs(null);
-        setDaemons([]);
-        setDaemonLogs(null);
-        setJobsError("");
+      () => [showsJobs(), sessionId(), hasJobList(), hasDaemonList()] as const,
+      ([shown]) => {
+        if (!shown) return;
+        void jobsPoll.refresh();
+        // The badge outlives the tab: without the list it follows the events of the session again.
+        onCleanup(() => {
+          jobsPoll.stop();
+          setServerJobs(null);
+          setDaemons([]);
+          setDaemonLogs(null);
+          setJobsError("");
+          setJobsLoading(false);
+        });
       },
-      { defer: true },
     ),
   );
-
   createEffect(() => {
-    if (!opts.ready() || !opts.inspectorOpen()) return;
-    const tab = opts.inspectorTab();
-    opts.activeSession()?.session_id;
-    if (tab === "jobs") {
-      void refreshJobsAndDaemons();
-      const timer = setInterval(() => void refreshJobsAndDaemons(), 5000);
-      onCleanup(() => clearInterval(timer));
-    } else if (tab === "auto") {
-      void refreshAutomations();
-    }
+    if (showsAutomations()) void refreshAutomations();
   });
 
   const cancelJob = async (jobId: string) => {

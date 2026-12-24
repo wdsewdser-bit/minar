@@ -7,7 +7,7 @@ import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { findAll, mountServer, mountWith, textOf } from "./mountNodes.ts";
+import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
 import { cssRule, flatSource } from "./source.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
@@ -431,7 +431,8 @@ test("B14. text that a reload would lose is reported, text kept in local drafts 
   );
 });
 
-test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async () => {
+test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async (t) => {
+  stubPage(t);
   await inRoot(async () => {
     const [session, setSession] = solidReactive.createSignal({ session_id: "a" });
     const pending: Record<string, { resolve: (value: unknown) => void; reject: (err: unknown) => void }> = {};
