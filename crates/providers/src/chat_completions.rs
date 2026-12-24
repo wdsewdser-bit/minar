@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use harness_types::{
     Block, CallId, Message, ModelEvent, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities, Role,
-    ThinkingLevel, ThinkingTextAvailability, TokenUsage, WireRequest,
+    ThinkingLevel, ThinkingTextAvailability, TokenUsage, ToolImage, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -25,13 +25,14 @@ use crate::capabilities::{
 use crate::keeper_http::{
     current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
 };
+use crate::optional_part::OptionalPart;
 use crate::stream::{
     classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
     HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
-    resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
+    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket, resolve_v1_endpoint,
+    tool_images, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
@@ -122,6 +123,8 @@ pub struct ChatCompletionsProvider {
     image_resolver: Option<Arc<dyn ImageResolver>>,
     capabilities_table: CapabilityTable,
     buckets: PreparedBucketStore,
+    /// The pictures of tool results. Whether a model takes them is a guess until it was asked.
+    tool_images: OptionalPart,
 }
 
 impl ChatCompletionsProvider {
@@ -142,6 +145,7 @@ impl ChatCompletionsProvider {
             image_resolver: None,
             capabilities_table: CapabilityTable::new(ttl),
             buckets: PreparedBucketStore::default(),
+            tool_images: OptionalPart::new(tool_images::remove_chat_messages, tool_images::may_refuse_images),
         }
     }
 
@@ -193,8 +197,9 @@ impl RequestProvider for ChatCompletionsProvider {
         request: PreparedRequest,
         table: &CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
-        let payload =
+        let mut payload =
             build_chat_completions_payload_with_options(&request, &self.config, table, self.image_resolver.as_deref())?;
+        self.tool_images.leave_out_if_refused(&mut payload);
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -215,6 +220,7 @@ impl RequestProvider for ChatCompletionsProvider {
 
     fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
+        let tool_images = self.tool_images.clone();
         let retry_policy = self.config.retry_policy.clone();
         let http_timeouts = self.config.http_timeouts;
         let idle_timeout = http_timeouts.stream_idle_timeout;
@@ -238,28 +244,34 @@ impl RequestProvider for ChatCompletionsProvider {
             let key = api_key.ok_or_else(|| ProviderError::AuthRequired {
                 message: format!("{dialect_label} Chat Completions api_key is not configured"),
             })?;
-            let spec = HttpRequestSpec {
-                url,
-                headers: vec![
-                    ("content-type".to_owned(), "application/json".to_owned()),
-                    ("authorization".to_owned(), format!("Bearer {key}")),
-                ],
-                body,
-            };
-            if let Some(ctx) = current_native_stream_context() {
-                let decoder = NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 };
-                let request = KeeperModelRequest {
-                    timeouts: http_timeouts,
-                    retry_policy,
-                    retry_observer: crate::stream::current_retry_observer(),
-                    ..KeeperModelRequest::new(spec, decoder)
+            let keeper = current_native_stream_context();
+            let retry_observer = crate::stream::current_retry_observer();
+            let send = move |body: Value| -> BoxFuture<Result<ModelStream, ProviderError>> {
+                let spec = HttpRequestSpec {
+                    url: url.clone(),
+                    headers: vec![
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("authorization".to_owned(), format!("Bearer {key}")),
+                    ],
+                    body,
                 };
-                return open_keeper_model_stream(ctx, request, cancel).await;
-            }
-            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
-                ChatCompletionsStreamDecoder::new(bucket.clone())
-            })
-            .await
+                let (retry_policy, cancel, bucket) = (retry_policy.clone(), cancel.clone(), bucket.clone());
+                if let Some(ctx) = keeper.clone() {
+                    let decoder = NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 };
+                    let request = KeeperModelRequest {
+                        timeouts: http_timeouts,
+                        retry_policy,
+                        retry_observer: retry_observer.clone(),
+                        ..KeeperModelRequest::new(spec, decoder)
+                    };
+                    return Box::pin(open_keeper_model_stream(ctx, request, cancel));
+                }
+                let transport = Arc::clone(&transport);
+                Box::pin(open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
+                    ChatCompletionsStreamDecoder::new(bucket.clone())
+                }))
+            };
+            tool_images.open(body, send).await
         })
     }
 }
@@ -330,14 +342,9 @@ pub fn build_chat_completions_payload_with_options(
         payload.insert("prompt_cache_key".to_owned(), Value::String(format!("minar-{}", &digest.to_hex()[..32])));
     }
 
-    let messages = convert_chat_messages(
-        &req.system_layers,
-        &req.messages,
-        config.dialect,
-        req.thinking != ThinkingLevel::Off,
-        config.strip_historical_thinking,
-        image_resolver,
-    )?;
+    let shows_tool_images = config.dialect == ChatCompletionsDialect::OpenAi
+        && table.supports_vision(req.provider_id.as_str(), "openai", &req.model_id);
+    let messages = convert_chat_messages(req, config, shows_tool_images, image_resolver)?;
     payload.insert("messages".to_owned(), Value::Array(messages));
 
     let mut payload = Value::Object(payload);
@@ -437,178 +444,178 @@ fn apply_chat_thinking_config(
     Ok(())
 }
 
+/// The messages of a request in order. A tool message is text only, so the pictures of tool results follow in a user
+/// message. It waits for the last result of the batch, because nothing may stand between calls and their results.
+struct ChatMessages<'a> {
+    out: Vec<Value>,
+    waiting: Vec<&'a ToolImage>,
+    shows_tool_images: bool,
+    image_resolver: Option<&'a dyn ImageResolver>,
+}
+
+impl<'a> ChatMessages<'a> {
+    fn push(&mut self, message: Value) -> Result<(), ProviderError> {
+        self.show_waiting()?;
+        self.out.push(message);
+        Ok(())
+    }
+
+    fn push_tool_result(&mut self, call_id: &CallId, content: &str, images: &'a [ToolImage]) {
+        let text = if self.shows_tool_images {
+            self.waiting.extend(images);
+            tool_images::chat_result(content, images)
+        } else {
+            tool_images::fallback(content, images)
+        };
+        self.out.push(json!({ "role": "tool", "tool_call_id": call_id.as_str(), "content": text }));
+    }
+
+    fn show_waiting(&mut self) -> Result<(), ProviderError> {
+        if !self.waiting.is_empty() {
+            self.out.push(tool_images::chat_message(&std::mem::take(&mut self.waiting), self.image_resolver)?);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<Value>, ProviderError> {
+        self.show_waiting()?;
+        Ok(self.out)
+    }
+}
+
 fn convert_chat_messages(
-    system_layers: &[String],
-    messages: &[Message],
-    dialect: ChatCompletionsDialect,
-    thinking_enabled: bool,
-    strip_historical_thinking: bool,
+    req: &PreparedRequest,
+    config: &ChatCompletionsConfig,
+    shows_tool_images: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
-    let mut out = Vec::new();
-
-    let non_empty_sys: Vec<&str> = system_layers.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
-    if !non_empty_sys.is_empty() {
-        out.push(json!({
-            "role": "system",
-            "content": non_empty_sys.join("\n\n"),
-        }));
+    let mut messages = ChatMessages { out: Vec::new(), waiting: Vec::new(), shows_tool_images, image_resolver };
+    let layers: Vec<&str> = req.system_layers.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    if !layers.is_empty() {
+        messages.push(json!({ "role": "system", "content": layers.join("\n\n") }))?;
     }
 
     // A real user message ends the tool loop; user-role ToolResult blocks do not.
-    let deepseek_thinking = dialect == ChatCompletionsDialect::DeepSeek && thinking_enabled;
-    let turn_start = Message::active_user_turn_start(messages);
-    for (index, msg) in messages.iter().enumerate() {
-        let replay_reasoning = deepseek_thinking
-            && (!strip_historical_thinking
-                || (index >= turn_start && msg.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))));
+    let deepseek_thinking = config.dialect == ChatCompletionsDialect::DeepSeek && req.thinking != ThinkingLevel::Off;
+    let turn_start = Message::active_user_turn_start(&req.messages);
+    for (index, msg) in req.messages.iter().enumerate() {
         match msg.role {
             Role::System => {
-                let text: Vec<&str> = msg
-                    .blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::Text { text } => Some(text.as_str()),
-                        Block::SystemSquash { summary, .. } => Some(summary.as_str()),
-                        _ => None,
-                    })
-                    .collect();
+                let text = msg.blocks.iter().filter_map(|b| match b {
+                    Block::Text { text } => Some(text.as_str()),
+                    Block::SystemSquash { summary, .. } => Some(summary.as_str()),
+                    _ => None,
+                });
+                let text: Vec<&str> = text.collect();
                 if !text.is_empty() {
-                    out.push(json!({
-                        "role": "system",
-                        "content": text.join("\n"),
-                    }));
+                    messages.push(json!({ "role": "system", "content": text.join("\n") }))?;
                 }
             }
-            Role::User => {
-                let mut parts: Vec<Value> = Vec::new();
-                let mut tool_results: Vec<Value> = Vec::new();
-                for block in &msg.blocks {
-                    match block {
-                        Block::Text { text } => {
-                            parts.push(json!({ "type": "text", "text": text }));
-                        }
-                        Block::Image { blob, .. } => {
-                            if dialect == ChatCompletionsDialect::DeepSeek {
-                                return Err(ProviderError::CapabilityUnsupported {
-                                    capability: format!(
-                                        "vision image blob {} is not supported by DeepSeek Chat Completions",
-                                        blob.rev_short
-                                    ),
-                                });
-                            }
-                            let b64 = resolve_image_base64(image_resolver, blob)?;
-                            let data_uri = format!("data:{};base64,{b64}", blob.media_type);
-                            parts.push(json!({
-                                "type": "image_url",
-                                "image_url": { "url": data_uri },
-                            }));
-                        }
-                        Block::PrefetchedContext { slices } => {
-                            for slice in slices {
-                                parts.push(json!({
-                                    "type": "text",
-                                    "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
-                                }));
-                            }
-                        }
-                        Block::SystemSquash { summary, .. } => {
-                            parts.push(json!({ "type": "text", "text": summary }));
-                        }
-                        Block::HarnessNote { source, text } => {
-                            parts.push(json!({
-                                "type": "text",
-                                "text": harness_types::format_harness_note(source, text),
-                            }));
-                        }
-                        Block::ToolResult { call_id, content, images, .. } => {
-                            tool_results.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call_id.as_str(),
-                                "content": crate::tool_images::fallback(content,images),
-                            }));
-                        }
-                        Block::Reasoning { .. } | Block::ToolUse { .. } => {}
-                    }
-                }
-                if !parts.is_empty() {
-                    let all_text = parts.iter().all(|p| p.get("type").and_then(Value::as_str) == Some("text"));
-                    if all_text {
-                        let merged: Vec<&str> =
-                            parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
-                        out.push(json!({
-                            "role": "user",
-                            "content": merged.join("\n"),
-                        }));
-                    } else {
-                        out.push(json!({
-                            "role": "user",
-                            "content": parts,
-                        }));
-                    }
-                }
-                out.extend(tool_results);
-            }
-            Role::Tool => {
+            Role::User | Role::Tool => {
                 for block in &msg.blocks {
                     if let Block::ToolResult { call_id, content, images, .. } = block {
-                        out.push(json!({
-                            "role": "tool",
-                            "tool_call_id": call_id.as_str(),
-                            "content": crate::tool_images::fallback(content,images),
-                        }));
+                        messages.push_tool_result(call_id, content, images);
                     }
+                }
+                if let Some(content) = chat_user_content(msg, config.dialect, image_resolver)? {
+                    messages.push(json!({ "role": "user", "content": content }))?;
                 }
             }
             Role::Assistant => {
-                let mut text_parts: Vec<&str> = Vec::new();
-                let mut reasoning_parts: Vec<&str> = Vec::new();
-                let mut tool_calls: Vec<Value> = Vec::new();
-                for block in &msg.blocks {
-                    match block {
-                        Block::Text { text } => text_parts.push(text.as_str()),
-                        Block::Reasoning { text, .. } if replay_reasoning => reasoning_parts.push(text.as_str()),
-                        Block::ToolUse { call_id, name, input, .. } => {
-                            let arguments = serde_json::to_string(input).map_err(|err| ProviderError::Protocol {
-                                message: format!("failed to serialize chat tool arguments: {err}"),
-                            })?;
-                            tool_calls.push(json!({
-                                "id": call_id.as_str(),
-                                "type": "function",
-                                "function": {
-                                    "name": name,
-                                    "arguments": arguments,
-                                }
-                            }));
-                        }
-                        _ => {}
-                    }
+                let calls_tools = msg.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }));
+                let replay_reasoning =
+                    deepseek_thinking && (!config.strip_historical_thinking || (index >= turn_start && calls_tools));
+                if let Some(message) = chat_assistant_message(msg, replay_reasoning)? {
+                    messages.push(message)?;
                 }
-
-                if text_parts.is_empty() && tool_calls.is_empty() && reasoning_parts.is_empty() {
-                    continue;
-                }
-                let mut obj = Map::new();
-                obj.insert("role".to_owned(), json!("assistant"));
-                if text_parts.is_empty() && !tool_calls.is_empty() {
-                    obj.insert("content".to_owned(), Value::Null);
-                } else {
-                    obj.insert("content".to_owned(), json!(text_parts.join("")));
-                }
-                if !tool_calls.is_empty() {
-                    obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
-                }
-
-                if !reasoning_parts.is_empty() {
-                    obj.insert("reasoning_content".to_owned(), json!(reasoning_parts.join("")));
-                }
-
-                out.push(Value::Object(obj));
             }
         }
     }
+    messages.finish()
+}
 
-    Ok(out)
+/// What a message says besides its tool results: plain text, or a list of parts when there are pictures.
+fn chat_user_content(
+    msg: &Message,
+    dialect: ChatCompletionsDialect,
+    image_resolver: Option<&dyn ImageResolver>,
+) -> Result<Option<Value>, ProviderError> {
+    let mut parts: Vec<Value> = Vec::new();
+    for block in &msg.blocks {
+        match block {
+            Block::Text { text } => parts.push(json!({ "type": "text", "text": text })),
+            Block::Image { blob, .. } => {
+                if dialect == ChatCompletionsDialect::DeepSeek {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: format!(
+                            "vision image blob {} is not supported by DeepSeek Chat Completions",
+                            blob.rev_short
+                        ),
+                    });
+                }
+                parts.push(tool_images::chat_image(image_resolver, blob)?);
+            }
+            Block::PrefetchedContext { slices } => {
+                for slice in slices {
+                    parts.push(json!({
+                        "type": "text",
+                        "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
+                    }));
+                }
+            }
+            Block::SystemSquash { summary, .. } => parts.push(json!({ "type": "text", "text": summary })),
+            Block::HarnessNote { source, text } => {
+                parts.push(json!({ "type": "text", "text": harness_types::format_harness_note(source, text) }));
+            }
+            Block::Reasoning { .. } | Block::ToolUse { .. } | Block::ToolResult { .. } => {}
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let texts: Option<Vec<&str>> = parts.iter().map(|part| part["text"].as_str()).collect();
+    Ok(Some(match texts {
+        Some(texts) => json!(texts.join("\n")),
+        None => Value::Array(parts),
+    }))
+}
+
+fn chat_assistant_message(msg: &Message, replay_reasoning: bool) -> Result<Option<Value>, ProviderError> {
+    let mut text = String::new();
+    let mut has_text = false;
+    let mut reasoning = None::<String>;
+    let mut tool_calls: Vec<Value> = Vec::new();
+    for block in &msg.blocks {
+        match block {
+            Block::Text { text: part } => {
+                has_text = true;
+                text.push_str(part);
+            }
+            Block::Reasoning { text, .. } if replay_reasoning => {
+                reasoning.get_or_insert_default().push_str(text);
+            }
+            Block::ToolUse { call_id, name, input, .. } => {
+                let arguments = serde_json::to_string(input).map_err(|err| ProviderError::Protocol {
+                    message: format!("failed to serialize chat tool arguments: {err}"),
+                })?;
+                let function = json!({ "name": name, "arguments": arguments });
+                tool_calls.push(json!({ "id": call_id.as_str(), "type": "function", "function": function }));
+            }
+            _ => {}
+        }
+    }
+    if !has_text && tool_calls.is_empty() && reasoning.is_none() {
+        return Ok(None);
+    }
+    let content = if has_text || tool_calls.is_empty() { json!(text) } else { Value::Null };
+    let mut message = json!({ "role": "assistant", "content": content });
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
+    if let Some(reasoning) = reasoning {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    Ok(Some(message))
 }
 
 #[derive(Clone, Debug, Default)]

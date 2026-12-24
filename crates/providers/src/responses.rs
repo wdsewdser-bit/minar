@@ -2,7 +2,7 @@
 //!
 //! 支持特性 / Supported features:
 //! - 按模型能力校验 `ThinkingLevel`：`Off` 明确发送 `"none"`，拒绝不支持的 `Off`/`XHigh`（B3）
-//! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认只回传当前回合的（见 `reasoning_replay`），显式关闭摘除则全部原样重放（B2）
+//! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认只回传当前回合的（见 `optional_part`），显式关闭摘除则全部原样重放（B2）
 //! - Quota buckets survive normalization; optional OpenAI write counts are not inferred.
 //! - 提前 EOF 报错并丢弃未确认工具调用（S2）、真实 `input_image` 解析（O1）、配置密钥脱敏与超时（SEC1/SEC2）
 
@@ -25,15 +25,14 @@ use crate::capabilities::{
 use crate::keeper_http::{
     current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
 };
-use crate::reasoning_replay::ReasoningReplay;
+use crate::optional_part::OptionalPart;
 use crate::stream::{
     classify_inband_error, labelled_error_message, open_model_stream, ClientOptions, HttpRequestSpec,
     HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64,
-    resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore,
-    RequestProvider,
+    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket,
+    resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
@@ -121,7 +120,8 @@ pub struct ResponsesProvider {
     image_resolver: Option<Arc<dyn ImageResolver>>,
     capabilities_table: CapabilityTable,
     buckets: PreparedBucketStore,
-    reasoning_replay: ReasoningReplay,
+    /// The encrypted reasoning of the running turn. An endpoint cannot read what another account issued.
+    reasoning: OptionalPart,
 }
 
 impl ResponsesProvider {
@@ -142,7 +142,7 @@ impl ResponsesProvider {
             image_resolver: None,
             capabilities_table: CapabilityTable::new(ttl),
             buckets: PreparedBucketStore::default(),
-            reasoning_replay: ReasoningReplay::default(),
+            reasoning: OptionalPart::new(remove_reasoning, refuses_reasoning),
         }
     }
 
@@ -182,7 +182,7 @@ impl ResponsesProvider {
             self.image_resolver.as_deref(),
             stable_prefix,
         )?;
-        self.reasoning_replay.apply(&mut payload);
+        self.reasoning.leave_out_if_refused(&mut payload);
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -230,7 +230,7 @@ impl RequestProvider for ResponsesProvider {
 
     fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
-        let reasoning_replay = self.reasoning_replay.clone();
+        let reasoning = self.reasoning.clone();
         let retry_policy = self.config.retry_policy.clone();
         let http_timeouts = self.config.http_timeouts;
         let idle_timeout = http_timeouts.stream_idle_timeout;
@@ -289,7 +289,7 @@ impl RequestProvider for ResponsesProvider {
                     },
                 ))
             };
-            reasoning_replay.open(body, send).await
+            reasoning.open(body, send).await
         })
     }
 }
@@ -412,7 +412,8 @@ fn build_responses_payload_inner(
         payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
-    let mut input = convert_responses_messages(req, config.strip_historical_thinking, image_resolver)?;
+    let vision = table.supports_vision(req.provider_id.as_str(), "responses", &req.model_id);
+    let mut input = convert_responses_messages(req, config.strip_historical_thinking, vision, image_resolver)?;
     if !standing.is_empty() {
         let text = nonempty_layers(standing).collect::<Vec<_>>().join("\n\n");
         // On these models OpenAI renders top-level developer guidance after
@@ -474,9 +475,30 @@ fn reasoning_continues(msg: &Message, provider_id: &str) -> bool {
         && msg.blocks.iter().any(|block| matches!(block, Block::Text { .. } | Block::ToolUse { .. }))
 }
 
+/// Whether there was any.
+fn remove_reasoning(body: &mut Value) -> bool {
+    let Some(input) = body["input"].as_array_mut() else { return false };
+    let before = input.len();
+    input.retain(|item| item["type"] != "reasoning");
+    input.len() != before
+}
+
+/// Upstreams name the item (`rs_…`), its encrypted content, or the place in the input where an item of this type is
+/// not known.
+fn refuses_reasoning(error: &ProviderError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    let says = |part: &str| text.contains(part);
+    says("encrypted_content")
+        || says("encrypted content")
+        || says("item rs_")
+        || says("'rs_")
+        || says("input[") && says("'reasoning'")
+}
+
 fn convert_responses_messages(
     req: &PreparedRequest,
     strip_historical_thinking: bool,
+    vision: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut items = Vec::new();
@@ -493,12 +515,7 @@ fn convert_responses_messages(
                             content.push(json!({ "type": "input_text", "text": text }));
                         }
                         Block::Image { blob, .. } => {
-                            let b64 = resolve_image_base64(image_resolver, blob)?;
-                            let data_uri = format!("data:{};base64,{b64}", blob.media_type);
-                            content.push(json!({
-                                "type": "input_image",
-                                "image_url": data_uri,
-                            }));
+                            content.push(crate::tool_images::responses_image(image_resolver, blob)?);
                         }
                         Block::PrefetchedContext { slices } => {
                             for slice in slices {
@@ -528,7 +545,7 @@ fn convert_responses_messages(
                             items.push(json!({
                                 "type": "function_call_output",
                                 "call_id": call_id.as_str(),
-                                "output": crate::tool_images::responses(out,images,image_resolver)?,
+                                "output": crate::tool_images::responses(out, images, vision, image_resolver)?,
                             }));
                         }
                         Block::Reasoning { .. } | Block::ToolUse { .. } => {}
@@ -548,7 +565,7 @@ fn convert_responses_messages(
                         items.push(json!({
                             "type": "function_call_output",
                             "call_id": call_id.as_str(),
-                            "output": crate::tool_images::responses(content,images,image_resolver)?,
+                            "output": crate::tool_images::responses(content, images, vision, image_resolver)?,
                         }));
                     }
                 }
@@ -1105,5 +1122,39 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             });
         }
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn refusals_of_reasoning_items_are_recognised_by_what_they_name() {
+        let refuses = |message: &str| refuses_reasoning(&ProviderError::Protocol { message: message.into() });
+        for message in [
+            "HTTP 400: The encrypted content for item rs_1 could not be verified. Reason: Encrypted content could not be \
+             decrypted or parsed. (invalid_encrypted_content)",
+            "Item 'rs_1' of type 'reasoning' was provided without its required following item.",
+            "Item with id 'rs_1' not found. Items are not persisted when `store` is set to false.",
+            "Unknown parameter: 'input[1].encrypted_content'.",
+            "Invalid value: 'reasoning'. Supported values are: 'message' and 'function_call'. (input[1].type)",
+        ] {
+            assert!(refuses(message), "{message}");
+        }
+        for message in
+            ["HTTP 400: Unsupported value: 'max' for 'reasoning.effort'", "HTTP 400: input[2].content is too long"]
+        {
+            assert!(!refuses(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn only_the_reasoning_items_are_taken_out() {
+        let item = |kind: &str| json!({ "type": kind });
+        let mut body = json!({ "input": [item("message"), item("reasoning"), item("function_call")] });
+        assert!(remove_reasoning(&mut body));
+        assert_eq!(body, json!({ "input": [item("message"), item("function_call")] }));
+        assert!(!remove_reasoning(&mut body), "nothing is left to take out");
     }
 }

@@ -34,7 +34,7 @@
           ]
         },
         {
-          "content": "fn main() {}\n\n截图已保存：shot.png，8x4，模型不可见",
+          "content": "fn main() {}\n\n截图已保存：shot.png，8x4；图片附在这批工具结果之后，没有附上则模型不可见",
           "role": "tool",
           "tool_call_id": "call_2a"
         },
@@ -42,6 +42,21 @@
           "content": "{\"error\":\"NOT_FOUND\"}",
           "role": "tool",
           "tool_call_id": "call_2b"
+        },
+        {
+          "content": [
+            {
+              "text": "<harness_note source=\"tool_images\">\n以上工具结果的图片，依次为：shot.png\n</harness_note>",
+              "type": "text"
+            },
+            {
+              "image_url": {
+                "url": "data:image/png;base64,AQID"
+              },
+              "type": "image_url"
+            }
+          ],
+          "role": "user"
         }
       ],
       "model": "gpt-6-astra",
@@ -86,8 +101,8 @@
         }
       ]
     },
-    "body_blake3": "51dfbb160ea4c0f7bce3470ee141039b8bdc83c2f1ff002115039f56f04609dc",
-    "bytes": 1142,
+    "body_blake3": "91644377680f3abc3fd2c52abb75171ca9c77930c427024d87844f2c2631dfa2",
+    "bytes": 1426,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"
