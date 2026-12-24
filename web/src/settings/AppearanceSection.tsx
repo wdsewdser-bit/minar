@@ -156,7 +156,7 @@ export function AppearanceSection(props: {
           <div class="row">
             <div class="row-l">
               <div>后台完成桌面通知</div>
-              <div class="row-d">标签页位于后台时，回合完成、失败或需要权限审批时推送浏览器通知。</div>
+              <div class="row-d">标签页位于后台时，回合完成、失败、需要权限审批或订阅额度快用完时推送浏览器通知。</div>
               <Show when={props.notifyPerm === "denied"}>
                 <div class="row-d danger-text">浏览器已拒绝通知权限，请在网站权限设置中允许后再开启。</div>
               </Show>

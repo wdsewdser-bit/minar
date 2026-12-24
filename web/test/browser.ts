@@ -12,7 +12,7 @@ import { createServer } from "./viteServer.ts";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const FIXTURE = "browser-fixture";
 const fixturePage = (entry: string) =>
-  `<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="${entry}"></script>`;
+  `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><div id="root"></div><script type="module" src="${entry}"></script>`;
 
 async function browserPath() {
   if (process.env.HARNESS_REPLAY_BROWSER) {
@@ -208,6 +208,7 @@ export async function inBrowser(
     };
     let visit = 0;
     const load = async () => {
+      await command("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "all" });
       const navigation = await command("Page.navigate", { url: `${url}?visit=${++visit}` });
       assert.equal(navigation.errorText, undefined);
       // The first page load compiles the fixture and all its imports, which takes long when other test files run too.

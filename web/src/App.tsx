@@ -59,6 +59,8 @@ import {
   zhReason,
 } from "./prefs.ts";
 import { displayTarget, explainError, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
+import { QuotaBanners } from "./QuotaBanner.tsx";
+import { quotaWarnings } from "./quotaWarning.ts";
 import { RunReceiptDialog } from "./RunReceipt.tsx";
 import {
   bootstrapSessionSubscription,
@@ -1610,6 +1612,12 @@ export function App() {
           </span>
         </div>
       </Show>
+      <QuotaBanners
+        warnings={quotaWarnings(activeEvents())}
+        buckets={state().quotaBuckets}
+        current={usage.currentProvider()}
+        nowMs={usage.nowMs()}
+      />
       <Show when={!authSession() && !showLogin()}>
         <div class="banner info" role="status">
           <Icon name="info" size={15} />

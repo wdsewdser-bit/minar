@@ -353,10 +353,12 @@ const WINDOW_NAMES: Record<string, string> = {
   seven_day_sonnet: "7 天 · Sonnet",
   seven_day_oauth_apps: "7 天 · 第三方应用",
 };
+export function quotaWindowName(id: string): string {
+  return WINDOW_NAMES[id] ?? id;
+}
 export function quotaWindowLabel(window: QuotaWindow): string {
   const minutes = window.window_minutes;
-  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0)
-    return WINDOW_NAMES[window.id] ?? window.id;
+  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return quotaWindowName(window.id);
   if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
   if (minutes % 60 === 0) return `${minutes / 60} 小时`;
   return `${minutes} 分钟`;

@@ -355,7 +355,7 @@ export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
     },
     "claude:weekly": {
       quota_bucket_id: "claude:weekly",
-      provider_id: "claude",
+      provider_id: "claude-bridge",
       label: "Claude",
       windows: [],
     },

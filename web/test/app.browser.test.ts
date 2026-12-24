@@ -25,5 +25,47 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
       await seen("document.body.innerText.includes('Kept session')", "the session list", 3000);
       assert.equal(await evaluate("document.body.innerText.includes('尚未登录')"), false);
     });
+
+    for (const [width, height] of [
+      [1440, 900],
+      [390, 844],
+    ]) {
+      await t.test(`a quota warning is in view while a long turn runs, at ${width} px`, async () => {
+        await tab.resize(width, height);
+        await start(`
+          backend.addSession("one", "Busy session");
+          backend.emit("one", "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "Start" });
+          backend.emit("one", "run.started", { input_ids: ["i1"], backend: "claude-bridge" }, "r1");
+          for (let i = 0; i < 80; i++)
+            backend.emit("one", "message.part", { message_id: "a1", kind: "text", text: \`Line \${i}\\n\\n\` }, "r1");`);
+        await seen("document.body.innerText.includes('Line 79')", "the running turn");
+
+        const warn = (window: string, resetIn: number) =>
+          evaluate(`backend.emit("one", "provider.warning", {
+            code: "QUOTA_HIGH", provider_id: "claude-bridge", window: "${window}", used_percent: 90.1,
+            reset_at_ms: Date.now() + ${resetIn}, message: "订阅额度提醒：额度已用 90.1%，已安排收尾。",
+          }); undefined`);
+        /** Texts of the warnings a user sees now: inside the window and not covered by anything. */
+        const visible = `[...document.querySelectorAll(".banner")].filter((banner) => {
+            const { left, top, right, bottom } = banner.getBoundingClientRect();
+            const inside = left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+            return inside && banner.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
+          }).map((banner) => banner.innerText).filter((text) => text.includes("额度已用"))`;
+
+        await warn("five_hour", 3_600_000);
+        await warn("seven_day", 4000);
+        const both = await until(async () => {
+          const texts = await evaluate(visible);
+          return texts.length === 2 && texts;
+        }, "both warnings");
+        assert.match(both[0], /5 小时额度已用 90%，\d\d:\d\d 重置/);
+        assert.match(both[1], /7 天额度已用 90%/);
+        await seen(`${visible}.length === 1`, "the end of the window that was reset");
+        assert.match((await evaluate(visible))[0], /5 小时/);
+
+        await evaluate(`document.querySelector(".banner [aria-label='关闭此提示']").click()`);
+        assert.deepEqual(await evaluate(visible), [], "closed by the user");
+      });
+    }
   });
 });
