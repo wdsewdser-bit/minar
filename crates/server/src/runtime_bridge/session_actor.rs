@@ -1,6 +1,7 @@
 //! Workspace resolution and reconstruction of per-session actors.
 
 use super::*;
+use rusqlite::OptionalExtension;
 
 impl RuntimeService {
     pub(super) fn display_workspace_path(path: &Path) -> String {
@@ -176,158 +177,41 @@ impl RuntimeService {
 
     /// Only ensure_session calls this, holding the session's init lock.
     fn start_session(&self, session_id: &str) -> Result<SessionActorHandle> {
-        let row = self.store.read_with(|c| {
-            let mut q = c.prepare(
-                "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json, s.parent_session_id, s.settings_json
-                 FROM session s JOIN workspace w ON w.id = s.workspace_id
-                 WHERE s.id=?1 AND s.state<>'deleted'",
-            )?;
-            let mut r = q.query([session_id])?;
-            Ok(if let Some(row) = r.next()? {
-                Some((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?, row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?, row.get::<_, String>(6)?))
-            } else {
-                None
-            })
-        })?;
-        let (workspace_id, ws_path, tier_s, features_s, policy_s, parent_id, settings_s) =
-            row.ok_or_else(Error::not_found)?;
-        if parent_id.is_some() && self.pending_submissions.lock().expect("pending").contains_key(session_id) {
-            return Err(Error::rpc(-32006, "SESSION_BUSY"));
-        }
-        let baseline_tier = parse_tier(&tier_s)?;
-        let mut features: HarnessFeatures = serde_json::from_str(&features_s)?;
-        let child_settings = if parent_id.is_some() {
-            let settings: Value = serde_json::from_str(&settings_s)?;
-            match settings.get("api_child") {
-                Some(v) if !v.is_null() => {
-                    let settings = serde_json::from_value::<subagent::api::ChildSettings>(v.clone())?;
-                    if settings.native_claude {
-                        return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
-                    }
-                    Some(settings)
-                }
-                _ => return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION")),
-            }
-        } else {
-            None
-        };
-        if let Some(settings) = child_settings {
-            settings.restrict(&mut features);
-        }
-        let policy_val: Value = serde_json::from_str(&policy_s)?;
-        let policy_id = policy_val.get("policy_id").and_then(Value::as_str).unwrap_or("default").to_owned();
-        let workspace_root = std::fs::canonicalize(&ws_path).unwrap_or_else(|_| PathBuf::from(&ws_path));
-
-        let mut router_config = self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
-        let initial_selector = self.session_selector(session_id, baseline_tier, None)?;
-        self.keep_selected_model(&initial_selector, &mut router_config.enabled_pool);
-        let initial_run_seq = self.next_run_seq_for_session(session_id)?;
+        let stored = self.stored_session(session_id)?;
         let job_wake = Arc::new(tokio::sync::Notify::new());
         let (idle_wake_tx, idle_wake_rx) = tokio::sync::mpsc::channel(1);
         let (busy_wake_tx, busy_wake_rx) = tokio::sync::mpsc::channel(1);
-        let mut cfg = SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
-            .with_initial_run_seq(initial_run_seq)
-            .with_clock(Arc::clone(&self.registry.clock))
-            .with_store(Arc::new(self.store.clone()))
-            .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
-            .with_context_config(ContextAssemblyConfig::default())
+        let cfg = self
+            .actor_config(session_id, &stored)?
             .with_job_wake(Arc::clone(&job_wake))
             .with_idle_wake_tx(idle_wake_tx)
-            .with_busy_wake_tx(busy_wake_tx)
-            .with_reconstructed_context(
-                reconstruct_session_context_from_events(&self.store, &SessionId::new(session_id))
-                    .map_err(runtime_rpc_error)?,
-            );
-        cfg.auto_retry_safety_block = true;
-        if let Some(settings) = child_settings {
-            let (provider, model) = initial_selector
-                .explicit_model
-                .as_deref()
-                .and_then(|m| m.split_once('/'))
-                .ok_or_else(Error::invalid)?;
-            let window = self.registry.resolve_context_window(provider, model).tokens;
-            cfg = cfg.with_context_config(settings.context(window)).with_in_turn_rollovers(
-                settings.max_rollovers,
-                None,
-                settings.schema(&features),
-            );
-        }
-        cfg.initial_baseline = Some(initial_selector);
+            .with_busy_wake_tx(busy_wake_tx);
+        let provider = initial_provider(&cfg)?;
 
-        let features_arc = Arc::new(Mutex::new(features));
-        let policy_arc = Arc::new(Mutex::new(policy_id));
-        let mut tool_runner_impl = SessionToolRunner::new(
-            session_id.to_owned(),
-            workspace_id.clone(),
-            workspace_root.clone(),
-            self.store.clone(),
-            Arc::clone(&features_arc),
-            Arc::clone(&policy_arc),
-            self.dispatcher.clone(),
-            Arc::clone(&self.permissions),
-        );
-        self.registry.configure_keeper_tool_runner(&mut tool_runner_impl);
-        self.registry.configure_keeper_bash(&tool_runner_impl);
-        tool_runner_impl.jobs.attach_hot_drain(harness_tools::HotDrainSignal {
-            flag: Arc::clone(&self.hot_drain),
-            started: Arc::clone(&self.hot_drain_started),
-        });
-        tool_runner_impl.window_server = Arc::downgrade(&self.registry.agy_mcp());
-        tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
-        automation::configure_runner(&mut tool_runner_impl, &settings_s)?;
-        tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
-        if let Some(settings) = child_settings {
-            settings.apply_runner(&mut tool_runner_impl, parent_id.expect("child parent"));
-            tool_runner_impl.api_child = Some(Arc::new(subagent::api::Execution::default()));
-        } else {
-            tool_runner_impl.attach_mcp_host(Arc::clone(&self.registry.mcp_host));
-        }
-        let prefetch_observations = crate::prefetch_outcome::TurnObservations::default();
-        tool_runner_impl.attach_observations(prefetch_observations.clone());
-        let tool_runner = Arc::new(tool_runner_impl);
+        let features = Arc::new(Mutex::new(stored.features.clone()));
+        let policy_id = Arc::new(Mutex::new(stored.policy_id.clone()));
+        let observations = crate::prefetch_outcome::TurnObservations::default();
+        let mut runner = self.session_runner(session_id, &stored, &features, &policy_id)?;
+        runner.set_job_wake_notify(Arc::clone(&job_wake));
+        runner.attach_observations(observations.clone());
+        let runner = Arc::new(runner);
+        self.offer_tools(session_id, &stored, &runner);
 
-        let tool_runner_dyn: Arc<dyn ToolRunner> = Arc::clone(&tool_runner) as Arc<dyn ToolRunner>;
-        let session_tool_runner = Arc::clone(&tool_runner);
-        self.registry.agy_mcp().register_session(session_id, workspace_root.clone(), Arc::clone(&tool_runner_dyn));
-
-        {
-            let mcp = self.registry.agy_mcp();
-            let features = features_arc.lock().expect("features");
-            mcp.set_browser_enabled(session_id, features.enable_browser);
-            mcp.set_subagents_enabled(session_id, features.enable_subagents);
-            mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
-            mcp.set_keeper_bash_enabled(session_id, session_tool_runner.keeper_bash_enabled.load(Ordering::Acquire));
-        }
-        // Capabilities are queried before the first request after a restart. Use
-        // the same persisted selection as the actor, not the tier's primary.
-        let mut initial_route = TierRouter::new(cfg.router_config.clone()).map_err(|_| Error::internal())?;
-        if let Some(selector) = cfg.initial_baseline.clone() {
-            initial_route
-                .update_baseline(selector)
-                .map_err(|_| Error::rpc(-32019, "指定模型不可用，请重新选择模型"))?;
-        }
-        let selected = initial_route.baseline().provider_id.to_string();
         let backend = Arc::new(SessionBackend {
             registry: Arc::clone(&self.registry),
             session_id: session_id.to_owned(),
-            provider: Mutex::new(selected),
-            api_child: session_tool_runner.api_child.clone(),
-            observations: prefetch_observations.clone(),
+            provider: Mutex::new(provider),
+            api_child: runner.api_child.clone(),
+            observations: observations.clone(),
         });
-        let handle = SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
+        let handle = SessionActorHandle::spawn(cfg, backend, Arc::clone(&runner)).map_err(|_| Error::internal())?;
         self.registry.agy_mcp().attach_actor(session_id, &handle);
-        if child_settings.is_some() {
-            self.registry.agy_mcp().set_disable_subagent(session_id, true);
-            self.registry.agy_mcp().set_is_subagent(session_id, true);
-        }
         let job_notifications = job_notifications::NotificationWorker::spawn(
             self,
             session_id.to_owned(),
             handle.clone(),
-            session_tool_runner.jobs.clone(),
-            Arc::clone(&features_arc),
+            runner.jobs.clone(),
+            Arc::clone(&features),
             idle_wake_rx,
             busy_wake_rx,
         );
@@ -335,13 +219,13 @@ impl RuntimeService {
             session_id.to_owned(),
             ActiveSessionState {
                 handle: handle.clone(),
-                workspace_id,
-                workspace_root,
-                features: features_arc,
-                policy_id: policy_arc,
-                tool_runner: tool_runner_dyn,
-                session_tool_runner,
-                observations: prefetch_observations,
+                workspace_id: stored.workspace_id,
+                workspace_root: stored.workspace_root,
+                features,
+                policy_id,
+                tool_runner: Arc::clone(&runner) as Arc<dyn ToolRunner>,
+                session_tool_runner: runner,
+                observations,
                 _job_notifications: job_notifications,
             },
         );
@@ -351,6 +235,164 @@ impl RuntimeService {
         }
         Ok(handle)
     }
+
+    fn stored_session(&self, session_id: &str) -> Result<StoredSession> {
+        let row = self.store.read_with(|c| {
+            c.query_row(
+                "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json, s.parent_session_id, s.settings_json
+                 FROM session s JOIN workspace w ON w.id = s.workspace_id
+                 WHERE s.id=?1 AND s.state<>'deleted'",
+                [session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })?;
+        let (workspace_id, path, tier, features, policy, parent, settings_json) = row.ok_or_else(Error::not_found)?;
+        if parent.is_some() && self.pending_submissions.lock().expect("pending").contains_key(session_id) {
+            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
+        let baseline_tier = parse_tier(&tier)?;
+        let mut features: HarnessFeatures = serde_json::from_str(&features)?;
+        let child = parent.map(|parent| Ok::<_, Error>((parent, api_child_settings(&settings_json)?))).transpose()?;
+        if let Some((_, settings)) = &child {
+            settings.restrict(&mut features);
+        }
+        let policy: Value = serde_json::from_str(&policy)?;
+        Ok(StoredSession {
+            workspace_id,
+            workspace_root: std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path)),
+            baseline_tier,
+            features,
+            policy_id: policy["policy_id"].as_str().unwrap_or("default").to_owned(),
+            settings_json,
+            child,
+        })
+    }
+
+    fn actor_config(&self, session_id: &str, stored: &StoredSession) -> Result<SessionActorConfig> {
+        let mut router_config = self.load_tier_config(session_id, stored.baseline_tier, Some(&stored.workspace_id))?;
+        let selector = self.session_selector(session_id, stored.baseline_tier, None)?;
+        self.keep_selected_model(&selector, &mut router_config.enabled_pool);
+        let id = SessionId::new(session_id);
+        let mut cfg = SessionActorConfig::new(id.clone(), stored.features.clone(), router_config)
+            .with_initial_run_seq(self.next_run_seq_for_session(session_id)?)
+            .with_clock(Arc::clone(&self.registry.clock))
+            .with_store(Arc::new(self.store.clone()))
+            .with_workspace(WorkspaceId::new(&stored.workspace_id), stored.workspace_root.clone())
+            .with_context_config(ContextAssemblyConfig::default())
+            .with_reconstructed_context(
+                reconstruct_session_context_from_events(&self.store, &id).map_err(runtime_rpc_error)?,
+            );
+        cfg.auto_retry_safety_block = true;
+        if let Some((_, settings)) = &stored.child {
+            let explicit = selector.explicit_model.as_deref().and_then(|model| model.split_once('/'));
+            let (provider, model) = explicit.ok_or_else(Error::invalid)?;
+            let window = self.registry.resolve_context_window(provider, model).tokens;
+            cfg = cfg.with_context_config(settings.context(window)).with_in_turn_rollovers(
+                settings.max_rollovers,
+                None,
+                settings.schema(&stored.features),
+            );
+        }
+        cfg.initial_baseline = Some(selector);
+        Ok(cfg)
+    }
+
+    fn session_runner(
+        &self,
+        session_id: &str,
+        stored: &StoredSession,
+        features: &Arc<Mutex<HarnessFeatures>>,
+        policy_id: &Arc<Mutex<String>>,
+    ) -> Result<SessionToolRunner> {
+        let mut runner = SessionToolRunner::new(
+            session_id.to_owned(),
+            stored.workspace_id.clone(),
+            stored.workspace_root.clone(),
+            self.store.clone(),
+            Arc::clone(features),
+            Arc::clone(policy_id),
+            self.dispatcher.clone(),
+            Arc::clone(&self.permissions),
+        );
+        self.registry.configure_keeper_tool_runner(&mut runner);
+        self.registry.configure_keeper_bash(&runner);
+        runner.jobs.attach_hot_drain(harness_tools::HotDrainSignal {
+            flag: Arc::clone(&self.hot_drain),
+            started: Arc::clone(&self.hot_drain_started),
+        });
+        runner.window_server = Arc::downgrade(&self.registry.agy_mcp());
+        runner.subagent_registry = Some(Arc::downgrade(&self.registry));
+        automation::configure_runner(&mut runner, &stored.settings_json)?;
+        if let Some((parent, settings)) = &stored.child {
+            settings.apply_runner(&mut runner, parent.clone());
+            runner.api_child = Some(Arc::new(subagent::api::Execution::default()));
+        } else {
+            runner.attach_mcp_host(Arc::clone(&self.registry.mcp_host));
+        }
+        Ok(runner)
+    }
+
+    /// Give the session its place on the MCP server, where the command line agents call its tools.
+    fn offer_tools(&self, session_id: &str, stored: &StoredSession, runner: &Arc<SessionToolRunner>) {
+        let mcp = self.registry.agy_mcp();
+        let features = &stored.features;
+        mcp.register_session(session_id, stored.workspace_root.clone(), Arc::clone(runner) as Arc<dyn ToolRunner>);
+        mcp.set_browser_enabled(session_id, features.enable_browser);
+        mcp.set_subagents_enabled(session_id, features.enable_subagents);
+        mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
+        mcp.set_keeper_bash_enabled(session_id, runner.keeper_bash_enabled.load(Ordering::Acquire));
+        if stored.child.is_some() {
+            mcp.set_disable_subagent(session_id, true);
+            mcp.set_is_subagent(session_id, true);
+        }
+    }
+}
+
+/// What the actor of a session is built from, as it is stored.
+struct StoredSession {
+    workspace_id: String,
+    workspace_root: PathBuf,
+    baseline_tier: Tier,
+    /// Already restricted for a child.
+    features: HarnessFeatures,
+    policy_id: String,
+    settings_json: String,
+    /// The parent session and the limits of a child.
+    child: Option<(String, subagent::api::ChildSettings)>,
+}
+
+/// A child opened as a session of its own. Only one that runs through an actor here can be.
+fn api_child_settings(settings_json: &str) -> Result<subagent::api::ChildSettings> {
+    let settings: Value = serde_json::from_str(settings_json)?;
+    let private = || Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION");
+    let child = settings.get("api_child").filter(|child| !child.is_null()).ok_or_else(private)?;
+    let child: subagent::api::ChildSettings = serde_json::from_value(child.clone())?;
+    if child.native_claude {
+        return Err(private());
+    }
+    Ok(child)
+}
+
+/// The provider an actor starts with. Capabilities are queried before the first request after a restart, so this
+/// goes by the same stored selection as the actor, not by the tier's primary.
+fn initial_provider(cfg: &SessionActorConfig) -> Result<String> {
+    let mut route = TierRouter::new(cfg.router_config.clone()).map_err(|_| Error::internal())?;
+    if let Some(selector) = cfg.initial_baseline.clone() {
+        route.update_baseline(selector).map_err(|_| Error::rpc(-32019, "指定模型不可用，请重新选择模型"))?;
+    }
+    Ok(route.baseline().provider_id.to_string())
 }
 
 #[cfg(test)]
