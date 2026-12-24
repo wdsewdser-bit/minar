@@ -471,6 +471,27 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_powershell_command_ends_with_the_exit_code_of_its_last_program() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(StoreConfig::new(tmp.path().join("store"))).unwrap();
+    let mut gw = ToolGateway::new(tmp.path(), store, HarnessFeatures::default());
+    let mut run = |cmd: &str| gw.bash(cmd, BashOptions { shell: BashShell::PowerShell, ..Default::default() }).unwrap();
+    for (cmd, code) in [
+        ("cmd /c exit 7", 7),
+        ("cmd /c exit 7 # a comment", 7),
+        ("cmd /c exit 7; 'fine again'", 0),
+        ("Get-Item nothing-here", 1),
+        ("exit 5", 5),
+    ] {
+        assert_eq!(run(cmd).exit_code, Some(code), "{cmd}");
+    }
+    let strict = run("Set-StrictMode -Version Latest; Get-Item nothing-here");
+    assert_eq!(strict.exit_code, Some(1));
+    assert!(!strict.stderr.contains("LASTEXITCODE"), "{}", strict.stderr);
+}
+
 #[test]
 #[cfg(windows)]
 fn chinese_output_is_utf8_in_cmd_powershell_and_python_pipes() {
