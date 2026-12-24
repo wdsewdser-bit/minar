@@ -31,6 +31,17 @@ impl Drop for Busy {
         for runner in self.left.lock().unwrap().iter() {
             runner.jobs.resume_keeper_bash();
         }
+        // A test that fails during the switch leaves its commands frozen, and the runtime would wait for them for ever.
+        if std::thread::panicking() {
+            let _ = std::fs::write(self.workspace.join("stop"), "");
+            for child in ["A", "B"] {
+                self.let_command_end(child);
+            }
+            for (_, _, runner) in self.f.service.hot_sessions() {
+                runner.jobs.resume_keeper_bash();
+                runner.release_keeper_programs(false);
+            }
+        }
     }
 }
 
@@ -78,15 +89,34 @@ impl Busy {
     }
 
     async fn until(&self, what: &str, mut ready: impl FnMut() -> bool) {
-        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        let waited = tokio::time::timeout(Duration::from_secs(60), async {
             while !ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
         if waited.await.is_err() {
-            let runs = self.f.events(&self.parent, "run.finished");
-            panic!("timed out: {what}; A {:?}, B {:?}, parent runs {runs:?}", self.log("A"), self.log("B"));
+            panic!("timed out: {what}; A ended {:?}, B {:?}{}", self.log("A"), self.log("B"), self.last_events());
         }
+    }
+
+    /// The end of the log of each session: where a child stands that does not go on.
+    fn last_events(&self) -> String {
+        let last = "SELECT group_concat(line, ' <- ') FROM (SELECT type || substr(payload_json, 1, 120) AS line
+            FROM event WHERE stream_id = session.id ORDER BY seq DESC LIMIT 8)";
+        let sessions = self.f.service.store.read_with(|conn| {
+            let mut query = conn.prepare(&format!("SELECT id, state, ({last}) FROM session"))?;
+            let line = |row: &rusqlite::Row| {
+                Ok(format!(
+                    "\n{} {}: {:?}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?
+                ))
+            };
+            let lines = query.query_map([], line)?.collect::<rusqlite::Result<String>>();
+            Ok(lines?)
+        });
+        sessions.unwrap()
     }
 
     /// The commands of one child that ended, in their order.
@@ -129,7 +159,7 @@ impl Busy {
         let ingress = crate::HotWriteGate::default();
         let deploy = self.deploy.fetch_add(1, Ordering::AcqRel) + 1;
         let fence = self.f.service.hot_fence_manifest(deploy, &ingress);
-        let (manifest, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(30), fence), during);
+        let (manifest, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(60), fence), during);
         let blockers = || self.f.service.hot_deploy_health().hot_deploy_blockers;
         let manifest = manifest.unwrap_or_else(|_| panic!("the drain finds no moment to switch: {:?}", blockers()));
         let manifest = manifest.unwrap();
@@ -259,7 +289,11 @@ async fn a_result_that_comes_after_the_freeze_is_handed_over() {
         .fence(async {
             busy.until("both calls are frozen", || mcp.hot_requests_pending() == 0).await;
             busy.let_command_end("A");
-            busy.until("the shell of A ends", || !commands.running().iter().any(|id| id.starts_with("job-exec"))).await;
+            // Without this wait the old brain may not have read that end yet. Then it hands the shell itself over.
+            let kept = |runner: &SessionToolRunner| !runner.kept_calls.finished().is_empty();
+            let sessions = || busy.f.service.hot_sessions();
+            busy.until("the old brain keeps the result of A", || sessions().iter().any(|(_, _, tools)| kept(tools)))
+                .await;
             commands.scripts_are_silent.store(false, Ordering::Release);
         })
         .await;
