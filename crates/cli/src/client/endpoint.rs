@@ -1,6 +1,6 @@
 //! Calls that survive a lost connection.
 
-use super::{rpc::Rpc, string, Error, ErrorKind, Result};
+use super::{ctrl_c::CtrlC, rpc::Rpc, string, Error, ErrorKind, Result};
 use harness_server::replay::Cursor;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -11,11 +11,12 @@ pub(super) struct RunEndpoint<'a> {
 }
 
 async fn retry_transport<T>(mut attempt: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+    let mut ctrl_c = CtrlC::listen()?;
     let mut delay = Duration::from_millis(250);
     let mut retries = 5;
     loop {
         let result = tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Err(Error::interrupted()),
+            () = ctrl_c.pressed() => return Err(Error::interrupted()),
             result = async {
                 tokio::time::sleep(delay).await;
                 attempt().await

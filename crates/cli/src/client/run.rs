@@ -3,6 +3,7 @@
 use super::{
     approval::{approval_command, approval_prompt},
     clean,
+    ctrl_c::CtrlC,
     endpoint::RunEndpoint,
     input::Input,
     live_blocks::LiveBlocks,
@@ -74,6 +75,7 @@ pub(super) async fn turn(
     no_stream: bool,
     endpoint: RunEndpoint<'_>,
 ) -> Result<i32> {
+    let mut ctrl_c = CtrlC::listen()?;
     let (mut cursor, mut live_blocks) = rpc.subscribe(sid).await?;
     let mut written_live_revs = HashMap::new();
     let mut timeline = VecDeque::new();
@@ -85,7 +87,7 @@ pub(super) async fn turn(
     loop {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
+            () = ctrl_c.pressed() => {
                 if output.stopped { return Err(Error::interrupted()); }
                 output.stopped = true;
                 approvals.clear();

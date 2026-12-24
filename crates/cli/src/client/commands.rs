@@ -1,8 +1,8 @@
 //! The commands that ask the server once and print the answer.
 
 use super::{
-    auth, chat::chat, endpoint::RunEndpoint, input::Input, one_line, options::Options, rpc::Rpc, run::turn,
-    session::execute_session, settings, string, Error, Result,
+    auth, chat::chat, ctrl_c::CtrlC, endpoint::RunEndpoint, input::Input, one_line, options::Options, rpc::Rpc,
+    run::turn, session::execute_session, settings, string, Error, Result,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -11,6 +11,56 @@ use std::time::Duration;
 const MOST_SESSIONS: usize = 500;
 
 pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
+    if !matches!(options.command.as_str(), "run" | "chat") {
+        let mut ctrl_c = CtrlC::listen()?;
+        return tokio::select! {
+            result = answer(options, rpc) => result,
+            () = ctrl_c.pressed() => Err(Error::interrupted()),
+        };
+    }
+    let session = if let Some(id) = options.session {
+        id
+    } else {
+        let latest = if options.command == "chat" && !options.new {
+            rpc.call("session.list", json!({"limit":1,"archived":false})).await?["items"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v["session_id"].as_str())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(id) = latest {
+            id
+        } else {
+            let cwd = options.cwd.unwrap_or(std::env::current_dir()?);
+            let cwd = std::fs::canonicalize(cwd)?;
+            let created = rpc.mutate("session.create", json!({"workspace_path":cwd,"title":"CLI"})).await?;
+            created["session_id"]
+                .as_str()
+                .ok_or_else(|| Error::client("session.create returned no session_id"))?
+                .to_owned()
+        }
+    };
+    eprintln!("Session: {}", one_line(&session));
+    if options.command == "run" {
+        let endpoint = RunEndpoint { url: &options.url, token };
+        return Box::pin(turn(
+            rpc,
+            input,
+            &session,
+            options.prompt.unwrap(),
+            options.json,
+            options.no_stream,
+            endpoint,
+        ))
+        .await;
+    }
+    Box::pin(chat(rpc, input, &session)).await
+}
+
+/// The commands that ask once and print.
+async fn answer(options: Options, rpc: &mut Rpc) -> Result<i32> {
     if options.command == "cache-keepalive" {
         let value = if let Some(raw) = options.prompt {
             let config: Value = serde_json::from_str(&raw)
@@ -57,7 +107,9 @@ pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input:
                 }
             }
         };
-        return tokio::select! {r=tokio::time::timeout(Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
+        return tokio::time::timeout(Duration::from_secs(920), wait)
+            .await
+            .map_err(|_| Error::client("ChatGPT login timed out"))?;
     }
     if options.command == "settings" {
         let section = options
@@ -79,65 +131,24 @@ pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input:
     if options.command == "session" {
         return execute_session(options, rpc).await;
     }
-    if options.command == "sessions" {
-        let list = rpc.call("session.list", json!({"limit":MOST_SESSIONS})).await?;
-        println!("SESSION	STATE	ARCHIVED	LAST ACTIVE	TITLE	WORKSPACE");
-        // The server sorts by last_active_at_ms and event gseq (not creation time).
-        for item in list["items"].as_array().into_iter().flatten() {
-            let last_active =
-                item["last_active_at_ms"].as_i64().map(settings::format_timestamp_ms).unwrap_or_else(|| "-".into());
-            println!(
-                "{}	{}	{}	{}	{}	{}",
-                one_line(&string(item, "session_id")),
-                one_line(&string(item, "state")),
-                item["archived"],
-                last_active,
-                one_line(&string(item, "title")),
-                one_line(&string(item, "workspace_path"))
-            );
-        }
-        if list["items"].as_array().is_some_and(|items| items.len() >= MOST_SESSIONS) {
-            eprintln!("Only the {MOST_SESSIONS} sessions used last are listed. The web page finds older ones.");
-        }
-        return Ok(0);
+    let list = rpc.call("session.list", json!({"limit":MOST_SESSIONS})).await?;
+    println!("SESSION	STATE	ARCHIVED	LAST ACTIVE	TITLE	WORKSPACE");
+    // The server sorts by last_active_at_ms and event gseq (not creation time).
+    for item in list["items"].as_array().into_iter().flatten() {
+        let last_active =
+            item["last_active_at_ms"].as_i64().map(settings::format_timestamp_ms).unwrap_or_else(|| "-".into());
+        println!(
+            "{}	{}	{}	{}	{}	{}",
+            one_line(&string(item, "session_id")),
+            one_line(&string(item, "state")),
+            item["archived"],
+            last_active,
+            one_line(&string(item, "title")),
+            one_line(&string(item, "workspace_path"))
+        );
     }
-    let session = if let Some(id) = options.session {
-        id
-    } else {
-        let latest = if options.command == "chat" && !options.new {
-            rpc.call("session.list", json!({"limit":1,"archived":false})).await?["items"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|v| v["session_id"].as_str())
-                .map(str::to_owned)
-        } else {
-            None
-        };
-        if let Some(id) = latest {
-            id
-        } else {
-            let cwd = options.cwd.unwrap_or(std::env::current_dir()?);
-            let cwd = std::fs::canonicalize(cwd)?;
-            let created = rpc.mutate("session.create", json!({"workspace_path":cwd,"title":"CLI"})).await?;
-            created["session_id"]
-                .as_str()
-                .ok_or_else(|| Error::client("session.create returned no session_id"))?
-                .to_owned()
-        }
-    };
-    eprintln!("Session: {}", one_line(&session));
-    if options.command == "run" {
-        let endpoint = RunEndpoint { url: &options.url, token };
-        return Box::pin(turn(
-            rpc,
-            input,
-            &session,
-            options.prompt.unwrap(),
-            options.json,
-            options.no_stream,
-            endpoint,
-        ))
-        .await;
+    if list["items"].as_array().is_some_and(|items| items.len() >= MOST_SESSIONS) {
+        eprintln!("Only the {MOST_SESSIONS} sessions used last are listed. The web page finds older ones.");
     }
-    Box::pin(chat(rpc, input, &session)).await
+    Ok(0)
 }

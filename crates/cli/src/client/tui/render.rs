@@ -213,7 +213,7 @@ pub fn draw(frame: &mut Frame, state: &State) {
             "  Ctrl+N        Create new session",
             "  PageUp/Down   Scroll conversation",
             "  Enter         Send / queue message",
-            "  Shift+Enter   Insert newline",
+            "  Shift+Enter   Insert newline (also Alt+Enter, Ctrl+J)",
             "  F2            Toggle thinking display",
             "Model & Session:",
             "  F3            Choose model",
