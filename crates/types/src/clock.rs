@@ -35,13 +35,18 @@ pub trait Clock: Send + Sync + 'static {
     fn unregister_waker(&self, _id: u64) {}
 }
 
-/// 系统实时时钟 / Wall-clock and monotonic implementation backed by std::time.
+/// Milliseconds since the Unix epoch by the system clock. Code whose tests need a controlled time takes a [`Clock`].
+pub fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as i64).unwrap_or(0)
+}
+
+/// Wall-clock and monotonic implementation backed by std::time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+        now_ms()
     }
 
     fn monotonic_ms(&self) -> u64 {

@@ -3,8 +3,10 @@
 pub mod attachments;
 pub mod blobs;
 mod event_contract;
+pub mod event_log;
 pub mod job_notifications;
 pub mod message_cleanup;
+pub mod meta;
 pub mod metering;
 pub mod migrate;
 pub mod part_compaction;

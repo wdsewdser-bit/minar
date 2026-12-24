@@ -17,9 +17,9 @@ pub mod rpc;
 pub mod tiers;
 
 pub use backend::{
-    decode_tool_arguments, invalid_tool_arguments, BackendAck, BackendCommand, BackendEvent, ControlLevel, ModelEvent,
-    OpenSession, OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
-    ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
+    decode_tool_arguments, invalid_tool_arguments, is_agy_kind, is_claude_kind, BackendAck, BackendCommand,
+    BackendEvent, ControlLevel, ModelEvent, OpenSession, OpenedBackend, PreparedRequest, ProviderError,
+    RequestCapabilities, SquashStrategy, ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};

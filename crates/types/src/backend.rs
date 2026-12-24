@@ -16,7 +16,17 @@ use crate::events::{Message, NativeItem};
 use crate::ids::{CallId, CheckpointId, ProviderId, QuotaBucketId, RunId, SessionId, StepId};
 use crate::tiers::{ThinkingLevel, Tier};
 
-/// 闪回折叠执行策略 / Rewind-Squash execution strategy per backend track.
+/// Whether a provider kind runs through the Claude bridge. Old config files say "claude".
+pub fn is_claude_kind(kind: &str) -> bool {
+    matches!(kind, "claude" | "claude-bridge")
+}
+
+/// Whether a provider kind runs through the agy command line tool. Old config files say "agy-bridge".
+pub fn is_agy_kind(kind: &str) -> bool {
+    matches!(kind, "agy" | "agy-bridge")
+}
+
+/// Rewind-Squash execution strategy per backend track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SquashStrategy {
