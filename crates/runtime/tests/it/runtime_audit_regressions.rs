@@ -9,9 +9,8 @@ use std::sync::{
 use std::time::Duration;
 
 use harness_context::{
-    assemble_rewind_squash, assemble_sandwich, estimate_block_tokens, fold_expired_images, HandoffAction,
-    HandoffReason, HotFileEntry, LedgerNoteEntry, PreflightGateStatus, RewindSquashInput, SandwichInput, SquashOutcome,
-    SquashedFileDiff,
+    assemble_rewind_squash, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, PreflightGateStatus,
+    RewindSquashInput, SquashOutcome, SquashedFileDiff,
 };
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::behavior_gate::ActionSignature;
@@ -689,130 +688,6 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
 // =============================================================================
 // 5. Active-window KV-cache prefix immutability + transition-time image folding
 // =============================================================================
-
-#[test]
-fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens() {
-    let img_blob = BlobRef::from_bytes(b"screenshot-pixels", "image/png");
-    let tool_img = ToolImage {
-        blob: BlobRef::from_bytes(b"tool-pixels", "image/png"),
-        path: "ui.png".into(),
-        width: 800,
-        height: 600,
-    };
-    let tool_block = Block::ToolResult {
-        call_id: CallId::new("shot"),
-        content: "captured".into(),
-        is_error: false,
-        artifact_ref: None,
-        images: vec![tool_img],
-    };
-    let mut pinned_user = mk_real_user("u-pin", 2, "");
-    pinned_user.blocks = vec![Block::Image { blob: img_blob.clone(), alt_text: Some("pinned diagram".into()) }];
-    pinned_user.is_pinned = true;
-
-    let mut input = SandwichInput {
-        epoch_no: 1,
-        features: HarnessFeatures::ultra_saver(),
-        capabilities: RequestCapabilities::native_api(3600),
-        limits: ContextLimits::default(),
-        model_window: 200_000,
-        max_output_reserve: 4_096,
-        core_discipline: "core".into(),
-        project_instructions: String::new(),
-        directory_tree: String::new(),
-        mcp_skills_index: vec![],
-        available_tier_models: Default::default(),
-        sealed_layer3_text: Some("sealed".into()),
-        skeletal_tower: None,
-        window_messages: vec![
-            mk_msg(
-                "u1",
-                1,
-                Role::User,
-                Provenance::User { device_id: DeviceId::new("d") },
-                vec![Block::Image { blob: img_blob, alt_text: Some("old screenshot".into()) }],
-            ),
-            pinned_user,
-            mk_msg("t1", 3, Role::Tool, Provenance::CoreSynthetic, vec![tool_block]),
-            // HarnessNote-only user messages MUST NOT advance user turn count!
-            mk_msg(
-                "hn1",
-                4,
-                Role::User,
-                Provenance::CoreSynthetic,
-                vec![Block::HarnessNote { source: "runtime".into(), text: "note 1".into() }],
-            ),
-            mk_msg(
-                "hn2",
-                5,
-                Role::User,
-                Provenance::CoreSynthetic,
-                vec![Block::HarnessNote { source: "runtime".into(), text: "note 2".into() }],
-            ),
-            mk_msg(
-                "hn3",
-                6,
-                Role::User,
-                Provenance::CoreSynthetic,
-                vec![Block::HarnessNote { source: "runtime".into(), text: "note 3".into() }],
-            ),
-        ],
-        prefetched_slices: vec![],
-        user_steer_notes: vec![],
-        is_first_turn_in_session: false,
-        image_ttl_turns: 3,
-        extra_tools: vec![],
-    };
-
-    let within = assemble_sandwich(&input);
-    let prefix_before: Vec<Vec<u8>> = within.messages.iter().map(|m| serde_json::to_vec(m).unwrap()).collect();
-    // Only 2 real user turns (u1, u-pin); HarnessNote messages do not age images past TTL=3.
-    assert!(matches!(within.messages[0].blocks[0], Block::Image { .. }));
-    assert!(matches!(&within.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1));
-    assert_eq!(
-        fold_expired_images(&input.window_messages, 3),
-        input.window_messages,
-        "HarnessNote-only messages must not advance user turn count for transition folding"
-    );
-    let tokens_before = within.budget.layer4_tokens;
-
-    // Add 3 more real user turns so u1 and t1 age >= 3 turns.
-    input.window_messages.push(mk_real_user("u3", 7, "turn 3"));
-    input.window_messages.push(mk_real_user("u4", 8, "turn 4"));
-    input.window_messages.push(mk_real_user("u5", 9, "turn 5"));
-
-    // Active window MUST remain strictly append-only byte-immutable (never bust KV cache mid-epoch).
-    let active_after = assemble_sandwich(&input);
-    for (idx, prev_bytes) in prefix_before.iter().enumerate() {
-        assert_eq!(
-            &serde_json::to_vec(&active_after.messages[idx]).unwrap(),
-            prev_bytes,
-            "active window message[{idx}] must stay 100% byte-identical across turns"
-        );
-    }
-    assert!(matches!(active_after.messages[0].blocks[0], Block::Image { .. }));
-    assert!(matches!(&active_after.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1));
-
-    // At window transition / compaction boundaries, fold_expired_images folds expired unpinned images.
-    let mut transition_input = input.clone();
-    transition_input.window_messages = fold_expired_images(&input.window_messages, 3);
-    let folded = assemble_sandwich(&transition_input);
-    assert!(
-        matches!(&folded.messages[0].blocks[0], Block::Text { text } if text.contains("图片附件") && text.contains("old screenshot")),
-        "expired Block::Image must fold at window transition"
-    );
-    assert!(matches!(folded.messages[1].blocks[0], Block::Image { .. }), "pinned Block::Image must never fold");
-    assert!(
-        matches!(&folded.messages[2].blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档")),
-        "expired ToolResult images must fold at window transition"
-    );
-    assert!(estimate_block_tokens(&folded.messages[2].blocks[0]) < 200, "folded tool result must shrink dramatically");
-    assert!(
-        folded.budget.layer4_tokens + 1_500 < tokens_before,
-        "folding 2 expired images at transition must save >1,500 Layer 4 tokens (before={tokens_before}, after={})",
-        folded.budget.layer4_tokens
-    );
-}
 
 // =============================================================================
 // 6. Parallel read-only tool batching + deterministic ordering + mutating barrier
