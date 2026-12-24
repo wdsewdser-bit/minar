@@ -67,9 +67,9 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
       parsedUrl,
       {
         signal,
-        // A connection of its own for each call: a pooled one may lead to a brain that has just handed over. It is
-        // closed then, and the call breaks off although no brain has read it.
-        ...(!list && { agent: false }),
+        // A connection of its own for each request: a pooled one may lead to a brain that has just handed over. It is
+        // closed then, and the request breaks off although no brain has read it.
+        agent: false,
         method: list ? "GET" : "POST",
         headers: {
           "X-Harness-Mcp-Token": token,
