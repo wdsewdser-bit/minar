@@ -70,10 +70,9 @@ mod rotation {
         (session, http)
     }
 
-    async fn start(s: &Arc<ChatGptSession>) -> Result<ModelStream, ProviderError> {
+    fn request() -> PreparedRequest {
         use harness_types::*;
-        let p = s.provider(None);
-        let wire = p.prepare(PreparedRequest {
+        PreparedRequest {
             session_id: "s".into(),
             run_id: "r".into(),
             step_id: "p".into(),
@@ -86,8 +85,12 @@ mod rotation {
             messages: vec![],
             tools_schema: json!([]),
             max_output_tokens: 16,
-        })?;
-        p.start(wire, CancellationToken::new()).await
+        }
+    }
+
+    async fn start(s: &Arc<ChatGptSession>) -> Result<ModelStream, ProviderError> {
+        let p = s.provider(None);
+        p.start(p.prepare(request())?, CancellationToken::new()).await
     }
 
     #[tokio::test]
@@ -131,16 +134,29 @@ mod rotation {
         s.set_fast_mode(FastMode::All).await.unwrap();
         let reopened = ChatGptSession { storage: vault, ..Default::default() };
         reopened.load().await.unwrap();
-        let mut wire = WireRequest {
-            request_key: "r".into(),
-            provider_id: "chatgpt".into(),
-            model_id: "synthetic".into(),
-            wire_hash: String::new(),
-            payload: json!({}),
-        };
         let personal = reopened.accounts.lock().unwrap().entries[0].clone();
-        reopened.apply_service_tier(&mut wire, &personal).unwrap();
-        assert_eq!(wire.payload, json!({"service_tier":"priority"}));
+        let mut payload = json!({});
+        set_service_tier(&mut payload, reopened.uses_fast_tier(&personal));
+        assert_eq!(payload, json!({"service_tier":"priority"}));
+    }
+
+    #[tokio::test]
+    async fn a_keep_alive_repeats_the_account_and_the_tier_that_answered() {
+        // Alice is out of quota. Only bob has a team plan, so only his requests are fast.
+        let http = Arc::new(Upstream { fail: vec!["alice"], ..Default::default() });
+        let storage = Arc::new(MemoryVault::default());
+        let s = Arc::new(ChatGptSession { storage, transport: Some(http.clone()), ..Default::default() });
+        s.install(tokens("alice"), true).await.unwrap();
+        s.install(TokenSet { plan_type: Some("team".into()), ..tokens("bob") }, true).await.unwrap();
+        let p = s.provider(None);
+        let mut wire = p.prepare(request()).unwrap();
+        drop(p.start(wire.clone(), CancellationToken::new()).await.unwrap());
+
+        s.set_fast_mode(FastMode::Off).await.unwrap();
+        wire.payload["max_output_tokens"] = json!(1);
+        drop(p.start(wire, CancellationToken::new()).await.unwrap());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob", "bob"]);
+        assert_eq!(*http.tiers.lock().unwrap(), [None, Some("priority".into()), Some("priority".into())]);
     }
 
     #[tokio::test]
@@ -816,7 +832,7 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
             key,
             account: session.active().unwrap(),
             provider: adapter,
-            replay: None,
+            fast: false,
             in_flight: 0,
         }]))),
     };

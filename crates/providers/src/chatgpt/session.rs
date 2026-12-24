@@ -15,7 +15,7 @@ use super::{
     quota::QuotaSnapshot,
     *,
 };
-use crate::{BoxFuture, ImageResolver, ModelStream, RequestProvider};
+use crate::{BoxFuture, CapabilityTable, ImageResolver, ModelStream, RequestProvider};
 use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
 use serde_json::{json, Value};
 use std::sync::{
@@ -1119,21 +1119,13 @@ impl ChatGptSession {
         Ok(())
     }
 
-    fn apply_service_tier(&self, wire: &mut WireRequest, account: &Account) -> Result<(), ProviderError> {
-        let mode = self.accounts.lock().unwrap().fast_mode;
-        let priority = match mode {
+    /// Whether requests of this account go out in the fast tier.
+    fn uses_fast_tier(&self, account: &Account) -> bool {
+        match self.accounts.lock().unwrap().fast_mode {
             FastMode::Off => false,
             FastMode::TeamOnly => account.is_team(),
             FastMode::All => true,
-        };
-        let payload = wire.payload.as_object_mut().expect("Codex request object");
-        if priority {
-            payload.insert("service_tier".into(), json!("priority"));
-        } else {
-            payload.remove("service_tier");
         }
-        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
-        Ok(())
     }
 
     // Called only at the start of a turn that already needs a fresh cache.
@@ -1458,9 +1450,19 @@ struct PreparedBinding {
     key: String,
     account: Account,
     provider: Arc<ChatGptProvider>,
-    replay: Option<Value>,
+    /// The tier the request went out in. A keep-alive repeats it.
+    fast: bool,
     in_flight: usize,
 }
+fn set_service_tier(payload: &mut Value, fast: bool) {
+    let payload = payload.as_object_mut().expect("Codex request object");
+    if fast {
+        payload.insert("service_tier".into(), json!("priority"));
+    } else {
+        payload.remove("service_tier");
+    }
+}
+
 type PreparedAdapters = std::collections::VecDeque<PreparedBinding>;
 
 struct PreparedInFlightGuard {
@@ -1533,7 +1535,7 @@ impl RequestProvider for SessionProvider {
         };
         let mut table = None;
         if let Some(capability) = self.session.model_capabilities.lock().unwrap().get(&r.model_id) {
-            use crate::capabilities::{advertised_upper_effort, CapabilityTable, DynamicModelCapabilities};
+            use crate::capabilities::{advertised_upper_effort, DynamicModelCapabilities};
             use harness_types::ThinkingLevel;
             if let Some(raw) = capability["effort_levels"].as_array() {
                 let mut levels: Vec<ThinkingLevel> =
@@ -1571,16 +1573,15 @@ impl RequestProvider for SessionProvider {
             }
         }
         let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone())?);
-        let mut wire = match table.as_ref() {
-            Some(table) => provider.prepare_with_capability_table(r, table)?,
-            None => provider.prepare(r)?,
-        };
+        let mut wire = provider.write(&r, table.as_ref().unwrap_or(CapabilityTable::shared()))?;
         if let Some(deadline) = deadline {
             persistent::encode(&mut wire.payload, deadline)?;
         } else {
             adapter::instructions_as_developer(&mut wire.payload);
         }
-        self.session.apply_service_tier(&mut wire, &account)?;
+        let fast = self.session.uses_fast_tier(&account);
+        set_service_tier(&mut wire.payload, fast);
+        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
         let key = format!("{}:{}", wire.request_key, wire.wire_hash);
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.len() >= 512 {
@@ -1589,7 +1590,7 @@ impl RequestProvider for SessionProvider {
                 prepared.remove(idx);
             }
         }
-        prepared.push_back(PreparedBinding { key, account, provider, replay: None, in_flight: 0 });
+        prepared.push_back(PreparedBinding { key, account, provider, fast, in_flight: 0 });
         Ok(wire)
     }
     fn start(&self, mut r: WireRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
@@ -1598,7 +1599,7 @@ impl RequestProvider for SessionProvider {
             let mut guard = self.prepared.lock().unwrap();
             if let Some(entry) = guard.iter_mut().rev().find(|b| b.key == key) {
                 entry.in_flight += 1;
-                Some((entry.key.clone(), entry.account.clone(), entry.provider.clone(), entry.replay.clone()))
+                Some((entry.key.clone(), entry.account.clone(), entry.provider.clone(), entry.fast))
             } else {
                 None
             }
@@ -1610,7 +1611,7 @@ impl RequestProvider for SessionProvider {
             let has_cached_binding = prepared.is_some();
             let _in_flight_guard =
                 PreparedInFlightGuard { bindings: bindings.clone(), key: has_cached_binding.then(|| key.clone()) };
-            let (key, mut account, mut provider, replay) = match prepared {
+            let (key, mut account, mut provider, mut fast) = match prepared {
                 Some(found) => found,
                 None => {
                     if r.payload.get("max_output_tokens").is_some() {
@@ -1622,16 +1623,13 @@ impl RequestProvider for SessionProvider {
                     session.load().await?;
                     let active = session.active()?;
                     let provider = Arc::new(session.adapter_for(&active, resolver.clone())?);
-                    (key, active, provider, None)
+                    (key, active, provider, r.payload["service_tier"].is_string())
                 }
             };
             // Keepalive lowers the output cap on the exact wire; never move that probe to another account.
             if r.payload.get("max_output_tokens").is_some() {
-                if let Some(mut payload) = replay {
-                    payload["max_output_tokens"] = r.payload["max_output_tokens"].clone();
-                    r.payload = payload;
-                }
-                return provider.start(r, c).await;
+                set_service_tier(&mut r.payload, fast);
+                return provider.send(&r, c).await;
             }
             let persistent = persistent::is_wire(&r.payload);
             if persistent {
@@ -1666,14 +1664,14 @@ impl RequestProvider for SessionProvider {
             if let Some(next) = replacement {
                 provider = Arc::new(session.adapter_for(&next, resolver.clone())?);
                 account = next;
-                session.apply_service_tier(&mut r, &account)?;
+                fast = session.uses_fast_tier(&account);
+                set_service_tier(&mut r.payload, fast);
             }
-            let mut replay_wire = r.clone();
             let max_rotations = session.accounts.lock().unwrap().entries.len().max(1);
             let mut tried = std::collections::HashSet::from([account.record.key.clone()]);
             let mut rotations = 0usize;
             let result = loop {
-                let error = match provider.start(r.clone(), c.clone()).await {
+                let error = match provider.send(&r, c.clone()).await {
                     Ok(stream) => break Ok(stream),
                     Err(error) => error,
                 };
@@ -1703,8 +1701,8 @@ impl RequestProvider for SessionProvider {
                 rotations += 1;
                 provider = Arc::new(session.adapter_for(&next, resolver.clone())?);
                 account = next;
-                session.apply_service_tier(&mut r, &account)?;
-                replay_wire = r.clone();
+                fast = session.uses_fast_tier(&account);
+                set_service_tier(&mut r.payload, fast);
             };
             if !persistent && account.record.cooldown.is_some_and(|c| c.estimated) {
                 // Clear only this account's expired estimate, never a newer concurrent rejection.
@@ -1735,7 +1733,7 @@ impl RequestProvider for SessionProvider {
             if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|b| b.key == key) {
                 binding.account = account;
                 binding.provider = provider;
-                binding.replay = Some(replay_wire.payload);
+                binding.fast = fast;
             }
             result.map(|inner| Box::pin(MeteredAccountStream { account_ref: Some(account_ref), inner }) as ModelStream)
         })

@@ -107,7 +107,15 @@ impl<P: NativeProtocol> NativeProvider<P> {
     }
 
     pub fn build_payload(&self, request: &PreparedRequest) -> Result<Value, ProviderError> {
-        self.protocol.payload(request, self.context(self.table(), None))
+        self.payload_with(request, self.table())
+    }
+
+    pub(crate) fn payload_with(
+        &self,
+        request: &PreparedRequest,
+        table: &CapabilityTable,
+    ) -> Result<Value, ProviderError> {
+        self.protocol.payload(request, self.context(table, None))
     }
 
     fn table(&self) -> &CapabilityTable {
