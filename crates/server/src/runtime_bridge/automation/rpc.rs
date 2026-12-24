@@ -1,262 +1,167 @@
 //! The automation.* commands of the web UI.
 
 use super::*;
+use harness_store::{meta, StoreError};
+use persistence::insert_dedupe_only_in_tx;
+
+/// What the web UI shows about the runs of an automation.
+fn run_status(
+    db: &rusqlite::Connection,
+    pending: &Mutex<HashMap<String, usize>>,
+    automation: &WorkflowAutomation,
+    now_ms: i64,
+) -> std::result::Result<Value, StoreError> {
+    let next_run = if automation.enabled { automation.schedule.next_run(db, now_ms)? } else { None };
+    let mut status = json!({
+        "running": running_count(db, pending, &automation.id)?,
+        "next_run_at_ms": next_run,
+        "last_error": meta::get::<Value>(db, &failure_key(&automation.id))?,
+    });
+    let last_run: Option<Value> = meta::get(db, &last_run_key(&automation.id))?;
+    let latest = latest_session(db, &automation.id)?;
+    if let Some(at) = last_run.or_else(|| latest.as_ref().map(|session| session["at"].clone())) {
+        status["last_run_at_ms"] = at;
+    }
+    if let Some(latest) = latest {
+        status["latest_session"] = latest;
+    }
+    Ok(status)
+}
+
+/// The automation that a command names.
+fn named_automation(params: &Value) -> Result<String> {
+    let id = params["id"].as_str().map(str::trim).filter(|id| !id.is_empty() && id.len() <= 64);
+    id.map(str::to_owned).ok_or_else(Error::invalid)
+}
+
+/// Writes the prompt to the `.auto/prompt.md` of the workspace, if there is one: that file is what a run reads. The short
+/// default prompt never replaces it.
+fn update_prompt_file(automation: &WorkflowAutomation) -> Result<()> {
+    let Some((path, on_disk)) = automation.workspace_prompt_file() else { return Ok(()) };
+    let prompt = automation.prompt_template.trim();
+    if prompt.is_empty() || prompt == auto_makefun::DEFAULT_PROMPT.trim() || prompt == on_disk.trim() {
+        return Ok(());
+    }
+    std::fs::write(path, &automation.prompt_template).map_err(|_| Error::rpc(-32603, "AUTOMATION_PROMPT_WRITE"))
+}
+
+/// Puts an automation into the stored list and into what else depends on it.
+fn save_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    automation: &WorkflowAutomation,
+    now_ms: i64,
+) -> std::result::Result<(), StoreError> {
+    let (mut list, _) = read_automations(tx)?;
+    let before = list.iter_mut().find(|a| a.id == automation.id);
+    let was_enabled = before.as_ref().is_some_and(|old| old.enabled);
+    let same_schedule = before.as_ref().is_some_and(|old| old.schedule == automation.schedule);
+    match before {
+        Some(before) => *before = automation.clone(),
+        None => list.push(automation.clone()),
+    }
+    save_automations(tx, &list)?;
+    if automation.enabled && !(was_enabled && same_schedule) {
+        // The schedule starts now, so its first run is the next one that the web UI shows. The slot around now is over.
+        if let Some(slot) = automation.schedule.current_slot(tx, now_ms)? {
+            claim_slot(tx, &automation.id, slot)?;
+        }
+    }
+    if automation.id != AUTO_MAKEFUN_ID {
+        return Ok(());
+    }
+    stored_settings::update_config_in_tx(tx, "machine", "default", |settings| {
+        settings.insert("auto_makefun".into(), json!(auto_makefun::Settings::from_automation(automation)));
+        settings.insert("makefun_owner".into(), json!(automation.owner_device_id));
+        Ok(())
+    })?;
+    if automation.enabled && !was_enabled && automation.schedule == ScheduleSpec::Hourly {
+        auto_makefun::run_soon(tx)?;
+    }
+    Ok(())
+}
 
 impl RuntimeService {
-    fn automation_status(&self, automation: &WorkflowAutomation) -> Result<Value> {
-        let now = auth::now_ms();
-        let next_run = if automation.enabled { next_run_ms(&self.store, &automation.schedule, now)? } else { None };
-        let aid = automation.id.clone();
-        let is_makefun = aid == AUTO_MAKEFUN_ID;
-        let auto_clone = automation.clone();
-        let (running, latest, last_error, last_run) = self.store.read_with(move |db| {
-            let running = automation_running_count(db, &self.pending_submissions, &auto_clone)?;
-            let latest_sql = if is_makefun {
-                "SELECT (SELECT json_object('id',id,'title',title,'at',created_at_ms)
-                 FROM session WHERE parent_session_id IS NULL AND state!='deleted'
-                 AND (json_extract(settings_json,'$.automation_id')=?1 OR json_extract(settings_json,'$.origin')='auto_makefun')
-                 ORDER BY created_at_ms DESC LIMIT 1)"
-            } else {
-                "SELECT (SELECT json_object('id',id,'title',title,'at',created_at_ms)
-                 FROM session WHERE parent_session_id IS NULL AND state!='deleted'
-                 AND json_extract(settings_json,'$.automation_id')=?1
-                 ORDER BY created_at_ms DESC LIMIT 1)"
-            };
-            let latest: Option<String> = db.query_row(latest_sql, [&aid], |r| r.get(0))?;
-            let err_key = if is_makefun {
-                "makefun:last_failure".to_owned()
-            } else {
-                format!("automation:last_failure:{aid}")
-            };
-            let err: Option<String> = db.query_row(
-                "SELECT (SELECT value_json FROM meta WHERE key=?1)",
-                [&err_key],
-                |r| r.get(0),
-            )?;
-            let last_key = format!("automation:last_run:{aid}");
-            let last_run: Option<String> = db.query_row(
-                "SELECT (SELECT value_json FROM meta WHERE key=?1)",
-                [&last_key],
-                |r| r.get(0),
-            )?;
-            Ok((running, latest, err, last_run))
-        })?;
-        let mut status = json!({
-            "running": running,
-            "next_run_at_ms": next_run,
-            "last_error": last_error.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
-        });
-        if let Some(last_run_ms) = last_run.as_deref().and_then(|s| s.parse::<i64>().ok()) {
-            status["last_run_at_ms"] = json!(last_run_ms);
-        }
-        if let Some(raw) = latest {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if status.get("last_run_at_ms").is_none() {
-                    if let Some(at) = val["at"].as_i64() {
-                        status["last_run_at_ms"] = json!(at);
-                    }
-                }
-                status["latest_session"] = val;
-            }
-        }
-        Ok(status)
-    }
-
-    /// `automation.list` — list all configured workflow automations with live status.
+    /// All automations with their live status.
     pub fn automation_list(&self) -> Result<Value> {
         let automations = load_automations(&self.store)?;
-        let mut out = Vec::with_capacity(automations.len());
-        for a in automations {
-            let status = self.automation_status(&a)?;
-            out.push(a.to_public_json(status));
-        }
-        Ok(json!({ "automations": out }))
+        let now = auth::now_ms();
+        let statuses = self.store.read_with(|db| {
+            let status = |a| run_status(db, &self.pending_submissions, a, now);
+            automations.iter().map(status).collect::<std::result::Result<Vec<_>, _>>()
+        })?;
+        let shown: Vec<Value> = automations.iter().zip(statuses).map(|(a, status)| a.to_public_json(status)).collect();
+        Ok(json!({ "automations": shown }))
     }
 
-    /// `automation.save` — create or update a workflow automation definition.
+    /// Creates an automation or replaces the one with the same id.
     pub fn automation_save(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         let cmd = parse_idempotent_command(device, "automation.save", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
         }
-        let mut input = params.get("automation").cloned().ok_or_else(Error::invalid)?;
-        if !input.is_object() {
-            return Err(Error::invalid());
-        }
-        if input.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+        let mut input = params.get("automation").cloned().filter(Value::is_object).ok_or_else(Error::invalid)?;
+        if input["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
             input["id"] = json!(format!("auto_{}", &auth::random_secret()?[..12]));
         }
         let mut automation: WorkflowAutomation = serde_json::from_value(input).map_err(|_| Error::invalid())?;
         automation.owner_device_id = Some(device.id.clone());
         automation.validate()?;
-
-        // Validate routes if explicit model/effort overrides are provided.
-        if automation.main_model.is_some()
-            || automation.main_effort.is_some()
-            || automation.subagent_model.is_some()
-            || automation.subagent_effort.is_some()
-        {
+        if automation.names_a_route() {
             let mut router = self.load_tier_config("_automation", Tier::Med, None)?;
             self.resolve_automation_routes(&automation, &mut router)?;
         }
+        update_prompt_file(&automation)?;
 
-        // If `.auto/prompt.md` exists inside the automation workspace, keep it synced with UI edits
-        // while refusing to clobber a real workspace prompt with the short fallback string.
-        if let Some((prompt_path, current_disk_text)) = automation.workspace_prompt_file() {
-            let incoming = automation.prompt_template.as_str();
-            if !incoming.trim().is_empty()
-                && incoming.trim() != auto_makefun::DEFAULT_PROMPT.trim()
-                && incoming.trim() != current_disk_text.trim()
-            {
-                std::fs::write(&prompt_path, incoming).map_err(|_| Error::rpc(-32603, "AUTOMATION_PROMPT_WRITE"))?;
-            }
-        }
-
-        let mut list = load_automations(&self.store)?;
-        let enabled_transition = if let Some(existing) = list.iter_mut().find(|a| a.id == automation.id) {
-            let trans = automation.enabled && !existing.enabled;
-            *existing = automation.clone();
-            trans
-        } else {
-            let trans = automation.enabled;
-            list.push(automation.clone());
-            trans
-        };
-
-        let saved_for_sync = automation.clone();
-        let saved_at = auth::now_ms();
-        let owner_id = device.id.clone();
-        let cmd_clone = cmd.clone();
-        let status = self.automation_status(&automation)?;
-        let acceptance = json!({
-            "automation": automation.to_public_json(status),
-        });
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-
+        let mut shown = automation.to_public_json(Value::Null);
+        let pending = self.pending_submissions.clone();
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
                 return Ok(prev);
             }
-            save_automations_in_tx(tx, &list)?;
-            if matches!(saved_for_sync.schedule, ScheduleSpec::Cron { .. }) {
-                // Catch-up starts here: a slot that passed before this save was not missed.
-                tx.execute(
-                    "INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
-                     WHERE CAST(meta.value_json AS INTEGER) < CAST(excluded.value_json AS INTEGER)",
-                    (format!("automation:slot:{}", saved_for_sync.id), (saved_at / MINUTE_MS * MINUTE_MS - 1).to_string()),
-                )?;
-            }
-            // Keep legacy `config_entry.auto_makefun` synchronized when saving the auto_makefun template.
-            if saved_for_sync.id == AUTO_MAKEFUN_ID {
-                let legacy = auto_makefun::Settings::from_automation(&saved_for_sync);
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT body_json FROM config_entry WHERE scope='machine' AND owner_id='default'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let mut body: Value = existing
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({}));
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("auto_makefun".into(), json!(legacy));
-                    obj.insert("makefun_owner".into(), json!(owner_id));
-                }
-                let body_str = serde_json::to_string(&body)?;
-                tx.execute(
-                    "INSERT INTO config_entry (scope, owner_id, revision, body_json)
-                     VALUES ('machine', 'default', 1, ?1)
-                     ON CONFLICT(scope, owner_id) DO UPDATE SET
-                        revision = config_entry.revision + 1,
-                        body_json = excluded.body_json",
-                    [&body_str],
-                )?;
-                if enabled_transition {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO meta(key,value_json) VALUES('makefun:slot','-1')",
-                        [],
-                    )?;
-                }
-            }
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
-            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
+            let now = auth::now_ms();
+            save_in_tx(tx, &automation, now)?;
+            shown["status"] = run_status(tx, &pending, &automation, now)?;
+            let acceptance = json!({ "automation": shown });
+            insert_dedupe_only_in_tx(tx, &cmd, &acceptance.to_string())?;
             Ok(acceptance)
         })?;
-
         self.registry.makefun.wake.notify_one();
         Ok(out)
     }
 
-    /// `automation.delete` — delete a workflow automation by id.
     pub fn automation_delete(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         let cmd = parse_idempotent_command(device, "automation.delete", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
         }
-        let id = params
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let mut list = load_automations(&self.store)?;
-        let before = list.len();
-        list.retain(|a| a.id != id);
-        let deleted = list.len() < before;
-
-        let acceptance = json!({
-            "id": id,
-            "deleted": deleted,
-        });
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-        let cmd_clone = cmd.clone();
-        let id_tx = id.clone();
-
+        let id = named_automation(&params)?;
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
                 return Ok(prev);
             }
-            save_automations_in_tx(tx, &list)?;
-            if id_tx == AUTO_MAKEFUN_ID {
-                // Disable legacy auto_makefun config entry if present.
-                if let Ok(raw) = tx.query_row(
-                    "SELECT body_json FROM config_entry WHERE scope='machine' AND owner_id='default'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                ) {
-                    if let Ok(mut body) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.remove("auto_makefun");
-                        }
-                        let updated = serde_json::to_string(&body)?;
-                        tx.execute(
-                            "UPDATE config_entry SET revision=revision+1, body_json=?1 WHERE scope='machine' AND owner_id='default'",
-                            [&updated],
-                        )?;
-                    }
-                }
+            let (mut list, _) = read_automations(tx)?;
+            let before = list.len();
+            list.retain(|a| a.id != id);
+            let deleted = list.len() < before;
+            save_automations(tx, &list)?;
+            if deleted && id == AUTO_MAKEFUN_ID {
+                // Settings that stay in the machine config would bring it back.
+                stored_settings::update_config_in_tx(tx, "machine", "default", |settings| {
+                    settings.remove("auto_makefun");
+                    Ok(())
+                })?;
             }
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
-            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
+            let acceptance = json!({ "id": id, "deleted": deleted });
+            insert_dedupe_only_in_tx(tx, &cmd, &acceptance.to_string())?;
             Ok(acceptance)
         })?;
         self.registry.makefun.wake.notify_one();
         Ok(out)
     }
 
-    /// `automation.run` — immediately trigger one run of a configured workflow automation.
+    /// Starts one run now, whatever the schedule says.
     pub async fn automation_run(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Send)?;
         let cmd = parse_idempotent_command(device, "automation.run", &params)?;
@@ -264,42 +169,22 @@ impl RuntimeService {
         if let Some(replayed) = persistence::lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
-        let id = params
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let prompt_override = params
-            .get("prompt_override")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let list = load_automations(&self.store)?;
-        let automation = list.into_iter().find(|a| a.id == id).ok_or_else(Error::not_found)?;
-
-        let (session_id, input_id) = self.launch_automation(device, &automation, prompt_override.as_deref()).await?;
-
+        let id = named_automation(&params)?;
+        let prompt = params["prompt_override"].as_str().map(str::trim).filter(|prompt| !prompt.is_empty());
+        let automation =
+            load_automations(&self.store)?.into_iter().find(|a| a.id == id).ok_or_else(Error::not_found)?;
+        let (session_id, input_id) = self.launch_automation(device, &automation, prompt).await?;
         let acceptance = json!({
             "id": id,
             "session_id": session_id,
             "input_id": input_id,
             "status": "started",
         });
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-        let cmd_clone = cmd.clone();
         Ok(self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
                 return Ok(prev);
             }
-            let gseq: u64 =
-                tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
-                    r.get(0)
-                })?;
-            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
+            insert_dedupe_only_in_tx(tx, &cmd, &acceptance.to_string())?;
             Ok(acceptance)
         })?)
     }

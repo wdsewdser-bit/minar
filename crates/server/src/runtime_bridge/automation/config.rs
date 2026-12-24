@@ -148,6 +148,14 @@ impl WorkflowAutomation {
         Ok(())
     }
 
+    /// Whether it asks for certain models or thinking levels instead of those of a new session.
+    pub(super) fn names_a_route(&self) -> bool {
+        self.main_model.is_some()
+            || self.main_effort.is_some()
+            || self.subagent_model.is_some()
+            || self.subagent_effort.is_some()
+    }
+
     pub(crate) fn effective_root(&self) -> Result<PathBuf> {
         if let Some(ref path) = self.workspace_root {
             return Ok(PathBuf::from(path));
@@ -159,14 +167,6 @@ impl WorkflowAutomation {
             home.join("automations").join(&self.id)
         };
         std::path::absolute(subdir).map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn matches_completion_marker(&self, text: &str) -> bool {
-        text.lines().any(|line| {
-            let trimmed = line.trim();
-            self.completion_markers.iter().any(|m| m.trim() == trimmed)
-        })
     }
 
     pub(crate) fn origin_tag(&self) -> &'static str {

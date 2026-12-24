@@ -1,5 +1,8 @@
-//! Machine automation adapter for `auto_makefun` on top of the generic automation engine.
+//! The make.fun automation: its settings in the machine config, its hourly run, and the loop that starts all automations.
+
 use super::*;
+use automation::{latest_session, read_automations, record_failed_start, running_count, ScheduleSpec, AUTO_MAKEFUN_ID};
+use harness_store::{meta, StoreError};
 
 pub(super) const DEFAULT_PROMPT: &str = "请寻找适合参加的 make.fun 比赛，在当前工作区内完成任务。没有合适的比赛时单独一行回复 [auto-makefun:none]；完成时单独一行回复 [auto-makefun:done]。";
 const HOUR: i64 = 3_600_000;
@@ -108,24 +111,13 @@ pub(super) fn has_completion_marker(text: &str) -> bool {
     text.lines().any(|line| matches!(line.trim(), "[auto-makefun:none]" | "[auto-makefun:done]"))
 }
 
-fn marker(text: &str) -> bool {
-    has_completion_marker(text)
-}
-
-fn command(id: String) -> Value {
-    json!({"id":id, "created_at_ms":auth::now_ms()})
-}
-
-// Compute a local wall-clock boundary, including zones with fractional UTC offsets.
-pub(super) fn next_hour_ms(store: &Store, now: i64) -> Result<i64> {
-    next_hour(store, now)
+/// Asks for one run at the next check, whatever the hour. A switch of the service in between does not lose it.
+pub(super) fn run_soon(tx: &rusqlite::Transaction<'_>) -> std::result::Result<(), StoreError> {
+    meta::set(tx, "makefun:slot", &-1)
 }
 
 fn next_hour(store: &Store, now: i64) -> Result<i64> {
-    let local: i64 = store.read_with(move |db| {
-        Ok(db.query_row("SELECT unixepoch(?1,'unixepoch','localtime')", [now / 1000], |r| r.get(0))?)
-    })?;
-    Ok(now + HOUR - (local * 1000 + now % 1000).rem_euclid(HOUR))
+    Ok(store.read_with(|db| Ok(automation::next_hour_ms(db, now)?))?)
 }
 
 // Fixed: do NOT drop due hourly runs if the runtime woke up >5s past the boundary;
@@ -134,54 +126,21 @@ fn due(now: i64, target: i64) -> bool {
     automation::is_due(now, target)
 }
 
-fn running_count(
-    tx: &rusqlite::Connection,
-    pending: &Mutex<HashMap<String, usize>>,
-) -> std::result::Result<usize, rusqlite::Error> {
-    let mut stmt = tx.prepare(
-        "SELECT s.id, EXISTS(SELECT 1 FROM run r WHERE r.session_id=s.id
-                AND r.state IN ('starting','running','gated','stopping')) FROM session s
-                WHERE s.parent_session_id IS NULL AND s.state NOT IN ('archived','deleted')
-                AND json_extract(s.settings_json,'$.origin')='auto_makefun'",
-    )?;
-    let mut rows = stmt.query([])?;
-    let pending = pending.lock().unwrap();
-    let mut running = 0;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, bool>(1)? || pending.contains_key(&row.get::<_, String>(0)?) {
-            running += 1;
-        }
-    }
-    Ok(running)
-}
-
 impl RuntimeService {
     pub(super) fn makefun_status(&self, out: &mut Value) -> Result<()> {
-        let (running,last,reason)=self.store.read_with(|db| {
-            let last:Option<String>=db.query_row("SELECT (SELECT json_object('id',id,'title',title,'at',created_at_ms) FROM session WHERE parent_session_id IS NULL AND state!='deleted' AND json_extract(settings_json,'$.origin')='auto_makefun' ORDER BY created_at_ms DESC LIMIT 1)",[],|r|r.get(0))?;
-            let reason:Option<String>=db.query_row("SELECT (SELECT value_json FROM meta WHERE key='makefun:last_failure')",[],|r|r.get(0))?;
-            Ok((running_count(db,&self.pending_submissions)?,last,reason))
+        let (running, last, reason) = self.store.read_with(|db| {
+            let running = running_count(db, &self.pending_submissions, AUTO_MAKEFUN_ID)?;
+            Ok((running, latest_session(db, AUTO_MAKEFUN_ID)?, meta::get::<Value>(db, "makefun:last_failure")?))
         })?;
         out["running"] = json!(running);
         out["next_hour_ms"] = json!(next_hour(&self.store, auth::now_ms())?);
         if let Some(last) = last {
-            out["latest"] = serde_json::from_str(&last)?;
+            out["latest"] = last;
         }
         if let Some(reason) = reason {
-            out["last_skip"] = serde_json::from_str(&reason)?;
+            out["last_skip"] = reason;
         }
         Ok(())
-    }
-
-    fn makefun_failure(&self, reason: &str) {
-        eprintln!("make.fun: {reason}");
-        let raw = json!(reason).to_string();
-        if let Err(err) = self.store.write_with(move |tx, _| {
-            tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES('makefun:last_failure',?1)", [raw])?;
-            Ok(())
-        }) {
-            eprintln!("make.fun status: {err}");
-        }
     }
 
     pub(super) fn validate_makefun(&self, config: &Settings) -> Result<()> {
@@ -193,76 +152,31 @@ impl RuntimeService {
             return Ok(());
         }
         let mut router = self.load_tier_config("_makefun", Tier::Med, None)?;
-        self.makefun_routes(config, &mut router).map(|_| ())
-    }
-
-    // Attribute internal commands to the managing device that configured automation.
-    // Never turn a settings change into a root grant or store a device token.
-    pub(super) fn makefun_device(&self) -> Result<Device> {
-        let (mut device, scopes) = self.store.read_with(|db| {
-            Ok(db.query_row(
-                "SELECT d.id,d.label,d.auth_revision,d.created_at_ms,d.expires_at_ms,d.revoked_at_ms,d.scopes_json
-             FROM config_entry c JOIN device d ON d.id=json_extract(c.body_json,'$.makefun_owner')
-             WHERE c.scope='machine' AND c.owner_id='default'",
-                [],
-                |r| {
-                    Ok((
-                        Device {
-                            id: r.get(0)?,
-                            label: r.get(1)?,
-                            auth_revision: r.get(2)?,
-                            created_at_ms: r.get(3)?,
-                            expires_at_ms: r.get(4)?,
-                            revoked_at_ms: r.get(5)?,
-                            scopes: vec![],
-                        },
-                        r.get::<_, String>(6)?,
-                    ))
-                },
-            )?)
-        })?;
-        device.scopes = serde_json::from_str(&scopes)?;
-        auth::Auth::new(self.store.clone()).current(&device, auth::now_ms())?;
-        device.require(harness_types::DeviceScope::Manage)?;
-        device.require(harness_types::DeviceScope::Send)?;
-        Ok(device)
+        self.makefun_routes(config, &mut router).map(drop).map_err(|reason| {
+            record_failed_start(&self.store, AUTO_MAKEFUN_ID, &reason);
+            Error::rpc(-32019, automation::ROUTE_REFUSED)
+        })
     }
 
     // The slot is consumed even when full. A negative slot is an explicit enable,
     // never an inference from process startup or from an earlier missing hour.
     fn claim_makefun(&self, now: i64, hourly: bool) -> Result<bool> {
-        let slot = next_hour(&self.store, now)? - HOUR;
         let pending = self.pending_submissions.clone();
         Ok(self.store.write_with(move |tx, _| {
-            let config: Option<String> = tx.query_row(
-                "SELECT (SELECT json_extract(body_json,'$.auto_makefun') FROM config_entry WHERE scope='machine' AND owner_id='default')",
-                [], |r| r.get(0))?;
-            let Some(config) = config else { return Ok(false); };
-            let cfg: Settings = serde_json::from_str(&config)?;
-            if !cfg.enabled { return Ok(false); }
-            // If `auto-makefun` was customized to a non-Hourly schedule via `automation.save`,
-            // `tick_generic_automations` owns its scheduling instead of the hourly slot.
-            let custom_schedule: Option<String> = tx
-                .query_row(
-                    "SELECT (SELECT value_json FROM meta WHERE key='workflow_automations:v1')",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten();
-            if let Some(raw_list) = custom_schedule {
-                if let Ok(list) = serde_json::from_str::<Vec<automation::WorkflowAutomation>>(&raw_list) {
-                    if let Some(entry) = list.iter().find(|a| a.id == automation::AUTO_MAKEFUN_ID) {
-                        if !matches!(entry.schedule, automation::ScheduleSpec::Hourly) {
-                            return Ok(false);
-                        }
-                    }
-                }
-            }
-            let claimed = tx.execute("UPDATE meta SET value_json=CAST(?1 AS TEXT) WHERE key='makefun:slot'
-                AND (value_json='-1' OR (?2 AND CAST(value_json AS INTEGER) < ?1))", (slot,hourly))?;
-            if claimed == 0 { return Ok(false); }
-            Ok(running_count(tx,&pending)? < usize::from(cfg.limit))
+            let (automations, _) = read_automations(tx)?;
+            // With any other schedule it is started like all other automations.
+            let hourly_makefun =
+                |a: &&automation::WorkflowAutomation| a.id == AUTO_MAKEFUN_ID && a.schedule == ScheduleSpec::Hourly;
+            let Some(makefun) = automations.iter().find(hourly_makefun).filter(|a| a.enabled) else {
+                return Ok(false);
+            };
+            let slot = automation::next_hour_ms(tx, now)? - HOUR;
+            let claimed = tx.execute(
+                "UPDATE meta SET value_json=CAST(?1 AS TEXT) WHERE key='makefun:slot'
+                AND (value_json='-1' OR (?2 AND CAST(value_json AS INTEGER) < ?1))",
+                (slot, hourly),
+            )?;
+            Ok(claimed > 0 && running_count(tx, &pending, AUTO_MAKEFUN_ID)? < usize::from(makefun.concurrency_limit))
         })?)
     }
 
@@ -272,7 +186,7 @@ impl RuntimeService {
         &self,
         config: &Settings,
         router: &mut TierRouterConfig,
-    ) -> Result<(TierBindingTarget, TierBindingTarget)> {
+    ) -> std::result::Result<(TierBindingTarget, TierBindingTarget), String> {
         let registry = &self.registry;
         let table = registry.capability_table();
         let ready = |id: &str| {
@@ -334,111 +248,68 @@ impl RuntimeService {
                 default_thinking: effort,
             })
         };
-        let resolve = || -> std::result::Result<_, String> {
-            let main = if let Some(model) = &config.main_model {
-                validate(model, config.main_effort, None)
+        let main = if let Some(model) = &config.main_model {
+            validate(model, config.main_effort, None)
+        } else {
+            let binding = router
+                .tier_bindings
+                .iter()
+                .find(|b| b.tier == router.baseline_tier)
+                .ok_or_else(|| "新会话默认档位未配置".to_owned())?;
+            let selected = if ready(binding.primary.provider_id.as_str()) {
+                &binding.primary
             } else {
-                let binding = router
-                    .tier_bindings
-                    .iter()
-                    .find(|b| b.tier == router.baseline_tier)
-                    .ok_or_else(|| "新会话默认档位未配置".to_owned())?;
-                let selected = if ready(binding.primary.provider_id.as_str()) {
-                    &binding.primary
-                } else {
-                    binding.fallback.as_ref().unwrap_or(&binding.primary)
-                };
-                validate(
-                    &format!("{}/{}", selected.provider_id, selected.model_id),
-                    config.main_effort,
-                    Some(selected.default_thinking),
-                )
-            }
-            .map_err(|e| format!("主会话：{e}"))?;
-            let child = match (config.subagent_model.as_deref(), config.subagent_effort) {
-                (None, None) => Ok(main.clone()),
-                (None, effort) => validate(&format!("{}/{}", main.provider_id, main.model_id), effort, None),
-                (Some(model), effort) => validate(model, effort, None),
-            }
-            .map_err(|e| format!("子代理：{e}"))?;
-            Ok((main, child))
-        };
-        resolve().map_err(|reason| {
-            self.makefun_failure(&reason);
-            Error::rpc(-32019, "MAKEFUN_UNSUPPORTED_ROUTE")
-        })
+                binding.fallback.as_ref().unwrap_or(&binding.primary)
+            };
+            validate(
+                &format!("{}/{}", selected.provider_id, selected.model_id),
+                config.main_effort,
+                Some(selected.default_thinking),
+            )
+        }
+        .map_err(|e| format!("主会话：{e}"))?;
+        let child = match (config.subagent_model.as_deref(), config.subagent_effort) {
+            (None, None) => Ok(main.clone()),
+            (None, effort) => validate(&format!("{}/{}", main.provider_id, main.model_id), effort, None),
+            (Some(model), effort) => validate(model, effort, None),
+        }
+        .map_err(|e| format!("子代理：{e}"))?;
+        Ok((main, child))
     }
 
     async fn launch_makefun(&self) -> Result<()> {
-        let device = self.makefun_device()?;
-        let config = settings(&self.store)?;
-        let path = config.effective_root()?;
-        let root = path.as_path();
-        if !root.is_absolute() {
-            return Err(Error::invalid());
-        }
-        std::fs::create_dir_all(root).map_err(|_| Error::rpc(-32603, "MAKEFUN_WORKSPACE"))?;
-        let workspace = root.to_str().ok_or_else(Error::invalid)?;
-        let canonical = Self::validate_explicit_workspace_dir(workspace)?;
-        if !Path::new(&Self::display_workspace_path(&canonical)).eq(root) {
-            return Err(Error::rpc(-32603, "MAKEFUN_WORKSPACE_REDIRECTED"));
-        }
-        let prompt_path = harness_tools::files::resolve_workspace_path(root, ".auto/prompt.md")
-            .map_err(|_| Error::rpc(-32603, "MAKEFUN_PROMPT"))?;
-        let prompt = match std::fs::read_to_string(prompt_path.abs) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_PROMPT.into(),
-            Err(_) => return Err(Error::rpc(-32603, "MAKEFUN_PROMPT")),
-        };
-        let id = auth::random_secret()?;
-        let stamp: String = self.store.read_with(|db| {
-            Ok(db.query_row("SELECT strftime('%Y%m%d-%H%M%f','now','localtime')", [], |r| r.get(0))?)
-        })?;
-        let workspace = root.join(format!("{stamp}-{}", &id[..8]));
-        std::fs::create_dir(&workspace).map_err(|_| Error::rpc(-32603, "MAKEFUN_WORKSPACE"))?;
-        let session = self.create_with_origin(
-            &device,
-            json!({
-                "command":command(format!("makefun-create-{id}")), "workspace_path":workspace,
-                "policy_id":"auto_approve"
-            }),
-            Some(&config),
-        )?;
-        self.turn_send(
-            &device,
-            json!({
-                "command":command(format!("makefun-send-{id}")), "session_id":session["session_id"],
-                "content":[{"type":"text","text":prompt}]
-            }),
-        )
-        .await?;
-        Ok(())
+        let (automations, _) = self.store.read_with(read_automations)?;
+        let makefun = automations.iter().find(|a| a.id == AUTO_MAKEFUN_ID).ok_or_else(Error::not_found)?;
+        self.launch_automation(&self.automation_device(makefun)?, makefun, None).await.map(drop)
     }
 
-    // Reconstruct only a completed automatic opening, never a later conversation.
+    /// The sessions of all automations whose first turn said that the work is done, but that no archive followed because
+    /// the service ended before. A session that went on with a second turn is a conversation and stays.
     fn recover_archives(&self) -> Result<Vec<(String, String)>> {
-        let rows=self.store.read_with(|db| {
-            let mut q=db.prepare("SELECT s.id,f.run_id,(SELECT m.payload_json FROM event m WHERE m.stream_id=s.id AND m.run_id=f.run_id AND m.type='message.finalized' AND json_extract(m.payload_json,'$.role')='assistant' ORDER BY m.seq DESC LIMIT 1)
-            FROM session s JOIN event f ON f.stream_id=s.id AND f.type='run.finished'
-            WHERE s.state='idle' AND json_extract(s.settings_json,'$.origin')='auto_makefun'
-            AND json_extract(f.payload_json,'$.status')='succeeded' AND f.run_id IS NOT NULL
-            AND f.seq=(SELECT min(seq) FROM event WHERE stream_id=s.id AND type='run.finished')
-            AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=s.id AND type='session.changed' AND json_extract(payload_json,'$.patch.archived') IS NOT NULL)")?;
-            let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+        let finished = self.store.read_with(|db| {
+            let mut first_turns = db.prepare(
+                "SELECT s.id, f.run_id, s.settings_json, (SELECT m.payload_json FROM event m
+                    WHERE m.stream_id=s.id AND m.run_id=f.run_id AND m.type='message.finalized'
+                    AND json_extract(m.payload_json,'$.role')='assistant' ORDER BY m.seq DESC LIMIT 1)
+                 FROM session s JOIN event f ON f.stream_id=s.id AND f.type='run.finished'
+                 WHERE s.state='idle' AND json_extract(s.settings_json,'$.origin') IN ('auto_makefun','automation')
+                 AND json_extract(f.payload_json,'$.status')='succeeded' AND f.run_id IS NOT NULL
+                 AND f.seq=(SELECT min(seq) FROM event WHERE stream_id=s.id AND type='run.finished')
+                 AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=s.id AND type='session.changed'
+                    AND json_extract(payload_json,'$.patch.archived') IS NOT NULL)",
+            )?;
+            let rows = first_turns.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<(String, String, String, Option<String>)>>>()?)
         })?;
-        Ok(rows
+        let complete = |settings: &str, answer: Option<String>| {
+            let answer: Value = serde_json::from_str(&answer?).ok()?;
+            let settings: Value = serde_json::from_str(settings).ok()?;
+            automation::is_complete(&settings, &sessions::finalized_text(&self.store, &answer)).then_some(())
+        };
+        Ok(finished
             .into_iter()
-            .filter_map(|(sid, run, raw)| {
-                let value: Value = serde_json::from_str(&raw?).ok()?;
-                marker(&sessions::finalized_text(&self.store, &value)).then_some((sid, run))
-            })
+            .filter_map(|(session, run, settings, answer)| complete(&settings, answer).map(|()| (session, run)))
             .collect())
-    }
-
-    #[cfg(test)]
-    async fn archive_makefun(&self, sid: String, run: String) -> Result<()> {
-        self.archive_automation_session(sid, run).await
     }
 
     pub(crate) async fn run_makefun(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
@@ -470,10 +341,8 @@ impl RuntimeService {
                         Ok::<_, Error>(())
                     }
                     .await;
-                    if let Err(e) = result {
-                        if e.message != "MAKEFUN_UNSUPPORTED_ROUTE" {
-                            self.makefun_failure(e.message);
-                        }
+                    if let Err(error) = result {
+                        self.automation_failed(AUTO_MAKEFUN_ID, &error);
                     }
                     check = false;
                 }
@@ -489,5 +358,6 @@ impl RuntimeService {
         }
     }
 }
+
 #[cfg(test)]
 mod tests;

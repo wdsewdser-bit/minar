@@ -1,3 +1,4 @@
+use super::super::test_support::{command as cmd, Fixture};
 use super::*;
 
 #[test]
@@ -9,6 +10,53 @@ fn cron_parser_handles_wildcards_steps_ranges_and_lists() {
     assert!(parse_cron("bad cron").is_err());
     assert!(parse_cron("60 * * * *").is_err());
     assert!(parse_cron("*/0 * * * *").is_err());
+}
+
+/// The local date and time of the first `count` runs after noon (UTC) on Tuesday, 20 January 2026.
+fn next_runs(expr: &str, count: usize) -> Vec<String> {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let schedule = ScheduleSpec::Cron { expr: expr.to_owned() };
+    let mut now = 1_768_910_400_000;
+    (0..count)
+        .map(|_| {
+            now = schedule.next_run(&db, now).unwrap().expect("a next run");
+            let local = "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch', 'localtime')";
+            db.query_row(local, [now / 1000], |r| r.get(0)).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn the_next_run_of_a_cron_schedule_can_be_months_away() {
+    assert_eq!(next_runs("0 9 1 * *", 2), ["2026-02-01 09:00", "2026-03-01 09:00"]);
+    assert_eq!(
+        next_runs("*/40 8,21 15 6 *", 5)[..],
+        ["2026-06-15 08:00", "2026-06-15 08:40", "2026-06-15 21:00", "2026-06-15 21:40", "2027-06-15 08:00",]
+    );
+    assert_eq!(next_runs("59 23 29 2 *", 1), ["2028-02-29 23:59"]);
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let never = ScheduleSpec::Cron { expr: "0 0 30 2 *".to_owned() };
+    assert_eq!(never.next_run(&db, 1_768_910_400_000).unwrap(), None);
+}
+
+#[test]
+fn a_cron_schedule_with_both_day_fields_runs_on_the_days_of_either() {
+    let monday_or_first = ["2026-01-26 09:00", "2026-02-01 09:00", "2026-02-02 09:00"];
+    assert_eq!(next_runs("0 9 1 * 1", 3), monday_or_first);
+    // A star leaves the choice to the other field, also with a step: the first of the month, if it is a Sunday.
+    assert_eq!(next_runs("0 9 1 * */7", 2), ["2026-02-01 09:00", "2026-03-01 09:00"]);
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let minutes = "SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER) / 60";
+    let at = |local: &str| db.query_row(minutes, [local], |r| r.get::<_, i64>(0)).unwrap();
+    let cron = parse_cron("0 9 1 * 1").unwrap();
+    for day in monday_or_first {
+        let slot = at(day);
+        assert_eq!(cron.last_due(&db, slot - 100, slot + 7).unwrap(), Some(slot), "{day}");
+        assert_eq!(cron.last_due(&db, slot, slot + 7).unwrap(), None, "the slot of {day} is claimed");
+    }
+    let tuesday = at("2026-01-27 09:00");
+    assert_eq!(cron.last_due(&db, tuesday - 100, tuesday + 7).unwrap(), None);
 }
 
 #[test]
@@ -24,7 +72,6 @@ fn is_due_never_skips_after_5s_stall() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automation_rpc_crud_run_and_makefun_migration() {
-    use super::super::test_support::{command as cmd, Fixture};
     let f = Fixture::new();
     let ws = tempfile::tempdir().unwrap();
 
@@ -141,12 +188,19 @@ async fn automation_rpc_crud_run_and_makefun_migration() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_tick_still_runs_a_due_cron_exactly_once() {
-    use super::super::test_support::{command as cmd, Fixture};
     let f = Fixture::new();
     let ws = tempfile::tempdir().unwrap();
     let now = auth::now_ms() / MINUTE_MS * MINUTE_MS + 20_000;
     let due = now / MINUTE_MS - 5;
-    let (minute, hour, ..) = local_fields(&f.service.store, due * 60).unwrap();
+    let (hour, minute) = f
+        .service
+        .store
+        .read_with(|db| {
+            let clock =
+                "SELECT strftime('%H', ?1, 'unixepoch', 'localtime'), strftime('%M', ?1, 'unixepoch', 'localtime')";
+            Ok(db.query_row(clock, [due * 60], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?)
+        })
+        .unwrap();
     let body = json!({
         "id": "late", "name": "Late", "enabled": true, "prompt_template": "go",
         "schedule": { "kind": "cron", "expr": format!("{minute} {hour} * * *") },
@@ -179,7 +233,6 @@ async fn a_late_tick_still_runs_a_due_cron_exactly_once() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repeated_run_command_opens_one_session() {
-    use super::super::test_support::{command as cmd, Fixture};
     let f = Fixture::new();
     let ws = tempfile::tempdir().unwrap();
     f.service
@@ -232,4 +285,128 @@ fn workspace_prompt_file_is_loaded_in_public_json_and_synced_on_save() {
     let public = a.to_public_json(json!({"running": 0}));
     assert_eq!(public["prompt_template"], real_prompt);
     assert!(public["prompt_file"].as_str().unwrap().ends_with("prompt.md"));
+}
+
+#[test]
+fn an_interval_of_whole_days_starts_at_local_midnight() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let now = 1_768_910_400_000;
+    let day = 24 * HOUR_MS;
+    for days in [1, 2, 7] {
+        let schedule = ScheduleSpec::Interval { minutes: days * 24 * 60 };
+        let first = schedule.next_run(&db, now).unwrap().unwrap();
+        assert!(now < first && first <= now + i64::from(days) * day);
+        assert_eq!(schedule.current_slot(&db, first).unwrap(), Some(first));
+        for run in [first, schedule.next_run(&db, first).unwrap().unwrap()] {
+            let local = "SELECT strftime('%H:%M', ?1, 'unixepoch', 'localtime')";
+            let local: String = db.query_row(local, [run / 1000], |r| r.get(0)).unwrap();
+            assert_eq!(local, "00:00", "every {days} days");
+        }
+    }
+}
+
+fn automation(id: &str, enabled: bool, schedule: Value, root: &Path) -> Value {
+    json!({
+        "id": id, "name": id, "enabled": enabled, "schedule": schedule,
+        "prompt_template": "go", "workspace_root": root.to_string_lossy(),
+    })
+}
+
+/// The web UI shows the next run when a schedule is saved. The first run is that one and none before it.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_schedule_waits_for_the_run_that_is_shown() {
+    let f = Fixture::new();
+    let ws = tempfile::tempdir().unwrap();
+    for (id, schedule) in [
+        ("hourly", json!({ "kind": "hourly" })),
+        ("interval", json!({ "kind": "interval", "minutes": 90 })),
+        ("daily", json!({ "kind": "interval", "minutes": 1440 })),
+        ("cron", json!({ "kind": "cron", "expr": "* * * * *" })),
+    ] {
+        let saved: WorkflowAutomation =
+            serde_json::from_value(automation(id, true, schedule.clone(), ws.path())).unwrap();
+        let claim = |at: i64| f.service.claim_generic_automation(&saved, at).unwrap();
+        let save = |command: &str| {
+            let body = automation(id, true, schedule.clone(), ws.path());
+            let saved = f.service.automation_save(&f.admin, cmd(command, json!({ "automation": body }))).unwrap();
+            saved["automation"]["status"]["next_run_at_ms"].as_i64().unwrap()
+        };
+        let shown = save(&format!("{id}-new"));
+        assert!(!claim(shown - 1), "{id} runs before its time");
+        assert!(claim(shown), "{id}");
+
+        // Saving it again does not swallow a run that is due.
+        let slot = format!("automation:slot:{id}");
+        f.service.store.write_with(move |tx, _| harness_store::meta::set(tx, &slot, &0)).unwrap();
+        save(&format!("{id}-again"));
+        assert!(claim(auth::now_ms()), "{id} lost its run");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automations_saved_at_the_same_time_are_all_kept() {
+    let f = Fixture::new();
+    let ws = tempfile::tempdir().unwrap();
+    let ids: Vec<String> = (0..8).map(|n| format!("parallel-{n}")).collect();
+    let service = &f.service;
+    std::thread::scope(|threads| {
+        for id in &ids {
+            let body = automation(id, false, json!({ "kind": "manual" }), ws.path());
+            let save = cmd(&format!("save-{id}"), json!({ "automation": body }));
+            threads.spawn(|| service.automation_save(&f.admin, save).unwrap());
+        }
+    });
+    let mut kept: Vec<String> = load_automations(&service.store).unwrap().into_iter().map(|a| a.id).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ids);
+}
+
+/// All settings of the machine are in one row. Writing a new row for one of them would lose the others.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machine_settings_that_cannot_be_read_are_not_replaced() {
+    let f = Fixture::new();
+    // SQLite reads this number, serde_json does not.
+    let broken = r#"{"ultra_default_tiers":["high"],"number":1e999}"#;
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            let sql = "INSERT INTO config_entry(scope,owner_id,revision,body_json) VALUES('machine','default',1,?1)";
+            Ok(tx.execute(sql, [broken])?)
+        })
+        .unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let body = automation(AUTO_MAKEFUN_ID, false, json!({ "kind": "hourly" }), ws.path());
+    f.service.automation_save(&f.admin, cmd("save", json!({ "automation": body }))).unwrap_err();
+    let settings = json!({ "scope": "machine", "auto_makefun": { "enabled": false, "limit": 3 } });
+    f.service.features_set(&f.admin, cmd("set", settings)).await.unwrap_err();
+
+    assert!(load_automations(&f.service.store).unwrap().is_empty(), "half of the refused command was stored");
+    let stored = "SELECT body_json FROM config_entry WHERE scope='machine'";
+    let stored: String = f.service.store.read_with(|db| Ok(db.query_row(stored, [], |r| r.get(0))?)).unwrap();
+    assert_eq!(stored, broken);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_start_leaves_its_reason_and_no_folder() {
+    let f = Fixture::new();
+    let ws = tempfile::tempdir().unwrap();
+    let hourly = automation("audit", true, json!({ "kind": "hourly" }), ws.path());
+    // The model was there when the automation was saved.
+    let mut stored: WorkflowAutomation = serde_json::from_value(hourly.clone()).unwrap();
+    stored.main_model = Some("gone/model".into());
+    f.service.store.write_with(move |tx, _| save_automations(tx, &[stored])).unwrap();
+    let last_error = || f.service.automation_list().unwrap()["automations"][0]["status"]["last_error"].clone();
+
+    let refused = f.service.automation_run(&f.admin, cmd("first", json!({ "id": "audit" }))).await.unwrap_err();
+    assert_eq!(refused.message, ROUTE_REFUSED);
+    f.service.tick_generic_automations(auth::now_ms()).await;
+    assert_eq!(std::fs::read_dir(ws.path()).unwrap().count(), 0, "the folder of a run that never was");
+    assert!(last_error().as_str().is_some_and(|reason| reason.contains("gone")), "{}", last_error());
+    let of_makefun = |db: &rusqlite::Connection| harness_store::meta::get_raw(db, "makefun:last_failure");
+    assert_eq!(f.service.store.read_with(of_makefun).unwrap(), None, "the reason belongs to another automation");
+
+    f.service.automation_save(&f.admin, cmd("repair", json!({ "automation": hourly }))).unwrap();
+    let run = f.service.automation_run(&f.admin, cmd("second", json!({ "id": "audit" }))).await.unwrap();
+    assert_eq!(last_error(), Value::Null, "a good start ends the warning");
+    f.finalized(run["session_id"].as_str().unwrap()).await;
 }

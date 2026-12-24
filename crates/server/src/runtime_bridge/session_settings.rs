@@ -582,44 +582,22 @@ impl RuntimeService {
                         }
                     }
                 }
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT body_json FROM config_entry WHERE scope=?1 AND owner_id=?2",
-                        (&sc, &oid),
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let mut body: Value = existing
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({}));
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("features".to_owned(), f_val);
+                stored_settings::update_config_in_tx(tx, &sc, &oid, |settings| {
+                    settings.insert("features".to_owned(), f_val);
                     if let Some(config) = makefun {
-                        if config.enabled && !obj.get("auto_makefun").is_some_and(|v| v["enabled"] == true) {
-                            // Durable one-shot request, consumed once even across hot GO.
-                            tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES ('makefun:slot','-1')", [])?;
+                        if config.enabled && !settings.get("auto_makefun").is_some_and(|v| v["enabled"] == true) {
+                            auto_makefun::run_soon(tx)?;
                         }
-                        obj.insert("makefun_owner".into(), json!(cmd_clone.device_id.as_str()));
-                        obj.insert("auto_makefun".into(), json!(config));
-                        automation::sync_legacy_makefun_in_tx(
-                            tx,
-                            &config,
-                            Some(cmd_clone.device_id.as_str().to_owned()),
-                        )?;
+                        let owner = cmd_clone.device_id.as_str();
+                        settings.insert("makefun_owner".into(), json!(owner));
+                        settings.insert("auto_makefun".into(), json!(config));
+                        automation::sync_legacy_makefun_in_tx(tx, &config, Some(owner.to_owned()))?;
                     }
                     if let Some(tiers) = ultra_tiers {
-                        obj.insert("ultra_default_tiers".to_owned(), json!(tiers));
+                        settings.insert("ultra_default_tiers".to_owned(), json!(tiers));
                     }
-                }
-                let body_str = serde_json::to_string(&body)?;
-                tx.execute(
-                    "INSERT INTO config_entry (scope, owner_id, revision, body_json)
-                     VALUES (?1, ?2, 1, ?3)
-                     ON CONFLICT(scope, owner_id) DO UPDATE SET
-                        revision = config_entry.revision + 1,
-                        body_json = excluded.body_json",
-                    (&sc, &oid, &body_str),
-                )?;
+                    Ok(())
+                })?;
                 if follow {
                     // 子代理的开关由父会话派发时定下，不跟随 / Subagents keep what their parent dispatched them with.
                     let sessions = tx.prepare("SELECT id, features_json FROM session WHERE parent_session_id IS NULL AND state<>'deleted'")?
@@ -641,12 +619,7 @@ impl RuntimeService {
                         [],
                     )?;
                 }
-                let gseq: u64 = tx.query_row(
-                    "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                    [],
-                    |r| r.get(0),
-                )?;
-                insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
+                persistence::insert_dedupe_only_in_tx(tx, &cmd_clone, &acceptance_str)?;
                 Ok(acceptance)
             })?
         };

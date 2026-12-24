@@ -24,11 +24,15 @@ mod scheduler;
 mod store;
 
 pub(crate) use config::{ScheduleSpec, WorkflowAutomation};
+pub(super) use launch::ROUTE_REFUSED;
 pub(crate) use schedule::is_due;
-pub(super) use store::sync_legacy_makefun_in_tx;
+pub(super) use schedule::next_hour_ms;
+pub(super) use store::{
+    latest_session, read_automations, record_failed_start, running_count, sync_legacy_makefun_in_tx,
+};
 
-use schedule::{local_fields, next_run_ms, parse_cron, CronExpr};
-use store::{automation_running_count, load_automations, record_automation_error, save_automations_in_tx};
+use schedule::parse_cron;
+use store::{claim_slot, claimed_slot, failure_key, last_run_key, load_automations, save_automations};
 
 pub(crate) const AUTO_MAKEFUN_ID: &str = "auto-makefun";
 const META_AUTOMATIONS_KEY: &str = "workflow_automations:v1";
@@ -64,42 +68,30 @@ impl TurnLifecycleHook for AutomationEngine {
         if outcome.status != RunStatus::Succeeded {
             return;
         }
-        // Check legacy auto_makefun markers fast-path + configured generic automation markers.
-        let sid_owned = sid.to_owned();
-        let meta = store
-            .read_with(move |db| {
-                let settings: Option<String> = db
-                    .query_row(
-                        "SELECT settings_json FROM session WHERE id=?1 AND state NOT IN ('archived','deleted')",
-                        [&sid_owned],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                Ok(settings)
-            })
-            .ok()
-            .flatten();
-        let Some(raw) = meta else {
-            return;
-        };
-        let Ok(settings) = serde_json::from_str::<Value>(&raw) else {
-            return;
-        };
-        let origin = settings["origin"].as_str().unwrap_or("");
-        if !matches!(origin, "auto_makefun" | "automation") {
-            return;
-        }
-        let matched = if let Some(markers) = settings.get("completion_markers").and_then(Value::as_array) {
-            let marker_strs: Vec<&str> = markers.iter().filter_map(Value::as_str).collect();
-            outcome.assistant_text.lines().any(|line| marker_strs.iter().any(|m| m.trim() == line.trim()))
-        } else {
-            auto_makefun::has_completion_marker(&outcome.assistant_text)
-        };
-        if matched {
+        let settings = store.read_with(|db| {
+            Ok(db.query_row(
+                "SELECT settings_json FROM session WHERE id=?1 AND state NOT IN ('archived','deleted')
+                 AND json_extract(settings_json,'$.origin') IN ('auto_makefun','automation')",
+                [sid],
+                |r| r.get::<_, String>(0),
+            )?)
+        });
+        let settings = settings.ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        if settings.is_some_and(|settings| is_complete(&settings, &outcome.assistant_text)) {
             self.archives.lock().expect("automation archives").push((sid.to_owned(), outcome.run_id.to_string()));
             self.wake.notify_one();
         }
     }
+}
+
+/// Whether the answer says that the work of an automatic session is done: a line of it is one of the markers that the
+/// session was started with. The first make.fun sessions name none.
+pub(super) fn is_complete(session_settings: &Value, answer: &str) -> bool {
+    let Some(markers) = session_settings["completion_markers"].as_array() else {
+        return auto_makefun::has_completion_marker(answer);
+    };
+    let markers: Vec<&str> = markers.iter().filter_map(Value::as_str).map(str::trim).collect();
+    answer.lines().map(str::trim).any(|line| !line.is_empty() && markers.contains(&line))
 }
 
 /// Configure `SessionToolRunner` from persisted `session.settings_json`.
@@ -123,5 +115,6 @@ pub(super) fn configure_runner(runner: &mut SessionToolRunner, settings_raw: &st
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests;

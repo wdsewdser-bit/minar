@@ -1,5 +1,6 @@
 use super::super::test_support::{command as cmd, Fixture};
 use super::*;
+use automation::WorkflowAutomation;
 
 async fn save(f: &Fixture, id: &str, enabled: bool, limit: u8) -> Result<Value> {
     f.service
@@ -14,16 +15,9 @@ async fn save(f: &Fixture, id: &str, enabled: bool, limit: u8) -> Result<Value> 
         .await
 }
 fn create(f: &Fixture, id: &str) -> String {
-    f.service
-        .create_with_origin(
-            &f.admin,
-            cmd(id, json!({"workspace_id":"isolated", "policy_id":"auto_approve"})),
-            Some(&Settings::default()),
-        )
-        .unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .into()
+    let makefun = WorkflowAutomation::from_makefun_settings(&Settings::default(), Some(f.admin.id.clone()));
+    let session = cmd(id, json!({"workspace_id":"isolated", "policy_id":"auto_approve"}));
+    f.service.create_session(&f.admin, session, Some(&makefun)).unwrap()["session_id"].as_str().unwrap().into()
 }
 
 #[test]
@@ -264,10 +258,10 @@ async fn count_active_roots_only_and_consume_full_slot() {
 #[test]
 fn exact_marker_lines() {
     for text in ["[auto-makefun:none]", "报告\r\n  [auto-makefun:done] \r\n尾注"] {
-        assert!(marker(text));
+        assert!(has_completion_marker(text));
     }
     for text in ["", "[auto-makefun:other]", "例：[auto-makefun:none]", "[auto-makefun:done]!"] {
-        assert!(!marker(text));
+        assert!(!has_completion_marker(text));
     }
 }
 
@@ -290,7 +284,7 @@ async fn archive_only_internal_origin_and_show_in_directory() {
         .iter()
         .any(|s| s["session_id"] == auto && s["origin"] == "auto_makefun"));
     for sid in [&manual, &auto] {
-        f.service.archive_makefun(sid.clone(), format!("run-{sid}")).await.unwrap();
+        f.service.archive_automation_session(sid.clone(), format!("run-{sid}")).await.unwrap();
         assert!(
             !sessions::is_archived(&f.service.store, sid).unwrap() // neither session has a completed automatic opening
         );
@@ -325,8 +319,34 @@ async fn recovery_only_archives_unattended_automatic_openings() {
         )
         .await
         .unwrap();
-    f.service.archive_makefun(sid.clone(), recovered[0].1.clone()).await.unwrap();
+    f.service.archive_automation_session(sid.clone(), recovered[0].1.clone()).await.unwrap();
     assert!(!sessions::is_archived(&f.service.store, &sid).unwrap());
+}
+
+/// Each automation has markers of its own.
+#[harness_fixture_test::test]
+async fn a_restart_archives_the_finished_runs_of_every_automation() {
+    let f = Fixture::new();
+    let audit = json!({ "id": "audit", "name": "Audit", "completion_markers": ["[audit:done]"] });
+    let audit: WorkflowAutomation = serde_json::from_value(audit).unwrap();
+    let mut started = vec![];
+    for (id, answer) in [("done", "All is well.\n [audit:done]"), ("open", "[auto-makefun:done]")] {
+        let session = cmd(id, json!({ "workspace_id": "isolated", "policy_id": "auto_approve" }));
+        let session = f.service.create_session(&f.admin, session, Some(&audit)).unwrap();
+        let sid = session["session_id"].as_str().unwrap().to_owned();
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: answer.into() }]);
+        let opening = json!({
+            "session_id": sid, "content": [{ "type": "text", "text": "start" }], "skip_prefetch": true,
+        });
+        f.service.turn_send(&f.admin, cmd(&format!("automation-send-{id}"), opening)).await.unwrap();
+        f.finalized(&sid).await;
+        started.push(sid);
+    }
+    let recovered = f.restart().recover_archives().unwrap();
+    assert_eq!(recovered.iter().map(|(sid, _)| sid).collect::<Vec<_>>(), [&started[0]]);
+    let (sid, run) = recovered[0].clone();
+    f.service.archive_automation_session(sid.clone(), run).await.unwrap();
+    assert!(sessions::is_archived(&f.service.store, &sid).unwrap());
 }
 
 #[harness_fixture_test::test]
