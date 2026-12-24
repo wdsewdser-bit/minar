@@ -174,15 +174,15 @@ impl RuntimeService {
         Ok(user)
     }
 
-    /// Both normal admission and AttachRunningStep feed this same terminal supervisor.
-    /// It does not re-run preparation, register a second request, or deliver two receipts.
+    /// Waits for the end of a user turn and stores what follows from it. A turn that was started here and one that was
+    /// taken over from another process both end here: nothing is prepared, requested or delivered a second time.
     pub(in crate::runtime_bridge) async fn finish_user_reply(
         &self,
         sid: String,
         handle: SessionActorHandle,
         user: Arc<UserEpilogue>,
         pending: PendingSubmission,
-        reply_rx: oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>,
+        reply: TurnReply,
     ) {
         let key = (sid.clone(), user.input_id.clone());
         let guard = self
@@ -196,169 +196,142 @@ impl RuntimeService {
                 guard.waiting_for(stage);
             }
         };
-        let (dispatcher, store, registry) = (self.dispatcher.clone(), self.store.clone(), self.registry.clone());
-        let inp_id = user.input_id.clone();
-        let mut outcome = match reply_rx.await {
-            Ok(Ok(o)) => o,
+        let (dispatcher, store, registry) = (&self.dispatcher, &self.store, &self.registry);
+        let outcome = match reply.await {
+            Ok(Ok(outcome)) => outcome,
             Ok(Err(RuntimeError::ActorClosed)) | Err(_) => return, // recovery uses the durable claim/start barrier
-            Ok(Err(err)) => {
-                append_observed_event(
-                    &dispatcher,
-                    &sid,
-                    "input.cancelled",
-                    None,
-                    json!({"input_id": inp_id, "reason": err.to_string()}),
-                    None,
-                    auth::now_ms(),
-                );
-                return;
-            }
+            Ok(Err(error)) => return cancel_input(dispatcher, &sid, &user.input_id, &error),
         };
+        let run = outcome.run_id.as_str().to_owned();
 
         waiting_for("context_snapshot");
-        let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
-        if let (Ok(ctx), Ok(snap)) = (handle.context_snapshot().await, handle.snapshot().await) {
-            let source = serde_json::to_value(ctx.window_usage_source)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "local_estimated".into());
-            let provider = snap.active.provider_id.as_str();
-            let model = &snap.active.model_id;
-            let reported = if outcome.status != RunStatus::Succeeded || source == "local_estimated" {
-                context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
-            } else {
-                None
-            };
-            let mut value = if let Some((tokens, at_ms)) = reported {
-                let mut value = registry.context_usage_value(provider, model, tokens, "reported_canonical");
+        let quota = turn_quota::request_end_sample(registry, store, &sid, &run);
+        self.note_context_usage(&sid, &handle, &outcome).await;
+        let note = |kind, payload| append_observed_event(dispatcher, &sid, kind, None, payload, None, auth::now_ms());
+        if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) = &outcome.squash_outcome {
+            note("provider.warning", json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}));
+        }
+        if registry.decision.config().prefetch_next {
+            note("prefetch.turn_link", json!({"input_id":user.input_id,"run_id":run}));
+        }
+        if let Some(observations) = self.turn_observations(&sid).filter(|_| user.tracks_observations()) {
+            waiting_for("prefetch_outcome");
+            self.note_prefetch_outcome(&sid, &user, &outcome, observations.take(&run)).await;
+        }
+
+        waiting_for("terminal_commit");
+        let Some(outcome) = self.store_outcome(&sid, &user, outcome, pending).await else { return };
+        automation::TurnLifecycleHook::on_turn_finished(&registry.makefun, store, &sid, &outcome);
+        // A hot continuation is admitted only after the durable terminal event.
+        // The actor can become idle before its server supervisor writes that event.
+        let continues = |event: &PersistentEvent| match event {
+            PersistentEvent::RunFinished { reason, .. } => reason == "hot_deploy_continued",
+            _ => false,
+        };
+        if outcome.events.iter().any(continues) {
+            if let Some(session) = self.sessions.lock().unwrap().get(&sid) {
+                session.session_tool_runner.jobs.wake_notifications();
+            }
+        }
+        waiting_for("auto_handoff");
+        let quota_write = quota.map(|sample| sample.persist(store.clone(), sid.clone(), run.clone()));
+        let (gate, input) = (self.session_gate(&sid), &user.input_id);
+        consider_auto_handoff(registry, store, dispatcher, &gate, &self.rewinding, &sid, &run, input, &outcome).await;
+        // Keep the managed drain barrier until the optional asynchronous write is done.
+        if let Some(write) = quota_write.filter(|_| guard.is_some()) {
+            waiting_for("quota_write");
+            let _ = write.await;
+        }
+    }
+
+    /// Stores how full the window is after the turn. A turn that was cut short has no count of its own: the last count
+    /// that the provider reported is closer than an estimate.
+    async fn note_context_usage(&self, sid: &str, handle: &SessionActorHandle, outcome: &harness_runtime::TurnOutcome) {
+        let (Ok(context), Ok(snapshot)) = (handle.context_snapshot().await, handle.snapshot().await) else { return };
+        let (provider, model) = (snapshot.active.provider_id.as_str(), &snapshot.active.model_id);
+        let settled = outcome.status == RunStatus::Succeeded;
+        let source = json!(context.window_usage_source).as_str().unwrap_or("local_estimated").to_owned();
+        let reported = if !settled || source == "local_estimated" {
+            context_usage::last_reported_usage(&self.store, sid, provider, model, None).ok().flatten()
+        } else {
+            None
+        };
+        let usage = |tokens, source| self.registry.context_usage_value(provider, model, tokens, source);
+        let mut value = match reported {
+            Some((tokens, at_ms)) => {
+                let mut value = usage(tokens, "reported_canonical");
                 value["observed_at_ms"] = json!(at_ms);
                 value
-            } else {
-                registry.context_usage_value(provider, model, ctx.effective_window_tokens, &source)
-            };
-            value["settled"] = json!(outcome.status == RunStatus::Succeeded);
-            append_observed_event(
-                &dispatcher,
-                &sid,
-                "context.usage",
-                Some(outcome.run_id.as_str()),
-                value,
-                None,
-                auth::now_ms(),
-            );
-        }
-        if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) = &outcome.squash_outcome {
-            append_observed_event(
-                &dispatcher,
-                &sid,
-                "provider.warning",
-                None,
-                json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),
-                None,
-                auth::now_ms(),
-            );
-        }
-        let run_id_str = outcome.run_id.as_str().to_owned();
-        if registry.decision.config().prefetch_next {
-            append_observed_event(
-                &dispatcher,
-                &sid,
-                "prefetch.turn_link",
-                None,
-                json!({"input_id":inp_id,"run_id":run_id_str}),
-                None,
-                auth::now_ms(),
-            );
-        }
-        // Compare what this turn read with what prefetch gave it. Agent mode also records its cost.
-        if let Some(prefetch_observations) = self.turn_observations(&sid).filter(|_| user.tracks_observations()) {
-            waiting_for("prefetch_outcome");
-            let (reads, tool_inputs) = prefetch_observations.take(&run_id_str);
-            let status_str = serde_json::to_value(outcome.status)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let meta = crate::prefetch_outcome::PrefetchOutcomeMeta {
-                prefetch_mode: user.prefetch_mode.clone(),
-                subagent: user.agent.clone(),
-            };
-            write_prefetch_outcome_with_meta(
-                &dispatcher,
-                &sid,
-                &inp_id,
-                &run_id_str,
-                &status_str,
-                &user.slices,
-                &reads,
-                crate::prefetch_outcome::TurnSignals { final_text: &outcome.assistant_text, tool_inputs: &tool_inputs },
-                Some(&meta),
-            );
-            let reg_ao = Arc::clone(&registry);
-            let sid_ao = sid.clone();
-            let inp_ao = inp_id.clone();
-            let _ = tokio::task::spawn_blocking(move || reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))).await;
-        }
-        waiting_for("terminal_commit");
-        let finalized = {
-            let user = Arc::clone(&user);
-            let (dispatcher, store, registry, sid, run_id) =
-                (dispatcher.clone(), store.clone(), registry.clone(), sid.clone(), run_id_str.clone());
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = finalize_turn_outcome(
-                    &dispatcher,
-                    &store,
-                    &registry,
-                    &sid,
-                    &run_id,
-                    &user.features,
-                    &mut outcome,
-                    pending,
-                    user.input_id.starts_with("jinp_"),
-                    None,
-                ) {
-                    record_runtime_error(&dispatcher, &sid, Some(&run_id), "run.terminal", &error.to_string());
-                    None
-                } else {
-                    Some(outcome)
-                }
-            })
-            .await
+            }
+            None => usage(context.effective_window_tokens, &source),
         };
-        if let Ok(Some(outcome)) = finalized {
-            automation::TurnLifecycleHook::on_turn_finished(&registry.makefun, &store, &sid, &outcome);
-            // A hot continuation is admitted only after the durable terminal event.
-            // The actor can become idle before its server supervisor writes that event.
-            if outcome.events.iter().any(|e| {
-                matches!(e,
-                PersistentEvent::RunFinished { reason, .. } if reason == "hot_deploy_continued")
-            }) {
-                if let Some(s) = self.sessions.lock().unwrap().get(&sid) {
-                    s.session_tool_runner.jobs.wake_notifications();
-                }
-            }
-            waiting_for("auto_handoff");
-            let quota_write = quota.map(|q| q.persist(store.clone(), sid.clone(), run_id_str.clone()));
-            let session_gate = self.session_gate(&sid);
-            consider_auto_handoff(
-                &registry,
-                &store,
-                &dispatcher,
-                &session_gate,
-                &self.rewinding,
+        value["settled"] = json!(settled);
+        let run = outcome.run_id.as_str();
+        append_observed_event(&self.dispatcher, sid, "context.usage", Some(run), value, None, auth::now_ms());
+    }
+
+    /// Compares what the turn read with what the prefetch gave it. A prefetch that costs more than it saves is switched
+    /// off.
+    async fn note_prefetch_outcome(
+        &self,
+        sid: &str,
+        user: &UserEpilogue,
+        outcome: &harness_runtime::TurnOutcome,
+        (reads, tool_inputs): (Vec<ObservedRead>, String),
+    ) {
+        let status = json!(outcome.status);
+        let meta = crate::prefetch_outcome::PrefetchOutcomeMeta {
+            prefetch_mode: user.prefetch_mode.clone(),
+            subagent: user.agent.clone(),
+        };
+        write_prefetch_outcome_with_meta(
+            &self.dispatcher,
+            sid,
+            &user.input_id,
+            outcome.run_id.as_str(),
+            status.as_str().unwrap_or_default(),
+            &user.slices,
+            &reads,
+            crate::prefetch_outcome::TurnSignals { final_text: &outcome.assistant_text, tool_inputs: &tool_inputs },
+            Some(&meta),
+        );
+        let (registry, sid, input_id) = (Arc::clone(&self.registry), sid.to_owned(), user.input_id.clone());
+        let _ = tokio::task::spawn_blocking(move || registry.check_prefetch_auto_off(&sid, Some(&input_id))).await;
+    }
+
+    /// The outcome after its terminal event was stored, or None if that failed.
+    async fn store_outcome(
+        &self,
+        sid: &str,
+        user: &Arc<UserEpilogue>,
+        mut outcome: harness_runtime::TurnOutcome,
+        pending: PendingSubmission,
+    ) -> Option<harness_runtime::TurnOutcome> {
+        let (service, user, sid) = (self.clone(), Arc::clone(user), sid.to_owned());
+        let stored = tokio::task::spawn_blocking(move || {
+            let run = outcome.run_id.as_str().to_owned();
+            let by_notification = user.input_id.starts_with("jinp_");
+            let stored = finalize_turn_outcome(
+                &service.dispatcher,
+                &service.store,
+                &service.registry,
                 &sid,
-                &run_id_str,
-                &inp_id,
-                &outcome,
-            )
-            .await;
-            if guard.is_some() {
-                // Keep the managed drain barrier until the optional asynchronous write is done.
-                if let Some(write) = quota_write {
-                    waiting_for("quota_write");
-                    let _ = write.await;
+                &run,
+                &user.features,
+                &mut outcome,
+                pending,
+                by_notification,
+                None,
+            );
+            match stored {
+                Ok(()) => Some(outcome),
+                Err(error) => {
+                    record_runtime_error(&service.dispatcher, &sid, Some(&run), "run.terminal", &error.to_string());
+                    None
                 }
             }
-        }
+        });
+        stored.await.ok().flatten()
     }
 }
 

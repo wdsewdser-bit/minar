@@ -64,7 +64,7 @@ fn rank_files(prompt: &PrefetchPrompt, decision: &TurnDecision, threshold: f64) 
 }
 
 impl ProviderPrefetchModel {
-    fn timings(&self) -> std::sync::MutexGuard<'_, PrefetchStageTimings> {
+    pub(super) fn timings(&self) -> std::sync::MutexGuard<'_, PrefetchStageTimings> {
         self.timings.lock().expect("timings")
     }
 

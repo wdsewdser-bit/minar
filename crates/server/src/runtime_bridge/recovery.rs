@@ -126,15 +126,7 @@ impl RuntimeService {
                 )
             };
             if let Err(error) = restore() {
-                append_observed_event(
-                    &self.dispatcher,
-                    &sid,
-                    "input.cancelled",
-                    None,
-                    json!({"input_id":id,"reason":format!("restart admission: {error}")}),
-                    None,
-                    auth::now_ms(),
-                );
+                turns::cancel_input(&self.dispatcher, &sid, id, &format_args!("restart admission: {error}"));
             }
         }
     }

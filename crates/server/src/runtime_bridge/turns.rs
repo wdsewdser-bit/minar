@@ -15,6 +15,15 @@ pub(super) use finalize::finalize_turn_outcome;
 pub(super) use interrupt::cancel_with_agy_fallback;
 pub(super) use supervisor::{HotUserEpilogue, TrackedUserTurn, UserEpilogue};
 
+/// Comes when the turn is over.
+pub(super) type TurnReply = oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>;
+
+/// The input will never run. Clients show it with the reason.
+pub(super) fn cancel_input(dispatcher: &Dispatcher, sid: &str, input_id: &str, reason: &dyn std::fmt::Display) {
+    let payload = json!({"input_id":input_id,"reason":reason.to_string()});
+    append_observed_event(dispatcher, sid, "input.cancelled", None, payload, None, auth::now_ms());
+}
+
 // Accepted inputs awaiting prefetch also block rewinds; Drop releases every failure path.
 pub(super) struct PendingSubmission {
     counts: Arc<Mutex<HashMap<String, usize>>>,
