@@ -38,6 +38,7 @@ impl SessionToolRunner {
             squash: script.squash,
             hint: script.hint,
             timeout_ms: script.timeout_ms.unwrap_or(tool_dispatch::default_timeout().as_millis() as u64),
+            lifetime_ms: self.api_child.is_some().then(|| tool_dispatch::kept_script_lifetime().as_millis() as u64),
             lease_ready: None,
         };
         let runner = self.clone();
@@ -89,13 +90,17 @@ impl SessionToolRunner {
         // The normal guest/callback watchdog fires first. The outer guard also
         // covers stalled collectors and settlement, as in the initial dispatch.
         let outer = tokio.spawn({
-            let jobs = self.jobs.clone();
+            let (jobs, calls) = (self.jobs.clone(), self.kept_calls.clone());
             let id = cfg.job.record.job_id.clone();
+            let held = cfg.job.held.then(|| cfg.job.call_id.clone());
             let left = cfg.lifetime_deadline().saturating_sub(now_ms()).max(0) as u64;
             async move {
                 crate::agy_mcp::jobs::wait_run_code_watchdog(&jobs, &id, Duration::from_millis(left)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let message = "TIMEOUT: background run_code exceeded its original lifetime limit";
+                if let Some(call) = held {
+                    calls.publish(&call, &tool_dispatch::failed(message));
+                }
                 jobs.finish_job_with_result(
                     &id,
                     harness_tools::JobState::TimedOut,
@@ -138,6 +143,9 @@ impl SessionToolRunner {
             } else {
                 harness_tools::JobState::Succeeded
             };
+            if cfg.job.held {
+                runner.kept_calls.publish(&cfg.job.call_id, &result);
+            }
             runner.jobs.finish_job_with_result(
                 &cfg.job.record.job_id,
                 state,

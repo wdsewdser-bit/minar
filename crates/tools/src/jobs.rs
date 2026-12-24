@@ -68,6 +68,15 @@ impl Drop for ForegroundSlot {
     }
 }
 
+impl Execution {
+    /// The job runs, has time left, and is in no approval and no file transaction.
+    fn can_change_hands(&self) -> bool {
+        !self.steer_blocked
+            && self.protection == 0
+            && matches!(self.phase, ExecutionPhase::RunningUntil(deadline) if Instant::now() < deadline)
+    }
+}
+
 impl JobExecution {
     pub fn start_until(&self, deadline: Instant) -> JobExecutionGuard {
         self.0.lock().unwrap().phase = ExecutionPhase::RunningUntil(deadline);
@@ -345,6 +354,8 @@ struct JobEntry {
     record: JobRecord,
     cancel: CancelToken,
     background: bool,
+    /// Its call is frozen for a hot switch. The job goes on, and the call comes back for the result.
+    held: bool,
     explicit_background: bool,
     result: Option<String>,
     result_ref: Option<BlobRef>,
@@ -353,6 +364,24 @@ struct JobEntry {
     settled: bool,
     keeper_bash: Option<crate::exec::keeper::BashSlot>,
     run_code_owner: RunCodeOwner,
+}
+
+impl JobEntry {
+    /// No open call of this process waits for the job, so the next process can take it over.
+    fn detached(&self) -> bool {
+        self.background || self.held
+    }
+
+    fn can_hold(&self) -> bool {
+        !self.settled
+            && !self.record.state.is_terminal()
+            && (self.held
+                || self
+                    .cancel
+                    .execution
+                    .as_ref()
+                    .is_some_and(|execution| execution.0.lock().unwrap().can_change_hands()))
+    }
 }
 
 /// In the hot manifest only: the launch is immutable (the user-facing daemon name is not).
@@ -582,6 +611,7 @@ impl JobRegistry {
                     record: record.clone(),
                     cancel,
                     background,
+                    held: false,
                     explicit_background: false,
                     result: None,
                     result_ref: None,
@@ -663,13 +693,7 @@ impl JobRegistry {
         }
         let execution = entry.cancel.execution.clone();
         let mut execution = execution.as_ref().map(|e| e.0.lock().unwrap());
-        if matches!(reason, "user_steer" | "hot_update")
-            && execution.as_ref().is_none_or(|e| {
-                e.steer_blocked
-                    || e.protection > 0
-                    || !matches!(e.phase, ExecutionPhase::RunningUntil(deadline) if Instant::now() < deadline)
-            })
-        {
+        if matches!(reason, "user_steer" | "hot_update") && execution.as_ref().is_none_or(|e| !e.can_change_hands()) {
             return Ok(false);
         }
         if let Some(execution) = &execution {
@@ -733,6 +757,39 @@ impl JobRegistry {
         if let Some(entry) = jobs.get_mut(id.as_str()).filter(|e| !e.background && !e.record.state.is_terminal()) {
             entry.cancel.cancel();
         }
+    }
+
+    /// The call of a running job is about to be frozen for a hot switch: from now on the job goes on without it.
+    /// `None` if the job cannot change hands at this instant.
+    pub fn hold_call(&self, call: &CallId) -> Option<JobId> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let entry = jobs.values_mut().find(|e| e.call_id.as_ref() == Some(call) && e.can_hold())?;
+        entry.held = true;
+        Some(entry.record.job_id.clone())
+    }
+
+    /// Whether [`Self::hold_call`] would succeed for the call of this job.
+    pub fn can_hold(&self, id: &JobId) -> bool {
+        self.jobs.lock().unwrap().get(id.as_str()).is_some_and(JobEntry::can_hold)
+    }
+
+    /// Stop the jobs of a call that nobody waits for any more.
+    pub fn cancel_call(&self, call: &CallId) {
+        let jobs = self.jobs.lock().unwrap();
+        let open = jobs.values().filter(|e| e.call_id.as_ref() == Some(call) && !e.record.state.is_terminal());
+        let tokens: Vec<_> = open.map(|e| e.cancel.clone()).collect();
+        drop(jobs);
+        tokens.iter().for_each(CancelToken::cancel);
+    }
+
+    /// Whether a job of this call is running or about to settle.
+    pub fn has_call(&self, call: &CallId) -> bool {
+        self.jobs.lock().unwrap().values().any(|e| e.call_id.as_ref() == Some(call) && !e.settled)
+    }
+
+    /// The job can go to the next process: it runs in the background, or its call is frozen.
+    pub fn is_detached_call(&self, id: &JobId) -> bool {
+        self.jobs.lock().unwrap().get(id.as_str()).is_some_and(|e| e.detached() && e.origin_run.is_some())
     }
 
     pub fn is_settled(&self, id: &JobId) -> bool {

@@ -310,6 +310,7 @@ pub struct SessionToolRunner {
     keeper_bash_enabled: Arc<AtomicBool>,
     script_lane: tool_dispatch::ToolLane,
     keeper_run_code: keeper_run_code::RunCodeSlot,
+    kept_calls: tool_dispatch::KeptCalls,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,
     is_subagent: bool,

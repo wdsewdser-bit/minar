@@ -12,14 +12,18 @@ pub(super) struct Config {
     pub(super) squash: bool,
     pub(super) hint: Option<harness_runtime::SoftGateHint>,
     pub(super) timeout_ms: u64,
+    /// Set if the whole call may take longer than the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lifetime_ms: Option<u64>,
     #[serde(skip)]
     pub(super) lease_ready: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Config {
     pub(super) fn lifetime_deadline(&self) -> i64 {
-        let lifetime = crate::agy_mcp::jobs::run_code_lifetime(self.timeout_ms);
-        self.job.record.created_at_ms.saturating_add(lifetime.as_millis() as i64)
+        let lifetime =
+            self.lifetime_ms.unwrap_or(crate::agy_mcp::jobs::run_code_lifetime(self.timeout_ms).as_millis() as u64);
+        self.job.record.created_at_ms.saturating_add(lifetime as i64)
     }
 }
 
@@ -89,6 +93,10 @@ pub(in crate::runtime_bridge) struct RunCodeHandoff {
 }
 
 impl RunCodeHandoff {
+    pub(in crate::runtime_bridge) fn is_held(&self) -> bool {
+        self.cfg.job.held
+    }
+
     pub(in crate::runtime_bridge) fn holds_write_lease(&self) -> bool {
         matches!(&self.driver, Driver::Saved { boundary: Boundary::Call(_, wait), .. }
             if matches!(wait.as_ref(), HostWait::Verify { .. }))

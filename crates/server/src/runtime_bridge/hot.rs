@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 mod hold;
 
 pub const HOT_HANDOFF_VERSION: u32 = 6;
+/// A manifest with commands whose calls are frozen. A release that does not know such calls must refuse it: it would
+/// take the commands for background jobs, and the calls would get no answer.
+const WITH_HELD_CALLS: u32 = 7;
 type Hot<T> = std::result::Result<T, String>;
 
 /// Why the old brain did not hand over its turns.
@@ -101,7 +104,7 @@ struct Manifest {
 }
 fn decode(bytes: &[u8]) -> Hot<Manifest> {
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| "invalid hot manifest")?;
-    if m.version != HOT_HANDOFF_VERSION {
+    if !matches!(m.version, HOT_HANDOFF_VERSION | WITH_HELD_CALLS) {
         return Err("incompatible hot manifest".into());
     }
     for turn in &m.turns {
@@ -304,7 +307,7 @@ impl RuntimeService {
                 .iter()
                 .filter(|j| matches!(j.state, harness_tools::JobState::Running | harness_tools::JobState::Queued))
                 .count();
-            for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(false)) {
+            for (job, kind) in runner.hot_job_blockers() {
                 blockers.push(format!("brain-owned job running: session_id={sid} job_id={job} kind={}", kind.as_str()));
             }
             match runner.gateway.try_lock() {
@@ -376,7 +379,7 @@ impl RuntimeService {
         let sessions = self.hot_sessions();
         let mut owned = Vec::new();
         for (sid, _, runner) in &sessions {
-            for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(false)) {
+            for (job, kind) in runner.hot_job_blockers() {
                 owned.push(format!("session_id={sid} job_id={job} kind={}", kind.as_str()));
             }
             if runner.gateway.try_lock().is_err() {
@@ -419,10 +422,10 @@ impl RuntimeService {
         Ok(None)
     }
 
-    fn request_keeper_pauses(&self) -> bool {
+    fn request_keeper_pauses(&self, calls_open: bool) -> bool {
         let mut ready = true;
         for (_, _, runner) in self.hot_sessions() {
-            ready &= runner.request_keeper_pause();
+            ready &= runner.request_keeper_pause(calls_open);
         }
         ready
     }
@@ -475,7 +478,7 @@ impl RuntimeService {
                         }
                     }
                     None => {
-                        if self.request_keeper_pauses() {
+                        if self.request_keeper_pauses(true) {
                             return Ok::<(), String>(());
                         }
                         last_blocker = "waiting for keeper run_code callback boundary".into();
@@ -528,7 +531,7 @@ impl RuntimeService {
             // A previously admitted turn may have started another job while
             // ingress was closing. Freeze it before detaching shared services.
             waiting = "keeper run_code callbacks".into();
-            while !self.request_keeper_pauses() {
+            while !self.request_keeper_pauses(false) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let mut native_turns = Vec::new();
@@ -613,7 +616,7 @@ impl RuntimeService {
             validate_child_waits(&turns)?;
             // Close CDP and join the daemon watchers before recording their last cursors.
             // Keep a local copy until old exit, for a standby refusal before detach.
-            let keeper_tools = self.detach_keeper_tools()?;
+            let mut keeper_tools = self.detach_keeper_tools()?;
             *self.hot_detached_tools.lock().unwrap() = keeper_tools.clone();
             // If a collector reached EOF just before the pause, its old brain still
             // owns the final receipt. Let it publish before flushing the store.
@@ -625,9 +628,13 @@ impl RuntimeService {
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            if let Some(tools) = &mut keeper_tools {
+                tools.take_finished_calls(self);
+            }
             self.store.flush().map_err(serr)?;
+            let held = keeper_tools.as_ref().is_some_and(KeeperToolHandoff::holds_calls);
             serde_json::to_vec(&Manifest {
-                version: HOT_HANDOFF_VERSION,
+                version: if held { WITH_HELD_CALLS } else { HOT_HANDOFF_VERSION },
                 deploy: id,
                 mcp_port: mcp.hot_port(),
                 turns,

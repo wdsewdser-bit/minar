@@ -73,14 +73,7 @@ impl Guest {
             idle: Pause::default(),
         };
         let started = (|| {
-            loop {
-                stopped(cancel, &guest)?;
-                if let Some(msg) = guest.next(processes)? {
-                    if msg["type"] == "ready" {
-                        break;
-                    }
-                }
-            }
+            guest.wait_ready(processes, cancel)?;
             send(
                 processes,
                 &guest.id,
@@ -96,6 +89,19 @@ impl Guest {
             return Err(e);
         }
         Ok(guest)
+    }
+
+    pub(super) fn wait_ready(
+        &mut self,
+        processes: &dyn KeeperProcesses,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), ToolsError> {
+        loop {
+            cancelled(cancel)?;
+            if self.look(processes)?.0.is_some_and(|msg| msg["type"] == "ready") {
+                return Ok(());
+            }
+        }
     }
 
     pub(super) fn remaining(&self) -> Duration {
@@ -133,6 +139,21 @@ impl Guest {
         Ok(None)
     }
 
+    /// The next frame, or `None` to look again; `true`: the deadline had passed before this look. What a script wrote in
+    /// time counts, however late this thread is and however slowly the keeper answers.
+    pub(super) fn look(
+        &mut self,
+        processes: &dyn KeeperProcesses,
+    ) -> std::result::Result<(Option<Value>, bool), ToolsError> {
+        let expired = self.remaining().is_zero();
+        let offset = self.offset;
+        match self.next(processes) {
+            Ok(None) if expired && self.offset == offset && !self.silence.lasts() => Err(timeout()),
+            Err(_) if expired => Err(timeout()),
+            next => Ok((next?, expired)),
+        }
+    }
+
     pub(super) fn drive(
         &mut self,
         runner: &SessionToolRunner,
@@ -156,20 +177,10 @@ impl Guest {
         }
         loop {
             runner.checkpoint(cfg, self, host, || Boundary::Poll)?;
-            if cancel.is_cancelled() {
-                return Err(ToolsError::Cancelled("keeper run_code cancelled".into()));
-            }
+            cancelled(cancel)?;
             // JS may have finished on time while neither brain was reading. Drain
             // already buffered frames, but never start another RPC past deadline.
-            let expired = self.remaining().is_zero();
-            let offset = self.offset;
-            let msg = match self.next(processes) {
-                Ok(Some(msg)) => msg,
-                Ok(None) if !expired || self.offset != offset => continue,
-                Ok(None) => return Err(timeout()),
-                Err(_) if expired => return Err(timeout()),
-                Err(e) => return Err(e),
-            };
+            let (Some(msg), expired) = self.look(processes)? else { continue };
             if msg["call_id"].as_str() != Some(cfg.job.call_id.as_str()) {
                 continue;
             }
@@ -270,10 +281,15 @@ fn timeout() -> ToolsError {
     ToolsError::RunCode { code: "TIMEOUT".into(), message: "keeper run_code reached its original deadline".into() }
 }
 
-pub(super) fn stopped(cancel: &CancellationToken, guest: &Guest) -> std::result::Result<(), ToolsError> {
+fn cancelled(cancel: &CancellationToken) -> std::result::Result<(), ToolsError> {
     if cancel.is_cancelled() {
         return Err(ToolsError::Cancelled("keeper run_code cancelled".into()));
     }
+    Ok(())
+}
+
+pub(super) fn stopped(cancel: &CancellationToken, guest: &Guest) -> std::result::Result<(), ToolsError> {
+    cancelled(cancel)?;
     if guest.remaining().is_zero() {
         return Err(timeout());
     }

@@ -20,6 +20,25 @@ pub struct KeeperToolHandoff {
     daemons: Vec<(String, DaemonHandoff)>,
     bash: Vec<(String, Vec<KeeperBashHandoff>)>,
     run_code: Vec<(String, keeper_run_code::RunCodeHandoff)>,
+    /// Results whose call was frozen before it could take them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    finished_calls: Vec<(String, Vec<(CallId, ToolExecResult)>)>,
+}
+
+impl KeeperToolHandoff {
+    /// Whether a frozen call of a child waits for one of these commands.
+    pub(super) fn holds_calls(&self) -> bool {
+        !self.finished_calls.is_empty()
+            || self.bash.iter().any(|(_, jobs)| jobs.iter().any(KeeperBashHandoff::is_held))
+            || self.run_code.iter().any(|(_, program)| program.is_held())
+    }
+
+    /// Commands may end while the tools are being detached. Call this once none of them settles here any more.
+    pub(super) fn take_finished_calls(&mut self, service: &RuntimeService) {
+        let sessions = service.hot_sessions().into_iter();
+        let finished = sessions.map(|(sid, _, runner)| (sid, runner.kept_calls.finished()));
+        self.finished_calls = finished.filter(|(_, calls)| !calls.is_empty()).collect();
+    }
 }
 
 impl ProviderRegistry {
@@ -100,7 +119,7 @@ impl RuntimeService {
                 run_code.push((sid.clone(), saved));
             }
         }
-        Ok(Some(KeeperToolHandoff { browser, daemons, bash, run_code }))
+        Ok(Some(KeeperToolHandoff { browser, daemons, bash, run_code, finished_calls: Vec::new() }))
     }
 
     /// Before staging actors, bind their stable browser owner IDs without connecting to CDP.
@@ -175,6 +194,12 @@ impl RuntimeService {
                     lost.push(format!("bash of {sid}: {error}"));
                 }
             }
+            for (sid, calls) in handoff.finished_calls {
+                if let Some(runner) = runners.get(&sid) {
+                    calls.iter().for_each(|(call, result)| runner.kept_calls.publish(call, result));
+                }
+            }
+            runners.values().for_each(|runner| runner.kept_calls.fail_lost(&runner.jobs));
         }
         if lost.is_empty() {
             Ok(())
@@ -196,6 +221,30 @@ impl RuntimeService {
     }
 }
 
+fn job_state(status: harness_tools::ExecStatus) -> harness_tools::JobState {
+    match status {
+        harness_tools::ExecStatus::Succeeded => harness_tools::JobState::Succeeded,
+        harness_tools::ExecStatus::Failed => harness_tools::JobState::Failed,
+        harness_tools::ExecStatus::TimedOut => harness_tools::JobState::TimedOut,
+        harness_tools::ExecStatus::Cancelled => harness_tools::JobState::Cancelled,
+    }
+}
+
+/// State and details of the card of a background shell. `value` is missing when the shell could not be collected.
+fn adopted_shell_card(output: &str, value: Option<&Value>) -> (&'static str, Value) {
+    match value {
+        Some(value) => {
+            let (shown, cut) = tool_dispatch::card_output(output);
+            let display = tool_display::build_tool_display("bash", value);
+            ("completed", json!({"output": shown, "output_truncated": cut, "display": display}))
+        }
+        None => {
+            let display = tool_display::build_tool_error_display("bash", output);
+            ("failed", json!({"error": output, "display": display}))
+        }
+    }
+}
+
 impl SessionToolRunner {
     fn adopt_keeper_bash(&self, saved: KeeperBashHandoff) -> std::result::Result<(), String> {
         // Already-spawned keeper processes can be restored concurrently (e.g. a background bash
@@ -207,31 +256,25 @@ impl SessionToolRunner {
         let runner = self.clone();
         tokio::task::spawn_blocking(move || {
             let _execution = execution;
-            let (state, exit, output, (shown_state, card)) = match job.collect(&runner.jobs, &runner.store) {
-                Ok(mut result) => {
-                    runner.gateway.lock().expect("gateway").finish_bash(&mut result);
-                    let state = match result.status {
-                        harness_tools::ExecStatus::Succeeded => harness_tools::JobState::Succeeded,
-                        harness_tools::ExecStatus::Failed => harness_tools::JobState::Failed,
-                        harness_tools::ExecStatus::TimedOut => harness_tools::JobState::TimedOut,
-                        harness_tools::ExecStatus::Cancelled => harness_tools::JobState::Cancelled,
-                    };
-                    let val = serde_json::to_value(&result).expect("serializable bash result");
-                    let output = val.to_string();
-                    let display = tool_display::build_tool_display("bash", &val);
-                    let (shown, cut) = tool_dispatch::card_output(&output);
-                    let card = json!({"output": shown, "output_truncated": cut, "display": display});
-                    (state, result.exit_code, output, ("completed", card))
-                }
-                Err(error) => {
-                    let output = error.to_string();
-                    let display = tool_display::build_tool_error_display("bash", &output);
-                    let card = json!({"error": output, "display": display});
-                    (harness_tools::JobState::Failed, None, output, ("failed", card))
-                }
+            let collected = job.collect(&runner.jobs, &runner.store).map(|mut result| {
+                runner.gateway.lock().expect("gateway").finish_bash(&mut result);
+                result
+            });
+            let (state, exit) = match &collected {
+                Ok(result) => (job_state(result.status), result.exit_code),
+                Err(_) => (harness_tools::JobState::Failed, None),
             };
-            if let Some(call_id) = job.call_id {
-                runner.tool_card(&call_id, "bash", "exec", shown_state, card);
+            let done = collected.map(|result| serde_json::to_value(&result).expect("serializable bash result"));
+            let output = match &done {
+                Ok(value) => value.to_string(),
+                Err(error) => error.to_string(),
+            };
+            if let Some(call) = &job.held_call {
+                let result = runner.adopted_shell_result(call, &job.command, done);
+                runner.kept_calls.publish(call, &result);
+            } else if let Some(call) = &job.call_id {
+                let (shown_state, card) = adopted_shell_card(&output, done.as_ref().ok());
+                runner.tool_card(call, "bash", "exec", shown_state, card);
             }
             runner.jobs.finish_job_with_result(&job.id, state, exit, vec![], None, Some(output), 0);
         });
