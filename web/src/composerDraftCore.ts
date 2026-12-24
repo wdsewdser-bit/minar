@@ -8,6 +8,8 @@ export interface SubmittedDraft {
   attachmentKeys: readonly string[];
 }
 
+const WRITE_DELAY_MS = 300;
+
 /** Keep text and its revision per session, just like attachment drafts. */
 export class ComposerDrafts {
   private version = 0;
@@ -17,6 +19,9 @@ export class ComposerDrafts {
   private enabled = createSignal(false);
   private onError?: (detail: string) => void;
   private inFlight = new Set<number>();
+  // Saving parses and writes all kept drafts, so typing waits for a pause. `previous` is what this page saved last.
+  private unwritten = new Map<string, { text: string; previous: string }>();
+  private writeTimer?: ReturnType<typeof setTimeout>;
   localEnabled = () => this.enabled[0]();
 
   private withStore(fn: (storage: LocalDrafts) => void) {
@@ -31,7 +36,28 @@ export class ComposerDrafts {
     }
   }
 
+  private writeLater(session: string, text: string, previous: string) {
+    this.unwritten.set(session, { text, previous: this.unwritten.get(session)?.previous ?? previous });
+    this.writeTimer ??= setTimeout(this.flush, WRITE_DELAY_MS);
+  }
+
+  /** Saves what was typed last. The page calls it before it goes away. */
+  flush = () => {
+    clearTimeout(this.writeTimer);
+    this.writeTimer = undefined;
+    const rows = [...this.unwritten];
+    this.unwritten.clear();
+    for (const [session, { text, previous }] of rows) this.withStore((db) => db.write(session, text, previous));
+  };
+
+  /** For writes that must not be overtaken by an older text of the same session. */
+  private withFlushedStore(fn: (storage: LocalDrafts) => void) {
+    this.flush();
+    this.withStore(fn);
+  }
+
   bind(storage: Storage | undefined, epoch: string, device: string, onError: (detail: string) => void) {
+    this.flush();
     this.onError = onError;
     this.storage = storage && epoch && device ? new LocalDrafts(storage, epoch, device) : undefined;
     this.enabled[1](false);
@@ -39,7 +65,7 @@ export class ComposerDrafts {
   }
 
   clearOwner() {
-    this.withStore((db) => db.setEnabled(false));
+    this.withFlushedStore((db) => db.setEnabled(false));
     this.storage = undefined;
     this.enabled[1](false);
     this.rows[1](new Map());
@@ -51,7 +77,7 @@ export class ComposerDrafts {
       this.onError?.("无法使用本机草稿存储。");
       return;
     }
-    this.withStore((db) => {
+    this.withFlushedStore((db) => {
       db.setEnabled(enabled);
       this.enabled[1](enabled);
       if (enabled) {
@@ -80,19 +106,19 @@ export class ComposerDrafts {
       rows.delete(session);
       return rows;
     });
-    if (this.localEnabled()) this.withStore((db) => db.write(session, ""));
+    if (this.localEnabled()) this.withFlushedStore((db) => db.write(session, ""));
   }
 
   // Reload must not turn an unconfirmed send into an apparently unsent draft.
   submitting(sent: SubmittedDraft) {
     if (!sent.session || !sent.version) return;
     this.inFlight.add(sent.version);
-    if (this.localEnabled()) this.withStore((db) => db.write(sent.session!, "", sent.text));
+    if (this.localEnabled()) this.withFlushedStore((db) => db.write(sent.session!, "", sent.text));
   }
   notSent(sent: SubmittedDraft) {
     this.inFlight.delete(sent.version);
     if (sent.session && this.localEnabled() && this.rows[0]().get(sent.session)?.version === sent.version)
-      this.withStore((db) => db.write(sent.session!, sent.text));
+      this.withFlushedStore((db) => db.write(sent.session!, sent.text));
   }
 
   get(session: string | undefined): string {
@@ -104,8 +130,9 @@ export class ComposerDrafts {
     return false;
   }
 
-  /** 刷新后找不回来的文字：只有写进本机草稿的才能恢复 / Text a reload would lose: only what local drafts hold comes back. */
+  /** Whether a reload would lose text: only what local drafts hold comes back. */
   unsaved(): boolean {
+    this.flush();
     for (const [sid, row] of this.rows[0]()) {
       if (!row.text.trim()) continue;
       let kept: string | undefined;
@@ -121,7 +148,7 @@ export class ComposerDrafts {
   set(session: string | undefined, text: string): void {
     const previous = this.get(session);
     const row = { text, version: ++this.version };
-    if (session && this.localEnabled()) this.withStore((db) => db.write(session, text, previous));
+    if (session && this.localEnabled()) this.writeLater(session, text, previous);
     this.rows[1]((old) => new Map(old).set(session, row));
   }
 
@@ -139,7 +166,7 @@ export class ComposerDrafts {
     const next = new Map(rows);
     next.delete(undefined);
     next.set(session, row);
-    if (this.localEnabled()) this.withStore((db) => db.write(session, row.text));
+    if (this.localEnabled()) this.withFlushedStore((db) => db.write(session, row.text));
     this.rows[1](next);
     return true;
   }

@@ -893,9 +893,10 @@ export function App() {
       if (document.visibilityState === "visible" || !document.hidden) {
         setUnreadCount(nextUnreadCount(unreadCount, { hidden: false, decision: null }));
         wake();
-      }
+      } else composerDrafts.flush();
     };
     document.addEventListener("visibilitychange", visible);
+    window.addEventListener("pagehide", composerDrafts.flush);
     window.addEventListener("online", wake);
 
     onCleanup(() => {
@@ -910,6 +911,7 @@ export function App() {
       fragments.dispose();
       authTimer();
       document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("pagehide", composerDrafts.flush);
       window.removeEventListener("online", wake);
       setUnreadCount(0);
     });
