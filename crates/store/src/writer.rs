@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_types::{
-    BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, JobId, MessageId, OperationId,
-    RevertMode, RunId, SessionId, StreamId, Tier, WorkspaceId,
+    BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, EventId, JobId, OperationId, RunId, SessionId,
+    StreamId, Tier, WorkspaceId,
 };
 use rusqlite::{config::DbConfig, params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -24,12 +24,14 @@ use crate::blobs::{
 };
 use crate::cached_sql::{CachedSql, STATEMENT_CACHE};
 use crate::migrate::apply_migrations;
-use crate::queries::{get_stream_last_seq, list_events, query_revert_plan, EventRecord, RevertPlanQueryResult};
+use crate::queries::{get_stream_last_seq, list_events, EventRecord};
 use crate::StoreError;
 
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
-// 逐请求鉴权、握手、回放分页和业务读都从这里取连接；扩大到 8 避免并发读排队。
-// Auth checks, handshakes, replay pages and RPC reads all borrow from this pool; 8 keeps concurrent reads flowing.
+// Auth checks, handshakes, replay pages and RPC reads all borrow from this pool.
 pub const READ_POOL_SIZE: usize = 8;
 pub const WARN_FREE_BYTES_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 pub const FAIL_CLOSED_FREE_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
@@ -127,47 +129,6 @@ pub struct AppendEventResult {
     pub stream_id: StreamId,
     pub seq: u64,
     pub gseq: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RecordMessageRequest {
-    pub message_id: MessageId,
-    pub session_id: SessionId,
-    pub run_id: Option<RunId>,
-    pub role: String,
-    pub body_bytes: Vec<u8>,
-    pub media_type: String,
-    pub skeletal_summary: String,
-    /// Not stored: it only fed the message search table, which is no longer written.
-    pub rationale_text: String,
-    pub is_pinned: bool,
-    pub complete: bool,
-    pub at_ms: i64,
-    pub event_id: EventId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordMessageResult {
-    pub message_id: MessageId,
-    pub seq: u64,
-    pub gseq: u64,
-    pub body_ref: BlobRef,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CreateCheckpointRequest {
-    pub checkpoint_id: CheckpointId,
-    pub session_id: SessionId,
-    pub through_seq: u64,
-    pub through_gseq: u64,
-    pub epoch_no: i64,
-    pub basis_checkpoint_id: Option<CheckpointId>,
-    pub context_spec_json: Value,
-    pub context_hash: String,
-    pub file_change_cut: u64,
-    pub is_tx_start: bool,
-    pub has_applied_writes: bool,
-    pub created_at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1093,44 +1054,6 @@ impl Store {
         checkpoint_res
     }
 
-    pub fn register_device(
-        &self,
-        device_id: DeviceId,
-        label: impl Into<String>,
-        client_kind: impl Into<String>,
-        token_hash: impl Into<String>,
-        scopes: &[DeviceScope],
-        created_at_ms: i64,
-    ) -> Result<(), StoreError> {
-        let label = label.into();
-        let client_kind = client_kind.into();
-        let token_hash = token_hash.into();
-        if device_id.as_str().trim().is_empty()
-            || label.trim().is_empty()
-            || client_kind.trim().is_empty()
-            || token_hash.trim().is_empty()
-        {
-            return Err(StoreError::InvalidArgument(
-                "device_id, label, client_kind, and token_hash must not be empty".to_owned(),
-            ));
-        }
-        let scopes_json = serde_json::to_string(scopes)?;
-        self.write_with_config(move |tx, _, _| {
-            tx.execute(
-                "INSERT INTO device (id, label, client_kind, token_hash, scopes_json, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                   label = excluded.label,
-                   client_kind = excluded.client_kind,
-                   token_hash = excluded.token_hash,
-                   scopes_json = excluded.scopes_json,
-                   auth_revision = device.auth_revision + 1",
-                params![device_id.as_str(), label, client_kind, token_hash, scopes_json, created_at_ms],
-            )?;
-            Ok(())
-        })
-    }
-
     pub fn create_workspace(
         &self,
         workspace_id: WorkspaceId,
@@ -1446,16 +1369,6 @@ impl Store {
         self.write_with(move |tx, _| issue_evidence_handle_in_tx(tx, &sid, &hash, &meta))
     }
 
-    pub fn read_evidence_slice(
-        &self,
-        session_id: &str,
-        blob_hash: &str,
-        offset: usize,
-        limit: Option<usize>,
-    ) -> Result<EvidenceSlice, StoreError> {
-        self.read_evidence_slice_metered(session_id, blob_hash, offset, limit, "ref", None)
-    }
-
     pub fn read_evidence_slice_metered(
         &self,
         session_id: &str,
@@ -1532,173 +1445,6 @@ impl Store {
                 Some(s) => Ok(Some(serde_json::from_str(&s)?)),
                 None => Ok(None),
             }
-        })
-    }
-
-    pub fn record_message(&self, req: RecordMessageRequest) -> Result<RecordMessageResult, StoreError> {
-        if req.message_id.as_str().trim().is_empty()
-            || req.session_id.as_str().trim().is_empty()
-            || req.event_id.as_str().trim().is_empty()
-        {
-            return Err(StoreError::InvalidArgument(
-                "message_id, session_id, and event_id must not be empty".to_owned(),
-            ));
-        }
-        if !matches!(req.role.as_str(), "user" | "assistant" | "tool" | "system_squash") {
-            return Err(StoreError::InvalidArgument(format!("invalid message role: {}", req.role)));
-        }
-
-        self.ensure_writable()?;
-        let staged_body = stage_blob_outside_tx(
-            &self.inner.config.root_dir,
-            &req.body_bytes,
-            &req.media_type,
-            self.inner.config.disk_budget(),
-        )?;
-        let RecordMessageRequest {
-            message_id,
-            session_id,
-            run_id,
-            role,
-            skeletal_summary,
-            is_pinned,
-            complete,
-            at_ms,
-            event_id,
-            ..
-        } = req;
-
-        self.write_with_config(move |tx, cfg, created| {
-            let current_seq: i64 = tx
-                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| row.get(0))
-                .optional()?
-                .ok_or_else(|| StoreError::NotFound { entity: "stream", id: session_id.to_string() })?;
-
-            let body_ref = commit_staged_blob_in_tx(tx, &cfg.root_dir, staged_body, at_ms, created)?;
-
-            let next_seq = current_seq + 1;
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
-
-            tx.execute(
-                "INSERT INTO event (
-                    event_id, stream_id, seq, type, event_version, at_ms, run_id, payload_json
-                 ) VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, ?5, ?6)",
-                params![
-                    event_id.as_str(),
-                    session_id.as_str(),
-                    next_seq,
-                    at_ms,
-                    run_id.as_ref().map(|v| v.as_str()),
-                    "{}"
-                ],
-            )?;
-            let gseq = tx.last_insert_rowid() as u64;
-
-            tx.execute(
-                "INSERT INTO message (
-                    id, session_id, run_id, role, finalized_seq, body_hash,
-                    skeletal_summary, is_pinned, complete, source_event_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    message_id.as_str(),
-                    session_id.as_str(),
-                    run_id.as_ref().map(|v| v.as_str()),
-                    role,
-                    next_seq,
-                    body_ref.blake3,
-                    skeletal_summary,
-                    i64::from(is_pinned),
-                    i64::from(complete),
-                    event_id.as_str(),
-                ],
-            )?;
-
-            Ok(RecordMessageResult { message_id, seq: next_seq as u64, gseq, body_ref })
-        })
-    }
-
-    pub fn create_checkpoint(&self, req: CreateCheckpointRequest) -> Result<CheckpointId, StoreError> {
-        if req.checkpoint_id.as_str().trim().is_empty() || req.session_id.as_str().trim().is_empty() {
-            return Err(StoreError::InvalidArgument("checkpoint_id and session_id must not be empty".to_owned()));
-        }
-        self.ensure_writable()?;
-        let context_spec_bytes = serde_json::to_vec(&req.context_spec_json)?;
-        let staged_spec = stage_blob_outside_tx(
-            &self.inner.config.root_dir,
-            &context_spec_bytes,
-            "application/json",
-            self.inner.config.disk_budget(),
-        )?;
-        self.write_with_config(move |tx, cfg, created| {
-            let session_exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1)",
-                params![req.session_id.as_str()],
-                |row| row.get::<_, i64>(0),
-            )? != 0;
-            if !session_exists {
-                return Err(StoreError::NotFound { entity: "session", id: req.session_id.to_string() });
-            }
-
-            crate::part_compaction::materialize_seq(tx, req.session_id.as_str(), req.through_seq)?;
-            let actual_gseq: Option<i64> = tx
-                .query_row(
-                    "SELECT gseq FROM event WHERE stream_id = ?1 AND seq = ?2",
-                    params![req.session_id.as_str(), req.through_seq as i64],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(actual_gseq) = actual_gseq else {
-                return Err(StoreError::NotFound {
-                    entity: "event",
-                    id: format!("{}:{}", req.session_id, req.through_seq),
-                });
-            };
-            if actual_gseq as u64 != req.through_gseq {
-                return Err(StoreError::InvalidArgument(format!(
-                    "checkpoint through_gseq {} does not match event ({}, {}) gseq {}",
-                    req.through_gseq, req.session_id, req.through_seq, actual_gseq
-                )));
-            }
-
-            let spec_ref = commit_staged_blob_in_tx(tx, &cfg.root_dir, staged_spec, req.created_at_ms, created)?;
-
-            tx.execute(
-                "INSERT INTO checkpoint (
-                    id, session_id, through_seq, through_gseq, epoch_no,
-                    basis_checkpoint_id, context_spec_hash, context_hash,
-                    file_change_cut, is_tx_start, has_applied_writes, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    req.checkpoint_id.as_str(),
-                    req.session_id.as_str(),
-                    req.through_seq as i64,
-                    req.through_gseq as i64,
-                    req.epoch_no,
-                    req.basis_checkpoint_id.as_ref().map(|v| v.as_str()),
-                    spec_ref.blake3,
-                    req.context_hash,
-                    req.file_change_cut as i64,
-                    i64::from(req.is_tx_start),
-                    i64::from(req.has_applied_writes),
-                    req.created_at_ms,
-                ],
-            )?;
-
-            if req.is_tx_start {
-                tx.execute(
-                    "UPDATE session
-                     SET active_checkpoint_id = ?1, tx_start_checkpoint_id = ?1, updated_at_ms = ?2
-                     WHERE id = ?3",
-                    params![req.checkpoint_id.as_str(), req.created_at_ms, req.session_id.as_str()],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE session SET active_checkpoint_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![req.checkpoint_id.as_str(), req.created_at_ms, req.session_id.as_str()],
-                )?;
-            }
-
-            Ok(req.checkpoint_id)
         })
     }
 
@@ -1883,15 +1629,6 @@ impl Store {
         })
     }
 
-    pub fn query_revert_plan(
-        &self,
-        session_id: &SessionId,
-        target_checkpoint_id: &CheckpointId,
-        mode: RevertMode,
-    ) -> Result<RevertPlanQueryResult, StoreError> {
-        self.read_with(|conn| query_revert_plan(conn, session_id, target_checkpoint_id, mode))
-    }
-
     pub fn get_stream_last_seq(&self, stream_id: &str) -> Result<Option<u64>, StoreError> {
         self.read_with(|conn| get_stream_last_seq(conn, stream_id))
     }
@@ -1899,19 +1636,6 @@ impl Store {
     pub fn list_events(&self, stream_id: &str, after_seq: u64, limit: u32) -> Result<Vec<EventRecord>, StoreError> {
         self.flush_stream_parts()?;
         self.read_with(|conn| list_events(conn, stream_id, after_seq, limit))
-    }
-
-    pub fn update_file_change_preflight_status(
-        &self,
-        change_ids: &[ChangeId],
-        preflight_status: &str,
-    ) -> Result<usize, StoreError> {
-        if !matches!(preflight_status, "passed" | "failed" | "skipped" | "not_run") {
-            return Err(StoreError::InvalidArgument(format!("invalid preflight_status: {preflight_status}")));
-        }
-        self.update_file_change_preflight_results(
-            change_ids.iter().map(|id| (id.clone(), preflight_status.to_owned())).collect(),
-        )
     }
 
     /// Commit mixed syntax outcomes in one transaction, not one per file.

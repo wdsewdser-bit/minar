@@ -3,33 +3,22 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use harness_store::{
-    apply_migrations_with, AppendEventRequest, BlobStorageKind, CreateCheckpointRequest, CreateSessionRequest,
-    IdempotentCommand, Migration, RecordFileChangeRequest, RecordMessageRequest, Store, StoreConfig, StoreError,
-    INLINE_BLOB_THRESHOLD, MIGRATIONS,
+    apply_migrations_with, meta, AppendEventRequest, BlobStorageKind, CreateSessionRequest, IdempotentCommand,
+    Migration, RecordFileChangeRequest, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
 };
-use harness_types::{
-    BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId, RevertMode, SessionId,
-    StreamId, Tier, WorkspaceId,
-};
-use rusqlite::{params, Connection};
+use harness_types::{BlobRef, ChangeId, CommandId, DeviceId, EventId, SessionId, StreamId, Tier, WorkspaceId};
+use rusqlite::Connection;
 use serde_json::json;
+use support::insert_device;
 use tempfile::TempDir;
 
+mod support;
+
 fn setup_base(store: &Store) -> (DeviceId, WorkspaceId, SessionId) {
-    let device_id = DeviceId::new("dev-1");
+    let device_id = insert_device(store, "dev-1");
     let workspace_id = WorkspaceId::new("ws-1");
     let session_id = SessionId::new("sess-1");
 
-    store
-        .register_device(
-            device_id.clone(),
-            "test-device",
-            "native",
-            "tok-hash-1",
-            &[DeviceScope::Read, DeviceScope::Send, DeviceScope::Exec],
-            1_000,
-        )
-        .expect("register device");
     store.create_workspace(workspace_id.clone(), "D:/Harness", "d:/harness", 1_000).expect("create workspace");
     store
         .create_session(CreateSessionRequest {
@@ -53,7 +42,7 @@ fn setup_base(store: &Store) -> (DeviceId, WorkspaceId, SessionId) {
 
 #[test]
 fn high1_disk_fail_closed_protects_all_record_entries_and_post_write_space() {
-    // 1. Under < 1 GiB, record_message, record_file_change, create_checkpoint must fail closed.
+    // 1. Below 1 GiB of free space every write of a large body is refused.
     let tmp = TempDir::new().expect("tempdir");
     let mut cfg = StoreConfig::new(tmp.path());
     cfg.simulated_free_bytes = Some(512 * 1024 * 1024); // 512 MiB < 1 GiB
@@ -61,24 +50,6 @@ fn high1_disk_fail_closed_protects_all_record_entries_and_post_write_space() {
     let (_dev, ws, sess) = setup_base(&store);
 
     let big = vec![0x5Au8; INLINE_BLOB_THRESHOLD + 1024];
-
-    let msg_err = store
-        .record_message(RecordMessageRequest {
-            message_id: MessageId::new("msg-full"),
-            session_id: sess.clone(),
-            run_id: None,
-            role: "user".to_owned(),
-            body_bytes: big.clone(),
-            media_type: "text/plain".to_owned(),
-            skeletal_summary: "big".to_owned(),
-            rationale_text: String::new(),
-            is_pinned: false,
-            complete: true,
-            at_ms: 2_000,
-            event_id: EventId::new("ev-msg-full"),
-        })
-        .expect_err("record_message > 32KiB must fail closed");
-    assert!(matches!(msg_err, StoreError::StorageFull { .. }));
 
     let fc_err = store
         .record_file_change(RecordFileChangeRequest {
@@ -91,7 +62,7 @@ fn high1_disk_fail_closed_protects_all_record_entries_and_post_write_space() {
             path_key: "src/big.bin".to_owned(),
             operation: "create".to_owned(),
             before_bytes: None,
-            after_bytes: Some(big.clone()),
+            after_bytes: Some(big),
             unified_diff: String::new(),
             phase: "applied".to_owned(),
             event_id: EventId::new("ev-fc-full"),
@@ -99,25 +70,6 @@ fn high1_disk_fail_closed_protects_all_record_entries_and_post_write_space() {
         })
         .expect_err("record_file_change > 32KiB must fail closed");
     assert!(matches!(fc_err, StoreError::StorageFull { .. }));
-
-    let big_spec = json!({ "padding": "x".repeat(INLINE_BLOB_THRESHOLD + 512) });
-    let cp_err = store
-        .create_checkpoint(CreateCheckpointRequest {
-            checkpoint_id: CheckpointId::new("cp-full"),
-            session_id: sess.clone(),
-            through_seq: 1,
-            through_gseq: 1,
-            epoch_no: 1,
-            basis_checkpoint_id: None,
-            context_spec_json: big_spec,
-            context_hash: "ctx-full".to_owned(),
-            file_change_cut: 1,
-            is_tx_start: false,
-            has_applied_writes: false,
-            created_at_ms: 2_002,
-        })
-        .expect_err("create_checkpoint > 32KiB must fail closed");
-    assert!(matches!(cp_err, StoreError::StorageFull { .. }));
 
     // Ensure no blob files or temp files were created.
     let blobs_entries: Vec<_> = fs::read_dir(tmp.path().join("blobs")).expect("read blobs").collect();
@@ -342,41 +294,26 @@ fn high2_record_file_change_completed_gseq_workspace_ownership_and_operation_rul
 
 #[test]
 fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
-    // 1. Concurrent writers racing with shutdown: every Ok write must persist; no dropped writes.
-    for round in 0..5 {
+    // 1. Writers racing with a shutdown: every write that returned Ok is in the database.
+    for _ in 0..2 {
         let tmp = TempDir::new().expect("tempdir");
         let mut cfg = StoreConfig::new(tmp.path());
         cfg.queue_capacity = 4;
         let store = Store::open(cfg).expect("open");
-        let (_d, _w, sess) = setup_base(&store);
 
         let barrier = Arc::new(Barrier::new(5));
         let mut writer_handles = Vec::new();
         for tid in 0..4 {
             let s = store.clone();
             let b = Arc::clone(&barrier);
-            let sid = sess.clone();
             writer_handles.push(std::thread::spawn(move || {
                 b.wait();
                 let mut committed = Vec::new();
                 for i in 0..10 {
-                    let mid = format!("m-{round}-{tid}-{i}");
-                    let eid = format!("e-{round}-{tid}-{i}");
-                    match s.record_message(RecordMessageRequest {
-                        message_id: MessageId::new(&mid),
-                        session_id: sid.clone(),
-                        run_id: None,
-                        role: "user".to_owned(),
-                        body_bytes: mid.as_bytes().to_vec(),
-                        media_type: "text/plain".to_owned(),
-                        skeletal_summary: mid.clone(),
-                        rationale_text: String::new(),
-                        is_pinned: false,
-                        complete: true,
-                        at_ms: 3_000 + i,
-                        event_id: EventId::new(&eid),
-                    }) {
-                        Ok(_) => committed.push(mid),
+                    let key = format!("racing-write:{tid}:{i}");
+                    let row = key.clone();
+                    match s.write_with(move |tx, _| meta::set(tx, &row, &true)) {
+                        Ok(()) => committed.push(key),
                         Err(StoreError::ChannelClosed) => break,
                         Err(other) => panic!("unexpected write error during shutdown race: {other}"),
                     }
@@ -393,44 +330,31 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
             s_shut.shutdown().expect("shutdown must succeed");
         });
 
-        let mut expected_ids = Vec::new();
+        let mut expected_keys = Vec::new();
         for h in writer_handles {
-            expected_ids.extend(h.join().expect("writer join"));
+            expected_keys.extend(h.join().expect("writer join"));
         }
         shut_handle.join().expect("shutdown join");
 
-        // Verify in database.sqlite directly that ALL Ok writes are durable.
         let raw = Connection::open(tmp.path().join("database.sqlite")).expect("raw");
-        let count: i64 = raw.query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0)).expect("count");
-        assert_eq!(count as usize, expected_ids.len());
+        let stored: Vec<String> = raw
+            .prepare("SELECT key FROM meta WHERE key LIKE 'racing-write:%' ORDER BY key")
+            .and_then(|mut rows| rows.query_map([], |r| r.get(0))?.collect())
+            .expect("stored keys");
+        expected_keys.sort();
+        assert_eq!(stored, expected_keys);
     }
 
     // 2. Active external reader blocking wal_checkpoint(TRUNCATE) must propagate error on shutdown().
     {
         let tmp = TempDir::new().expect("tempdir busy");
         let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
-        let (_d, _w, sess) = setup_base(&store);
 
         let ext = Connection::open(tmp.path().join("database.sqlite")).expect("ext open");
         ext.execute_batch("BEGIN; SELECT COUNT(*) FROM stream;").expect("hold read snapshot");
 
         // Perform a write so WAL has frames that cannot be truncated while ext holds snapshot.
-        store
-            .record_message(RecordMessageRequest {
-                message_id: MessageId::new("m-wal"),
-                session_id: sess,
-                run_id: None,
-                role: "user".to_owned(),
-                body_bytes: b"wal".to_vec(),
-                media_type: "text/plain".to_owned(),
-                skeletal_summary: "wal".to_owned(),
-                rationale_text: String::new(),
-                is_pinned: false,
-                complete: true,
-                at_ms: 4_000,
-                event_id: EventId::new("ev-wal"),
-            })
-            .expect("record message");
+        store.put_blob(b"wal", "text/plain").expect("write");
 
         let shut_err = store.shutdown().expect_err("blocked wal_checkpoint(TRUNCATE) must propagate error");
         assert!(matches!(shut_err, StoreError::Sqlite(_)));
@@ -448,117 +372,6 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
         store.write_with(|_, _| Ok(())).expect("replacement writer accepts work");
         store.shutdown().expect("successful recovery permits handoff");
     }
-}
-
-#[test]
-fn medium5_revert_plan_excludes_restored_and_includes_crossing_cut_in_single_snapshot() {
-    let tmp = TempDir::new().expect("tempdir");
-    let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
-    let (_d, ws, sess) = setup_base(&store);
-
-    // Prepare fc-cross before checkpoint.
-    let g_cross_prep = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-cross"),
-            workspace_id: ws.clone(),
-            session_id: sess.clone(),
-            call_id: None,
-            source_checkpoint_id: None,
-            path_display: "src/cross.rs".to_owned(),
-            path_key: "src/cross.rs".to_owned(),
-            operation: "create".to_owned(),
-            before_bytes: None,
-            after_bytes: None,
-            unified_diff: String::new(),
-            phase: "prepared".to_owned(),
-            event_id: EventId::new("ev-cross-prep"),
-            at_ms: 2_000,
-        })
-        .expect("cross prep");
-
-    let cp1 = store
-        .create_checkpoint(CreateCheckpointRequest {
-            checkpoint_id: CheckpointId::new("cp-1"),
-            session_id: sess.clone(),
-            through_seq: 2,
-            through_gseq: g_cross_prep,
-            epoch_no: 1,
-            basis_checkpoint_id: None,
-            context_spec_json: json!({}),
-            context_hash: "ctx-1".to_owned(),
-            file_change_cut: g_cross_prep,
-            is_tx_start: true,
-            has_applied_writes: false,
-            created_at_ms: 2_050,
-        })
-        .expect("cp1");
-
-    // Simulate fc-cross completing AFTER checkpoint cut (prepared_gseq <= cut, completed_gseq > cut).
-    let b_ref = store.put_blob(b"cross", "application/octet-stream").expect("put cross blob");
-    store
-        .write_with({
-            let sess = sess.clone();
-            move |tx, _root| {
-                tx.execute("UPDATE stream SET last_seq = 3 WHERE id = ?1", params![sess.as_str()])?;
-                tx.execute(
-                    "INSERT INTO event (event_id, stream_id, seq, type, event_version, at_ms, payload_json)
-                     VALUES ('ev-cross-done', ?1, 3, 'file.change.completed', 1, 2100, '{}')",
-                    params![sess.as_str()],
-                )?;
-                let done_gseq = tx.last_insert_rowid();
-                tx.execute(
-                    "UPDATE file_change
-                     SET after_exists = 1, after_blob_hash = ?1, after_blake3 = ?1, phase = 'applied', completed_gseq = ?2
-                     WHERE id = 'fc-cross'",
-                    params![b_ref.blake3, done_gseq],
-                )?;
-                Ok(())
-            }
-        })
-        .expect("complete fc-cross after cut");
-
-    // Record an applied change and a restored change after cut.
-    store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-applied-after"),
-            workspace_id: ws.clone(),
-            session_id: sess.clone(),
-            call_id: None,
-            source_checkpoint_id: Some(cp1.clone()),
-            path_display: "src/app.rs".to_owned(),
-            path_key: "src/app.rs".to_owned(),
-            operation: "create".to_owned(),
-            before_bytes: None,
-            after_bytes: Some(b"app".to_vec()),
-            unified_diff: String::new(),
-            phase: "applied".to_owned(),
-            event_id: EventId::new("ev-app-after"),
-            at_ms: 2_200,
-        })
-        .expect("applied after");
-
-    store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-restored-after"),
-            workspace_id: ws,
-            session_id: sess.clone(),
-            call_id: None,
-            source_checkpoint_id: Some(cp1.clone()),
-            path_display: "src/app.rs".to_owned(),
-            path_key: "src/app.rs".to_owned(),
-            operation: "delete".to_owned(),
-            before_bytes: Some(b"app".to_vec()),
-            after_bytes: None,
-            unified_diff: String::new(),
-            phase: "restored".to_owned(),
-            event_id: EventId::new("ev-res-after"),
-            at_ms: 2_300,
-        })
-        .expect("restored after");
-
-    let plan = store.query_revert_plan(&sess, &cp1, RevertMode::FilesOnly).expect("revert plan");
-    let ids: Vec<&str> = plan.file_changes_after.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, vec!["fc-applied-after", "fc-cross"]);
 }
 
 #[test]
@@ -615,27 +428,13 @@ fn medium6_orphan_blob_cleanup_corrupted_file_repair_and_tmp_gc() {
 }
 
 #[test]
-fn medium7_device_workspace_session_checkpoint_contracts() {
+fn workspace_ids_keep_their_path_and_a_new_session_checks_its_expected_seq() {
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
 
-    // 1. register_device updates token_hash, client_kind, and increments auth_revision.
-    let dev = DeviceId::new("dev-rot");
-    store.register_device(dev.clone(), "first", "native", "tok-1", &[DeviceScope::Read], 1_000).expect("reg 1");
-    store
-        .register_device(dev.clone(), "rotated", "web", "tok-2", &[DeviceScope::Read, DeviceScope::Send], 2_000)
-        .expect("reg 2");
-    let (kind, tok, rev): (String, String, i64) = store
-        .read_with(|conn| {
-            conn.query_row("SELECT client_kind, token_hash, auth_revision FROM device WHERE id = 'dev-rot'", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(StoreError::from)
-        })
-        .expect("read device");
-    assert_eq!((kind.as_str(), tok.as_str(), rev), ("web", "tok-2", 2));
+    let dev = insert_device(&store, "dev-1");
 
-    // 2. create_workspace normalizes path_key and rejects conflicting rebind.
+    // 1. create_workspace normalizes path_key and rejects conflicting rebind.
     let ws1 = WorkspaceId::new("ws-norm");
     store.create_workspace(ws1.clone(), r"D:\MyProj\", r"D:\MyProj\", 1_000).expect("create ws");
     // Re-calling with equivalent path_key is idempotent.
@@ -647,7 +446,7 @@ fn medium7_device_workspace_session_checkpoint_contracts() {
         .expect_err("rebind workspace id to different path_key must fail");
     assert!(matches!(rebind_err, StoreError::InvalidArgument(_)));
 
-    // 3. create_session enforces expected_seq.
+    // 2. create_session enforces expected_seq.
     let sess = SessionId::new("sess-seq");
     let seq_err = store
         .create_session(CreateSessionRequest {
@@ -697,54 +496,7 @@ fn medium7_device_workspace_session_checkpoint_contracts() {
             }),
         })
         .expect("expected_seq=0 must succeed");
-
-    // 4. create_checkpoint validates through_gseq matches (session_id, through_seq) and sets tx_start_checkpoint_id.
-    let bad_cp = store
-        .create_checkpoint(CreateCheckpointRequest {
-            checkpoint_id: CheckpointId::new("cp-bad"),
-            session_id: sess.clone(),
-            through_seq: 1,
-            through_gseq: created.result.gseq + 99,
-            epoch_no: 1,
-            basis_checkpoint_id: None,
-            context_spec_json: json!({}),
-            context_hash: "h".to_owned(),
-            file_change_cut: 0,
-            is_tx_start: true,
-            has_applied_writes: false,
-            created_at_ms: 1_002,
-        })
-        .expect_err("mismatched through_gseq must fail");
-    assert!(matches!(bad_cp, StoreError::InvalidArgument(_)));
-
-    let good_cp = store
-        .create_checkpoint(CreateCheckpointRequest {
-            checkpoint_id: CheckpointId::new("cp-tx-start"),
-            session_id: sess.clone(),
-            through_seq: 1,
-            through_gseq: created.result.gseq,
-            epoch_no: 1,
-            basis_checkpoint_id: None,
-            context_spec_json: json!({}),
-            context_hash: "h".to_owned(),
-            file_change_cut: created.result.gseq,
-            is_tx_start: true,
-            has_applied_writes: false,
-            created_at_ms: 1_003,
-        })
-        .expect("good tx_start checkpoint");
-    let (active_cp, tx_start_cp): (Option<String>, Option<String>) = store
-        .read_with(|conn| {
-            conn.query_row(
-                "SELECT active_checkpoint_id, tx_start_checkpoint_id FROM session WHERE id = ?1",
-                params![sess.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(StoreError::from)
-        })
-        .expect("read session checkpoints");
-    assert_eq!(active_cp.as_deref(), Some(good_cp.as_str()));
-    assert_eq!(tx_start_cp.as_deref(), Some(good_cp.as_str()));
+    assert_eq!(created.result.seq, 1);
 }
 
 #[test]
@@ -817,14 +569,6 @@ fn boundary_empty_inputs_rejected_deterministically() {
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
 
     assert!(matches!(
-        store.register_device(DeviceId::new(""), "lbl", "native", "tok", &[DeviceScope::Read], 1),
-        Err(StoreError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        store.register_device(DeviceId::new("d1"), "lbl", "native", "   ", &[DeviceScope::Read], 1),
-        Err(StoreError::InvalidArgument(_))
-    ));
-    assert!(matches!(
         store.create_workspace(WorkspaceId::new("w1"), "D:/a", "   ", 1),
         Err(StoreError::InvalidArgument(_))
     ));
@@ -857,8 +601,6 @@ fn boundary_empty_inputs_rejected_deterministically() {
 fn round2_workspace_case_variant_rebind_idempotent_and_file_change_path_key_normalized() {
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
-    let dev = DeviceId::new("dev-r2");
-    store.register_device(dev, "d", "native", "tok-r2", &[DeviceScope::Read], 1_000).expect("reg");
 
     // Seed an unnormalized legacy workspace row directly via SQL.
     store

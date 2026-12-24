@@ -2,33 +2,36 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 use harness_store::{
-    apply_migrations_with, sql_checksum, AppendEventRequest, BlobStorageKind, CreateCheckpointRequest,
-    CreateSessionRequest, IdempotentCommand, Migration, RecordFileChangeRequest, RecordMessageRequest, Store,
-    StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
+    apply_migrations_with,
+    event_log::{append_in_tx, NewEvent},
+    sql_checksum, AppendEventRequest, BlobStorageKind, CreateSessionRequest, EvidenceSlice, IdempotentCommand,
+    Migration, RecordFileChangeRequest, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
 };
 use harness_types::{
-    BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId, RevertMode, RpcErrorCode,
-    SessionId, StreamId, Tier, WorkspaceId,
+    BlobRef, ChangeId, CommandId, DeviceId, EventId, RpcErrorCode, SessionId, StreamId, Tier, WorkspaceId,
 };
 use rusqlite::Connection;
 use serde_json::json;
+use support::insert_device;
 use tempfile::TempDir;
 
+mod support;
+
+fn read_slice(
+    store: &Store,
+    session: &str,
+    hash: &str,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<EvidenceSlice, StoreError> {
+    store.read_evidence_slice_metered(session, hash, offset, limit, "ref", None)
+}
+
 fn setup_base(store: &Store) -> (DeviceId, WorkspaceId, SessionId) {
-    let device_id = DeviceId::new("dev-1");
+    let device_id = insert_device(store, "dev-1");
     let workspace_id = WorkspaceId::new("ws-1");
     let session_id = SessionId::new("sess-1");
 
-    store
-        .register_device(
-            device_id.clone(),
-            "test-device",
-            "native",
-            "tok-hash-1",
-            &[DeviceScope::Read, DeviceScope::Send, DeviceScope::Exec],
-            1_000,
-        )
-        .expect("register device");
     store.create_workspace(workspace_id.clone(), "D:/Harness", "d:/harness", 1_000).expect("create workspace");
     let created = store
         .create_session(CreateSessionRequest {
@@ -362,188 +365,6 @@ fn blobs_inline_file_dedup_and_disk_fail_closed() {
     assert_eq!(full_err.rpc_code(), RpcErrorCode::StorageFull);
 }
 
-#[test]
-fn three_way_revert_queries() {
-    let tmp = TempDir::new().expect("tempdir");
-    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
-    let (_dev, workspace_id, session_id) = setup_base(&store);
-
-    // seq 2: msg1 before checkpoint
-    let m1 = store
-        .record_message(RecordMessageRequest {
-            message_id: MessageId::new("msg-1"),
-            session_id: session_id.clone(),
-            run_id: None,
-            role: "user".to_owned(),
-            body_bytes: b"hello 1".to_vec(),
-            media_type: "text/plain".to_owned(),
-            skeletal_summary: "hello 1".to_owned(),
-            rationale_text: String::new(),
-            is_pinned: false,
-            complete: true,
-            at_ms: 1_100,
-            event_id: EventId::new("ev-msg-1"),
-        })
-        .expect("msg1");
-    assert_eq!(m1.seq, 2);
-
-    // seq 3: file_change 1 before checkpoint
-    let fc1_gseq = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-1"),
-            workspace_id: workspace_id.clone(),
-            session_id: session_id.clone(),
-            call_id: None,
-            source_checkpoint_id: None,
-            path_display: "src/a.rs".to_owned(),
-            path_key: "src/a.rs".to_owned(),
-            operation: "create".to_owned(),
-            before_bytes: None,
-            after_bytes: Some(b"v1".to_vec()),
-            unified_diff: "+v1".to_owned(),
-            phase: "applied".to_owned(),
-            event_id: EventId::new("ev-fc-1"),
-            at_ms: 1_200,
-        })
-        .expect("fc1");
-
-    // Checkpoint 1 at seq=3, file_change_cut = fc1_gseq
-    let cp1 = store
-        .create_checkpoint(CreateCheckpointRequest {
-            checkpoint_id: CheckpointId::new("cp-1"),
-            session_id: session_id.clone(),
-            through_seq: 3,
-            through_gseq: fc1_gseq,
-            epoch_no: 1,
-            basis_checkpoint_id: None,
-            context_spec_json: json!({"v": 1}),
-            context_hash: "ctx-hash-1".to_owned(),
-            file_change_cut: fc1_gseq,
-            is_tx_start: false,
-            has_applied_writes: true,
-            created_at_ms: 1_250,
-        })
-        .expect("cp1");
-
-    // seq 4: msg2 after cp1
-    let m2 = store
-        .record_message(RecordMessageRequest {
-            message_id: MessageId::new("msg-2"),
-            session_id: session_id.clone(),
-            run_id: None,
-            role: "assistant".to_owned(),
-            body_bytes: b"reply 2".to_vec(),
-            media_type: "text/plain".to_owned(),
-            skeletal_summary: "reply 2".to_owned(),
-            rationale_text: "plan".to_owned(),
-            is_pinned: false,
-            complete: true,
-            at_ms: 1_300,
-            event_id: EventId::new("ev-msg-2"),
-        })
-        .expect("msg2");
-    assert_eq!(m2.seq, 4);
-
-    // seq 5: file_change 2 after cp1
-    let fc2_gseq = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-2"),
-            workspace_id: workspace_id.clone(),
-            session_id: session_id.clone(),
-            call_id: None,
-            source_checkpoint_id: Some(cp1.clone()),
-            path_display: "src/a.rs".to_owned(),
-            path_key: "src/a.rs".to_owned(),
-            operation: "replace".to_owned(),
-            before_bytes: Some(b"v1".to_vec()),
-            after_bytes: Some(b"v2".to_vec()),
-            unified_diff: "-v1
-+v2"
-            .to_owned(),
-            phase: "applied".to_owned(),
-            event_id: EventId::new("ev-fc-2"),
-            at_ms: 1_400,
-        })
-        .expect("fc2");
-
-    // seq 6: msg3 after cp1
-    store
-        .record_message(RecordMessageRequest {
-            message_id: MessageId::new("msg-3"),
-            session_id: session_id.clone(),
-            run_id: None,
-            role: "user".to_owned(),
-            body_bytes: b"hello 3".to_vec(),
-            media_type: "text/plain".to_owned(),
-            skeletal_summary: "hello 3".to_owned(),
-            rationale_text: String::new(),
-            is_pinned: false,
-            complete: true,
-            at_ms: 1_500,
-            event_id: EventId::new("ev-msg-3"),
-        })
-        .expect("msg3");
-
-    // seq 7: file_change 3 after cp1
-    let fc3_gseq = store
-        .record_file_change(RecordFileChangeRequest {
-            change_id: ChangeId::new("fc-3"),
-            workspace_id,
-            session_id: session_id.clone(),
-            call_id: None,
-            source_checkpoint_id: Some(cp1.clone()),
-            path_display: "src/b.rs".to_owned(),
-            path_key: "src/b.rs".to_owned(),
-            operation: "create".to_owned(),
-            before_bytes: None,
-            after_bytes: Some(b"b1".to_vec()),
-            unified_diff: "+b1".to_owned(),
-            phase: "applied".to_owned(),
-            event_id: EventId::new("ev-fc-3"),
-            at_ms: 1_600,
-        })
-        .expect("fc3");
-
-    // 1. ContextOnly
-    let ctx_only = store.query_revert_plan(&session_id, &cp1, RevertMode::ContextOnly).expect("context_only");
-    assert_eq!(ctx_only.through_seq, 3);
-    assert_eq!(ctx_only.messages_after.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["msg-2", "msg-3"]);
-    assert_eq!(ctx_only.events_after.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4, 5, 6, 7]);
-    assert!(ctx_only.file_changes_after.is_empty());
-
-    // 2. FilesOnly (ordered newest first for reverse replay)
-    let files_only = store.query_revert_plan(&session_id, &cp1, RevertMode::FilesOnly).expect("files_only");
-    assert!(files_only.messages_after.is_empty());
-    assert!(files_only.events_after.is_empty());
-    assert_eq!(files_only.file_changes_after.len(), 2);
-    assert_eq!(files_only.file_changes_after[0].id.as_str(), "fc-3");
-    assert_eq!(files_only.file_changes_after[0].prepared_gseq, fc3_gseq);
-    assert!(!files_only.file_changes_after[0].before_exists);
-    assert_eq!(
-        files_only.file_changes_after[0].after_blake3.as_deref(),
-        Some(BlobRef::from_bytes(b"b1", "application/octet-stream").blake3.as_str())
-    );
-    assert_eq!(files_only.file_changes_after[1].id.as_str(), "fc-2");
-    assert_eq!(files_only.file_changes_after[1].prepared_gseq, fc2_gseq);
-    let expected_v1_hash = BlobRef::from_bytes(b"v1", "application/octet-stream").blake3;
-    let expected_v2_hash = BlobRef::from_bytes(b"v2", "application/octet-stream").blake3;
-    assert_eq!(files_only.file_changes_after[1].before_blake3.as_deref(), Some(expected_v1_hash.as_str()));
-    assert_eq!(files_only.file_changes_after[1].after_blake3.as_deref(), Some(expected_v2_hash.as_str()));
-    assert_eq!(
-        store
-            .get_blob(files_only.file_changes_after[1].before_blob_hash.as_deref().expect("before blob"))
-            .expect("get v1")
-            .as_deref(),
-        Some(b"v1".as_slice())
-    );
-
-    // 3. Both
-    let both = store.query_revert_plan(&session_id, &cp1, RevertMode::Both).expect("both");
-    assert_eq!(both.messages_after.len(), 2);
-    assert_eq!(both.events_after.len(), 4);
-    assert_eq!(both.file_changes_after.len(), 2);
-}
-
 /// The search table has no reader, so the store turns the triggers off that fill it. They cost a
 /// scan of the whole table for each message.
 #[test]
@@ -552,22 +373,30 @@ fn message_writes_leave_the_unused_search_table_alone() {
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
     let (_dev, _ws, session_id) = setup_base(&store);
 
+    let body = store.put_blob(b"hello", "text/plain").expect("body");
     store
-        .record_message(RecordMessageRequest {
-            message_id: MessageId::new("msg-1"),
-            session_id,
-            run_id: None,
-            role: "user".to_owned(),
-            body_bytes: b"hello".to_vec(),
-            media_type: "text/plain".to_owned(),
-            skeletal_summary: "hello".to_owned(),
-            rationale_text: "plan".to_owned(),
-            is_pinned: false,
-            complete: true,
-            at_ms: 1_100,
-            event_id: EventId::new("ev-msg-1"),
+        .write_with(move |tx, _| {
+            let payload = json!({});
+            let event = append_in_tx(
+                tx,
+                &NewEvent {
+                    event_id: "ev-msg-1",
+                    stream_id: session_id.as_str(),
+                    kind: "message.finalized",
+                    at_ms: 1_100,
+                    operation_id: None,
+                    run_id: None,
+                    payload: &payload,
+                },
+            )?;
+            tx.execute(
+                "INSERT INTO message (id, session_id, role, finalized_seq, body_hash, skeletal_summary, complete, source_event_id)
+                 VALUES ('msg-1', ?1, 'user', ?2, ?3, 'hello', 1, 'ev-msg-1')",
+                (session_id.as_str(), event.seq as i64, &body.blake3),
+            )?;
+            Ok(())
         })
-        .expect("record message");
+        .expect("write a message");
     let search_rows = || -> i64 {
         store
             .read_with(|conn| Ok(conn.query_row("SELECT count(*) FROM message_search", [], |r| r.get(0))?))
@@ -695,7 +524,7 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
     );
 
     let updated = store
-        .update_file_change_preflight_status(std::slice::from_ref(&chg_apply), "passed")
+        .update_file_change_preflight_results(vec![(chg_apply.clone(), "passed".to_owned())])
         .expect("update preflight_status");
     assert_eq!(updated, 1);
     assert_eq!(
@@ -703,7 +532,7 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
         Some(("applied".to_owned(), "passed".to_owned()))
     );
 
-    let bad_status = store.update_file_change_preflight_status(std::slice::from_ref(&chg_apply), "bogus");
+    let bad_status = store.update_file_change_preflight_results(vec![(chg_apply.clone(), "bogus".to_owned())]);
     assert!(matches!(bad_status, Err(StoreError::InvalidArgument(_))));
 
     // Abort / delete & uncertain transitions from prepared:
@@ -876,8 +705,8 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
             )
             .unwrap();
     }
-    assert!(!store.read_evidence_slice(sess_a.as_str(), &shared.blake3, 0, None).unwrap().truncated);
-    assert!(store.read_evidence_slice(sess_b.as_str(), &shared.blake3, 0, None).unwrap().truncated);
+    assert!(!read_slice(&store, sess_a.as_str(), &shared.blake3, 0, None).unwrap().truncated);
+    assert!(read_slice(&store, sess_b.as_str(), &shared.blake3, 0, None).unwrap().truncated);
 
     // 1. Exact range, multi-byte UTF-8 boundary, and truncated=false via output_meta
     let utf8_body = "prefix:你好世界🚀suffix";
@@ -922,7 +751,7 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
 
     // "prefix:" is 7 bytes; "你" is bytes 7..10, "好" is 10..13, "世" is 13..16, "界" is 16..19, "🚀" is 19..23, "suffix" is 23..29.
     // Request limit=11 from offset=0 -> 0..11 lands inside "好" (10..13), must snap back to byte 10 ("prefix:你").
-    let s1 = store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 0, Some(11)).expect("slice s1");
+    let s1 = read_slice(&store, sess_a.as_str(), &body_ref.blake3, 0, Some(11)).expect("slice s1");
     assert_eq!(s1.blob_ref, body_ref.blake3);
     assert_eq!(s1.offset, 0);
     assert_eq!(s1.len, 10);
@@ -934,16 +763,14 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
     assert_eq!(s1.content_type, "text/plain; charset=utf-8");
 
     // Continue from s1.offset + s1.len = 10, limit=11 -> 10..21 lands inside "🚀" (19..23), must snap back to byte 19 ("好世界").
-    let s2 =
-        store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s1.offset + s1.len, Some(11)).expect("slice s2");
+    let s2 = read_slice(&store, sess_a.as_str(), &body_ref.blake3, s1.offset + s1.len, Some(11)).expect("slice s2");
     assert_eq!(s2.offset, 10);
     assert_eq!(s2.len, 9);
     assert_eq!(s2.text, "好世界");
     assert!(!s2.eof);
 
     // Continue from 19 to end -> "🚀suffix", eof=true.
-    let s3 =
-        store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s2.offset + s2.len, Some(100)).expect("slice s3");
+    let s3 = read_slice(&store, sess_a.as_str(), &body_ref.blake3, s2.offset + s2.len, Some(100)).expect("slice s3");
     assert_eq!(s3.offset, 19);
     assert_eq!(s3.len, 10);
     assert_eq!(s3.text, "🚀suffix");
@@ -952,33 +779,30 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
 
     // Unaligned start offset inside 4-byte emoji "🚀" (bytes 19..23): offset=21 snaps back to 19 without cutting char.
     let s_unaligned =
-        store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 21, Some(4)).expect("unaligned start slice");
+        read_slice(&store, sess_a.as_str(), &body_ref.blake3, 21, Some(4)).expect("unaligned start slice");
     assert_eq!(s_unaligned.offset, 19);
     assert_eq!(s_unaligned.len, 4);
     assert_eq!(s_unaligned.text, "🚀");
 
     // 2. Out-of-bounds offset rejected
-    let oob_eq = store
-        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, utf8_body.len(), Some(10))
+    let oob_eq = read_slice(&store, sess_a.as_str(), &body_ref.blake3, utf8_body.len(), Some(10))
         .expect_err("offset == total_len must fail");
     assert!(oob_eq.to_string().contains("OUT_OF_BOUNDS"));
-    let oob_gt = store
-        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, utf8_body.len() + 50, Some(10))
+    let oob_gt = read_slice(&store, sess_a.as_str(), &body_ref.blake3, utf8_body.len() + 50, Some(10))
         .expect_err("offset > total_len must fail");
     assert!(oob_gt.to_string().contains("OUT_OF_BOUNDS"));
 
     // 3. Cross-session unreadable, and error does not leak whether blob exists
-    let cross_err = store
-        .read_evidence_slice(sess_b.as_str(), &body_ref.blake3, 0, Some(10))
+    let cross_err = read_slice(&store, sess_b.as_str(), &body_ref.blake3, 0, Some(10))
         .expect_err("session B must not read session A evidence");
-    let missing_ref_err = store
-        .read_evidence_slice(
-            sess_b.as_str(),
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            0,
-            Some(10),
-        )
-        .expect_err("nonexistent ref must fail");
+    let missing_ref_err = read_slice(
+        &store,
+        sess_b.as_str(),
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        0,
+        Some(10),
+    )
+    .expect_err("nonexistent ref must fail");
     assert_eq!(
         cross_err.to_string(),
         missing_ref_err.to_string(),
@@ -1027,7 +851,7 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
         .expect("append big job.changed");
 
     let clipped_slice =
-        store.read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(20_000)).expect("read clipped slice");
+        read_slice(&store, sess_a.as_str(), &big_ref.blake3, 0, Some(20_000)).expect("read clipped slice");
     assert!(clipped_slice.clipped);
     assert_eq!(clipped_slice.len, 8192);
     assert_eq!(clipped_slice.total_len, 40_000);
@@ -1038,15 +862,13 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
     let disk_path = tmp.path().join("blobs").join(&big_ref.blake3);
     assert!(disk_path.exists());
     std::fs::write(&disk_path, "B".repeat(40_000)).expect("corrupt disk blob bytes");
-    let corrupt_err = store
-        .read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(100))
+    let corrupt_err = read_slice(&store, sess_a.as_str(), &big_ref.blake3, 0, Some(100))
         .expect_err("corrupted disk blob must fail is_valid_disk_blob");
     assert!(corrupt_err.to_string().contains("EVIDENCE_BLOB_CORRUPTED"), "unexpected error: {corrupt_err}");
 
     std::fs::remove_file(&disk_path).expect("delete disk blob file");
-    let missing_file_err = store
-        .read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(100))
-        .expect_err("deleted disk blob must fail");
+    let missing_file_err =
+        read_slice(&store, sess_a.as_str(), &big_ref.blake3, 0, Some(100)).expect_err("deleted disk blob must fail");
     assert!(
         matches!(missing_file_err, StoreError::NotFound { entity: "blob_file", .. }),
         "unexpected error: {missing_file_err:?}"

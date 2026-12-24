@@ -371,3 +371,67 @@ pub(super) fn query_file_changes_after_cut(
         })
         .map_err(RuntimeError::from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_store::{CompletePreparedFileChangeRequest, RecordFileChangeRequest, StoreConfig};
+    use harness_types::EventId;
+
+    #[test]
+    fn a_change_counts_when_it_was_finished_and_never_after_it_was_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        store
+            .write_with(|tx, _| {
+                tx.execute_batch(
+                    "INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','w','w',1);
+                     INSERT INTO stream(id,kind) VALUES('s','session');
+                     INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,
+                                         settings_json,state,created_at_ms,updated_at_ms)
+                         VALUES('s','w','t','b','m','{}','{}','{}','idle',1,1);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (workspace, session) = (WorkspaceId::new("w"), SessionId::new("s"));
+        let record = |id: &str, phase: &str, before: Option<&[u8]>, after: Option<&[u8]>| {
+            store
+                .record_file_change(RecordFileChangeRequest {
+                    change_id: ChangeId::new(id),
+                    workspace_id: workspace.clone(),
+                    session_id: session.clone(),
+                    call_id: None,
+                    source_checkpoint_id: None,
+                    path_display: format!("{id}.rs"),
+                    path_key: format!("{id}.rs"),
+                    operation: if before.is_some() { "delete" } else { "create" }.into(),
+                    before_bytes: before.map(<[u8]>::to_vec),
+                    after_bytes: after.map(<[u8]>::to_vec),
+                    unified_diff: String::new(),
+                    phase: phase.into(),
+                    event_id: EventId::new(format!("ev-{id}")),
+                    at_ms: 1,
+                })
+                .unwrap()
+        };
+
+        record("finished-before", "applied", None, Some(b"a"));
+        let cut = record("crossing", "prepared", None, None);
+        store
+            .complete_prepared_file_change(CompletePreparedFileChangeRequest {
+                change_id: ChangeId::new("crossing"),
+                session_id: session.clone(),
+                after_bytes: Some(b"b".to_vec()),
+                unified_diff: String::new(),
+                event_id: EventId::new("ev-crossing-done"),
+                at_ms: 2,
+            })
+            .unwrap();
+        record("started-after", "applied", None, Some(b"c"));
+        record("restored-after", "restored", Some(b"c"), None);
+
+        let after_cut = query_file_changes_after_cut(&store, &workspace, &session, cut).unwrap();
+        assert_eq!(after_cut.iter().map(|c| c.id.0.as_str()).collect::<Vec<_>>(), ["crossing", "started-after"]);
+    }
+}

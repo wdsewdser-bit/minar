@@ -1,22 +1,15 @@
 use harness_store::{delete_session_in_tx, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD};
-use harness_types::{DeviceScope, WorkspaceId};
+use harness_types::WorkspaceId;
+use support::insert_device;
 use tempfile::TempDir;
+
+mod support;
 
 #[test]
 fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_shared() {
     let dir = TempDir::new().unwrap();
     let store = Store::open(StoreConfig::new(dir.path().to_path_buf())).unwrap();
-    let dev = harness_types::DeviceId::new("dev-1");
-    store
-        .register_device(
-            dev.clone(),
-            "desktop",
-            "web",
-            "hash-1",
-            &[DeviceScope::Read, DeviceScope::Send, DeviceScope::Manage],
-            1000,
-        )
-        .unwrap();
+    insert_device(&store, "dev-1");
     store.create_workspace(WorkspaceId::new("ws-1"), "/tmp/ws", "/tmp/ws", 1000).unwrap();
 
     // Put 3 blobs:
