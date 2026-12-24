@@ -1,5 +1,5 @@
+import type { TextChunk } from "./rpc/methods.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
-import type { DurableEvent } from "./types.ts";
 
 type HistoryClient = Pick<HarnessRpcClient, "call">;
 
@@ -45,7 +45,7 @@ export function searchSessionHistory(
 ): Promise<HistorySearchResult> {
   const query = historyQuery(raw);
   if (!query) return Promise.reject(new Error("请输入 2–128 个字符"));
-  return client.call<HistorySearchResult>("history.search", {
+  return client.call("history.search", {
     session_id: sessionId,
     query,
     limit: 20,
@@ -53,18 +53,13 @@ export function searchSessionHistory(
   });
 }
 
-export interface HistoryTextPage {
-  text: string;
-  next_offset: number | null;
-}
-
 export async function readHistoryText(
   client: HistoryClient,
   sessionId: string,
   hit: HistorySearchHit,
   offset: number,
-): Promise<HistoryTextPage> {
-  const result = await client.call<HistoryTextPage>("message.content", {
+): Promise<TextChunk> {
+  const result = await client.call("message.content", {
     session_id: sessionId,
     message_id: hit.message_id,
     offset,
@@ -83,10 +78,10 @@ export async function readHistoryAnchor(
   client: HistoryClient,
   sessionId: string,
   hit: HistorySearchHit,
-): Promise<HistoryTextPage> {
+): Promise<TextChunk> {
   if (!/^[1-9]\d*$/.test(hit.seq)) throw new Error("历史位置无效");
   const seq = BigInt(hit.seq);
-  const page = await client.call<{ events: DurableEvent[] }>("session.events", {
+  const page = await client.call("session.events", {
     session_id: sessionId,
     after_seq: (seq - 1n).toString(),
     before_seq: (seq + 1n).toString(),

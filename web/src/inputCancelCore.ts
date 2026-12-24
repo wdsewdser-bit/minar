@@ -9,7 +9,7 @@ export async function withdrawInput(
   inputId: string,
 ): Promise<InputWithdrawal> {
   try {
-    const reply = await client.mutate<{ input_id: string; status: string }>("input.cancel", {
+    const reply = await client.mutate("input.cancel", {
       session_id: sessionId,
       input_id: inputId,
     });

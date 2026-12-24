@@ -6,10 +6,11 @@ import { SettingsCard, SettingsRow } from "./components/SettingsCard.tsx";
 import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
+import type { AccountMethod } from "./rpc/methods.ts";
 import type { FieldDrafts } from "./settingsDraft.ts";
 
 type Answer = Record<string, unknown>;
-export type AccountAction = (method: string, params?: Record<string, unknown>) => Promise<Answer>;
+export type AccountAction = (method: AccountMethod, params?: Record<string, unknown>) => Promise<Answer>;
 
 /** What the settings page hands to the card of a subscription channel. */
 export interface AccountCardProps {
@@ -66,7 +67,8 @@ export function createAccountPool<S extends PoolStatus<PoolAccount>>(
   const [error, setError] = createSignal("");
   const [running, setRunning] = createSignal(false);
 
-  const call = (method: string, params?: Record<string, unknown>) => props.action(`${channel}.${method}`, params);
+  const call = (method: string, params?: Record<string, unknown>) =>
+    props.action(`${channel}.${method}` as AccountMethod, params);
   const poll = createPoll({
     load: () => call("status"),
     apply: (answer) => {

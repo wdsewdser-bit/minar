@@ -8,7 +8,7 @@ test("inbox lookup only reads the snapshot and does not confuse missing response
     ({
       call: async (method, params) => {
         assert.equal(method, "permission.inbox");
-        assert.deepEqual(params, {});
+        assert.equal(params, undefined);
         return reply;
       },
     }) as Pick<HarnessRpcClient, "call">;

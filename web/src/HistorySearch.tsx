@@ -2,7 +2,6 @@ import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import {
   type HistorySearchHit,
   type HistoryTarget,
-  type HistoryTextPage,
   historyHitText,
   historyQuery,
   readHistoryAnchor,
@@ -12,6 +11,7 @@ import {
 } from "./historySearchCore.ts";
 import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
+import type { TextChunk } from "./rpc/methods.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import { Dialog, Icon } from "./ui.tsx";
 import "./history-search.css";
@@ -48,7 +48,7 @@ export function HistorySearchDialog(props: {
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal("");
   const [anchor, setAnchor] = createSignal<ScopedHit>();
-  const [body, setBody] = createSignal<HistoryTextPage>();
+  const [body, setBody] = createSignal<TextChunk>();
   const [bodyBusy, setBodyBusy] = createSignal(false);
   const [bodyError, setBodyError] = createSignal("");
   let queryGeneration = 0,

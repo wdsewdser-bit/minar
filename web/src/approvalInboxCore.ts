@@ -16,7 +16,7 @@ export interface ApprovalInboxSnapshot {
 }
 
 export async function readApprovalInbox(client: Pick<HarnessRpcClient, "call">): Promise<ApprovalInboxSnapshot> {
-  const result = await client.call<ApprovalInboxSnapshot>("permission.inbox", {});
+  const result = await client.call("permission.inbox");
   if (
     !Array.isArray(result?.items) ||
     !Number.isFinite(result.as_of_ms) ||

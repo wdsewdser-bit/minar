@@ -2,6 +2,7 @@ import { For, onMount, Show } from "solid-js";
 import { LoadError } from "./components/LoadError.tsx";
 import { SettingsRow } from "./components/SettingsCard.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
+import type { ClaudeChannel } from "./types.ts";
 
 export function createChannelDraft(
   load: () => Promise<ClaudeChannel> | undefined,
@@ -15,8 +16,6 @@ export function createChannelDraft(
     persist: async ({ channel }) => ({ channel: await save(channel) }),
   });
 }
-
-export type ClaudeChannel = "sdk" | "sdk_harness" | "interactive_cli";
 
 const channels: { id: ClaudeChannel; label: string; detail: string }[] = [
   { id: "sdk", label: "SDK（默认）", detail: "保留目前的 SDK 通道和行为。" },

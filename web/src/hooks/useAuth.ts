@@ -106,14 +106,14 @@ export function useAuth(opts: {
   };
 
   const createPair = async (): Promise<PairInfo> =>
-    opts.client.mutate<PairInfo>("device.pair.create", {
+    opts.client.mutate("device.pair.create", {
       label: isLanEntry(window.location.hostname) ? "phone" : "desktop",
       scopes: [...PHONE_PAIR_SCOPES],
       ttl_seconds: 120,
     });
 
   const listDevices = async (): Promise<DeviceRow[]> => {
-    const res = await opts.client.call<{ items?: DeviceRow[] }>("device.list", {});
+    const res = await opts.client.call("device.list");
     return Array.isArray(res?.items) ? res.items : [];
   };
 

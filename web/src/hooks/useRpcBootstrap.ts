@@ -6,7 +6,7 @@ import { revealNearSlots } from "../Messages.tsx";
 import { type ProviderStatus, providerAvailability } from "../providerCore.ts";
 import { type HarnessRpcClient, readArchivedSession, readOlderTimeline, refreshProviderCatalog } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
-import type { AppState, FeaturePreset, HarnessFeatures, SessionView, Tier, UltraDefaultTiers } from "../types.ts";
+import type { AppState, SessionView, Tier, UltraDefaultTiers } from "../types.ts";
 import { visibleTimer } from "../visibility.ts";
 
 export function useRpcBootstrap(opts: {
@@ -75,20 +75,14 @@ export function useRpcBootstrap(opts: {
   createEffect(() => {
     if (opts.ready()) {
       void opts.client
-        .call<DecisionSettings>("decision.get", {})
+        .call("decision.get")
         .then(setAutoConfig)
         .catch(() => {});
     }
   });
 
   const loadMachineFeatures = async (connection = opts.client.initResult) => {
-    const featRes = await opts.client.call<{
-      features: HarnessFeatures;
-      active_preset?: FeaturePreset;
-      ultra_default_tiers?: UltraDefaultTiers;
-      global_context_window?: number;
-      default_max_output_tokens?: number | null;
-    }>("features.get", { scope: "machine" });
+    const featRes = await opts.client.call("features.get", { scope: "machine" });
     if (connection !== opts.client.initResult) return;
     setUltraDefaultTiers(featRes.ultra_default_tiers);
     if (typeof featRes?.global_context_window === "number") {

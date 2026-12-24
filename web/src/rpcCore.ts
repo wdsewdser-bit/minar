@@ -12,6 +12,7 @@ import {
   RpcUnconfirmedError,
   supportsGzipDecompression,
 } from "./rpc/codec.ts";
+import type { RpcArgs, RpcMethod, RpcResult } from "./rpc/methods.ts";
 import type { Cursor, DurableEvent, InitializeResult, LiveBlock, LiveBlockDelta, SnapshotChunk } from "./types.ts";
 import { randomUuid } from "./uuid.ts";
 
@@ -225,7 +226,7 @@ export class HarnessRpcClient {
           "tier_matrix_v1",
           "feature_flags_v1",
         ];
-        this.call<InitializeResult>("initialize", {
+        this.call("initialize", {
           client: { name: "web", version: "0.2.4" },
           protocol: { major: 1, min_minor: 0, max_minor: 0 },
           features,
@@ -572,7 +573,7 @@ export class HarnessRpcClient {
 
     this.activeSubscribeMode = "baseline";
     this.subscribePhase = "baseline_pending";
-    const params = { session_ids: this.subscribedSessions, include_global: includeGlobal, mode: "baseline" };
+    const params = { session_ids: this.subscribedSessions, include_global: includeGlobal, mode: "baseline" as const };
     if (checkpoint) {
       try {
         return await this.call("event.subscribe", { ...params, baseline_checkpoint: checkpoint });
@@ -598,42 +599,11 @@ export class HarnessRpcClient {
     }
   }
 
-  listModels(providerId?: string, includeDisabled = false) {
-    return this.call<import("./types.ts").ModelListResponse>("model.list", {
-      provider_id: providerId,
-      include_disabled: includeDisabled,
-    });
+  call<M extends RpcMethod>(method: M, ...[params]: RpcArgs<M>): Promise<RpcResult<M>> {
+    return this.request(method, params ?? {}) as Promise<RpcResult<M>>;
   }
-  setModelEnabled(providerId: string, modelId: string, enabled: boolean) {
-    return this.call("model.set_enabled", { provider_id: providerId, model_id: modelId, enabled });
-  }
-  setProviderContextWindow(providerId: string, contextWindow: number | null) {
-    return this.call("provider.set_context_window", { provider_id: providerId, context_window: contextWindow });
-  }
-  setModelContextWindow(providerId: string, modelId: string, contextWindow: number | null) {
-    return this.call("model.set_enabled", {
-      provider_id: providerId,
-      model_id: modelId,
-      override: { context_window: contextWindow },
-    });
-  }
-  setModelMaxOutput(providerId: string, modelId: string, maxOutputTokens: number | null) {
-    return this.call("model.set_enabled", {
-      provider_id: providerId,
-      model_id: modelId,
-      override: { max_output_tokens: maxOutputTokens },
-    });
-  }
-  deleteProvider(providerId: string, force = false) {
-    return this.call<import("./types.ts").ProviderDeleteResult>("provider.delete", { provider_id: providerId, force });
-  }
-  deleteDecisionKey(keyId: string) {
-    return this.call("decision.key.delete", { key_id: keyId });
-  }
-  usage(sessionId: string) {
-    return this.call<import("./types.ts").UsageResult>("usage.get", { session_id: sessionId });
-  }
-  call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+
+  private request(method: string, params: object): Promise<unknown> {
     if (this.ws?.readyState !== 1) {
       return Promise.reject(new Error("WebSocket is not open"));
     }
@@ -644,7 +614,7 @@ export class HarnessRpcClient {
       method,
       params,
     });
-    return new Promise<T>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new RpcUnconfirmedError(method, `${method}: request deadline exceeded`));
@@ -653,7 +623,7 @@ export class HarnessRpcClient {
         method,
         resolve: (value) => {
           clearTimeout(timer);
-          resolve(value as T);
+          resolve(value);
         },
         reject: (err) => {
           clearTimeout(timer);
@@ -670,15 +640,16 @@ export class HarnessRpcClient {
     });
   }
 
-  mutate<T = unknown>(
-    method: string,
-    businessParams: Record<string, unknown>,
+  /** Sends a command: a repeated one is recognized by its id, so a retry never does it twice. */
+  mutate<M extends RpcMethod>(
+    method: M,
+    businessParams: RpcArgs<M>[0],
     options?: { dedupeKey?: string; commandId?: string; retryDraining?: boolean },
-  ): Promise<T> {
+  ): Promise<RpcResult<M>> {
     const dedupeKey = options?.dedupeKey ?? `${method}:${canonicalJson(businessParams)}`;
     const existing = this.inFlightMutations.get(dedupeKey);
     if (existing) {
-      return existing as Promise<T>;
+      return existing as Promise<RpcResult<M>>;
     }
     const commandId = options?.commandId ?? randomUuid();
     const params = {
@@ -691,11 +662,11 @@ export class HarnessRpcClient {
     // Same command id on every retry, so the server replays an already-accepted command.
     const issue =
       options?.retryDraining === false
-        ? this.call<T>(method, params)
-        : retryWhileDraining(() => this.call<T>(method, params));
+        ? this.request(method, params)
+        : retryWhileDraining(() => this.request(method, params));
     const promise = issue.finally(() => {
       if (this.inFlightMutations.get(dedupeKey) === promise) this.inFlightMutations.delete(dedupeKey);
-    });
+    }) as Promise<RpcResult<M>>;
     this.inFlightMutations.set(dedupeKey, promise);
     return promise;
   }

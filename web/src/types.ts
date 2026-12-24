@@ -549,3 +549,11 @@ export interface AppState {
   activePreset: FeaturePreset | null;
   notices: string[];
 }
+
+export type ClaudeChannel = "sdk" | "sdk_harness" | "interactive_cli";
+
+export interface QuotaAutomationConfig {
+  enabled: boolean;
+  threshold_percent: number;
+  credits_fallback: boolean;
+}
