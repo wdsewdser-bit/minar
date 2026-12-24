@@ -93,7 +93,7 @@ pub(super) async fn execute_shadow_consult<B: RuntimeBackend>(
 
 pub(super) async fn execute_backend_step<B: RuntimeBackend>(
     backend: Arc<B>,
-    req: PreparedRequest,
+    req: Arc<PreparedRequest>,
     cancel: CancellationToken,
     store: Option<Arc<Store>>,
     epoch: u64,
@@ -123,7 +123,7 @@ pub(super) async fn execute_backend_step<B: RuntimeBackend>(
     // before the actor can admit any of this attempt's tools. Never replay a CLI turn.
     let mut delays = [250, 750].into_iter().enumerate();
     let mut dispatch = dispatch;
-    let mut attempt = req.clone();
+    let mut attempt = PreparedRequest::clone(&req);
     loop {
         let meter = hot::StepMeter {
             meter: harness_store::metering::RequestMeter::new(store.clone(), &attempt, epoch),
@@ -176,7 +176,7 @@ pub(super) async fn execute_backend_step<B: RuntimeBackend>(
         }
         backend.discard_step_output(&req.run_id, &failure.text, &failure.reasoning_text);
         context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
-        attempt = req.clone();
+        attempt = PreparedRequest::clone(&req);
         // Meter each wire attempt separately, without advancing the actor's tool loop.
         attempt.step_id = StepId(format!("{}-retry-{}", req.step_id.as_str(), retry + 1));
     }

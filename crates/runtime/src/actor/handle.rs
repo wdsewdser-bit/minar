@@ -242,7 +242,7 @@ impl SessionActorHandle {
                 }
                 actor.cache_keeper.set_quota_wake(actor.backend.cache_keepalive_quota_wake(&request));
                 actor.cache_policy = Some(policy);
-                actor.cache_request = Some((request, now));
+                actor.cache_request = Some((Arc::new(request), now));
                 actor.publish_cache_status(false);
             }
         }

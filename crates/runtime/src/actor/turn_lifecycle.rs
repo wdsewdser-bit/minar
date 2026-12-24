@@ -1396,7 +1396,7 @@ where
                 let mcp_skills = self.tools.mcp_skills_entries();
                 // An epoch retained from an unmanaged (or managed) restart has the old
                 // catalog. Patch this one host tool before the single CanonicalEnvelope pass.
-                let assembled = engine.assemble_request_with_mcp_and_tools_patch(
+                let mut assembled = engine.assemble_request_with_mcp_and_tools_patch(
                     &self.features,
                     &caps,
                     &combined_window,
@@ -1418,12 +1418,11 @@ where
                     && self.in_turn_rollover_limit.is_none())
                 .then(|| StableDeveloperPrefix::capture(&assembled.system_layers))
                 .flatten();
-                let mut layers = assembled.system_layers.clone();
-                if !turn.request.system_layers.is_empty() {
-                    layers.extend(turn.request.system_layers.clone());
-                }
-                let msgs = assembled.messages.clone();
-                let schema = assembled.tools_schema.clone();
+                // The prompt moves into the request. Later readers need only the hashes and the budget.
+                let mut layers = std::mem::take(&mut assembled.system_layers);
+                layers.extend(turn.request.system_layers.iter().cloned());
+                let msgs = std::mem::take(&mut assembled.messages);
+                let schema = std::mem::take(&mut assembled.tools_schema);
                 turn.last_assembled = Some(assembled.clone());
                 self.last_assembled = Some(assembled);
                 (layers, msgs, schema, stable_prefix)
@@ -1526,7 +1525,8 @@ where
                 }));
         // Defer invalidating/replacing the live cache baseline until this step actually produces
         // usage or succeeds, so a 429 or transient network error never destroys a live 1h cache.
-        self.pending_cache_request = Some((req.clone(), crate::clock_util::now(self.clock.as_ref()), policy));
+        let req = Arc::new(req);
+        self.pending_cache_request = Some((Arc::clone(&req), crate::clock_util::now(self.clock.as_ref()), policy));
         self.publish_cache_status(true);
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
