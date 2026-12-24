@@ -564,12 +564,6 @@ pub(super) fn reply_closed_to_command(cmd: ActorCommand) {
     reply_error_to_command(cmd, RuntimeError::ActorClosed);
 }
 
-/// Behavior-gate context for a PartialUsage event: the current per-request context sample,
-/// or None (leave the sink untouched) when no sample exists. Never the cumulative usage sum.
-pub(super) fn partial_usage_gate_context(sample: u64) -> Option<u64> {
-    (sample > 0).then_some(sample)
-}
-
 pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
     match cmd {
         ActorCommand::SubmitTurn { reply, .. } => {

@@ -45,17 +45,18 @@ use self::contracts::MAX_AUTO_CONTINUES;
 use self::effort::parse_effort_selector;
 use self::finish_reason::{is_safety_block, is_safety_block_error, truncation_reason};
 use self::hot::{FenceSlot, HotCommand};
+use self::step_collector::{collect_step, StepLinks};
 use self::stream_runner::{
-    collect_step, execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation,
+    execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation, StepDelivery,
 };
 use self::tool_batch::{prune_read_reports, ToolBatch};
 use self::tool_runner::ReportedStop;
 use self::turn_finish::compute_exploration_tokens;
 use self::turn_state::{
-    parse_tool_loop_diagnosis, partial_usage_gate_context, render_deferred_job, reply_closed_to_command, AbortOnDrop,
-    ActiveProgress, ActiveTurn, CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase,
-    QueuedTurn, SessionActor, StepFailure, StepModelOutput, StreakAction, ToolFailureStreak, DEFERRED_JOB_BATCH_BYTES,
-    DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
+    parse_tool_loop_diagnosis, render_deferred_job, reply_closed_to_command, AbortOnDrop, ActiveProgress, ActiveTurn,
+    CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase, QueuedTurn, SessionActor,
+    StepFailure, StepModelOutput, StreakAction, ToolFailureStreak, DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS,
+    DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
 };
 use self::window_size::{estimate_local_window_tokens, estimate_serialized_window_bytes};
 use crate::cache_guard::{
@@ -95,6 +96,7 @@ mod queue;
 mod run_loop;
 mod safety;
 mod start;
+mod step_collector;
 mod step_input;
 mod step_launch;
 mod step_output;

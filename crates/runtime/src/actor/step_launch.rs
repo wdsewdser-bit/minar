@@ -288,28 +288,25 @@ where
         if previous_sample > 0 {
             turn.last_reported_sample = previous_sample;
         }
-        let context_sample = Arc::clone(&turn.context_sample);
-        // The parent subagent event owns the aggregate usage of a private delegation.
-        let meter_store = self.metered_store();
-        let (observations, receiver) = mpsc::channel(8);
+        let (cache_observations, receiver) = mpsc::channel(8);
         turn.cache_observations = Some(receiver);
-        let handle = tokio::spawn(execute_backend_step(
-            backend,
-            req,
+        let links = StepLinks {
             cancel,
-            meter_store,
-            self.current_epoch_no(),
-            bg_context_sink,
-            context_sample,
+            store: self.metered_store(),
+            gate_context: bg_context_sink,
+            context_sample: Arc::clone(&turn.context_sample),
+            clock: self.clock.clone(),
+            cache_observations,
+            fence: turn.fence.clone(),
+        };
+        let delivery = StepDelivery {
+            epoch: self.current_epoch_no(),
             dispatch,
-            turn.input_control.clone(),
-            self.clock.clone(),
-            observations,
-            turn.fence.clone(),
+            input_control: turn.input_control.clone(),
             measure_native_finalization,
             cache_rebuild,
             stable_prefix,
-        ));
-        turn.phase = InFlightPhase::RunningStep(handle);
+        };
+        turn.phase = InFlightPhase::RunningStep(tokio::spawn(execute_backend_step(backend, req, links, delivery)));
     }
 }
