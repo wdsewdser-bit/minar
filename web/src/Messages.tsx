@@ -265,7 +265,7 @@ import { isFoldOpen } from "./lib/foldState.ts";
 import { showTimePref } from "./prefs.ts";
 import { modelMismatch } from "./providerCore.ts";
 import { squashInfo, squashLabel } from "./squashCore.ts";
-import { blockerSummary, createTurnAuxScanner, SAFETY_RETRY_CODES, safetyBlockReason } from "./stateCore.ts";
+import { blockerSummary, SAFETY_RETRY_CODES, safetyBlockReason } from "./stateCore.ts";
 import {
   callInBackground,
   callRunEnded,
@@ -273,6 +273,7 @@ import {
   formatTurnUsage,
   type GroupChildSegment,
   getSessionTimelineProjection,
+  isPreparation,
   isQuotaWrapFinish,
   isWindowSwitch,
   orderMessagesByRun,
@@ -280,6 +281,7 @@ import {
   resolveGroupFoldKey,
   TURN_QUOTA_HINT,
   turnFlow,
+  turnParts,
   turnQuotaByRun,
   windowSwitchDetail,
 } from "./turnCore.ts";
@@ -889,8 +891,6 @@ export function MessageList(props: MessageListProps) {
   );
 }
 
-const PRE_TYPES = (t: string) => t.startsWith("prefetch.") || t === "tier.decision";
-
 /**
  * 一轮的助手侧内容：预取/选档卡在上；有持久分块时按 seq 穿插“思考 → 文字 → 工具 → 文字”，
  * 否则（旧历史）沿用工具折叠行 / A turn's assistant side, interleaved by seq when durable parts exist.
@@ -1242,11 +1242,10 @@ function TurnBody(props: {
   const events = createLogMemo(() => props.events);
   const running = createQuiet(() => props.running);
   const pending = createMemo(() => props.pending);
-  const scanTurnAux = createTurnAuxScanner(PRE_TYPES);
-  const turnAux = createMemo(() => scanTurnAux(events()));
-  const pre = createMemo(() => turnAux().pre);
-  const parts = createMemo(() => turnAux().parts);
-  const callData = () => turnAux().callData;
+  const turn = createMemo(() => turnParts(events()));
+  const pre = createMemo(() => turn().preparation);
+  const parts = createMemo(() => turn().hasReply);
+  const callData = () => turn().byCall;
   const liveFoldParts = new Map<string, string>();
   const liveGroupKeys = new Map<string, string>();
   const seenOutside = new Set<string>();
@@ -1317,7 +1316,7 @@ function TurnBody(props: {
   const flowKeys = createMemo(() => [...flow().keys()], [], {
     equals: (a, b) => a.length === b.length && a.every((id, i) => id === b[i]),
   });
-  const rest = createMemo(() => events().filter((e) => !PRE_TYPES(e.type)));
+  const rest = createMemo(() => events().filter((e) => !isPreparation(e.type)));
   const blocker = createMemo(() =>
     blockerSummary(events().find((e) => e.type === "run.finished" && e.data.status === "failed")?.data.reason),
   );

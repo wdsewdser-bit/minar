@@ -1,5 +1,5 @@
 import { compareSeq } from "./lib/seq.ts";
-import { type AppendCacheEntry, runAppendCache } from "./stateCore.ts";
+import { createFoldCache, type FoldCache, foldEvents } from "./state/foldEvents.ts";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import type { DurableEvent } from "./types.ts";
 
@@ -48,9 +48,7 @@ const isChildTool = (d: Record<string, unknown>) =>
  * its run.started; tool and job events often lack run_id, so slice by seq.
  */
 interface RunActivityState {
-  startSeq: string | null;
-  lastSeq: string;
-  outOfOrder: boolean;
+  started: boolean;
   tools: Map<string, { data: Record<string, unknown>; seq: string }>;
   jobs: Map<string, Record<string, unknown>>;
   lastPart: DurableEvent | undefined;
@@ -58,13 +56,21 @@ interface RunActivityState {
   lastAt: number | null;
 }
 
-const runActivityCaches = new Map<string, AppendCacheEntry<RunActivityState>[]>();
+const beforeStart = (): RunActivityState => ({
+  started: false,
+  tools: new Map(),
+  jobs: new Map(),
+  lastPart: undefined,
+  lastToolSeq: "0",
+  lastAt: null,
+});
+
+const runActivityCaches = new Map<string, FoldCache<RunActivityState>>();
 
 /** 后台记账事件，不算回合输出 / Bookkeeping that keeps arriving while a run only waits; not run output. */
 const BOOKKEEPING_EVENTS = new Set(["cache.keepalive", "usage.recorded", "context.usage"]);
 
 function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
-  if (st.startSeq === null || compareSeq(e.seq, st.startSeq) <= 0) return;
   if (
     typeof e.at_ms === "number" &&
     !BOOKKEEPING_EVENTS.has(e.type) &&
@@ -94,66 +100,14 @@ export function runActivity(
       const firstKey = runActivityCaches.keys().next().value;
       if (firstKey !== undefined) runActivityCaches.delete(firstKey);
     }
-    cache = [];
+    cache = createFoldCache();
     runActivityCaches.set(runId, cache);
   }
-  const st = runAppendCache(
-    cache,
-    events,
-    2,
-    (): RunActivityState => {
-      let start: DurableEvent | undefined;
-      for (let i = events.length - 1; i >= 0; i--) {
-        const e = events[i];
-        if (e.type === "run.started" && e.run_id === runId) {
-          start = e;
-          break;
-        }
-      }
-      return {
-        startSeq: start ? (start.seq ?? "0") : null,
-        lastSeq: start ? (start.seq ?? "0") : "0",
-        outOfOrder: false,
-        tools: new Map(),
-        jobs: new Map(),
-        lastPart: undefined,
-        lastToolSeq: "0",
-        lastAt: null,
-      };
-    },
-    (state, e) => {
-      if (state.outOfOrder) return;
-      if (e.type === "run.started" && e.run_id === runId) {
-        state.startSeq = e.seq ?? "0";
-        state.lastSeq = state.startSeq;
-        state.tools.clear();
-        state.jobs.clear();
-        state.lastPart = undefined;
-        state.lastToolSeq = "0";
-        state.lastAt = null;
-        return;
-      }
-      const seq = e.seq ?? "0";
-      if (state.startSeq !== null && compareSeq(seq, state.lastSeq) < 0) {
-        state.outOfOrder = true;
-        return;
-      }
-      if (compareSeq(seq, state.lastSeq) > 0) state.lastSeq = seq;
-      applyRunActivityEvent(state, e);
-    },
-  );
-  if (st.outOfOrder && st.startSeq !== null) {
-    // Fallback for out-of-order seq relative to gseq
-    const after = events.filter((e) => compareSeq(e.seq, st.startSeq!) > 0).sort((a, b) => compareSeq(a.seq, b.seq));
-    st.tools.clear();
-    st.jobs.clear();
-    st.lastPart = undefined;
-    st.lastToolSeq = "0";
-    st.lastAt = null;
-    for (const e of after) applyRunActivityEvent(st, e);
-    st.outOfOrder = false;
-  }
-  if (st.startSeq === null) return { activity: "等待模型响应", lastOutputAtMs: null };
+  const st = foldEvents(cache, 2, events, beforeStart, (state, e) => {
+    if (e.type === "run.started" && e.run_id === runId) Object.assign(state, beforeStart(), { started: true });
+    else if (state.started) applyRunActivityEvent(state, e);
+  });
+  if (!st.started) return { activity: "等待模型响应", lastOutputAtMs: null };
   const foreground: { data: Record<string, unknown>; seq: string }[] = [];
   for (const t of st.tools.values()) {
     if (t.data.state === "running" && t.data.background !== true) foreground.push(t);

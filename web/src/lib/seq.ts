@@ -25,3 +25,9 @@ export function compareSeq(a: string | null | undefined, b: string | null | unde
 }
 
 export const laterSeq = (a: string, b: string): string => (compareSeq(a, b) > 0 ? a : b);
+
+/** The same list when it is in order already. */
+export function sortedBySeq<T extends { seq: string }>(list: readonly T[]): readonly T[] {
+  const unordered = list.some((item, i) => i > 0 && compareSeq(list[i - 1].seq, item.seq) > 0);
+  return unordered ? [...list].sort((a, b) => compareSeq(a.seq, b.seq)) : list;
+}

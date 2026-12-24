@@ -31,15 +31,6 @@ import type {
 } from "./types.ts";
 
 export {
-  type AppendCacheEntry,
-  createTurnAuxScanner,
-  createWeakAppendCache,
-  orderedTurnParts,
-  runAppendCache,
-  runWeakAppendCache,
-  type WeakAppendCache,
-} from "./state/cache.ts";
-export {
   backendNotices,
   backgroundJobsFromEvents,
   blockerSummary,

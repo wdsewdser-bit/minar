@@ -11,7 +11,7 @@ import type {
   Tier,
   UsageResult,
 } from "../types.ts";
-import { createWeakAppendCache, runWeakAppendCache } from "./cache.ts";
+import { createFoldCache, foldEvents } from "./foldEvents.ts";
 
 // Only transient banners are bounded; never evict durable notification turns or approvals.
 export const NOTICE_LIMIT = 5;
@@ -43,17 +43,17 @@ export function isMethodUnsupported(
   return false;
 }
 
-const backgroundJobsCache = createWeakAppendCache<{
+const backgroundJobsCache = createFoldCache<{
   jobs: Map<string, Record<string, unknown>>;
   out: Record<string, unknown>[];
 }>();
 
 /** The background panel merges partial job transitions in durable order. */
 export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
-  return runWeakAppendCache(
+  return foldEvents(
     backgroundJobsCache,
-    events,
     4,
+    events,
     () => ({ jobs: new Map(), out: [] }),
     (st, { type, data }) => {
       if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
@@ -109,7 +109,7 @@ const isContextPrefixRebuildWarning = (data: Record<string, unknown>): boolean =
   typeof data.message === "string" &&
   /闪回不可用或抽骨换窗|New Claude conversation with context prefix/.test(data.message);
 
-const backendNoticesCache = createWeakAppendCache<{
+const backendNoticesCache = createFoldCache<{
   fixed: string[];
   pendingAutoHandoff: DurableEvent | undefined;
   out: string[];
@@ -151,10 +151,10 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
 
 /** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条。 */
 export function backendNotices(events: DurableEvent[]): string[] {
-  return runWeakAppendCache(
+  return foldEvents(
     backendNoticesCache,
-    events,
     4,
+    events,
     () => ({ fixed: [], pendingAutoHandoff: undefined, out: [] }),
     (st, event) => {
       let dirty = false;

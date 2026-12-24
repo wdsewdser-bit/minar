@@ -1,6 +1,6 @@
 import { formatDuration, formatElapsed } from "./lib/format/time.ts";
 import { compareSeq } from "./lib/seq.ts";
-import { type AppendCacheEntry, runAppendCache } from "./stateCore.ts";
+import { createFoldCache, foldEvents } from "./state/foldEvents.ts";
 import type { DurableEvent, LatestReport, SubagentItem } from "./types.ts";
 
 export function restartChildPollOnDispatch(
@@ -47,16 +47,16 @@ interface SubagentEventsIndex {
   dirtyCards: boolean;
 }
 
-const subagentIndexCache: AppendCacheEntry<SubagentEventsIndex>[] = [];
+const subagentIndexCache = createFoldCache<SubagentEventsIndex>();
 
 function getSubagentEventsIndex(events: readonly DurableEvent[]): {
   cards: Record<string, unknown>[];
   startedAtByCall: Map<string, number>;
 } {
-  const st = runAppendCache(
+  const st = foldEvents(
     subagentIndexCache,
-    events,
     4,
+    events,
     (): SubagentEventsIndex => ({
       calls: new Map(),
       startedAtByCall: new Map(),
@@ -375,35 +375,12 @@ export interface ChildSessionViewData {
   latestReport?: LatestReport;
 }
 
-/** 子会话里最近一条成功的 report（文字与附图）/ The latest completed report in a child session. */
-export function latestChildReport(events: readonly DurableEvent[]): LatestReport | undefined {
-  let best: { seq: string; report: LatestReport } | undefined;
-  for (const e of events) {
-    const d = (e.data ?? {}) as Record<string, unknown>;
-    if (e.type !== "tool.state" || d.name !== "report" || d.state !== "completed") continue;
-    const args = d.arguments && typeof d.arguments === "object" ? (d.arguments as Record<string, unknown>) : {};
-    const text = typeof args.text === "string" ? args.text.trim() : "";
-    if (!text) continue;
-    if (best && compareSeq(e.seq, best.seq) <= 0) continue;
-    best = {
-      seq: e.seq ?? "0",
-      report: {
-        text,
-        images: Array.isArray(d.images) ? d.images : [],
-        at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined,
-      },
-    };
-  }
-  return best?.report;
-}
-
-function ensureChildSorted(events: readonly DurableEvent[]): readonly DurableEvent[] {
-  for (let i = 1; i < events.length; i++) {
-    if (compareSeq(events[i - 1].seq, events[i].seq) > 0) {
-      return [...events].sort((a, b) => compareSeq(a.seq, b.seq));
-    }
-  }
-  return events;
+/** The report that this event delivers, with its text and pictures. */
+function deliveredReport({ type, data, at_ms }: DurableEvent): LatestReport | undefined {
+  if (type !== "tool.state" || data?.name !== "report" || data.state !== "completed") return undefined;
+  const text = (data.arguments as { text?: unknown } | undefined)?.text;
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  return { text: text.trim(), images: Array.isArray(data.images) ? data.images : [], at_ms };
 }
 
 interface ChildRoundAcc {
@@ -515,39 +492,26 @@ function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
 
 interface ChildViewAcc {
   ended: boolean;
-  lastSeq: string;
-  outOfOrder: boolean;
   earlierViews: ChildSessionViewData[];
   currentAcc: ChildRoundAcc;
-  bestReport: { seq: string; report: LatestReport } | undefined;
+  latestReport: LatestReport | undefined;
 }
 
-const childViewCache: AppendCacheEntry<ChildViewAcc>[] = [];
+const childViewCache = createFoldCache<ChildViewAcc>();
 
 export function buildChildSessionView(events: readonly DurableEvent[]): ChildSessionViewData {
-  if (events.length === 0) {
-    return { ...finalizeChildRound(createChildRoundAcc()), earlier: [], latestReport: undefined };
-  }
-  const st = runAppendCache(
+  const st = foldEvents(
     childViewCache,
-    events,
     2,
+    events,
     (): ChildViewAcc => ({
       ended: false,
-      lastSeq: "0",
-      outOfOrder: false,
       earlierViews: [],
       currentAcc: createChildRoundAcc(),
-      bestReport: undefined,
+      latestReport: undefined,
     }),
     (acc, e) => {
-      if (acc.outOfOrder) return;
-      const seq = e.seq ?? "0";
-      if (compareSeq(seq, acc.lastSeq) < 0) {
-        acc.outOfOrder = true;
-        return;
-      }
-      acc.lastSeq = seq;
+      // Each resume opens with a new task after a finished run. The view describes the latest round.
       const opens =
         e.type === "run.started" ||
         e.type === "input.enqueued" ||
@@ -561,54 +525,12 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
       }
       applyChildRoundEvent(acc.currentAcc, e);
       if (e.type === "run.finished") acc.ended = true;
-      const d = (e.data ?? {}) as Record<string, unknown>;
-      if (e.type === "tool.state" && d.name === "report" && d.state === "completed") {
-        const args = d.arguments && typeof d.arguments === "object" ? (d.arguments as Record<string, unknown>) : {};
-        const text = typeof args.text === "string" ? args.text.trim() : "";
-        if (text && (!acc.bestReport || compareSeq(seq, acc.bestReport.seq) > 0)) {
-          acc.bestReport = {
-            seq,
-            report: {
-              text,
-              images: Array.isArray(d.images) ? d.images : [],
-              at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined,
-            },
-          };
-        }
-      }
+      acc.latestReport = deliveredReport(e) ?? acc.latestReport;
     },
   );
-  if (!st.outOfOrder) {
-    const latest = finalizeChildRound(st.currentAcc);
-    if (st.earlierViews.length > 0) latest.modelLabel ??= st.earlierViews[st.earlierViews.length - 1].modelLabel;
-    return { ...latest, earlier: st.earlierViews, latestReport: st.bestReport?.report };
-  }
-  const sorted = ensureChildSorted(events);
-  // 每次续用都以结束后的一条新任务开头；顶层字段只描述最新一轮 / Each resume opens with a new task after a finished run.
-  const rounds: DurableEvent[][] = [[]];
-  let ended = false;
-  for (const e of sorted) {
-    const opens =
-      e.type === "run.started" ||
-      e.type === "input.enqueued" ||
-      (e.type === "message.finalized" && e.data?.role === "user");
-    if (ended && opens) {
-      rounds.push([]);
-      ended = false;
-    }
-    rounds[rounds.length - 1].push(e);
-    if (e.type === "run.finished") ended = true;
-  }
-  const views = rounds.map(buildRound);
-  for (let i = 1; i < views.length; i++) views[i].modelLabel ??= views[i - 1].modelLabel;
-  const latest = views.pop()!;
-  return { ...latest, earlier: views, latestReport: latestChildReport(sorted) };
-}
-
-function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
-  const acc = createChildRoundAcc();
-  for (const event of sorted) applyChildRoundEvent(acc, event);
-  return finalizeChildRound(acc);
+  const latest = finalizeChildRound(st.currentAcc);
+  if (st.earlierViews.length > 0) latest.modelLabel ??= st.earlierViews[st.earlierViews.length - 1].modelLabel;
+  return { ...latest, earlier: st.earlierViews, latestReport: st.latestReport };
 }
 
 /** What to read regularly. An open board shows costs, which can change even when no subagent runs. */
