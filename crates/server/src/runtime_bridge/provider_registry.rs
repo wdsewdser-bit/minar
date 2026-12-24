@@ -5,6 +5,9 @@ use harness_providers::{fold_model_id, CapabilityTable, DynamicModelCapabilities
 use harness_store::meta;
 use stored_settings::{machine_features, session_features, stored_setting};
 
+mod capabilities;
+pub(in crate::runtime_bridge) use capabilities::CapabilitySnapshot;
+
 /// Whether AGY turns of this session go through the gateway. The switch of the machine applies to every session.
 pub(crate) fn session_agy_gateway_from_store(store: &Store, session_id: &str) -> bool {
     let enabled = |features: Option<HarnessFeatures>| features.is_some_and(|f| f.agy_gateway);
@@ -275,207 +278,6 @@ impl ProviderRegistry {
             .collect()
     }
 
-    pub(crate) fn dynamic_provider_capabilities(
-        &self,
-        provider_id: &str,
-    ) -> BTreeMap<String, DynamicModelCapabilities> {
-        let mut out: BTreeMap<String, DynamicModelCapabilities> = BTreeMap::new();
-        let Some(state) = self.catalog.state_of(provider_id) else {
-            return out;
-        };
-
-        if let Some(map) = state.get("model_capabilities").and_then(Value::as_object) {
-            for (model_id, val) in map {
-                if let Ok(parsed) = serde_json::from_value::<DynamicModelCapabilities>(val.clone()) {
-                    out.insert(model_id.clone(), parsed);
-                }
-            }
-        }
-
-        if let Some(tmap) = state.get("thinking_capabilities").and_then(Value::as_object) {
-            for (model_id, val) in tmap {
-                let entry = out.entry(model_id.clone()).or_default();
-                if let Some(levels) = val.get("effort_levels").and_then(Value::as_array) {
-                    let parsed: Vec<ThinkingLevel> = levels
-                        .iter()
-                        .filter_map(|v| {
-                            let s = v.as_str()?;
-                            serde_json::from_value::<ThinkingLevel>(json!(match s {
-                                "none" => "off",
-                                other => other,
-                            }))
-                            .ok()
-                        })
-                        .collect();
-                    if !parsed.is_empty() {
-                        entry.supported_thinking_levels = Some(parsed);
-                    }
-                }
-                if let Some(vis) = val.get("supports_vision").and_then(Value::as_bool) {
-                    entry.supports_vision = Some(vis);
-                } else if let Some(mods) = val.get("input_modalities").and_then(Value::as_array) {
-                    entry.supports_vision = Some(mods.iter().any(|m| m.as_str() == Some("image")));
-                }
-                if let Some(name) = val.get("display_name").and_then(Value::as_str) {
-                    if !name.trim().is_empty() {
-                        entry.display_name = Some(name.to_owned());
-                    }
-                }
-                if let Some(cw) = val.get("context_window").and_then(Value::as_u64).filter(|&n| n > 0) {
-                    entry.context_window = Some(cw);
-                }
-                if let Some(mot) = val.get("max_output_tokens").and_then(Value::as_u64).filter(|&n| n > 0) {
-                    entry.max_output_tokens = Some(mot);
-                }
-                if let Some(dt) = val
-                    .get("default_thinking")
-                    .and_then(Value::as_str)
-                    .and_then(|s| serde_json::from_value::<ThinkingLevel>(json!(s)).ok())
-                {
-                    entry.default_thinking = Some(dt);
-                }
-            }
-        }
-        out
-    }
-
-    pub(crate) fn meta_model_overrides(&self) -> BTreeMap<String, BTreeMap<String, ModelCapabilityOverride>> {
-        let mut out: BTreeMap<String, BTreeMap<String, ModelCapabilityOverride>> = BTreeMap::new();
-        let Some(store) = self.store() else {
-            return out;
-        };
-        let rows: Vec<(String, String)> = store
-            .read_with(|c| {
-                let mut q =
-                    c.prepare("SELECT key, value_json FROM meta WHERE key LIKE 'model_capability_override:%'")?;
-                let mut rows = q.query([])?;
-                let mut vec = Vec::new();
-                while let Some(r) = rows.next()? {
-                    vec.push((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
-                }
-                Ok(vec)
-            })
-            .unwrap_or_default();
-        for (key, value_json) in rows {
-            let Some(rest) = key.strip_prefix("model_capability_override:") else {
-                continue;
-            };
-            let Some((provider, model)) = rest.split_once('/') else {
-                continue;
-            };
-            if let Ok(patch) = serde_json::from_str::<ModelCapabilityOverride>(&value_json) {
-                out.entry(provider.to_owned()).or_default().insert(model.to_owned(), patch);
-            }
-        }
-        out
-    }
-
-    /// 物理能力表快照（仅 Builtin + Dynamic，不含用户覆盖）。
-    pub fn physical_capability_table(&self) -> CapabilityTable {
-        let mut table = CapabilityTable::default();
-        table.set_default_max_output_tokens(self.global_default_max_output_tokens());
-        let entries = self.list_entries();
-        let keepalive_providers = self.cache_keepalive.settings.lock().expect("cache settings").providers.clone();
-
-        for entry in &entries {
-            let mut dyn_caps = self.dynamic_provider_capabilities(&entry.id);
-            let runtime_models = self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
-            let mut all_raw: BTreeSet<String> = runtime_models.into_iter().collect();
-            if let Some(state) = self.catalog.state_of(&entry.id) {
-                all_raw.extend(
-                    state["models"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned),
-                );
-            }
-
-            if let Some(provider) = entry.provider.as_ref() {
-                let p_caps = provider.capabilities();
-                for raw in &all_raw {
-                    if table.resolve(&entry.id, &entry.kind, raw).is_none() {
-                        let c = dyn_caps.entry(raw.clone()).or_default();
-                        if c.supports_vision.is_none() {
-                            c.supports_vision = Some(p_caps.supports_vision);
-                        }
-                        if c.default_cache_ttl_secs.is_none() && p_caps.cache_ttl_secs > 0 {
-                            c.default_cache_ttl_secs = Some(p_caps.cache_ttl_secs);
-                        }
-                    }
-                }
-            }
-            let raw_vec: Vec<String> = all_raw.into_iter().collect();
-            let ttl_override = keepalive_providers.get(&entry.id).copied().filter(|&ttl| ttl > 0);
-            table.register_or_fold_provider_models(&entry.id, &entry.kind, &raw_vec, &dyn_caps, ttl_override);
-        }
-
-        table
-    }
-
-    /// 统一能力表快照（优先级：Meta Override > Config Override > Dynamic > Builtin）。
-    /// Build unified capability table snapshot combining Builtin + Dynamic + Local Overrides.
-    pub fn capability_table(&self) -> CapabilityTable {
-        let mut table = self.physical_capability_table();
-        let builtin_prices = table.default_prices();
-        let entries = self.list_entries();
-
-        // Legacy decision prices are user settings too. Ignore generated builtin
-        // values so that they don't mask newer dynamic metadata.
-        for (key, price) in self.decision.stored_config().prefetch_prices {
-            if builtin_prices.get(&key) == Some(&price) {
-                continue;
-            }
-            if let Some((provider, model)) = key.split_once('/') {
-                let kind = entries.iter().find(|e| e.id == provider).map_or("", |e| e.kind.as_str());
-                table.apply_override(
-                    provider,
-                    kind,
-                    model,
-                    &ModelCapabilityOverride { prices: Some(price), ..Default::default() },
-                );
-            }
-        }
-
-        // Layer 3a: Legacy AGY capacity overrides, followed by general config overrides.
-        if let Some(agy) = self.agy_bridge() {
-            let windows = &agy.config().context_windows;
-            // Base rows first, then explicit wire IDs so variant-specific config wins.
-            for wire in [false, true] {
-                for (model, &window) in windows {
-                    if (fold_model_id(model) != model) != wire || window == 0 {
-                        continue;
-                    }
-                    if wire {
-                        table.apply_wire_context_window("agy", model, window);
-                    } else {
-                        table.apply_override(
-                            "agy",
-                            "agy",
-                            model,
-                            &ModelCapabilityOverride { context_window: Some(window), ..Default::default() },
-                        );
-                    }
-                }
-            }
-        }
-
-        let cfg_overrides = self.config_model_overrides.lock().expect("config_model_overrides").clone();
-        for (provider_id, models) in cfg_overrides {
-            let kind = entries.iter().find(|e| e.id == provider_id).map(|e| e.kind.as_str()).unwrap_or("");
-            for (model_id, patch) in models {
-                table.apply_override(&provider_id, kind, &model_id, &patch);
-            }
-        }
-
-        // Layer 3b: Meta table overrides (highest priority)
-        let meta_overrides = self.meta_model_overrides();
-        for (provider_id, models) in meta_overrides {
-            let kind = entries.iter().find(|e| e.id == provider_id).map(|e| e.kind.as_str()).unwrap_or("");
-            for (model_id, patch) in models {
-                table.apply_override(&provider_id, kind, &model_id, &patch);
-            }
-        }
-
-        table
-    }
-
     pub(crate) fn expand_wire_model(
         &self,
         provider_id: &str,
@@ -484,75 +286,6 @@ impl ProviderRegistry {
         thinking: ThinkingLevel,
     ) -> String {
         self.capability_table().expand_model(provider_id, provider_kind, model_id, thinking)
-    }
-
-    pub(crate) fn all_available_models(&self) -> Vec<ModelPoolItem> {
-        self.available_models_from(&self.capability_table())
-    }
-
-    fn available_models_from(&self, table: &CapabilityTable) -> Vec<ModelPoolItem> {
-        let mut items = Vec::new();
-        for entry in self.list_entries() {
-            let mut raw = self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
-            if let Some(state) = self.catalog.state_of(&entry.id) {
-                raw.extend(
-                    state["models"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned),
-                );
-            }
-            let caps: BTreeMap<_, _> =
-                raw.iter().filter_map(|m| table.get(&entry.id, m).map(|cap| (&cap.model_id, cap))).collect();
-            items.extend(caps.into_values().map(|cap| ModelPoolItem {
-                provider_id: cap.provider_id.clone(),
-                model_id: cap.model_id.clone(),
-                alias: format!("{}/{}", cap.provider_id, cap.model_id),
-                default_thinking: cap.default_thinking,
-                supports_vision: cap.supports_vision(),
-                context_window: if cap.context_window == 0 { 128_000 } else { cap.context_window },
-                max_output_tokens: cap.max_output_tokens,
-            }));
-        }
-        items
-    }
-
-    pub(crate) fn model_pool_item_json(&self, item: &ModelPoolItem, table: &CapabilityTable) -> Value {
-        let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
-        let kind = self.get_provider(item.provider_id.as_str()).map(|e| e.kind).unwrap_or_default();
-        if let Some(cap) = table.resolve(item.provider_id.as_str(), &kind, &item.model_id) {
-            v["display_name"] = json!(cap.display_name);
-            v["supported_thinking_levels"] = json!(cap.supported_thinking_levels);
-            v["default_cache_ttl_secs"] = json!(cap.default_cache_ttl_secs());
-            v["source"] = json!(cap.source);
-            // 输出上限：按模型覆盖 > 已知能力 > 全局默认 / Output cap: per-model override > known capability > global default.
-            let ovr =
-                self.model_max_output_override_for_canonical(item.provider_id.as_str(), &item.model_id, &cap.model_id);
-            v["max_output_tokens"] = json!(cap.max_output_tokens);
-            if let Some(ovr) = ovr {
-                v["max_output_override"] = json!(ovr);
-            }
-            v["max_output_source"] = json!(if ovr.is_some() {
-                "override"
-            } else if table.max_output_is_default(item.provider_id.as_str(), &item.model_id) {
-                "default"
-            } else {
-                "known"
-            });
-            if let Some(prices) = &cap.prices {
-                v["prices"] = json!(prices);
-            }
-        }
-        let resolved = self.resolve_context_window(item.provider_id.as_str(), &item.model_id);
-        v["context_window"] = json!(resolved.tokens);
-        v["context_window_source"] = json!(resolved.source.as_str());
-        if let Some(pw) = resolved.physical_window {
-            v["physical_window"] = json!(pw);
-        }
-        if resolved.clamped {
-            v["clamped"] = json!(true);
-        }
-        if let Some(ovr) = self.model_context_window_override(item.provider_id.as_str(), &item.model_id) {
-            v["context_window_override"] = json!(ovr);
-        }
-        v
     }
 
     pub fn take_message_id(&self, run_id: &str) -> Option<(String, bool, String)> {
@@ -674,10 +407,9 @@ impl RuntimeService {
 
     pub fn model_list(&self, params: Value) -> Value {
         let filter_provider = params.get("provider_id").and_then(Value::as_str);
-        let table = self.registry.capability_table();
-        let items: Vec<Value> = self
-            .registry
-            .available_models_from(&table)
+        let capabilities = self.registry.capabilities();
+        let items: Vec<Value> = capabilities
+            .available_models()
             .into_iter()
             .filter(|m| !self.registry.provider_deleted(m.provider_id.as_str()))
             .filter(|m| {
@@ -687,7 +419,7 @@ impl RuntimeService {
             .filter(|m| filter_provider.is_none_or(|p| m.provider_id.as_str() == p))
             .map(|m| {
                 let enabled = self.registry.model_enabled(m.provider_id.as_str(), &m.model_id);
-                let mut v = self.registry.model_pool_item_json(&m, &table);
+                let mut v = capabilities.pool_item_json(&m);
                 v["enabled"] = json!(enabled);
                 v
             })

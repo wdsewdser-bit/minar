@@ -259,9 +259,8 @@ impl RuntimeService {
                 }
             }
         }
-        let table = self.registry.capability_table();
-        let available_models: Vec<Value> =
-            cfg.enabled_pool.iter().map(|m| self.registry.model_pool_item_json(m, &table)).collect();
+        let capabilities = self.registry.capabilities();
+        let available_models: Vec<Value> = cfg.enabled_pool.iter().map(|m| capabilities.pool_item_json(m)).collect();
         let mut result = json!({"tiers":tiers,"available_models":available_models});
         if workspace.is_some() {
             result["project_tiers"] = project_tiers;

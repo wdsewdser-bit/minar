@@ -1538,7 +1538,7 @@ fn override_child_window(f: &Fixture, model: &str) {
         model.into(),
         harness_providers::ModelCapabilityOverride { context_window: Some(4_000), ..Default::default() },
     );
-    assert_eq!(f.service.registry.model_context_window_override("tiered", model), Some(4_000));
+    assert_eq!(f.service.registry.capabilities().model_context_window_override("tiered", model), Some(4_000));
 }
 
 async fn dispatch_rollover_test(

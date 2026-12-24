@@ -906,8 +906,11 @@ impl ProviderRegistry {
         let resume_store = self.store();
         let catalog = Arc::clone(&self.catalog);
         let keeper = Arc::clone(&self.cache_keepalive);
-        let keeper_policy = self.keeper_policy(&request);
-        let cap_table = self.capability_table();
+        let capabilities = self.capabilities();
+        let resolved_window =
+            provider.as_ref().map(|(entry, _)| capabilities.resolve_context_window(&entry.id, &request.model_id));
+        let cap_table = capabilities.table;
+        let keeper_policy = self.keeper_policy_with(&cap_table, &request);
         let expanded_model = provider
             .as_ref()
             .map(|(entry, _)| cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking))
@@ -923,8 +926,6 @@ impl ProviderRegistry {
                     |capability| capability["supports_effort"] == true,
                 )
         });
-        let resolved_window =
-            provider.as_ref().map(|(entry, _)| self.resolve_context_window(&entry.id, &request.model_id));
         let context_window = resolved_window.map(|r| r.tokens);
 
         Box::pin(async move {
