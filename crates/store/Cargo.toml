@@ -10,6 +10,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Fixtures for the tests of other crates, which enable it as a dev-dependency.
+test-support = []
+
 [dependencies]
 harness-types.workspace = true
 blake3.workspace = true

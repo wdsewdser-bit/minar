@@ -33,15 +33,16 @@ pub use job_notifications::{
     JobNotificationRecord,
 };
 pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migration, MIGRATIONS};
-pub use queries::{EventRecord, FileChangeRecord, MessageRecord, RevertPlanQueryResult};
+pub use queries::{EventRecord, FileChangeRecord};
 /// The transaction type of `Store::write_with` and the helper that turns "no row" into `None`,
 /// for callers that split their work into functions.
 pub use rusqlite::{OptionalExtension, Transaction};
 pub use session_cleanup::{delete_session_in_tx, DeleteSessionResult, DeletedSessionFiles};
+#[cfg(feature = "test-support")]
+pub use writer::test_support::{RecordMessageRequest, RecordMessageResult};
 pub use writer::{
-    AppendEventRequest, AppendEventResult, CommandOutcome, CompletePreparedFileChangeRequest, CreateCheckpointRequest,
-    CreateSessionRequest, CreateSessionResult, DiskSpaceStatus, IdempotentCommand, RecordFileChangeRequest,
-    RecordMessageRequest, RecordMessageResult, Store, StoreConfig,
+    AppendEventRequest, AppendEventResult, CommandOutcome, CompletePreparedFileChangeRequest, CreateSessionRequest,
+    CreateSessionResult, DiskSpaceStatus, IdempotentCommand, RecordFileChangeRequest, Store, StoreConfig,
 };
 
 #[derive(Debug, Error)]
