@@ -1,8 +1,9 @@
 //! 窗口占用以单请求快照为准，累加用量和失败回合都不能覆盖它。
 //! Window occupancy follows the single-request snapshot, even for summed usage and failed turns.
+use std::sync::Arc;
+
 use harness_runtime::*;
 use harness_types::*;
-use std::sync::Arc;
 
 use crate::support::stored_config;
 

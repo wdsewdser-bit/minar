@@ -1,105 +1,30 @@
+//! Keeping the prompt cache of an idle session alive.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use harness_runtime::actor::{BoxFuture, ModelStream};
+use harness_runtime::cache_keepalive::{Policy, Probe, SavedKeeper, Settings};
 use harness_runtime::{
-    actor::{BoxFuture, ModelStream},
-    cache_keepalive::*,
-    *,
+    ActorRevertRequest, Clock, ContextAssemblyConfig, ContextRevertMode, FakeBackend, FakeStepScript, FakeToolRunner,
+    ManualClock, RevertTarget, RuntimeBackend, SessionActorHandle, SystemClock, ToolExecResult, TurnRequest,
 };
-use harness_types::*;
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
+use harness_types::events::RunStatus;
+use harness_types::rpc::RevertMode;
+use harness_types::{
+    CallId, HarnessFeatures, ModelEvent, ModelSelector, OverrideDuration, PreparedRequest, ProviderError,
+    RequestCapabilities, SessionId, Tier, TokenUsage,
 };
+use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::support::config::{agy_claude_router, shared_opus_router};
+use crate::support::scripted::BarrierToolRunner;
 use crate::support::stored_config;
-fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
-    let agy = ProviderId("agy".to_string());
-    let claude = ProviderId("claude".to_string());
-    TierRouterConfig {
-        session_id: SessionId("sess-test".to_string()),
-        baseline_tier,
-        tier_bindings: vec![
-            TierBindingInfo {
-                tier: Tier::Low,
-                primary: TierBindingTarget {
-                    provider_id: agy.clone(),
-                    model_id: "gemini-flash".to_string(),
-                    default_thinking: ThinkingLevel::Off,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::Med,
-                primary: TierBindingTarget {
-                    provider_id: agy.clone(),
-                    model_id: "4h".to_string(),
-                    default_thinking: ThinkingLevel::Medium,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::High,
-                primary: TierBindingTarget {
-                    provider_id: claude.clone(),
-                    model_id: "opus".to_string(),
-                    default_thinking: ThinkingLevel::High,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::XHigh,
-                primary: TierBindingTarget {
-                    provider_id: claude.clone(),
-                    model_id: "fable".to_string(),
-                    default_thinking: ThinkingLevel::XHigh,
-                },
-                fallback: None,
-            },
-        ],
-        enabled_pool: vec![
-            ModelPoolItem {
-                provider_id: agy.clone(),
-                model_id: "gemini-flash".to_string(),
-                alias: "agy/flash".to_string(),
-                default_thinking: ThinkingLevel::Off,
-                supports_vision: false,
-                context_window: 128_000,
-                max_output_tokens: 8_192,
-            },
-            ModelPoolItem {
-                provider_id: agy,
-                model_id: "4h".to_string(),
-                alias: "agy/4h".to_string(),
-                default_thinking: ThinkingLevel::Medium,
-                supports_vision: true,
-                context_window: 200_000,
-                max_output_tokens: 16_384,
-            },
-            ModelPoolItem {
-                provider_id: claude.clone(),
-                model_id: "opus".to_string(),
-                alias: "claude/opus".to_string(),
-                default_thinking: ThinkingLevel::High,
-                supports_vision: true,
-                context_window: 200_000,
-                max_output_tokens: 16_384,
-            },
-            ModelPoolItem {
-                provider_id: claude,
-                model_id: "fable".to_string(),
-                alias: "claude/fable".to_string(),
-                default_thinking: ThinkingLevel::XHigh,
-                supports_vision: true,
-                context_window: 200_000,
-                max_output_tokens: 32_768,
-            },
-        ],
-    }
-}
+
 struct Mock {
     fake: FakeBackend,
     probes: Arc<AtomicUsize>,
@@ -108,12 +33,12 @@ struct Mock {
     hold: Arc<AtomicBool>,
     limit: u32,
     persisted: Arc<Mutex<Option<(PreparedRequest, String)>>>,
-    status: Mutex<serde_json::Value>,
+    status: Mutex<Value>,
     status_updates: AtomicUsize,
     probe_errors: Arc<Mutex<VecDeque<ProviderError>>>,
 }
 impl Mock {
-    fn new(limit: u32) -> Self {
+    pub(crate) fn new(limit: u32) -> Self {
         Self {
             fake: FakeBackend::default(),
             probes: Arc::new(AtomicUsize::new(0)),
@@ -150,7 +75,7 @@ impl RuntimeBackend for Mock {
     fn cache_keepalive_invalidate(&self, _: &SessionId) {
         self.persisted.lock().unwrap().take();
     }
-    fn cache_keepalive_status(&self, _: &SessionId, status: serde_json::Value) {
+    fn cache_keepalive_status(&self, _: &SessionId, status: Value) {
         *self.status.lock().unwrap() = status;
         self.status_updates.fetch_add(1, Ordering::SeqCst);
     }
@@ -173,12 +98,12 @@ impl RuntimeBackend for Mock {
         })
     }
 }
-fn spawn(b: Arc<Mock>) -> SessionActorHandle {
+pub(crate) fn spawn(b: Arc<Mock>) -> SessionActorHandle {
     spawn_with_clock(b, Arc::new(SystemClock))
 }
 fn spawn_with_clock(b: Arc<Mock>, clock: Arc<dyn Clock>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        stored_config(SessionId::new("cache-test"), HarnessFeatures::ultra_saver(), test_router_config(Tier::Low))
+        stored_config(SessionId::new("cache-test"), HarnessFeatures::ultra_saver(), agy_claude_router(Tier::Low))
             .with_clock(clock),
         b,
         Arc::new(FakeToolRunner::new()),
@@ -357,7 +282,7 @@ async fn real_request_cancels_probe_instead_of_waiting() {
         .await
         .expect("user turn must not wait for the cache probe")
         .unwrap();
-    assert_eq!(outcome.status, events::RunStatus::Succeeded);
+    assert_eq!(outcome.status, RunStatus::Succeeded);
     assert_eq!(b.fake.recorded_requests().len(), 2);
     let snapshot = tokio::time::timeout(Duration::from_secs(30), a.snapshot()).await.unwrap().unwrap();
     assert_eq!(snapshot.pending_turns, 0);
@@ -412,7 +337,7 @@ async fn settings_that_leave_the_model_alone_keep_the_prefix_warm() {
     a.submit_turn(TurnRequest::new("real")).await.unwrap();
 
     // The session runs on Low. Every open session gets these commands when any tier or provider is edited.
-    let mut config = test_router_config(Tier::Low);
+    let mut config = agy_claude_router(Tier::Low);
     config.tier_bindings[2].primary.model_id = "fable".into();
     a.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await.unwrap();
     a.update_baseline(pinned(Tier::Low)).await.unwrap();
@@ -434,7 +359,7 @@ async fn a_setting_that_moves_the_session_to_another_model_drops_the_warm_prefix
         a.submit_turn(TurnRequest::new("real")).await.unwrap();
         match change {
             "tier binding" => {
-                let mut config = test_router_config(Tier::Low);
+                let mut config = agy_claude_router(Tier::Low);
                 config.tier_bindings[0].primary.model_id = "4h".into();
                 a.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await.unwrap();
             }
@@ -496,29 +421,6 @@ async fn cache_idle_coalesces_early_checks_without_moving_probe_or_expiry() {
     actor.shutdown().await.unwrap();
 }
 
-struct BarrierToolRunner {
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-}
-
-impl ToolRunner for BarrierToolRunner {
-    fn execute(
-        &self,
-        _call_id: CallId,
-        _name: String,
-        _input: serde_json::Value,
-        _cancel: CancellationToken,
-    ) -> BoxFuture<ToolExecResult> {
-        let entered = self.entered.clone();
-        let release = self.release.clone();
-        Box::pin(async move {
-            entered.notify_one();
-            release.notified().await;
-            ToolExecResult::ok_readonly("tool done")
-        })
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_usage() {
     let clock = Arc::new(ManualClock::new(100_000));
@@ -557,12 +459,16 @@ async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_us
             .with_barriers(step2_entered.clone(), step2_release.clone()),
     ]);
 
-    let tools = Arc::new(BarrierToolRunner { entered: tool_entered.clone(), release: tool_release.clone() });
+    let tools = Arc::new(BarrierToolRunner::new(
+        tool_entered.clone(),
+        tool_release.clone(),
+        ToolExecResult::ok_readonly("tool done"),
+    ));
     let actor = SessionActorHandle::spawn(
         stored_config(
             SessionId::new("cache-active-fresh"),
             HarnessFeatures::ultra_saver(),
-            test_router_config(Tier::Low),
+            agy_claude_router(Tier::Low),
         )
         .with_clock(clock.clone()),
         b.clone(),
@@ -673,5 +579,191 @@ async fn request_cache_usage_refreshes_last_activity_mid_turn_without_aggregate_
     );
     assert_eq!(st["expires_at_ms"], 440_000);
     assert_eq!(st["remaining_ms"], 300_000);
+    actor.shutdown().await.unwrap();
+}
+
+struct KeepaliveMock {
+    fake: FakeBackend,
+    probes: Arc<AtomicUsize>,
+    status_updates: Arc<AtomicUsize>,
+    persisted: Arc<Mutex<Option<(PreparedRequest, SavedKeeper)>>>,
+    status: Arc<Mutex<Value>>,
+    max_idle: u32,
+    enabled: bool,
+    min_prefix: u64,
+}
+
+impl KeepaliveMock {
+    pub(crate) fn new(max_idle: u32, enabled: bool, min_prefix: u64) -> Self {
+        Self {
+            fake: FakeBackend::default(),
+            probes: Arc::new(AtomicUsize::new(0)),
+            status_updates: Arc::new(AtomicUsize::new(0)),
+            persisted: Default::default(),
+            status: Default::default(),
+            max_idle,
+            enabled,
+            min_prefix,
+        }
+    }
+}
+
+impl RuntimeBackend for KeepaliveMock {
+    fn capabilities(&self) -> RequestCapabilities {
+        self.fake.capabilities()
+    }
+    fn run_step(&self, r: PreparedRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.fake.run_step(r, c)
+    }
+    fn cache_keepalive_policy(&self, _: &PreparedRequest) -> Option<Policy> {
+        let mut s = Settings::default();
+        s.enabled = self.enabled;
+        s.max_idle_keepalives = self.max_idle;
+        s.min_prefix_tokens = self.min_prefix;
+        Some(s.resolve("mock", "m", "anthropic", None))
+    }
+    fn cache_keepalive_restore(&self, _: &SessionId) -> Option<(PreparedRequest, SavedKeeper)> {
+        self.persisted.lock().unwrap().clone()
+    }
+    fn cache_keepalive_save(&self, request: &PreparedRequest, saved: SavedKeeper, _: bool) {
+        *self.persisted.lock().unwrap() = Some((request.clone(), saved));
+    }
+    fn cache_keepalive_invalidate(&self, _: &SessionId) {
+        self.persisted.lock().unwrap().take();
+    }
+    fn cache_keepalive_status(&self, _: &SessionId, status: Value) {
+        *self.status.lock().unwrap() = status;
+        self.status_updates.fetch_add(1, Ordering::SeqCst);
+    }
+    fn cache_keepalive(&self, _: PreparedRequest, _: CancellationToken) -> BoxFuture<Result<Probe, ProviderError>> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Probe { hit: Some(true), ..Default::default() }) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_cache_deadline_does_not_spin_after_terminal_reasons() {
+    for (label, max_idle, enabled, min_prefix, cache_read) in [
+        ("idle_limit_zero", 0, true, 1000, 8000),
+        ("disabled", 3, false, 1000, 8000),
+        ("prefix_too_small", 3, true, 50_000, 8000),
+    ] {
+        let clock = Arc::new(ManualClock::new(100_000));
+        let backend = Arc::new(KeepaliveMock::new(max_idle, enabled, min_prefix));
+        backend.fake.push_scripts([FakeStepScript::text_with_cache_read("ok", cache_read)]);
+        let actor = SessionActorHandle::spawn(
+            stored_config(
+                SessionId::new(format!("spin-{label}")),
+                HarnessFeatures::ultra_saver(),
+                shared_opus_router(&format!("spin-{label}"), Tier::Low),
+            )
+            .with_clock(clock.clone()),
+            backend.clone(),
+            Arc::new(FakeToolRunner::new()),
+        )
+        .unwrap();
+
+        actor.submit_turn(TurnRequest::new("warm")).await.unwrap();
+        actor.snapshot().await.unwrap();
+        let before = backend.status_updates.load(Ordering::SeqCst);
+
+        // Advance well past normal 1s/15s cadence across 300s: must produce ZERO wakeups/spins!
+        for _ in 0..30 {
+            clock.advance_ms(10_000);
+            tokio::task::yield_now().await;
+        }
+        actor.snapshot().await.unwrap();
+        assert_eq!(
+            backend.status_updates.load(Ordering::SeqCst),
+            before,
+            "idle_cache_deadline spun during terminal stop reason '{label}'"
+        );
+        assert_eq!(backend.probes.load(Ordering::SeqCst), 0);
+        actor.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_provider_step_preserves_existing_live_cache_baseline() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let backend = Arc::new(KeepaliveMock::new(3, true, 1000));
+    backend.fake.push_scripts([
+        FakeStepScript::text_with_cache_read("warmed", 8000),
+        FakeStepScript::from_events(vec![Err(ProviderError::RateLimited {
+            message: "HTTP 429".into(),
+            retry_after_ms: Some(5_000),
+        })]),
+    ]);
+    let actor = SessionActorHandle::spawn(
+        stored_config(
+            SessionId::new("preserve-429"),
+            HarnessFeatures::ultra_saver(),
+            shared_opus_router("preserve-429", Tier::Low),
+        )
+        .with_clock(clock.clone()),
+        backend.clone(),
+        Arc::new(FakeToolRunner::new()),
+    )
+    .unwrap();
+
+    let t1 = actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
+    assert_eq!(t1.status, RunStatus::Succeeded);
+    assert!(backend.persisted.lock().unwrap().is_some(), "turn 1 should establish persisted cache baseline");
+
+    // Turn 2 fails with 429: MUST NOT wipe persisted cache or live cache_keeper.started!
+    let t2 = actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
+    assert_eq!(t2.status, RunStatus::Failed);
+    assert!(backend.persisted.lock().unwrap().is_some(), "429 failure must NOT destroy live persisted cache baseline");
+    // Advance clock to keepalive threshold: live baseline from Turn 1 still triggers a probe!
+    actor.snapshot().await.unwrap();
+    clock.advance_ms(245_000);
+    tokio::task::yield_now().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(
+        backend.probes.load(Ordering::SeqCst),
+        1,
+        "live 1h cache baseline must survive a failed 429 turn and still keepalive"
+    );
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_context_revert_stops_the_cache_keeper_and_shows_it_at_once() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let backend = Arc::new(KeepaliveMock::new(3, true, 1000));
+    backend.fake.push_scripts([
+        FakeStepScript::text_with_cache_read("r1", 8000),
+        FakeStepScript::text_with_cache_read("r2", 8000),
+    ]);
+    let cfg = stored_config(
+        SessionId::new("mem-revert-cache"),
+        HarnessFeatures::ultra_saver(),
+        shared_opus_router("mem-revert-cache", Tier::Low),
+    )
+    .with_clock(clock.clone())
+    .with_context_config(ContextAssemblyConfig::default().with_auto_handoff_on_force(false));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+
+    actor.submit_turn(TurnRequest::new("first")).await.unwrap();
+    actor.submit_turn(TurnRequest::new("second")).await.unwrap();
+    assert!(backend.persisted.lock().unwrap().is_some());
+
+    let after_first_turn = actor.context_snapshot().await.unwrap().checkpoints[0].checkpoint_id.clone();
+    actor
+        .revert(ActorRevertRequest {
+            target: RevertTarget::Checkpoint(after_first_turn),
+            mode: RevertMode::ContextOnly,
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(backend.persisted.lock().unwrap().is_none(), "a revert must drop the stored cache baseline");
+    assert_eq!(
+        backend.status.lock().unwrap()["reason"],
+        "context_changed",
+        "the published status must change with the revert, not with the next turn"
+    );
     actor.shutdown().await.unwrap();
 }

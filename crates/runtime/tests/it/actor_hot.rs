@@ -1,12 +1,29 @@
-use super::*;
+//! An actor that hands its session over to a new process.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
 use harness_runtime::actor::{ActorHandoff, ModelStream};
-use harness_types::{ModelEvent, NativeItem, TokenUsage};
-use std::{
-    collections::VecDeque,
-    pin::Pin,
-    task::{Context, Poll},
+use harness_runtime::{
+    FakeBackend, FakeStepScript, FakeToolRunner, RuntimeError, SessionActorConfig, SessionActorHandle, ToolExecResult,
+    TurnRequest,
 };
+use harness_types::events::RunStatus;
+use harness_types::{
+    CallId, HarnessFeatures, ModelEvent, ModelSelector, NativeItem, OverrideDuration, ProviderError, ProviderId,
+    RequestCapabilities, SessionId, Tier, TokenUsage, WorkspaceId,
+};
+use serde_json::json;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use crate::support::config::{agy_claude_router, one_provider_router};
+use crate::support::scripted::spawn_actor;
+use crate::support::{open_store_with_session, stored_config};
 
 struct Suffix(VecDeque<ModelEvent>);
 impl futures_core::Stream for Suffix {
@@ -18,7 +35,7 @@ impl futures_core::Stream for Suffix {
 fn suffix(events: Vec<ModelEvent>) -> ModelStream {
     Box::pin(Suffix(events.into()))
 }
-fn text(t: &str) -> ModelEvent {
+pub(crate) fn text(t: &str) -> ModelEvent {
     ModelEvent::TextDelta { text: t.into() }
 }
 fn end() -> ModelEvent {
@@ -33,7 +50,7 @@ fn fence(id: u64) -> ModelEvent {
         },
     }
 }
-async fn checkpoint(actor: &SessionActorHandle, id: u64) -> ActorHandoff {
+pub(crate) async fn checkpoint(actor: &SessionActorHandle, id: u64) -> ActorHandoff {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(Some(point)) = actor.hot_snapshot(id).await {
@@ -193,7 +210,7 @@ impl harness_runtime::ToolRunner for ManagedTools {
 }
 fn native_actor(backend: Arc<NativeBackend>, tools: Arc<ManagedTools>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        stored_config(SessionId("sess-test".into()), HarnessFeatures::default(), test_router_config(Tier::High)),
+        stored_config(SessionId("sess-test".into()), HarnessFeatures::default(), agy_claude_router(Tier::High)),
         backend,
         tools,
     )
@@ -316,7 +333,7 @@ impl harness_runtime::RuntimeBackend for AnthropicBackend {
 }
 fn anthropic_actor(backend: Arc<AnthropicBackend>, tools: Arc<ManagedTools>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        stored_config(SessionId("sess-test".into()), HarnessFeatures::default(), test_router_config(Tier::High)),
+        stored_config(SessionId("sess-test".into()), HarnessFeatures::default(), agy_claude_router(Tier::High)),
         backend,
         tools,
     )
@@ -409,4 +426,49 @@ async fn hot_native_anthropic_failed_migration_continues_on_old_version() {
     assert_eq!(msgs.matches("migration failed").count(), 1);
     assert_eq!(tools.0.executed_calls().len(), 1);
     actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_turn() {
+    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("meter-fence-fixture");
+    let wid = WorkspaceId::new("meter-fence-workspace");
+    let store = open_store_with_session(temp.path(), &root, &sid, &wid);
+    store
+        .write_with(|tx, _| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
+                          BEGIN SELECT RAISE(ABORT,'synthetic usage persistence failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
+    backend.push_script(FakeStepScript::from_events(vec![
+        Ok(ModelEvent::PartialUsage { usage: TokenUsage { input_tokens: 3, ..Default::default() } }),
+        Ok(ModelEvent::NativeItemCaptured {
+            item: NativeItem {
+                backend: "claude-bridge".into(),
+                kind: "keeper_fence".into(),
+                payload: json!({"deploy_id":1}),
+            },
+        }),
+        Ok(ModelEvent::TextDelta { text: "old brain still serves".into() }),
+        Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
+    ]));
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid, root);
+    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(30), actor.submit_turn(TurnRequest::new("fixture")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.assistant_text, "old brain still serves");
+    assert!(actor.hot_snapshot(1).await.unwrap().is_none());
+    actor.shutdown().await.unwrap();
+    store.shutdown().unwrap();
 }

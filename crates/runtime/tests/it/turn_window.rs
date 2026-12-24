@@ -1,10 +1,17 @@
 //! A turn checkpoint names the stored bodies of its window messages instead of repeating them.
 
-use harness_runtime::rewind::{persist_turn_commit, ContextSpecPayload, StoreTurnCommitRequest};
-use harness_types::message::{Provenance, Role};
-use harness_types::{CheckpointId, Message, MessageId, RunId};
+use std::fs;
+use std::sync::Arc;
 
-use super::*;
+use harness_runtime::reconstruct_session_context_from_events;
+use harness_runtime::rewind::{persist_turn_commit, ContextSpecPayload, StoreTurnCommitRequest};
+use harness_store::Store;
+use harness_types::message::{Block, Provenance, Role};
+use harness_types::{CheckpointId, Message, MessageId, RunId, SessionId, WorkspaceId};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use crate::support::open_store_with_session;
 
 struct Fixture {
     _dir: TempDir,

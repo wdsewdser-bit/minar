@@ -1,15 +1,14 @@
 //! Synthetic input-cost comparisons plus the durable rewind closure contract.
 //! No live providers, personal transcripts, or production cost policy changes.
 
-use super::{
-    open_store_with_session, record_disk_and_store_write, test_context_config, test_router_config, RecordingBackend,
-    ScriptedStep, ScriptedToolRunner,
-};
+use std::fs;
+use std::sync::Arc;
+
 use harness_context::SquashOutcome;
+use harness_runtime::rewind::sealed_checkpoint_native_ref;
 use harness_runtime::{
-    evaluate_idle_squash_policy, reconstruct_session_context_from_events, rewind::sealed_checkpoint_native_ref,
-    ActorCompactRequest, IdleSquashContext, RoutingMode, SessionActorConfig, SessionActorHandle, SquashDecision,
-    SquashSkipReason, TurnRequest,
+    evaluate_idle_squash_policy, reconstruct_session_context_from_events, ActorCompactRequest, IdleSquashContext,
+    RoutingMode, SessionActorConfig, SessionActorHandle, SquashDecision, SquashSkipReason, TurnRequest,
 };
 use harness_types::events::{PersistentEvent, PreflightCompileStatus, RunStatus};
 use harness_types::features::ContextLimits;
@@ -19,8 +18,12 @@ use harness_types::{
     EphemeralNotification, HarnessFeatures, ModelEvent, ModelSelector, OverrideDuration, RequestCapabilities,
     SessionId, ThinkingLevel, TokenUsage, WorkspaceId,
 };
-use std::{fs, sync::Arc};
 use tempfile::TempDir;
+
+use crate::support::config::{one_provider_router, test_context_config};
+use crate::support::files::record_disk_and_store_write;
+use crate::support::open_store_with_session;
+use crate::support::scripted::{RecordingBackend, ScriptedStep, ScriptedToolRunner};
 
 #[derive(Clone, Copy)]
 struct Counters {
@@ -184,7 +187,7 @@ async fn a_persist_failure_preserves_writes_and_both_distinct_summaries_after_re
             Ok(())
         })
         .unwrap();
-    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
         .with_store(store.clone())
         .with_workspace(wid.clone(), root.clone())
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
@@ -329,7 +332,7 @@ async fn run_deferred_guard(result: FoldResult) {
             step("first post-boundary cache observation", Some((4_000, 0))),
         ],
     ));
-    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
         .with_store(store.clone())
         .with_workspace(wid, root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));

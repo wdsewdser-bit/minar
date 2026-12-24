@@ -4,6 +4,7 @@ use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
 
 use crate::support::stored_config;
+
 #[test]
 fn agy_handoff_uses_model_capacity_and_leaves_headroom() {
     let mut engine = TowerEngine::new(ContextAssemblyConfig::default());

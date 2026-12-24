@@ -1,10 +1,13 @@
 //! Agent windows and rejection events; fake provider only, no network.
-use harness_runtime::{prefetch::*, TierRouter, TierRouterConfig};
-use harness_types::{
-    events::PrefetchAction, BlobRef, HarnessFeatures, InputId, PersistentEvent, ProviderId, SessionId, ThinkingLevel,
-    Tier, TierBindingInfo, TierBindingTarget,
-};
 use std::sync::{Arc, Mutex};
+
+use harness_runtime::prefetch::*;
+use harness_runtime::{TierRouter, TierRouterConfig};
+use harness_types::events::PrefetchAction;
+use harness_types::{
+    BlobRef, HarnessFeatures, InputId, PersistentEvent, ProviderId, SessionId, ThinkingLevel, Tier, TierBindingInfo,
+    TierBindingTarget,
+};
 
 struct Model(PrefetchAgentResult);
 impl PrefetchModel for Model {

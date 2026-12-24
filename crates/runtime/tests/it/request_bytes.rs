@@ -3,17 +3,24 @@
 //!
 //! After an intended change run this test with `MINAR_UPDATE_FIXTURES=1` and review the diff.
 
-use super::{open_store_with_session, test_context_config, test_router_config};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
 use harness_runtime::{
     ActorCompactRequest, FakeBackend, FakeStepScript, FakeToolRunner, InputBoundary, SessionActorConfig,
     SessionActorHandle, ToolExecResult, TurnOutcome, TurnRequest,
 };
+use harness_types::features::ContextLimits;
+use harness_types::rpc::CompactMode;
 use harness_types::{
-    features::ContextLimits, rpc::CompactMode, CallId, HarnessFeatures, ModelEvent, PreparedRequest,
-    RequestCapabilities, SessionId, WorkspaceId,
+    CallId, HarnessFeatures, ModelEvent, PreparedRequest, RequestCapabilities, SessionId, WorkspaceId,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+
+use crate::support::config::{one_provider_router, test_context_config};
+use crate::support::open_store_with_session;
 
 fn two_tool_calls() -> FakeStepScript {
     let call = |id: &str, name: &str, input: Value| {
@@ -67,7 +74,7 @@ async fn record_session(caps: RequestCapabilities, boundary: InputBoundary) -> V
     ]);
     let tools = Arc::new(FakeToolRunner::new());
     tools.push_results([ToolExecResult::ok_readonly("fn main() {}"), ToolExecResult::ok_readonly("test result: ok")]);
-    let config = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+    let config = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
         .with_store(store)
         .with_workspace(wid, root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
