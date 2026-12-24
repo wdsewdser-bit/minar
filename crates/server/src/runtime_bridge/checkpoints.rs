@@ -96,13 +96,10 @@ fn saved_backend_resume(backend_kind: &str, session_id: &str, saved: StoreResult
 }
 
 /// 清除某会话持久化的后端原生会话引用（用于路由切换后强制新开原生会话）。
-pub(super) fn clear_backend_resume(store: &Store, backend_kind: &str, session_id: &str) {
+pub(super) async fn clear_backend_resume(store: &Store, backend_kind: &str, session_id: &str) {
     let key = backend_resume_key(backend_kind, session_id);
-    let res: std::result::Result<(), harness_store::StoreError> = store.write_with(move |tx, _| {
-        tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
-        Ok(())
-    });
-    if let Err(e) = res {
+    let cleared = persistence::write_in_order(store, move |tx| harness_store::meta::delete(tx, &key).map(|_| ()));
+    if let Err(e) = cleared.await {
         eprintln!("failed to clear backend resume ref ({backend_kind}/{session_id}): {e}");
     }
 }
@@ -118,7 +115,7 @@ pub(super) fn native_model(store: &Store, session_id: &str) -> StoreResult<Optio
 
 /// Record the model that is about to use the native conversation. A switch drops the stored resume ref in the
 /// same transaction: when the first turn on the new model fails, the next one must not resume the old conversation.
-pub(super) fn claim_native_model(
+pub(super) async fn claim_native_model(
     store: &Store,
     backend_kind: &str,
     session_id: &str,
@@ -128,12 +125,13 @@ pub(super) fn claim_native_model(
     let resume_key = backend_resume_key(backend_kind, session_id);
     let model_key = native_model_key(session_id);
     let model_id = model_id.to_owned();
-    store.write_with(move |tx, _| {
+    let claim = move |tx: &rusqlite::Transaction<'_>| {
         if switched {
             harness_store::meta::delete(tx, &resume_key)?;
         }
         harness_store::meta::set(tx, &model_key, &model_id)
-    })
+    };
+    persistence::write_in_order(store, claim).await
 }
 
 /// Saves the native conversation of a running turn, so that a restarted process resumes the same one.
@@ -226,6 +224,89 @@ pub(super) fn validate_claude_checkpoint_anchor(
     bridge
         .validate_transcript_rewind(&native, &cwd, anchor)
         .map_err(|err| RuntimeError::InvalidArgument(err.to_string()))
+}
+
+type Gate = tokio::sync::OwnedMutexGuard<()>;
+
+/// A revert or compact request, with the state of the idle session it applies to.
+struct ContextChange {
+    service: RuntimeService,
+    device: Device,
+    sid: String,
+    operation: String,
+    params: Value,
+    provider: ProviderId,
+    context: harness_runtime::actor::ContextStateSnapshot,
+}
+
+struct RevertPlan {
+    operation: String,
+    target: RevertTarget,
+    cutoff: u64,
+    mode: harness_types::rpc::RevertMode,
+    reviewed: Option<String>,
+}
+
+impl ContextChange {
+    fn requested_checkpoint(&self) -> Result<Option<&harness_runtime::rewind::CheckpointEntry>> {
+        let id = self.params.get("target_checkpoint_id").and_then(Value::as_str);
+        id.map(|id| {
+            let known = self.context.checkpoints.iter().find(|c| c.checkpoint_id.as_str() == id);
+            known.ok_or_else(Error::not_found)
+        })
+        .transpose()
+    }
+
+    /// Where the revert goes. A request that cannot work is refused here, before any job is cancelled.
+    fn plan_revert(&self) -> Result<RevertPlan> {
+        use harness_types::rpc::RevertMode;
+        let Self { service, device, sid, params, .. } = self;
+        let checkpoint = self.requested_checkpoint()?;
+        // Undo returns to just before the revert; backends skip the pair.
+        let undo = if params["undo"].as_bool() == Some(true) {
+            Some(service.undoable_revert(sid)?.ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_UNDO"))?)
+        } else {
+            None
+        };
+        let (target, cutoff) = match &undo {
+            Some((_, before)) => (RevertTarget::Seq(*before), *before),
+            None => service.resolve_revert_target(sid, params, &self.context.window_messages, checkpoint)?,
+        };
+        let reviewed = params
+            .get("reviewed_fingerprint")
+            .map(|value| {
+                let hash = value.as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                hash.map(str::to_owned).ok_or_else(Error::invalid)
+            })
+            .transpose()?;
+        let mode: RevertMode = serde_json::from_value(params["mode"].clone())?;
+        if undo.is_some() && (mode != RevertMode::ContextOnly || reviewed.is_some()) {
+            return Err(Error::invalid());
+        }
+        if mode != RevertMode::ContextOnly {
+            device.require(harness_types::DeviceScope::Exec)?;
+        }
+        if let Some(checkpoint) = checkpoint.filter(|_| mode != RevertMode::FilesOnly) {
+            self.check_native_target(Some(checkpoint))?;
+        }
+        let operation = undo.map_or_else(|| self.operation.clone(), |(reverted, _)| format!("undo:{reverted}"));
+        Ok(RevertPlan { operation, target, cutoff, mode, reviewed })
+    }
+
+    fn check_squash_target(&self) -> Result<()> {
+        let target = self.requested_checkpoint()?.map(|cp| &cp.checkpoint_id);
+        let first = self.context.tx_start_checkpoint_id.as_ref();
+        let basis = harness_runtime::rewind::resolve_squash_checkpoint(&self.context.checkpoints, first, target)
+            .map_err(runtime_rpc_error)?;
+        self.check_native_target(basis.as_ref())
+    }
+
+    /// The native conversation must be able to go back to the same place.
+    fn check_native_target(&self, checkpoint: Option<&harness_runtime::rewind::CheckpointEntry>) -> Result<()> {
+        let (service, sid) = (&self.service, &self.sid);
+        let native = checkpoint.and_then(|cp| checkpoint_native_ref(&service.store, sid, cp.checkpoint_id.as_str()));
+        service.validate_native_target(sid, &self.provider, native.as_ref().map(|(anchor, _)| anchor.as_str()))
+    }
 }
 
 struct RewindBarrier<'a> {
@@ -321,15 +402,15 @@ impl RuntimeService {
         Ok(response)
     }
 
-    /// 三向回退与显式压缩；持久事件直接由 replay 补发 / Revert and compact; replay the runtime's durable events.
+    /// Revert or compact a session. Clients learn about the change from the durable events of the runtime.
     pub async fn session_context_mutate(&self, device: &Device, method: &str, params: Value) -> Result<Value> {
         let cmd = parse_idempotent_command(device, method, &params)?;
-        if let Some(prior) = lookup_dedupe(&self.store, &cmd)? {
+        if let Some(prior) = persistence::lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(prior);
         }
         let sid = params["session_id"].as_str().ok_or_else(Error::invalid)?;
-        let mut gate = self.session_gate(sid).lock_owned().await;
-        if let Some(prior) = lookup_dedupe(&self.store, &cmd)? {
+        let gate = self.session_gate(sid).lock_owned().await;
+        if let Some(prior) = persistence::lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(prior);
         }
         self.reject_while_rewinding(sid)?;
@@ -339,170 +420,142 @@ impl RuntimeService {
         if self.pending_submissions.lock().expect("pending").get(sid).copied().unwrap_or(0) > 0 {
             return Err(Error::rpc(-32006, "SESSION_BUSY"));
         }
-        if sessions::is_child_session(&self.store, sid)? {
-            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
-        }
-        let handle = self.ensure_session(sid)?;
+        let handle = self.open_main_session(sid).await?;
         let snapshot = handle.snapshot().await.map_err(runtime_rpc_error)?;
         if snapshot.state != harness_runtime::SessionActorState::Idle || snapshot.pending_turns > 0 {
             return Err(Error::rpc(-32006, "SESSION_BUSY"));
         }
-        let context = handle.context_snapshot().await.map_err(runtime_rpc_error)?;
-        let target = params.get("target_checkpoint_id").and_then(Value::as_str);
-        let cp = target
-            .map(|id| context.checkpoints.iter().find(|c| c.checkpoint_id.as_str() == id).ok_or_else(Error::not_found))
-            .transpose()?;
-        let op = format!("op-{}", cmd.command_id.as_str());
-        let mut result;
-        if method == "session.revert" {
-            // 撤销回退：回到回退发生前一刻，后端把这一对激活当作未发生 / Undo returns to just before the revert; backends skip the pair.
-            let undo = if params["undo"].as_bool() == Some(true) {
-                Some(self.undoable_revert(sid)?.ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_UNDO"))?)
-            } else {
-                None
-            };
-            let op = undo.as_ref().map_or(op, |(reverted, _)| format!("undo:{reverted}"));
-            let (revert_target, cutoff) = if let Some((_, before)) = &undo {
-                (RevertTarget::Seq(*before), *before)
-            } else {
-                self.resolve_revert_target(sid, &params, &context.window_messages, cp)?
-            };
-            let reviewed = params
-                .get("reviewed_fingerprint")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .ok_or_else(Error::invalid)
-                })
-                .transpose()?;
-            let mode: harness_types::rpc::RevertMode = serde_json::from_value(params["mode"].clone())?;
-            if undo.is_some() && (mode != harness_types::rpc::RevertMode::ContextOnly || reviewed.is_some()) {
-                return Err(Error::invalid());
-            }
-            if mode != harness_types::rpc::RevertMode::ContextOnly {
-                device.require(harness_types::DeviceScope::Exec)?;
-            }
-            if mode != harness_types::rpc::RevertMode::FilesOnly {
-                if let Some(cp) = cp {
-                    let native = checkpoint_native_ref(&self.store, sid, cp.checkpoint_id.as_str());
-                    self.validate_native_target(
-                        sid,
-                        &snapshot.active.provider_id,
-                        native.as_ref().map(|(anchor, _)| anchor.as_str()),
-                    )?;
-                }
-            }
-            let workspace_root =
-                self.sessions.lock().expect("sessions").get(sid).map(|session| session.workspace_root.clone());
-            let plan = harness_runtime::rewind::RevertRequest {
-                session_id: SessionId::new(sid),
-                target: revert_target.clone(),
-                mode,
-                workspace_root,
-                context_revert_mode: ContextRevertMode::Truncate,
-                expected_seq: None,
-                operation_id: None,
-            };
-            let refreshed;
-            // Reviewed applies only: reject root CAS or a changed file plan before cancelling jobs.
-            if let Some(fingerprint) = reviewed {
-                self.check_reviewed_revert(&plan, expected, fingerprint).await?;
-            }
-            (gate, refreshed) = self.cancel_rewound_jobs(sid, cutoff, Some(&plan), expected, gate).await?;
-            // Allowed settlement events can change the revision and write journal. The
-            // user's reviewed scope still must match; actual restoration keeps its own disk CAS.
-            if let Some(fingerprint) = reviewed {
-                self.check_reviewed_revert(&plan, refreshed, fingerprint).await?;
-            }
-            let out = handle
-                .revert(ActorRevertRequest {
-                    target: revert_target,
-                    mode,
-                    context_revert_mode: ContextRevertMode::Truncate,
-                    expected_seq: Some(refreshed),
-                    operation_id: Some(harness_types::OperationId::new(&op)),
-                })
-                .await
-                .map_err(runtime_rpc_error)?;
-            result = json!({"epoch_id":out.epoch_id,"operation_id":out.operation_id,"file_report":out.file_report,"rejection":out.rejection});
+        let change = ContextChange {
+            service: self.clone(),
+            device: device.clone(),
+            sid: sid.to_owned(),
+            operation: format!("op-{}", cmd.command_id.as_str()),
+            params: params.clone(),
+            provider: snapshot.active.provider_id,
+            context: handle.context_snapshot().await.map_err(runtime_rpc_error)?,
+        };
+        let (_gate, result) = if method == "session.revert" {
+            self.revert_session(&handle, change, expected, gate).await?
         } else {
-            let mode: harness_types::rpc::CompactMode = serde_json::from_value(params["mode"].clone())?;
-            if mode == harness_types::rpc::CompactMode::RewindSquash {
-                let basis = harness_runtime::rewind::resolve_squash_checkpoint(
-                    &context.checkpoints,
-                    context.tx_start_checkpoint_id.as_ref(),
-                    target.map(harness_types::CheckpointId::new).as_ref(),
-                )
-                .map_err(runtime_rpc_error)?;
-                let native =
-                    basis.as_ref().and_then(|cp| checkpoint_native_ref(&self.store, sid, cp.checkpoint_id.as_str()));
-                self.validate_native_target(
-                    sid,
-                    &snapshot.active.provider_id,
-                    native.as_ref().map(|(anchor, _)| anchor.as_str()),
-                )?;
+            self.compact_session(&handle, change, expected, gate).await?
+        };
+        self.accept_context_change(sid, cmd, result).await
+    }
+
+    /// The actor of a session that a user works in. Opening it can replay the whole history.
+    async fn open_main_session(&self, sid: &str) -> Result<SessionActorHandle> {
+        let (service, sid) = (self.clone(), sid.to_owned());
+        crate::blocking(move || {
+            if sessions::is_child_session(&service.store, &sid)? {
+                return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
             }
-            let request = ActorCompactRequest {
-                mode,
-                target_checkpoint_id: target.map(harness_types::CheckpointId::new),
-                explicit_squash_requested: true,
-            };
-            let mut expected = expected;
-            if mode == harness_types::rpc::CompactMode::RewindSquash {
-                if let Some(cutoff) =
-                    handle.compact_rewind_cutoff(request.clone(), expected).await.map_err(runtime_rpc_error)?
-                {
-                    (gate, expected) = self.cancel_rewound_jobs(sid, cutoff, None, expected, gate).await?;
-                }
-            }
-            let out = handle.compact_checked(request, Some(expected)).await.map_err(runtime_rpc_error)?;
-            let mut epoch_id = out.epoch_id;
-            if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) = &out.squash_outcome {
-                append_internal_event(
-                    &self.dispatcher,
-                    sid,
-                    "provider.warning",
-                    None,
-                    json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),
-                    None,
-                    auth::now_ms(),
-                )?;
-                // 返回实际换窗后的 epoch / Return the epoch after the actual handoff.
-                let handoff_expected: u64 = self
-                    .store
-                    .read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| r.get(0))?))?;
-                epoch_id = handle
-                    .compact_checked(
-                        ActorCompactRequest {
-                            mode: harness_types::rpc::CompactMode::SkeletalHandoff,
-                            target_checkpoint_id: None,
-                            explicit_squash_requested: false,
-                        },
-                        Some(handoff_expected),
-                    )
-                    .await
-                    .map_err(runtime_rpc_error)?
-                    .epoch_id;
-            }
-            result = json!({"job_id":op,"operation_id":op,"epoch_id":epoch_id,"squash_outcome":out.squash_outcome});
+            service.ensure_session(&sid)
+        })
+        .await
+    }
+
+    async fn revert_session(
+        &self,
+        handle: &SessionActorHandle,
+        change: ContextChange,
+        expected: u64,
+        gate: Gate,
+    ) -> Result<(Gate, Value)> {
+        let sid = change.sid.clone();
+        let RevertPlan { operation, target, cutoff, mode, reviewed } =
+            crate::blocking(move || change.plan_revert()).await?;
+        let workspace_root =
+            self.sessions.lock().expect("sessions").get(&sid).map(|session| session.workspace_root.clone());
+        let request = harness_runtime::rewind::RevertRequest {
+            session_id: SessionId::new(&sid),
+            target: target.clone(),
+            mode,
+            workspace_root,
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        };
+        // Reviewed applies only: reject root CAS or a changed file plan before cancelling jobs.
+        if let Some(fingerprint) = &reviewed {
+            self.check_reviewed_revert(&request, expected, fingerprint).await?;
         }
-        let _gate = gate;
-        let seq: u64 = self
-            .store
-            .read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| r.get(0))?))?;
-        result["seq"] = json!(seq.to_string());
-        let accepted = result.clone();
-        self.dispatcher.commit(move |store| {
-            store
-                .write_with(move |tx, _| {
-                    let gseq: u64 = tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
-                    insert_dedupe_in_tx!(tx, &cmd, gseq, &accepted.to_string())?;
-                    Ok(())
-                })
-                .map_err(Error::from)
-        })?;
-        Ok(result)
+        let (gate, refreshed) = self.cancel_rewound_jobs(&sid, cutoff, Some(&request), expected, gate).await?;
+        // Allowed settlement events can change the revision and write journal. The
+        // user's reviewed scope still must match; actual restoration keeps its own disk CAS.
+        if let Some(fingerprint) = &reviewed {
+            self.check_reviewed_revert(&request, refreshed, fingerprint).await?;
+        }
+        let out = handle
+            .revert(ActorRevertRequest {
+                target,
+                mode,
+                context_revert_mode: ContextRevertMode::Truncate,
+                expected_seq: Some(refreshed),
+                operation_id: Some(harness_types::OperationId::new(&operation)),
+            })
+            .await
+            .map_err(runtime_rpc_error)?;
+        let result = json!({"epoch_id":out.epoch_id,"operation_id":out.operation_id,"file_report":out.file_report,"rejection":out.rejection});
+        Ok((gate, result))
+    }
+
+    async fn compact_session(
+        &self,
+        handle: &SessionActorHandle,
+        change: ContextChange,
+        mut expected: u64,
+        mut gate: Gate,
+    ) -> Result<(Gate, Value)> {
+        let (sid, operation) = (change.sid.clone(), change.operation.clone());
+        let target_checkpoint_id = change.requested_checkpoint()?.map(|cp| cp.checkpoint_id.clone());
+        let mode: harness_types::rpc::CompactMode = serde_json::from_value(change.params["mode"].clone())?;
+        let request = ActorCompactRequest { mode, target_checkpoint_id, explicit_squash_requested: true };
+        if mode == harness_types::rpc::CompactMode::RewindSquash {
+            crate::blocking(move || change.check_squash_target()).await?;
+            let cutoff = handle.compact_rewind_cutoff(request.clone(), expected).await.map_err(runtime_rpc_error)?;
+            if let Some(cutoff) = cutoff {
+                (gate, expected) = self.cancel_rewound_jobs(&sid, cutoff, None, expected, gate).await?;
+            }
+        }
+        let out = handle.compact_checked(request, Some(expected)).await.map_err(runtime_rpc_error)?;
+        let mut epoch_id = out.epoch_id;
+        if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) = &out.squash_outcome {
+            let (service, warned) = (self.clone(), sid.clone());
+            let warning = json!({"code":"SQUASH_HANDOFF_ONLY","message":warning});
+            let expected = crate::blocking(move || {
+                let at = auth::now_ms();
+                append_internal_event(&service.dispatcher, &warned, "provider.warning", None, warning, None, at)?;
+                service.store.get_stream_last_seq(&warned)?.ok_or_else(Error::not_found)
+            })
+            .await?;
+            let handoff = ActorCompactRequest {
+                mode: harness_types::rpc::CompactMode::SkeletalHandoff,
+                target_checkpoint_id: None,
+                explicit_squash_requested: false,
+            };
+            // Return the epoch after the actual handoff.
+            epoch_id = handle.compact_checked(handoff, Some(expected)).await.map_err(runtime_rpc_error)?.epoch_id;
+        }
+        let result = json!({"job_id":operation,"operation_id":operation,"epoch_id":epoch_id,"squash_outcome":out.squash_outcome});
+        Ok((gate, result))
+    }
+
+    /// Save the answer, so that a repeated request gets the same one.
+    async fn accept_context_change(&self, sid: &str, cmd: IdempotentCommand, mut result: Value) -> Result<Value> {
+        let (service, sid) = (self.clone(), sid.to_owned());
+        crate::blocking(move || {
+            let seq = service.store.get_stream_last_seq(&sid)?.ok_or_else(Error::not_found)?;
+            result["seq"] = json!(seq.to_string());
+            let accepted = result.to_string();
+            let save = move |tx: &rusqlite::Transaction<'_>, _: &Path| {
+                let gseq: u64 = tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
+                insert_dedupe_in_tx!(tx, &cmd, gseq, &accepted)?;
+                Ok(())
+            };
+            service.dispatcher.commit(move |store| store.write_with(save).map_err(Error::from))?;
+            Ok(result)
+        })
+        .await
     }
 
     fn resolve_revert_target(
@@ -597,14 +650,16 @@ impl RuntimeService {
         cutoff: u64,
         plan: Option<&harness_runtime::rewind::RevertRequest>,
         expected: u64,
-        gate: tokio::sync::OwnedMutexGuard<()>,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, u64)> {
-        let (seq, runs) = self.store.read_with(|c| {
-            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| r.get::<_,u64>(0))?;
+        gate: Gate,
+    ) -> Result<(Gate, u64)> {
+        let stream = sid.to_owned();
+        let (seq, runs) = persistence::read_off_worker(&self.store, move |c| {
+            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&stream], |r| r.get::<_,u64>(0))?;
             let mut q = c.prepare("SELECT DISTINCT run_id FROM event WHERE stream_id=?1 AND seq>?2 AND type='run.started' AND run_id IS NOT NULL")?;
-            let runs = q.query_map((sid, cutoff), |r| r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::HashSet<_>,_>>()?;
+            let runs = q.query_map((&stream, cutoff), |r| r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::HashSet<_>,_>>()?;
             Ok((seq, runs))
-        })?;
+        })
+        .await?;
         if seq != expected {
             return Err(Error::rpc(-32005, "REVISION_CONFLICT"));
         }
@@ -613,7 +668,11 @@ impl RuntimeService {
         let rewinds_files = plan.is_some_and(|req| req.mode != harness_types::rpc::RevertMode::ContextOnly);
         self.registry.agy_mcp.cancel_background(sid, (!rewinds_files).then_some(&runs)).await;
         if let Some(plan) = plan {
-            harness_runtime::rewind::preflight_store_revert(&self.store, plan).map_err(runtime_rpc_error)?;
+            let (store, plan) = (self.store.clone(), plan.clone());
+            crate::blocking(move || {
+                harness_runtime::rewind::preflight_store_revert(&store, &plan).map(drop).map_err(runtime_rpc_error)
+            })
+            .await?;
         }
         // A child started before the target can still have writes after the file cutoff.
         match plan.map(|req| req.mode).unwrap_or(harness_types::rpc::RevertMode::ContextOnly) {
@@ -628,12 +687,14 @@ impl RuntimeService {
             }
         }
         let gate = self.session_gate(sid).lock_owned().await;
-        let (seq, changed) = self.store.read_with(|c| {
-            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1",[sid],|r| r.get(0))?;
+        let stream = sid.to_owned();
+        let (seq, changed) = persistence::read_off_worker(&self.store, move |c| {
+            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&stream],|r| r.get(0))?;
             // Only tool settlement telemetry may advance the stream while admission is sealed.
-            let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','subagent.completed','subagent.failed','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (sid,expected), |r| r.get::<_,bool>(0))?;
+            let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','subagent.completed','subagent.failed','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (&stream,expected), |r| r.get::<_,bool>(0))?;
             Ok((seq, changed))
-        })?;
+        })
+        .await?;
         if changed {
             return Err(Error::rpc(-32005, "REVISION_CONFLICT"));
         }

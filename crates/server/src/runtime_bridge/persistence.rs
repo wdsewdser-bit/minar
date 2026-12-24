@@ -134,19 +134,7 @@ pub(crate) fn append_internal_event(
     at_ms: i64,
 ) -> Result<u64> {
     let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
-    dispatcher.commit(|store| {
-        store.write_with(move |tx, _| {
-            let next_seq = event.insert(tx)?;
-            let PreparedEvent { sid, etype, payload_str, .. } = event;
-            if etype == "run.started" {
-                tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
-            } else if etype == "run.finished" {
-                tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
-            }
-            Ok(next_seq as u64)
-        })
-        .map_err(Error::from)
-    })
+    dispatcher.commit(|store| store.write_with(move |tx, _| event.apply(tx).map(|seq| seq as u64)).map_err(Error::from))
 }
 
 #[derive(Clone)]
@@ -209,6 +197,27 @@ impl PreparedEvent {
         }
         Ok(next_seq)
     }
+
+    /// Insert the event together with the session state that follows from it.
+    fn apply(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<i64, harness_store::StoreError> {
+        let next_seq = self.insert(tx)?;
+        let Self { sid, etype, payload_str, at_ms, .. } = self;
+        if etype == "run.started" {
+            tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,sid,payload_str))?;
+        } else if etype == "run.finished" {
+            tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,sid))?;
+        }
+        Ok(next_seq)
+    }
+}
+
+/// A read that may wait for a connection or the disk, off the worker thread.
+pub(super) async fn read_off_worker<T: Send + 'static>(
+    store: &Store,
+    read: impl FnOnce(&rusqlite::Connection) -> std::result::Result<T, harness_store::StoreError> + Send + 'static,
+) -> Result<T> {
+    let store = store.clone();
+    crate::blocking(move || Ok(store.read_with(read)?)).await
 }
 
 /// Queue an event of a running turn without waiting for its commit. It keeps its place among the other writes of
@@ -222,7 +231,7 @@ pub(super) fn queue_event(
     done: impl FnOnce(std::result::Result<(), harness_store::StoreError>) + Send + 'static,
 ) -> Result<()> {
     let event = PreparedEvent::new(sid, kind, Some(run), payload, None, auth::now_ms())?;
-    dispatcher.enqueue_stream_part(move |tx| event.insert(tx).map(|_| ()), done)
+    dispatcher.enqueue_stream_part(move |tx| event.apply(tx).map(|_| ()), done)
 }
 
 /// Wait off the worker thread until all queued events are committed. This also ends the writer's batch window early.
@@ -231,7 +240,23 @@ pub(super) async fn flush_queued_events(dispatcher: &Dispatcher) -> Result<()> {
     crate::blocking(move || dispatcher.flush_stream_parts()).await
 }
 
-/// `append_observed_event` for a running stream: in order with its other writes, and the worker stays free.
+/// `append_internal_event` for a running turn: durable when it returns, and the worker stays free meanwhile.
+pub(super) async fn commit_stream_event(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    kind: &str,
+    run: &str,
+    payload: Value,
+) -> Result<()> {
+    let (done, committed) = oneshot::channel();
+    queue_event(dispatcher, sid, kind, run, payload, move |result| {
+        let _ = done.send(result);
+    })?;
+    let _ = flush_queued_events(dispatcher).await;
+    Ok(committed.await.unwrap_or(Err(harness_store::StoreError::ChannelClosed))?)
+}
+
+/// `append_observed_event` for a running turn: in order with its other writes, and the worker stays free.
 pub(super) async fn observe_stream_event(
     dispatcher: &Dispatcher,
     sid: &str,
@@ -239,17 +264,8 @@ pub(super) async fn observe_stream_event(
     run: &str,
     payload: Value,
 ) {
-    let (done, committed) = oneshot::channel();
-    let queued = queue_event(dispatcher, sid, kind, run, payload, move |result| {
-        let _ = done.send(result.map_err(|e| e.to_string()));
-    });
-    let _ = flush_queued_events(dispatcher).await;
-    let result = match queued {
-        Ok(()) => committed.await.unwrap_or_else(|_| Err("the writer stopped".to_owned())),
-        Err(error) => Err(error.to_string()),
-    };
-    if let Err(error) = result {
-        record_stream_error(dispatcher, sid, run, kind, error).await;
+    if let Err(error) = commit_stream_event(dispatcher, sid, kind, run, payload).await {
+        record_stream_error(dispatcher, sid, run, kind, error.to_string()).await;
     }
 }
 

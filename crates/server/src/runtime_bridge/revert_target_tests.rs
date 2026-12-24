@@ -1,6 +1,6 @@
 use super::w11_review_tests::{command, Fixture};
 use super::*;
-async fn send(f: &Fixture, sid: &str, id: &str) {
+pub(super) async fn send(f: &Fixture, sid: &str, id: &str) {
     let count = f.events(sid, "run.finished").len();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: format!("answer {id}") }]);
     f.service
