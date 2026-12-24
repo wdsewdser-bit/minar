@@ -11,16 +11,6 @@ const actions = (text) => JSON.parse(text.split("\n\nRecent completed actions:\n
 const progress = (text) => actions(text).filter((action) => action.recorded_progress_excerpt);
 const verified = fixture.history.find((row) => row.seq === 3).result;
 
-test("synthetic packet labels and intro agree with the production Claude handoff template", () => {
-  const source = readFileSync(new URL("../../crates/server/src/agy_mcp/window.rs", import.meta.url), "utf8");
-  const [intro, ...parts] = packet("outside-last-eight").split(/\n\n(?=[A-Z])/);
-  assert.ok(source.includes(JSON.stringify(intro)), "update fixture for changed handoff intro");
-  assert.equal(parts.length, 5);
-  const shape =
-    "{INTRO}" + parts.map((part, i) => "\n\n" + part.split("\n")[0] + (i === 1 ? "\n{}{}" : "\n{}")).join("");
-  assert.ok(source.includes(JSON.stringify(shape)), "update fixture for changed handoff framing");
-});
-
 test("rejected update is absent; previous accepted next step and verified result survive exactly once", () => {
   const text = packet("rejected-at-limit");
   assert.ok(text.includes("只向用户汇报核对结果。"));
@@ -124,7 +114,8 @@ test("standalone sendTurn run is deterministic, synthetic, private and covers al
   for (const [index, row] of cases.entries()) {
     const { workspace_only, baseline, candidate } = row.arms;
     assert.deepEqual(Object.keys(row.arms), arms);
-    assert.deepEqual(documented[index].split(" | ").slice(1, 3), [
+    const cells = documented[index].split("|").map((cell) => cell.trim());
+    assert.deepEqual(cells.slice(2, 4), [
       String(baseline.first_text_utf8_bytes),
       String(candidate.first_text_utf8_bytes ?? "无首包"),
     ]);

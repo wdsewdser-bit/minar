@@ -1,6 +1,7 @@
 //! Optional measurement of locally captured SDK prompts, independent of reconstructed text.
-use super::{cuts, percentiles, HANDOFF_INTRO, HANDOFF_SECTIONS, SESSION_KINDS};
+use super::{cuts, handoff_sections, percentiles, SESSION_KINDS};
 use harness_store::Store;
+use harness_types::handoff_prompt::HANDOFF_PROMPT;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -35,12 +36,13 @@ struct Row {
 }
 
 fn overlap(prompt: &str) -> Option<Overlap> {
-    let mut tail = prompt.strip_prefix(HANDOFF_INTRO)?;
+    let labels = handoff_sections().map(|(_, label)| label);
+    let mut tail = prompt.strip_prefix(HANDOFF_PROMPT.intro.as_str())?;
     let mut parts = [""; 5];
-    for (i, (_, label)) in HANDOFF_SECTIONS[..5].iter().enumerate() {
+    for (i, label) in labels[..5].iter().enumerate() {
         tail = tail.strip_prefix(label)?;
         if i < 4 {
-            let next = HANDOFF_SECTIONS[i + 1].1;
+            let next = labels[i + 1];
             // A verbatim label inside private prompt content may be ambiguous.
             // Prefer an unknown sample to plausible but incorrectly split text.
             let (part, rest) = tail.split_once(next)?;
@@ -59,7 +61,7 @@ fn overlap(prompt: &str) -> Option<Overlap> {
     let mut stream = serde_json::Deserializer::from_str(parts[4]).into_iter::<Vec<Value>>();
     let actions = stream.next()?.ok()?;
     let suffix = &parts[4][stream.byte_offset()..];
-    if !suffix.is_empty() && !suffix.starts_with(HANDOFF_SECTIONS[5].1) {
+    if !suffix.is_empty() && !suffix.starts_with(labels[5]) {
         return None;
     }
     let mut count = Overlap::default();
@@ -166,17 +168,14 @@ mod tests {
 
     #[test]
     fn captured_framing_does_not_guess_ambiguous_sections() {
+        let [request, tower, ledger, anchors, actions, resume_history] = handoff_sections().map(|(_, label)| label);
         let packet = format!(
-            "{HANDOFF_INTRO}{}fixture request{}fixture tower{}[]{}{}[]",
-            HANDOFF_SECTIONS[0].1,
-            HANDOFF_SECTIONS[1].1,
-            HANDOFF_SECTIONS[2].1,
-            HANDOFF_SECTIONS[3].1,
-            HANDOFF_SECTIONS[4].1,
+            "{}{request}fixture request{tower}fixture tower{ledger}[]{anchors}{actions}[]",
+            HANDOFF_PROMPT.intro
         );
         assert_eq!(overlap(&packet).unwrap().either, 0);
-        assert_eq!(overlap(&format!("{packet}{}bounded past history", HANDOFF_SECTIONS[5].1)).unwrap().eligible, 0);
-        assert!(overlap(&format!("{packet}{}ambiguous label", HANDOFF_SECTIONS[1].1)).is_none());
+        assert_eq!(overlap(&format!("{packet}{resume_history}bounded past history")).unwrap().eligible, 0);
+        assert!(overlap(&format!("{packet}{tower}ambiguous label")).is_none());
         assert!(overlap(&format!("{packet}unrecognized suffix")).is_none());
     }
 }

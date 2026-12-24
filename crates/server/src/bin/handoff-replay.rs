@@ -1,6 +1,6 @@
 //! Usage: cargo run -p harness-server --bin handoff-replay -- --db <snapshot.sqlite>
 //! Add --candidate <binary from a second build> for paired loss/gain counts.
-use harness_server_export::offline_handoff_replay::{self, captured_report, report, scan, Sample};
+use harness_server_export::offline_handoff_replay::{captured_report, report, scan, Sample};
 use std::{
     io::{self, IsTerminal, Read, Write},
     path::PathBuf,
@@ -57,9 +57,6 @@ fn run() -> Result<(), &'static str> {
         io::stdin().read_exact(&mut key).map_err(|_| "replay worker handshake failed")?;
     } else {
         getrandom::getrandom(&mut key).map_err(|_| "could not initialize comparison")?;
-    }
-    if !offline_handoff_replay::compatible_wire_template() {
-        return Err("this build changed the Claude window prompt format; update the replay adapter");
     }
     let rows =
         scan(&db, &key, effective_window).map_err(|_| "could not open or scan the checkpointed Minar database")?;

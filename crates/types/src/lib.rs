@@ -11,6 +11,7 @@ pub mod early_stop;
 pub mod errors;
 pub mod events;
 pub mod features;
+pub mod handoff_prompt;
 pub mod ids;
 pub mod rpc;
 pub mod tiers;

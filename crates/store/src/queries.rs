@@ -4,7 +4,7 @@ use harness_types::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{
     part_compaction::{read_event, record, slice_event, EventBounds, EVENT_COLS},
@@ -43,6 +43,32 @@ pub fn latest_bridge_ledger(
         }
     }
     Ok(entries)
+}
+
+/// The last eight completed actions of a run at a live or historical session cut, newest first.
+pub fn recent_bridge_actions(
+    db: &Connection,
+    session: &str,
+    run: &str,
+    through_seq: Option<i64>,
+) -> Result<Vec<Value>, StoreError> {
+    let mut stmt = db.prepare(
+        "SELECT seq, json_extract(payload_json,'$.name'), substr(json_extract(payload_json,'$.input'),1,460),
+                substr(json_extract(payload_json,'$.output'),1,640), json_extract(payload_json,'$.is_error')
+         FROM event
+         WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_action' AND (?3 IS NULL OR seq<=?3)
+         ORDER BY seq DESC LIMIT 8",
+    )?;
+    let rows = stmt.query_map((session, run, through_seq), |row| {
+        Ok(json!({
+            "seq": row.get::<_, u64>(0)?,
+            "name": row.get::<_, String>(1)?,
+            "input": row.get::<_, Option<String>>(2)?,
+            "result": row.get::<_, Option<String>>(3)?,
+            "error": row.get::<_, bool>(4)?,
+        }))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Route and lifecycle guard for a durable Claude cache baseline.
