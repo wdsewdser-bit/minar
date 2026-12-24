@@ -1,12 +1,16 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { type ChatGptAccount, chatGptAuthorizationUrl, chatGptWindowLabel } from "./chatgptCore.ts";
+import { createPoll } from "./poll.ts";
 import type { FieldDrafts } from "./settingsDraft.ts";
-import { visibleTimer } from "./visibility.ts";
+
 export type ChatGptAction = (
   method: string,
   params?: Record<string, unknown>,
   refreshOnComplete?: boolean,
 ) => Promise<Record<string, unknown>>;
+const PENDING_POLL_MS = 2000;
+const ACCOUNTS_POLL_MS = 15_000;
+
 export function ChatGptLogin(props: {
   action: ChatGptAction;
   canManage: boolean;
@@ -20,19 +24,11 @@ export function ChatGptLogin(props: {
   const [message, setMessage] = createSignal("");
   const [url, setUrl] = createSignal("");
   const [code, setCode] = createSignal("");
-  let timer: (() => void) | undefined;
   let disposed = false;
-  const stop = () => {
-    timer?.();
-    timer = undefined;
-  };
   onCleanup(() => {
     disposed = true;
-    stop();
   });
-  const status = async () => {
-    const value = await props.action("chatgpt.status", undefined, !!url());
-    if (disposed) return;
+  const apply = (value: Record<string, unknown>) => {
     setAccounts(Array.isArray(value.accounts) ? value.accounts : []);
     setAutoRotate(value.auto_rotate !== false);
     setFastMode(typeof value.fast_mode === "string" ? value.fast_mode : "team_only");
@@ -48,32 +44,32 @@ export function ChatGptLogin(props: {
               : "尚未登录"
             : state,
     );
-    if (state.startsWith("pending_")) timer = visibleTimer(() => void status().catch(fail), 2000, true);
-    else {
-      setUrl("");
-      setCode("");
-      if (value.logged_in) timer = visibleTimer(() => void status().catch(fail), 15000, true);
-    }
+    if (state.startsWith("pending_")) return PENDING_POLL_MS;
+    setUrl("");
+    setCode("");
+    return value.logged_in ? ACCOUNTS_POLL_MS : null;
   };
   const fail = (error: unknown) => {
-    if (!disposed) {
-      stop();
-      setMessage(error instanceof Error ? error.message : "ChatGPT 操作失败");
-    }
+    if (!disposed) setMessage(error instanceof Error ? error.message : "ChatGPT 操作失败");
   };
+  const poll = createPoll({
+    load: () => props.action("chatgpt.status", undefined, !!url()),
+    apply,
+    failed: fail,
+  });
   createEffect(
     on(
       () => props.saving,
       (saving) => {
-        stop();
-        if (!saving && props.canManage) void status().catch(fail);
+        poll.stop();
+        if (!saving && props.canManage) void poll.refresh();
       },
     ),
   );
   const run = async (method: "browser" | "device" | "import" | "switch" | "delete", key?: string) => {
     if (busy() || !props.canManage) return;
     setBusy(true);
-    stop();
+    poll.stop();
     setUrl("");
     setCode("");
     setMessage("");
@@ -89,9 +85,10 @@ export function ChatGptLogin(props: {
         setCode(String(value.user_code ?? ""));
         window.open(target, "_blank", "noopener,noreferrer");
       }
-      await status();
+      await poll.refresh(authorizing ? PENDING_POLL_MS : undefined);
     } catch (error) {
       fail(error);
+      poll.resume();
     } finally {
       if (!disposed) setBusy(false);
     }
