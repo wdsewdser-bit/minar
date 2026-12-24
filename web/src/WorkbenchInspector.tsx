@@ -3,6 +3,7 @@ import { type CacheKeepaliveStatus, cacheKeepaliveText } from "./cacheKeepaliveC
 import { KeyedFor } from "./components/KeyedFor.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import { InspectorShell } from "./InspectorShell.tsx";
+import { formatTokens } from "./lib/format/tokens.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
 import type { PromptCacheState } from "./usageCore.ts";
@@ -84,13 +85,6 @@ export interface WorkbenchInspectorProps {
   busyAction: string;
 }
 
-const kNum = (n: number) =>
-  n >= 1_000_000
-    ? `${(n / 1_000_000).toFixed(1)}M`
-    : n >= 1000
-      ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`
-      : String(n);
-
 const scheduleLabel = (a: AutomationRecord) => {
   if (a.schedule.kind === "hourly") return "每小时整点";
   if (a.schedule.kind === "interval") return `每 ${a.schedule.minutes ?? 60} 分钟`;
@@ -136,8 +130,8 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
   const ctxTotal = createMemo(() => {
     const used = props.contextUsage?.context_tokens ?? null,
       limit = props.contextUsage?.context_window ?? null;
-    if (used !== null) return `${kNum(used)} / ${limit ? kNum(limit) : "未知"} tokens`;
-    return limit ? `上限 ${kNum(limit)} tokens` : "还没有用量数据";
+    if (used !== null) return `${formatTokens(used)} / ${limit ? formatTokens(limit) : "未知"} tokens`;
+    return limit ? `上限 ${formatTokens(limit)} tokens` : "还没有用量数据";
   });
   const lastUsageFmt = createMemo(() => (props.lastRunUsage ? formatTurnUsage(props.lastRunUsage) : null));
   const revertState = () =>

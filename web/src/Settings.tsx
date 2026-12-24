@@ -17,9 +17,9 @@ import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import type { DevicesProps } from "./Devices.tsx";
 import { type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
+import { parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
 import { createMcpDraft } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
-import { parseOutputLimitInput } from "./outputLimitCore.ts";
 import {
   accentPref,
   notifyPref,
@@ -69,7 +69,6 @@ import {
 } from "./settingsSave.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import type { SystemHealthInfo } from "./systemHealth.ts";
-import { parseContextWindowInput } from "./turnCore.ts";
 import type {
   AutoMakefunSettings,
   FeaturePreset,
@@ -391,10 +390,7 @@ export function Settings(props: SettingsProps) {
     return JSON.stringify(decisionPatch(d)) !== JSON.stringify(decisionPatch(s)) || decisionKey().trim().length > 0;
   });
 
-  const savedGlobalWindowText = () => {
-    const w = props.globalContextWindow ?? 256_000;
-    return w >= 1000 && w % 1000 === 0 ? `${w / 1000}k` : String(w);
-  };
+  const savedGlobalWindowText = () => tokenInput(props.globalContextWindow ?? 256_000);
   const globalWindowParsed = createMemo(() => {
     const raw = globalWindowInput();
     if (raw === null) return null;
@@ -408,8 +404,7 @@ export function Settings(props: SettingsProps) {
 
   const savedGlobalMaxOutputText = () => {
     const v = props.globalMaxOutputTokens;
-    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "";
-    return v >= 1000 && v % 1000 === 0 ? `${v / 1000}k` : String(v);
+    return typeof v === "number" && v > 0 ? tokenInput(v) : "";
   };
   const globalMaxOutputParsed = createMemo(() => {
     const raw = globalMaxOutputInput();

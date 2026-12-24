@@ -2,6 +2,7 @@ import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
 import { pasteHandling } from "./attachmentsCore.ts";
 import { Choices } from "./components/Choices.tsx";
 import type { DecisionSettings } from "./decisionCore.ts";
+import { formatTokens } from "./lib/format/tokens.ts";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
 import type { ProviderStatus } from "./providerCore.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow, windowLabel } from "./turnCore.ts";
@@ -387,13 +388,6 @@ export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: numb
   );
 }
 
-const kTokens = (n: number) =>
-  n >= 1_000_000
-    ? (n / 1_000_000).toFixed(1) + "M"
-    : n >= 1000
-      ? (n / 1000).toFixed(n >= 100_000 ? 0 : 1) + "k"
-      : String(n);
-
 /**
  * 上下文用量条：当前窗口用量、第几窗（换窗标记）和本次运行的用量。handoffPercent 是换窗触发点在条上的位置，
  * 后端还没给这个字段时不画；费用同理 / Context meter: usage of the current window, the window number,
@@ -412,7 +406,7 @@ export function ContextMeter(props: {
     const r = props.run;
     if (!r) return "";
     return (
-      `本次 ↑${kTokens(r.input_tokens)} ↓${kTokens(r.output_tokens)}` +
+      `本次 ↑${formatTokens(r.input_tokens)} ↓${formatTokens(r.output_tokens)}` +
       (typeof props.costUsd === "number" ? ` · $${props.costUsd.toFixed(props.costUsd < 1 ? 3 : 2)}` : "")
     );
   };

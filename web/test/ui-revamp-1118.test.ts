@@ -4,7 +4,6 @@ import { renderToString } from "solid-js/web";
 import {
   contextRingInfo,
   getSessionTimelineProjection,
-  parseContextWindowInput,
   prefetchReasonLabel,
   selectContextUsage,
   turnFlow,
@@ -319,18 +318,6 @@ test("context ring shows 暂无数据 before first request and only labels 本�
     clampedClaude.label,
     "上下文窗口：已用 50%（剩余 50%），已用 100k token，共 200k（来自：全局默认）（受模型上限 200k 限制）",
   );
-});
-
-test("parseContextWindowInput supports k suffix, blank inheritance, and range validation", () => {
-  assert.deepEqual(parseContextWindowInput(""), { ok: true, value: null });
-  assert.deepEqual(parseContextWindowInput("  "), { ok: true, value: null });
-  assert.deepEqual(parseContextWindowInput("256k"), { ok: true, value: 256_000 });
-  assert.deepEqual(parseContextWindowInput("512K"), { ok: true, value: 512_000 });
-  assert.deepEqual(parseContextWindowInput("128.5k"), { ok: true, value: 128_500 });
-  assert.deepEqual(parseContextWindowInput("300000"), { ok: true, value: 300_000 });
-  assert.equal(parseContextWindowInput("999").ok, false);
-  assert.equal(parseContextWindowInput("10000001").ok, false);
-  assert.equal(parseContextWindowInput("abc").ok, false);
 });
 
 test("top bar follows the current provider: Claude bucket for Claude, cache only for custom API", () => {
