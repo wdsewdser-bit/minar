@@ -17,6 +17,7 @@ pub mod rewind_squash;
 pub mod sandwich;
 pub mod skeletal_tower;
 mod tool_images;
+pub mod ultra_review;
 
 use harness_types::message::{Block, Message};
 
