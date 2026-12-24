@@ -3,11 +3,13 @@ import { explainError } from "../../lib/errors.ts";
 import { omitKey } from "../../lib/record.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import type { Can } from "../../rpc/can.ts";
-import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../../rpc/client.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
+import { RpcError, RpcUnconfirmedError, rpcErrorText } from "../../rpc/codec.ts";
 import type { NewSession } from "../../rpc/methods.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
+import type { StateAction } from "../../state/actions.ts";
 import type { SessionRevisions } from "../../state/revisions.ts";
-import { buildCreateSessionParams, type StateAction } from "../../state/store.ts";
+import { buildCreateSessionParams } from "../../state/selectors.ts";
 import type {
   AppState,
   PermissionDecision,

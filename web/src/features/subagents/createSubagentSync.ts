@@ -2,7 +2,8 @@ import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
 import { errorText } from "../../lib/errors.ts";
 import { omitKey } from "../../lib/record.ts";
 import { visibleClock, visibleTimer } from "../../lib/visibility.ts";
-import { type HarnessRpcClient, RpcError } from "../../rpc/client.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
+import { RpcError } from "../../rpc/codec.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { AppState, DurableEvent, SessionView, SubagentItem, TeamBoard } from "../../types.ts";
 import type { SubagentLiveInfo } from "../timeline/ToolActivity.tsx";

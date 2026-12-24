@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
+import { HarnessRpcClient } from "../../src/rpc/client.ts";
+import { sendComposerDraft } from "../../src/rpc/turn.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
@@ -8,9 +10,6 @@ const { load } = await ssrServer();
 const { Composer } = (await load(
   "/src/features/composer/Composer.tsx",
 )) as typeof import("../../src/features/composer/Composer.tsx");
-const { HarnessRpcClient, sendComposerDraft } = (await load(
-  "/src/rpc/client.ts",
-)) as typeof import("../../src/rpc/client.ts");
 
 test("slow receipts only confirm the submitted draft version and attachment keys", async () => {
   const { ComposerDrafts } = await import("../../src/features/composer/composerDrafts.ts");

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createInitialState, reduceState } from "../../src/state/reducer.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 
 test("session permission selection persists across created/changed replay", () => {
   let s = createInitialState();

@@ -265,7 +265,7 @@ import { Fold } from "../../components/Fold.tsx";
 import { Icon, type MenuItem, MoreMenu } from "../../components/ui.tsx";
 import { isFoldOpen } from "../../lib/foldState.ts";
 import { showTimePref } from "../../lib/prefs.ts";
-import { blockerSummary, SAFETY_RETRY_CODES, safetyBlockReason } from "../../state/reducer.ts";
+import { blockerSummary, SAFETY_RETRY_CODES, safetyBlockReason } from "../../state/selectors.ts";
 import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSummary } from "../../types.ts";
 import { modelMismatch } from "../providers/providerStatus.ts";
 import { formatTurnUsage } from "../usage/turnUsage.ts";

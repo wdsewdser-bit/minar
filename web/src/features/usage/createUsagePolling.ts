@@ -5,7 +5,7 @@ import { visibleClock, visibleTimer } from "../../lib/visibility.ts";
 import type { Can } from "../../rpc/can.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
-import type { StateAction } from "../../state/store.ts";
+import type { StateAction } from "../../state/actions.ts";
 import type {
   AppState,
   CacheKeepaliveStatus,

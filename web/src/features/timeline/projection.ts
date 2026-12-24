@@ -6,7 +6,7 @@ import {
   NOTICE_LIMIT,
   SAFETY_RETRY_CODES,
   safetyBlockReason,
-} from "../../state/reducer.ts";
+} from "../../state/selectors.ts";
 import type { DurableEvent, TurnUsageSummary } from "../../types.ts";
 import type { SessionWindow } from "../usage/contextUsage.ts";
 import { parseTurnUsage } from "../usage/turnUsage.ts";

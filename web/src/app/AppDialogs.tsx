@@ -2,7 +2,7 @@ import { Show } from "solid-js";
 import { Choices } from "../components/Choices.tsx";
 import { Dialog, Select } from "../components/ui.tsx";
 import { zhOnly } from "../lib/text.ts";
-import { workspaceOptionLabel } from "../state/store.ts";
+import { workspaceOptionLabel } from "../state/selectors.ts";
 import type { WorkspaceInfo } from "../types.ts";
 
 export function CreateSessionDialog(props: {

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { explainError } from "../src/lib/errors.ts";
-import { createInitialState, NOTICE_LIMIT, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState, NOTICE_LIMIT } from "../src/state/selectors.ts";
 
 test("all transient notice paths deduplicate and retain only the latest distinct banners", () => {
   let s = createInitialState();
@@ -16,7 +17,8 @@ test("all transient notice paths deduplicate and retain only the latest distinct
 });
 
 import { FirstSession } from "../src/features/composer/firstSession.ts";
-import { type HarnessRpcClient, RpcUnconfirmedError } from "../src/rpc/client.ts";
+import type { HarnessRpcClient } from "../src/rpc/client.ts";
+import { RpcUnconfirmedError } from "../src/rpc/codec.ts";
 
 test("losing the first create ACK retries only the same device, workspace, command and original body", async () => {
   const sent: { method: string; params: unknown; id: string }[] = [];

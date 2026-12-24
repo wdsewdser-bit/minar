@@ -4,9 +4,10 @@ import {
   applyChildToolContent,
   type ChildViewState,
 } from "../features/subagents/childView.ts";
-import { type HarnessRpcClient, type MessageField, readMessageContent, readToolContent } from "../rpc/client.ts";
+import type { HarnessRpcClient } from "../rpc/client.ts";
+import { type MessageField, readMessageContent, readToolContent } from "../rpc/history.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
-import type { StateAction } from "../state/reducer.ts";
+import type { StateAction } from "../state/actions.ts";
 import type { AppState } from "../types.ts";
 
 export function createContentReaders({

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import { explainError } from "../../src/lib/errors.ts";
-import { backendNotices } from "../../src/state/reducer.ts";
+import { backendNotices } from "../../src/state/selectors.ts";
 
 test("shows the automatic handoff grace notice until input, cancellation, or the next run", () => {
   const event = (type: string, data: Record<string, unknown> = {}) =>

@@ -5,7 +5,7 @@ import { idleBackgroundNote } from "../features/runs/runStatus.ts";
 import { MessageList } from "../features/timeline/Messages.tsx";
 import { ChildSessionOpener, SubagentLive, ToolContentReader } from "../features/timeline/ToolActivity.tsx";
 import { stateLabel } from "../lib/labels.ts";
-import { workspaceOptionLabel } from "../state/store.ts";
+import { workspaceOptionLabel } from "../state/selectors.ts";
 import { useApp } from "./context.ts";
 
 /** The history of the open session, or the start page without one. */

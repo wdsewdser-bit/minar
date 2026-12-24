@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import { withdrawInput } from "../../src/features/timeline/withdrawInput.ts";
-import { type HarnessRpcClient, RpcError } from "../../src/rpc/client.ts";
+import type { HarnessRpcClient } from "../../src/rpc/client.ts";
+import { RpcError } from "../../src/rpc/codec.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 test("a cancel is bound to the specific input: not-pending and no confirmation differ from a success", async () => {

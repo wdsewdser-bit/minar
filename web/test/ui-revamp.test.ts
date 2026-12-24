@@ -19,7 +19,8 @@ import { worstQuotaPercent } from "../src/features/usage/usage.ts";
 import { resolveTheme } from "../src/lib/prefs.ts";
 import { zhOnly } from "../src/lib/text.ts";
 import { applyPreset, detectPreset, normalizeFeatures, PRESET_FEATURES } from "../src/state/features.ts";
-import { createEmptySession, createInitialState, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createEmptySession, createInitialState } from "../src/state/selectors.ts";
 
 test("save bar runs every dirty section independently and never reports partial success as saved", async () => {
   const calls: string[] = [];

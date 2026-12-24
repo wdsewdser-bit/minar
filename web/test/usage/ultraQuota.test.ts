@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { selectExpiringQuotaWindow } from "../../src/features/usage/usage.ts";
-import { createInitialState, reduceState } from "../../src/state/reducer.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 import type { DurableEvent, QuotaBucketStatus } from "../../src/types.ts";
 
 function makeEvt(seq: number, sid: string, type: string, at_ms: number, data: Record<string, unknown>): DurableEvent {

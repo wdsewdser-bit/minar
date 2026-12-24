@@ -3,13 +3,9 @@ import test from "node:test";
 import { jobsFromEvents } from "../src/features/inspector/jobs.ts";
 import { FEATURE_FLAGS_META } from "../src/features/settings/featureMeta.ts";
 import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
-import {
-  HarnessRpcClient,
-  interruptTurn,
-  isTransientDisconnectError,
-  sendComposerDraft,
-  type WsLike,
-} from "../src/rpc/client.ts";
+import { HarnessRpcClient, type WsLike } from "../src/rpc/client.ts";
+import { interruptTurn, isTransientDisconnectError, sendComposerDraft } from "../src/rpc/turn.ts";
+import { partitionSessions } from "../src/state/selectors.ts";
 import type { DurableEvent, TimelineMessage } from "../src/types.ts";
 import { reactiveServer } from "./helpers/viteServer.ts";
 
@@ -251,7 +247,7 @@ test("live output does not recompute the session list of the sidebar", async () 
       let sidebarComputes = 0;
       const sidebarParts = solid.createMemo(() => {
         sidebarComputes++;
-        return stateMod.partitionSessions(state().sessions);
+        return partitionSessions(state().sessions);
       });
       assert.equal(sidebarParts().active.length, 120);
       const before = sidebarComputes;

@@ -7,13 +7,8 @@ import {
   waitingSinceMs,
 } from "../../src/features/runs/runStatus.ts";
 import { explainError } from "../../src/lib/errors.ts";
-import {
-  backendNotices,
-  createInitialState,
-  latestLiveBlockSeq,
-  reduceState,
-  runPhaseLabel,
-} from "../../src/state/reducer.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { backendNotices, createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
 
 const ev = (seq: number, type: string, data: any) => ({
   event_id: "e" + seq,

@@ -16,50 +16,6 @@ import {
 import { retryWhileDraining } from "./hotRetry.ts";
 import type { RpcArgs, RpcMethod, RpcResult } from "./methods.ts";
 
-export {
-  type AuthProbeResult,
-  fetchAuthSession,
-  logoutSession,
-  pairConsume,
-  probeAuthSession,
-} from "./auth.ts";
-export {
-  type AssembledBaseline,
-  BaselineAssembler,
-} from "./baseline.ts";
-export {
-  canonicalJson,
-  DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
-  RPC_SUBPROTOCOL,
-  RpcError,
-  RpcUnconfirmedError,
-  rpcErrorText,
-  supportsGzipDecompression,
-} from "./codec.ts";
-export {
-  bootstrapSessionSubscription,
-  type CatalogTargets,
-  directoryReplyIsCurrent,
-  type MessageField,
-  readArchivedSession,
-  readMessageContent,
-  readOlderTimeline,
-  readSessionEventsNewestFirst,
-  readSessionEventsSince,
-  readToolContent,
-  refreshProviderCatalog,
-  SESSION_DIRECTORY_LIMIT,
-  type SessionDirectory,
-} from "./history.ts";
-export {
-  type ComposerSendParams,
-  interruptTurn,
-  isTransientDisconnectError,
-  SEND_RETRY_MAX_MS,
-  type SendRetryOptions,
-  sendComposerDraft,
-} from "./turn.ts";
-
 declare const __HARNESS_WEB_VERSION__: string;
 /** The version of package.json, set by vite.config.ts; node tests load this file without Vite. */
 const webVersion = typeof __HARNESS_WEB_VERSION__ === "undefined" ? "dev" : __HARNESS_WEB_VERSION__;

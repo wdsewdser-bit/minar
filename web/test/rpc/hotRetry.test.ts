@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { uploadFile } from "../../src/features/attachments/attachments.ts";
-import { interruptTurn, RpcError } from "../../src/rpc/client.ts";
+import { RpcError } from "../../src/rpc/codec.ts";
 import { drainDelay, HotDrainingError, isDrainingStatus, retryWhileDraining } from "../../src/rpc/hotRetry.ts";
+import { interruptTurn } from "../../src/rpc/turn.ts";
 
 test("503 or HOT_DEPLOY_DRAINING body counts as draining", () => {
   assert.equal(isDrainingStatus(503, ""), true);

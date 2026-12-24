@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { attachmentUrl, fileError, visionNotice } from "../../src/features/attachments/attachments.ts";
-import { sendComposerDraft } from "../../src/rpc/client.ts";
-import { createInitialState, reduceState } from "../../src/state/reducer.ts";
+import { sendComposerDraft } from "../../src/rpc/turn.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 
 test("image-only send references uploaded IDs, never base64", async () => {
   let called: any;
@@ -116,7 +117,7 @@ test("full disk and specific upload errors are reported clearly", async () => {
 });
 
 test("turn.send retries DRAINING with the same command id, then succeeds", async () => {
-  const { RpcError } = await import("../../src/rpc/client.ts");
+  const { RpcError } = await import("../../src/rpc/codec.ts");
   const ids: string[] = [];
   let n = 0,
     waits = 0,
@@ -149,7 +150,7 @@ test("turn.send retries DRAINING with the same command id, then succeeds", async
   assert.equal(cleared, true);
 });
 test("turn.send gives up after the retry budget and keeps the draft", async () => {
-  const { RpcError } = await import("../../src/rpc/client.ts");
+  const { RpcError } = await import("../../src/rpc/codec.ts");
   let cleared = false;
   const client = {
     mutate: async () => {
