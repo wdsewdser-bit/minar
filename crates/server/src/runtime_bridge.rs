@@ -108,6 +108,7 @@ use tool_dispatch::gateway_slump_signal;
 use tool_dispatch::is_file_write_tool;
 use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
+use tool_dispatch::off_worker;
 use tool_dispatch::tool_permission_preview;
 mod image_gen;
 mod run_code_host;

@@ -1,9 +1,11 @@
 //! Subagent dispatch. API and Claude delegations own durable sessions.
 #[path = "subagent_api.rs"]
 pub(super) mod api;
+mod child_guard;
 mod partial;
 mod prompt;
 use super::*;
+use child_guard::{ChildGuard, LiveChild};
 use harness_store::team::TeamKind;
 use harness_types::features::{tool_surface_for_features, AntiSlumpMode};
 use harness_types::TokenUsage;
@@ -277,69 +279,6 @@ struct Terminal {
     done_when: Option<String>,
 }
 
-struct ChildGuard {
-    registry: Arc<ProviderRegistry>,
-    id: String,
-    cancel: CancellationToken,
-    parent_id: String,
-    done: CancellationToken,
-    approvals: Option<Arc<PermissionManager>>,
-    keep_cache: bool,
-    resident: bool,
-}
-
-impl ChildGuard {
-    fn handed_off(&self) -> bool {
-        self.registry
-            .subagent_runs
-            .lock()
-            .expect("subagent runs")
-            .get(&self.id)
-            .and_then(|r| r.hot.as_ref())
-            .is_some_and(|h| h.detached.load(Ordering::Acquire))
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.handed_off() {
-            return;
-        }
-        self.cancel.cancel();
-        if let Some(permissions) = &self.approvals {
-            permissions.cancel_background_child(&self.id);
-        }
-        if let Some(n) = self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id) {
-            *n = n.saturating_sub(1);
-        }
-        // Team cards never go back to ordinary idle protection. Only a resident
-        // with an unfinished quota wait can keep its reusable baseline.
-        let team_kind = self
-            .registry
-            .store()
-            .and_then(|store| store.read_with(|db| harness_store::team::kind_for_card(db, &self.id)).ok().flatten());
-        let quota_held = self.registry.child_quota_held(&self.id);
-        let keep = match team_kind {
-            Some(TeamKind::Resident) => quota_held && self.registry.child_has_reusable_cache(&self.id),
-            Some(TeamKind::OneShot | TeamKind::Review) => false,
-            Some(TeamKind::Lead) | None => !self.resident && (self.keep_cache || quota_held),
-        };
-        if !keep || !self.registry.finish_child_cache(&self.id) {
-            self.registry.clear_child_cache(&self.id);
-            self.registry.agy_mcp().unregister_session(&self.id);
-            if let Some(b) = self.registry.claude_bridge() {
-                b.close_session(&self.id);
-            }
-            if let Some(b) = self.registry.agy_bridge() {
-                b.close_session(&self.id);
-            }
-        }
-        self.registry.cache_keepalive.active_subagents.lock().expect("active_subagents").remove(&self.id);
-        self.registry.subagent_runs.lock().expect("subagent runs").remove(&self.id);
-        self.done.cancel();
-    }
-}
-
 fn parse_optional_tier(input: &Value) -> std::result::Result<Tier, String> {
     if let Some(val) = input.get("tier").filter(|v| !v.is_null()) {
         return serde_json::from_value(val.clone())
@@ -393,7 +332,14 @@ impl SessionToolRunner {
         let runner = self.clone();
         Box::pin(async move {
             let mut result = runner.execute_once(call_id.clone(), name.clone(), input.clone(), cancel.clone()).await;
-            tool_images::retain(&runner, &call_id, &name, &mut result);
+            if !result.images.is_empty() {
+                let (owner, call, tool) = (runner.clone(), call_id.clone(), name.clone());
+                result = off_worker(move || {
+                    tool_images::retain(&owner, &call, &tool, &mut result);
+                    result
+                })
+                .await;
+            }
             if name == "subagent" || result.is_behavior_soft_reject() {
                 return result;
             }
@@ -450,12 +396,13 @@ impl SessionToolRunner {
                 let labels: Vec<String> = recent.iter().map(|(l, _)| l.clone()).collect();
                 let failures: Vec<String> = recent.into_iter().map(|(_, d)| d).collect();
                 let trigger_reason = format!("连续 {} 次工具失败：{}", labels.len(), labels.join(" → "));
-                let files = runner.workset_anchors();
                 // 失败命令里点名的文件也要给到子代理：只靠 file_workset 时，纯 bash 失败的回合常常一个锚点都没有，
                 // 子代理只能复述两个失败标记，主模型就会抱怨"不存在可采纳的结论"。
                 // Files named by the failed commands are added too: a bash-only failure turn often has an
                 // empty file_workset, and a brief without anchors yields a conclusion made of failure labels.
-                let referenced = runner.failure_file_anchors(&failures);
+                let (owner, failed) = (runner.clone(), failures.clone());
+                let (files, referenced) =
+                    off_worker(move || (owner.workset_anchors(), owner.failure_file_anchors(&failed))).await;
                 let brief = format!(
                     "Original user request:\n{}\nConsecutive failed tool operations (recorded by Harness):\n{}\nRelevant workset files and anchors:\n{}{}\n前面失败的做法不要重试。Do not repeat the failed operations above. Diagnose the blockage and return a concrete safe next step. This is an advisory consultation; do not perform writes or execute commands.",
                     bounded(&request, 6000),
@@ -497,41 +444,32 @@ impl SessionToolRunner {
         })
     }
 
+    /// The files this session worked on last, each with its first lines. Reads files: not on an async worker.
     fn workset_anchors(&self) -> String {
-        self.store
-            .read_with(|c| {
-                let mut q = c.prepare(
-                    "SELECT path_display, rev_short FROM file_workset WHERE session_id = ?1 ORDER BY is_pinned DESC, is_hot DESC, last_touched_seq DESC LIMIT 8",
-                )?;
-                let entries = q
-                    .query_map([&self.session_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                if entries.is_empty() {
-                    return Ok("No recorded workset files.".to_owned());
-                }
-                Ok(entries
-                    .into_iter()
-                    .map(|(path, rev)| {
-                        let excerpt = harness_tools::files::read_file(
-                            &self.workspace_root,
-                            &path,
-                            harness_tools::files::ReadOptions {
-                                start: Some(1),
-                                end: Some(24),
-                                ..Default::default()
-                            },
-                        )
-                        .ok()
-                        .map(|r| bounded(&r.content, 1600))
-                        .unwrap_or_default();
-                        format!("{path} rev={rev}\n{excerpt}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"))
+        let entries = self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT path_display, rev_short FROM file_workset WHERE session_id = ?1 ORDER BY is_pinned DESC, is_hot DESC, last_touched_seq DESC LIMIT 8",
+            )?;
+            let rows = q.query_map([&self.session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        });
+        let sections: Vec<String> = entries
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, rev)| {
+                let first_lines =
+                    harness_tools::files::ReadOptions { start: Some(1), end: Some(24), ..Default::default() };
+                let excerpt = harness_tools::files::read_file(&self.workspace_root, &path, first_lines)
+                    .map(|r| bounded(&r.content, 1600))
+                    .unwrap_or_default();
+                format!("{path} rev={rev}\n{excerpt}")
             })
-            .unwrap_or_else(|_| "No recorded workset files.".into())
+            .collect();
+        if sections.is_empty() {
+            "No recorded workset files.".to_owned()
+        } else {
+            sections.join("\n")
+        }
     }
 
     /// 从失败调用的参数里挑出源码文件名，附上有界摘录作为子代理锚点。
@@ -711,7 +649,9 @@ impl SessionToolRunner {
             if cancel.is_cancelled() {
                 return Err("CANCELLED".into());
             }
-            let mut children = sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None)
+            let (store, runs, parent) = (self.store.clone(), registry.clone(), self.session_id.clone());
+            let mut children = off_worker(move || sessions::list_subagents(&store, runs.as_deref(), &parent, None))
+                .await
                 .map_err(|e| e.to_string())?;
             if waiting {
                 // Freeze the default set so old, already delivered reports cannot satisfy a new wait-any.
@@ -813,8 +753,9 @@ impl SessionToolRunner {
             let changes = if receipts.is_empty() {
                 0
             } else {
-                self.store
-                    .write_with(move |tx, _| {
+                let store = self.store.clone();
+                let delivered = off_worker(move || {
+                    store.write_with(move |tx, _| {
                         let mut changes = 0;
                         for (id, count) in receipts {
                             if harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms())? {
@@ -823,7 +764,8 @@ impl SessionToolRunner {
                         }
                         Ok(changes)
                     })
-                    .map_err(|e| e.to_string())?
+                });
+                delivered.await.map_err(|e| e.to_string())?
             };
             return Ok((result, changes));
         }
@@ -1259,14 +1201,15 @@ impl SessionToolRunner {
                 return (subagent_error(format!("subagent context=fork inherits the parent route; conflicting {}. Use context=fresh to override it.", conflicts.join(", "))), SubagentRunMeta::default());
             }
         }
-        let extra_anchors = self.file_anchors_from_input(&input);
-        let shared_brief =
-            if extra_anchors.is_empty() { brief_base.to_owned() } else { format!("{brief_base}{extra_anchors}") };
-        let shared_brief = self.with_rollover_context(
-            shared_brief,
-            resumed_meta.as_ref().map(|m| m.child_id.as_str()),
-            input["done_when"].as_str(),
-        );
+        let shared_brief = {
+            let (runner, input, task) = (self.clone(), input.clone(), brief_base.to_owned());
+            let resumed = resumed_meta.as_ref().map(|m| m.child_id.clone());
+            off_worker(move || {
+                let brief = task + &runner.file_anchors_from_input(&input);
+                runner.with_rollover_context(brief, resumed.as_deref(), input["done_when"].as_str())
+            })
+            .await
+        };
         let full_brief = match perspective {
             Some(p) => harness_context::sandwich::build_review_subagent_brief(&shared_brief, p),
             None => shared_brief,
@@ -1581,7 +1524,7 @@ impl SessionToolRunner {
                         });
                         approvals = Some(Arc::new(self.permissions.for_background_child(&self.session_id, &child_id)));
                     }
-                    live_guard = Some(ChildGuard {
+                    live_guard = Some(ChildGuard::new(LiveChild {
                         parent_id: self.session_id.clone(),
                         registry: registry.clone(),
                         id: child_id.clone(),
@@ -1590,7 +1533,7 @@ impl SessionToolRunner {
                         approvals: approvals.clone(),
                         keep_cache: background.is_none(),
                         resident: team_kind.or(resumed_kind) == Some(TeamKind::Resident),
-                    });
+                    }));
                     dispatched_child = Some(child_id.clone());
                     let legacy_events = resumed_meta.as_ref().map(|m| m.legacy_events.clone()).unwrap_or_default();
                     let api_child = registry.get_provider(&provider_id).is_some_and(|entry| {
@@ -2050,7 +1993,7 @@ impl SessionToolRunner {
         &self,
         terminal: Terminal,
         report: api::Report,
-        mut live_guard: Option<ChildGuard>,
+        live_guard: Option<ChildGuard>,
         bg_job: Option<&subagent_background::Job>,
         duration_ms: u64,
     ) -> (ToolExecResult, SubagentRunMeta) {
@@ -2094,8 +2037,9 @@ impl SessionToolRunner {
             && api_error
                 .as_deref()
                 .is_some_and(|reason| reason.contains(harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX));
-        if let Some(cid) = dispatched_child.as_ref() {
-            self.remember_rollover_context(&cid.to_string(), paused, done_when.as_deref());
+        if let Some(child) = dispatched_child.clone() {
+            let runner = self.clone();
+            off_worker(move || runner.remember_rollover_context(&child, paused, done_when.as_deref())).await;
         }
         let quota_checkpoint = !explicitly_cancelled
             && !timed_out
@@ -2239,7 +2183,7 @@ impl SessionToolRunner {
                     == Some(TeamKind::Lead)
         });
         if let (Some(job), Some(guard)) = (stopped_lead, &live_guard) {
-            guard.registry.stop_residents(&self.store, &job.id).await;
+            guard.child.registry.stop_residents(&self.store, &job.id).await;
         }
         let wake = bg_job.is_some_and(|job| {
             // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
@@ -2262,7 +2206,7 @@ impl SessionToolRunner {
                 false
             })
         });
-        if wake && live_guard.as_ref().is_some_and(|guard| guard.resident) {
+        if wake && live_guard.as_ref().is_some_and(|guard| guard.child.resident) {
             self.resident_board_changed();
         }
         if bg_job.is_none() || wake {
@@ -2276,20 +2220,15 @@ impl SessionToolRunner {
                 finished_at,
             );
         }
-        if wake && status == "succeeded" {
-            if let Some(guard) = &mut live_guard {
-                guard.keep_cache = true;
+        if let Some(mut guard) = live_guard {
+            let child = &mut guard.child;
+            if let Err(error) = quota_automation::team::settle(&self.store, &child.id, status) {
+                eprintln!("team quota settlement for {}: {error}", child.id);
             }
-        }
-        if let Some(guard) = &live_guard {
-            if let Err(error) = quota_automation::team::settle(&self.store, &guard.id, status) {
-                eprintln!("team quota settlement for {}: {error}", guard.id);
-            }
-        }
-        let registry = live_guard.as_ref().map(|guard| guard.registry.clone());
-        drop(live_guard);
-        if wake {
-            if let Some(registry) = registry {
+            child.keep_cache |= wake && status == "succeeded";
+            let registry = child.registry.clone();
+            guard.close().await;
+            if wake {
                 registry.agy_mcp().wake_jobs(&self.session_id);
             }
         }

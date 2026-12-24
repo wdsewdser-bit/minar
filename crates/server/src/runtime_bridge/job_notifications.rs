@@ -464,7 +464,11 @@ impl Drain {
                 break;
             }
             let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
-            let Some(request) = accept_notifications(store, &self.dispatcher, &rows, route)? else {
+            let accepted = {
+                let (store, dispatcher, rows) = (store.clone(), self.dispatcher.clone(), rows.clone());
+                crate::blocking(move || accept_notifications(&store, &dispatcher, &rows, route)).await?
+            };
+            let Some(request) = accepted else {
                 if cue {
                     skipped(&admission_skip_reason(store, sid, &rows[0]));
                 }
