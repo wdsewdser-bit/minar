@@ -16,6 +16,11 @@ pub mod claude_bridge;
 pub mod decision;
 pub mod extra_body;
 #[cfg(test)]
+extern crate self as harness_providers;
+#[cfg(test)]
+#[path = "../tests/it/support/fake_transport.rs"]
+mod fake_transport;
+#[cfg(test)]
 #[path = "../../cli/tests/support/free_port.rs"]
 mod free_port;
 pub mod gemini_native;

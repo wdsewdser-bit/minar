@@ -8,6 +8,7 @@ mod credentials;
 mod index;
 mod login;
 mod login_output;
+mod rotation;
 
 use std::ffi::OsString;
 use std::fs;
@@ -25,6 +26,7 @@ use index::{all_accounts_unavailable_error, find_next_eligible_index, is_tempora
 use login::{LoginKind, PendingLogin};
 
 pub use index::{account_key_for_email, AgyAccountIndex, AgyAccountRecord, AgyCooldown, SelectedAgyAccount};
+pub(crate) use rotation::{account_is_out_of_quota, AfterRefusal, AgyRotation};
 
 const LAST_USED_PERSIST_INTERVAL_MS: i64 = 60_000;
 
@@ -70,7 +72,7 @@ pub enum AgyAccountError {
 }
 
 #[derive(Debug)]
-pub enum AgyRotateOutcome {
+enum AgyRotateOutcome {
     Rotated(SelectedAgyAccount),
     NoAlternate(ProviderError),
 }
@@ -361,11 +363,11 @@ impl AgyAccountSession {
         }
     }
 
-    pub fn handle_rate_limit(&self, failed_key: &str, reset_at_ms: Option<i64>, message: &str) -> AgyRotateOutcome {
+    fn handle_rate_limit(&self, failed_key: &str, reset_at_ms: Option<i64>, message: &str) -> AgyRotateOutcome {
         self.handle_rate_limit_at(failed_key, reset_at_ms, message, now_ms())
     }
 
-    pub fn handle_rate_limit_at(
+    fn handle_rate_limit_at(
         &self,
         failed_key: &str,
         reset_at_ms: Option<i64>,
@@ -394,11 +396,11 @@ impl AgyAccountSession {
         outcome
     }
 
-    pub fn handle_auth_failure(&self, failed_key: &str, message: &str) -> AgyRotateOutcome {
+    fn handle_auth_failure(&self, failed_key: &str, message: &str) -> AgyRotateOutcome {
         self.handle_auth_failure_at(failed_key, message, now_ms())
     }
 
-    pub fn handle_auth_failure_at(&self, failed_key: &str, message: &str, now: i64) -> AgyRotateOutcome {
+    fn handle_auth_failure_at(&self, failed_key: &str, message: &str, now: i64) -> AgyRotateOutcome {
         let _ = self.ensure_loaded();
         let outcome = {
             let index = &mut self.state.lock().unwrap().index;
@@ -561,4 +563,4 @@ fn truncate_error(msg: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

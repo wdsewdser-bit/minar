@@ -24,7 +24,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::agy_accounts::AgyRotateOutcome;
+use crate::agy_accounts::{AfterRefusal, AgyRotation};
 use crate::anthropic::AnthropicStreamDecoder;
 use crate::chat_completions::ChatCompletionsStreamDecoder;
 use crate::gemini_native::GeminiNativeStreamDecoder;
@@ -982,11 +982,10 @@ struct KeeperStreamRegistration {
     stream_id_slot: Arc<Mutex<String>>,
 }
 
-struct AgyAccountRotator {
-    accounts: Arc<crate::agy_accounts::AgyAccountSession>,
-    current_key: String,
-    attempted: std::collections::HashSet<String>,
-    base_open: KeeperHttpOpen,
+/// A request that another account can send when the current one is refused.
+struct RotatingRequest {
+    rotation: AgyRotation,
+    open: KeeperHttpOpen,
 }
 
 struct KeeperModelStream {
@@ -1002,7 +1001,7 @@ struct KeeperModelStream {
     decoder_spec: NativeDecoderSpec,
     budget: RetryBudget,
     retry_observer: Option<RetryObserver>,
-    agy_rotator: Option<AgyAccountRotator>,
+    agy_request: Option<RotatingRequest>,
     decoding: SseDecoding<Box<dyn SseEventDecoder>>,
     pending_events: VecDeque<ModelEvent>,
     /// Something other than metadata went out, so the request must not be sent again here.
@@ -1084,15 +1083,6 @@ fn open_and_attach(
     })
 }
 
-/// The request as one AGY account sends it.
-fn open_as_account(base: &KeeperHttpOpen, slot: &str) -> KeeperHttpOpen {
-    const ACCOUNT_HEADER: &str = "x-harness-agy-account";
-    let mut open = base.clone();
-    open.headers.retain(|(name, _)| !name.eq_ignore_ascii_case(ACCOUNT_HEADER));
-    open.headers.push((ACCOUNT_HEADER.to_owned(), slot.to_owned()));
-    open
-}
-
 impl KeeperModelStream {
     fn build_fence_event(&self, deploy_id: u64, cut_offset: u64, head_received: bool) -> ModelEvent {
         let handoff = NativeStreamHandoff {
@@ -1159,42 +1149,27 @@ impl KeeperModelStream {
 
     fn handle_retryable_failure(
         &mut self,
-        mapped: ProviderError,
+        mut err: ProviderError,
         retryable: bool,
         retry_after_ms: Option<u64>,
         attempt_started: Option<tokio::time::Instant>,
     ) -> Result<(), ProviderError> {
-        if let Some(rotator) = &mut self.agy_rotator {
-            let outcome = match &mapped {
-                // The gateway itself is busy: another account would not help, a normal retry does.
-                ProviderError::RateLimited { message, .. } if message.contains("[BUSY]") => None,
-                ProviderError::RateLimited { message, retry_after_ms } => {
-                    let now = chrono::Utc::now().timestamp_millis();
-                    let reset_at_ms = crate::quota_reset::quota_reset_from_message(message, now)
-                        .or_else(|| retry_after_ms.map(|ms| now.saturating_add(ms.min(i64::MAX as u64) as i64)));
-                    Some(rotator.accounts.handle_rate_limit(&rotator.current_key, reset_at_ms, message))
-                }
-                ProviderError::AuthRequired { message } => {
-                    Some(rotator.accounts.handle_auth_failure(&rotator.current_key, message))
-                }
-                _ => None,
-            };
-            match outcome {
-                Some(AgyRotateOutcome::Rotated(next)) if rotator.attempted.insert(next.key.clone()) => {
-                    rotator.current_key = next.key;
-                    let request = StreamRequest::Open(open_as_account(&rotator.base_open, &next.slot));
+        if let Some(RotatingRequest { rotation, open }) = &mut self.agy_request {
+            err = match rotation.refused(err) {
+                AfterRefusal::NextAccount => {
+                    rotation.set_account_header(&mut open.headers);
+                    let request = StreamRequest::Open(open.clone());
                     self.budget.reset();
                     self.pending_events.clear();
                     self.phase = KeeperStreamPhase::Reopening { fut: self.replace_stream(request) };
                     return Ok(());
                 }
-                Some(AgyRotateOutcome::Rotated(_)) => return Err(mapped),
-                Some(AgyRotateOutcome::NoAlternate(err)) => return Err(err),
-                None => {}
-            }
+                AfterRefusal::GiveUp(err) => return Err(err),
+                AfterRefusal::SameAccount(err) => err,
+            };
         }
         let waited = attempt_started.map(|started| started.elapsed());
-        let (notice, delay) = self.budget.next(mapped, retryable, retry_after_ms, waited)?;
+        let (notice, delay) = self.budget.next(err, retryable, retry_after_ms, waited)?;
         if let Some(obs) = &self.retry_observer {
             obs(notice);
         } else {
@@ -1268,8 +1243,8 @@ impl Stream for KeeperModelStream {
                         }
                         // A refusal arrives as an error frame: the keeper only reports a head for a 2xx answer.
                         Poll::Ready(Some(KeeperHttpFrame::Head { .. })) => {
-                            if let Some(rotator) = &this.agy_rotator {
-                                rotator.accounts.record_success(&rotator.current_key);
+                            if let Some(request) = &this.agy_request {
+                                request.rotation.served();
                             }
                             this.phase = KeeperStreamPhase::Streaming { consumed_offset: 0 };
                         }
@@ -1418,7 +1393,7 @@ pub async fn open_keeper_model_stream(
     request: NativeRequest,
     cancel: CancellationToken,
 ) -> Result<ModelStream, ProviderError> {
-    let base_open = KeeperHttpOpen::new(&request, ctx.agy_gen_id.clone());
+    let mut open = KeeperHttpOpen::new(&request, ctx.agy_gen_id.clone());
     let NativeRequest {
         spec,
         decoder: decoder_spec,
@@ -1430,18 +1405,10 @@ pub async fn open_keeper_model_stream(
         ..
     } = request;
     let decoding = SseDecoding::new(decoder_spec.build(), Some(spec.secrets()));
-    let (open, agy_rotator) = if let Some(accounts) = agy_accounts {
-        if let Some(account) = accounts.select_account()? {
-            let open = open_as_account(&base_open, &account.slot);
-            let mut attempted = std::collections::HashSet::new();
-            attempted.insert(account.key.clone());
-            (open, Some(AgyAccountRotator { accounts, current_key: account.key, attempted, base_open }))
-        } else {
-            (base_open, None)
-        }
-    } else {
-        (base_open, None)
-    };
+    let agy_request = AgyRotation::start(agy_accounts.as_ref())?.map(|rotation| {
+        rotation.set_account_header(&mut open.headers);
+        RotatingRequest { rotation, open: open.clone() }
+    });
     let (stream_id, rx) = open_and_attach(Arc::clone(&ctx.client), StreamRequest::Open(open), None).await?;
     let stream_id_slot = Arc::new(Mutex::new(stream_id.clone()));
     let preserved = Arc::new(AtomicBool::new(false));
@@ -1470,7 +1437,7 @@ pub async fn open_keeper_model_stream(
         decoder_spec,
         budget: RetryBudget::new(retry_policy, max_header_wait),
         retry_observer,
-        agy_rotator,
+        agy_request,
         decoding,
         pending_events: VecDeque::new(),
         committed: false,
@@ -1530,7 +1497,7 @@ pub async fn resume_keeper_model_stream(
         decoder_spec: handoff.decoder,
         budget,
         retry_observer,
-        agy_rotator: None,
+        agy_request: None,
         decoding,
         pending_events: VecDeque::new(),
         committed: handoff.head_received && handoff.cut_offset > 0,

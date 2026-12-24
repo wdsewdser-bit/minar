@@ -16,7 +16,7 @@ use harness_types::{
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::agy_accounts::{AgyAccountSession, AgyRotateOutcome};
+use crate::agy_accounts::{AfterRefusal, AgyAccountSession, AgyRotation};
 use crate::agy_gateway_sidecar::AgyGatewaySidecar;
 use crate::capabilities::DEFAULT_NATIVE_CACHE_TTL_SECS;
 use crate::keeper_http::{is_loopback_url, NativeDecoderSpec};
@@ -349,75 +349,31 @@ pub(crate) async fn open_gemini_stream(
     open_model_stream_with_opener(opener, budget, cancel, idle_timeout, move || decoder.build()).await
 }
 
-/// Sends the request, with one account of the pool after the other where there is a pool.
+/// Sends the request, with one account after the other where there are several.
 async fn post_gemini_sse(
     transport: &Arc<dyn HttpTransport>,
-    base_spec: HttpRequestSpec,
+    mut spec: HttpRequestSpec,
     budget: &Mutex<RetryBudget>,
     accounts: Option<&Arc<AgyAccountSession>>,
     cancel: CancellationToken,
 ) -> Result<(HttpSseResponse, HttpRequestSpec), ProviderError> {
-    let first = match accounts {
-        Some(accounts) => accounts.select_account()?.map(|account| (accounts, account)),
-        None => None,
+    let Some(mut rotation) = AgyRotation::start(accounts)? else {
+        let resp = post_within_budget(transport, &spec, budget, &cancel, classify_gemini_refusal).await?;
+        return Ok((resp, spec));
     };
-    let Some((accounts, mut account)) = first else {
-        let resp = post_within_budget(transport, &base_spec, budget, &cancel, classify_gemini_refusal).await?;
-        return Ok((resp, base_spec));
-    };
-
-    let mut attempted = std::collections::HashSet::new();
     loop {
-        if cancel.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        attempted.insert(account.key.clone());
-        let mut spec = base_spec.clone();
-        spec.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
-        spec.headers.push(("x-harness-agy-account".to_owned(), account.slot.clone()));
-
+        rotation.set_account_header(&mut spec.headers);
         budget.lock().unwrap().reset();
-        match post_within_budget(transport, &spec, budget, &cancel, classify_account_refusal).await {
+        let err = match post_within_budget(transport, &spec, budget, &cancel, classify_account_refusal).await {
             Ok(resp) => {
-                accounts.record_success(&account.key);
+                rotation.served();
                 return Ok((resp, spec));
             }
-            Err(ProviderError::RateLimited { message, retry_after_ms }) if message.contains("[BUSY]") => {
-                // Local gateway BUSY is not an upstream account quota error; never poison account cooldowns.
-                return Err(ProviderError::RateLimited { message, retry_after_ms });
-            }
-            Err(ProviderError::RateLimited { message, retry_after_ms }) => {
-                let now = chrono::Utc::now().timestamp_millis();
-                let reset_at_ms = crate::quota_reset::quota_reset_from_message(&message, now)
-                    .or_else(|| retry_after_ms.map(|ms| now.saturating_add(ms.min(i64::MAX as u64) as i64)));
-                match accounts.handle_rate_limit(&account.key, reset_at_ms, &message) {
-                    AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
-                        account = next;
-                        continue;
-                    }
-                    AgyRotateOutcome::Rotated(_) => {
-                        return Err(ProviderError::RateLimited { message, retry_after_ms });
-                    }
-                    AgyRotateOutcome::NoAlternate(err) => {
-                        return Err(err);
-                    }
-                }
-            }
-            Err(ProviderError::AuthRequired { message }) => {
-                match accounts.handle_auth_failure(&account.key, &message) {
-                    AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
-                        account = next;
-                        continue;
-                    }
-                    AgyRotateOutcome::Rotated(_) => {
-                        return Err(ProviderError::AuthRequired { message });
-                    }
-                    AgyRotateOutcome::NoAlternate(err) => {
-                        return Err(err);
-                    }
-                }
-            }
-            Err(other) => return Err(other),
+            Err(err) => err,
+        };
+        match rotation.refused(err) {
+            AfterRefusal::NextAccount => {}
+            AfterRefusal::GiveUp(err) | AfterRefusal::SameAccount(err) => return Err(err),
         }
     }
 }

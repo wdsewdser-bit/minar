@@ -1,6 +1,10 @@
 //! Which refusals switch the AGY account, and how often a request is sent again.
 
 use super::*;
+use crate::agy_accounts::tests::session_with_accounts;
+use crate::fake_transport::{answer, refusal, Answer, FakeTransport};
+use crate::keeper_http::{with_native_stream_context, HttpStreamHub, NativeStreamContext, NativeStreamTracker};
+use crate::temp_dir::TempDir;
 
 #[test]
 fn http_error_mapping_preserves_status_and_google_reason_codes() {
@@ -60,218 +64,125 @@ fn http_error_mapping_preserves_status_and_google_reason_codes() {
     assert!(e_noreq.to_string().contains("AGY_NO_REQUEST"));
 }
 
-#[tokio::test]
-async fn agy_multi_account_rotates_on_429_and_401_and_passes_slot_header() {
-    use std::collections::VecDeque;
-    use std::pin::Pin;
-    use std::sync::Mutex;
-    use std::task::{Context, Poll};
+const OK: &str = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n";
 
-    struct BytesOnce(Option<Bytes>);
-    impl futures_core::Stream for BytesOnce {
-        type Item = Result<Bytes, ProviderError>;
-        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Poll::Ready(self.0.take().map(Ok))
-        }
-    }
-
-    struct ScriptedTransport {
-        seen_slots: Arc<Mutex<Vec<Option<String>>>>,
-        responses: Mutex<VecDeque<Result<HttpSseResponse, HttpTransportError>>>,
-    }
-
-    impl HttpTransport for ScriptedTransport {
-        fn post_sse(
-            &self,
-            request: HttpRequestSpec,
-            _cancel: CancellationToken,
-        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
-            let slot = request
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("x-harness-agy-account"))
-                .map(|(_, v)| v.clone());
-            self.seen_slots.lock().unwrap().push(slot);
-            let next = self.responses.lock().unwrap().pop_front().unwrap();
-            Box::pin(async move { next })
-        }
-    }
-
-    let root = std::env::temp_dir().join(format!(
-        "harness-agy-rot-test-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    let accounts = Arc::new(AgyAccountSession::with_root(root.clone(), None));
-    for (i, email) in ["a@team.test", "b@team.test", "c@team.test"].iter().enumerate() {
-        let stg = root.join(format!("_staging-seed-{i}"));
-        let cli = stg.join("antigravity-cli");
-        std::fs::create_dir_all(&cli).unwrap();
-        std::fs::write(stg.join("antigravity-unified-session"), "").unwrap();
-        std::fs::write(
-            cli.join("antigravity-oauth-token-unified"),
-            serde_json::to_string(&json!({
-                "token": { "access_token": format!("tok-{i}"), "refresh_token": format!("rt-{i}") },
-                "id_token_email": email
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        accounts.commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000).unwrap();
-    }
-    let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
-    let key_b = crate::agy_accounts::account_key_for_email("b@team.test");
-    let key_c = crate::agy_accounts::account_key_for_email("c@team.test");
-    accounts.switch_account(&key_a).unwrap();
-
-    let status_before = accounts.status();
-    let slot_of = |key: &str| -> String {
-        status_before["accounts"].as_array().unwrap().iter().find(|a| a["key"] == key).unwrap()["slot"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let slot_a = slot_of(&key_a);
-    let slot_b = slot_of(&key_b);
-    let slot_c = slot_of(&key_c);
-
-    let sse_ok: &'static [u8] = br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok-from-c"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}}
-
-"#;
-    let ok_stream: crate::ByteChunkStream = Box::pin(BytesOnce(Some(Bytes::from_static(sse_ok))));
-    let seen_slots = Arc::new(Mutex::new(Vec::new()));
-    let transport = Arc::new(ScriptedTransport {
-            seen_slots: Arc::clone(&seen_slots),
-            responses: Mutex::new(VecDeque::from([
-                Err(HttpTransportError::Status(HttpStatusFailure {
-                    status: 429,
-                    body: r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You've reached your quota limit. Resets in 1h30m."}}"#.to_owned(),
-                    retry_after_ms: None,
-                })),
-                Err(HttpTransportError::Status(HttpStatusFailure {
-                    status: 401,
-                    body: r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"AGY account authentication required"}}"#.to_owned(),
-                    retry_after_ms: None,
-                })),
-                Ok(HttpSseResponse {
-                    status: 200,
-                    stream: ok_stream,
-                }),
-            ])),
-        });
-
-    let provider = GeminiNativeProvider::with_transport(GeminiNativeConfig::agy_gateway(), transport)
-        .with_agy_accounts(Arc::clone(&accounts));
-
-    let req = sample_prepared(
-        "gemini-4-neon",
-        ThinkingLevel::High,
-        vec![sample_message("u1", 1, Role::User, vec![Block::Text { text: "hi".into() }], vec![])],
-        json!([]),
-    );
-    let wire = provider.prepare(req).unwrap();
-    let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
-    let mut text = String::new();
-    while let Some(ev) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        if let Ok(ModelEvent::TextDelta { text: delta }) = ev {
-            text.push_str(&delta);
-        }
-    }
-    assert_eq!(text, "ok-from-c");
-    assert_eq!(*seen_slots.lock().unwrap(), vec![Some(slot_a), Some(slot_b), Some(slot_c)]);
-    let status_after = accounts.status();
-    assert_eq!(status_after["active"], key_c);
-    let accs = status_after["accounts"].as_array().unwrap();
-    assert!(accs.iter().find(|a| a["key"] == key_a).unwrap()["cooldown_until"].as_i64().is_some());
-    assert_eq!(accs.iter().find(|a| a["key"] == key_b).unwrap()["needs_login"], true);
-    let _ = std::fs::remove_dir_all(&root);
+fn out_of_quota() -> Answer {
+    refusal(
+        429,
+        r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You've reached your quota limit. Resets in 1h30m."}}"#,
+    )
 }
 
-#[tokio::test]
-async fn agy_gateway_busy_does_not_cool_down_or_rotate_accounts() {
-    use std::sync::Mutex;
+fn signed_out() -> Answer {
+    refusal(401, r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"AGY account authentication required"}}"#)
+}
 
-    struct AlwaysBusyTransport {
-        seen_slots: Arc<Mutex<Vec<Option<String>>>>,
+fn gateway_busy() -> Answer {
+    refusal(
+        429,
+        r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Gateway is busy","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BUSY","domain":"harness.agy-gateway"}]}}"#,
+    )
+}
+
+struct Sent {
+    text: Result<String, ProviderError>,
+    /// The first letters of the accounts that sent the request, in their order.
+    senders: String,
+    /// The first letter of the account that is active afterwards.
+    active: String,
+    /// The accounts afterwards: [a, b, c].
+    accounts: Vec<Value>,
+}
+
+/// One request while a, b and c are logged in and a is active.
+async fn send(through_keeper: bool, max_retries: u32, answers: Vec<Answer>) -> Sent {
+    let root = TempDir::new();
+    let accounts = Arc::new(session_with_accounts(&root, &["a@team.test", "b@team.test", "c@team.test"]));
+    let transport = FakeTransport::new(answers);
+    let retry_policy = RetryPolicy { max_retries, ..RetryPolicy::default() };
+    let provider = GeminiNativeProvider::with_transport(
+        GeminiNativeConfig { retry_policy, ..GeminiNativeConfig::agy_gateway() },
+        transport.clone(),
+    )
+    .with_agy_accounts(Arc::clone(&accounts));
+    let hello = sample_message("u1", 1, Role::User, vec![Block::Text { text: "hi".into() }], vec![]);
+    let request = sample_prepared("gemini-4-neon", ThinkingLevel::High, vec![hello], json!([]));
+    let answer = async {
+        let mut stream = provider.start(provider.prepare(request)?, CancellationToken::new()).await?;
+        let mut text = String::new();
+        while let Some(event) = next_event(&mut stream).await {
+            if let ModelEvent::TextDelta { text: delta } = event? {
+                text.push_str(&delta);
+            }
+        }
+        Ok(text)
+    };
+    let text = if through_keeper {
+        let context = NativeStreamContext {
+            session_id: "sess-1".into(),
+            run_id: "run-1".into(),
+            client: Arc::new(HttpStreamHub::with_transport(transport.clone())),
+            tracker: Arc::new(NativeStreamTracker::new()),
+            agy_gen_id: None,
+        };
+        with_native_stream_context(context, answer).await
+    } else {
+        answer.await
+    };
+
+    let status = accounts.status();
+    let mut accounts = status["accounts"].as_array().unwrap().clone();
+    accounts.sort_by_key(|account| account["email"].to_string());
+    let letter = |property: &str, value: &str| {
+        let account = accounts.iter().find(|account| account[property] == value).unwrap();
+        account["email"].as_str().unwrap()[..1].to_owned()
+    };
+    let requests = transport.requests();
+    let senders = requests.iter().map(|request| {
+        let (_, slot) = request.headers.iter().find(|(name, _)| name == "x-harness-agy-account").unwrap();
+        letter("slot", slot)
+    });
+    let senders = senders.collect();
+    Sent { text, senders, active: letter("key", status["active"].as_str().unwrap()), accounts }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_account_hands_the_request_to_the_next_one() {
+    for through_keeper in [false, true] {
+        let sent = send(through_keeper, 5, vec![out_of_quota(), signed_out(), answer([OK])]).await;
+        assert_eq!(sent.text.unwrap(), "done");
+        assert_eq!((sent.senders.as_str(), sent.active.as_str()), ("abc", "c"));
+        assert!(sent.accounts[0]["cooldown_until"].as_i64().is_some());
+        assert_eq!(sent.accounts[1]["needs_login"], true);
+        assert!(sent.accounts[2]["cooldown_until"].is_null());
     }
-    impl HttpTransport for AlwaysBusyTransport {
-        fn post_sse(
-            &self,
-            req: HttpRequestSpec,
-            _cancel: CancellationToken,
-        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
-            let slot = req
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("x-harness-agy-account"))
-                .map(|(_, v)| v.clone());
-            self.seen_slots.lock().unwrap().push(slot);
-            Box::pin(async {
-                Err(HttpTransportError::Status(HttpStatusFailure {
-                        status: 429,
-                        body: r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Gateway is busy","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BUSY","domain":"harness.agy-gateway"}]}}"#.to_owned(),
-                        retry_after_ms: None,
-                    }))
-            })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_ends_when_every_account_was_refused() {
+    for through_keeper in [false, true] {
+        let sent = send(through_keeper, 5, vec![out_of_quota(), out_of_quota(), out_of_quota()]).await;
+        let err = sent.text.unwrap_err();
+        assert!(matches!(err, ProviderError::RateLimited { retry_after_ms: Some(_), .. }), "{err}");
+        assert_eq!(sent.senders, "abc");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_gateway_says_nothing_about_the_account() {
+    for through_keeper in [false, true] {
+        let sent = send(through_keeper, 1, vec![gateway_busy(), answer([OK])]).await;
+        assert_eq!(sent.text.unwrap(), "done");
+        assert_eq!((sent.senders.as_str(), sent.active.as_str()), ("aa", "a"));
+
+        let sent = send(through_keeper, 0, vec![gateway_busy()]).await;
+        let err = sent.text.unwrap_err();
+        assert!(matches!(&err, ProviderError::RateLimited { message, .. } if message.contains("[BUSY]")), "{err}");
+        assert_eq!((sent.senders.as_str(), sent.active.as_str()), ("a", "a"));
+        for account in &sent.accounts {
+            assert!(account["cooldown_until"].is_null(), "{account}");
         }
     }
-
-    let root = std::env::temp_dir().join(format!(
-        "harness-agy-busy-test-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    let accounts = Arc::new(AgyAccountSession::with_root(root.clone(), None));
-    for (i, email) in ["a@team.test", "b@team.test"].iter().enumerate() {
-        let stg = root.join(format!("_staging-seed-{i}"));
-        let cli = stg.join("antigravity-cli");
-        std::fs::create_dir_all(&cli).unwrap();
-        std::fs::write(stg.join("antigravity-unified-session"), "").unwrap();
-        std::fs::write(
-            cli.join("antigravity-oauth-token-unified"),
-            serde_json::to_string(&json!({
-                "token": { "access_token": format!("tok-{i}"), "refresh_token": format!("rt-{i}") },
-                "id_token_email": email
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        accounts.commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000).unwrap();
-    }
-    let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
-    accounts.switch_account(&key_a).unwrap();
-
-    let seen_slots = Arc::new(Mutex::new(Vec::new()));
-    let transport: Arc<dyn HttpTransport> = Arc::new(AlwaysBusyTransport { seen_slots: Arc::clone(&seen_slots) });
-    let spec = HttpRequestSpec {
-        url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
-        headers: Vec::new(),
-        body: RequestBody::new(&json!({})),
-    };
-    let policy = RetryPolicy { max_retries: 0, ..RetryPolicy::default() };
-
-    let Err(err) = post_gemini_sse(
-        &transport,
-        spec,
-        &Mutex::new(RetryBudget::new(policy, MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL)),
-        Some(&accounts),
-        CancellationToken::new(),
-    )
-    .await
-    else {
-        panic!("expected BUSY RateLimited error");
-    };
-    assert!(matches!(err, ProviderError::RateLimited { ref message, .. } if message.contains("[BUSY]")));
-    assert_eq!(seen_slots.lock().unwrap().len(), 1);
-
-    let status_after = accounts.status();
-    assert_eq!(status_after["active"], key_a);
-    for acc in status_after["accounts"].as_array().unwrap() {
-        assert!(acc["cooldown_until"].is_null(), "BUSY must not cool down account: {acc}");
-    }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test(start_paused = true)]

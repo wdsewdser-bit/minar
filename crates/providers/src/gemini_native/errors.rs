@@ -3,6 +3,7 @@
 use harness_types::ProviderError;
 use serde_json::Value;
 
+use crate::agy_accounts::account_is_out_of_quota;
 use crate::stream::{HttpStatusFailure, HttpTransportError};
 
 /// 解析 Google / AGY-Gateway JSON 错误对象，保留 HTTP 状态码、Google status、details[].reason 与 message。
@@ -143,10 +144,9 @@ pub(super) fn classify_gemini_refusal(refusal: HttpTransportError) -> (ProviderE
     }
 }
 
-/// An account without quota is not asked again, the next one takes over. The gateway being busy says nothing about the
-/// account.
+/// An account without quota is not asked again, the next one takes over.
 pub(super) fn classify_account_refusal(refusal: HttpTransportError) -> (ProviderError, bool, Option<u64>) {
     let (err, retryable, retry_after_ms) = classify_gemini_refusal(refusal);
-    let no_quota = matches!(&err, ProviderError::RateLimited { message, .. } if !message.contains("[BUSY]"));
-    (err, retryable && !no_quota, retry_after_ms)
+    let retryable = retryable && !account_is_out_of_quota(&err);
+    (err, retryable, retry_after_ms)
 }
