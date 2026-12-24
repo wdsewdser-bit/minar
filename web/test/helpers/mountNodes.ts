@@ -57,6 +57,8 @@ export async function mountServer() {
   return { vite, load, nodes: await load("virtual:nodes") };
 }
 
+const mounted = new Set<() => void>();
+
 /** A visible page for the length of a test: a document and a window that take listeners. */
 export function stubPage(t: Pick<TestContext, "after">, windowFields: object = {}) {
   const page = {
@@ -65,6 +67,8 @@ export function stubPage(t: Pick<TestContext, "after">, windowFields: object = {
   };
   Object.assign(globalThis, page);
   t.after(() => {
+    // Hooks run in the order they were added: take down what still listens to the page before the page goes.
+    for (const dispose of mounted) dispose();
     for (const name of Object.keys(page)) Reflect.deleteProperty(globalThis, name);
   });
   return page;
@@ -73,7 +77,12 @@ export function stubPage(t: Pick<TestContext, "after">, windowFields: object = {
 /** Mounts a component with the renderer loaded from "virtual:nodes" by the same server. */
 export function mountWith(nodes: any, component: unknown, props: object) {
   const root: MountedNode = { tag: "root", props: {}, children: [], parent: null };
-  const dispose: () => void = nodes.render(() => nodes.createComponent(component, props), root);
+  const unmount: () => void = nodes.render(() => nodes.createComponent(component, props), root);
+  const dispose = () => {
+    mounted.delete(dispose);
+    unmount();
+  };
+  mounted.add(dispose);
   return { root, dispose };
 }
 
