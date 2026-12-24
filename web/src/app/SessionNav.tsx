@@ -22,6 +22,7 @@ export function SessionNav() {
     setSessionFilter,
     showInspectorTab,
     state,
+    systemHealth,
     usage,
     view,
   } = useApp();
@@ -46,7 +47,7 @@ export function SessionNav() {
         onDelete={sessionDeletion.open}
       />
       <GlobalActions
-        health={usage.systemHealth()}
+        health={systemHealth()}
         onOpenHealth={() => showInspectorTab("context")}
         quota={<QuotaIndicator {...quotaProps()} />}
         settingsActive={view() === "settings"}

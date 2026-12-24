@@ -24,6 +24,8 @@ import { sessionUpdater } from "../features/sessions/sessionUpdate.ts";
 import { createDecisionWarmer } from "../features/settings/cards/decision.ts";
 import { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { type InputWithdrawal, withdrawInput } from "../features/timeline/withdrawInput.ts";
+import { createPromptCache } from "../features/usage/createPromptCache.ts";
+import { createSystemHealth } from "../features/usage/createSystemHealth.ts";
 import { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { hasActiveModal } from "../lib/modalStack.ts";
 import { inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
@@ -79,7 +81,8 @@ export function createApp() {
   const safeRpc = createSafeRpc(dispatch);
   const purgeSessionCaches = (sid: string) => {
     subagents.purgeSubagentCaches(sid);
-    usage.purgeUsageCaches(sid);
+    usage.forgetSession(sid);
+    promptCache.forgetSession(sid);
     choice.purgeChoiceCache(sid);
     composer.purgeSessionSendState(sid);
   };
@@ -125,7 +128,14 @@ export function createApp() {
         auth.setAuthSession(null);
         dispatch({ type: "notice.push", message: "设备已被撤销或已过期，请重新配对" });
       },
-      later: () => ({ client, composer, subagents, usage, refreshProviders: bootstrap.refreshProviders }),
+      later: () => ({
+        client,
+        composer,
+        subagents,
+        readUsageSoon: usage.readSoon,
+        noteStreamActivity: promptCache.noteStreamActivity,
+        refreshProviders: bootstrap.refreshProviders,
+      }),
     }),
     openDrafts: (logEpoch, deviceId) => draftOwner.open(logEpoch, deviceId),
     later: () => ({ bootstrap, usage, keepHome: composer.keepHome }),
@@ -176,7 +186,7 @@ export function createApp() {
     providerReady: bootstrap.providerReady,
     providerUnavailable: bootstrap.providerUnavailable,
     updateSession,
-    setUsageRefreshPending: (pending) => usage.setUsageRefreshPending(pending),
+    readUsageSoon: () => usage.readSoon(),
   });
   const { currentTarget } = choice;
   const newSession = createNewSession({ ...page, defaultBaselineTier: choice.defaultBaselineTier, firstSession });
@@ -184,7 +194,9 @@ export function createApp() {
   const sessionDeletion = createSessionDeletion({ ...page, purgeSessionCaches });
   const sessionActions = createSessionActions({ ...page, updateSession });
   const permissionReplies = createPermissionReplies(page);
-  const usage = createUsagePolling({ ...page, currentTarget });
+  const usage = createUsagePolling(page);
+  const promptCache = createPromptCache({ ...page, currentTarget, usage });
+  const systemHealth = createSystemHealth(page);
 
   const composer = createComposerSubmit({
     ...page,
@@ -285,7 +297,7 @@ export function createApp() {
     openSettings,
     currentProvider: usage.currentProvider,
   });
-  const quota = createQuotaView({ ...page, currentTarget, usage });
+  const quota = createQuotaView({ ...page, currentTarget, usage, cacheState: promptCache.cacheState });
 
   const inspectorData = createInspectorData({
     ...page,
@@ -324,6 +336,7 @@ export function createApp() {
     blockedSendMessage: composer.blockedSendMessage,
     bootstrap,
     build,
+    cacheState: promptCache.cacheState,
     cancelQueuedInput,
     composer,
     composerDrafts,
@@ -352,6 +365,7 @@ export function createApp() {
     showLogin,
     state,
     subagents,
+    systemHealth,
     tower,
     towerBusy,
     usage,

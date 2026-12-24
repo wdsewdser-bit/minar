@@ -30,8 +30,14 @@ function start(t: TestContext) {
       new Promise((resolve, reject) => {
         asked.push({
           params,
-          answer: (reply) => (resolve(reply), flush()),
-          fail: () => (reject(new Error("no answer")), flush()),
+          answer: (reply) => {
+            resolve(reply);
+            return flush();
+          },
+          fail: () => {
+            reject(new Error("no answer"));
+            return flush();
+          },
         });
       }),
   };
@@ -46,11 +52,8 @@ function start(t: TestContext) {
       state,
       dispatch,
       ready: () => true,
-      can: () => false,
       running,
       activeSession: () => state().sessions[state().activeSessionId ?? ""] ?? null,
-      activeEvents: () => [],
-      currentTarget: () => ({ provider_id: "", model_id: "", default_thinking: "off" }),
     });
     return {
       usage,
@@ -107,7 +110,7 @@ test("one reading at a time, and none while the connection is down", async (t) =
 test("a change while the usage is being read asks for another reading", async (t) => {
   const { usage, asked, wait } = start(t);
   await wait(1);
-  usage.setUsageRefreshPending(true);
+  usage.readSoon();
   await asked[0].answer({});
   await wait(1);
   assert.equal(asked.length, 2, "the first answer may be older than the change");
@@ -210,6 +213,6 @@ test("the quota readings of the turns stay with their session until it is forgot
     "s-one": { r1: { before: 1 }, r3: { before: 3 } },
     "s-two": { r2: { before: 2 } },
   });
-  usage.purgeUsageCaches("s-one");
+  usage.forgetSession("s-one");
   assert.deepEqual(Object.keys(usage.turnQuotaBySession()), ["s-two"]);
 });

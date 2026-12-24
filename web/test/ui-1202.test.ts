@@ -8,7 +8,6 @@ import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
 import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
 import { callInBackground, callRunEnded, turnFlow } from "../src/features/timeline/turnFlow.ts";
 import { cacheKeepaliveText } from "../src/features/usage/cacheKeepalive.ts";
-import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/features/usage/promptCache.ts";
 import { formatElapsed } from "../src/lib/format/time.ts";
 import { reduceState } from "../src/state/reducer.ts";
 import { createInitialState } from "../src/state/selectors.ts";
@@ -101,15 +100,6 @@ test("keepalive panel explains running turns and missing baselines", () => {
   const idle = cacheKeepaliveText({ reason: "awaiting_baseline", count: 0 });
   assert.doesNotMatch(idle, /已停止/);
   assert.match(idle, /服务重启后/);
-  n = 0;
-  const events = [
-    ev("context.usage", {}, "r1", 1000),
-    ev("usage.recorded", {}, "r1", 5000),
-    ev("usage.recorded", {}, "r0", 9000),
-  ];
-  assert.equal(lastRealRequestAtMs(events, "r1"), 5000);
-  assert.equal(runCacheRemainingMs(5000, 300, 65000), 240000);
-  assert.equal(runCacheRemainingMs(null, 300, 1), null);
 });
 
 test("running turn keeps the newest reasoning outside the tool group", () => {
