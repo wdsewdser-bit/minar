@@ -12,323 +12,157 @@ use harness_runtime::{
     RevertRequest, RevertTarget, SessionActorConfig, SessionActorHandle, TurnRequest,
 };
 use harness_store::{CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest};
-use harness_types::events::{FileChangePhase, PersistentEvent, RunStatus};
+use harness_types::events::{FileChangePhase, PersistentEvent};
 use harness_types::features::ContextLimits;
 use harness_types::message::Block;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
-    ChangeId, EventId, HarnessFeatures, ModelEvent, RejectionCode, RequestCapabilities, SessionId, Tier, WorkspaceId,
+    ChangeId, CheckpointId, EventId, HarnessFeatures, Message, RejectionCode, RequestCapabilities, SessionId, Tier,
+    WorkspaceId,
 };
 use serde_json::json;
 use tempfile::TempDir;
 
 use crate::revert_recovery::recorded_file_phases;
 use crate::support::config::{one_provider_router, shared_opus_router, test_context_config};
-use crate::support::files::record_disk_and_store_write;
+use crate::support::files::{record_disk_and_store_write, with_workspace_actor, WorkspaceActor};
 use crate::support::open_store_with_session;
-use crate::support::scripted::{RecordingBackend, ScriptedStep, ScriptedToolRunner};
+use crate::support::scripted::{RecordingBackend, ScriptedToolRunner};
 
-// cpA -> cpB -> both(cpA) -> both(cpB) 必须在副作用前拒绝 / Reject an undone forward file branch before any side effects.
-#[tokio::test]
-async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().join("workspace");
-    fs::create_dir_all(&root).unwrap();
-    let sid = SessionId::new("r1-files");
-    let wid = WorkspaceId::new("r1-files-ws");
-    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
-    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
-    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
-        .with_store(store.clone())
-        .with_workspace(wid.clone(), root.clone())
-        .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
-    fs::write(root.join("state.txt"), b"A").unwrap();
-    handle.submit_turn(TurnRequest::new("state A")).await.unwrap();
-    let cp_a = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
-    record_disk_and_store_write(&store, &wid, &sid, &root, "state.txt", "replace", Some(b"A"), Some(b"B"), 1, true);
-    handle.submit_turn(TurnRequest::new("state B")).await.unwrap();
-    let cp_b = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
-    handle
-        .revert(ActorRevertRequest {
-            target: RevertTarget::Checkpoint(cp_a),
-            mode: RevertMode::Both,
-            context_revert_mode: ContextRevertMode::Truncate,
-            expected_seq: None,
-            operation_id: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(fs::read(root.join("state.txt")).unwrap(), b"A");
-    let before = handle.context_snapshot().await.unwrap();
-    let seq = reconstruct_session_context_from_events(&store, &sid).unwrap().last_seq;
-    for mode in [RevertMode::Both, RevertMode::FilesOnly] {
-        let error = handle
-            .revert(ActorRevertRequest {
-                target: RevertTarget::Checkpoint(cp_b.clone()),
-                mode,
-                context_revert_mode: ContextRevertMode::Truncate,
-                expected_seq: None,
-                operation_id: None,
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("UNREACHABLE_FILE_CHECKPOINT"), "{error}");
-        assert_eq!(fs::read(root.join("state.txt")).unwrap(), b"A");
-        assert_eq!(
-            serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),
-            serde_json::to_value(&before).unwrap()
-        );
-        assert_eq!(reconstruct_session_context_from_events(&store, &sid).unwrap().last_seq, seq);
+const PATHS: [&str; 4] = ["src/alpha.txt", "src/remove_me.txt", "src/created_later.txt", "src/large.bin"];
+
+/// What is at PATHS after the first and after the second turn.
+fn contents(turn: usize) -> [Option<Vec<u8>>; 4] {
+    let text = |text: &str| Some(text.as_bytes().to_vec());
+    // Above 32 KiB the store keeps the content in a blob file and not in a row.
+    let large = |byte: u8| Some(vec![byte; 40 * 1024]);
+    match turn {
+        1 => [text("alpha-v1\n"), text("keep-me\n"), None, large(b'A')],
+        _ => [text("alpha-v3\n"), None, text("new-file-content\n"), large(b'B')],
     }
-    handle.shutdown().await.unwrap();
-    store.shutdown().unwrap();
+}
+
+fn contents_on_disk(fx: &WorkspaceActor) -> [Option<Vec<u8>>; 4] {
+    PATHS.map(|path| fx.file(path))
+}
+
+/// Runs two turns and returns the checkpoint between them. The second one edits a file twice, deletes
+/// one, creates one and rewrites a large one.
+async fn two_turns(fx: &WorkspaceActor) -> CheckpointId {
+    let (first, second) = (contents(1), contents(2));
+    for (path, content) in PATHS.iter().zip(&first) {
+        if let Some(content) = content {
+            fx.put_file(path, content);
+        }
+    }
+    let checkpoint = fx.turn("Establish checkpoint 1").await;
+    let between = Some(b"alpha-v2\n".as_slice());
+    fx.change_file(PATHS[0], first[0].as_deref(), between);
+    fx.change_file(PATHS[0], between, second[0].as_deref());
+    for index in 1..PATHS.len() {
+        fx.change_file(PATHS[index], first[index].as_deref(), second[index].as_deref());
+    }
+    assert_ne!(fx.turn("Turn 2 modifies files").await, checkpoint);
+    assert_eq!(contents_on_disk(fx), contents(2));
+    checkpoint
+}
+
+fn fold(summary: &str) -> ContextRevertMode {
+    ContextRevertMode::FoldToSquash { summary: Some(summary.to_owned()) }
+}
+
+fn has_text(messages: &[Message], needle: &str) -> bool {
+    let matches = |block: &Block| matches!(block, Block::Text { text } if text.contains(needle));
+    messages.iter().any(|message| message.blocks.iter().any(matches))
 }
 
 #[test]
-fn three_way_revert_context_only_files_only_and_both_preserve_invariants() {
-    let tmp = TempDir::new().unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    rt.block_on(assert_three_way_revert(&tmp));
-    // Even on assertion failure, Tokio drops its actor before TempDir is dropped.
-    drop(rt);
-    tmp.close().expect("actor and store released the rewind fixture");
+fn a_context_revert_folds_the_abandoned_turn_and_leaves_the_files() {
+    with_workspace_actor(|fx| async move {
+        let checkpoint = two_turns(&fx).await;
+        let reverted =
+            fx.revert(&checkpoint, RevertMode::ContextOnly, fold("Squashed abandoned turn 2")).await.unwrap();
+        assert!(reverted.rejection.is_none());
+        assert!(reverted.file_report.is_none());
+        assert!(!reverted.truncated_message_ids.is_empty());
+        assert!(reverted.squash_message.is_some());
+        assert_eq!(contents_on_disk(&fx), contents(2));
+
+        // The next request holds the summary and not the turn itself.
+        fx.turn("Continue cleanly from cp1").await;
+        let requests = fx.backend.requests();
+        let messages = &requests.last().unwrap().messages;
+        assert!(!has_text(messages, "Turn 2 modifies files"));
+        assert!(messages.iter().flat_map(|message| &message.blocks).any(
+            |block| matches!(block, Block::SystemSquash { summary, .. } if summary.contains("Squashed abandoned turn 2"))
+        ));
+        fx.handle.shutdown().await.unwrap();
+    });
 }
 
-async fn assert_three_way_revert(tmp: &TempDir) {
-    let ws_root = tmp.path().join("workspace");
-    fs::create_dir_all(&ws_root).unwrap();
-    let session_id = SessionId("sess-three-way".to_string());
-    let workspace_id = WorkspaceId("ws-three-way".to_string());
-    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+/// The turn that wrote the files is not part of the dialogue any more: the files still go back.
+#[test]
+fn a_file_revert_restores_every_file_and_keeps_the_dialogue() {
+    with_workspace_actor(|fx| async move {
+        let checkpoint = two_turns(&fx).await;
+        fx.revert(&checkpoint, RevertMode::ContextOnly, fold("Squashed abandoned turn 2")).await.unwrap();
+        fx.turn("Continue cleanly from cp1").await;
 
-    // 初始磁盘基线：alpha.txt = v1，remove_me.txt = keep
-    let alpha_path = ws_root.join("src/alpha.txt");
-    let remove_path = ws_root.join("src/remove_me.txt");
-    let created_path = ws_root.join("src/created_later.txt");
-    fs::create_dir_all(alpha_path.parent().unwrap()).unwrap();
-    fs::write(&alpha_path, b"alpha-v1\n").unwrap();
-    fs::write(&remove_path, b"keep-me\n").unwrap();
-
-    // 大文件 (> 32KiB) 验证非内联外部 blobs 落盘与回退！
-    let large_v1 = vec![b'A'; 40 * 1024];
-    let large_v2 = vec![b'B'; 40 * 1024];
-    let large_path = ws_root.join("src/large.bin");
-    fs::write(&large_path, &large_v1).unwrap();
-
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![
-            ScriptedStep {
-                events: vec![
-                    ModelEvent::TextDelta { text: "Turn 1 baseline understood.".to_string() },
-                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
-                ],
-            },
-            ScriptedStep {
-                events: vec![
-                    ModelEvent::TextDelta { text: "Turn 2 applied workspace modifications.".to_string() },
-                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
-                ],
-            },
-            ScriptedStep {
-                events: vec![
-                    ModelEvent::TextDelta { text: "Turn 3 after ContextOnly revert.".to_string() },
-                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
-                ],
-            },
-        ],
-    ));
-    let tools = Arc::new(ScriptedToolRunner::new(vec![]));
-    let features = HarnessFeatures::default();
-
-    let cfg = SessionActorConfig::new(session_id.clone(), features.clone(), one_provider_router(&session_id))
-        .with_store(Arc::clone(&store))
-        .with_workspace(workspace_id.clone(), ws_root.clone())
-        .with_context_config(test_context_config(200_000, ContextLimits::default()));
-
-    let handle = SessionActorHandle::spawn(cfg, Arc::clone(&backend), tools).unwrap();
-
-    // Turn 1 -> 产生 checkpoint 1
-    let t1 = handle.submit_turn(TurnRequest::new("Establish checkpoint 1")).await.unwrap();
-    assert_eq!(t1.status, RunStatus::Succeeded);
-    let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.expect("cp1 should exist");
-
-    // Turn 2 期间记录多步 file_change：多次 edit alpha (v1 -> v2 -> v3)、删除 remove_me、创建 created_later、改写 40KB large.bin
-    record_disk_and_store_write(
-        &store,
-        &workspace_id,
-        &session_id,
-        &ws_root,
-        "src/alpha.txt",
-        "replace",
-        Some(b"alpha-v1\n"),
-        Some(b"alpha-v2\n"),
-        1,
-        true,
-    );
-    record_disk_and_store_write(
-        &store,
-        &workspace_id,
-        &session_id,
-        &ws_root,
-        "src/alpha.txt",
-        "replace",
-        Some(b"alpha-v2\n"),
-        Some(b"alpha-v3\n"),
-        2,
-        true,
-    );
-    record_disk_and_store_write(
-        &store,
-        &workspace_id,
-        &session_id,
-        &ws_root,
-        "src/remove_me.txt",
-        "delete",
-        Some(b"keep-me\n"),
-        None,
-        3,
-        true,
-    );
-    record_disk_and_store_write(
-        &store,
-        &workspace_id,
-        &session_id,
-        &ws_root,
-        "src/created_later.txt",
-        "create",
-        None,
-        Some(b"new-file-content\n"),
-        4,
-        true,
-    );
-    record_disk_and_store_write(
-        &store,
-        &workspace_id,
-        &session_id,
-        &ws_root,
-        "src/large.bin",
-        "replace",
-        Some(&large_v1),
-        Some(&large_v2),
-        5,
-        true,
-    );
-
-    let t2 = handle.submit_turn(TurnRequest::new("Turn 2 modifies files")).await.unwrap();
-    assert_eq!(t2.status, RunStatus::Succeeded);
-    let snap_t2 = handle.context_snapshot().await.unwrap();
-    let cp2 = snap_t2.active_checkpoint_id.expect("cp2");
-    assert_ne!(cp1, cp2);
-
-    // (a) ContextOnly (FoldToSquash)：截断/折叠 Turn 2 对话，但磁盘文件完全不动！
-    let rev_ctx = handle
-        .revert(ActorRevertRequest {
-            target: RevertTarget::Checkpoint(cp1.clone()),
-            mode: RevertMode::ContextOnly,
-            context_revert_mode: ContextRevertMode::FoldToSquash {
-                summary: Some("Squashed abandoned turn 2 exploration".to_string()),
-            },
-            expected_seq: None,
-            operation_id: None,
-        })
-        .await
-        .unwrap();
-    assert!(rev_ctx.rejection.is_none());
-    assert!(rev_ctx.file_report.is_none());
-    assert!(!rev_ctx.truncated_message_ids.is_empty());
-    assert!(rev_ctx.squash_message.is_some());
-    // 磁盘仍在 Turn 2 状态（未覆盖）
-    assert_eq!(fs::read(&alpha_path).unwrap(), b"alpha-v3\n");
-    assert!(!remove_path.exists());
-    assert!(created_path.exists());
-    assert_eq!(fs::read(&large_path).unwrap(), large_v2);
-
-    // 发 Turn 3：验证模型收到的消息不含 Turn 2 废弃对话，且带 SystemSquash 摘要块
-    let t3 = handle.submit_turn(TurnRequest::new("Continue cleanly from cp1")).await.unwrap();
-    assert_eq!(t3.status, RunStatus::Succeeded);
-    let reqs = backend.requests();
-    let last_req = reqs.last().unwrap();
-    let has_turn2_user = last_req.messages.iter().any(|m| {
-        m.blocks.iter().any(|b| match b {
-            Block::Text { text } => text.contains("Turn 2 modifies files"),
-            _ => false,
-        })
+        let messages = fx.handle.context_snapshot().await.unwrap().window_messages.len();
+        let reverted = fx.revert(&checkpoint, RevertMode::FilesOnly, ContextRevertMode::Truncate).await.unwrap();
+        assert!(reverted.rejection.is_none());
+        let report = reverted.file_report.expect("a file revert reports what it did");
+        assert!(report.all_restored);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(contents_on_disk(&fx), contents(1));
+        assert_eq!(fx.handle.context_snapshot().await.unwrap().window_messages.len(), messages);
+        fx.handle.shutdown().await.unwrap();
     });
-    assert!(!has_turn2_user, "abandoned turn 2 history must not remain");
-    let has_squash = last_req.messages.iter().any(|m| {
-        m.blocks
-            .iter()
-            .any(|b| matches!(b, Block::SystemSquash { summary, .. } if summary.contains("Squashed abandoned turn 2")))
+}
+
+#[test]
+fn a_revert_of_both_works_again_after_a_file_revert() {
+    with_workspace_actor(|fx| async move {
+        let checkpoint = two_turns(&fx).await;
+        fx.revert(&checkpoint, RevertMode::FilesOnly, ContextRevertMode::Truncate).await.unwrap();
+        assert_eq!(contents_on_disk(&fx), contents(1));
+
+        fx.change_file(PATHS[0], Some(b"alpha-v1\n"), Some(b"alpha-v4\n"));
+        fx.turn("Turn 4 before Both revert").await;
+        let reverted = fx.revert(&checkpoint, RevertMode::Both, ContextRevertMode::Truncate).await.unwrap();
+        assert!(reverted.rejection.is_none());
+        assert!(reverted.squash_message.is_none());
+        assert!(reverted.file_report.unwrap().all_restored);
+        assert_eq!(contents_on_disk(&fx), contents(1));
+        assert!(!has_text(&fx.handle.context_snapshot().await.unwrap().window_messages, "Turn 4 before Both revert"));
+        fx.handle.shutdown().await.unwrap();
     });
-    assert!(has_squash, "SystemSquash block should be present after FoldToSquash");
+}
 
-    // (b) FilesOnly：将工作区文件回退到 cp1（多 edit 聚合恢复 v1、重建 remove_me、删除 created_later、恢复 40KB 大文件），保留 Turn 3 对话！
-    let msg_count_before_files_revert = handle.context_snapshot().await.unwrap().window_messages.len();
-    let rev_files = handle
-        .revert(ActorRevertRequest {
-            target: RevertTarget::Checkpoint(cp1.clone()),
-            mode: RevertMode::FilesOnly,
-            context_revert_mode: ContextRevertMode::Truncate,
-            expected_seq: None,
-            operation_id: None,
-        })
-        .await
-        .unwrap();
-    assert!(rev_files.rejection.is_none());
-    let file_rep = rev_files.file_report.expect("FilesOnly must produce FileRestoreReport");
-    assert!(file_rep.all_restored);
-    assert!(file_rep.conflicts.is_empty());
-    assert_eq!(fs::read(&alpha_path).unwrap(), b"alpha-v1\n");
-    assert_eq!(fs::read(&remove_path).unwrap(), b"keep-me\n");
-    assert!(!created_path.exists());
-    assert_eq!(fs::read(&large_path).unwrap(), large_v1);
-    assert_eq!(
-        handle.context_snapshot().await.unwrap().window_messages.len(),
-        msg_count_before_files_revert,
-        "FilesOnly must preserve conversation history"
-    );
+/// A revert to A takes back the files of B. Going forward to B again would need them, so it has to fail
+/// before it touches anything.
+#[test]
+fn a_checkpoint_whose_files_were_taken_back_is_unreachable() {
+    with_workspace_actor(|fx| async move {
+        fx.put_file("state.txt", b"A");
+        let first = fx.turn("state A").await;
+        fx.change_file("state.txt", Some(b"A"), Some(b"B"));
+        let second = fx.turn("state B").await;
+        fx.revert(&first, RevertMode::Both, ContextRevertMode::Truncate).await.unwrap();
+        assert_eq!(fx.file("state.txt").unwrap(), b"A");
 
-    // (c) Both：再次写入磁盘变更并推进 Turn 4，然后同步回退到 cp1（Truncate 模式）
-    record_disk_and_store_write(
-        &store,
-        &workspace_id,
-        &session_id,
-        &ws_root,
-        "src/alpha.txt",
-        "replace",
-        Some(b"alpha-v1\n"),
-        Some(b"alpha-v4\n"),
-        6,
-        true,
-    );
-    let _t4 = handle.submit_turn(TurnRequest::new("Turn 4 before Both revert")).await.unwrap();
-    let rev_both = handle
-        .revert(ActorRevertRequest {
-            target: RevertTarget::Checkpoint(cp1.clone()),
-            mode: RevertMode::Both,
-            context_revert_mode: ContextRevertMode::Truncate,
-            expected_seq: None,
-            operation_id: None,
-        })
-        .await
-        .unwrap();
-    assert!(rev_both.rejection.is_none());
-    assert!(rev_both.squash_message.is_none());
-    assert!(rev_both.file_report.unwrap().all_restored);
-    assert_eq!(fs::read(&alpha_path).unwrap(), b"alpha-v1\n");
-
-    let snap_after_both = handle.context_snapshot().await.unwrap();
-    assert!(
-        !snap_after_both.window_messages.iter().any(|m| m.blocks.iter().any(|b| match b {
-            Block::Text { text } => text.contains("Turn 4 before Both revert"),
-            _ => false,
-        })),
-        "Both revert must truncate Turn 4 context too"
-    );
-
-    handle.shutdown().await.unwrap();
+        let before = serde_json::to_value(fx.handle.context_snapshot().await.unwrap()).unwrap();
+        let last_seq = || reconstruct_session_context_from_events(&fx.store, &fx.session).unwrap().last_seq;
+        let seq = last_seq();
+        for mode in [RevertMode::Both, RevertMode::FilesOnly] {
+            let error = fx.revert(&second, mode, ContextRevertMode::Truncate).await.unwrap_err();
+            assert!(error.to_string().contains("UNREACHABLE_FILE_CHECKPOINT"), "{error}");
+            assert_eq!(fx.file("state.txt").unwrap(), b"A");
+            assert_eq!(serde_json::to_value(fx.handle.context_snapshot().await.unwrap()).unwrap(), before);
+            assert_eq!(last_seq(), seq);
+        }
+        fx.handle.shutdown().await.unwrap();
+    });
 }
 
 // “仅上下文”回退把文件留在磁盘上，它的检查点就得把这些改动算作“已保留”，

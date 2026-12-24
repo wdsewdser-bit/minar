@@ -1,10 +1,25 @@
 //! File changes on disk and in the store.
 
+use std::cell::Cell;
 use std::fs;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use harness_runtime::{
+    ActorRevertRequest, ContextRevertMode, RevertOutcome, RevertTarget, RuntimeError, SessionActorConfig,
+    SessionActorHandle, TurnRequest,
+};
 use harness_store::{CompletePreparedFileChangeRequest, RecordFileChangeRequest, Store};
-use harness_types::{ChangeId, EventId, SessionId, WorkspaceId};
+use harness_types::events::RunStatus;
+use harness_types::features::ContextLimits;
+use harness_types::rpc::RevertMode;
+use harness_types::{ChangeId, CheckpointId, EventId, HarnessFeatures, RequestCapabilities, SessionId, WorkspaceId};
+use tempfile::TempDir;
+
+use crate::support::config::{one_provider_router, test_context_config};
+use crate::support::open_store_with_session;
+use crate::support::scripted::{RecordingBackend, ScriptedToolRunner};
 
 pub(crate) fn record_disk_and_store_write(
     store: &Store,
@@ -65,4 +80,96 @@ pub(crate) fn record_disk_and_store_write(
             at_ms: 1_700_000_000_300 + change_seq as i64,
         })
         .expect("complete applied file_change");
+}
+
+/// An actor whose session owns a workspace directory.
+pub(crate) struct WorkspaceActor {
+    pub(crate) store: Arc<Store>,
+    pub(crate) backend: Arc<RecordingBackend>,
+    pub(crate) handle: SessionActorHandle,
+    pub(crate) session: SessionId,
+    workspace: WorkspaceId,
+    root: PathBuf,
+    changes: Cell<u64>,
+}
+
+impl WorkspaceActor {
+    fn new(dir: &Path) -> Self {
+        let root = dir.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let (session, workspace) = (SessionId::new("session"), WorkspaceId::new("workspace"));
+        let store = open_store_with_session(dir, &root, &session, &workspace);
+        let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+        let config =
+            SessionActorConfig::new(session.clone(), HarnessFeatures::default(), one_provider_router(&session))
+                .with_store(Arc::clone(&store))
+                .with_workspace(workspace.clone(), root.clone())
+                .with_context_config(test_context_config(200_000, ContextLimits::default()));
+        let tools = Arc::new(ScriptedToolRunner::new(vec![]));
+        let handle = SessionActorHandle::spawn(config, Arc::clone(&backend), tools).unwrap();
+        Self { store, backend, handle, session, workspace, root, changes: Cell::new(0) }
+    }
+
+    pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
+        fs::read(self.root.join(path)).ok()
+    }
+
+    /// Puts a file on disk that no turn has written.
+    pub(crate) fn put_file(&self, path: &str, content: &[u8]) {
+        let file = self.root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
+
+    /// Changes a file as a tool of the running turn does: on disk and in the store.
+    pub(crate) fn change_file(&self, path: &str, before: Option<&[u8]>, after: Option<&[u8]>) {
+        let operation = match (before, after) {
+            (None, _) => "create",
+            (_, None) => "delete",
+            _ => "replace",
+        };
+        self.changes.set(self.changes.get() + 1);
+        let number = self.changes.get();
+        let (store, root) = (&self.store, &self.root);
+        record_disk_and_store_write(
+            store,
+            &self.workspace,
+            &self.session,
+            root,
+            path,
+            operation,
+            before,
+            after,
+            number,
+            true,
+        );
+    }
+
+    /// Runs a turn and returns the checkpoint it ends with.
+    pub(crate) async fn turn(&self, text: &str) -> CheckpointId {
+        let turn = self.handle.submit_turn(TurnRequest::new(text)).await.unwrap();
+        assert_eq!(turn.status, RunStatus::Succeeded);
+        self.handle.context_snapshot().await.unwrap().active_checkpoint_id.expect("a turn ends with a checkpoint")
+    }
+
+    pub(crate) async fn revert(
+        &self,
+        checkpoint: &CheckpointId,
+        mode: RevertMode,
+        context_revert_mode: ContextRevertMode,
+    ) -> Result<RevertOutcome, RuntimeError> {
+        let target = RevertTarget::Checkpoint(checkpoint.clone());
+        let request = ActorRevertRequest { target, mode, context_revert_mode, expected_seq: None, operation_id: None };
+        self.handle.revert(request).await
+    }
+}
+
+/// Runs `test` with an actor and checks that nothing keeps the store open afterwards.
+pub(crate) fn with_workspace_actor<F: Future<Output = ()>>(test: impl FnOnce(WorkspaceActor) -> F) {
+    let dir = TempDir::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async { test(WorkspaceActor::new(dir.path())).await });
+    // The actor ends with its runtime. Windows only deletes the directory of a closed store.
+    drop(runtime);
+    dir.close().expect("actor and store let go of the directory");
 }
