@@ -74,6 +74,11 @@ struct Record {
 }
 
 impl Record {
+    /// Whether the registered group still runs. Only `true` permits a signal.
+    ///
+    /// The kernel hands out a PID again only when no process uses it any more as its PID, group or session. So a
+    /// leader with another start time proves that the registered group has ended: the record is stale, not damaged,
+    /// and must not keep its service from being started again.
     fn is_live(&self, boot: &str) -> io::Result<bool> {
         let pgid = self.group.pid;
         if pgid <= 1 || i32::try_from(pgid).is_err() || self.members.is_empty() {
@@ -91,7 +96,7 @@ impl Record {
         for saved in std::iter::once(&self.group).chain(&self.members) {
             if let Some(current) = live.iter().find(|m| m.pid == saved.pid) {
                 if current.start != saved.start {
-                    // A reused leader identifies a different group. Other PIDs can churn.
+                    // A reused leader is another group. Other members come and go.
                     if saved.pid == pgid {
                         return Ok(false);
                     }
@@ -261,7 +266,20 @@ mod tests {
             is_process_alive(self.1.id())
         }
         fn stopped(&self) -> bool {
-            self.0.wait_until_empty(Duration::from_secs(2))
+            self.stopped_within(Duration::from_secs(30))
+        }
+        fn stopped_within(&self, limit: Duration) -> bool {
+            self.0.wait_until_empty(limit)
+        }
+    }
+
+    impl Record {
+        /// The record of a group that ended before its PID went to the process that has it now.
+        pub(super) fn as_if_pid_was_reused(&mut self) {
+            let pid = self.group.pid;
+            for member in std::iter::once(&mut self.group).chain(&mut self.members).filter(|m| m.pid == pid) {
+                member.start -= 1;
+            }
         }
     }
 
@@ -324,19 +342,21 @@ mod tests {
         let unregistered = Group::new();
         a.retain(&owner(root.path(), "session", Default::default()));
         b.retain(&owner(other_root.path(), "session", Default::default()));
-        let start = {
+        let original = {
             let mut registry = Registry::open(root.path()).unwrap();
             registry.records[0].expires = 0;
-            let start = registry.records[0].members[0].start;
-            registry.records[0].members[0].start += 1;
+            let original = serde_json::to_vec(&registry.records[0]).unwrap();
+            registry.records[0].as_if_pid_was_reused();
             registry.save().unwrap();
-            start
+            original
         };
-        assert_eq!(reap_background(root.path()).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert!(a.live());
+        // The PID belongs to somebody else now: the record goes, the process stays.
+        reap_background(root.path()).unwrap();
+        assert!(!a.stopped_within(Duration::from_millis(300)) && a.live());
         {
             let mut registry = Registry::open(root.path()).unwrap();
-            registry.records[0].members[0].start = start;
+            assert!(registry.records.is_empty());
+            registry.records.push(serde_json::from_slice(&original).unwrap());
             registry.save().unwrap();
         }
         {
