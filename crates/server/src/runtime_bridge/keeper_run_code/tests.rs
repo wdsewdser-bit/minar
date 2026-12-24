@@ -105,22 +105,35 @@ impl KeeperProcesses for Wire {
     }
 }
 
-#[test]
-fn an_unanswered_poll_does_not_end_the_script() {
+/// A guest that has written `ready`; the keeper leaves the first two reads unanswered.
+fn ready_guest(deadline_ms: i64) -> (Wire, Guest) {
     let wire = Wire { unanswered: 2.into(), ..Default::default() };
     let ready = b"{\"type\":\"ready\"}\n".to_vec();
     wire.streams.lock().unwrap().insert("guest".into(), ready);
-    let mut guest = Guest {
+    let guest = Guest {
         id: "guest".into(),
         pid: 42,
         started_ms: 0,
-        deadline_ms: i64::MAX,
+        deadline_ms,
         offset: 0,
         pending: vec![],
         silence: Silence::default(),
     };
+    (wire, guest)
+}
+
+#[test]
+fn an_unanswered_poll_does_not_end_the_script() {
+    let (wire, mut guest) = ready_guest(i64::MAX);
     let frame = (0..8).find_map(|_| guest.next(&wire).unwrap());
     assert_eq!(frame.unwrap()["type"], "ready");
+}
+
+#[test]
+fn a_frame_written_in_time_counts_after_the_deadline() {
+    let (wire, mut guest) = ready_guest(0);
+    guest.wait_ready(&wire, &CancellationToken::new()).unwrap();
+    assert!(matches!(guest.look(&wire), Err(ToolsError::RunCode { code, .. }) if code == "TIMEOUT"));
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
