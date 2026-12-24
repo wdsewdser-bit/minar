@@ -1,7 +1,7 @@
 //! The prefetch outcome of a turn counts what that turn read, and nothing else.
 
 use super::*;
-use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, Fixture};
 
 /// Pauses the next model step after its first event.
 fn hold_next_step(f: &Fixture) -> Arc<tokio::sync::Notify> {

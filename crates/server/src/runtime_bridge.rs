@@ -596,6 +596,10 @@ mod review_feature_signal_tests {
     }
 }
 #[cfg(test)]
+mod agy_tests;
+#[cfg(test)]
+mod approval_tests;
+#[cfg(test)]
 mod attachment_tests;
 mod browser;
 #[cfg(test)]
@@ -609,10 +613,17 @@ pub(crate) mod tool_display;
 #[cfg(test)]
 mod claude_channel_tests;
 #[cfg(test)]
+mod claude_rewind_tests;
+#[cfg(test)]
+mod claude_window_tests;
+#[cfg(test)]
+mod context_advice_tests;
+#[cfg(test)]
 mod d4_behavior_gate_tests;
 #[cfg(test)]
-#[path = "decision_settings_tests.rs"]
 mod decision_settings_tests;
+#[cfg(test)]
+mod finalization_tests;
 #[cfg(test)]
 mod history_search_tests;
 #[cfg(test)]
@@ -634,6 +645,8 @@ mod prefetch_next_tests;
 #[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]
+mod provider_settings_tests;
+#[cfg(test)]
 mod provider_switch_tests;
 #[cfg(test)]
 mod recovery_tests;
@@ -642,17 +655,29 @@ mod revert_preview_tests;
 #[cfg(test)]
 mod revert_target_tests;
 #[cfg(test)]
+mod run_code_tests;
+#[cfg(test)]
 mod session_list_tests;
+#[cfg(test)]
+mod session_restore_tests;
+#[cfg(test)]
+mod session_selection_tests;
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod thinking_tests;
 #[cfg(test)]
 mod tool_image_tests;
 #[cfg(test)]
-pub(crate) mod w11_review_tests;
+mod tool_surface_tests;
 #[cfg(test)]
-mod w16d_tests;
+mod turn_input_tests;
+#[cfg(test)]
+mod turn_stop_tests;
+#[cfg(test)]
+mod ultra_rules_tests;
 #[cfg(test)]
 mod workbuddy_migration_tests;

@@ -185,7 +185,7 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::Fixture;
+    use crate::runtime_bridge::test_support::Fixture;
     use harness_store::metering::RequestMeter;
     use harness_types::TokenUsage;
 

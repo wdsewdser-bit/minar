@@ -148,7 +148,7 @@ impl super::SessionToolRunner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{w11_review_tests::Fixture, *};
+    use super::super::{test_support::Fixture, *};
     use super::*;
     use harness_store::job_notifications::BackgroundSubagentJob;
 

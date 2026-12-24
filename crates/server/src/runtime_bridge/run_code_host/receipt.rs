@@ -91,7 +91,7 @@ impl Receipt {
 mod tests {
     use super::super::HSummaryTracker;
     use super::{Receipt, MAX_STEPS};
-    use crate::runtime_bridge::{w11_review_tests::Fixture, *};
+    use crate::runtime_bridge::{test_support::Fixture, *};
 
     #[test]
     fn bounded_receipt_preserves_problems_latest_retry_and_keeper_compatibility() {

@@ -482,7 +482,7 @@ impl RuntimeService {
 
 #[cfg(test)]
 mod tests {
-    use super::super::w11_review_tests::{command as cmd, Fixture};
+    use super::super::test_support::{command as cmd, Fixture};
     use super::*;
 
     async fn save(f: &Fixture, id: &str, enabled: bool, limit: u8) -> Result<Value> {

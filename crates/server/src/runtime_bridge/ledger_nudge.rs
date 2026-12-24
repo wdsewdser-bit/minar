@@ -146,7 +146,7 @@ pub(super) fn reminder(store: &Store, sid: &str, new_turn: bool) -> Result<Optio
 mod tests {
     use super::super::{
         append_internal_event,
-        w11_review_tests::{command, Fixture},
+        test_support::{command, Fixture},
         Block, CallId, ModelEvent, SessionId,
     };
     use super::*;

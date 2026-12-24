@@ -490,7 +490,7 @@ mod tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn records_runs_and_leaves_next_turn_unblocked() {
-        use super::super::w11_review_tests::{command, Fixture};
+        use super::super::test_support::{command, Fixture};
 
         let f = Fixture::new();
         let script = f._dir.path().join("quota-bridge.mjs");

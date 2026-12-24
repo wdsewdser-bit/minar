@@ -191,7 +191,7 @@ impl Drop for BrowserShutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::Fixture;
+    use crate::runtime_bridge::test_support::Fixture;
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approval_is_once_per_session_domain_not_per_click() {
         let f = Fixture::new();

@@ -4,7 +4,7 @@
 //! `hot-busy-bridge.mjs`, and the module `keeper` plays the keeper.
 
 use super::*;
-use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, Fixture};
 use harness_providers::ClaudeBridgeConfig;
 use keeper::Keeper;
 use std::sync::atomic::AtomicU64;

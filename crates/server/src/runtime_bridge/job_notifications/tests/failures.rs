@@ -54,13 +54,13 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
         exec_jobs.finish_job(&exec_id, JobState::Cancelled, None, vec![], None);
         exec_jobs.finish_job(&race_id, JobState::Succeeded, Some(0), vec![], None);
     });
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "revert-job-origin",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"}),
     );
     let other = f
         .service
-        .session_create(&f.admin, w11_review_tests::command("create-independent", json!({"workspace_id":"isolated"})))
+        .session_create(&f.admin, test_support::command("create-independent", json!({"workspace_id":"isolated"})))
         .unwrap()["session_id"]
         .as_str()
         .unwrap()
@@ -70,7 +70,7 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
     let concurrent = async {
         stopping_rx.await.unwrap();
         let input = |id: &str, session: &str| {
-            w11_review_tests::command(
+            test_support::command(
                 id,
                 json!({"session_id":session,"skip_prefetch":true,"content":[{"type":"text","text":"independent submission"}]}),
             )
@@ -137,7 +137,7 @@ async fn no_op_files_rewind_preserves_cancelled_job_notification() {
         stopping.await.unwrap();
         jobs.finish_job(&job, JobState::Cancelled, None, vec![], None);
     };
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "no-op-job-revert",
         json!({"session_id":sid,"target_checkpoint_id":target,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -226,7 +226,7 @@ async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt(
     assert_eq!(membership, wake_cut);
     let workspace = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
     assert!(workspace.join("late.txt").is_file());
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "late-revert",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -237,7 +237,7 @@ async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt(
         CancellationToken::new()).await;
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);
     assert!(workspace.join("another.txt").is_file());
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "late-revert-again",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -311,7 +311,7 @@ async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
         json!({"code":"return await h.write('after-c.txt', 'revert this');","rationale":"Verify C keeps the background write while reverting a later regular write"}),
         CancellationToken::new()).await;
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "revert-to-c",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint_c,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -375,7 +375,7 @@ async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user
     *f.model.failure_after_script.lock().unwrap() =
         Some(ProviderError::Transport { message: "still offline".into(), retryable: false });
     let submit = |command_id| {
-        w11_review_tests::command(
+        test_support::command(
             command_id,
             json!({
                 "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Check saved results"}]
@@ -540,7 +540,7 @@ async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
     f.service
         .turn_interrupt(
             &f.admin,
-            w11_review_tests::command(
+            test_support::command(
                 "explicit-stop",
                 json!({
                     "session_id":sid,"run_id":run,"reason":"user_stop"

@@ -1,4 +1,4 @@
-use super::w11_review_tests::Fixture;
+use super::test_support::Fixture;
 use super::*;
 use harness_runtime::cache_keepalive::Settings;
 use harness_types::{TokenUsage, WireRequest};
@@ -393,7 +393,7 @@ async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
         .service
         .session_create(
             &f.admin,
-            w11_review_tests::command("create-keeper-revoke-child", json!({"workspace_id":"isolated"})),
+            test_support::command("create-keeper-revoke-child", json!({"workspace_id":"isolated"})),
         )
         .unwrap()["session_id"]
         .as_str()
@@ -641,7 +641,7 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let clock = Arc::new(harness_types::ManualClock::new(now));
     let f = Fixture::with_clock(clock.clone());
     let create = |id| {
-        f.service.session_create(&f.admin, w11_review_tests::command(id, json!({"workspace_id":"isolated"}))).unwrap()
+        f.service.session_create(&f.admin, test_support::command(id, json!({"workspace_id":"isolated"}))).unwrap()
             ["session_id"]
             .as_str()
             .unwrap()

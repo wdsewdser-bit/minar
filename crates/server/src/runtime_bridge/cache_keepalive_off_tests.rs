@@ -1,7 +1,7 @@
 use super::*;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabled_protection_retains_normal_cache_ttl() {
-    let f = w11_review_tests::Fixture::new();
+    let f = test_support::Fixture::new();
     let sid = f.create();
     f.service.registry.cache_keepalive_set(&f.admin, json!({"config":{"providers":{"test":0}}})).unwrap();
     let r = PreparedRequest {

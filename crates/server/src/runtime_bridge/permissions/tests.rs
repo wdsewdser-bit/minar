@@ -1,7 +1,7 @@
 //! Approvals and lasting rules: what they cover, how they end, and what survives a restart or a hot switch.
 
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn always_rule_survives_restart_and_scoped_rules_are_narrow() {

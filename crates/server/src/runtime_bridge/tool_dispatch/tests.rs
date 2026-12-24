@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 
 /// A card that was shown as running needs an end, or the history keeps a call that never stops.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

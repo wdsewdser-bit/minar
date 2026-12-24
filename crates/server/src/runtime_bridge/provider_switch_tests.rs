@@ -1,6 +1,6 @@
 //! Switching a live session between API and native backends keeps the conversation.
 
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
 use std::time::Duration;

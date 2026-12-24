@@ -397,7 +397,7 @@ fn initial_provider(cfg: &SessionActorConfig) -> Result<String> {
 
 #[cfg(test)]
 mod init_tests {
-    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use crate::runtime_bridge::test_support::{command, Fixture};
     use std::sync::mpsc;
     use std::time::Duration;
 

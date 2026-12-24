@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 pub(super) async fn send(f: &Fixture, sid: &str, id: &str) {
     let count = f.events(sid, "run.finished").len();
@@ -652,4 +652,108 @@ async fn revert_before_user_message_of_failed_run_after_window_change_succeeds()
         )
         .unwrap_err();
     assert_ne!(unknown.message, "NOTHING_TO_REVERT");
+}
+
+// 配对设备确实没有 exec；仅文件/双回退拒绝不是供应商问题，不能放宽安全边界。
+// Paired phone scopes lack exec; file revert denial is real authorization, not provider health.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_file_revert_requires_exec_but_context_revert_does_not() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "r2-revert-seed",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    let mut paired = f.admin.clone();
+    paired.scopes =
+        vec![harness_types::DeviceScope::Read, harness_types::DeviceScope::Send, harness_types::DeviceScope::Approve];
+    let cp = f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].clone();
+    for mode in ["files_only", "both"] {
+        let error = f
+            .service
+            .session_context_mutate(
+                &paired,
+                "session.revert",
+                command(
+                    mode,
+                    json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "FORBIDDEN");
+    }
+    f.service
+        .session_context_mutate(
+            &paired,
+            "session.revert",
+            command(
+                "r2-context",
+                json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}),
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_paired_single_user_device_can_revert_files_and_both() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let now = auth::now_ms();
+    let (code, _) = auth::Auth::new(f.service.store.clone())
+        .create_pair_short(
+            &f.admin,
+            vec![
+                harness_types::DeviceScope::Read,
+                harness_types::DeviceScope::Send,
+                harness_types::DeviceScope::Approve,
+                harness_types::DeviceScope::Exec,
+            ],
+            120,
+            now,
+        )
+        .unwrap();
+    let auth = auth::Auth::new(f.service.store.clone());
+    let (_, token) = auth.consume(&code, "own phone", "web", false, now).unwrap();
+    let phone = auth.by_token(&token, now).unwrap();
+    assert!(phone.scopes.contains(&harness_types::DeviceScope::Exec));
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "exec-seed",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    let cp = f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].clone();
+    for mode in ["files_only", "both"] {
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        let mut gateway = ToolGateway::new(&root, f.service.store.clone(), HarnessFeatures::vanilla_classic());
+        gateway.attach_session(WorkspaceId::new("isolated"), SessionId::new(&sid));
+        gateway.write("paired-revert.txt", "own file", harness_tools::WriteOptions::default()).unwrap();
+        assert!(root.join("paired-revert.txt").exists());
+        f.service
+            .session_context_mutate(
+                &phone,
+                "session.revert",
+                command(
+                    mode,
+                    json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(!root.join("paired-revert.txt").exists());
+    }
 }
