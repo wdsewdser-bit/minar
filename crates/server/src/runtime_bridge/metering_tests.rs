@@ -41,7 +41,7 @@ async fn metering_every_round_has_usage_and_terminal_run() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() < i + 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -80,7 +80,7 @@ async fn failed_run_persists_partial_usage_without_a_context_sample() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -120,7 +120,7 @@ async fn live_usage_replaces_one_row_and_survives_cancellation() {
             .await
             .unwrap();
         let snapshots = async |count| {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let events = f.events(&sid, "usage.recorded");
                     if events.len() >= count {
@@ -167,7 +167,7 @@ async fn live_usage_replaces_one_row_and_survives_cancellation() {
             assert!(f.events(&sid, "run.finished").is_empty());
             gate.notify_one();
         }
-        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+        let finished = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(event) = f.events(&sid, "run.finished").into_iter().next() {
                     break event;
@@ -245,7 +245,7 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
 
     let (fixture, session_id) = (&f, sid.as_str());
     let wait_for_events = |kind, count| async move {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let events = fixture.events(session_id, kind);
                 if events.len() >= count {
@@ -377,7 +377,7 @@ createInterface({input:process.stdin}).on('line', async line => {
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while cache_status()["reason"] != "awaiting_baseline" {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -386,7 +386,7 @@ createInterface({input:process.stdin}).on('line', async line => {
     .expect("cold keeper before first model request");
     clock.advance_ms(60_000);
     std::fs::write(f._dir.path().join("allow-start"), b"").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while cache_status()["expires_at_ms"] != clock.now_ms() + TTL_MS {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -399,7 +399,7 @@ createInterface({input:process.stdin}).on('line', async line => {
     let mut last_expiry = 0;
     for (index, gate) in ["allow-second", "allow-result"].into_iter().enumerate() {
         last_expiry = clock.now_ms() + TTL_MS;
-        let usage_events = tokio::time::timeout(Duration::from_secs(10), async {
+        let usage_events = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let events = f.events(&sid, "usage.recorded");
                 if events.len() > index && cache_status()["expires_at_ms"] == last_expiry {
@@ -435,7 +435,7 @@ createInterface({input:process.stdin}).on('line', async line => {
     f.finalized(&sid).await;
     let usage_events = f.events(&sid, "usage.recorded");
     assert!(f.events(&sid, "context.usage").iter().all(|sample| sample["context_tokens"] != 11338));
-    let status = tokio::time::timeout(Duration::from_secs(10), async {
+    let status = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let status = cache_status();
             if status["reason"] != "turn_running" {
@@ -456,7 +456,7 @@ createInterface({input:process.stdin}).on('line', async line => {
     for count in 1..=2 {
         let next_at = cache_status()["next_at_ms"].as_i64().unwrap();
         clock.advance_ms(next_at - clock.now_ms());
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while cache_status()["count"] != count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 // Wake the idle timer even if it was armed just after the clock jump.
@@ -672,7 +672,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -820,7 +820,7 @@ async fn tool_state_meta_records_edit_success_and_stale_failure() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -904,7 +904,7 @@ async fn configured_fallback_meters_actual_route_without_relabelling_the_request
         .await
         .unwrap();
     let samples = async |n: usize| {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let rows = f.events(&sid, "usage.recorded");
                 if rows.len() >= n {

@@ -123,14 +123,14 @@ impl RuntimeService {
         let acceptance = response.clone();
         let encoded = serde_json::to_string(&response)?;
         let saved = self.store.write_with(move |tx, _| {
-            if let Some(previous) = query_dedupe_in_tx!(tx, &cmd)? {
+            if let Some(previous) = query_dedupe_in_tx(tx, &cmd)? {
                 return Ok(previous);
             }
             let gseq: u64 =
                 tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
                     r.get(0)
                 })?;
-            insert_dedupe_in_tx!(tx, &cmd, gseq, &encoded)?;
+            insert_dedupe_in_tx(tx, &cmd, gseq, &encoded)?;
             Ok(acceptance)
         })?;
         if saved["skipped"] == true {

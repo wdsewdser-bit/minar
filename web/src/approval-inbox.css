@@ -32,6 +32,6 @@
   color: var(--text);
   background: var(--attn-soft);
   border: 1px solid var(--attn-line);
-  font: 600 10px / 1.15 var(--sans, sans-serif);
+  font: 600 10px / 1.15 var(--font);
   font-variant-numeric: tabular-nums;
 }

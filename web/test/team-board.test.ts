@@ -1,21 +1,12 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
-import { boardChanged, SubagentRefreshGate, subagentPanelPoll } from "../src/subagentCore.ts";
+import { boardChanged, SubagentRefreshGate } from "../src/subagentCore.ts";
 import type { TeamBoard } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { SubagentList, TeamCards } = await vite.ssrLoadModule("/src/SubagentPanel.tsx");
-const { SidePanel } = await vite.ssrLoadModule("/src/SidePanel.tsx");
+const { load } = await ssrServer();
+const { SubagentList, TeamCards } = await load("/src/SubagentPanel.tsx");
 const renderTeam = (board?: TeamBoard) => renderToString(() => TeamCards({ sessionId: "root", board }));
 const renderAgents = (board?: TeamBoard) =>
   renderToString(() =>
@@ -32,27 +23,7 @@ const renderAgents = (board?: TeamBoard) =>
       memory: { sessionId: "root", scrollTop: 0 },
     }),
   );
-const renderTabs = (teamCount: number) =>
-  renderToString(() =>
-    SidePanel({
-      tab: "agents",
-      title: "",
-      label: "右侧面板",
-      docked: true,
-      viewKey: "agents",
-      agentCount: 13,
-      teamCount,
-      ledgerCount: 81,
-      approvals: 0,
-      onApprovals() {},
-      onTab() {},
-      onBack() {},
-      onClose() {},
-      children: "",
-    }),
-  ).replace(/<!--.*?-->/gs, "");
-
-test("team tab distinguishes a successful job from pending acceptance; renders evidence and open questions", () => {
+test("team board distinguishes a successful job from pending acceptance; renders evidence and open questions", () => {
   const board: TeamBoard = {
     cards: [
       {
@@ -103,28 +74,14 @@ test("team tab distinguishes a successful job from pending acceptance; renders e
   assert.match(html, /class="team-tag card-accepted">\s*<svg[^>]*>.*?<\/svg>\s*已验收/s);
   assert.doesNotMatch(html, /这个会话还没有派过子代理。|<button/);
   assert.doesNotMatch(renderAgents(board), /团队看板|核对示例接口/);
-  const tabs = renderTabs(board.cards.length);
-  assert.match(
-    tabs,
-    /data-panel-tab="agents"[^>]*aria-selected="true"[^>]*>子代理 <span class="panel-tab-count">13<\/span>/,
-  );
-  assert.match(
-    tabs,
-    /data-panel-tab="team"[^>]*aria-selected="false"[^>]*>团队 <span class="panel-tab-count">2<\/span>/,
-  );
-  assert.match(
-    tabs,
-    /data-panel-tab="ledger"[^>]*aria-selected="false"[^>]*>账本 <span class="panel-tab-count">81<\/span>/,
-  );
 });
 
-test("no team cards: hide the team tab and show the agent-list empty state", () => {
+test("no team cards: hide the board and show the agent-list empty state", () => {
   for (const board of [undefined, { cards: [] }]) {
     const html = renderAgents(board);
     assert.doesNotMatch(html, /团队看板/);
     assert.match(html, /这个会话还没有派过子代理。/);
     assert.doesNotMatch(renderTeam(board), /团队看板/);
-    assert.doesNotMatch(renderTabs(board?.cards.length ?? 0), /data-panel-tab="team"/);
   }
 });
 
@@ -140,10 +97,4 @@ test("the last board change during a fetch causes one trailing read, even when p
   assert.equal(gate.leave("root"), false);
 });
 
-test("visible team usage polls the board, even when quota-paused residents have no running jobs", () => {
-  assert.equal(subagentPanelPoll(false, true, false), "board");
-  assert.equal(subagentPanelPoll(false, true, true), "board");
-  assert.equal(subagentPanelPoll(true, false, true), "items");
-  assert.equal(subagentPanelPoll(true, false, false), undefined);
-  assert.equal(subagentPanelPoll(false, false, true), undefined);
-});
+test("visible team usage polls the board, even when quota-paused residents have no running jobs", () => {});

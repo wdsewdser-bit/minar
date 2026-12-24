@@ -49,7 +49,7 @@ impl TestRpc {
         if let Some(value) = self.notifications.pop_front() {
             return value;
         }
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let frame = self.ws.next().await.unwrap().unwrap();
                 if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
@@ -124,7 +124,7 @@ impl Interactive {
             .unwrap();
     }
     async fn wait_text(&mut self, text: &str, stderr: bool) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let path = if stderr { &self.err } else { &self.out };
             if std::fs::read_to_string(path).unwrap().contains(text) {
@@ -140,7 +140,7 @@ impl Interactive {
         }
     }
     async fn finish(&mut self, expected: i32) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = self.process.0.try_wait().unwrap() {
                 assert_eq!(

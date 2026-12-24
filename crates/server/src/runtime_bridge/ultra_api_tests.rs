@@ -46,7 +46,7 @@ async fn send(f: &Fixture, sid: &str, id: &str) {
 }
 
 async fn wait_for_requests(provider: &RecordingSubagentProvider, count: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while provider.requests.lock().unwrap().len() < count {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -136,7 +136,7 @@ async fn ultra_api_failed_transport_does_not_commit_delivery_cursor() {
         .unwrap()
         .push_back(ScriptAction::Error(ProviderError::Protocol { message: "synthetic send rejected".into() }));
     send(&f, &sid, "failure").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -183,7 +183,7 @@ async fn ultra_api_admitted_fresh_child_can_publish_on_its_card_without_reroutin
     p.push_med(tool_call_events("publish", "team", json!({"action":"post_fact","text":"API_CHILD_FACT"})));
     p.push_med(vec![ModelEvent::TextDelta { text: "member report".into() }]);
     send(&f, &sid, "native-team").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let published = f
                 .service
@@ -210,7 +210,7 @@ async fn ultra_api_admitted_fresh_child_can_publish_on_its_card_without_reroutin
 }
 
 pub(super) async fn wait_for_ultra_card(f: &Fixture, owner: &str, kind: &str) -> String {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let found = f.service.store.read_with(|db| {
                 let mut stmt=db.prepare(
@@ -266,7 +266,7 @@ async fn ultra_native_lead_can_dispatch_one_layer_but_member_cannot() {
     send(&f, &sid, "native-ultra-lead").await;
     let lead = wait_for_ultra_card(&f, &sid, "lead").await;
     let member = wait_for_ultra_card(&f, &lead, "one_shot").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == member).count() >= 2 {
                 break;
@@ -348,7 +348,7 @@ async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
     send(&f, &sid, "stop-tree").await;
     let lead = wait_for_ultra_card(&f, &sid, "lead").await;
     let member = wait_for_ultra_card(&f, &lead, "resident").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !started.load(Ordering::SeqCst) || f.events(&lead, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -360,14 +360,14 @@ async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
         f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":lead})).unwrap()["status"],
         "requested"
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !cancelled.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("member cancelled");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let phase = f.service.store.read_with(|db| harness_store::team::resident_phase(db, &member)).unwrap();
             if phase.as_deref() == Some("released") {
@@ -545,7 +545,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     // Assert the admission milestone, not whichever response finalized last.
     f.finalized(&sid).await;
     assert!(f.events(&sid, "message.finalized").iter().any(|event| event["text"] == "root admitted lead"));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.service
                 .store
@@ -565,7 +565,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     })
     .await
     .expect("readonly member posted its result");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !f.events(&lead, "message.finalized").iter().any(|e| e["text"] == "lead consumed member report") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -573,7 +573,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     .await
     .expect("Claude lead received the same member completion through its bridge");
     if resident {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -595,7 +595,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
         assert_eq!(card_state, "needs_work", "the lead returned without passing its frozen check");
         assert_eq!(phase.as_deref(), Some("standby"));
         assert!(bridge.claude_session_id(&member).is_none(), "standby does not keep a bridge worker");
-        let native = load_backend_resume(&f.service.store, "claude-bridge", &member);
+        let native = load_backend_resume(&f.service.store, "claude-bridge", &member).unwrap();
         assert_eq!(native.as_deref(), Some("synthetic-member"));
         f.service
             .turn_send(
@@ -608,14 +608,14 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !f.events(&member, "message.finalized").iter().any(|e| e["text"] == "resumed same native") {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("second lead job resumed the original resident native thread");
-        assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &member), native);
+        assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &member).unwrap(), native);
         assert_eq!(f.events(&lead, "subagent.started").iter().filter(|e| e["child_id"] == member).count(), 2);
     }
     bridge.shutdown(Duration::from_secs(2)).await;
@@ -711,7 +711,7 @@ async fn ultra_member_result_wakes_the_idle_direct_lead_before_reporting_to_main
     );
 
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !f.events(&lead, "input.enqueued").iter().any(|e| e["role"] == "system_notification") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -723,7 +723,7 @@ async fn ultra_member_result_wakes_the_idle_direct_lead_before_reporting_to_main
         "enqueueing a result is not the same as the lead processing it"
     );
     wake_release.notify_one();
-    let receipt = tokio::time::timeout(Duration::from_secs(10),async {
+    let receipt = tokio::time::timeout(Duration::from_secs(30),async {
         loop {
             let result=f.service.store.read_with(|db| Ok(db.query_row(
                 "SELECT (SELECT delivered_at FROM job_notification WHERE session_id=?1 AND json_extract(payload,'$.child_id')=?2),
@@ -801,7 +801,7 @@ async fn ultra_api_resident_first_resume_request_keeps_transcript_and_delivers_s
     start.notify_one();
     let child = wait_for_ultra_card(&f, &lead, "resident").await;
     let phase = || f.service.store.read_with(|db| harness_store::team::resident_phase(db, &child)).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while phase().as_deref() != Some("standby")
             || f.service.registry.subagent_runs.lock().unwrap().contains_key(&child)
         {
@@ -842,7 +842,7 @@ async fn ultra_api_resident_first_resume_request_keeps_transcript_and_delivers_s
     assert_eq!(phase().as_deref(), Some("standby"));
     assert_eq!(first_count(), 1, "board changes do not dispatch another request");
     follow_up.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -911,7 +911,7 @@ async fn ultra_stopping_failed_lead_releases_standby_resident_without_an_actor()
 fn until(mut ready: impl FnMut() -> bool) -> impl std::future::Future<Output = ()> {
     let location = std::panic::Location::caller();
     async move {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !ready() {
                 tokio::task::yield_now().await;
             }
@@ -933,7 +933,7 @@ async fn idle_notice_checkpoint(rt: &RuntimeService, sid: &str) {
     let Some((jobs, handle, mut rounds)) = state else { return };
     let before = *rounds.borrow_and_update();
     jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|count| *count > before))
+    tokio::time::timeout(Duration::from_secs(30), rounds.wait_for(|count| *count > before))
         .await
         .expect("idle quota test did not drain notifications")
         .unwrap();

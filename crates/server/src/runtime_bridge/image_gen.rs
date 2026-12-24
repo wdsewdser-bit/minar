@@ -1,7 +1,7 @@
 //! h.image_gen: images on the ChatGPT subscription, saved as PNG files in the workspace.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use harness_providers::chatgpt::session::{ChatGptSession, ImageRequest, MAX_REFERENCES};
+use harness_providers::chatgpt::session::{ChatGptSession, GeneratedImage, ImageRequest, MAX_REFERENCES};
 use harness_tools::files::{atomic_write_bytes, resolve_workspace_path, WorkspacePath};
 use harness_types::ProviderError;
 
@@ -80,7 +80,10 @@ pub(super) async fn generate(
     args: &Value,
     cancel: &CancellationToken,
 ) -> std::result::Result<Value, ToolsError> {
-    let (request, targets) = plan(root, args)?;
+    let (request, targets) = {
+        let (root, args) = (root.to_owned(), args.clone());
+        off_worker(move || plan(&root, &args)).await?
+    };
     let session = session.ok_or_else(|| {
         ToolsError::CapabilityUnsupported(
             "CAPABILITY_UNSUPPORTED: image_gen is only available in the main session".into(),
@@ -88,35 +91,62 @@ pub(super) async fn generate(
     })?;
     let results =
         futures_util::future::join_all(targets.iter().map(|_| session.generate_image(&request, cancel))).await;
+    off_worker(move || save(&targets, results)).await
+}
+
+/// An image that was paid for is kept even when another one failed.
+fn save(
+    targets: &[WorkspacePath],
+    results: Vec<std::result::Result<GeneratedImage, ProviderError>>,
+) -> std::result::Result<Value, ToolsError> {
     let (mut images, mut failures) = (Vec::new(), Vec::new());
     for (target, result) in targets.iter().zip(results) {
         match result {
-            // An image that was paid for is kept even when another one failed.
-            Ok(image) => {
-                atomic_write_bytes(&target.abs, &image.bytes)?;
-                images.push(json!({"path": target.display, "bytes": image.bytes.len(), "size": image.size, "accounts_tried": image.accounts_tried}));
-            }
-            Err(error) => failures.push(error),
+            Ok(image) => match atomic_write_bytes(&target.abs, &image.bytes) {
+                Ok(_) => images.push(json!({"path": target.display, "bytes": image.bytes.len(), "size": image.size, "accounts_tried": image.accounts_tried})),
+                Err(error) => failures.push((format!("{} could not be saved: {error}", target.display), error)),
+            },
+            Err(error) => failures.push((error.to_string(), generation_error(error))),
         }
     }
-    let Some(error) = failures.first() else {
+    let failed = failures.len();
+    let Some((reason, error)) = failures.into_iter().next() else {
         return Ok(json!({"images": images}));
     };
     if images.is_empty() {
-        return Err(match error {
-            ProviderError::Cancelled => ToolsError::Cancelled("CANCELLED: image_gen".into()),
-            ProviderError::RateLimited { message, .. } => {
-                ToolsError::RunCode { code: "IMAGE_QUOTA_EXHAUSTED".into(), message: message.clone() }
-            }
-            other => ToolsError::RunCode { code: "IMAGE_GEN_FAILED".into(), message: other.to_string() },
-        });
+        return Err(error);
     }
-    Ok(json!({"images": images, "failed": failures.len(), "error": error.to_string()}))
+    Ok(json!({"images": images, "failed": failed, "error": reason}))
+}
+
+fn generation_error(error: ProviderError) -> ToolsError {
+    match error {
+        ProviderError::Cancelled => ToolsError::Cancelled("CANCELLED: image_gen".into()),
+        ProviderError::RateLimited { message, .. } => {
+            ToolsError::RunCode { code: "IMAGE_QUOTA_EXHAUSTED".into(), message }
+        }
+        other => ToolsError::RunCode { code: "IMAGE_GEN_FAILED".into(), message: other.to_string() },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_that_cannot_be_saved_does_not_cost_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        // Something took the name of the first image while it was generated.
+        std::fs::create_dir(dir.path().join("fox-1.png")).unwrap();
+        let targets: Vec<_> =
+            ["fox-1.png", "fox-2.png"].iter().map(|name| resolve_workspace_path(dir.path(), name).unwrap()).collect();
+        let image = |bytes: &[u8]| Ok(GeneratedImage { bytes: bytes.to_vec(), size: None, accounts_tried: 1 });
+        let saved = save(&targets, vec![image(b"one"), image(b"two")]).unwrap();
+        assert_eq!((&saved["images"][0]["path"], &saved["failed"]), (&json!("fox-2.png"), &json!(1)));
+        assert!(saved["error"].as_str().unwrap().contains("fox-1.png"), "{saved}");
+        assert_eq!(std::fs::read(dir.path().join("fox-2.png")).unwrap(), b"two");
+        assert!(save(&targets[..1], vec![image(b"one")]).is_err(), "nothing was saved");
+    }
 
     #[test]
     fn bad_requests_are_refused_before_spending_quota() {

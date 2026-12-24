@@ -1,3 +1,4 @@
+import { formatTime } from "./lib/format/time.ts";
 import type { DurableEvent } from "./types.ts";
 
 export interface CacheKeepaliveConfig {
@@ -210,9 +211,7 @@ export function cacheKeepaliveText(
     count +
     (s.background_active ? "（后台任务期间不限次数）" : "") +
     " · 保活中，下次 " +
-    (s.next_at_ms
-      ? new Date(s.next_at_ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-      : "等待排程") +
+    (s.next_at_ms ? formatTime(s.next_at_ms) : "等待排程") +
     ttl
   );
 }

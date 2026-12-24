@@ -1,4 +1,6 @@
 import { For, onMount, Show } from "solid-js";
+import { LoadError } from "./components/LoadError.tsx";
+import { SettingsRow } from "./components/SettingsCard.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
 
 export function createChannelDraft(
@@ -40,20 +42,21 @@ export function ClaudeChannelSettings(props: {
       <div class="settings-group">
         <For each={channels}>
           {(channel) => (
-            <label class="row">
-              <div class="row-l">
-                <div>{channel.label}</div>
-                <div class="row-d">{channel.detail}</div>
-              </div>
-              <input
-                type="radio"
-                name="claude-channel"
-                value={channel.id}
-                checked={draft()?.channel === channel.id}
-                disabled={!props.canManage || !draft() || props.saving}
-                onChange={() => edit({ channel: channel.id })}
-              />
-            </label>
+            <SettingsRow
+              title={channel.label}
+              desc={channel.detail}
+              field={(id) => (
+                <input
+                  id={id}
+                  type="radio"
+                  name="claude-channel"
+                  value={channel.id}
+                  checked={draft()?.channel === channel.id}
+                  disabled={!props.canManage || !draft() || props.saving}
+                  onChange={() => edit({ channel: channel.id })}
+                />
+              )}
+            />
           )}
         </For>
         <div class="row">
@@ -86,9 +89,14 @@ export function ClaudeChannelSettings(props: {
         </div>
       </div>
       <Show when={error()}>
-        <div class="inline-alert" role="alert">
-          {error()}
-        </div>
+        <Show
+          when={draft()}
+          fallback={<LoadError message={"读取失败：" + error()} onRetry={() => void props.state.load()} />}
+        >
+          <p class="inline-alert" role="alert">
+            {error()}
+          </p>
+        </Show>
       </Show>
     </section>
   );

@@ -326,6 +326,7 @@ impl RuntimeService {
             session_id: session_id.to_owned(),
             provider: Mutex::new(selected),
             api_child: session_tool_runner.api_child.clone(),
+            observations: prefetch_observations.clone(),
         });
         let handle = SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
         self.registry.agy_mcp().attach_actor(session_id, &handle);

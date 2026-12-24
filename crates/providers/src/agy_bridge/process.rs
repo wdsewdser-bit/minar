@@ -78,6 +78,14 @@ pub struct SpawnedAgyTurn {
     pub kill_fn: Box<dyn Fn(u32) + Send + Sync>,
 }
 
+pub(super) type KillTree = std::sync::Arc<dyn Fn(u32) + Send + Sync>;
+
+/// Kills the tree and waits for it off the async workers: `taskkill` takes 0.1 s, under load whole seconds.
+pub(super) async fn kill_off_worker(kill: &KillTree, pid: u32) {
+    let kill = KillTree::clone(kill);
+    let _ = tokio::task::spawn_blocking(move || kill(pid)).await;
+}
+
 /// 没登录的 AGY 会自己打开浏览器，靠的是 PATH 里的 rundll32。回合里没人要它登录，让它先找到一个空的。
 /// Signed out, AGY opens a browser by itself through the rundll32 on PATH. No one asked for a sign-in during a turn: it finds an empty one first.
 pub(super) fn without_browser() -> Option<(String, String)> {

@@ -1,16 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approvalInboxAvailable, readApprovalInbox } from "../src/approvalInboxCore.ts";
+import { readApprovalInbox } from "../src/approvalInboxCore.ts";
 import type { HarnessRpcClient } from "../src/rpcCore.ts";
-
-test("explicit capability and both scopes are required for the inbox", () => {
-  const method = ["permission.inbox"];
-  assert.equal(approvalInboxAvailable(method, {}, ["read", "approve"]), true);
-  assert.equal(approvalInboxAvailable(method, {}, ["read"]), false);
-  assert.equal(approvalInboxAvailable(method, {}, ["approve"]), false);
-  assert.equal(approvalInboxAvailable([], {}, ["read", "approve"]), false);
-  assert.equal(approvalInboxAvailable(method, { "permission.inbox": true }, ["read", "approve"]), false);
-});
 
 test("inbox lookup only reads the snapshot and does not confuse missing response with empty", async () => {
   const fetch = (reply: unknown) =>

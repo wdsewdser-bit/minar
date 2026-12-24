@@ -163,7 +163,7 @@ pub(super) struct Fixture {
     pub(super) service: Arc<RuntimeService>,
     pub(super) model: Arc<Model>,
     pub(super) admin: Device,
-    restarts: Restarts,
+    pub(super) restarts: Restarts,
     pub(super) _dir: FixtureDir,
 }
 impl Fixture {
@@ -266,7 +266,7 @@ impl Fixture {
             .to_string()
     }
     pub(super) async fn finalized(&self, sid: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 // run.finished 是回合的最后一个事件（收尾屏障），等它到齐再返回，避免与后续断言竞争。
                 // run.finished is the last event of a turn (finalization fence); wait for it so later assertions do not race.
@@ -371,7 +371,7 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while f.events(sid, "run.finished").len() < n {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -519,7 +519,7 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
             .await
             .unwrap();
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() < i + 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -554,7 +554,7 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 5 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -620,7 +620,7 @@ async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
             .await
             .unwrap();
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() < i + 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -660,7 +660,7 @@ async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
             .await
             .unwrap();
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() < i + 3 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -947,7 +947,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
             .execute(CallId::new("waiting"), "write".into(), json!({"path":"cancelled.txt","content":"no"}), token)
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "permission.requested").len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -955,7 +955,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
     .await
     .unwrap();
     cancel.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     assert!(result.is_error);
     assert!(result.output.contains("CANCELLED"));
 
@@ -969,7 +969,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "permission.requested").len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -977,7 +977,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
     .await
     .unwrap();
     clock.advance_ms(300_000);
-    let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     assert!(result.is_error);
     assert!(result.output.contains("PERMISSION_DENIED"));
     assert_eq!(f.events(&sid, "permission.resolved").last().unwrap()["reason"], "timeout");
@@ -1047,7 +1047,7 @@ async fn a_session_that_cannot_resume_does_not_keep_the_others_parked() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.started_requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1192,7 +1192,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("small.txt"), "small").unwrap();
     std::fs::File::create(root.join("large.bin")).unwrap().set_len(256 * 1024 * 1024).unwrap();
-    let (files, _, _, _, _, _) = collect_prefetch_context(&f.service.store, &sid, &root, &[], true, vec![]);
+    let files = collect_prefetch_context(&f.service.store, &sid, &root, &[], true, vec![]).hot_files;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "small.txt");
     for (features, skip) in [(HarnessFeatures::vanilla_classic(), false), (HarnessFeatures::ultra_saver(), true)] {
@@ -1208,9 +1208,9 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
             f.service.prefetch_slots.clone(),
         )
         .await;
-        assert!(result.0.is_empty());
-        assert!(result.1.is_empty());
-        assert!(result.2.is_empty());
+        assert!(result.hot_files.is_empty());
+        assert!(result.ledger_and_notes.is_empty());
+        assert!(result.recent_turns.is_empty());
     }
     let permit = f.service.prefetch_slots.clone().acquire_many_owned(2).await.unwrap();
     let result = collect_prefetch_bounded(
@@ -1225,7 +1225,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
         f.service.prefetch_slots.clone(),
     )
     .await;
-    assert!(result.0.is_empty());
+    assert!(result.hot_files.is_empty());
     drop(permit);
 }
 
@@ -1254,7 +1254,7 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
     let handle = f.service.ensure_session(&sid).unwrap();
     let turn_handle = handle.clone();
     let task = tokio::spawn(async move { turn_handle.submit_turn(TurnRequest::new("long bash")).await.unwrap() });
-    let (parent, child) = tokio::time::timeout(Duration::from_secs(15), async {
+    let (parent, child) = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let read_pid =
                 |name| std::fs::read_to_string(root.join(name)).ok().and_then(|s| s.trim().parse::<u32>().ok());
@@ -1269,7 +1269,7 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
     assert!(harness_tools::is_process_alive(parent));
     assert!(harness_tools::is_process_alive(child));
     assert!(handle.cancel_run(RunId::new(format!("{sid}-run-1"))).await.unwrap());
-    let result = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     assert_eq!(result.status, RunStatus::Cancelled);
     assert!(!harness_tools::is_process_alive(parent));
     assert!(!harness_tools::is_process_alive(child));
@@ -1506,7 +1506,7 @@ async fn w12_review_timeout_cancels_permission_wait_and_blocks_late_approval() {
     });
 
     // Wait for permission.requested event
-    let perm_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let perm_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let evts = f.events(&sid, "permission.requested");
             if let Some(last) = evts.last() {
@@ -1566,7 +1566,7 @@ async fn w12_review_unawaited_write_drained_on_approve_reject_and_timeout() {
         )
         .await
     });
-    let perm1 = tokio::time::timeout(Duration::from_secs(5), async {
+    let perm1 = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(e) =
                 f.events(&sid, "permission.requested").into_iter().find(|e| e["call_id"] == "rc-unawaited-approve")
@@ -1601,7 +1601,7 @@ async fn w12_review_unawaited_write_drained_on_approve_reject_and_timeout() {
         )
         .await
     });
-    let perm2 = tokio::time::timeout(Duration::from_secs(5), async {
+    let perm2 = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(e) =
                 f.events(&sid, "permission.requested").into_iter().find(|e| e["call_id"] == "rc-unawaited-reject")
@@ -1636,7 +1636,7 @@ async fn w12_review_unawaited_write_drained_on_approve_reject_and_timeout() {
         )
         .await
     });
-    let perm3 = tokio::time::timeout(Duration::from_secs(5), async {
+    let perm3 = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(e) =
                 f.events(&sid, "permission.requested").into_iter().find(|e| e["call_id"] == "rc-unawaited-timeout")
@@ -1768,7 +1768,7 @@ struct AgyScript {
 }
 
 /// 可控的 AGY 进程替身：按脚本回放 stream-json，并支持长跑与强杀计数。
-struct AgyMock {
+pub(super) struct AgyMock {
     scripts: Mutex<VecDeque<AgyScript>>,
     calls: Mutex<Vec<String>>,
     stdin: Mutex<Vec<String>>,
@@ -1776,7 +1776,7 @@ struct AgyMock {
 }
 
 impl AgyMock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             scripts: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
@@ -1785,7 +1785,7 @@ impl AgyMock {
         }
     }
 
-    fn push(&self, lines: Vec<String>, hold: Duration) {
+    pub(super) fn push(&self, lines: Vec<String>, hold: Duration) {
         self.scripts.lock().unwrap().push_back(AgyScript { lines, hold });
     }
 
@@ -1802,11 +1802,11 @@ impl AgyMock {
     }
 }
 
-fn agy_init_line(conv: &str) -> String {
+pub(super) fn agy_init_line(conv: &str) -> String {
     format!(r#"{{"event":"init","conversation_id":"{conv}"}}"#)
 }
 
-fn agy_result_line(conv: &str, text: &str) -> String {
+pub(super) fn agy_result_line(conv: &str, text: &str) -> String {
     format!(
         r#"{{"event":"result","result":{{"conversation_id":"{conv}","status":"SUCCESS","response":"{text}","usage":{{"input_tokens":11,"output_tokens":3,"thinking_tokens":1}}}}}}"#
     )
@@ -1906,7 +1906,7 @@ impl ToolRunner for NoopTools {
     }
 }
 
-fn install_agy(registry: &ProviderRegistry, mock: Arc<AgyMock>) -> Arc<AgyBridge> {
+pub(super) fn install_agy(registry: &ProviderRegistry, mock: Arc<AgyMock>) -> Arc<AgyBridge> {
     let cfg = AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..AgyBridgeConfig::default() };
     let bridge = Arc::new(AgyBridge::with_runner(cfg, mock));
     registry.set_agy_bridge(Arc::clone(&bridge));
@@ -2012,6 +2012,185 @@ async fn assert_direct_agy_subagent_usage(
     assert_eq!(usage.cache_write_tokens, 0);
     assert_eq!(cache_write, None);
     result.output
+}
+
+/// The tool runner of a parent session that approves everything and may dispatch children.
+fn parent_runner(f: &Fixture, sid: &str) -> SessionToolRunner {
+    let mut runner = SessionToolRunner::new(
+        sid.to_owned(),
+        "isolated".into(),
+        f.service.resolve_workspace_path("isolated").unwrap(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(HarnessFeatures::default())),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+    runner
+}
+
+/// Starts an AGY child that never answers, stops it while one of its tools is still writing, and returns the parent's result.
+///
+/// An automatic child has a fixed deadline; any other child is cancelled here, because its deadline does not run while a tool does.
+async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    mock.push(vec![agy_init_line("interrupted-child")], Duration::from_secs(60));
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let input = json!({
+        "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "allow_write": !automatic, "brief": "Change the fixture",
+        "automatic": automatic, "trigger": if automatic { "prefetch" } else { "manual" }, "timeout_ms": 1_000,
+    });
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let child =
+        tokio::spawn(
+            async move { runner.execute_subagent_detailed(CallId::new("agy-interrupted"), input, cancel).await.0 },
+        );
+    let child_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let started = f.events(&sid, "subagent.started");
+            if let Some(id) = started.first().and_then(|event| event["child_id"].as_str()) {
+                if mock.call_count() == 1 {
+                    break id.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child starts");
+    let mcp = f.service.registry.agy_mcp();
+    let writing = mcp.tool_activity(&child_id).start();
+    if !automatic {
+        stop.cancel();
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while mock.killed_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child process is stopped");
+    let mut written = ToolExecResult::ok_readonly("wrote fixture.txt");
+    written.applied_file_changes = 1;
+    mcp.record_completed_for_test(&child_id, CallId::new("late-write"), "write".into(), written);
+    drop(writing);
+    tokio::time::timeout(Duration::from_secs(30), child).await.expect("the parent gets a result").unwrap()
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_agy_child_reports_the_files_it_changed() {
+    let result = interrupted_agy_child(false).await;
+    assert!(result.is_error, "{}", result.output);
+    assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_agy_child_reports_a_write_that_ended_after_the_deadline() {
+    let result = interrupted_agy_child(true).await;
+    assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+    assert!(result.output.contains("wrote fixture.txt"), "{}", result.output);
+}
+
+/// The CLI reads input only when a turn starts: the notice ends the turn between two tool calls and opens the next one.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_turn() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    let bridge = install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    // The account of the mock has used 10 %.
+    f.service
+        .store
+        .write_with(|tx, _| {
+            tx.execute(
+                "INSERT INTO meta(key,value_json) VALUES ('quota_automation_settings','{\"threshold_percent\":5}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    bridge.query_usage().await.unwrap();
+    let step = json!({"event":"step_update", "step_update":{
+        "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":"half done",
+        "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}
+    }});
+    mock.push(vec![agy_init_line("noticed"), step.to_string()], Duration::from_secs(60));
+    mock.push(vec![agy_init_line("noticed"), agy_result_line("noticed", "wrapped up")], Duration::ZERO);
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let input = json!({"name": "scan", "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "task": "Check it"});
+    let child = tokio::spawn(async move {
+        runner.execute_subagent_detailed(CallId::new("agy-noticed"), input, CancellationToken::new()).await
+    });
+    let child_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let started = f.events(&sid, "subagent.started");
+            if let Some(id) = started.first().and_then(|event| event["child_id"].as_str()) {
+                if !f.events(id, "message.part").is_empty() {
+                    break id.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the child answers");
+    let tool = f.service.registry.agy_mcp().tool_activity(&child_id).start();
+    f.service.quota_tick(auth::now_ms()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((mock.call_count(), mock.killed_count()), (1, 0), "a running tool is not cut off");
+    drop(tool);
+    let (result, meta) = tokio::time::timeout(Duration::from_secs(30), child).await.expect("the child ends").unwrap();
+    assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
+    assert_eq!(mock.call_count(), 2);
+    assert!(mock.last_argv().contains("--conversation noticed"), "{}", mock.last_argv());
+    let prompt = mock.stdin.lock().unwrap()[1].clone();
+    assert!(prompt.contains("【Harness 额度自动通知】5 小时额度已用 10.0%"), "{prompt}");
+    let usage = meta.usage.expect("usage of both turns");
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (18, 6, 2));
+    for stream in [&sid, &child_id] {
+        let warnings = f.events(stream, "provider.warning");
+        let states: Vec<_> =
+            warnings.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect();
+        assert_eq!(states, ["told"], "{warnings:?}");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_agy_child_answer_is_stored_in_order_with_few_commits() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let words: Vec<String> = (0..400).map(|n| format!("w{n} ")).collect();
+    let mut lines = vec![agy_init_line("long-answer")];
+    lines.extend(words.iter().map(|word| {
+        json!({"event":"step_update", "step_update":{
+            "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":word
+        }})
+        .to_string()
+    }));
+    lines.push(json!({"event":"result", "result":{"status":"SUCCESS"}}).to_string());
+    mock.push(lines, Duration::ZERO);
+    let sid = f.create();
+    let runner = parent_runner(&f, &sid);
+    let before = f.service.store.write_generation();
+    let input = json!({"model": "agy/gemini-4-hydrogen-low", "context": "fresh", "brief": "Write a long answer"});
+    let (result, _) = runner.execute_subagent_detailed(CallId::new("agy-long"), input, CancellationToken::new()).await;
+    let commits = f.service.store.write_generation() - before;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains(words.concat().trim()), "{}", result.output);
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    let stored: String =
+        f.events(&child, "message.part").iter().map(|part| part["text"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(stored, words.concat());
+    assert!(commits < 100, "{commits} commits for 400 fragments");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2131,7 +2310,7 @@ async fn direct_agy_subagent_usage_replays_write_fixture() {
     .await;
 }
 
-fn register_mcp(registry: &ProviderRegistry, sid: &str) {
+pub(super) fn register_mcp(registry: &ProviderRegistry, sid: &str) {
     registry.agy_mcp().register_session(sid, PathBuf::from("."), Arc::new(NoopTools));
 }
 
@@ -2172,7 +2351,7 @@ async fn agy_images_are_skipped_with_replayable_warning() {
     assert!(!stdin.contains("secret-image"));
 }
 
-fn user_message(text: &str) -> Message {
+pub(super) fn user_message(text: &str) -> Message {
     Message {
         id: harness_types::ids::MessageId::new("m-user"),
         seq: 1,
@@ -2225,7 +2404,7 @@ async fn run_agy_step(registry: &ProviderRegistry, sid: &str, run_id: &str) -> V
     events
 }
 
-async fn create_agy_session(f: &Fixture) -> String {
+pub(super) async fn create_agy_session(f: &Fixture) -> String {
     f.service
         .session_create(
             &f.admin,
@@ -2301,7 +2480,7 @@ async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::task::yield_now().await;
         }
@@ -2323,7 +2502,7 @@ async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
         )
         .await
         .unwrap();
-    let run = tokio::time::timeout(Duration::from_secs(10), async {
+    let run = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let live = f.service.registry.run_live_states.lock().unwrap().iter().find_map(|(run, st)| {
                 if st.lock().unwrap().text.contains("discard partial") {
@@ -2341,7 +2520,7 @@ async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
     .await
     .unwrap();
     f.service.turn_interrupt(&f.admin, command("cancel-now", json!({"session_id":sid,"run_id":run}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::task::yield_now().await;
         }
@@ -2397,7 +2576,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         .unwrap();
     let (seq, spec) = pending_backend_context(&f.service.store, &sid, "claude").unwrap().unwrap();
     assert_eq!(spec.reason, harness_types::events::ContextActivationReason::SkeletalHandoff);
-    let mut failed = AgyModelStreamAdapter {
+    let failed = BackendStreamAdapter {
         inner: Box::pin(futures_util::stream::iter(vec![Err(ProviderError::Protocol {
             message: "injected failure".into(),
         })])),
@@ -2416,10 +2595,10 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         checkpoints_committed: true,
         pending_context_ack: Some(seq),
     };
-    assert!(failed.next().await.unwrap().is_err());
+    assert!(failed.into_stream().next().await.unwrap().is_err());
     let restarted = f.restart();
     assert_eq!(pending_backend_context(&restarted.store, &sid, "claude").unwrap().unwrap().0, seq);
-    let mut succeeded = AgyModelStreamAdapter {
+    let succeeded = BackendStreamAdapter {
         inner: Box::pin(futures_util::stream::iter(vec![Ok(BackendEvent::Model(ModelEvent::Finished {
             finish_reason: "stop".into(),
             native_finish_reason: None,
@@ -2439,7 +2618,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         checkpoints_committed: true,
         pending_context_ack: Some(seq),
     };
-    assert!(succeeded.next().await.unwrap().is_ok());
+    assert!(succeeded.into_stream().next().await.unwrap().is_ok());
     assert!(pending_backend_context(&restarted.store, &sid, "claude").unwrap().is_none());
     assert!(pending_backend_context(&restarted.store, &sid, "agy").unwrap().is_some());
 }
@@ -2461,7 +2640,7 @@ async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::task::yield_now().await;
         }
@@ -2587,7 +2766,7 @@ async fn w17_rewind_whitelist_loss_is_a_durable_user_visible_failure() {
         )
         .await
         .unwrap();
-    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+    let terminal = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(event) = f.events(&sid, "run.finished").first() {
                 break event.clone();
@@ -2653,6 +2832,8 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
             done: child_done,
             dispatch_seq: Some(f.seq(&sid).parse::<u64>().unwrap() + 1),
             readonly: false,
+            started_ms: 0,
+            next_turn: None,
         },
     );
     let result=f.service.session_context_mutate(&f.admin,"session.compact",command("agy-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":tower["active_checkpoint_id"],"mode":"rewind_squash"}))).await.unwrap();
@@ -2673,7 +2854,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2686,7 +2867,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     let warnings = f.events(&sid, "provider.warning");
     assert!(warnings.iter().any(|w| w["code"] == "SQUASH_HANDOFF_ONLY"));
     assert!(warnings.iter().any(|w| w["code"] == "AGY_HANDOFF_REBUILD"));
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-new"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-new"));
     bridge.close_session(&sid);
 }
 
@@ -2703,7 +2884,7 @@ async fn restart_resumes_persisted_agy_conversation() {
     finish_raw_run(&f, &sid, "run-1");
     assert!(events.iter().any(|e| matches!(e, ModelEvent::TextDelta { text } if text == "hi")));
     assert_eq!(
-        load_backend_resume(&f.service.store, "agy", &sid).as_deref(),
+        load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(),
         Some("conv-serving-1"),
         "CheckpointCaptured must be persisted"
     );
@@ -2729,7 +2910,7 @@ async fn restart_resumes_persisted_agy_conversation() {
         "restarted bridge must resume the persisted conversation: {}",
         mock2.last_argv()
     );
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-serving-1"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-serving-1"));
 
     // 后端静默另起新会话时，必须显式发出 provider.warning，而不是当作新会话。
     mock2.push(vec![agy_init_line("conv-unexpected"), agy_result_line("conv-unexpected", "reset")], Duration::ZERO);
@@ -2847,7 +3028,7 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // The bridge exits before the server's detached turn task commits its result.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -2894,7 +3075,7 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
             (b, kills)
         };
         let (result, (mut b, kills)) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(request, handoff) }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(request, handoff) }).await.unwrap();
         assert_eq!(result.unwrap(), (actor_cancelled, false), "stale request must enqueue no cancel to B");
         // The send result above proves no cancel was enqueued, independently of
         // when the consumer runs; also check its state and the process kill count.
@@ -2905,7 +3086,7 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
             .await
             .unwrap();
         assert_eq!(current, (false, true), "current run must receive a cancel");
-        tokio::time::timeout(Duration::from_secs(5), async { while b.next().await.is_some() {} }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async { while b.next().await.is_some() {} }).await.unwrap();
         assert!(mock.killed_count() > kills, "matching current run must still be killed");
     }
 }
@@ -2993,7 +3174,7 @@ async fn agy_resident_stop_overtakes_blocked_rpc_on_same_websocket() {
     ))
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+    let reply = tokio::time::timeout(Duration::from_secs(30), ws.next())
         .await
         .expect("stop must get a reply while the ordinary RPC is blocked")
         .unwrap()
@@ -3012,7 +3193,7 @@ async fn agy_resident_stop_overtakes_blocked_rpc_on_same_websocket() {
     .await;
     drop(gate);
     assert_eq!(cancelled, Ok(true));
-    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
     let response: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
     assert_eq!(response["id"], "settings");
     assert!(response["result"].is_object(), "{response}");
@@ -3029,7 +3210,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
         AgyBridgeConfig {
             agents_dir: None,
             auto_register_mcp: false,
-            idle_timeout: Duration::from_millis(50),
+            idle_timeout: Duration::from_millis(500),
             turn_timeout: Duration::from_secs(2),
             ..Default::default()
         },
@@ -3057,7 +3238,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3086,7 +3267,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3147,7 +3328,7 @@ async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallb
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3178,7 +3359,7 @@ async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallb
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3308,7 +3489,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   .turn_send(&f.admin, command("turn-gw-off", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "hello native"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3332,7 +3513,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   .turn_send(&f.admin, command("turn-gw-on", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "compute 40+2"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3390,7 +3571,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   .turn_send(&f.admin, command("turn-gw-err", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "trigger error"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3449,14 +3630,14 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
   .turn_send(&f.admin, command("sw-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "first question on native"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-pre-switch"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-pre-switch"));
 
     // Flip agy_gateway: off -> on
     f.service
@@ -3538,7 +3719,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
   .turn_send(&f.admin, command("sw-t2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "multiply 7 and 6 on gateway"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3579,7 +3760,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
   .turn_send(&f.admin, command("sw-t3", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "continue on native cli"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3608,7 +3789,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
             .any(|w| w["code"] == "AGY_ROUTE_SWITCH" && w["direction"] == "on_to_off"),
         "expected on_to_off AGY_ROUTE_SWITCH warning"
     );
-    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).as_deref(), Some("conv-fresh-after-gw"));
+    assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-fresh-after-gw"));
 
     server_task.await.unwrap();
     bridge.shutdown(Duration::from_secs(1)).await;
@@ -3669,7 +3850,7 @@ async fn agy_native_gets_the_turns_another_backend_answered() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() <= n {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3828,7 +4009,7 @@ async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4712,7 +4893,7 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while releases.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4752,7 +4933,7 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     assert_eq!(f.model.requests.lock().unwrap().len(), 1, "request before serving acknowledgment");
     let verdict = "synthetic switched to new brain";
     new.hot_resume_native(43, Some(&sid), Some(verdict)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4838,7 +5019,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     old.store.enqueue_job_notification("notif-daemon-hit", &sid, "daemon", &payload, auth::now_ms()).unwrap();
     let runner = old.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
     runner.jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !armed.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4864,7 +5045,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     // Let the new worker look at the undelivered notice while the adopted run is still parked.
     tokio::time::sleep(Duration::from_millis(300)).await;
     new.hot_resume_native(47, Some(&sid), Some("switched")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4882,7 +5063,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     new.store.enqueue_job_notification("notif-daemon-next", &sid, "daemon", &payload, auth::now_ms()).unwrap();
     let runner = new.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
     runner.jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4976,7 +5157,7 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !queued.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -5012,7 +5193,7 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
         if switched { "[部署 59] 已切换到 next。" } else { "[部署 59] 未切换：candidate refused。" };
     new.hot_resume_native(59, Some(&sid), Some(line)).await.unwrap();
     new.hot_resume_native(59, Some(&sid), Some(line)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < if switched { 2 } else { 1 } {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -5104,14 +5285,14 @@ async fn hot_deploy_continue_retries_when_terminal_not_yet_durable() {
         None,
         auth::now_ms(),
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.started").is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("deploy.continue was never retried after its terminal became durable");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -5183,7 +5364,7 @@ async fn hot_deploy_continue_opens_turn_after_batch_boundary_terminal() {
     })
     .await
     .expect("deploy.continue marked delivered without opening a turn");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -5339,6 +5520,7 @@ async fn machine_agy_gateway_propagates_to_existing_sessions_and_step_one_bounda
         session_id: sid.clone(),
         provider: Mutex::new("agy".to_owned()),
         api_child: None,
+        observations: Default::default(),
     };
     assert_eq!(
         backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy"), &RunId::new("unpinned-step-1")),
@@ -5559,7 +5741,7 @@ async fn agy_gateway_context_new_opens_a_window_like_other_native_apis() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

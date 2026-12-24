@@ -412,78 +412,6 @@
   padding-bottom: 0;
 }
 
-/* ---------- Workflow Automations Cards & Editor ---------- */
-.sv2-auto-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.sv2-auto-item {
-  padding: 14px 16px;
-  border-radius: 11px;
-  background: var(--sunken);
-  border: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-.sv2-auto-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.sv2-auto-title-wrap {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 7px;
-  min-width: 0;
-}
-.sv2-auto-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  font-size: 11.5px;
-  color: var(--sub);
-}
-.sv2-auto-ops {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding-top: 4px;
-  border-top: 1px solid var(--line);
-}
-.sv2-auto-editor {
-  padding: 16px;
-  border-radius: 12px;
-  background: var(--sunken);
-  border: 1px solid var(--ac-border);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.sv2-form-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.sv2-editor-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-.sv2-empty-hint {
-  padding: 18px 14px;
-  border-radius: 10px;
-  background: var(--sunken);
-  border: 1px dashed var(--line-strong);
-  color: var(--sub);
-  font-size: 12.5px;
-  text-align: center;
-}
-
 /* ---------- Visual 3-Theme Preview Cards ---------- */
 .sv2-theme-grid {
   display: grid;
@@ -561,9 +489,6 @@
     grid-template-columns: 1fr;
   }
   .sv2-tier-grid {
-    grid-template-columns: 1fr;
-  }
-  .sv2-form-grid {
     grid-template-columns: 1fr;
   }
   .sv2-theme-grid {

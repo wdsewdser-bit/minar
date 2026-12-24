@@ -8,12 +8,14 @@ import {
   type SessionChoiceOverride,
   type SessionRevisions,
 } from "../interactionCore.ts";
-import { explainError } from "../providerCore.ts";
-import { type HarnessRpcClient, RpcError, RpcUnconfirmedError } from "../rpc.tsx";
+import { explainError } from "../lib/errors.ts";
+import { omitKey } from "../record.ts";
+import type { Can } from "../rpc/can.ts";
+import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../rpc.tsx";
 import { buildCreateSessionParams, type StateAction } from "../state.tsx";
 import type { AppState, PermissionDecision, PermissionRule, SessionView, Tier, TierBindingTarget } from "../types.ts";
 import { randomUuid } from "../uuid.ts";
-import { forkSessionRpc, supportsRpcMethod } from "../workbenchRpc.ts";
+import { forkSessionRpc } from "../workbenchRpc.ts";
 
 export function useSessionCrud(opts: {
   client: HarnessRpcClient;
@@ -21,6 +23,7 @@ export function useSessionCrud(opts: {
   state: () => AppState;
   dispatch: (action: StateAction) => void;
   ready: () => boolean;
+  can: Can;
   canManage: () => boolean;
   activeSession: () => SessionView | null;
   activeSessions: () => SessionView[];
@@ -34,7 +37,7 @@ export function useSessionCrud(opts: {
   refreshSessionDirectory: () => Promise<boolean>;
   purgeSessionCaches: (sid: string) => void;
   setSessionFilter: (f: "active" | "archived" | "all") => void;
-  leaveSettings: () => boolean;
+  leaveSettings: () => void;
   setSheet: (sheet: null | "sessions" | "controls" | "quota") => void;
   setUsageRefreshPending: (pending: boolean) => void;
   setActionFeedback: (msg: string) => void;
@@ -108,11 +111,7 @@ export function useSessionCrud(opts: {
     if (!s) return;
     const override = sessionChoices()[s.session_id];
     if (override && !isChoiceOverrideActive(override, s.lastSeq)) {
-      setSessionChoices((prev) => {
-        const next = { ...prev };
-        delete next[s.session_id];
-        return next;
-      });
+      setSessionChoices((prev) => omitKey(prev, s.session_id));
     }
   });
 
@@ -131,7 +130,7 @@ export function useSessionCrud(opts: {
       opts.setActionFeedback(
         err instanceof RpcUnconfirmedError
           ? "新建会话未确认，消息未发出；连接恢复后点发送可确认原请求。"
-          : "新建失败：" + explainError(err instanceof Error ? err.message : String(err)),
+          : "新建失败：" + explainError(err),
       );
     } finally {
       setCreating(false);
@@ -205,8 +204,7 @@ export function useSessionCrud(opts: {
       opts.setActionFeedback("已创建并进入新会话");
     } catch (err) {
       if (err instanceof RpcError) pendingCreate = undefined;
-      const raw =
-        err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err);
+      const raw = rpcErrorText(err);
       setCreateError(explainError(raw));
     } finally {
       setCreating(false);
@@ -334,12 +332,9 @@ export function useSessionCrud(opts: {
       if (res.ok) {
         opts.sessionRevisions.acknowledge(s.session_id, res.value.seq);
         if (!Object.hasOwn(patch, "ultra")) {
-          setSessionChoices((prev) => {
-            const next = { ...prev };
-            if (target) next[s.session_id] = { target, seq: res.value.seq };
-            else delete next[s.session_id];
-            return next;
-          });
+          setSessionChoices((prev) =>
+            target ? { ...prev, [s.session_id]: { target, seq: res.value.seq } } : omitKey(prev, s.session_id),
+          );
         }
         opts.setUsageRefreshPending(true);
         opts.setActionFeedback("会话设置已更新");
@@ -385,24 +380,11 @@ export function useSessionCrud(opts: {
       );
       if (reply.ok && !expired) opts.setActionFeedback(permissionReplyFeedback(decision));
     } finally {
-      setSubmittingPermissions((prev) => {
-        const next = { ...prev };
-        delete next[permissionId];
-        return next;
-      });
+      setSubmittingPermissions((prev) => omitKey(prev, permissionId));
     }
   };
 
-  const canForkSession = createMemo(
-    () =>
-      opts.ready() &&
-      !!opts.activeSession() &&
-      supportsRpcMethod(
-        opts.state().connection.advertisedMethods,
-        opts.state().connection.unsupportedMethods,
-        "session.fork",
-      ),
-  );
+  const canForkSession = createMemo(() => opts.ready() && !!opts.activeSession() && opts.can("session.fork"));
 
   const handleForkSession = async (fromSeq?: string, label?: string) => {
     const s = opts.activeSession();
@@ -436,12 +418,7 @@ export function useSessionCrud(opts: {
   };
 
   const purgeChoiceCache = (sid: string) => {
-    setSessionChoices((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
+    setSessionChoices((prev) => omitKey(prev, sid));
   };
 
   return {

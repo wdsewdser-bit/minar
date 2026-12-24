@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
-import { zhOnly } from "./prefs.ts";
+import { Choices } from "./components/Choices.tsx";
+import { zhOnly } from "./lib/text.ts";
 import { workspaceOptionLabel } from "./state.tsx";
 import type { WorkspaceInfo } from "./types.ts";
 import { Dialog, Select } from "./ui.tsx";
@@ -53,32 +54,18 @@ export function CreateSessionDialog(props: {
         </label>
         <div class="field">
           <span>工作目录</span>
-          <div class="segmented" role="radiogroup" aria-label="工作目录选择方式">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={props.wsMode === "existing"}
-              class={props.wsMode === "existing" ? "on" : ""}
-              onClick={() => {
-                props.onWsMode("existing");
-                props.onClearError();
-              }}
-            >
-              已有工作区
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={props.wsMode === "custom"}
-              class={props.wsMode === "custom" ? "on" : ""}
-              onClick={() => {
-                props.onWsMode("custom");
-                props.onClearError();
-              }}
-            >
-              手动输入路径
-            </button>
-          </div>
+          <Choices
+            label="工作目录选择方式"
+            class="segmented"
+            options={["existing", "custom"]}
+            value={props.wsMode}
+            onChange={(mode) => {
+              props.onWsMode(mode);
+              props.onClearError();
+            }}
+          >
+            {(mode) => (mode === "existing" ? "已有工作区" : "手动输入路径")}
+          </Choices>
           <Show
             when={props.wsMode === "existing"}
             fallback={

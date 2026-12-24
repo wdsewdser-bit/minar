@@ -1,6 +1,6 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { type ApprovalInboxSnapshot, type InboxSession, readApprovalInbox } from "./approvalInboxCore.ts";
-import { formatMessageTime } from "./messageTime.ts";
+import { formatTime } from "./lib/format/time.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import { Dialog, Icon } from "./ui.tsx";
 import "./approval-inbox.css";
@@ -89,7 +89,7 @@ export function ApprovalInbox(props: {
                   <span>
                     <strong>{item.title || "未命名会话"}</strong>
                     <small class="muted">
-                      {item.pending_count} 项待审批 · 最早 {formatMessageTime(item.next_expires_at_ms)} 到期
+                      {item.pending_count} 项待审批 · 最早 {formatTime(item.next_expires_at_ms)} 到期
                     </small>
                   </span>
                   <Icon name="chevron" />
@@ -97,8 +97,7 @@ export function ApprovalInbox(props: {
               )}
             </For>
             <p class="muted">
-              检查于 {formatMessageTime(data().as_of_ms)}。
-              <Show when={data().truncated}> 只显示最早到期的 40 个会话。</Show>
+              检查于 {formatTime(data().as_of_ms)}。<Show when={data().truncated}> 只显示最早到期的 40 个会话。</Show>
             </p>
           </>
         )}

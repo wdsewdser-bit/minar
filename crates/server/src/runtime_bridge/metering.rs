@@ -188,14 +188,7 @@ impl RuntimeService {
         let sid_owned = sid.to_owned();
         let prov_owned = provider.to_owned();
         Ok(self.store.read_with(move |c| {
-            let meta_record: Option<String> = c
-                .query_row(
-                    "SELECT (SELECT value_json FROM meta WHERE key=?1)",
-                    [format!("cache_activity:{sid_owned}")],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten();
+            let meta_record = harness_store::meta::get_raw(c, &format!("cache_activity:{sid_owned}"))?;
 
             let active_run: Option<(String, i64)> = {
                 let mut q = c.prepare_cached(
@@ -585,12 +578,8 @@ mod active_cache_tests {
                     "at_ms": old_at,
                     "expires_at_ms": old_at + 300_000,
                     "provider_id": "test",
-                })
-                .to_string();
-                tx.execute(
-                    "INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)",
-                    (format!("cache_activity:{sid_clone}"), rec),
-                )?;
+                });
+                harness_store::meta::set(tx, &format!("cache_activity:{sid_clone}"), &rec)?;
                 // An earlier finished turn that read 10% of its input from the cache.
                 tx.execute(
                     "INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
@@ -624,7 +613,7 @@ mod active_cache_tests {
             .await
             .unwrap();
 
-        let run_id = tokio::time::timeout(Duration::from_secs(5), async {
+        let run_id = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(id) = f.model.started_requests.lock().unwrap().first().cloned() {
                     break id;

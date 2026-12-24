@@ -13,13 +13,9 @@ test("image-only send references uploaded IDs, never base64", async () => {
     },
   } as any;
   assert.equal(
-    await sendComposerDraft(
-      client,
-      { session_id: "s", expected_seq: "0", text: " ", delivery: "queue", attachments: ["att_a"] },
-      () => {
-        cleared = true;
-      },
-    ),
+    await sendComposerDraft(client, { session_id: "s", text: " ", delivery: "queue", attachments: ["att_a"] }, () => {
+      cleared = true;
+    }),
     true,
   );
   assert.equal(called.method, "turn.send");
@@ -100,13 +96,9 @@ test("failed send preserves attachments and text for retry", async () => {
     },
   } as any;
   await assert.rejects(
-    sendComposerDraft(
-      client,
-      { session_id: "s", expected_seq: "0", text: "test", delivery: "queue", attachments: ["att_a"] },
-      () => {
-        cleared = true;
-      },
-    ),
+    sendComposerDraft(client, { session_id: "s", text: "test", delivery: "queue", attachments: ["att_a"] }, () => {
+      cleared = true;
+    }),
   );
   assert.equal(cleared, false);
 });
@@ -138,7 +130,7 @@ test("turn.send retries DRAINING with the same command id, then succeeds", async
   assert.equal(
     await sendComposerDraft(
       client,
-      { session_id: "s", expected_seq: "0", text: "x", delivery: "queue" },
+      { session_id: "s", text: "x", delivery: "queue" },
       () => {
         cleared = true;
       },
@@ -167,7 +159,7 @@ test("turn.send gives up after the retry budget and keeps the draft", async () =
   await assert.rejects(
     sendComposerDraft(
       client,
-      { session_id: "s", expected_seq: "0", text: "x", delivery: "queue" },
+      { session_id: "s", text: "x", delivery: "queue" },
       () => {
         cleared = true;
       },

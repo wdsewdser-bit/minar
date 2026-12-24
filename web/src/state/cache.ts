@@ -1,31 +1,5 @@
+import { compareSeq } from "../lib/seq.ts";
 import type { DurableEvent } from "../types.ts";
-
-function isCanonicalUnsignedDecimal(s: string): boolean {
-  const len = s.length;
-  if (len === 0) return false;
-  if (len === 1) return s.charCodeAt(0) >= 48 && s.charCodeAt(0) <= 57;
-  if (s.charCodeAt(0) < 49 || s.charCodeAt(0) > 57) return false;
-  for (let i = 1; i < len; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 48 || c > 57) return false;
-  }
-  return true;
-}
-
-export function compareDecimal(a: string, b: string): number {
-  const sa = a || "0";
-  const sb = b || "0";
-  if (sa === sb) return 0;
-  if (isCanonicalUnsignedDecimal(sa) && isCanonicalUnsignedDecimal(sb)) {
-    if (sa.length !== sb.length) return sa.length < sb.length ? -1 : 1;
-    return sa < sb ? -1 : 1;
-  }
-  const ba = BigInt(sa);
-  const bb = BigInt(sb);
-  if (ba < bb) return -1;
-  if (ba > bb) return 1;
-  return 0;
-}
 
 // Event arrays and their entries are published immutably. Matching endpoints
 // alone is insufficient when deferred content replaces an interior event.
@@ -94,7 +68,7 @@ export function orderedTurnParts(events: DurableEvent[]): Array<{
     text?: string;
     data: Record<string, unknown>;
   }> = [];
-  for (const e of [...events].sort((a, b) => compareDecimal(a.seq, b.seq))) {
+  for (const e of [...events].sort((a, b) => compareSeq(a.seq, b.seq))) {
     if (e.type === "message.part") {
       result.push({
         seq: e.seq,

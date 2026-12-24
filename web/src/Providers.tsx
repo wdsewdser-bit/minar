@@ -1,5 +1,8 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { zhOnly, zhReason } from "./prefs.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { errorText } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
+import { zhOnly, zhReason } from "./lib/text.ts";
 import { type ProviderStatus, providerAvailability, unavailableProviderLabel } from "./providerCore.ts";
 import {
   addCustomModel,
@@ -53,7 +56,7 @@ export const EMPTY_PROVIDER_DRAFT: ProviderDraft = {
 
 /** 删除接口的错误码转中文 / Chinese text for provider.delete errors. */
 export function providerDeleteError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
   if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号";
@@ -106,10 +109,11 @@ function ProviderForm(props: {
       const text = zhOnly(await props.onSave(saved));
       const clean = { ...saved, key: "", keepKey: saved.keyMode === "direct" };
       setBaseline(clean);
-      setD(clean);
+      // Keep what was typed while the request was on its way.
+      setD((current) => (current === saved ? clean : current));
       setMsg({ ok: true, text });
     } catch (err) {
-      setMsg({ ok: false, text: "保存失败：" + (err instanceof Error ? err.message : String(err)) });
+      setMsg({ ok: false, text: "保存失败：" + errorText(err) });
     } finally {
       setBusy(false);
     }
@@ -341,6 +345,16 @@ export function ProvidersSection(props: {
     props.onSave(providerPayload(d, discoveredModels(props.items.find((p) => p.provider_id === d.id))));
   const native = (p: ProviderStatus) => KIND_OPTIONS.some((k) => k.value === p.kind);
   const builtin = (p: ProviderStatus) => p.provider_id === "chatgpt" || p.kind === "chatgpt";
+  const toggleForm = async (id: string) => {
+    const lose = () =>
+      confirmDialog({
+        title: "放弃未保存的改动？",
+        text: "这份供应商配置有未保存的改动，收起会丢弃草稿。",
+        confirm: "放弃并收起",
+      });
+    if (editDirty() && !(await lose())) return;
+    setEditing(editing() === id ? "" : id);
+  };
   // 第一次确认后才调用；服务端若要求确认（有引用），列出引用再二次确认并 force / Confirm first; force only after showing references.
   const startDelete = (id: string) => setDel({ id, refs: null, busy: false, error: "" });
   const confirmDelete = async () => {
@@ -370,127 +384,132 @@ export function ProvidersSection(props: {
         </p>
       </Show>
       <div class="provider-list">
-        <For each={props.items} fallback={<p class="empty-hint">尚未取得供应商列表</p>}>
-          {(p) => (
-            <article class={`card provider-card${editing() === p.provider_id ? " editing" : ""}`}>
-              <div class="provider-head">
-                <div class="provider-name">
-                  <strong>{p.provider_id}</strong>
-                  <span class={`tag ${status(p)[0]}`}>{status(p)[1]}</span>
-                </div>
-                <div class="provider-ops">
-                  <button
-                    type="button"
-                    class="btn-secondary btn-sm"
-                    disabled={!!props.busyId}
-                    onClick={() => props.onRecheck(p.provider_id)}
-                  >
-                    <Icon name="refresh" size={14} />
-                    {props.busyId === p.provider_id ? "检测中…" : "重新检测"}
-                  </button>
-                  <Show when={native(p) && props.canManage}>
-                    <button
-                      type="button"
-                      class="btn-ghost btn-sm"
-                      aria-expanded={editing() === p.provider_id}
-                      onClick={() => setEditing(editing() === p.provider_id ? "" : p.provider_id)}
-                    >
-                      <Icon name="edit" size={14} />
-                      {editing() === p.provider_id ? "收起" : "编辑"}
-                    </button>
+        {/* A refresh brings new objects. Rows made from them would rebuild the cards and drop an open form. */}
+        <For each={props.items.map((p) => p.provider_id)} fallback={<p class="empty-hint">尚未取得供应商列表</p>}>
+          {(id) => (
+            <Show when={props.items.find((p) => p.provider_id === id)}>
+              {(p) => (
+                <article class={`card provider-card${editing() === p().provider_id ? " editing" : ""}`}>
+                  <div class="provider-head">
+                    <div class="provider-name">
+                      <strong>{p().provider_id}</strong>
+                      <span class={`tag ${status(p())[0]}`}>{status(p())[1]}</span>
+                    </div>
+                    <div class="provider-ops">
+                      <button
+                        type="button"
+                        class="btn-secondary btn-sm"
+                        disabled={!!props.busyId}
+                        onClick={() => props.onRecheck(p().provider_id)}
+                      >
+                        <Icon name="refresh" size={14} />
+                        {props.busyId === p().provider_id ? "检测中…" : "重新检测"}
+                      </button>
+                      <Show when={native(p()) && props.canManage}>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-sm"
+                          aria-expanded={editing() === p().provider_id}
+                          onClick={() => toggleForm(p().provider_id)}
+                        >
+                          <Icon name="edit" size={14} />
+                          {editing() === p().provider_id ? "收起" : "编辑"}
+                        </button>
+                      </Show>
+                      <Show when={props.onDelete && props.canManage && !builtin(p())}>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-sm danger-text"
+                          onClick={() => startDelete(p().provider_id)}
+                        >
+                          <Icon name="trash" size={14} />
+                          删除
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+                  <p class="provider-reason" title={p().reason}>
+                    {zhReason(p().reason, p().available)}
+                  </p>
+                  <Show when={editing() === p().provider_id}>
+                    <ProviderForm
+                      initial={{
+                        id: p().provider_id,
+                        url: p().base_url,
+                        keyEnv: p().api_key_env,
+                        keyMode: p().key_source ?? (p().api_key_env ? "env" : "direct"),
+                        keepKey: !p().api_key_env && p().key_set,
+                        kind: p().kind,
+                        ...customDraftFields(p()),
+                      }}
+                      idLocked
+                      onDirtyChange={setEditDirty}
+                      onSave={save}
+                      onCancel={() => setEditing("")}
+                    />
                   </Show>
-                  <Show when={props.onDelete && props.canManage && !builtin(p)}>
-                    <button
-                      type="button"
-                      class="btn-ghost btn-sm danger-text"
-                      onClick={() => startDelete(p.provider_id)}
-                    >
-                      <Icon name="trash" size={14} />
-                      删除
-                    </button>
+                  <dl class="facts">
+                    <dt>地址</dt>
+                    <dd class="mono wrap">{p().base_url || "—"}</dd>
+                    <dt>检测时间</dt>
+                    <dd>
+                      {p().checked_at_ms
+                        ? formatTime(p().checked_at_ms)
+                        : providerAvailability(p()) === "checking"
+                          ? "检测中"
+                          : "—"}
+                    </dd>
+                    <dt>连通性</dt>
+                    <dd>
+                      {CONNECTIVITY[p().connectivity ?? "unchecked"] ?? p().connectivity} · 对话{" "}
+                      {CONVERSATION[p().conversation_status ?? "unverified"] ?? p().conversation_status}
+                    </dd>
+                    <Show when={native(p())}>
+                      <dt>密钥</dt>
+                      <dd>
+                        {p().api_key_env ? "环境变量 " + p().api_key_env : "直接填写"} ·{" "}
+                        {p().key_set ? "已设置" : <span class="warn-text">未设置</span>}
+                      </dd>
+                    </Show>
+                    <Show when={p().kind === "agy" || p().kind.startsWith("claude")}>
+                      <dt>账户</dt>
+                      <dd>{p().account ?? "账户未知"}</dd>
+                      <dt>登录</dt>
+                      <dd>
+                        请在电脑终端登录：<code>{p().kind === "agy" ? "agy login" : "claude auth login"}</code>；退出：
+                        <code>{p().kind === "agy" ? "agy logout" : "claude auth logout"}</code>，然后重新检测。
+                      </dd>
+                    </Show>
+                    <dt>模型来源</dt>
+                    <dd>{SOURCE[p().models_source] ?? p().models_source}</dd>
+                    <dt>模型</dt>
+                    <dd>
+                      {p().models.length} 个
+                      <Show when={p().discover_models === false}>
+                        <span class="muted">（自动获取已关闭，仅手动模型）</span>
+                      </Show>
+                      <span class="muted">（启用与隐藏在“模型档位 · 可用模型”里设置）</span>
+                    </dd>
+                    <Show when={p().models_supplemental?.length}>
+                      <dt>补充</dt>
+                      <dd>{p().models_supplemental?.join(", ")}：列表未收录，按已知可用加入</dd>
+                    </Show>
+                  </dl>
+                  <Show when={p().last_error}>
+                    <details class="raw">
+                      <summary>对话失败原因</summary>
+                      <pre>{p().last_error}</pre>
+                    </details>
                   </Show>
-                </div>
-              </div>
-              <p class="provider-reason" title={p.reason}>
-                {zhReason(p.reason, p.available)}
-              </p>
-              <Show when={editing() === p.provider_id}>
-                <ProviderForm
-                  initial={{
-                    id: p.provider_id,
-                    url: p.base_url,
-                    keyEnv: p.api_key_env,
-                    keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"),
-                    keepKey: !p.api_key_env && p.key_set,
-                    kind: p.kind,
-                    ...customDraftFields(p),
-                  }}
-                  idLocked
-                  onDirtyChange={setEditDirty}
-                  onSave={save}
-                  onCancel={() => setEditing("")}
-                />
-              </Show>
-              <dl class="facts">
-                <dt>地址</dt>
-                <dd class="mono wrap">{p.base_url || "—"}</dd>
-                <dt>检测时间</dt>
-                <dd>
-                  {p.checked_at_ms
-                    ? new Date(p.checked_at_ms).toLocaleString("zh-CN")
-                    : providerAvailability(p) === "checking"
-                      ? "检测中"
-                      : "—"}
-                </dd>
-                <dt>连通性</dt>
-                <dd>
-                  {CONNECTIVITY[p.connectivity ?? "unchecked"] ?? p.connectivity} · 对话{" "}
-                  {CONVERSATION[p.conversation_status ?? "unverified"] ?? p.conversation_status}
-                </dd>
-                <Show when={native(p)}>
-                  <dt>密钥</dt>
-                  <dd>
-                    {p.api_key_env ? "环境变量 " + p.api_key_env : "直接填写"} ·{" "}
-                    {p.key_set ? "已设置" : <span class="warn-text">未设置</span>}
-                  </dd>
-                </Show>
-                <Show when={p.kind === "agy" || p.kind.startsWith("claude")}>
-                  <dt>账户</dt>
-                  <dd>{p.account ?? "账户未知"}</dd>
-                  <dt>登录</dt>
-                  <dd>
-                    请在电脑终端登录：<code>{p.kind === "agy" ? "agy login" : "claude auth login"}</code>；退出：
-                    <code>{p.kind === "agy" ? "agy logout" : "claude auth logout"}</code>，然后重新检测。
-                  </dd>
-                </Show>
-                <dt>模型来源</dt>
-                <dd>{SOURCE[p.models_source] ?? p.models_source}</dd>
-                <dt>模型</dt>
-                <dd>
-                  {p.models.length} 个
-                  <Show when={p.discover_models === false}>
-                    <span class="muted">（自动获取已关闭，仅手动模型）</span>
+                  <Show when={p().models_error}>
+                    <details class="raw">
+                      <summary>模型拉取详情</summary>
+                      <pre>{p().models_error}</pre>
+                    </details>
                   </Show>
-                  <span class="muted">（启用与隐藏在“模型档位 · 可用模型”里设置）</span>
-                </dd>
-                <Show when={p.models_supplemental?.length}>
-                  <dt>补充</dt>
-                  <dd>{p.models_supplemental?.join(", ")}：列表未收录，按已知可用加入</dd>
-                </Show>
-              </dl>
-              <Show when={p.last_error}>
-                <details class="raw">
-                  <summary>对话失败原因</summary>
-                  <pre>{p.last_error}</pre>
-                </details>
-              </Show>
-              <Show when={p.models_error}>
-                <details class="raw">
-                  <summary>模型拉取详情</summary>
-                  <pre>{p.models_error}</pre>
-                </details>
-              </Show>
-            </article>
+                </article>
+              )}
+            </Show>
           )}
         </For>
       </div>

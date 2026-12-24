@@ -1,23 +1,22 @@
 //! Bridge between the run_code runner and per-session tools.
 
 use super::*;
+use permissions::{ApprovalPolicy, Gate};
 
+mod abort;
 mod receipt;
+pub(super) use abort::AbortHook;
 
-impl Drop for RpcCancelHookGuard {
-    fn drop(&mut self) {
-        if let (Some(c), Some(id)) = (self.cancel.as_ref(), self.hook_id.take()) {
-            c.unregister_abort_hook(id);
-        }
-    }
-}
-
-pub(super) fn session_logs_result(store: &Store, session_id: &str, input: &Value) -> Value {
+pub(super) fn session_logs_result(
+    store: &Store,
+    session_id: &str,
+    input: &Value,
+) -> std::result::Result<Value, harness_store::StoreError> {
     let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
     let only_errors = input["only_errors"].as_bool().unwrap_or(false);
     let keyword = input["keyword"].as_str().map(str::to_ascii_lowercase);
-    let entries = query_session_logs(store, session_id, limit, only_errors, keyword.as_deref());
-    json!({ "session_id": session_id, "count": entries.len(), "entries": entries })
+    let entries = query_session_logs(store, session_id, limit, only_errors, keyword.as_deref())?;
+    Ok(json!({ "session_id": session_id, "count": entries.len(), "entries": entries }))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -101,6 +100,13 @@ pub(super) fn upsert_hot_file_in_batch(
         is_pinned: false,
     };
     harness_runtime::TowerEngine::merge_hot_file_entry(hot_files, entry);
+}
+
+/// Adds the files that a batch has changed.
+pub(super) fn add_changed_files(hot_files: &mut Vec<harness_context::HotFileEntry>, report: &BatchReport) {
+    for change in report.changes.iter().filter(|change| !change.is_unchanged()) {
+        upsert_hot_file_in_batch(hot_files, &change.path, &change.after_rev_short);
+    }
 }
 
 /// 从 read / h.read 返回载荷提取 (path, rev_short)。
@@ -502,9 +508,6 @@ impl SessionRunCodeHost {
             }
         }
         if tool == "h.read_many" {
-            if !is_supported_gateway_tool("h.read") || is_mutating_tool("h.read") {
-                return Err(ToolsError::PermissionDenied("read_many requires read-only file access".into()));
-            }
             let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
             let values = if let Some(k) = keeper {
                 k.scan(self, cancel.as_ref().unwrap(), |token| harness_tools::read_many(&root, &args, Some(&token)))?
@@ -522,11 +525,7 @@ impl SessionRunCodeHost {
             let mut input = args;
             input["action"] = json!("wait");
             let wait = self.async_cancel.child_token();
-            let hook_id = cancel.as_ref().and_then(|c| {
-                let wait = wait.clone();
-                c.register_abort_hook(move || wait.cancel())
-            });
-            let _guard = RpcCancelHookGuard { cancel, hook_id };
+            let _hook = AbortHook::cancels(cancel.as_ref(), &wait);
             let (value, changes) = self
                 .tokio_handle
                 .block_on(runner.child_results(&input, &wait, keeper.map(|k| (k, &*self))))
@@ -540,7 +539,7 @@ impl SessionRunCodeHost {
                     "PERMISSION_DENIED: session_logs is not enabled for this session".to_owned(),
                 ));
             }
-            return Ok(session_logs_result(&self.store, &self.session_id, &args));
+            return Ok(session_logs_result(&self.store, &self.session_id, &args)?);
         }
         if name == "evidence_slice" {
             let gw = self.gateway.lock().expect("gateway");
@@ -557,10 +556,11 @@ impl SessionRunCodeHost {
             }
             return browser::call_sync(self, args, cancel, keeper);
         }
-        if matches!(tool, "bash" | "h.bash")
-            && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some())
-        {
-            return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
+        if matches!(tool, "bash" | "h.bash") {
+            if args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some() {
+                return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
+            }
+            harness_tools::BashCall::parse(&args)?;
         }
         if !is_supported_gateway_tool(tool) {
             return Err(ToolsError::CapabilityUnsupported(format!(
@@ -604,36 +604,33 @@ impl SessionRunCodeHost {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
             let ws_root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
-            let resources = permissions::approval_resources_in_workspace(&args, Some(&ws_root));
-            let always =
-                !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
+            let resources = permissions::approval_resources(tool, &args, Some(&ws_root));
             let policy = if detached {
-                self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into())
+                self.pinned_policy.as_deref().map_or(ApprovalPolicy::DenyUnapproved, ApprovalPolicy::from)
             } else {
-                self.policy.lock().expect("policy").clone()
+                ApprovalPolicy::from(self.policy.lock().expect("policy").as_str())
             };
-            let resuming = keeper.is_some_and(|k| k.resuming_approval(tool));
-            if resuming
-                || (policy != "auto_approve" && !(policy == "auto_edits" && is_file_write_tool(tool)) && !always)
-            {
+            let gate = if keeper.is_some_and(|k| k.resuming_approval(tool)) {
+                Gate::Ask
+            } else {
+                policy.gate(is_file_write_tool(tool), || {
+                    let names = [tool, action];
+                    !detached && self.permissions.always_allows(&self.permission_session, &names, &resources)
+                })
+            };
+            if gate != Gate::Allow {
                 if detached {
                     return Err(ToolsError::PermissionDenied(
                         "PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into(),
                     ));
                 }
-                if !resuming && policy == "deny_unapproved" {
-                    return Err(ToolsError::PermissionDenied(format!(
-                        "PERMISSION_DENIED: policy '{}' forbids unapproved '{tool}'",
-                        policy
-                    )));
+                if gate == Gate::Deny {
+                    return Err(ToolsError::PermissionDenied(permissions::denied(tool)));
                 }
 
+                // Not a child of the script's token: the message tells which of the two ended the wait.
                 let rpc_async_cancel = CancellationToken::new();
-                let hook_id = cancel.as_ref().and_then(|c| {
-                    let ac = rpc_async_cancel.clone();
-                    c.register_abort_hook(move || ac.cancel())
-                });
-                let _hook_guard = RpcCancelHookGuard { cancel: cancel.clone(), hook_id };
+                let _hook = AbortHook::cancels(cancel.as_ref(), &rpc_async_cancel);
 
                 let decision = if let Some(k) = keeper {
                     self.tokio_handle.block_on(k.permission(
@@ -694,11 +691,7 @@ impl SessionRunCodeHost {
         if name == "image_gen" {
             let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
             let wait = self.async_cancel.child_token();
-            let hook_id = cancel.as_ref().and_then(|c| {
-                let wait = wait.clone();
-                c.register_abort_hook(move || wait.cancel())
-            });
-            let _guard = RpcCancelHookGuard { cancel, hook_id };
+            let _hook = AbortHook::cancels(cancel.as_ref(), &wait);
             let result =
                 self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
             if let Some(job) = &self.h_summary.receipt_job {
@@ -1179,12 +1172,8 @@ pub(super) fn cap_model_output(store: &Store, session_id: &str, out: String, cap
             &blob.blake3,
             harness_store::EvidenceHandleMeta {
                 captured_bytes: full.len(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                stdout_lossy: false,
-                stderr_lossy: false,
-                streams_merged_not_interleaved: false,
                 source_tool: harness_store::RUN_CODE_OUTPUT_SOURCE.to_owned(),
+                ..Default::default()
             },
         )
     });

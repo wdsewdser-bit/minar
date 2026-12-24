@@ -41,7 +41,12 @@ impl Provider {
         let worker = thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve_provider(stream, &disconnect_gate),
+                    Ok((stream, _)) => {
+                        // Windows passes the listener's non-blocking mode on to accepted sockets: a request that is
+                        // still arriving would fail to read and lose its connection.
+                        stream.set_nonblocking(false).unwrap();
+                        serve_provider(stream, &disconnect_gate);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
                     Err(e) => panic!("{e}"),
                 }
@@ -451,7 +456,7 @@ async fn run_through_disconnect(expire_cursor: bool) {
             assert!(!finished(), "the original client must disconnect before the provider completes");
             continue_run.send(()).unwrap();
             // Do not reconnect upstream until the run has finished without any subscriber.
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while !finished() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }

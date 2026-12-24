@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
-import { explainError } from "./providerCore.ts";
+import { explainError } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
 import {
   CONSTRAINT_MAX_BYTES,
   type ConstraintView,
@@ -45,7 +46,7 @@ export function SessionConstraintCard(props: {
       setDraft(view.constraint?.text ?? "");
       setRevoke(false);
     } catch (e) {
-      if (ticket === generation) setError(explainError(e instanceof Error ? e.message : String(e)));
+      if (ticket === generation) setError(explainError(e));
     } finally {
       if (ticket === generation) setLoading(false);
     }
@@ -83,7 +84,7 @@ export function SessionConstraintCard(props: {
       setFeedback(text === null ? "已停用" : "已保存");
       await load(ticket);
     } catch (e) {
-      if (ticket === generation) setError(explainError(e instanceof Error ? e.message : String(e)));
+      if (ticket === generation) setError(explainError(e));
     } finally {
       if (ticket === generation) setSaving(false);
     }
@@ -160,7 +161,7 @@ export function SessionConstraintCard(props: {
                   {(card) => (
                     <p class="muted" title={card.source.device_id}>
                       来源：{card.source.device_label || "管理设备"}确认 · 修订 {card.source.seq} ·{" "}
-                      {new Date(card.source.at_ms).toLocaleString()}
+                      {formatTime(card.source.at_ms)}
                     </p>
                   )}
                 </Show>

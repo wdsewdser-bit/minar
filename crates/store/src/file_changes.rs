@@ -95,6 +95,7 @@ impl Change {
 
 struct ChangeRow {
     change: Change,
+    path_display: String,
     operation: String,
     phase: String,
 }
@@ -102,7 +103,8 @@ struct ChangeRow {
 fn load_change(tx: &Transaction<'_>, id: &str) -> Result<Option<ChangeRow>, StoreError> {
     Ok(tx
         .query_row_cached(
-            "SELECT workspace_id, path_key, before_blake3, call_id, operation, phase FROM file_change WHERE id = ?1",
+            "SELECT workspace_id, path_key, before_blake3, call_id, path_display, operation, phase
+             FROM file_change WHERE id = ?1",
             params![id],
             |row| {
                 let change = Change {
@@ -112,10 +114,20 @@ fn load_change(tx: &Transaction<'_>, id: &str) -> Result<Option<ChangeRow>, Stor
                     before_blake3: row.get(2)?,
                     call_id: row.get(3)?,
                 };
-                Ok(ChangeRow { change, operation: row.get(4)?, phase: row.get(5)? })
+                Ok(ChangeRow { change, path_display: row.get(4)?, operation: row.get(5)?, phase: row.get(6)? })
             },
         )
         .optional()?)
+}
+
+/// Lets a client list a change without the tool result, which may be truncated or not replayed:
+/// the path as the user spells it (path_key is lower case on Windows) and the size of the edit.
+fn describe_applied_change(payload: &mut Value, path_display: &str, unified_diff: &str) {
+    // Everything before the first hunk is a file header, not an edit.
+    let hunks = || unified_diff.lines().skip_while(|line| !line.starts_with("@@ "));
+    payload["path"] = path_display.into();
+    payload["lines_added"] = hunks().filter(|line| line.starts_with('+')).count().into();
+    payload["lines_removed"] = hunks().filter(|line| line.starts_with('-')).count().into();
 }
 
 fn append_change_event(
@@ -197,6 +209,9 @@ impl Store {
             };
             let mut payload = change.payload(&phase);
             payload["after_blake3"] = json!(after);
+            if phase == "applied" {
+                describe_applied_change(&mut payload, &path_display, &unified_diff);
+            }
             let metadata = match origin {
                 Some((job, run)) => {
                     payload["bridge_job_id"] = json!(job);
@@ -322,6 +337,7 @@ impl Store {
             let (_, after) = snapshots.commit(tx, &cfg.root_dir, at_ms, created)?;
             let mut payload = row.change.payload("applied");
             payload["after_blake3"] = json!(after);
+            describe_applied_change(&mut payload, &row.path_display, &unified_diff);
             let gseq = append_change_event(tx, &session_id, &event_id, at_ms, &payload)?.gseq;
             tx.execute_cached(
                 "UPDATE file_change

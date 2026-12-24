@@ -113,9 +113,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
 export interface PresetMeta {
   id: FeaturePreset;
   zh: string;
-  en: string;
   descZh: string;
-  descEn: string;
   highlights: string[];
 }
 
@@ -123,25 +121,19 @@ export const PRESET_META: PresetMeta[] = [
   {
     id: "ultra_saver",
     zh: "节省上下文",
-    en: "Context Saver",
     descZh: "以 run_code 精简工具入口运行，自动压缩长对话、折叠日志并开启行为防循环保护。",
-    descEn: "Use a compact tool set and compress context without prefetching code.",
     highlights: ["精简工具入口", "长对话压缩", "日志折叠", "防循环提醒"],
   },
   {
     id: "balanced",
     zh: "均衡模式",
-    en: "Balanced",
     descZh: "使用读、写、改、执行命令等独立工具，保留长对话压缩、语法预检与防滑坡保护。",
-    descEn: "Use separate tools and keep history compaction without prefetching code.",
     highlights: ["独立工具集", "长对话压缩", "语法预检", "低干预"],
   },
   {
     id: "vanilla_classic",
     zh: "原生经典模式",
-    en: "Vanilla Classic",
     descZh: "使用独立工具并关闭各类历史压缩与行为干预，保留浏览器、截图预览与订阅额度记录。",
-    descEn: "Use separate tools without history compaction; keep the browser, screenshot previews, and quota tracking.",
     highlights: ["独立工具集", "原样保留历史", "零行为干预"],
   },
 ];
@@ -158,20 +150,18 @@ export type FeatureCategory = "context" | "tooling" | "routing" | "subagents" | 
 export interface FeatureCategoryMeta {
   id: FeatureCategory;
   title: string;
-  subtitle: string;
 }
 
 export const FEATURE_CATEGORIES: ReadonlyArray<FeatureCategoryMeta> = [
-  { id: "context", title: "上下文与换窗", subtitle: "管理窗口上限、自动换窗阈值、历史压缩、图片留存与思考清理。" },
-  { id: "tooling", title: "工具面与安全预检", subtitle: "控制工具暴露形式、写后语法/编译预检、日志折叠与浏览器能力。" },
-  { id: "routing", title: "路由与防滑坡", subtitle: "在轻量档连续遇阻或反复无效尝试时提供保护与辅助。" },
-  { id: "subagents", title: "子代理与用量追踪", subtitle: "管理子代理并行派发与按回合记录订阅额度变化。" },
-  { id: "experimental", title: "实验功能", subtitle: "面向特定通道或实验场景的可选增强，按需启用。" },
+  { id: "context", title: "上下文与换窗" },
+  { id: "tooling", title: "工具面与安全预检" },
+  { id: "routing", title: "路由与防滑坡" },
+  { id: "subagents", title: "子代理与用量追踪" },
+  { id: "experimental", title: "实验功能" },
 ];
 
 export interface FeatureFlagMeta {
   descZh: string;
-  descEn?: string;
   key: BooleanFeatureKey;
   zh: string;
   en: string;
@@ -210,8 +200,6 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     zh: "回合结束后清掉旧的思考内容",
     en: "Strip Outdated Thinking",
     descZh: "在后端支持时，不再把已结束的旧思考带入后续回合；工具调用理由始终选填。",
-    descEn:
-      "Omit sealed historical thinking from later turns on supported backends. Tool rationales are always optional.",
     group: "core",
     category: "context",
   },

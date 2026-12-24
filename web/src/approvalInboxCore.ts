@@ -15,21 +15,8 @@ export interface ApprovalInboxSnapshot {
   items: InboxSession[];
 }
 
-export function approvalInboxAvailable(
-  methods: readonly string[],
-  unsupported: Readonly<Record<string, boolean>>,
-  scopes: readonly string[],
-): boolean {
-  return (
-    methods.includes(APPROVAL_INBOX_METHOD) &&
-    !unsupported[APPROVAL_INBOX_METHOD] &&
-    scopes.includes("read") &&
-    scopes.includes("approve")
-  );
-}
-
 export async function readApprovalInbox(client: Pick<HarnessRpcClient, "call">): Promise<ApprovalInboxSnapshot> {
-  const result = await client.call<ApprovalInboxSnapshot>(APPROVAL_INBOX_METHOD, {});
+  const result = await client.call<ApprovalInboxSnapshot>("permission.inbox", {});
   if (
     !Array.isArray(result?.items) ||
     !Number.isFinite(result.as_of_ms) ||

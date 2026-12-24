@@ -63,12 +63,13 @@ use crate::{
 };
 
 mod backend_streams;
+use backend_streams::{BackendStreamAdapter, LiveBridgeStream, StepIdentity, StepIds, StepWindow, TurnLiveState};
 mod checkpoints;
 mod ready_deltas;
-use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;
 use checkpoints::load_backend_resume;
 use checkpoints::pending_backend_context;
+use checkpoints::BackendCheckpointSink;
 mod provider_backend;
 use provider_backend::message_text;
 mod keeper_run_code;
@@ -87,27 +88,26 @@ use prefetch_model::NoopPrefetchEvents;
 mod prefetch_context;
 use prefetch_context::collect_prefetch_bounded;
 #[cfg(test)]
-pub(crate) use prefetch_context::collect_prefetch_candidates;
+use prefetch_context::collect_prefetch_candidates;
 #[cfg(test)]
 use prefetch_context::collect_prefetch_context;
 use prefetch_context::normalize_candidate_path;
 #[cfg(test)]
 use prefetch_context::prefetch_output_excerpt;
 use prefetch_context::query_session_logs;
-#[cfg(test)]
-use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
 mod permission_inbox;
 mod permissions;
+use permissions::tool_permission_preview;
 mod tool_dispatch;
 
-pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "上下文占用较高，连续多轮没有新增读取得到的证据或文件修改。若在重复探索，请收敛范围或验证已有结论；不要为了提示而改文件。";
 use tool_dispatch::canonical_permission_action;
 use tool_dispatch::gateway_slump_signal;
 use tool_dispatch::is_file_write_tool;
 use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
-use tool_dispatch::tool_permission_preview;
+use tool_dispatch::off_worker;
+pub(crate) use tool_dispatch::HIGH_CONTEXT_STALL_MESSAGE;
 mod image_gen;
 mod run_code_host;
 use harness_server_export::{makefun_atif, makefun_deliver};
@@ -123,6 +123,7 @@ use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
 mod session_constraint;
 mod session_settings;
+mod stored_settings;
 use session_settings::parse_session_selector;
 use session_settings::parse_thinking;
 use session_settings::parse_tier;
@@ -158,77 +159,12 @@ pub struct ProviderEntry {
     pub provider: Option<Arc<dyn RequestProvider>>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct TurnLiveState {
-    session_id: String,
-    agy_gateway_route: Option<bool>,
-    message_id: String,
-    last_step_id: String,
-    step_has_emitted: bool,
-    run_started_emitted: bool,
-    #[serde(default)]
-    hot_persist_failed: bool,
-    rev: u64,
-    text: String,
-    reasoning: String,
-    #[serde(default)]
-    thinking_tokens: Option<u64>,
-}
-
-/// 包装 ModelStream，整回合共用同一 message_id 与单调 revision 推送 LiveBlock，确保回合结束时一次性退役。
-/// Wraps ModelStream using one message_id and monotonic rev per turn so turn finalization retires all live state.
-struct LiveBridgeStream {
-    inner: ModelStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    step_id: String,
-    live_state: Arc<Mutex<TurnLiveState>>,
-    provider_id: String,
-    model_id: String,
-    context_window: Option<u64>,
-    context_window_source: Option<String>,
-    physical_window: Option<u64>,
-    clamped: bool,
-    run_id: String,
-    has_context_snapshot: bool,
-    hot_durable: bool,
-    part_failure: Option<Arc<Mutex<Option<String>>>>,
-    pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
-    stream_open: Arc<AtomicBool>,
-}
-
-/// 把后端原生会话引用写回 store，供重启后按会话续接。
-/// Sink persisting backend-native resume refs so a restarted process resumes the same conversation.
-#[derive(Clone)]
-struct BackendCheckpointSink {
-    store: Store,
-    session_id: String,
-    backend_kind: String,
-}
-
-/// 多供应商运行时后端 / Multi-provider RuntimeBackend backed by RequestProviders.
-struct AgyModelStreamAdapter {
-    inner: BackendStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    run_id: String,
-    /// 重启后期望续接的原生引用；用于检测后端静默另起新会话。
-    expected_resume_ref: Option<String>,
-    /// 事件中的 checkpoint 引用 -> 可用于续接的原生会话引用
-    /// （agy: conversation_id；claude: claude_session_id）。
-    resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
-    checkpoint_sink: Option<BackendCheckpointSink>,
-    persisted_ref: Option<String>,
-    warned_divergence: bool,
-    checkpoints_committed: bool,
-    pending_context_ack: Option<u64>,
-}
-
 struct RegisteredProvider {
     entry: ProviderEntry,
     keeper: Arc<crate::cache_keepalive::ProviderRegistration>,
 }
 
+/// The runtime backend: every provider channel behind one `RuntimeBackend`.
 pub struct ProviderRegistry {
     pub(crate) chatgpt: Arc<harness_providers::chatgpt::session::ChatGptSession>,
     pub(crate) agy_accounts: Arc<harness_providers::agy_accounts::AgyAccountSession>,
@@ -273,8 +209,10 @@ struct SessionBackend {
     session_id: String,
     provider: Mutex<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
+    observations: crate::prefetch_outcome::TurnObservations,
 }
-/// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
+
+/// How long each stage of a turn's prefetch took, and what the prefetch decided.
 #[derive(Default, Clone, Debug, serde::Serialize)]
 struct PrefetchStageTimings {
     collect_fs_ms: u64,
@@ -338,21 +276,11 @@ pub enum PermissionDecisionKind {
     Reject,
 }
 
-struct PendingPermission {
-    call_id: String,
-    session_id: String,
-    background_child: Option<String>,
-    action: String,
-    waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
-    resolved_decision: Option<PermissionDecisionKind>,
-    expires_at_ms: i64,
-    seq: u64,
-}
-
 /// 权限门禁管理器 / In-flight permission request manager backed by Dispatcher.
+#[derive(Clone)]
 pub struct PermissionManager {
     dispatcher: Dispatcher,
-    entries: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    entries: Arc<Mutex<HashMap<String, Arc<permissions::PendingPermission>>>>,
     // Populated only for detached executions. Regular tools must not scan historical approvals.
     hot_resends: Arc<Mutex<HashMap<String, String>>>,
     always_rules: Arc<Mutex<BTreeSet<(String, String)>>>,
@@ -388,8 +316,6 @@ pub struct SessionToolRunner {
     team_job: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
-    /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
-    quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
     window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
@@ -438,11 +364,6 @@ struct SessionRunCodeHost {
     slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
     observations: crate::prefetch_outcome::TurnObservations,
     pub(super) h_summary: run_code_host::HSummaryTracker,
-}
-
-struct RpcCancelHookGuard {
-    cancel: Option<CancelToken>,
-    hook_id: Option<u64>,
 }
 
 struct ActiveSessionState {
@@ -496,7 +417,7 @@ pub struct RuntimeService {
 }
 
 mod hot;
-pub use hot::HOT_HANDOFF_VERSION;
+pub use hot::{HotDetachError, HOT_HANDOFF_VERSION};
 mod config_tiers;
 mod context_usage;
 mod data_controls;
@@ -600,9 +521,6 @@ impl RuntimeService {
         svc
     }
 
-    /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。
-    /// 返回 (agy 会话数, claude 会话数)。
-    /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
     pub fn startup_warnings(&self) -> &[String] {
         &self.startup_warnings
     }
@@ -665,6 +583,8 @@ impl RuntimeService {
         self.registry.mcp_host.shutdown();
     }
 
+    /// Shut down both backend bridges and their child processes when the service ends, bounded by the timeout.
+    /// Returns how many sessions of AGY and of Claude it closed.
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
         if let Some(sidecar) = &self.registry.agy_gateway_sidecar {
             sidecar.shutdown(timeout).await;
@@ -700,23 +620,17 @@ mod review_feature_signal_tests {
     }
 }
 #[cfg(test)]
-#[path = "runtime_bridge/attachment_tests.rs"]
 mod attachment_tests;
-#[path = "runtime_bridge/browser.rs"]
 mod browser;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
 mod cache_keepalive_off_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_tests.rs"]
 mod cache_keepalive_tests;
 #[cfg(test)]
 mod chatgpt_tests;
-#[path = "runtime_bridge/tool_display.rs"]
 pub(crate) mod tool_display;
 
 #[cfg(test)]
-#[path = "runtime_bridge/claude_channel_tests.rs"]
 mod claude_channel_tests;
 #[cfg(test)]
 mod d4_behavior_gate_tests;
@@ -753,14 +667,12 @@ mod revert_preview_tests;
 mod revert_target_tests;
 #[cfg(test)]
 mod session_list_tests;
-#[path = "runtime_bridge/subagent.rs"]
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;
 #[cfg(test)]
 mod thinking_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/tool_image_tests.rs"]
 mod tool_image_tests;
 #[cfg(test)]
 pub(crate) mod w11_review_tests;

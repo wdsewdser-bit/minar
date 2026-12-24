@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
-import { zhReason as zhOnly } from "./prefs.ts";
+import { Choices } from "./components/Choices.tsx";
+import { zhReason } from "./lib/text.ts";
 import {
   autoThinkingReason,
   displayTarget,
@@ -110,7 +111,7 @@ export function ModelChoice(props: {
           label: modelOptionLabel(m, p, props.pool),
           disabled: !p.available,
           group,
-          hint: p.available ? undefined : zhOnly(p.reason),
+          hint: p.available ? undefined : zhReason(p.reason),
         });
       return list;
     });
@@ -166,7 +167,7 @@ export function ModelChoice(props: {
             inherited()
               ? props.inherit?.label
               : selected()
-                ? `${selected()!.provider_id}：${zhOnly(selected()!.reason)}`
+                ? `${selected()!.provider_id}：${zhReason(selected()!.reason)}`
                 : "供应商未配置"
           }
         />
@@ -193,7 +194,7 @@ export function ModelChoice(props: {
               class="icon-btn mc-recheck"
               disabled={props.disabled}
               aria-label={`重新检测 ${p().provider_id}`}
-              title={`重新检测 ${p().provider_id}（当前：${zhOnly(p().reason)}）`}
+              title={`重新检测 ${p().provider_id}（当前：${zhReason(p().reason)}）`}
               onClick={() => void props.onRecheck(p().provider_id)}
             >
               <Icon name="refresh" size={14} />
@@ -213,7 +214,7 @@ export function ModelChoice(props: {
       >
         <span class="mc-warn">
           <Show when={!selected()?.available}>
-            <span class="warn-text">{zhOnly(selected()?.reason ?? "供应商未配置")}</span>
+            <span class="warn-text">{zhReason(selected()?.reason ?? "供应商未配置")}</span>
             <button type="button" class="btn-link" onClick={props.onConfigure}>
               供应商与账户
             </button>
@@ -330,6 +331,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
     }
   };
   const tierList = () => props.tiers.map((t) => t.tier);
+  const thinkingChoices = () => (props.thinkingAutoEnabled ? (["auto", ...levels()] as const) : levels());
   return (
     <div class="mt-panel">
       <div class="mt-sec">
@@ -373,7 +375,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                 <div class="select-group">
                   <span>{g.p.provider_id}</span>
                   <Show when={!g.p.available}>
-                    <span class="warn-text" title={zhOnly(g.p.reason)}>
+                    <span class="warn-text" title={zhReason(g.p.reason)}>
                       {unavailableProviderLabel(g.p)}
                     </span>
                   </Show>
@@ -381,7 +383,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                     type="button"
                     class="icon-btn mt-recheck"
                     aria-label={`重新检测 ${g.p.provider_id}`}
-                    title={`重新检测（当前：${zhOnly(g.p.reason)}）`}
+                    title={`重新检测（当前：${zhReason(g.p.reason)}）`}
                     onClick={() => void props.onRecheck(g.p.provider_id)}
                   >
                     <Icon name="refresh" size={12} />
@@ -442,35 +444,24 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
               : "未选模型"}
           </span>
         </div>
-        <div class="mt-levels" role="radiogroup" aria-label="思考强度">
-          <Show when={props.thinkingAutoEnabled}>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={props.thinkingAuto}
-              class={props.thinkingAuto ? "on" : ""}
-              disabled={props.disabled || !!autoReason() || target().default_thinking === "persistent"}
-              title={autoReason() ?? `自动（基准 ${thinkingLabel(props.thinkingBaseline)}）`}
-              onClick={props.onAutoThinking}
-            >
-              自动
-            </button>
-          </Show>
-          <For each={levels()}>
-            {(l) => (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={!props.thinkingAuto && target().default_thinking === l}
-                class={!props.thinkingAuto && target().default_thinking === l ? "on" : ""}
-                disabled={props.disabled || !selected()?.available}
-                onClick={() => props.onThinking(l)}
-              >
-                {THINKING_LABELS[l]}
-              </button>
-            )}
-          </For>
-        </div>
+        <Choices
+          label="思考强度"
+          class="mt-levels"
+          manual
+          options={thinkingChoices()}
+          value={props.thinkingAuto ? "auto" : target().default_thinking}
+          onChange={(id) => (id === "auto" ? props.onAutoThinking() : props.onThinking(id))}
+          disabled={(id) =>
+            props.disabled ||
+            (id === "auto" ? !!autoReason() || target().default_thinking === "persistent" : !selected()?.available)
+          }
+          attrs={(id) => ({
+            title:
+              id === "auto" ? (autoReason() ?? `自动（基准 ${thinkingLabel(props.thinkingBaseline)}）`) : undefined,
+          })}
+        >
+          {(id) => (id === "auto" ? "自动" : THINKING_LABELS[id])}
+        </Choices>
         <Show when={levels().length <= 1}>
           <p class="mt-note">
             此模型不支持调节思考强度
@@ -489,35 +480,25 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
             <span>档位</span>
             <span class="muted">换档会改用该档绑定的模型</span>
           </div>
-          <div class="mt-levels" role="radiogroup" aria-label="会话档位">
-            <Show when={props.tierAutoEnabled}>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={props.tierAuto}
-                class={props.tierAuto ? "on" : ""}
-                disabled={props.disabled}
-                onClick={() => props.onTier("auto")}
-              >
-                自动
-              </button>
-            </Show>
-            <For each={tierList()}>
-              {(t) => (
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={!props.tierAuto && props.tierValue === t}
-                  class={!props.tierAuto && props.tierValue === t ? "on" : ""}
-                  disabled={props.disabled || !props.tierReady(t)}
-                  title={props.tierReady(t) ? props.tiers.find((x) => x.tier === t)?.primary.model_id : "未配置"}
-                  onClick={() => props.onTier(t)}
-                >
-                  {t}
-                </button>
-              )}
-            </For>
-          </div>
+          <Choices
+            label="会话档位"
+            class="mt-levels"
+            manual
+            options={props.tierAutoEnabled ? ["auto", ...tierList()] : tierList()}
+            value={props.tierAuto ? "auto" : props.tierValue}
+            onChange={props.onTier}
+            disabled={(id) => props.disabled || (id !== "auto" && !props.tierReady(id))}
+            attrs={(id) => ({
+              title:
+                id === "auto"
+                  ? undefined
+                  : props.tierReady(id)
+                    ? props.tiers.find((x) => x.tier === id)?.primary.model_id
+                    : "未配置",
+            })}
+          >
+            {(id) => (id === "auto" ? "自动" : id)}
+          </Choices>
         </div>
       </Show>
     </div>

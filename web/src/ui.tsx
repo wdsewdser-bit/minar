@@ -1,5 +1,5 @@
 import { createSignal, For, type JSX, onCleanup, Show } from "solid-js";
-import { isServer, Portal } from "solid-js/web";
+import { Portal } from "solid-js/web";
 import { registerModal, registerPopoverOwner } from "./modalStack.ts";
 import {
   computePopoverStyle,
@@ -9,14 +9,12 @@ import {
   popoverInteractions,
 } from "./uiCore.ts";
 
-/** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
-const ICONS: Record<string, string> = {
+const ICONS = {
   plus: "M12 5v14M5 12h14",
   more: "M6.3 12a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM13.3 12a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM20.3 12a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0z",
   search: "M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16zM21 21l-4.3-4.3",
   gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z",
   server: "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01",
-  phone: "M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM11 18h2",
   logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
   ledger: "M4 4h12a4 4 0 0 1 4 4v12H8a4 4 0 0 1-4-4zM8 9h8M8 13h6",
   close: "M6 6l12 12M18 6L6 18",
@@ -37,7 +35,6 @@ const ICONS: Record<string, string> = {
   trash: "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14",
   edit: "M4 20h4L19 9l-4-4L4 16zM14 6l4 4",
   shield: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
-  sliders: "M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4",
   file: "M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5",
   cpu: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4",
   lock: "M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4",
@@ -45,17 +42,15 @@ const ICONS: Record<string, string> = {
   panel: "M4 5h16v14H4zM14.5 5v14",
   agents:
     "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20a6.5 6.5 0 0 1 13 0M16 4.3a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8",
-  folder: "M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z",
   clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2",
   chat: "M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H9l-4 4v-4.2A1.5 1.5 0 0 1 4 14.5z",
   fork: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9",
-  terminal: "M4 17l6-6-6-6M12 19h8",
-  zap: "M13 2L3 14h9l-1 8 10-12h-9l1-8z",
-  layers: "M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
-  play: "M6 4l14 8-14 8V4z",
 };
 
-export function Icon(props: { name: keyof typeof ICONS | string; size?: number; class?: string }) {
+export type IconName = keyof typeof ICONS;
+
+/** A small stroke icon in the colour of the text around it. */
+export function Icon(props: { name: IconName; size?: number; class?: string }) {
   const size = () => props.size ?? 16;
   return (
     <svg
@@ -70,7 +65,7 @@ export function Icon(props: { name: keyof typeof ICONS | string; size?: number; 
       stroke-linejoin="round"
       aria-hidden="true"
     >
-      <path d={ICONS[props.name] ?? ""} />
+      <path d={ICONS[props.name]} />
     </svg>
   );
 }
@@ -94,8 +89,6 @@ export function Popover(props: {
   disabled?: boolean;
   role?: "menu" | "dialog" | "listbox";
   width?: number;
-  /** 关闭时也保留面板 DOM（隐藏），供读屏、SSR 与测试读取选项 / Keep the panel mounted (hidden) while closed. */
-  keepMounted?: boolean;
   /** 打开时先聚焦的元素选择器 / Selector focused first on open. */
   focusSelector?: string;
   /** Keep open on viewport changes and dismiss on outside click rather than pointerdown. */
@@ -193,7 +186,6 @@ export function Popover(props: {
       role={props.role ?? "dialog"}
       aria-label={props.ariaLabel}
       style={pos()}
-      hidden={!open()}
     >
       {props.children(() => close())}
     </div>
@@ -217,17 +209,8 @@ export function Popover(props: {
       >
         {props.label}
       </button>
-      <Show when={!isServer} fallback={<Show when={props.keepMounted}>{panelEl()}</Show>}>
-        <Show
-          when={props.keepMounted}
-          fallback={
-            <Show when={open()}>
-              <Portal>{panelEl()}</Portal>
-            </Show>
-          }
-        >
-          <Portal>{panelEl()}</Portal>
-        </Show>
+      <Show when={open()}>
+        <Portal>{panelEl()}</Portal>
       </Show>
     </>
   );
@@ -235,7 +218,7 @@ export function Popover(props: {
 
 export interface MenuItem {
   label: string;
-  icon?: string;
+  icon?: IconName;
   danger?: boolean;
   disabled?: boolean;
   hint?: string;
@@ -406,10 +389,7 @@ export interface SelectOption {
   group?: string;
 }
 
-/**
- * 统一下拉：替代原生 <select>，深色主题下不再出现白边方框；选项常驻 DOM（隐藏），键盘上下键可选 /
- * Custom listbox replacing native selects; options stay mounted (hidden) for a11y and SSR.
- */
+/** A listbox in place of the native select, which ignores the theme. The options exist only while it is open. */
 export function Select(props: {
   value: string;
   options: SelectOption[];
@@ -437,7 +417,6 @@ export function Select(props: {
   return (
     <Popover
       role="listbox"
-      keepMounted
       ariaLabel={props.ariaLabel}
       title={props.title ?? current()?.hint ?? props.ariaLabel}
       triggerClass={`select-trigger ${props.class ?? ""}`}

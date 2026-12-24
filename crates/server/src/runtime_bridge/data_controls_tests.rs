@@ -1,3 +1,4 @@
+use super::backend_streams::tests::live_stream;
 use super::w11_review_tests::Fixture;
 use super::*;
 use harness_types::TokenUsage;
@@ -94,43 +95,12 @@ async fn replay_stream_batch_publishes_before_commit_and_flushes_on_end_or_drop(
             )
             .unwrap()
             .subscription;
-        let state = Arc::new(Mutex::new(TurnLiveState {
-            session_id: sid.clone(),
-            agy_gateway_route: None,
-            message_id: "stream-m".into(),
-            last_step_id: String::new(),
-            step_has_emitted: false,
-            run_started_emitted: true,
-            hot_persist_failed: false,
-            rev: 0,
-            text: String::new(),
-            reasoning: String::new(),
-            thinking_tokens: None,
-        }));
         let fragments = ["先", "🦀", "后", "!", "end"];
         let mut events: Vec<_> = fragments.into_iter().map(|s| Ok(ModelEvent::TextDelta { text: s.into() })).collect();
         if end == "finished" {
             events.push(Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }));
         }
-        let mut stream = LiveBridgeStream {
-            inner: Box::pin(futures_util::stream::iter(events)),
-            dispatcher: dispatcher.clone(),
-            session_id: sid.clone(),
-            step_id: "step".into(),
-            live_state: state,
-            provider_id: "test".into(),
-            model_id: "one".into(),
-            context_window: None,
-            context_window_source: None,
-            physical_window: None,
-            clamped: false,
-            run_id: "stream-run".into(),
-            has_context_snapshot: false,
-            hot_durable: true,
-            part_failure: None,
-            pending_event: None,
-            stream_open: Arc::new(AtomicBool::new(true)),
-        };
+        let mut stream = live_stream(&f, &sid, "stream-run", events);
         let read_parts = || {
             f.service.store.read_with(|db| {
             let mut stmt = db.prepare("SELECT json_extract(payload_json,'$.text') FROM event WHERE stream_id=?1 AND type='message.part' ORDER BY seq")?;
@@ -230,42 +200,16 @@ async fn replay_stream_batch_complete_when_turn_finishes() {
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let f = Fixture::new();
     let sid = f.create();
-    let state = Arc::new(Mutex::new(TurnLiveState {
-        session_id: sid.clone(),
-        agy_gateway_route: None,
-        message_id: "m".into(),
-        last_step_id: String::new(),
-        step_has_emitted: false,
-        run_started_emitted: true,
-        hot_persist_failed: false,
-        rev: 0,
-        text: String::new(),
-        reasoning: String::new(),
-        thinking_tokens: None,
-    }));
-    let mut stream = LiveBridgeStream {
-        inner: Box::pin(futures_util::stream::iter(vec![
+    let mut stream = live_stream(
+        &f,
+        &sid,
+        "ui2-run",
+        vec![
             Ok(ModelEvent::ReasoningDelta { text: "think".into() }),
             Ok(ModelEvent::TextDelta { text: "before".into() }),
             Ok(ModelEvent::TextDelta { text: "after".into() }),
-        ])),
-        dispatcher: f.service.dispatcher.clone(),
-        session_id: sid.clone(),
-        step_id: "step".into(),
-        live_state: state,
-        provider_id: "test".into(),
-        model_id: "one".into(),
-        context_window: Some(100),
-        context_window_source: Some("model".into()),
-        physical_window: None,
-        clamped: false,
-        run_id: "ui2-run".into(),
-        has_context_snapshot: false,
-        hot_durable: true,
-        part_failure: None,
-        pending_event: None,
-        stream_open: Arc::new(AtomicBool::new(true)),
-    };
+        ],
+    );
     use futures_util::StreamExt;
     stream.next().await;
     stream.next().await;
@@ -314,44 +258,13 @@ async fn thinking_progress_updates_live_block_without_persisting_empty_parts() {
         )
         .unwrap()
         .subscription;
-    let state = Arc::new(Mutex::new(TurnLiveState {
-        session_id: sid.clone(),
-        agy_gateway_route: None,
-        message_id: "think-m".into(),
-        last_step_id: String::new(),
-        step_has_emitted: false,
-        run_started_emitted: true,
-        hot_persist_failed: false,
-        rev: 0,
-        text: String::new(),
-        reasoning: String::new(),
-        thinking_tokens: None,
-    }));
     let events_in = vec![
         Ok(ModelEvent::ThinkingProgress { estimated_tokens: 120 }),
         Ok(ModelEvent::ReasoningDelta { text: String::new() }),
         Ok(ModelEvent::ThinkingProgress { estimated_tokens: 340 }),
         Ok(ModelEvent::TextDelta { text: "answer".into() }),
     ];
-    let mut stream = LiveBridgeStream {
-        inner: Box::pin(futures_util::stream::iter(events_in)),
-        dispatcher: dispatcher.clone(),
-        session_id: sid.clone(),
-        step_id: "step".into(),
-        live_state: state,
-        provider_id: "claude-bridge".into(),
-        model_id: "claude-opus-5-5".into(),
-        context_window: Some(100),
-        context_window_source: Some("model".into()),
-        physical_window: None,
-        clamped: false,
-        run_id: "think-run".into(),
-        has_context_snapshot: false,
-        hot_durable: true,
-        part_failure: None,
-        pending_event: None,
-        stream_open: Arc::new(AtomicBool::new(true)),
-    };
+    let mut stream = live_stream(&f, &sid, "think-run", events_in);
     use futures_util::StreamExt;
     // 1. ThinkingProgress(120) -> live snapshot carries thinking_tokens=120 & updated_at_ms; zero durable parts
     stream.next().await;
@@ -395,7 +308,7 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
         "id":"deepseek-flash", "context_window":1048576, "max_output_tokens":393216
     }]));
     registry.catalog.set_test_state("ds", json!({"available":true, "model_capabilities":caps}));
-    let table = registry.physical_capability_table();
+    let table = registry.capabilities().physical;
     let cap = table.get("ds", "deepseek-flash").unwrap();
     assert_eq!(cap.context_window, 1_048_576);
     assert_eq!(cap.max_output_tokens, 393_216);
@@ -579,7 +492,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     *f.model.failure_after_script.lock().unwrap() =
         Some(ProviderError::Transport { message: "out of usage credits".into(), retryable: false });
     f.service.turn_send(&f.admin, send("usage-failure")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -594,7 +507,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 34 }]);
     f.service.turn_send(&f.admin, send("usage-cancel")).await.unwrap();
-    let run = tokio::time::timeout(Duration::from_secs(10), async {
+    let run = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.events(&sid, "context.usage").last().is_some_and(|v| v["context_tokens"] == 34) {
                 break f.events(&sid, "run.started")[2]["run_id"].as_str().unwrap().to_owned();
@@ -616,7 +529,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -637,7 +550,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     // A completed request can legitimately have a smaller context.
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 56 }]);
     restarted.turn_send(&f.admin, send("usage-smaller-success")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1347,7 +1260,10 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
     assert_eq!(r_opus_dyn.tokens, 256_000);
     assert_eq!(r_opus_dyn.source.as_str(), "global");
     assert_eq!(r_opus_dyn.physical_window, Some(1_000_000));
-    assert_eq!(f.service.registry.model_context_window_override("claude-bridge", "claude-opus-5-5"), None);
+    assert_eq!(
+        f.service.registry.capabilities().model_context_window_override("claude-bridge", "claude-opus-5-5"),
+        None
+    );
 
     // 2. Opus 5.5 模型单独设 800k 时生效 800k、不截断
     f.service

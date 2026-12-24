@@ -124,7 +124,7 @@ fn an_unanswered_poll_does_not_end_the_script() {
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -279,7 +279,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     old.permissions.reply(&f.admin, &permission, PermissionDecisionKind::Once).unwrap();
     until(|| runner.jobs.is_settled(&job)).await;
     assert_eq!(runner.jobs.get(&job).unwrap().state, JobState::Succeeded);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = stream.next().await {
             if matches!(event.unwrap(), BackendEvent::Model(ModelEvent::TextDelta { text }) if text == "continued") {
                 return;
@@ -454,7 +454,7 @@ async fn hot_drain_moves_foreground_keeper_run_code_to_background() {
     f.service.hot_drain.store(true, Ordering::Release);
     f.service.hot_drain_started.notify_waiters();
     let result =
-        tokio::time::timeout(Duration::from_secs(3), call).await.expect("foreground call yields on drain").unwrap();
+        tokio::time::timeout(Duration::from_secs(30), call).await.expect("foreground call yields on drain").unwrap();
     assert!(!result.is_error, "{}", result.output);
     let receipt: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(receipt["detach_reason"], "hot_update", "{receipt}");

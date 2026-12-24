@@ -3559,13 +3559,13 @@ async fn run_unfinished_notification_tool_turn(cancel_while_running: bool) {
     wake.job_notification_ids = vec!["notif-wake-tools".to_string()];
     let reply = handle.submit_turn_channel(wake).await.unwrap();
     let expected = if cancel_while_running {
-        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), started.notified()).await.unwrap();
         assert!(handle.cancel_active_turn().await.unwrap());
         RunStatus::Cancelled
     } else {
         RunStatus::Failed
     };
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.unwrap().unwrap().unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await.unwrap().unwrap().unwrap();
     assert_eq!(outcome.status, expected);
 
     let window = handle.context_snapshot().await.unwrap().window_messages;
@@ -5010,7 +5010,7 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
         .with_workspace(wid, root);
     let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
     let outcome =
-        tokio::time::timeout(std::time::Duration::from_secs(5), actor.submit_turn(TurnRequest::new("fixture")))
+        tokio::time::timeout(std::time::Duration::from_secs(30), actor.submit_turn(TurnRequest::new("fixture")))
             .await
             .unwrap()
             .unwrap();

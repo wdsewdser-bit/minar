@@ -43,6 +43,18 @@ impl PatchOp {
     }
 }
 
+/// Every path the patch touches, move targets included, in patch order. `None` when it does not parse.
+pub fn patch_paths(patch: &str) -> Option<Vec<String>> {
+    let mut paths = Vec::new();
+    for op in parse(patch).ok()? {
+        paths.push(op.display_path().to_owned());
+        if let PatchOp::Update { move_to: Some(target), .. } = op {
+            paths.push(target);
+        }
+    }
+    Some(paths)
+}
+
 /// 规划后的单文件动作 / One planned file action.
 #[derive(Debug)]
 pub(crate) enum Planned {

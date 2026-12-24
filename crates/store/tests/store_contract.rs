@@ -477,6 +477,63 @@ fn read_pool_concurrency_empty_blob_and_shutdown() {
 }
 
 #[test]
+fn an_applied_file_change_event_names_the_file_and_counts_its_lines() {
+    use harness_store::CompletePreparedFileChangeRequest;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, ws, sess) = setup_base(&store);
+    let request = |id: &str, phase: &str, diff: &str| RecordFileChangeRequest {
+        change_id: ChangeId::new(id),
+        workspace_id: ws.clone(),
+        session_id: sess.clone(),
+        call_id: None,
+        source_checkpoint_id: None,
+        path_display: "src/App.sql".to_owned(),
+        path_key: "src/app.sql".to_owned(),
+        operation: "replace".to_owned(),
+        before_bytes: Some(b"-- old\nz\n".to_vec()),
+        after_bytes: (phase == "applied").then(|| b"++ new\nx\nz\n".to_vec()),
+        unified_diff: diff.to_owned(),
+        phase: phase.to_owned(),
+        event_id: EventId::new(format!("ev-{id}-{phase}")),
+        at_ms: 100,
+    };
+    let event = |id: &str| -> serde_json::Value {
+        let id = format!("ev-{id}");
+        let raw: String = store
+            .read_with(
+                move |c| Ok(c.query_row("SELECT payload_json FROM event WHERE event_id=?1", [id], |r| r.get(0))?),
+            )
+            .expect("event payload");
+        serde_json::from_str(&raw).expect("payload json")
+    };
+    // The edited lines themselves look like the file headers above them.
+    let diff = "--- src/App.sql\n+++ src/App.sql\n@@ -1,2 +1,3 @@\n--- old\n+++ new\n+x\n z\n";
+
+    store.record_file_change(request("two-phase", "prepared", "")).expect("prepared");
+    assert!(event("two-phase-prepared").get("lines_added").is_none());
+    store
+        .complete_prepared_file_change(CompletePreparedFileChangeRequest {
+            change_id: ChangeId::new("two-phase"),
+            session_id: sess.clone(),
+            after_bytes: Some(b"++ new\nx\nz\n".to_vec()),
+            unified_diff: diff.to_owned(),
+            event_id: EventId::new("ev-two-phase-done"),
+            at_ms: 101,
+        })
+        .expect("applied");
+    store.record_file_change(request("direct", "applied", diff)).expect("applied in one step");
+
+    for id in ["two-phase-done", "direct-applied"] {
+        let event = event(id);
+        assert_eq!(event["path"], "src/App.sql", "{id}");
+        assert_eq!(event["path_key"], "src/app.sql", "{id}");
+        assert_eq!((event["lines_added"].as_u64(), event["lines_removed"].as_u64()), (Some(2), Some(1)), "{id}");
+    }
+}
+
+#[test]
 fn file_change_prepared_lifecycle_and_preflight_status_update() {
     use harness_store::CompletePreparedFileChangeRequest;
 

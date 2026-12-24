@@ -1,3 +1,4 @@
+import { compareSeq } from "../lib/seq.ts";
 import type { ProviderStatus } from "../providerCore.ts";
 import type { HarnessRpcClient } from "../rpcCore.ts";
 import type { DurableEvent, ModelPoolItem, SessionDirectoryItem, TierBindingInfo, WorkspaceInfo } from "../types.ts";
@@ -15,7 +16,7 @@ export interface SessionDirectory {
  */
 export function directoryReplyIsCurrent(replyGseq: string | undefined, appliedGseq: string | undefined): boolean {
   if (replyGseq === undefined || appliedGseq === undefined) return true;
-  return BigInt(replyGseq) >= BigInt(appliedGseq);
+  return compareSeq(replyGseq, appliedGseq) >= 0;
 }
 
 export type CatalogTargets = {
@@ -136,10 +137,26 @@ export async function readOlderTimeline(
     first = false;
     events.push(...page.events);
     if (page.next_cursor == null) return { events, earlier };
-    if (BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(before)) {
+    if (compareSeq(page.next_cursor, after) <= 0 || compareSeq(page.next_cursor, before) >= 0) {
       throw new Error("Invalid history cursor");
     }
     after = page.next_cursor;
+  }
+}
+
+type ContentChunk = { text: string; next_offset: number | null };
+
+/** Reads a long text part by part. An offset that does not advance would repeat the same request forever. */
+async function readChunks(read: (offset: number) => Promise<ContentChunk>): Promise<string> {
+  let offset = 0;
+  let text = "";
+  for (;;) {
+    const chunk = await read(offset);
+    text += chunk.text;
+    if (chunk.next_offset === null) return text;
+    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset)
+      throw new Error("Invalid content offset");
+    offset = chunk.next_offset;
   }
 }
 
@@ -148,20 +165,26 @@ export async function readToolContent(
   sessionId: string,
   seq: string,
 ): Promise<Record<string, unknown>> {
-  let offset = 0;
-  let text = "";
-  for (;;) {
-    const chunk = await client.call<{ text: string; next_offset: number | null }>("tool.content", {
+  return JSON.parse(await readChunks((offset) => client.call("tool.content", { session_id: sessionId, seq, offset })));
+}
+
+export type MessageField = "text" | "reasoning";
+
+export function readMessageContent(
+  client: Pick<HarnessRpcClient, "call">,
+  sessionId: string,
+  messageId: string,
+  field: MessageField,
+): Promise<string> {
+  return readChunks((offset) =>
+    client.call("message.content", {
       session_id: sessionId,
-      seq,
+      message_id: messageId,
       offset,
-    });
-    text += chunk.text;
-    if (chunk.next_offset === null) return JSON.parse(text);
-    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset)
-      throw new Error("Invalid tool content offset");
-    offset = chunk.next_offset;
-  }
+      // Servers without the field only know the text.
+      ...(field === "reasoning" ? { field } : {}),
+    }),
+  );
 }
 
 /** Read a session newest-first: the latest window arrives first, older windows are prepended afterwards. */
@@ -227,7 +250,7 @@ export async function readSessionEventsSince(
     if (!stillOpen()) return collected;
     collected.push(...page.events);
     options.onPage?.(collected);
-    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after)) {
+    if (!page.next_cursor || compareSeq(page.next_cursor, after) <= 0) {
       return collected;
     }
     after = page.next_cursor;
@@ -259,7 +282,7 @@ export async function readArchivedSession(
     if (!stillOpen()) return;
     through ??= page.through_seq;
     history.push(...page.events);
-    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(through)) {
+    if (!page.next_cursor || compareSeq(page.next_cursor, after) <= 0 || compareSeq(page.next_cursor, through) >= 0) {
       apply(history);
       return;
     }

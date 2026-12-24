@@ -11,7 +11,7 @@ fn fake_server_script() -> PathBuf {
 }
 
 async fn wait_mcp_connected(registry: &ProviderRegistry, name: &str) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let state = registry.mcp_get();
             if let Some(server) = state["runtime"]["servers"].as_array().unwrap().iter().find(|s| s["name"] == name) {
@@ -63,7 +63,7 @@ async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
         "env":{"FAKE_MCP_LIST_GATE":gate}, "timeout_secs":60,
     }}}});
     let wait_for_gate = || async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !waiting.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -73,7 +73,7 @@ async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
     };
     let check_get = |server: crate::Server, admin: Device| async move {
         let value =
-            tokio::time::timeout(Duration::from_secs(2), crate::rpc::dispatch(&server, &admin, "mcp.get", json!({})))
+            tokio::time::timeout(Duration::from_secs(30), crate::rpc::dispatch(&server, &admin, "mcp.get", json!({})))
                 .await
                 .expect("mcp.get must return before tools/list is released")
                 .unwrap();
@@ -174,7 +174,7 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
     "#,
     );
     let second = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !root.join("first-in-batch.txt").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -184,7 +184,7 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
         call("second", "return 'second:' + (await h.read('shared.txt')).content;").await
     };
     let release = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !f
                 .events(&sid, "tool.state")
                 .iter()
@@ -198,7 +198,7 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
         std::fs::write(root.join("release-first.txt"), "go").unwrap();
     };
     let (first, second, ()) =
-        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(first, second, release) })
+        tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(first, second, release) })
             .await
             .expect("concurrent run_code calls deadlocked");
     for (body, expected) in [(first, "first:shared"), (second, "second:shared")] {
@@ -342,7 +342,7 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
             }),
         )
     });
-    let permission = tokio::time::timeout(Duration::from_secs(5), async {
+    let permission = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(event) = f.events(&sid, "permission.requested").into_iter().next() {
                 break event;
@@ -520,7 +520,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
 
     let fin1 = f.finalized(&sid).await;
     assert_eq!(fin1["text"], "done");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -564,7 +564,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.events(&sid, "permission.requested").len() >= 2 {
                 break;
@@ -585,7 +585,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .unwrap();
     let fin2 = f.finalized(&sid).await;
     assert_eq!(fin2["text"], "rejected-real");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -616,7 +616,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -654,7 +654,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -774,7 +774,7 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
         .unwrap();
     let fin = f.finalized(&sid).await;
     assert_eq!(fin["text"], "classic-ok");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

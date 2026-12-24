@@ -1,5 +1,11 @@
 import { createSignal, For, Show } from "solid-js";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { LoadError } from "./components/LoadError.tsx";
+import { NumberField } from "./components/NumberField.tsx";
+import { SettingsRow } from "./components/SettingsCard.tsx";
 import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
+import { errorText } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
 /**
@@ -19,34 +25,30 @@ export function DecisionSection(props: {
   const [keyBusy, setKeyBusy] = createSignal("");
   const [keyError, setKeyError] = createSignal("");
   const removeKey = async (keyId: string, label: string) => {
-    if (
-      !props.onDeleteKey ||
-      !window.confirm(
-        `删除 ${label}？保存态密钥会从本机加密存储中移除，环境变量引用会尝试删除本机用户环境变量，不会撤销远端密钥。`,
-      )
-    )
-      return;
+    if (!props.onDeleteKey) return;
+    const yes = await confirmDialog({
+      title: `删除 ${label}？`,
+      text: "保存态密钥会从本机加密存储中移除，环境变量引用会尝试删除本机用户环境变量，不会撤销远端密钥。",
+      confirm: "删除",
+    });
+    if (!yes) return;
     setKeyBusy(keyId);
     setKeyError("");
     try {
       await props.onDeleteKey(keyId);
     } catch (e) {
-      setKeyError("删除失败：" + (e instanceof Error ? e.message : String(e)));
+      setKeyError("删除失败：" + errorText(e));
     } finally {
       setKeyBusy("");
     }
   };
-  const num = (fn: (n: number) => void) => (e: InputEvent & { currentTarget: HTMLInputElement }) =>
-    fn(Number(e.currentTarget.value));
   return (
     <>
       <div class="note-box">
         使用 Gemini 做决策时，可能按请求发送相关对话、账本或代码片段。开启前请确认允许将这些数据发给 Google。
       </div>
       <Show when={props.loadError}>
-        <p class="warn-text" role="alert">
-          {props.loadError}
-        </p>
+        <LoadError message={props.loadError} busy={props.busy} onRetry={props.onRefresh} />
       </Show>
       <Show when={props.settings}>
         {(s) => (
@@ -70,11 +72,7 @@ export function DecisionSection(props: {
             </Show>
             <h3 class="group-h">后端</h3>
             <div class="settings-group">
-              <div class="row">
-                <div class="row-l">
-                  <div>预取分流后端</div>
-                  <div class="row-d">回答前的预取分流由谁来判断</div>
-                </div>
+              <SettingsRow title="预取分流后端" desc="回答前的预取分流由谁来判断">
                 <Select
                   ariaLabel="预取分流后端"
                   placement="bottom-end"
@@ -85,29 +83,23 @@ export function DecisionSection(props: {
                     { value: "gemini", label: "Gemini 决策 API" },
                   ]}
                 />
-              </div>
+              </SettingsRow>
             </div>
 
             <h3 class="group-h">自动选档</h3>
             <div class="settings-group">
-              <div class="row">
-                <div class="row-l">
-                  <div>自动决策</div>
-                  <div class="row-d">
-                    默认关闭；仅在会话选择器设为“自动”时生效。开启并保存后，会话的档位或思考选择器里会出现“自动”项。
-                  </div>
-                </div>
+              <SettingsRow
+                title="自动决策"
+                desc="默认关闭；仅在会话选择器设为“自动”时生效。开启并保存后，会话的档位或思考选择器里会出现“自动”项。"
+              >
                 <Toggle
                   label="自动选档"
                   checked={s().auto_tier ?? false}
                   onChange={(v) => props.patch({ auto_tier: v })}
                 />
-              </div>
+              </SettingsRow>
               <Show when={s().auto_tier}>
-                <div class="row">
-                  <div class="row-l">
-                    <div>自动模式</div>
-                  </div>
+                <SettingsRow title="自动模式">
                   <Select
                     ariaLabel="自动模式"
                     placement="bottom-end"
@@ -119,16 +111,11 @@ export function DecisionSection(props: {
                       { value: "tier", label: "切换 low / med / high 档位" },
                     ]}
                   />
-                </div>
-                <div class="row">
-                  <div class="row-l">
-                    <div>降档保守策略</div>
-                    <div class="row-d">
-                      同一模型仅调思考时，Claude / GPT 订阅可自由升降；换模型、第三方或 AGY
-                      改思考会重建缓存，默认连续两轮同一降档建议才采用。0 表示只升不降。未知模型或不支持独立 effort
-                      的后端保留现状，仅在回合开始时调整。
-                    </div>
-                  </div>
+                </SettingsRow>
+                <SettingsRow
+                  title="降档保守策略"
+                  desc="同一模型仅调思考时，Claude / GPT 订阅可自由升降；换模型、第三方或 AGY 改思考会重建缓存，默认连续两轮同一降档建议才采用。0 表示只升不降。未知模型或不支持独立 effort 的后端保留现状，仅在回合开始时调整。"
+                >
                   <Select
                     ariaLabel="降档保守策略"
                     placement="bottom-end"
@@ -143,100 +130,68 @@ export function DecisionSection(props: {
                       })),
                     ]}
                   />
-                </div>
+                </SettingsRow>
               </Show>
-              <div class="row">
-                <div class="row-l">
-                  <div>影子模式</div>
-                  <div class="row-d">只记录建议，不改变手选；在同一次回合前请求</div>
-                </div>
+              <SettingsRow title="影子模式" desc="只记录建议，不改变手选；在同一次回合前请求">
                 <Toggle
                   label="影子模式"
                   checked={s().auto_tier_shadow ?? false}
                   onChange={(v) => props.patch({ auto_tier_shadow: v })}
                 />
-              </div>
+              </SettingsRow>
             </div>
 
             <h3 class="group-h">自动续跑</h3>
             <div class="settings-group">
-              <div class="row">
-                <div class="row-l">
-                  <div>提前停止时自动续跑一次</div>
-                  <div class="row-d">只在符合提前停止条件且不需要用户补充信息时续跑。</div>
-                </div>
+              <SettingsRow title="提前停止时自动续跑一次" desc="只在符合提前停止条件且不需要用户补充信息时续跑。">
                 <Toggle
                   label="提前停止自动续跑"
                   checked={s().early_stop ?? false}
                   onChange={(v) => props.patch({ early_stop: v })}
                 />
-              </div>
+              </SettingsRow>
               <Show when={s().early_stop}>
-                <div class="row">
-                  <div class="row-l">
-                    <div>续跑阈值</div>
-                    <div class="row-d">至少 0.85</div>
-                  </div>
-                  <input
-                    class="num"
-                    aria-label="自动续跑概率阈值"
-                    type="number"
-                    min="0.85"
-                    max="1"
-                    step="0.01"
+                <SettingsRow title="续跑阈值" desc="至少 0.85">
+                  <NumberField
+                    label="自动续跑概率阈值"
+                    min={0.85}
+                    max={1}
+                    step={0.01}
                     value={s().early_stop_threshold ?? 0.9}
-                    onInput={num((n) => props.patch({ early_stop_threshold: n }))}
+                    onChange={(n) => props.patch({ early_stop_threshold: n })}
                   />
-                </div>
-                <div class="row">
-                  <div class="row-l">
-                    <div>回合末决策超时</div>
-                    <div class="row-d">毫秒</div>
-                  </div>
-                  <input
-                    class="num"
-                    aria-label="回合末决策超时"
-                    type="number"
-                    min="100"
-                    max="8000"
-                    step="100"
+                </SettingsRow>
+                <SettingsRow title="回合末决策超时" desc="毫秒">
+                  <NumberField
+                    label="回合末决策超时"
+                    min={100}
+                    max={8000}
+                    step={100}
                     value={s().early_stop_timeout_ms ?? 6000}
-                    onInput={num((n) => props.patch({ early_stop_timeout_ms: n }))}
+                    onChange={(n) => props.patch({ early_stop_timeout_ms: n })}
                   />
-                </div>
+                </SettingsRow>
               </Show>
             </div>
 
             <Show when={s().prefetch_backend === "gemini" || s().early_stop || s().auto_tier}>
               <h3 class="group-h">决策 API 密钥</h3>
               <div class="settings-group">
-                <div class="row">
-                  <div class="row-l">
-                    <div>密钥状态</div>
-                    <div class="row-d">不回显明文</div>
-                  </div>
+                <SettingsRow title="密钥状态" desc="不回显明文">
                   <span class={s().configured ? "tag ok" : "tag warn"}>{s().configured ? "已配置" : "未配置"}</span>
-                </div>
-                <div class="row">
-                  <div class="row-l">
-                    <div>环境变量名</div>
-                    <div class="row-d">
-                      读取 Windows 用户环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2
-                      等，跳过空值。每日限额在太平洋时间零点恢复。
-                    </div>
-                  </div>
+                </SettingsRow>
+                <SettingsRow
+                  title="环境变量名"
+                  desc="读取 Windows 用户环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2 等，跳过空值。每日限额在太平洋时间零点恢复。"
+                >
                   <input
                     aria-label="决策密钥环境变量"
                     value={s().api_key_env}
                     placeholder="GEMINI_API_KEY"
                     onInput={(e) => props.patch({ api_key_env: e.currentTarget.value })}
                   />
-                </div>
-                <div class="row stack">
-                  <div class="row-l">
-                    <div>或设置多个新 key</div>
-                    <div class="row-d">每行一个，仅加密保存；保存后不回显</div>
-                  </div>
+                </SettingsRow>
+                <SettingsRow title="或设置多个新 key" desc="每行一个，仅加密保存；保存后不回显" stack>
                   <textarea
                     aria-label="决策 API 新密钥"
                     class="secret"
@@ -245,7 +200,7 @@ export function DecisionSection(props: {
                     value={props.keyText}
                     onInput={(e) => props.onKey(e.currentTarget.value)}
                   />
-                </div>
+                </SettingsRow>
                 <Show when={keyError()}>
                   <p class="inline-alert" role="alert">
                     {keyError()}
@@ -253,11 +208,7 @@ export function DecisionSection(props: {
                 </Show>
                 <For each={s().saved_keys ?? []}>
                   {(k) => (
-                    <div class="row">
-                      <div class="row-l">
-                        <div>已保存的密钥</div>
-                        <div class="row-d mono">…{k.suffix}</div>
-                      </div>
+                    <SettingsRow title="已保存的密钥" desc={<>…{k.suffix}</>} mono>
                       <span class="muted">{s().keys?.find((x) => x.suffix === k.suffix)?.status ?? ""}</span>
                       <Show when={props.onDeleteKey}>
                         <button
@@ -271,16 +222,12 @@ export function DecisionSection(props: {
                           {keyBusy() === k.key_id ? "删除中…" : "删除"}
                         </button>
                       </Show>
-                    </div>
+                    </SettingsRow>
                   )}
                 </For>
                 <For each={s().environment_keys ?? []}>
                   {(k) => (
-                    <div class="row">
-                      <div class="row-l">
-                        <div>环境变量</div>
-                        <div class="row-d mono">{k.name}</div>
-                      </div>
+                    <SettingsRow title="环境变量" desc={k.name} mono>
                       <Show when={props.onDeleteKey}>
                         <button
                           type="button"
@@ -293,25 +240,21 @@ export function DecisionSection(props: {
                           {keyBusy() === k.key_id ? "删除中…" : "删除"}
                         </button>
                       </Show>
-                    </div>
+                    </SettingsRow>
                   )}
                 </For>
                 <Show when={!s().saved_keys && !s().environment_keys}>
                   <For each={s().keys ?? []}>
                     {(k) => (
-                      <div class="row">
-                        <div class="row-l">
-                          <div>Key {k.index}</div>
-                          <div class="row-d mono">…{k.suffix}</div>
-                        </div>
+                      <SettingsRow title={<>Key {k.index}</>} desc={<>…{k.suffix}</>} mono>
                         <span class="muted">
                           {k.status}
                           <Show when={k.cooldown_until_ms > Date.now()}>
                             {" "}
-                            · 冷却至 {new Date(k.cooldown_until_ms).toLocaleString("zh-CN")}
+                            · 冷却至 {formatTime(k.cooldown_until_ms)}
                           </Show>
                         </span>
-                      </div>
+                      </SettingsRow>
                     )}
                   </For>
                 </Show>
@@ -319,11 +262,10 @@ export function DecisionSection(props: {
 
               <h3 class="group-h">预取方式</h3>
               <div class="settings-group">
-                <div class="row">
-                  <div class="row-l">
-                    <div>先判断要不要预取，需要时由低价模型只读调查</div>
-                    <div class="row-d">决策 API 不可用时，按当前配置和任务条件走其他预取路径，也可能跳过预取。</div>
-                  </div>
+                <SettingsRow
+                  title="先判断要不要预取，需要时由低价模型只读调查"
+                  desc="决策 API 不可用时，按当前配置和任务条件走其他预取路径，也可能跳过预取。"
+                >
                   <Show when={(s().prefetch_mode ?? "agent") !== "agent"} fallback={<span class="tag ok">默认</span>}>
                     <button
                       type="button"
@@ -333,160 +275,114 @@ export function DecisionSection(props: {
                       恢复默认
                     </button>
                   </Show>
-                </div>
+                </SettingsRow>
               </div>
             </Show>
 
             <details class="advanced">
               <summary>高级：技术参数与开发开关</summary>
               <div class="settings-group">
-                <div class="row">
-                  <div class="row-l">
-                    <div>省钱预取第二阶段（开发）</div>
-                    <div class="row-d">本地优先、显示进度并可跳过；默认关闭</div>
-                  </div>
+                <SettingsRow title="省钱预取第二阶段（开发）" desc="本地优先、显示进度并可跳过；默认关闭">
                   <Toggle
                     label="省钱预取第二阶段"
                     checked={s().prefetch_next ?? false}
                     onChange={(v) => props.patch({ prefetch_next: v })}
                   />
-                </div>
+                </SettingsRow>
                 <Show when={s().prefetch_next}>
-                  <div class="row">
-                    <div class="row-l">
-                      <div>净成本门槛（开发）</div>
-                      <div class="row-d">价格未知、主模型并不更贵或预计没有净收益时，不派调查子代理。</div>
-                    </div>
+                  <SettingsRow
+                    title="净成本门槛（开发）"
+                    desc="价格未知、主模型并不更贵或预计没有净收益时，不派调查子代理。"
+                  >
                     <Toggle
                       label="预取净成本门槛"
                       checked={s().prefetch_cost_gate ?? true}
                       onChange={(v) => props.patch({ prefetch_cost_gate: v })}
                     />
-                  </div>
+                  </SettingsRow>
                 </Show>
-                <div class="row">
-                  <div class="row-l">
-                    <div>升档置信门槛</div>
-                  </div>
-                  <input
-                    class="num"
-                    aria-label="升档置信门槛"
-                    type="number"
-                    min="0"
-                    max="1"
-                    step="0.01"
+                <SettingsRow title="升档置信门槛">
+                  <NumberField
+                    label="升档置信门槛"
+                    min={0}
+                    max={1}
+                    step={0.01}
                     value={s().tier_upgrade_threshold ?? 0.6}
-                    onInput={num((n) => props.patch({ tier_upgrade_threshold: n }))}
+                    onChange={(n) => props.patch({ tier_upgrade_threshold: n })}
                   />
-                </div>
-                <div class="row">
-                  <div class="row-l">
-                    <div>降档置信门槛</div>
-                  </div>
-                  <input
-                    class="num"
-                    aria-label="降档置信门槛"
-                    type="number"
-                    min="0"
-                    max="1"
-                    step="0.01"
+                </SettingsRow>
+                <SettingsRow title="降档置信门槛">
+                  <NumberField
+                    label="降档置信门槛"
+                    min={0}
+                    max={1}
+                    step={0.01}
                     value={s().tier_downgrade_threshold ?? 0.85}
-                    onInput={num((n) => props.patch({ tier_downgrade_threshold: n }))}
+                    onChange={(n) => props.patch({ tier_downgrade_threshold: n })}
                   />
-                </div>
-                <div class="row">
-                  <div class="row-l">
-                    <div>防滑坡保护轮数</div>
-                  </div>
-                  <input
-                    class="num"
-                    aria-label="防滑坡保护轮数"
-                    type="number"
-                    min="0"
-                    max="20"
+                </SettingsRow>
+                <SettingsRow title="防滑坡保护轮数">
+                  <NumberField
+                    label="防滑坡保护轮数"
+                    min={0}
+                    max={20}
                     value={s().tier_slump_protection_turns ?? 3}
-                    onInput={num((n) => props.patch({ tier_slump_protection_turns: n }))}
+                    onChange={(n) => props.patch({ tier_slump_protection_turns: n })}
                   />
-                </div>
-                <div class="row">
-                  <div class="row-l">
-                    <div>净收益自动关统计窗口</div>
-                    <div class="row-d">统计近 N 轮 prefetch.outcome（0 表示不自动关闭，默认 50）</div>
-                  </div>
-                  <input
-                    class="num"
-                    aria-label="净收益自动关统计窗口"
-                    type="number"
-                    min="0"
-                    max="500"
-                    step="1"
+                </SettingsRow>
+                <SettingsRow
+                  title="净收益自动关统计窗口"
+                  desc="统计近 N 轮 prefetch.outcome（0 表示不自动关闭，默认 50）"
+                >
+                  <NumberField
+                    label="净收益自动关统计窗口"
+                    min={0}
+                    max={500}
                     value={s().prefetch_auto_off_window ?? 50}
-                    onInput={num((n) => props.patch({ prefetch_auto_off_window: n }))}
+                    onChange={(n) => props.patch({ prefetch_auto_off_window: n })}
                   />
-                </div>
+                </SettingsRow>
                 <Show when={s().prefetch_backend === "gemini" || s().early_stop || s().auto_tier}>
-                  <div class="row">
-                    <div class="row-l">
-                      <div>预取阈值</div>
-                      <div class="row-d mono">prefetch_threshold</div>
-                    </div>
-                    <input
-                      class="num"
-                      aria-label="预取阈值"
-                      type="number"
-                      min="0"
-                      max="1"
-                      step="0.05"
+                  <SettingsRow title="预取阈值" desc="prefetch_threshold" mono>
+                    <NumberField
+                      label="预取阈值"
+                      min={0}
+                      max={1}
+                      step={0.05}
                       value={s().prefetch_threshold}
-                      onInput={num((n) => props.patch({ prefetch_threshold: n }))}
+                      onChange={(n) => props.patch({ prefetch_threshold: n })}
                     />
-                  </div>
-                  <div class="row">
-                    <div class="row-l">
-                      <div>文件相关性阈值</div>
-                      <div class="row-d mono">relevance_threshold</div>
-                    </div>
-                    <input
-                      class="num"
-                      aria-label="文件相关性阈值"
-                      type="number"
-                      min="0"
-                      max="1"
-                      step="0.05"
+                  </SettingsRow>
+                  <SettingsRow title="文件相关性阈值" desc="relevance_threshold" mono>
+                    <NumberField
+                      label="文件相关性阈值"
+                      min={0}
+                      max={1}
+                      step={0.05}
                       value={s().relevance_threshold}
-                      onInput={num((n) => props.patch({ relevance_threshold: n }))}
+                      onChange={(n) => props.patch({ relevance_threshold: n })}
                     />
-                  </div>
+                  </SettingsRow>
                   <Show when={(s().prefetch_mode ?? "agent") === "agent"}>
-                    <div class="row">
-                      <div class="row-l">
-                        <div>子代理超时</div>
-                        <div class="row-d">毫秒</div>
-                      </div>
-                      <input
-                        class="num"
-                        aria-label="子代理超时"
-                        type="number"
-                        min="100"
-                        max="120000"
-                        step="1000"
+                    <SettingsRow title="子代理超时" desc="毫秒">
+                      <NumberField
+                        label="子代理超时"
+                        min={100}
+                        max={120000}
+                        step={1000}
                         value={s().prefetch_subagent_timeout_ms ?? 30000}
-                        onInput={num((n) => props.patch({ prefetch_subagent_timeout_ms: n }))}
+                        onChange={(n) => props.patch({ prefetch_subagent_timeout_ms: n })}
                       />
-                    </div>
+                    </SettingsRow>
                   </Show>
                   <Show when={s().prefetch_next}>
-                    <div class="row stack">
-                      <div class="row-l">
-                        <div>净收益估算单价（USD / 百万 token）</div>
-                        <div class="row-d">
-                          这些是可覆盖的费用假设，不是账单。配置键 prefetch_prices 使用精确
-                          provider/model；未知价格不派子代理。调查预算：6500 缓存写入 + 1000 输出；另扣 1000 token
-                          注入费用。可在 config.json 或 decision.set 中覆盖单价。
-                        </div>
-                      </div>
+                    <SettingsRow
+                      title="净收益估算单价（USD / 百万 token）"
+                      desc="这些是可覆盖的费用假设，不是账单。配置键 prefetch_prices 使用精确 provider/model；未知价格不派子代理。调查预算：6500 缓存写入 + 1000 输出；另扣 1000 token 注入费用。可在 config.json 或 decision.set 中覆盖单价。"
+                      stack
+                    >
                       <pre class="code-block">{JSON.stringify(s().prefetch_prices ?? {}, null, 2)}</pre>
-                    </div>
+                    </SettingsRow>
                   </Show>
                 </Show>
               </div>

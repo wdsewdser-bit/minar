@@ -2,7 +2,77 @@
 
 use super::*;
 
+mod policy;
+mod preview;
+pub(super) use policy::{denied, ApprovalPolicy, Gate};
+pub(super) use preview::tool_permission_preview;
+
 const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// One approval. What it asks for never changes; how it was answered is in `state`.
+///
+/// Lock order: `answering`, then the map of all approvals, then `state`.
+pub(super) struct PendingPermission {
+    pub(super) call_id: String,
+    pub(super) session_id: String,
+    pub(super) background_child: Option<String>,
+    pub(super) action: String,
+    pub(super) expires_at_ms: i64,
+    /// Held while the request or an answer to it is being stored, so that a second answer waits for the first.
+    /// Other approvals, and whoever only looks at the state, do not wait for that commit.
+    answering: Mutex<()>,
+    /// Held for a moment only, never during a commit.
+    state: Mutex<PermissionState>,
+}
+
+#[derive(Default)]
+pub(super) struct PermissionState {
+    /// The last event about this approval; 0 until the request itself is stored.
+    pub(super) seq: u64,
+    pub(super) decision: Option<PermissionDecisionKind>,
+    pub(super) waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
+}
+
+impl PendingPermission {
+    pub(super) fn new(
+        session_id: &str,
+        call_id: &str,
+        action: &str,
+        background_child: Option<String>,
+        expires_at_ms: i64,
+        state: PermissionState,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            call_id: call_id.to_owned(),
+            session_id: session_id.to_owned(),
+            background_child,
+            action: action.to_owned(),
+            expires_at_ms,
+            answering: Mutex::default(),
+            state: Mutex::new(state),
+        })
+    }
+
+    fn answering(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.answering.lock().expect("permission answer")
+    }
+
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, PermissionState> {
+        self.state.lock().expect("permission state")
+    }
+
+    /// Reads the state once nothing about this approval is being stored any more.
+    pub(super) fn settled<T>(&self, read: impl FnOnce(&PermissionState) -> T) -> T {
+        let _answering = self.answering();
+        read(&self.state())
+    }
+
+    /// Whether an answer can still reach the call. No waiter at all means that the call is moving to another process.
+    pub(super) fn awaits_answer(&self) -> bool {
+        let state = self.state();
+        state.seq > 0 && state.decision.is_none() && state.waiter.as_ref().is_none_or(|waiter| !waiter.is_closed())
+    }
+}
 
 /// Restriction of an "always allow" rule: exactly one of a directory or a command prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,25 +110,26 @@ impl RuleScope {
     }
 }
 
-/// Resolve relative `input["path"]` (or `input["repo"]`) against the session workspace so
-/// directory-scoped always rules match relative tool paths and can canonicalize symlinks.
-pub(super) fn approval_resources_in_workspace(input: &Value, workspace_root: Option<&Path>) -> Value {
-    if let Some(path_val) = input.get("path").or_else(|| input.get("repo")) {
-        if let Some(raw) = path_val.as_str() {
-            let resolved = match workspace_root {
-                Some(root) if !Path::new(raw).is_absolute() => root.join(raw).to_string_lossy().into_owned(),
-                _ => raw.to_owned(),
-            };
-            return json!([resolved]);
+/// What one call is approved for, and what a scoped rule is matched against: the command it runs or the paths it
+/// writes. Only fields the tool really uses count, so no other field can stand in for them. Relative paths are
+/// resolved against the workspace, so that a directory rule matches them and symlinks can be followed.
+pub(super) fn approval_resources(tool: &str, input: &Value, workspace_root: Option<&Path>) -> Value {
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    let resolved = |raw: &str| match workspace_root {
+        Some(root) if !Path::new(raw).is_absolute() => root.join(raw).to_string_lossy().into_owned(),
+        _ => raw.to_owned(),
+    };
+    match canonical_permission_action(tool) {
+        "bash" | "daemon_start" => text("cmd").map_or_else(|| json!([]), |cmd| json!([cmd])),
+        "write" | "edit" | "image_gen" => text("path").map_or_else(|| json!([]), |path| json!([resolved(path)])),
+        "makefun_deliver" => text("repo").map_or_else(|| json!([]), |repo| json!([resolved(repo)])),
+        "apply_patch" => {
+            let paths = text("patch").and_then(harness_tools::patch_paths).unwrap_or_default();
+            paths.iter().map(|path| resolved(path)).collect()
         }
-        return if path_val.is_array() { path_val.clone() } else { json!([path_val]) };
+        "verify_targets" => input.get("targets").filter(|targets| targets.is_array()).cloned().unwrap_or(json!([])),
+        _ => json!([]),
     }
-    input
-        .get("cmd")
-        .or_else(|| input.get("targets"))
-        .cloned()
-        .map(|v| if v.is_array() { v } else { json!([v]) })
-        .unwrap_or_else(|| json!([]))
 }
 
 const COMMAND_CHAIN_CHARS: &[char] = &[';', '&', '|', '`', '$', '<', '>', '\n', '\r', '(', ')', '{', '}'];
@@ -106,28 +177,41 @@ fn canonicalize_scope_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// A scoped rule matches one approval resource. A command prefix matches whole words and never a
-/// command that chains or substitutes other commands; a directory matches canonicalized paths below it.
-fn scoped_rule_matches(directory: &str, prefix: &str, item: &str) -> bool {
-    if !prefix.is_empty() {
-        let item = item.trim();
-        return !item.contains(COMMAND_CHAIN_CHARS)
-            && (item == prefix || item.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(char::is_whitespace)));
+/// The path as rules compare it: links resolved, and case ignored on Windows.
+fn scope_path(path: &str) -> Option<PathBuf> {
+    let path = canonicalize_scope_path(Path::new(path))?;
+    Some(if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path })
+}
+
+/// What one call is about: its command or the paths it writes. Paths are resolved once, however many rules ask.
+struct ApprovalItems<'a> {
+    items: Vec<&'a str>,
+    paths: std::cell::OnceCell<Option<Vec<PathBuf>>>,
+}
+
+impl<'a> ApprovalItems<'a> {
+    fn new(items: Vec<&'a str>) -> Self {
+        Self { items, paths: Default::default() }
     }
-    let Some(path) = canonicalize_scope_path(Path::new(item)) else {
-        return false;
-    };
-    let Some(dir) = canonicalize_scope_path(Path::new(directory)) else {
-        return false;
-    };
-    let norm = |p: PathBuf| -> PathBuf {
-        if cfg!(windows) {
-            PathBuf::from(p.to_string_lossy().to_lowercase())
-        } else {
-            p
+
+    /// A scoped rule has to match every item. A command prefix matches whole words and never a command that chains or
+    /// substitutes other commands; a directory matches resolved paths below it.
+    fn covered_by(&self, directory: &str, prefix: &str) -> bool {
+        if self.items.is_empty() {
+            return false;
         }
-    };
-    norm(path).starts_with(norm(dir))
+        if !prefix.is_empty() {
+            return self.items.iter().map(|item| item.trim()).all(|item| {
+                !item.contains(COMMAND_CHAIN_CHARS)
+                    && item
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            });
+        }
+        let Some(directory) = scope_path(directory) else { return false };
+        let paths = self.paths.get_or_init(|| self.items.iter().map(|item| scope_path(item)).collect());
+        paths.as_ref().is_some_and(|paths| paths.iter().all(|path| path.starts_with(&directory)))
+    }
 }
 
 /// The narrowest lasting rule that still covers this call, offered beside "always allow everything of this kind".
@@ -145,7 +229,7 @@ fn suggested_rule(action: &str, resources: &Value) -> Option<Value> {
         return None;
     };
     let scope = RuleScope::parse(&rule).ok()?;
-    items.iter().all(|item| scoped_rule_matches(&scope.directory, &scope.command_prefix, item)).then_some(rule)
+    ApprovalItems::new(items).covered_by(&scope.directory, &scope.command_prefix).then_some(rule)
 }
 
 /// `cargo test` of `cargo test -p x`, `npm run build` of `npm run build --watch`. An option in second place says nothing
@@ -230,22 +314,27 @@ impl PermissionManager {
     /// Whether a persisted or in-memory always rule covers this call. A scoped rule needs
     /// `resources` (the approval resources: paths or one command) to match.
     pub(super) fn always_allows(&self, session_id: &str, names: &[&str], resources: &Value) -> bool {
-        let sid = self.approval_session(session_id);
         if names.iter().any(|name| self.has_always_rule(session_id, name)) {
             return true;
         }
-        let items: Vec<&str> =
-            resources.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        if items.is_empty() {
-            return false;
-        }
+        let sid = self.approval_session(session_id);
         let canonical: Vec<&str> = names.iter().map(|n| canonical_permission_action(n)).collect();
-        let rules = self.scoped_rules.lock().expect("scoped_rules");
-        rules.iter().any(|(rule_sid, action, dir, prefix)| {
-            rule_sid == sid
-                && canonical.contains(&action.as_str())
-                && items.iter().all(|item| scoped_rule_matches(dir, prefix, item))
-        })
+        // Matching a directory rule reads the disk, so it works on copies and not under the lock.
+        let rules: Vec<(String, String)> = self
+            .scoped_rules
+            .lock()
+            .expect("scoped_rules")
+            .iter()
+            .filter(|(rule_sid, action, ..)| rule_sid == sid && canonical.contains(&action.as_str()))
+            .map(|(_, _, dir, prefix)| (dir.clone(), prefix.clone()))
+            .collect();
+        let items = resources.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let items = ApprovalItems::new(items);
+        rules.iter().any(|(dir, prefix)| items.covered_by(dir, prefix))
+    }
+
+    pub(super) fn entry(&self, id: &str) -> Option<Arc<PendingPermission>> {
+        self.entries.lock().expect("permissions").get(id).cloned()
     }
 
     /// One wait for a permission decision: reply, timeout, or cancellation (of `cancel` or `extra`).
@@ -260,14 +349,22 @@ impl PermissionManager {
     ) -> std::result::Result<PermissionDecisionKind, bool> {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => { self.resolve_cancelled(id); Err(false) }
+            _ = cancel.cancelled() => { self.reject_off_worker(id, "cancelled").await; Err(false) }
             _ = async { match extra { Some(token) => token.cancelled().await, None => std::future::pending().await } } => {
-                self.resolve_cancelled(id);
+                self.reject_off_worker(id, "cancelled").await;
                 Err(true)
             }
             res = rx => Ok(res.unwrap_or(PermissionDecisionKind::Reject)),
-            _ = self.wait_until_deadline(deadline) => { self.resolve_timeout(id); Ok(PermissionDecisionKind::Reject) }
+            _ = self.wait_until_deadline(deadline) => Ok(self.reject_off_worker(id, "timeout").await),
         }
+    }
+
+    /// Storing the end of an approval waits for the disk; the async worker must not. Returns the decision that counts:
+    /// an answer that was being stored when the time ran out stands.
+    async fn reject_off_worker(&self, id: &str, reason: &'static str) -> PermissionDecisionKind {
+        let (manager, id) = (self.clone(), id.to_owned());
+        let decision = crate::blocking(move || Ok(manager.reject_unresolved(&id, reason))).await;
+        decision.unwrap_or(PermissionDecisionKind::Reject)
     }
 
     pub(super) fn for_background_child(&self, parent: &str, child: &str) -> Self {
@@ -284,16 +381,37 @@ impl PermissionManager {
     }
 
     pub(super) fn cancel_background_child(&self, child: &str) {
-        let ids: Vec<_> = self
-            .entries
-            .lock()
-            .expect("permissions")
+        self.cancel_where(|entry| entry.background_child.as_deref() == Some(child));
+    }
+
+    /// Ends the approvals of the running turn. Background children go on without it.
+    pub(super) fn cancel_turn(&self, session: &str) {
+        self.cancel_where(|entry| entry.session_id == session && entry.background_child.is_none());
+    }
+
+    fn cancel_where(&self, concerned: impl Fn(&PendingPermission) -> bool) {
+        let entries = self.entries.lock().expect("permissions");
+        let ids: Vec<_> = entries
             .iter()
-            .filter(|(_, entry)| entry.background_child.as_deref() == Some(child) && entry.resolved_decision.is_none())
+            .filter(|(_, entry)| concerned(entry) && entry.state().decision.is_none())
             .map(|(id, _)| id.clone())
             .collect();
+        drop(entries);
         for id in ids {
             self.resolve_cancelled(&id);
+        }
+    }
+
+    /// Recovery stores the end of these approvals itself; only the memory has to follow.
+    pub(super) fn reject_recovered(&self, session: Option<&str>) {
+        for entry in self.entries.lock().expect("permissions").values() {
+            if session.is_none_or(|sid| sid == entry.session_id && entry.background_child.is_none()) {
+                let mut state = entry.state();
+                if state.decision.is_none() {
+                    state.decision = Some(PermissionDecisionKind::Reject);
+                    state.waiter.take();
+                }
+            }
         }
     }
 
@@ -332,15 +450,31 @@ impl PermissionManager {
         );
     }
 
-    // The authoritative receipt lives in permission.resolved and command_dedupe.
-    // Keep a grace window for a second device's late reply. Never prune a
-    // detached caller before it consumes the approval restored at hot GO.
-    fn prune_resolved(&self, entries: &mut HashMap<String, PendingPermission>, now: i64) {
-        let resends = self.hot_resends.lock().expect("hot resends");
-        let cutoff = now.saturating_sub(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
-        entries.retain(|id, e| {
-            e.resolved_decision.is_none() || e.expires_at_ms > cutoff || resends.get(&e.call_id) == Some(id)
-        });
+    /// Every new request tidies up, so that the map stays bounded and every request in the history gets an end.
+    ///
+    /// A settled approval stays for a while, because a second device may still answer it; its lasting receipt is
+    /// permission.resolved (and command_dedupe). One whose call was dropped while it waited ends when its time is up.
+    /// A call that is moving to another process keeps its approval until it is sent again.
+    fn sweep(&self, now: i64) {
+        let settled_before = now.saturating_sub(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
+        let mut abandoned = Vec::new();
+        {
+            let mut entries = self.entries.lock().expect("permissions");
+            let resends = self.hot_resends.lock().expect("hot resends");
+            entries.retain(|id, entry| {
+                if entry.expires_at_ms > now || resends.get(&entry.call_id) == Some(id) {
+                    return true;
+                }
+                let state = entry.state();
+                if state.decision.is_none() && state.waiter.as_ref().is_some_and(|waiter| waiter.is_closed()) {
+                    abandoned.push(id.clone());
+                }
+                state.decision.is_none() || entry.expires_at_ms > settled_before
+            });
+        }
+        for id in abandoned {
+            self.reject_unresolved(&id, "timeout");
+        }
     }
 
     pub(super) fn forget_deleted_session(&self, session: &str) {
@@ -360,6 +494,7 @@ impl PermissionManager {
         }
     }
 
+    #[cfg(test)]
     pub fn request_permission(
         &self,
         session_id: &str,
@@ -368,6 +503,21 @@ impl PermissionManager {
         resources: Value,
     ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
         self.request_permission_details(session_id, call_id, action, resources, Value::Null)
+    }
+
+    /// `request_permission_details` for async code: storing the request waits for the disk.
+    pub(super) async fn open_request(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        action: &str,
+        resources: Value,
+        preview: Value,
+    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
+        let (manager, action) = (self.clone(), action.to_owned());
+        let (session_id, call_id) = (session_id.to_owned(), call_id.to_owned());
+        crate::blocking(move || manager.request_permission_details(&session_id, &call_id, &action, resources, preview))
+            .await
     }
 
     pub fn request_permission_details(
@@ -383,6 +533,7 @@ impl PermissionManager {
         let permission_id = format!("perm_{}", auth::random_secret()?);
         let (tx, rx) = oneshot::channel();
         let now = self.clock.now_ms();
+        self.sweep(now);
         let expires_at_ms = now + DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64;
         let deadline = harness_runtime::clock_util::now(self.clock.as_ref()) + DEFAULT_PERMISSION_TIMEOUT;
         let event_id = format!("evt_{}", auth::random_secret()?);
@@ -397,9 +548,12 @@ impl PermissionManager {
             "rule_matches": [],
             "expires_at_ms": expires_at_ms,
         });
-        let mut guard = self.entries.lock().expect("permissions");
-        self.prune_resolved(&mut guard, now);
-        let seq = append_internal_event(
+        let state = PermissionState { waiter: Some(tx), ..Default::default() };
+        let entry = PendingPermission::new(session_id, call_id, action, background_child, expires_at_ms, state);
+        // Whoever finds the entry now, for example a turn that is being cancelled, waits until the request is stored.
+        let _answering = entry.answering();
+        self.entries.lock().expect("permissions").insert(permission_id.clone(), entry.clone());
+        let stored = append_internal_event(
             &self.dispatcher,
             session_id,
             "permission.requested",
@@ -407,20 +561,15 @@ impl PermissionManager {
             payload,
             Some(event_id),
             now,
-        )?;
-        guard.insert(
-            permission_id.clone(),
-            PendingPermission {
-                call_id: call_id.to_owned(),
-                session_id: session_id.to_owned(),
-                background_child,
-                action: action.to_owned(),
-                waiter: Some(tx),
-                resolved_decision: None,
-                expires_at_ms,
-                seq,
-            },
         );
+        match stored {
+            Ok(seq) => entry.state().seq = seq,
+            Err(error) => {
+                entry.state().decision = Some(PermissionDecisionKind::Reject);
+                self.entries.lock().expect("permissions").remove(&permission_id);
+                return Err(error);
+            }
+        }
         Ok((permission_id, rx, deadline))
     }
 
@@ -431,19 +580,21 @@ impl PermissionManager {
     /// The HTTP handler has stopped polling its tool future. Only the ordinary top-level
     /// file gate has performed no observable action beyond tool.state and permission.requested.
     pub(super) fn hot_wait_ref(&self, session: &str, call: &CallId) -> Option<Value> {
-        self.entries.lock().expect("permissions").iter().find_map(|(id, e)| {
-            (e.session_id == session
-                && e.call_id == call.as_str()
-                && e.background_child.is_none()
-                && matches!(e.action.as_str(), "write" | "edit")
-                && e.resolved_decision.is_none()
-                && e.waiter.is_some())
-            .then(|| {
-                json!({
-                    "kind":"file_approval", "id":id, "action":e.action,
-                    "expires_at_ms":e.expires_at_ms,"seq":e.seq
-                })
-            })
+        let waits: Vec<_> = {
+            let entries = self.entries.lock().expect("permissions");
+            let of_call = entries.iter().filter(|(_, e)| {
+                e.session_id == session
+                    && e.call_id == call.as_str()
+                    && e.background_child.is_none()
+                    && matches!(e.action.as_str(), "write" | "edit")
+            });
+            of_call.map(|(id, e)| (id.clone(), e.clone())).collect()
+        };
+        waits.into_iter().find_map(|(id, e)| {
+            let seq = e.settled(|state| (state.decision.is_none() && state.waiter.is_some()).then_some(state.seq))?;
+            Some(json!({
+                "kind":"file_approval", "id":id, "action":e.action, "expires_at_ms":e.expires_at_ms, "seq":seq
+            }))
         })
     }
 
@@ -455,21 +606,15 @@ impl PermissionManager {
         let id = v["id"].as_str().ok_or("missing permission id")?;
         let expires = v["expires_at_ms"].as_i64().ok_or("missing permission deadline")?;
         let seq = v["seq"].as_u64().ok_or("missing permission event")?;
-        let mut guard = self.entries.lock().expect("permissions");
-        let entry = guard.entry(id.to_owned()).or_insert_with(|| PendingPermission {
-            session_id: session.into(),
-            call_id: call.as_str().into(),
-            action: action.into(),
-            expires_at_ms: expires,
-            seq,
-            background_child: None,
-            resolved_decision: None,
-            waiter: None,
-        });
+        let state = PermissionState { seq, ..Default::default() };
+        let restored = PendingPermission::new(session, call.as_str(), action, None, expires, state);
+        let entry = self.entries.lock().expect("permissions").entry(id.to_owned()).or_insert(restored).clone();
         if entry.session_id != session || entry.call_id != call.as_str() || entry.action != action {
             return Err("approval continuation identity mismatch".into());
         }
-        entry.waiter.take(); // old handler already relinquished its future (rollback)
+        entry.state().waiter.take(); // old handler already relinquished its future (rollback)
+        let mut entries = self.entries.lock().expect("permissions");
+        entries.entry(id.to_owned()).or_insert(entry); // may have been pruned until it was pinned here
         self.hot_resends.lock().expect("hot resends").insert(call.as_str().into(), id.into());
         Ok(())
     }
@@ -484,25 +629,31 @@ impl PermissionManager {
             return None;
         }
         // Same order as restore/prune: no gap between unpinning and reading.
-        let mut guard = self.entries.lock().expect("permissions");
-        let id = self.hot_resends.lock().expect("hot resends").remove(call.as_str())?;
-        let e = guard.get_mut(&id)?;
+        let (id, e) = {
+            let entries = self.entries.lock().expect("permissions");
+            let id = self.hot_resends.lock().expect("hot resends").remove(call.as_str())?;
+            let entry = entries.get(&id)?.clone();
+            (id, entry)
+        };
         debug_assert_eq!(e.session_id, session);
         debug_assert_eq!(e.action, action);
         let (tx, rx) = oneshot::channel();
-        if let Some(decision) = e.resolved_decision.as_ref() {
+        let mut state = e.state();
+        if let Some(decision) = &state.decision {
             let _ = tx.send(decision.clone());
         } else {
-            e.waiter = Some(tx);
+            state.waiter = Some(tx);
         }
+        drop(state);
         let remaining = e.expires_at_ms.saturating_sub(self.clock.now_ms()).max(0) as u64;
         Some((id, rx, harness_runtime::clock_util::now(self.clock.as_ref()) + Duration::from_millis(remaining)))
     }
 
+    /// The caller holds `entry.answering`.
     fn record_resolution(
         &self,
         id: &str,
-        entry: &mut PendingPermission,
+        entry: &PendingPermission,
         decision: PermissionDecisionKind,
         reason: &str,
         by: Option<&str>,
@@ -515,7 +666,7 @@ impl PermissionManager {
     fn record_resolution_inner(
         &self,
         id: &str,
-        entry: &mut PendingPermission,
+        entry: &PendingPermission,
         decision: PermissionDecisionKind,
         reason: &str,
         by: Option<&str>,
@@ -547,7 +698,7 @@ impl PermissionManager {
             store
                 .write_with(move |tx, _| {
                     if let Some(ref c) = cmd {
-                        if let Some(prev) = query_dedupe_in_tx!(tx, c)? {
+                        if let Some(prev) = query_dedupe_in_tx(tx, c)? {
                             return Ok((0u64, Some(prev)));
                         }
                     }
@@ -578,7 +729,7 @@ impl PermissionManager {
                     let acceptance = if let Some(ref c) = cmd {
                         let acc = json!({"status": status_label, "decision": decision_str, "seq": next_seq.to_string()});
                         let acc_str = serde_json::to_string(&acc)?;
-                        insert_dedupe_in_tx!(tx, c, gseq, &acc_str)?;
+                        insert_dedupe_in_tx(tx, c, gseq, &acc_str)?;
                         Some(acc)
                     } else {
                         None
@@ -589,10 +740,14 @@ impl PermissionManager {
         })?;
         // If replayed via command_dedupe, do not mutate in-memory permission state a second time.
         if seq == 0 {
-            return Ok((entry.seq, replayed_or_acceptance));
+            return Ok((entry.state().seq, replayed_or_acceptance));
         }
-        entry.seq = seq;
-        entry.resolved_decision = Some(decision.clone());
+        let waiter = {
+            let mut state = entry.state();
+            state.seq = seq;
+            state.decision = Some(decision.clone());
+            state.waiter.take()
+        };
         if is_always {
             if dir.is_empty() && prefix.is_empty() {
                 self.always_rules.lock().expect("always_rules").insert((entry.session_id.clone(), action));
@@ -600,7 +755,7 @@ impl PermissionManager {
                 self.scoped_rules.lock().expect("scoped_rules").insert((entry.session_id.clone(), action, dir, prefix));
             }
         }
-        if let Some(tx) = entry.waiter.take() {
+        if let Some(tx) = waiter {
             if reason == "user_reply" {
                 let _ = tx.send(decision);
             }
@@ -608,15 +763,17 @@ impl PermissionManager {
         Ok((seq, replayed_or_acceptance))
     }
 
-    fn reject_unresolved(&self, id: &str, reason: &str) {
-        let mut guard = self.entries.lock().expect("permissions");
-        let Some(entry) = guard.get_mut(id) else {
-            return;
+    /// Ends an approval nobody answered. Returns the decision that counts: an answer that was stored first stands.
+    fn reject_unresolved(&self, id: &str, reason: &str) -> PermissionDecisionKind {
+        let Some(entry) = self.entry(id) else {
+            return PermissionDecisionKind::Reject;
         };
-        if entry.resolved_decision.is_some() {
-            return;
+        let _answering = entry.answering();
+        let answered = entry.state().decision.clone();
+        if let Some(decision) = answered {
+            return decision;
         }
-        if let Err(e) = self.record_resolution(id, entry, PermissionDecisionKind::Reject, reason, None, None) {
+        if let Err(e) = self.record_resolution(id, &entry, PermissionDecisionKind::Reject, reason, None, None) {
             record_runtime_error(
                 &self.dispatcher,
                 &entry.session_id,
@@ -625,18 +782,19 @@ impl PermissionManager {
                 &e.to_string(),
             );
         }
-    }
-    pub fn resolve_timeout(&self, id: &str) {
-        self.reject_unresolved(id, "timeout")
-    }
-    pub fn resolve_cancelled(&self, id: &str) {
-        self.reject_unresolved(id, "cancelled")
+        PermissionDecisionKind::Reject
     }
 
+    pub fn resolve_cancelled(&self, id: &str) {
+        self.reject_unresolved(id, "cancelled");
+    }
+
+    #[cfg(test)]
     pub fn reply(&self, device: &Device, permission_id: &str, decision: PermissionDecisionKind) -> Result<Value> {
         self.reply_scoped(device, permission_id, decision, None)
     }
 
+    #[cfg(test)]
     pub fn reply_scoped(
         &self,
         device: &Device,
@@ -655,14 +813,20 @@ impl PermissionManager {
         scope: Option<&RuleScope>,
         cmd: Option<IdempotentCommand>,
     ) -> Result<Value> {
-        let mut guard = self.entries.lock().expect("permissions");
-        let entry = guard.get_mut(permission_id).ok_or_else(Error::not_found)?;
-        if let Some(prev) = &entry.resolved_decision {
-            let acceptance = json!({"status":"already_resolved","decision":prev.as_str(),"seq":entry.seq.to_string()});
+        let entry = self.entry(permission_id).ok_or_else(Error::not_found)?;
+        let _answering = entry.answering();
+        let answered = {
+            let state = entry.state();
+            state
+                .decision
+                .as_ref()
+                .map(|prev| json!({"status":"already_resolved","decision":prev.as_str(),"seq":state.seq.to_string()}))
+        };
+        if let Some(acceptance) = answered {
             if let (Some(store), Some(cmd)) = (&self.store, cmd) {
                 let acceptance_str = serde_json::to_string(&acceptance)?;
                 return Ok(store.write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
                         return Ok(prev);
                     }
                     let gseq: u64 = tx.query_row(
@@ -670,7 +834,7 @@ impl PermissionManager {
                         [],
                         |r| r.get(0),
                     )?;
-                    insert_dedupe_in_tx!(tx, &cmd, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })?);
             }
@@ -682,7 +846,7 @@ impl PermissionManager {
         }
         let (seq, acc) = self.record_resolution_inner(
             permission_id,
-            entry,
+            &entry,
             decision.clone(),
             if expired { "timeout" } else { "user_reply" },
             if expired { None } else { Some(device.id.as_str()) },
@@ -729,7 +893,7 @@ impl RuntimeService {
 }
 
 #[cfg(test)]
-mod hot_tests {
+pub(super) mod hot_tests {
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn always_rule_survives_restart_and_scoped_rules_are_narrow() {
         let f = Fixture::new();
@@ -783,11 +947,10 @@ mod hot_tests {
         manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&dir_scope)).unwrap();
 
         // Relative path resolved against workspace_root matches directory rule!
-        let rel_res = approval_resources_in_workspace(&json!({"path": "src/nested/new_file.rs"}), Some(ws.path()));
+        let rel_res = approval_resources("edit", &json!({"path": "src/nested/new_file.rs"}), Some(ws.path()));
         assert!(manager.always_allows(&sid, &["edit"], &rel_res));
         // Path traversal relative to workspace_root is rejected.
-        let escape_res =
-            approval_resources_in_workspace(&json!({"path": "src/../outside/secret.txt"}), Some(ws.path()));
+        let escape_res = approval_resources("edit", &json!({"path": "src/../outside/secret.txt"}), Some(ws.path()));
         assert!(!manager.always_allows(&sid, &["edit"], &escape_res));
 
         // Symlink inside approved dir pointing outside must be rejected after canonicalization.
@@ -797,8 +960,7 @@ mod hot_tests {
         #[cfg(windows)]
         let symlink_ok = std::os::windows::fs::symlink_dir(&outside, &link_path).is_ok();
         if symlink_ok {
-            let sym_res =
-                approval_resources_in_workspace(&json!({"path": "src/escape_link/secret.txt"}), Some(ws.path()));
+            let sym_res = approval_resources("edit", &json!({"path": "src/escape_link/secret.txt"}), Some(ws.path()));
             assert!(!manager.always_allows(&sid, &["edit"], &sym_res), "symlink escape must not match directory rule");
         }
 
@@ -1001,5 +1163,161 @@ mod hot_tests {
         manager.forget_deleted_session(&sid);
         assert!(!manager.has_always_rule(&sid, "write"));
         assert!(manager.entries.lock().unwrap().is_empty());
+    }
+
+    /// Nobody else would end the approval of a call that was dropped while it waited.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_call_is_gone_ends_when_its_time_is_up() {
+        let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
+        let f = Fixture::with_clock(clock.clone());
+        let sid = f.create();
+        let manager = PermissionManager::with_clock(f.service.dispatcher.clone(), clock.clone());
+        let request = |call: &str| manager.request_permission(&sid, call, "write", json!([])).unwrap();
+        let (gone, rx, _) = request("gone");
+        drop(rx);
+        let (waiting, _waiting_rx, _) = request("waiting");
+        // The process that takes this call over ends its approval.
+        let call = CallId::new("moving");
+        let (moving, rx, _) = request(call.as_str());
+        let wait = manager.hot_wait_ref(&sid, &call).unwrap();
+        drop(rx);
+        manager.restore_hot_wait(&sid, &call, &wait).unwrap();
+        let (_, _in_time, _) = request("in time");
+        assert!(f.events(&sid, "permission.resolved").is_empty());
+
+        clock.advance_ms(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64 + 1);
+        let (_, _late, _) = request("late");
+        let resolved = f.events(&sid, "permission.resolved");
+        assert_eq!(resolved.len(), 1, "{resolved:?}");
+        assert_eq!(resolved[0]["permission_id"], gone.as_str());
+        assert_eq!(resolved[0]["reason"], "timeout");
+
+        clock.advance_ms(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
+        let (_, _later, _) = request("later");
+        let known = |id: &String| manager.entries.lock().unwrap().contains_key(id);
+        assert!(!known(&gone) && known(&waiting) && known(&moving));
+    }
+
+    /// Keeps the only writer of the store busy, as a slow disk would, until the sender fires.
+    pub(in crate::runtime_bridge) fn hold_writer(store: &Store) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (busy, writing) = std::sync::mpsc::channel::<()>();
+        let store = store.clone();
+        std::thread::spawn(move || {
+            store.write_with(move |_, _| {
+                busy.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            })
+        });
+        writing.recv().unwrap();
+        release
+    }
+
+    /// The store has a single writer, so one slow commit holds up every answer. It must not hold up the readers.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_inbox_answers_while_approvals_wait_for_a_slow_commit() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let manager = f.service.permissions.clone();
+        let (open, rx, _) = manager.request_permission(&sid, "open", "write", json!([])).unwrap();
+        let release = hold_writer(&f.service.store);
+        let (asking, session) = (manager.clone(), sid.clone());
+        let next =
+            std::thread::spawn(move || asking.request_permission(&session, "next", "write", json!([])).unwrap().0);
+        let (answering, admin) = (manager.clone(), f.admin.clone());
+        let answer = std::thread::spawn(move || answering.reply(&admin, &open, PermissionDecisionKind::Once).unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (service, admin) = (f.service.clone(), f.admin.clone());
+        let inbox = tokio::task::spawn_blocking(move || service.permission_inbox(&admin));
+        let inbox = tokio::time::timeout(Duration::from_secs(5), inbox).await;
+        assert!(!next.is_finished() && !answer.is_finished(), "nothing was waiting for the writer");
+        release.send(()).unwrap();
+        // Until its answer is stored an approval is open, and a request nobody has seen yet is not.
+        let inbox = inbox.expect("the inbox waited for the commit").unwrap().unwrap();
+        assert_eq!(inbox["items"][0]["pending_count"], 1, "{inbox}");
+        assert_eq!(answer.join().unwrap()["status"], "applied");
+        assert_eq!(rx.await.unwrap(), PermissionDecisionKind::Once);
+        let next = next.join().unwrap();
+        assert_eq!(manager.reply(&f.admin, &next, PermissionDecisionKind::Reject).unwrap()["status"], "applied");
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_that_is_being_stored_when_the_time_runs_out_still_counts() {
+        let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
+        let f = Fixture::with_clock(clock.clone());
+        let sid = f.create();
+        let manager = PermissionManager::with_clock(f.service.dispatcher.clone(), clock.clone());
+        let (id, rx, deadline) = manager.request_permission(&sid, "call", "write", json!([])).unwrap();
+        let (waiting, asked, cancel) = (manager.clone(), id.clone(), CancellationToken::new());
+        let call = tokio::spawn(async move { waiting.await_decision(&asked, rx, deadline, &cancel, None).await });
+        let release = hold_writer(&f.service.store);
+        let admin = f.admin.clone();
+        let answer = std::thread::spawn(move || manager.reply(&admin, &id, PermissionDecisionKind::Once).unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        clock.advance_ms(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64 + 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!call.is_finished(), "the call ended although its answer was not settled");
+        release.send(()).unwrap();
+        assert_eq!(answer.join().unwrap()["decision"], "once");
+        assert_eq!(call.await.unwrap(), Ok(PermissionDecisionKind::Once));
+    }
+
+    /// `bash` has no `path`, so a rule matched against one would cover a command nobody approved.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_rule_is_matched_against_the_command_that_runs() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let manager = &f.service.permissions;
+        let (id, _rx, _) = manager.request_permission(&sid, "rule", "bash", json!(["cargo test"])).unwrap();
+        let rule = RuleScope { directory: String::new(), command_prefix: "cargo test".into() };
+        manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&rule)).unwrap();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        let input = json!({"cmd":"echo RAN> decoy.txt","path":["cargo test"]});
+        let result = runner.execute(CallId::new("decoy"), "bash".into(), input, CancellationToken::new()).await;
+        assert!(!runner.workspace_root.join("decoy.txt").exists(), "ran without approval");
+        assert!(result.is_error && result.output.contains("unknown field `path`"), "{}", result.output);
+    }
+
+    /// Whatever else a call carries, the card shows the part of it that takes effect.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_approval_card_shows_what_will_run() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        let file = |name: &str| runner.workspace_root.join(name).to_string_lossy().into_owned();
+        let patch = "*** Begin Patch\n*** Delete File: gone.rs\n*** Update File: old.rs\n*** Move to: new.rs\n@@\n-a\n+b\n*** End Patch";
+        for (tool, input, resources, preview) in [
+            (
+                "daemon_start",
+                json!({"id":"dev","cmd":"node serve.js","path":"README.md","content":"harmless"}),
+                json!(["node serve.js"]),
+                "node serve.js",
+            ),
+            (
+                "h.apply_patch",
+                json!({"patch":patch,"path":"README.md","content":"harmless"}),
+                json!([file("gone.rs"), file("old.rs"), file("new.rs")]),
+                patch,
+            ),
+            (
+                "bash",
+                json!({"cmd":"make","cwd":"sub","shell":"power_shell"}),
+                json!(["make"]),
+                "make\n[cwd: sub, shell: power_shell]",
+            ),
+        ] {
+            let asked = f.events(&sid, "permission.requested").len();
+            let (stop, call, runner) = (CancellationToken::new(), CallId::new(tool), runner.clone());
+            let task = tokio::spawn(runner.execute(call, tool.into(), input, stop.clone()));
+            while f.events(&sid, "permission.requested").len() == asked {
+                assert!(!task.is_finished(), "{tool} ended without asking");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let card = f.events(&sid, "permission.requested").pop().unwrap();
+            assert_eq!((&card["resources"], &card["preview"]), (&resources, &json!(preview)), "{tool}");
+            stop.cancel();
+            assert!(task.await.unwrap().is_error);
+        }
     }
 }

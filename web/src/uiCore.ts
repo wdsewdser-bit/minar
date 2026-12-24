@@ -1,5 +1,5 @@
-import { createSignal } from "solid-js";
-import { compareDecimal } from "./stateCore.ts";
+import { createSignal, getListener, onCleanup, type Signal } from "solid-js";
+import { compareSeq } from "./lib/seq.ts";
 import type { ChildNote } from "./subagentCore.ts";
 import type { SessionView } from "./types.ts";
 
@@ -98,7 +98,7 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
     else groups.set(key, [update]);
   }
   return Array.from(groups, ([id, group]) => {
-    group.sort((a, b) => compareDecimal(a.seq, b.seq));
+    group.sort((a, b) => compareSeq(a.seq, b.seq));
     const title = [...group].reverse().find((note) => note.entry)?.entry?.title ?? id ?? "其他记录";
     const latest = group.pop()!;
     return { id, title, latest, history: group };
@@ -106,25 +106,30 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
     (a, b) =>
       Number(!a.id) - Number(!b.id) ||
       ledgerRank(a.latest.status ?? "") - ledgerRank(b.latest.status ?? "") ||
-      compareDecimal(b.latest.seq, a.latest.seq),
+      compareSeq(b.latest.seq, a.latest.seq),
   );
 }
 
-/**
- * 折叠行的展开状态按稳定 id 保存，事件流重建节点后仍保持 / Fold open-state keyed by stable id,
- * so rows rebuilt by streaming events keep what the user expanded.
- */
-const folds = new Map<string, ReturnType<typeof createSignal<boolean | undefined>>>();
-function fold(id: string) {
-  let signal = folds.get(id);
-  if (!signal) folds.set(id, (signal = createSignal<boolean | undefined>(undefined)));
-  return signal;
-}
+/** Folds that were opened or closed, by a stable id, so rows that streaming events rebuild keep their state. */
+const folds = new Map<string, boolean>();
+/** Notifies the readers of one fold. It goes with the last of them: a long session shows thousands of folds. */
+const foldReaders = new Map<string, { count: number; signal: Signal<undefined> }>();
 export function isFoldOpen(id: string, fallback = false): boolean {
-  return fold(id)[0]() ?? fallback;
+  if (getListener()) {
+    const entry = foldReaders.get(id) ?? { count: 0, signal: createSignal(undefined, { equals: false }) };
+    foldReaders.set(id, entry);
+    entry.count++;
+    onCleanup(() => {
+      if (--entry.count === 0) foldReaders.delete(id);
+    });
+    entry.signal[0]();
+  }
+  return folds.get(id) ?? fallback;
 }
 export function setFoldOpen(id: string, open: boolean): void {
-  fold(id)[1](open);
+  if (folds.get(id) === open) return;
+  folds.set(id, open);
+  foldReaders.get(id)?.signal[1](undefined);
 }
 
 export type PopoverPlacement = "bottom-start" | "bottom-end" | "top-start" | "top-end";
@@ -306,17 +311,6 @@ export function activityGroup(atMs: number | undefined, nowMs: number): string {
   if (diffDays === 1) return "昨天";
   if (diffDays < 7) return "七天内";
   return "更早";
-}
-
-/** 相对时间，列表里用短格式 / Short relative time for list rows. */
-export function relativeTime(atMs: number | undefined, nowMs: number): string {
-  if (!atMs) return "";
-  const sec = Math.max(0, Math.round((nowMs - atMs) / 1000));
-  if (sec < 60) return "刚刚";
-  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
-  if (sec < 86_400) return `${Math.floor(sec / 3600)} 小时前`;
-  const d = new Date(atMs);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
 /** 额度常驻指示取最紧张的池，不把不同池相加 / The resident meter shows the most constrained pool, never a sum. */

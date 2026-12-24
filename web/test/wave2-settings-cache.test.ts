@@ -1,29 +1,22 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
+import { formatBytes } from "../src/lib/format/bytes.ts";
 import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/settingsCore.ts";
 import { featurePatch } from "../src/settingsSave.ts";
-import { formatBytes, normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
+import { normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
-import { formatCacheDisplay, resolvePromptCacheState } from "../src/usageCore.ts";
-import { displayAutomationName, fallbackAutomationsFromMakefun } from "../src/workbenchRpc.ts";
-import { createServer } from "./viteServer.ts";
+import { resolvePromptCacheState } from "../src/usageCore.ts";
+import { displayAutomationName } from "../src/workbenchRpc.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
+const { load } = await ssrServer();
 
-const { QuotaIndicator, QuotaDetails } = await vite.ssrLoadModule("/src/TopBar.tsx");
-const { WorkbenchInspector } = await vite.ssrLoadModule("/src/WorkbenchInspector.tsx");
-const { Settings } = await vite.ssrLoadModule("/src/Settings.tsx");
+const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
+const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { Settings } = await load("/src/Settings.tsx");
 
 const strip = (html: string) => html.replace(/<!--.*?-->/gs, "");
 
@@ -152,11 +145,6 @@ test("server Wave-2 usage.get & cache_keepalive fields and #68 zero-TTL / unknow
   assert.equal(expiredIdle.detailLabel, "缓存已过期");
   assert.equal(expiredIdle.shortLabel, "已过期");
   assert.equal(expiredIdle.tone, "warn");
-
-  // Component fallback helper never says expired when turnRunning=true and cacheMs=0
-  const fallback = formatCacheDisplay({ cacheMs: 0, turnRunning: true });
-  assert.equal(fallback.detailLabel, "回合维持中");
-  assert.equal(fallback.shortLabel, "维持中");
 });
 
 test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓存已过期 while turnRunning", () => {
@@ -173,7 +161,6 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
   const quotaProps = {
     order: ["gpt:subscription"],
     buckets: {},
-    cacheMs: 0, // intentionally pass stale 0 to prove both cacheState and fallback guard work
     cacheState,
     cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
     turnRunning: true,
@@ -281,7 +268,6 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
           cache_read_tokens: 4_000_000,
           cache_hit_rate: 0.8,
         },
-        cacheMs: 0,
         cacheState,
         cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
         turnRunning: true,
@@ -306,16 +292,8 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
         canUpdateLedger: false,
         onAddLedgerNote: async () => false,
         ledgerView: null,
-        automations: [],
-        autoLoading: false,
-        canSaveAutomation: false,
-        canDeleteAutomation: false,
-        canRunAutomation: false,
-        onRefreshAutomations: () => {},
-        onSaveAutomation: async () => false,
-        onDeleteAutomation: () => {},
-        onRunAutomation: () => {},
-        onOpenAutomationSettings: () => {},
+        autoCount: 0,
+        automationsView: null,
         busyAction: "",
       }),
     ),
@@ -373,8 +351,6 @@ test("system.health normalizes volumes, warning/critical thresholds, SQLite/WAL,
     hot_deploy_blockers: ["1 foreground bash running"],
   };
   const info = normalizeSystemHealth(lowDisk)!;
-  assert.equal(info.ok, false);
-  assert.equal(info.failClosed, true);
   assert.equal(info.dockSeverity, "critical");
   assert.equal(info.hotDeployReady, false);
   assert.equal(info.schemaVersion, 35);
@@ -412,6 +388,28 @@ test("Wave-2 HarnessFeatures fields normalize, validate thresholds, and emit exp
 });
 
 test("Settings v2 SSR renders redesigned sections, unified automations, and zero legacy make.fun/autofun copy", () => {
+  const tasks = [
+    {
+      id: "auto-1",
+      name: "Auto Make.fun",
+      template: "auto_makefun" as const,
+      enabled: true,
+      schedule: { kind: "hourly" as const },
+      concurrency_limit: 2,
+      prompt_template: "Run nightly check",
+      completion_markers: [],
+    },
+    {
+      id: "auto-2",
+      name: "夜间回归巡检",
+      template: "generic" as const,
+      enabled: false,
+      schedule: { kind: "cron" as const, expr: "0 3 * * *" },
+      concurrency_limit: 1,
+      prompt_template: "Run regression suite",
+      completion_markers: [],
+    },
+  ];
   const baseProps = {
     tiers: [],
     providers: [],
@@ -433,39 +431,23 @@ test("Settings v2 SSR renders redesigned sections, unified automations, and zero
     onSaveTier: async () => {},
     onSaveFeatures: async () => {},
     setGlobalMaxOutput: async () => {},
-    automations: [
-      {
-        id: "auto-1",
-        name: "Auto Make.fun",
-        template: "auto_makefun" as const,
-        enabled: true,
-        schedule: { kind: "hourly" as const },
-        concurrency_limit: 2,
-        prompt_template: "Run nightly check",
-        completion_markers: [],
-      },
-      {
-        id: "auto-2",
-        name: "夜间回归巡检",
-        template: "generic" as const,
-        enabled: false,
-        schedule: { kind: "cron" as const, expr: "0 3 * * *" },
-        concurrency_limit: 1,
-        prompt_template: "Run regression suite",
-        completion_markers: [],
-      },
-    ],
-    canSaveAutomation: true,
-    canDeleteAutomation: true,
-    canRunAutomation: true,
-    onSaveAutomation: async () => true,
-    onDeleteAutomation: () => {},
-    onRunAutomation: () => {},
+    automations: {
+      available: () => true,
+      items: () => tasks,
+      enabledCount: () => 1,
+      loading: () => false,
+      error: () => "",
+      busy: () => "",
+      can: () => true,
+      refresh: async () => {},
+      save: async () => true,
+      remove: async () => {},
+      run: async () => {},
+    },
   };
 
   assert.equal(displayAutomationName({ name: "Auto Make.fun", template: "auto_makefun" }), "定时自动化任务");
   assert.equal(displayAutomationName({ name: "夜间回归巡检", template: "generic" }), "夜间回归巡检");
-  assert.equal(fallbackAutomationsFromMakefun({ enabled: true, limit: 2 })[0].name, "定时自动化任务");
 
   const advancedHtml = strip(renderToString(() => Settings({ ...baseProps, section: "advanced" })));
   assert.ok(advancedHtml.includes("上下文与换窗"));

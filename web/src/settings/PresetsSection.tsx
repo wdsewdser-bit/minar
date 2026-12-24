@@ -1,4 +1,5 @@
 import { For, Show } from "solid-js";
+import { SettingsCard } from "../components/SettingsCard.tsx";
 import { applyPreset, PRESET_META } from "../settingsCore.ts";
 import type { SystemHealthInfo } from "../systemHealth.ts";
 import type { FeaturePreset, HarnessFeatures } from "../types.ts";
@@ -25,17 +26,15 @@ export function PresetsSection(props: {
         <p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p>
       </Show>
 
-      <section class="sv2-card">
-        <div class="sv2-card-head">
-          <div>
-            <h3 class="sv2-card-title">工作模式预设</h3>
-            <p class="sv2-card-sub">一键切换工具面形态与上下文优化策略；保存后对新会话及支持热更新的运行态生效。</p>
-          </div>
+      <SettingsCard
+        title="工作模式预设"
+        sub="一键切换工具面形态与上下文优化策略；保存后对新会话及支持热更新的运行态生效。"
+        aside={
           <Show when={props.currentPreset === null}>
             <span class="micro-badge accent">自定义组合</span>
           </Show>
-        </div>
-
+        }
+      >
         <div class="sv2-preset-grid">
           <For each={PRESET_META}>
             {(preset) => {
@@ -73,24 +72,22 @@ export function PresetsSection(props: {
           <span class="muted">需要微调单项开关、换窗阈值、图片留存或缓存保活？</span>
           <button type="button" class="btn-link" onClick={props.onOpenAdvanced}>
             <span>前往「功能与上下文」</span>
-            <Icon name="right" size={14} />
+            <Icon name="chevron" size={14} />
           </button>
         </div>
-      </section>
+      </SettingsCard>
 
       <Show when={props.systemHealth}>
         {(health) => (
-          <section class="sv2-card">
-            <div class="sv2-card-head">
-              <div>
-                <h3 class="sv2-card-title">宿主运行状态</h3>
-                <p class="sv2-card-sub">实时磁盘空间、SQLite 存储与热更新就绪状态。</p>
-              </div>
+          <SettingsCard
+            title="宿主运行状态"
+            sub="实时磁盘空间、SQLite 存储与热更新就绪状态。"
+            aside={
               <span class={`micro-badge${health().hotDeployReady ? " ok" : " warn"}`}>
                 {health().hotDeployReady ? "热更新就绪" : health().hotDraining ? "热切换排空中" : "热更新等待"}
               </span>
-            </div>
-
+            }
+          >
             <div class="sv2-health-grid">
               <For each={health().volumes}>
                 {(vol) => (
@@ -147,7 +144,7 @@ export function PresetsSection(props: {
             </div>
 
             <Show when={health().blockingReason}>{(reason) => <p class="inline-alert">{reason()}</p>}</Show>
-          </section>
+          </SettingsCard>
         )}
       </Show>
     </div>

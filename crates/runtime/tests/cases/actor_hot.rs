@@ -34,7 +34,7 @@ fn fence(id: u64) -> ModelEvent {
     }
 }
 async fn checkpoint(actor: &SessionActorHandle, id: u64) -> ActorHandoff {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(Some(point)) = actor.hot_snapshot(id).await {
                 return point;

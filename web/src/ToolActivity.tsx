@@ -1,11 +1,9 @@
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, Show, useContext } from "solid-js";
-import { isServer } from "solid-js/web";
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs, chatImagePreviewOn } from "./ChatImagePreview.tsx";
+import { formatDuration, formatElapsed } from "./lib/format/time.ts";
 import { Markdown } from "./Markdown.tsx";
-import { formatElapsed } from "./runStatusCore.ts";
-import { formatDurationMs, subagentEventState } from "./subagentCore.ts";
-import { ToolImages } from "./ToolImages.tsx";
+import { subagentEventState } from "./subagentCore.ts";
 import { formatToolDisplay, formatToolOutput, toolDisplayName, toolVerb } from "./toolOutputCore";
 import { prefetchReasonLabel } from "./turnCore.ts";
 import type { DurableEvent, SubagentItem } from "./types.ts";
@@ -485,7 +483,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
       return start === undefined ? "" : "已 " + formatElapsed((Math.max(live?.now() ?? 0, props.now) - start) / 1000);
     }
     const ms = typeof tool().duration_ms === "number" ? Number(tool().duration_ms) : dispatch()?.duration_ms;
-    return typeof ms === "number" ? formatDurationMs(ms) : "";
+    return typeof ms === "number" ? formatDuration(ms) : "";
   };
   const label = () =>
     isPrefetch() ? "预取" : isSubagent() ? "子代理" : toolDisplayName(String(tool().name ?? "工具"));
@@ -521,7 +519,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
     typeof tool().duration_ms === "number" ||
     (isRunning() && (isPrefetch() || typeof tool().started_at_ms === "number"));
   const elapsedLabel = () =>
-    elapsed() >= 60_000 && isRunning() ? `已 ${Math.floor(elapsed() / 60_000)} 分钟` : formatDurationMs(elapsed());
+    elapsed() >= 60_000 && isRunning() ? `已 ${Math.floor(elapsed() / 60_000)} 分钟` : formatDuration(elapsed());
   const pass = () => isPrefetch() && final()?.action === "pass";
   // 进行中且还没有任何结果时，展开体显示骨架占位 / A running tool with no result yet shows a skeleton.
   const awaiting = () =>
@@ -582,7 +580,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
             <ChatImageThumbs name={chatName} images={tool().images} />
           </Show>
         </summary>
-        <Show when={isServer || toggled() || isFoldOpen(foldId())}>
+        <Show when={toggled() || isFoldOpen(foldId())}>
           <Show
             when={isPrefetch()}
             fallback={
@@ -673,7 +671,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
                   </div>
                 </Show>
                 <Show when={!chatImagePreviewOn()}>
-                  <ToolImages images={tool().images} />
+                  <ChatImageThumbs name={chatName} images={tool().images} grid />
                 </Show>
                 <Show when={tool().output_truncated}>
                   <p class="muted">显示摘要，完整输出保存在工具记录中</p>

@@ -205,6 +205,9 @@ function ChatLightbox() {
               <button type="button" aria-label="下一张" onClick={() => stepLightbox(1)}>
                 &rsaquo;
               </button>
+              <a href={it().preview.url} target="_blank" rel="noopener noreferrer">
+                原图
+              </a>
               <button type="button" aria-label="关闭" onClick={closeLightbox}>
                 &times;
               </button>

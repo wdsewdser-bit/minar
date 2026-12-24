@@ -1198,6 +1198,8 @@ impl Dispatcher {
                      WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object'
                      THEN json_remove(e.payload_json,'$.text')
                      WHEN ?8 AND e.type='context.bridge_action' THEN '{}'
+                     WHEN ?11 AND e.type='file.change' AND json_type(e.payload_json,'$.lines_added') IS NOT NULL
+                     THEN json_remove(e.payload_json,'$.workspace_id','$.call_id')
                      WHEN ?11 AND e.type IN ('decision.completed','file.change') THEN '{}'
                      WHEN ?11 AND e.type='usage.recorded' THEN CASE WHEN json_type(e.payload_json,'$.cache_ttl_remaining_ms') IN ('integer','real')
                          THEN json_object('cache_ttl_remaining_ms',json_extract(e.payload_json,'$.cache_ttl_remaining_ms')) ELSE '{}' END

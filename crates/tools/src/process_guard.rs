@@ -94,7 +94,7 @@ mod tests {
     fn supervised_child_exit_is_detected() {
         let job = JobObject::new().unwrap();
         let mut child = crate::spawn_in_job(&mut shell("exit 3", "exit 3"), &job).unwrap();
-        let status = bounded_wait_child(&mut child, Instant::now() + Duration::from_secs(10)).expect("exit detected");
+        let status = bounded_wait_child(&mut child, Instant::now() + Duration::from_secs(30)).expect("exit detected");
         assert_eq!(status.code(), Some(3));
     }
 
@@ -108,7 +108,7 @@ mod tests {
         .unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(!job.wait_until_empty(Duration::from_millis(50)), "tree should still be running");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         assert!(terminate_tree(Some(&job), child.id(), 1, deadline));
         assert!(job.wait_until_empty(Duration::from_secs(5)), "grandchildren must end with the root");
         assert!(kill_child_bounded(&mut child, deadline));

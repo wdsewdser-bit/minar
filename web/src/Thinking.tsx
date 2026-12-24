@@ -1,5 +1,4 @@
-import { createEffect, createMemo, createSignal, Index, Show } from "solid-js";
-import { isServer } from "solid-js/web";
+import { createEffect, createMemo, createSignal, Index, Show, untrack } from "solid-js";
 import { thinkingBlocks, thinkingPreview } from "./thinkingCore.ts";
 import type { ThinkingStatus } from "./types.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
@@ -11,7 +10,7 @@ import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 export function Thinking(props: {
   reasoning?: string;
   deferred?: boolean;
-  onLoadFull?: () => Promise<unknown> | void;
+  onLoadFull?: () => Promise<{ ok: boolean }>;
   tokens?: number;
   backend?: string;
   model?: string;
@@ -26,20 +25,19 @@ export function Thinking(props: {
   const open = createMemo(() => isFoldOpen(key()));
   // 折叠时不写入正文 / A collapsed fold holds no body text.
   const [toggled, setToggled] = createSignal(false);
-  // 静态渲染没有展开事件，保留正文 / Static renders get no toggle events, so keep the body.
-  const shown = () => isServer || toggled() || open();
+  const shown = () => toggled() || open();
   // 只在展开时切块 / Split into blocks only while the body is shown.
   const blocks = createMemo(() => (shown() ? thinkingBlocks(props.reasoning ?? "") : []));
-  let requestedDeferred = false;
+  const [loadFailed, setLoadFailed] = createSignal(false);
+  const loadFull = async () => {
+    setLoadFailed(false);
+    const { ok } = await props.onLoadFull!();
+    setLoadFailed(!ok);
+  };
+  // A memo changes only when the need for the text appears, so an update of the props does not ask again.
+  const needsFull = createMemo(() => shown() && !!props.deferred && !!props.onLoadFull);
   createEffect(() => {
-    if (!props.deferred) {
-      requestedDeferred = false;
-      return;
-    }
-    if (!isServer && shown() && props.onLoadFull && !requestedDeferred) {
-      requestedDeferred = true;
-      void props.onLoadFull();
-    }
+    if (needsFull()) void untrack(loadFull);
   });
   let pendingTop: number | undefined;
   let restoredTop = 0;
@@ -120,7 +118,15 @@ export function Thinking(props: {
           </Index>
           <Show when={shown() && props.deferred}>
             <span class="thinking-note">
-              {props.onLoadFull ? "（仅显示开头，正在加载完整思考…）" : "（仅显示开头，完整思考过长已截断）"}
+              <Show
+                when={loadFailed()}
+                fallback={props.onLoadFull ? "（仅显示开头，正在加载完整思考…）" : "（仅显示开头，完整思考过长已截断）"}
+              >
+                （仅显示开头，完整思考加载失败）
+                <button type="button" class="btn-link" onClick={() => void loadFull()}>
+                  重试
+                </button>
+              </Show>
             </span>
           </Show>
         </pre>

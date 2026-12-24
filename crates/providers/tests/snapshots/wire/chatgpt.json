@@ -1,0 +1,547 @@
+{
+  "active_tool_loop": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "encrypted_content": "enc",
+          "id": "rs_2",
+          "summary": [
+            {
+              "text": "plan",
+              "type": "summary_text"
+            }
+          ],
+          "type": "reasoning"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading two files.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+          "call_id": "call_2a",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "arguments": "{\"path\":\"missing.rs\"}",
+          "call_id": "call_2b",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call_2a",
+          "output": [
+            {
+              "text": "fn main() {}\n",
+              "type": "input_text"
+            },
+            {
+              "image_url": "data:image/png;base64,AQID",
+              "type": "input_image"
+            }
+          ],
+          "type": "function_call_output"
+        },
+        {
+          "call_id": "call_2b",
+          "output": "{\"error\":\"NOT_FOUND\"}",
+          "type": "function_call_output"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "model": "gpt-6-astra",
+      "parallel_tool_calls": true,
+      "prompt_cache_key": "session-1",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "store": false,
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "323d6e88f4f7dcc70691e6b8fa18328016a6a4164e3ced19d283cc5bdf125398",
+    "bytes": 1353,
+    "headers": [
+      "content-type: application/json",
+      "accept: text/event-stream",
+      "chatgpt-account-id: account",
+      "originator: harness",
+      "authorization: Bearer <token>",
+      "session_id: session-1",
+      "conversation_id: session-1"
+    ],
+    "url": "https://approved.example/responses"
+  },
+  "finished_turn_then_question": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "encrypted_content": "enc",
+          "id": "rs_2",
+          "summary": [
+            {
+              "text": "plan",
+              "type": "summary_text"
+            }
+          ],
+          "type": "reasoning"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading two files.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+          "call_id": "call_2a",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "arguments": "{\"path\":\"missing.rs\"}",
+          "call_id": "call_2b",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call_2a",
+          "output": "fn main() {}\n",
+          "type": "function_call_output"
+        },
+        {
+          "call_id": "call_2b",
+          "output": "{\"error\":\"NOT_FOUND\"}",
+          "type": "function_call_output"
+        },
+        {
+          "encrypted_content": "enc",
+          "id": "rs_4",
+          "summary": [
+            {
+              "text": "plan",
+              "type": "summary_text"
+            }
+          ],
+          "type": "reasoning"
+        },
+        {
+          "content": [
+            {
+              "text": "Done.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Thanks. What next?",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "model": "gpt-6-astra",
+      "parallel_tool_calls": true,
+      "prompt_cache_key": "session-1",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "store": false,
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "75809ee9b8fc3898bde8bb1cf3501db7faf2f9c343f2b8aae107bd184249b9d1",
+    "bytes": 1550,
+    "headers": [
+      "content-type: application/json",
+      "accept: text/event-stream",
+      "chatgpt-account-id: account",
+      "originator: harness",
+      "authorization: Bearer <token>",
+      "session_id: session-1",
+      "conversation_id: session-1"
+    ],
+    "url": "https://approved.example/responses"
+  },
+  "first_turn_with_image": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Look at this.",
+              "type": "input_text"
+            },
+            {
+              "image_url": "data:image/png;base64,AQID",
+              "type": "input_image"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "model": "gpt-6-astra",
+      "parallel_tool_calls": true,
+      "prompt_cache_key": "session-1",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "store": false,
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "aae902fea576f03940246f867cd81b22d3ba5d5a372fa229e871f32fc758187e",
+    "bytes": 722,
+    "headers": [
+      "content-type: application/json",
+      "accept: text/event-stream",
+      "chatgpt-account-id: account",
+      "originator: harness",
+      "authorization: Bearer <token>",
+      "session_id: session-1",
+      "conversation_id: session-1"
+    ],
+    "url": "https://approved.example/responses"
+  },
+  "history_without_native_items": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading two files.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+          "call_id": "call_2a",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "arguments": "{\"path\":\"missing.rs\"}",
+          "call_id": "call_2b",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call_2a",
+          "output": "fn main() {}\n",
+          "type": "function_call_output"
+        },
+        {
+          "call_id": "call_2b",
+          "output": "{\"error\":\"NOT_FOUND\"}",
+          "type": "function_call_output"
+        },
+        {
+          "content": [
+            {
+              "text": "Done.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Again.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "model": "gpt-6-astra",
+      "parallel_tool_calls": true,
+      "prompt_cache_key": "session-1",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "store": false,
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "17951465545a18e9d2d7c5cd186a7b7f1c6a9d20d5c0313a64cd8d77c85e57d0",
+    "bytes": 1320,
+    "headers": [
+      "content-type: application/json",
+      "accept: text/event-stream",
+      "chatgpt-account-id: account",
+      "originator: harness",
+      "authorization: Bearer <token>",
+      "session_id: session-1",
+      "conversation_id: session-1"
+    ],
+    "url": "https://approved.example/responses"
+  },
+  "squash_prefetch_and_notes": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "[prefetch src/lib.rs:3..4 @ abcd1234]\n3: a\n4: b",
+              "type": "input_text"
+            },
+            {
+              "text": "Continue.",
+              "type": "input_text"
+            },
+            {
+              "text": "<harness_note source=\"clock\">\nIt is noon.\n</harness_note>",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.\n\nSummary of 40 messages.\n\nExtra system text.",
+      "model": "gpt-6-astra",
+      "parallel_tool_calls": true,
+      "prompt_cache_key": "session-1",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "store": false,
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "12814ec16f670d52589350beab426764b4e8a76d9ca8433e342b950156c085d2",
+    "bytes": 877,
+    "headers": [
+      "content-type: application/json",
+      "accept: text/event-stream",
+      "chatgpt-account-id: account",
+      "originator: harness",
+      "authorization: Bearer <token>",
+      "session_id: session-1",
+      "conversation_id: session-1"
+    ],
+    "url": "https://approved.example/responses"
+  }
+}

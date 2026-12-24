@@ -1,18 +1,15 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
+import { zhOnly, zhReason } from "../src/lib/text.ts";
 import {
   contextRingInfo,
-  eventsByTurn,
-  inputDeliveryByMessage,
-  parseContextWindowInput,
+  getSessionTimelineProjection,
   prefetchReasonLabel,
-  runIdsByUserTurn,
   selectContextUsage,
   turnFlow,
 } from "../src/turnCore.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 test("replay associates injected input without duplicating the owning turn", () => {
   const event = (seq: number, type: string, data: Record<string, unknown>) => ({
@@ -37,9 +34,10 @@ test("replay associates injected input without duplicating the owning turn", () 
     effective_at: "next_step",
   });
   const history = [delivered, queued, first, steer, started];
-  assert.deepEqual(inputDeliveryByMessage(history).get("u2"), { label: "已注入当前回合", runId: "run" });
-  assert.match(inputDeliveryByMessage(history).get("u3")!.label, /打断当前输出后送达/);
-  assert.deepEqual([...runIdsByUserTurn(history)], [["u1", "run"]]);
+  const { inputDelivery, runIdsByUserTurn } = getSessionTimelineProjection(history);
+  assert.deepEqual(inputDelivery.get("u2"), { label: "已注入当前回合", runId: "run" });
+  assert.match(inputDelivery.get("u3")!.label, /打断当前输出后送达/);
+  assert.deepEqual([...runIdsByUserTurn], [["u1", "run"]]);
 });
 
 test("restored usage wins over replay, but later settled readings can decrease", () => {
@@ -66,22 +64,15 @@ test("restored usage wins over replay, but later settled readings can decrease",
   assert.equal(selectContextUsage(undefined, undefined, { usage: restored }), restored);
 });
 
-import { zhOnly, zhReason } from "../src/prefs.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { quotaWindowLabel } from "../src/usageCore.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
-const { QuotaIndicator, QuotaDetails } = await vite.ssrLoadModule("/src/TopBar.tsx");
-const { ModelChoice } = await vite.ssrLoadModule("/src/ModelChoice.tsx");
-const { Thinking } = await vite.ssrLoadModule("/src/Thinking.tsx");
+const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
+
+const { load, openTools } = await ssrServer();
+const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
+const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
+const { Thinking } = await load("/src/Thinking.tsx");
 const visible = (html: string) =>
   html
     .replace(/<!--.*?-->/g, "")
@@ -118,7 +109,7 @@ test("turn ownership follows run.started input ids, and a reused call id stays i
     ev(7, "tool.state", { call_id: "call_read_1", state: "running" }, "r2"),
     ev(8, "prefetch.completed", { input_id: "i2", action: "pass" }),
   ];
-  const turns = eventsByTurn(events);
+  const turns = getSessionTimelineProjection(events).byOwner;
   assert.deepEqual(
     turns.get("u1")!.map((e) => e.seq),
     ["4", "5"],
@@ -152,6 +143,7 @@ test("prefetch phases and the authoritative outcome merge into one card without 
     ev(3, "prefetch.timing", { input_id: "i1", action: "pass", decision_api_ms: 40 }),
   ];
   assert.equal(toolActivity(events).length, 1);
+  openTools(events);
   const html = renderToString(() => ToolActivity({ events }));
   const text = visible(html);
   assert.match(text, /预取 未注入预取证据 · 决策 40ms/);
@@ -159,6 +151,7 @@ test("prefetch phases and the authoritative outcome merge into one card without 
   assert.match(text, /主模型不比子代理贵/);
   assert(!html.includes("main_not_dearer"));
   assert(!/本地定位 · 完成/.test(text));
+  openTools([{ data: { input_id: "i9" } }]);
   const injected = renderToString(() =>
     ToolActivity({
       events: [
@@ -189,6 +182,7 @@ test("prefetch completion independently describes exact misses, ranked hits and 
       ],
     }),
   ];
+  openTools([...events, { data: { input_id: "i2" } }]);
   const text = visible(renderToString(() => ToolActivity({ events })));
   assert.match(text, /精确定位 未命中 排名定位 命中 2 段 子代理 因成本跳过（main_not_dearer）/);
   assert.match(text, /结论 已注入 2 段代码/);
@@ -326,18 +320,6 @@ test("context ring shows 暂无数据 before first request and only labels 本�
   );
 });
 
-test("parseContextWindowInput supports k suffix, blank inheritance, and range validation", () => {
-  assert.deepEqual(parseContextWindowInput(""), { ok: true, value: null });
-  assert.deepEqual(parseContextWindowInput("  "), { ok: true, value: null });
-  assert.deepEqual(parseContextWindowInput("256k"), { ok: true, value: 256_000 });
-  assert.deepEqual(parseContextWindowInput("512K"), { ok: true, value: 512_000 });
-  assert.deepEqual(parseContextWindowInput("128.5k"), { ok: true, value: 128_500 });
-  assert.deepEqual(parseContextWindowInput("300000"), { ok: true, value: 300_000 });
-  assert.equal(parseContextWindowInput("999").ok, false);
-  assert.equal(parseContextWindowInput("10000001").ok, false);
-  assert.equal(parseContextWindowInput("abc").ok, false);
-});
-
 test("top bar follows the current provider: Claude bucket for Claude, cache only for custom API", () => {
   const buckets = {
     "agy:gemini": { quota_bucket_id: "agy:gemini", label: "AGY Gemini", windows: [{ id: "w", used_percent: 99 }] },
@@ -350,7 +332,7 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
       ],
     },
   };
-  const base = { order: ["agy:gemini", "claude:weekly"], buckets, cacheMs: 1000, connection: "connected" };
+  const base = { order: ["agy:gemini", "claude:weekly"], buckets, cacheState: WARM_CACHE, connection: "connected" };
   const claude = visible(
     renderToString(() =>
       QuotaIndicator({
@@ -433,45 +415,11 @@ test("cache panel shows the observed probe, not its legacy flag", () => {
       usage: { cache_read_tokens: 100, cache_write_tokens: 99_900, cache_write_known: true },
     }),
   ];
-  const props = { order: [], buckets: {}, cacheMs: 1000, connection: "connected", cacheEvents };
+  const props = { order: [], buckets: {}, cacheState: WARM_CACHE, connection: "connected", cacheEvents };
   const idle = visible(renderToString(() => QuotaDetails(props)));
   assert.match(idle, /读取 100，另写入 99,900 缓存 token/);
   const running = visible(renderToString(() => QuotaDetails({ ...props, turnRunning: true })));
   assert.doesNotMatch(running, /最近保活/);
-});
-
-test("model picker shows only enabled pool models and keeps the saved one marked", () => {
-  const p = {
-    provider_id: "x",
-    kind: "chat_completions",
-    base_url: "",
-    api_key_env: "K",
-    available: true,
-    reason: "ready",
-    checked_at_ms: 1,
-    key_set: true,
-    models_source: "api",
-    models: ["a", "b", "c"],
-  };
-  const pool = [
-    { provider_id: "x", model_id: "a", enabled: true },
-    { provider_id: "x", model_id: "b", enabled: false },
-  ];
-  const html = visible(
-    renderToString(() =>
-      ModelChoice({
-        target: { provider_id: "x", model_id: "c", default_thinking: "off" },
-        providers: [p],
-        pool,
-        onChange: () => {},
-        onConfigure: () => {},
-        onRecheck: async () => {},
-      }),
-    ),
-  );
-  assert.match(html, / a /);
-  assert(!/ b /.test(html));
-  assert.match(html, /c · 当前保存值/);
 });
 
 test("thinking status: not thought renders nothing, missing text is explained, legacy fallback kept", () => {
