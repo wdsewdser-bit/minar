@@ -3,7 +3,7 @@
 //!
 //! After an intended change run this test with `MINAR_UPDATE_FIXTURES=1` and review the diff.
 
-use super::{init_store_and_session, test_context_config, test_router_config};
+use super::{open_store_with_session, test_context_config, test_router_config};
 use harness_runtime::{
     ActorCompactRequest, FakeBackend, FakeStepScript, FakeToolRunner, InputBoundary, SessionActorConfig,
     SessionActorHandle, ToolExecResult, TurnOutcome, TurnRequest,
@@ -57,7 +57,7 @@ async fn record_session(caps: RequestCapabilities, boundary: InputBoundary) -> V
     let root = dir.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
     let (sid, wid) = (SessionId::new("pinned"), WorkspaceId::new("pinned-workspace"));
-    let store = init_store_and_session(dir.path(), &root, &sid, &wid);
+    let store = open_store_with_session(dir.path(), &root, &sid, &wid);
     let backend = Arc::new(FakeBackend::new(caps).with_input_boundary(boundary));
     backend.push_scripts([
         two_tool_calls(),

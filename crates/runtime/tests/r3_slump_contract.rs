@@ -1,3 +1,5 @@
+mod support;
+
 use harness_runtime::{
     actor::{BoxFuture, ModelStream, RuntimeBackend, ToolExecResult},
     FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
@@ -5,6 +7,8 @@ use harness_runtime::{
 use harness_types::*;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 struct Backend {
     fake: FakeBackend,
     results: Mutex<Vec<(CallId, String, ToolExecResult)>>,
@@ -23,7 +27,7 @@ impl RuntimeBackend for Backend {
 fn cfg() -> SessionActorConfig {
     let mut f = HarnessFeatures::ultra_saver();
     f.anti_slump_mode = features::AntiSlumpMode::Borrow;
-    SessionActorConfig::new(
+    stored_config(
         SessionId::new("r3"),
         f,
         TierRouterConfig {

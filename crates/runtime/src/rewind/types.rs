@@ -334,20 +334,6 @@ pub fn apply_checkpoint_sealed(
     }
 }
 
-/// 从事件流重建的文件变更状态 / Reconstructed file change tracking entry from event log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileChangeReplayState {
-    pub change_id: ChangeId,
-    pub workspace_id: WorkspaceId,
-    pub path_key: String,
-    pub phase: FileChangePhase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before_blake3: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_blake3: Option<String>,
-    pub last_seq: u64,
-}
-
 /// 从事件与 Blob 完全重建的会话上下文状态 / Full session context state rebuilt purely from events & blobs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReconstructedSessionContext {
@@ -366,7 +352,6 @@ pub struct ReconstructedSessionContext {
     pub last_cache_activity_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_canonical_input_usage: Option<HandoffInputUsage>,
-    pub file_changes: Vec<FileChangeReplayState>,
 }
 
 /// Store 级 Rewind-Squash 执行请求 / Store-backed Rewind-Squash execution request.

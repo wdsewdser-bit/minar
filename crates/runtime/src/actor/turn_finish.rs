@@ -59,10 +59,6 @@ where
         );
         closing.complete = false;
         turn.messages.push(closing);
-        if self.store.is_none() {
-            self.window_messages.append(&mut turn.messages);
-            return Ok(());
-        }
         let prefix = if failed { "ckpt-failed" } else { "ckpt-cancelled" };
         self.persist_turn_segment(turn, prefix, self.last_canonical_input_usage).await
     }
@@ -207,12 +203,10 @@ where
                 });
             }
         }
-        if notification_turn && (self.store.is_none() || self.tower_engine.is_none()) {
+        if notification_turn && self.tower_engine.is_none() {
             self.state = SessionActorState::Closed;
             if let Some(reply) = turn.reply.take() {
-                let _ = reply.send(Err(RuntimeError::Store(
-                    "notification checkpoint requires a store and context tower".into(),
-                )));
+                let _ = reply.send(Err(RuntimeError::Store("notification checkpoint requires a context tower".into())));
             }
             return;
         }
@@ -330,135 +324,96 @@ where
                     self.tower_engine.as_ref().map(|e| e.snapshot_blob().blake3).unwrap_or_default()
                 });
 
-            if let Some(store) = self.store.clone() {
-                let tower_snapshot =
-                    self.tower_engine.as_ref().map(|e| e.state().clone()).expect("tower_engine checked above");
-                let mut commit_req = StoreTurnCommitRequest {
-                    session_id: self.session_id.clone(),
-                    run_id: turn.run_id.clone(),
-                    messages: turn_messages.clone(),
-                    prior_window_messages: self.window_messages.clone(),
-                    extracted_notes: extracted_notes.clone(),
-                    checkpoint_id: cp_id.clone(),
-                    is_tx_start: is_current_cp_tx_start,
-                    has_applied_writes: turn.applied_file_changes > 0,
-                    preflight_status: turn.preflight_status,
-                    mark_tx_start_checkpoint_id: mark_prior_tx_start_id.clone(),
-                    last_cache_activity_ms: self.last_cache_activity_ms,
-                    last_canonical_input_usage: self.last_canonical_input_usage,
-                    tower_state: tower_snapshot,
-                    context_hash: context_hash.clone(),
-                    at_ms: now_unix_ms_actor(),
-                };
-                let notification = notification_turn.then(|| NotificationTurnCommit {
-                    ids: std::mem::take(&mut turn.request.job_notification_ids),
-                    started: turn
-                        .events
-                        .iter()
-                        .find(|event| matches!(event, PersistentEvent::RunStarted { .. }))
-                        .expect("active turn always has a start event")
-                        .clone(),
-                    finished: terminal.clone(),
-                    pause_wakes: pause_job_wakes,
-                    quota_recovery_scheduled: turn.quota_recovery_scheduled,
-                });
-                let deferred_receipts = turn.deferred_job_receipts.take();
-                let persist_res = tokio::task::spawn_blocking(move || {
-                    let res = persist_turn_commit_with_notifications(
-                        &store,
-                        &mut commit_req,
-                        notification,
-                        deferred_receipts,
-                    );
-                    (commit_req, res)
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("turn commit blocking task panicked: {e}");
-                });
-                let (commit_req, commit_result) = persist_res;
-                match commit_result {
-                    Ok(outcome) => {
-                        if outcome.job_wakes_resumed {
-                            self.job_wake.notify_one();
-                        }
-                        turn_messages = commit_req.messages;
-                        extracted_notes = commit_req.extracted_notes;
-                        if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {
-                            self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
-                        }
-                        self.next_msg_seq = self.next_msg_seq.max(outcome.final_seq + 1);
-                        for (_, ev) in outcome.persisted_events {
-                            turn.events.push(ev);
-                        }
-                        self.last_file_change_cut = outcome.checkpoint.file_change_cut;
-                        if let Some(ref prior_id) = mark_prior_tx_start_id {
-                            if let Some(cp) = self.checkpoints.iter_mut().find(|c| &c.checkpoint_id == prior_id) {
-                                cp.is_tx_start = true;
-                                self.tx_start_checkpoint = Some(cp.clone());
-                            }
-                            self.exploration_basis_checkpoint = None;
-                        }
-                        apply_checkpoint_sealed(
-                            &mut self.checkpoints,
-                            &mut self.active_checkpoint,
-                            &mut self.tx_start_checkpoint,
-                            outcome.checkpoint,
-                        );
-                        if is_current_cp_tx_start {
-                            self.exploration_basis_checkpoint = None;
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("store turn commit failed for {}/{}: {err}", self.session_id, turn.run_id);
-                        if notification_turn {
-                            // No queued user turn may seal ahead of an uncommitted wake.
-                            // The durable notice remains pending for recovery.
-                            self.state = SessionActorState::Closed;
-                            if let Some(reply) = turn.reply.take() {
-                                let _ = reply.send(Err(err));
-                            }
-                            return;
-                        }
-                        turn.warnings.push(EphemeralNotification::ServerWarning {
-                            code: "TURN_PERSIST_SKIPPED".to_string(),
-                            message: format!("store turn commit skipped: {err}"),
-                        });
-                    }
-                }
-            } else {
-                let through_seq = turn_messages
+            let store = Arc::clone(&self.store);
+            let tower_snapshot =
+                self.tower_engine.as_ref().map(|e| e.state().clone()).expect("tower_engine checked above");
+            let mut commit_req = StoreTurnCommitRequest {
+                session_id: self.session_id.clone(),
+                run_id: turn.run_id.clone(),
+                messages: turn_messages.clone(),
+                prior_window_messages: self.window_messages.clone(),
+                extracted_notes: extracted_notes.clone(),
+                checkpoint_id: cp_id.clone(),
+                is_tx_start: is_current_cp_tx_start,
+                has_applied_writes: turn.applied_file_changes > 0,
+                preflight_status: turn.preflight_status,
+                mark_tx_start_checkpoint_id: mark_prior_tx_start_id.clone(),
+                last_cache_activity_ms: self.last_cache_activity_ms,
+                last_canonical_input_usage: self.last_canonical_input_usage,
+                tower_state: tower_snapshot,
+                context_hash: context_hash.clone(),
+                at_ms: now_unix_ms_actor(),
+            };
+            let notification = notification_turn.then(|| NotificationTurnCommit {
+                ids: std::mem::take(&mut turn.request.job_notification_ids),
+                started: turn
+                    .events
                     .iter()
-                    .map(|m| m.seq)
-                    .max()
-                    .unwrap_or_else(|| self.window_messages.iter().map(|m| m.seq).max().unwrap_or(0));
-                if let Some(ref prior_id) = mark_prior_tx_start_id {
-                    if let Some(cp) = self.checkpoints.iter_mut().find(|c| &c.checkpoint_id == prior_id) {
-                        cp.is_tx_start = true;
-                        self.tx_start_checkpoint = Some(cp.clone());
+                    .find(|event| matches!(event, PersistentEvent::RunStarted { .. }))
+                    .expect("active turn always has a start event")
+                    .clone(),
+                finished: terminal.clone(),
+                pause_wakes: pause_job_wakes,
+                quota_recovery_scheduled: turn.quota_recovery_scheduled,
+            });
+            let deferred_receipts = turn.deferred_job_receipts.take();
+            let persist_res = tokio::task::spawn_blocking(move || {
+                let res =
+                    persist_turn_commit_with_notifications(&store, &mut commit_req, notification, deferred_receipts);
+                (commit_req, res)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                panic!("turn commit blocking task panicked: {e}");
+            });
+            let (commit_req, commit_result) = persist_res;
+            match commit_result {
+                Ok(outcome) => {
+                    if outcome.job_wakes_resumed {
+                        self.job_wake.notify_one();
                     }
-                    self.exploration_basis_checkpoint = None;
+                    turn_messages = commit_req.messages;
+                    extracted_notes = commit_req.extracted_notes;
+                    if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {
+                        self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
+                    }
+                    self.next_msg_seq = self.next_msg_seq.max(outcome.final_seq + 1);
+                    for (_, ev) in outcome.persisted_events {
+                        turn.events.push(ev);
+                    }
+                    self.last_file_change_cut = outcome.checkpoint.file_change_cut;
+                    if let Some(ref prior_id) = mark_prior_tx_start_id {
+                        if let Some(cp) = self.checkpoints.iter_mut().find(|c| &c.checkpoint_id == prior_id) {
+                            cp.is_tx_start = true;
+                            self.tx_start_checkpoint = Some(cp.clone());
+                        }
+                        self.exploration_basis_checkpoint = None;
+                    }
+                    apply_checkpoint_sealed(
+                        &mut self.checkpoints,
+                        &mut self.active_checkpoint,
+                        &mut self.tx_start_checkpoint,
+                        outcome.checkpoint,
+                    );
+                    if is_current_cp_tx_start {
+                        self.exploration_basis_checkpoint = None;
+                    }
                 }
-                let entry = CheckpointEntry {
-                    checkpoint_id: cp_id.clone(),
-                    through_seq,
-                    through_gseq: self.last_file_change_cut,
-                    epoch_no: self.current_epoch_no(),
-                    file_change_cut: self.last_file_change_cut,
-                    is_tx_start: is_current_cp_tx_start,
-                    context_hash: context_hash.clone(),
-                    backend_checkpoint_ref: None,
-                    has_applied_writes: turn.applied_file_changes > 0,
-                    preflight_status: turn.preflight_status,
-                };
-                apply_checkpoint_sealed(
-                    &mut self.checkpoints,
-                    &mut self.active_checkpoint,
-                    &mut self.tx_start_checkpoint,
-                    entry,
-                );
-                if is_current_cp_tx_start {
-                    self.exploration_basis_checkpoint = None;
+                Err(err) => {
+                    eprintln!("store turn commit failed for {}/{}: {err}", self.session_id, turn.run_id);
+                    if notification_turn {
+                        // No queued user turn may seal ahead of an uncommitted wake.
+                        // The durable notice remains pending for recovery.
+                        self.state = SessionActorState::Closed;
+                        if let Some(reply) = turn.reply.take() {
+                            let _ = reply.send(Err(err));
+                        }
+                        return;
+                    }
+                    turn.warnings.push(EphemeralNotification::ServerWarning {
+                        code: "TURN_PERSIST_SKIPPED".to_string(),
+                        message: format!("store turn commit skipped: {err}"),
+                    });
                 }
             }
 
@@ -572,7 +527,8 @@ where
                         window_messages: self.window_messages.clone(),
                     };
 
-                    let executed_outcome = if let Some(store) = self.store.clone() {
+                    let executed_outcome = {
+                        let store = Arc::clone(&self.store);
                         let tower_snapshot =
                             self.tower_engine.as_ref().map(|e| e.state().clone()).expect("tower_engine checked above");
                         let squash_req = StoreRewindSquashRequest {
@@ -610,8 +566,6 @@ where
                                 SquashOutcome::NoActiveTransaction
                             }
                         }
-                    } else {
-                        assemble_rewind_squash(&squash_input)
                     };
 
                     match &executed_outcome {
@@ -693,9 +647,9 @@ where
                     if engine.config().auto_handoff_on_force
                         && !self.handoff_blocked_by_background(&effective_target.provider_id)
                     {
-                        let store_opt = self.store.clone();
+                        let store = Arc::clone(&self.store);
                         let engine_mut = self.tower_engine.as_mut().expect("tower_engine");
-                        let res = if let Some(store) = store_opt {
+                        let res = {
                             let mut working_engine = engine_mut.clone();
                             let sid = self.session_id.clone();
                             let features = self.features.clone();
@@ -743,8 +697,6 @@ where
                                     None
                                 }
                             }
-                        } else {
-                            Some(engine_mut.execute_handoff(&self.features, &self.window_messages, reason))
                         };
 
                         if let Some(handoff) = res {
@@ -806,7 +758,8 @@ where
         self.hot_cache_preserved = hot_cache_preserved;
 
         let mut turn_usage = None;
-        if let Some(store) = self.store.clone().filter(|_| !notification_turn) {
+        if !notification_turn {
+            let store = Arc::clone(&self.store);
             let sid = self.session_id.to_string();
             let rid = turn.run_id.to_string();
             let payload = serde_json::json!({"status": status});

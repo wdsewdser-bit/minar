@@ -1,3 +1,5 @@
+mod support;
+
 use harness_runtime::{
     actor::{BoxFuture, ModelStream},
     cache_keepalive::*,
@@ -14,6 +16,8 @@ use std::{
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
     let agy = ProviderId("agy".to_string());
     let claude = ProviderId("claude".to_string());
@@ -176,12 +180,8 @@ fn spawn(b: Arc<Mock>) -> SessionActorHandle {
 }
 fn spawn_with_clock(b: Arc<Mock>, clock: Arc<dyn Clock>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        SessionActorConfig::new(
-            SessionId::new("cache-test"),
-            HarnessFeatures::ultra_saver(),
-            test_router_config(Tier::Low),
-        )
-        .with_clock(clock),
+        stored_config(SessionId::new("cache-test"), HarnessFeatures::ultra_saver(), test_router_config(Tier::Low))
+            .with_clock(clock),
         b,
         Arc::new(FakeToolRunner::new()),
     )
@@ -561,7 +561,7 @@ async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_us
 
     let tools = Arc::new(BarrierToolRunner { entered: tool_entered.clone(), release: tool_release.clone() });
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(
+        stored_config(
             SessionId::new("cache-active-fresh"),
             HarnessFeatures::ultra_saver(),
             test_router_config(Tier::Low),

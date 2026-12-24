@@ -59,21 +59,6 @@ pub fn terms(user_text: &str, ledger_and_notes: &str) -> Vec<LocateTerm> {
     out
 }
 
-/// 纯函数：对单个文件内容定位行段（不含跨文件预算）。
-/// Pure function: locate windows inside one file's text without cross-file budgets.
-pub fn locate_file(path: &str, content: &str, terms: &[LocateTerm]) -> Vec<SliceCoordinate> {
-    let lines: Vec<&str> = content.lines().collect();
-    windows(&lines, terms, true)
-        .into_iter()
-        .map(|w| SliceCoordinate {
-            path: path.to_owned(),
-            start_line: w.start as u32,
-            end_line: w.end as u32,
-            reason: w.reason,
-        })
-        .collect()
-}
-
 /// 在候选文件里定位行段，返回坐标与诊断；读取失败的文件被跳过并记录诊断。
 /// Locate windows across candidate files; unreadable files are skipped with a diagnostic.
 pub fn locate_in_workspace(

@@ -1,3 +1,5 @@
+mod support;
+
 use harness_runtime::{
     actor::{BoxFuture, ModelStream},
     early_stop::*,
@@ -10,6 +12,8 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 
 fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
     let agy = ProviderId("agy".to_string());
@@ -155,11 +159,7 @@ impl RuntimeBackend for Backend {
 }
 fn spawn(backend: Arc<Backend>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        SessionActorConfig::new(
-            SessionId("sess-test".into()),
-            HarnessFeatures::ultra_saver(),
-            test_router_config(Tier::Low),
-        ),
+        stored_config(SessionId("sess-test".into()), HarnessFeatures::ultra_saver(), test_router_config(Tier::Low)),
         backend,
         Arc::new(FakeToolRunner::new()),
     )
@@ -307,11 +307,8 @@ async fn empty_response_and_step_budget_do_not_call_decider() {
     for text in ["", "remaining steps"] {
         let b = Arc::new(Backend::new(Some(1.0)));
         b.fake.push_scripts([FakeStepScript::text(text)]);
-        let mut config = SessionActorConfig::new(
-            SessionId("sess-test".into()),
-            HarnessFeatures::ultra_saver(),
-            test_router_config(Tier::Low),
-        );
+        let mut config =
+            stored_config(SessionId("sess-test".into()), HarnessFeatures::ultra_saver(), test_router_config(Tier::Low));
         config.max_steps_per_turn = 1;
         let actor = SessionActorHandle::spawn(config, b.clone(), Arc::new(FakeToolRunner::new())).unwrap();
         let out = actor.submit_turn(TurnRequest::new("work")).await.unwrap();

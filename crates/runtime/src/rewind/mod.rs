@@ -58,10 +58,10 @@ use types::{now_unix_ms, PlannedFileRestore, PreparedFileRestore, ID_SEQ};
 pub(crate) use types::next_uid;
 pub use types::{
     apply_checkpoint_sealed, resolve_squash_checkpoint, sealed_checkpoint_native_ref, CheckpointEntry,
-    ContextRevertMode, ContextSpecPayload, FileChangeReplayState, FileRestoreConflict, FileRestoreReport,
-    PinToggleOutcome, ReconstructedSessionContext, RestoreApplyHook, RevertOutcome, RevertPreview,
-    RevertPreviewConflict, RevertPreviewPath, RevertRequest, RevertTarget, StoreHandoffOutcome, StoreTurnCommitRequest,
-    TurnCommitOutcome, TxAuditStatus,
+    ContextRevertMode, ContextSpecPayload, FileRestoreConflict, FileRestoreReport, PinToggleOutcome,
+    ReconstructedSessionContext, RestoreApplyHook, RevertOutcome, RevertPreview, RevertPreviewConflict,
+    RevertPreviewPath, RevertRequest, RevertTarget, StoreHandoffOutcome, StoreTurnCommitRequest, TurnCommitOutcome,
+    TxAuditStatus,
 };
 pub(crate) use types::{StoreRewindSquashOutcome, StoreRewindSquashRequest};
 

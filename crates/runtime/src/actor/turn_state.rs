@@ -394,7 +394,7 @@ pub(super) struct SessionActor<B, T> {
     pub(super) max_pending_turns: usize,
     pub(super) backend: Arc<B>,
     pub(super) tools: Arc<T>,
-    pub(super) store: Option<Arc<Store>>,
+    pub(super) store: Arc<Store>,
     pub(super) workspace_id: Option<WorkspaceId>,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) tower_engine: Option<TowerEngine>,

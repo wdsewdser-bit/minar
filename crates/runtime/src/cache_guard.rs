@@ -600,11 +600,6 @@ impl CacheInvalidationGuard {
         &self.startup_warnings
     }
 
-    /// 取出并清空启动加载告警 / Drain startup warnings.
-    pub fn take_startup_warnings(&mut self) -> Vec<EphemeralNotification> {
-        std::mem::take(&mut self.startup_warnings)
-    }
-
     /// 返回指定「模型 + 通道」的有效 `lossless_thinking_switch` 值。
     pub fn effective_lossless_thinking_switch(&self, provider_id: &ProviderId, model_id: &str, declared: bool) -> bool {
         if !declared {
@@ -618,11 +613,6 @@ impl CacheInvalidationGuard {
     pub fn is_downgraded(&self, provider_id: &ProviderId, model_id: &str) -> bool {
         let key = ModelChannelKey::new(provider_id.clone(), model_id);
         self.downgraded.contains(&key)
-    }
-
-    /// 返回全部已被降级的「模型 + 通道」键列表 / Return all downgraded `(provider_id, model_id)` keys.
-    pub fn downgraded_channels(&self) -> Vec<ModelChannelKey> {
-        self.downgraded.iter().cloned().collect()
     }
 
     /// 返回当前挂起的切换后核验状态（如有）/ Return pending verification check.
@@ -649,30 +639,8 @@ impl CacheInvalidationGuard {
         self.pending_check = None;
     }
 
-    /// 将在后台阻塞线程加载完成的结果注入守卫（供 `SessionActor` 异步启动使用）。
-    /// Hydrate guard with a synchronously loaded store result.
-    pub fn apply_loaded_state(
-        &mut self,
-        capability_table_version: impl Into<String>,
-        clock: Arc<dyn Clock>,
-        store: Arc<dyn CapabilityDowngradeStore>,
-        load_result: CapabilityDowngradeLoadResult,
-    ) {
-        self.capability_table_version = capability_table_version.into();
-        self.clock = clock;
-        self.store = Some(store);
-        self.downgraded =
-            load_result.entries.into_iter().map(|r| ModelChannelKey::new(r.provider_id, r.model_id)).collect();
-        self.startup_warnings = load_result.warnings;
-    }
-
-    /// 当发生「同模型、仅改思考强度」的原位切换时调用（默认按临时切换 `is_temporary = true` 挂起）。
-    pub fn arm_in_place_thinking_switch(&mut self, provider_id: &ProviderId, model_id: &str, declared_lossless: bool) {
-        self.arm_in_place_thinking_switch_with_kind(provider_id, model_id, declared_lossless, true);
-    }
-
     /// 当发生「同模型、仅改思考强度」的原位切换时调用，按 `is_temporary` 区分临时越级与 `Pinned` 跨回合切换。
-    pub fn arm_in_place_thinking_switch_with_kind(
+    pub fn arm_in_place_thinking_switch(
         &mut self,
         provider_id: &ProviderId,
         model_id: &str,

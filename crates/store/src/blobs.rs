@@ -1023,17 +1023,6 @@ fn record_evidence_read_in_tx(
     Ok(())
 }
 
-pub fn read_evidence_slice_with_conn(
-    conn: &Connection,
-    root_dir: &Path,
-    session_id: &str,
-    blob_hash: &str,
-    offset: usize,
-    limit: Option<usize>,
-) -> Result<EvidenceSlice, StoreError> {
-    read_evidence_slice_core(conn, root_dir, session_id, blob_hash, offset, limit, None)
-}
-
 pub fn read_evidence_slice_in_tx(
     tx: &Transaction<'_>,
     root_dir: &Path,

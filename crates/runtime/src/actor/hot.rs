@@ -448,7 +448,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 (InFlightPhase::BeforeNextStep(cancel.clone()), Some(id))
             }
             (HandoffStep::Claude(step), AttachPoint::Claude(stream)) => {
-                let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+                let store = self.metered_store();
                 let meter = harness_store::metering::RequestMeter::attach_existing(
                     store.clone(),
                     step.identity.clone(),

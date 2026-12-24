@@ -487,13 +487,11 @@ pub fn historical_runs(c: &Connection) -> Result<Vec<(String, String)>> {
 // checkpoint_gseq is generated from attributed/completed/prepared_gseq, all probed here.
 const PROTECTED: &str = "
       EXISTS(SELECT 1 FROM event_blob b WHERE b.event_id=e.event_id)
-   OR EXISTS(SELECT 1 FROM artifact a WHERE a.source_event_id=e.event_id)
    OR EXISTS(SELECT 1 FROM message m WHERE m.source_event_id=e.event_id)
    OR EXISTS(SELECT 1 FROM message m WHERE m.session_id=e.stream_id AND m.finalized_seq=e.seq)
    OR EXISTS(SELECT 1 FROM checkpoint c WHERE c.through_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM checkpoint c WHERE c.file_change_cut=e.gseq)
    OR EXISTS(SELECT 1 FROM checkpoint c WHERE c.session_id=e.stream_id AND c.through_seq=e.seq)
-   OR EXISTS(SELECT 1 FROM inbox i WHERE i.session_id=e.stream_id AND i.enqueued_seq=e.seq)
    OR EXISTS(SELECT 1 FROM ledger_note n WHERE n.source_event_id=e.event_id)
    OR EXISTS(SELECT 1 FROM ledger_note n WHERE n.session_id=e.stream_id AND n.evidence_seq=e.seq)
    OR EXISTS(SELECT 1 FROM chapter_card a WHERE a.source_event_id=e.event_id)
@@ -504,7 +502,6 @@ const PROTECTED: &str = "
    OR EXISTS(SELECT 1 FROM file_change f WHERE f.completed_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM file_change f WHERE f.attributed_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM config_entry x WHERE x.source_event_id=e.event_id)
-   OR EXISTS(SELECT 1 FROM projection_checkpoint p WHERE p.stream_id=e.stream_id AND p.through_seq=e.seq)
    OR EXISTS(SELECT 1 FROM command_dedupe d WHERE d.accepted_gseq=e.gseq)
    OR EXISTS(SELECT 1 FROM meta m WHERE m.key GLOB 'context_ack:*' AND CAST(m.value_json AS INTEGER)=e.gseq)
    OR EXISTS(SELECT 1 FROM stream s WHERE s.id=e.stream_id AND s.last_seq=e.seq)";

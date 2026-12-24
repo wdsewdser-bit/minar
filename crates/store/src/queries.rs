@@ -189,8 +189,8 @@ pub fn list_event_range(
 }
 
 /// Read only context-reconstruction events up to `bounds`, plus the exact `last_seq` at `bounds`.
-/// Skips high-volume streaming/telemetry rows (`message.part`, `tool.state`, `job.changed`, etc.)
-/// that runtime context reconstruction never consumes.
+/// Skips the rows that reconstruction never reads: streaming, telemetry and file changes, which a session has
+/// in large numbers.
 pub fn list_context_events_up_to(
     conn: &Connection,
     stream_id: &str,
@@ -211,7 +211,8 @@ pub fn list_context_events_up_to(
     }
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {EVENT_COLS} FROM event WHERE {IN_BOUNDS}
-           AND type NOT IN ('message.part','tool.state','job.changed','context.usage','usage.recorded','context.bridge_action','file.preflight')
+           AND type NOT IN ('message.part','tool.state','job.changed','context.usage','usage.recorded','context.bridge_action','file.preflight',
+                            'file.change')
          ORDER BY seq"
     ))?;
     let mut rows = stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq), seq_cap, gseq_cap))?;
