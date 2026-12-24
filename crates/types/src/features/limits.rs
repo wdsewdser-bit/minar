@@ -143,13 +143,6 @@ impl ContextLimits {
 
         Ok(())
     }
-
-    /// 计算模型有效上下文上限：min(limit_tokens, model_window - max_output_reserve - 20_000)。
-    /// Compute effective limit using saturating subtraction to prevent underflow.
-    pub fn effective_limit(&self, model_window: u64, max_output_reserve: u64) -> u64 {
-        let window_budget = model_window.saturating_sub(max_output_reserve).saturating_sub(HANDOFF_RESERVE_TOKENS);
-        self.limit_tokens.min(window_budget)
-    }
 }
 
 #[cfg(test)]

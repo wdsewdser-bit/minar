@@ -219,7 +219,7 @@ fn features_presets_and_individual_toggles_roundtrip() {
 }
 
 #[test]
-fn context_limits_defaults_validation_and_effective_limit() {
+fn context_limits_have_defaults_and_refuse_ratios_out_of_order_or_range() {
     let limits = ContextLimits::default();
     assert_eq!(limits.limit_tokens, 256_000);
     assert_eq!(limits.thresholds.hint, 0.50);
@@ -235,14 +235,6 @@ fn context_limits_defaults_validation_and_effective_limit() {
     let with_micro = ContextLimits { agy_micro_window_ratio: Some(0.10), ..Default::default() };
     assert!(with_micro.validate().is_ok());
     assert_eq!(roundtrip(&with_micro), with_micro);
-
-    // 正常上限裁剪 / Capped by configured limit_tokens vs window headroom.
-    assert_eq!(limits.effective_limit(1_000_000, 32_000), 256_000);
-    assert_eq!(limits.effective_limit(200_000, 16_000), 164_000);
-
-    // 饱和减法防止下溢 / Saturating subtraction when window < reserve + 20_000.
-    assert_eq!(limits.effective_limit(10_000, 16_000), 0);
-    assert_eq!(limits.effective_limit(25_000, 10_000), 0);
 
     // 非法阈值边界检验 / Validation rejects out-of-order or out-of-range ratios.
     let bad_cases = [

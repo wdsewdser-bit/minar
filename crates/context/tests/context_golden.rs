@@ -1528,8 +1528,12 @@ fn regression_note_parser_stray_backtick_parity_recompute() {
 }
 
 #[test]
-fn regression_effective_context_limit_monotonic_no_cliff() {
+fn the_context_limit_grows_with_the_model_window_without_a_cliff() {
     let limits = ContextLimits::default();
+    // The configured limit caps a large window; a smaller one loses the output and the handoff reserve.
+    assert_eq!(effective_context_limit(&limits, 1_000_000, 32_000), 256_000);
+    assert_eq!(effective_context_limit(&limits, 200_000, 16_000), 164_000);
+    assert_eq!(effective_context_limit(&limits, 10_000, 16_000), 0);
     // 20_000 -> 20_001 不得断崖跌成 1，且整体随 available 单调不减、永不超 available 与 limit_tokens
     let eff_20000 = effective_context_limit(&limits, 24_000, 4_000);
     let eff_20001 = effective_context_limit(&limits, 24_001, 4_000);

@@ -32,7 +32,6 @@ use serde_json::{json, Value};
 use crate::actor::RuntimeError;
 use crate::tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};
 
-mod compaction;
 mod file_restore;
 mod mutations;
 mod recovery_journal;
@@ -44,6 +43,7 @@ mod turn_commit;
 mod turn_window;
 mod tx_helpers;
 mod types;
+mod window_change;
 
 use file_restore::{
     apply_prepared_file_restores, compensate_restored_files, prepare_file_restores, read_regular_file, DiskProblem,
@@ -72,10 +72,10 @@ pub use recovery_journal::recover_interrupted_reverts;
 
 pub use revert::{execute_store_revert, execute_store_revert_with_hook, preflight_store_revert, preview_store_revert};
 
-pub(crate) use compaction::{
+pub(crate) use window_change::{
     execute_store_api_delegation_handoff, execute_store_rewind_squash, execute_store_rewind_squash_with_job_withdrawal,
 };
-pub use compaction::{
+pub use window_change::{
     execute_store_bridge_handoff, execute_store_skeletal_handoff, execute_store_skeletal_handoff_with_trigger,
     BridgeFirstRequestMetrics, NativeHandoffCommit,
 };

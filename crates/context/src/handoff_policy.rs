@@ -1,7 +1,7 @@
 //! Decides when a session moves to a new context window, and how.
 
 use harness_types::backend::{RequestCapabilities, SquashStrategy, TokenUsage};
-use harness_types::features::{ContextLimits, HarnessFeatures};
+use harness_types::features::{ContextLimits, HarnessFeatures, HANDOFF_RESERVE_TOKENS};
 use serde::{Deserialize, Serialize};
 
 /// 换窗触发原因 / Reason for triggering skeletal handoff.
@@ -64,17 +64,17 @@ pub fn compute_handoff_input_usage(usage: &TokenUsage) -> HandoffInputUsage {
     }
 }
 
-/// 计算模型有效上下文上限：优先复用 `ContextLimits::effective_limit`；
-/// 若小窗口模型扣减 20k 换窗预留后归零但 `model_window > max_output_reserve`，则按可用空间的 75% 保底，避免死循环换窗。
-/// Compute effective context limit with safe small-window fallback when `model_window <= max_output_reserve + 20_000`.
+/// The tokens a window may hold: the configured limit, or what the output and the handoff reserve leave of the model's
+/// window. A small window would be left with nothing and hand off without end, so three quarters of the space after
+/// the output reserve are the lower bound.
 pub fn effective_context_limit(limits: &ContextLimits, model_window: u64, max_output_reserve: u64) -> u64 {
     let available = model_window.saturating_sub(max_output_reserve);
     if available == 0 {
         return 0;
     }
-    let standard = limits.effective_limit(model_window, max_output_reserve);
-    let proportional_floor = (available.saturating_mul(3) / 4).max(1).min(limits.limit_tokens);
-    standard.max(proportional_floor)
+    let after_handoff_reserve = available.saturating_sub(HANDOFF_RESERVE_TOKENS);
+    let lower_bound = (available.saturating_mul(3) / 4).max(1);
+    after_handoff_reserve.max(lower_bound).min(limits.limit_tokens)
 }
 
 /// 将 f32 十进制配置比例转为精确百万分比（ppm），并用 u128 交叉相乘判定 `usage / limit >= ratio`，消除 IEEE-754 精度误差。

@@ -31,7 +31,7 @@ mod slow_log;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
+const DEFAULT_QUEUE_CAPACITY: usize = 256;
 // Auth checks, handshakes, replay pages and RPC reads all borrow from this pool.
 pub const READ_POOL_SIZE: usize = 8;
 pub use crate::disk_space::{
