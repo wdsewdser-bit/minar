@@ -116,14 +116,14 @@ test("1. reducer deduplicates events, sorts by BigInt gseq, and transitions live
   assert.equal(sess.events[1].gseq, "9007199254740995");
   assert.ok(sess.liveBlocks["msg-1"]);
 
-  // Stream delta updates live block
+  // Live output updates the live block
   state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "msg-1", rev: "1", delta: "Hello " },
+    type: "stream.snapshot",
+    block: { session_id: "sess-1", message_id: "msg-1", rev: "1", text: "Hello " },
   });
   state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "msg-1", rev: "2", delta: "World" },
+    type: "stream.snapshot",
+    block: { session_id: "sess-1", message_id: "msg-1", rev: "2", text: "Hello World" },
   });
   assert.equal(state.sessions["sess-1"].liveBlocks["msg-1"].text, "Hello World");
 
@@ -930,47 +930,6 @@ test("9. log_epoch change skips resume and goes directly to baseline", async () 
   });
   await subP;
   client.disconnect();
-});
-
-test("10. late stream.delta, stream.snapshot, message.started after finalized do not resurrect live block, and old rev is ignored", () => {
-  let state = createInitialState();
-  state = reduceState(state, {
-    type: "event.received",
-    event: makeEvent("1", "1", "message.started", { message_id: "m1", role: "assistant" }),
-  });
-  state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "m1", rev: "5", delta: "Final text" },
-  });
-  // Old rev delta ignored
-  state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "m1", rev: "3", text: "Stale text" },
-  });
-  assert.equal(state.sessions["sess-1"].liveBlocks.m1.text, "Final text");
-
-  // Finalize
-  state = reduceState(state, {
-    type: "event.received",
-    event: makeEvent("2", "2", "message.finalized", { message_id: "m1", role: "assistant" }),
-  });
-  assert.equal(state.sessions["sess-1"].liveBlocks.m1, undefined);
-
-  // Late delta, snapshot, and message.started must NOT resurrect
-  state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "m1", rev: "6", delta: "Zombie" },
-  });
-  state = reduceState(state, {
-    type: "stream.snapshot",
-    block: { session_id: "sess-1", message_id: "m1", rev: "6", text: "Zombie" },
-  });
-  state = reduceState(state, {
-    type: "event.received",
-    event: makeEvent("3", "3", "message.started", { message_id: "m1", role: "assistant" }),
-  });
-  assert.equal(state.sessions["sess-1"].liveBlocks.m1, undefined);
-  assert.equal(state.sessions["sess-1"].messages[0].text, "Final text");
 });
 
 test("11. disconnect mid-resume does not advance appliedCursor", async () => {

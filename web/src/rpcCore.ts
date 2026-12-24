@@ -10,15 +10,7 @@ import {
   RpcUnconfirmedError,
   supportsGzipDecompression,
 } from "./rpc/codec.ts";
-import type {
-  Cursor,
-  DurableEvent,
-  InitializeResult,
-  LiveBlock,
-  LiveBlockDelta,
-  SnapshotChunk,
-  StreamDelta,
-} from "./types.ts";
+import type { Cursor, DurableEvent, InitializeResult, LiveBlock, LiveBlockDelta, SnapshotChunk } from "./types.ts";
 import { randomUuid } from "./uuid.ts";
 
 export {
@@ -83,7 +75,6 @@ export type RpcNotification =
   | { type: "watermark"; subscriptionKey: string; gseq: string; logEpoch: string }
   | { type: "event"; event: DurableEvent }
   | { type: "stream.snapshot"; block: LiveBlock }
-  | { type: "stream.delta"; delta: StreamDelta }
   | { type: "server.warning"; warning: Record<string, unknown> };
 
 export interface RpcClientOptions {
@@ -917,11 +908,7 @@ export class HarnessRpcClient {
         break;
       }
       case "stream.delta": {
-        if (typeof params.base_rev === "string") {
-          this.applyLiveDelta(params as LiveBlockDelta);
-        } else {
-          this.opts.onNotification?.({ type: "stream.delta", delta: params as StreamDelta });
-        }
+        this.applyLiveDelta(params as LiveBlockDelta);
         break;
       }
       case "server.warning": {

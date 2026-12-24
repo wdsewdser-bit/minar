@@ -1,6 +1,7 @@
 import type { AssembledBaseline } from "./rpcCore.ts";
 import { detectPreset, normalizeFeatures } from "./settingsCore.ts";
 import { compareDecimal } from "./state/cache.ts";
+import { nextLiveBlock } from "./state/liveBlocks.ts";
 import {
   blockerSummary,
   canApplyContextUsage,
@@ -22,9 +23,7 @@ import type {
   PermissionRule,
   QuotaBucketStatus,
   SessionDirectoryItem,
-  SessionLiveBlock,
   SessionView,
-  StreamDelta,
   Tier,
   TierBindingInfo,
   TimelineMessage,
@@ -129,7 +128,6 @@ export type StateAction =
   | { type: "session.history_prepended"; sessionId: string; before: string; events: DurableEvent[]; earlier?: string }
   | { type: "tool.content.loaded"; sessionId: string; seq: string; fields: Record<string, unknown> }
   | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string; field?: "text" | "reasoning" }
-  | { type: "stream.delta"; delta: StreamDelta }
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "session.select"; sessionId: string; title?: string }
   | { type: "session.history_loaded"; sessionId: string; events: DurableEvent[] }
@@ -977,99 +975,13 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       };
     }
 
-    case "stream.delta": {
-      const d = action.delta;
-      const session = state.sessions[d.session_id] ?? createEmptySession(d.session_id);
-      if (session.messages.some((m) => m.message_id === d.message_id && m.finalized)) {
-        return state;
-      }
-      const prev = session.liveBlocks[d.message_id];
-      if (prev && compareDecimal(d.rev, prev.rev) < 0) {
-        return state;
-      }
-      const nextText = typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
-      const nextReasoning = d.reasoning ?? prev?.reasoning;
-      const nextThinkingTokens =
-        d.thinking_tokens !== undefined
-          ? d.thinking_tokens > 0
-            ? d.thinking_tokens
-            : undefined
-          : prev?.thinking_tokens;
-      const nextUpdatedAtMs =
-        d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev?.updated_at_ms;
-      const changed =
-        !prev ||
-        compareDecimal(d.rev, prev.rev) > 0 ||
-        prev.text !== nextText ||
-        (d.reasoning !== undefined && d.reasoning !== prev.reasoning) ||
-        nextThinkingTokens !== prev.thinking_tokens;
-      const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0 || (nextThinkingTokens ?? 0) > 0;
-      const updated: SessionLiveBlock = {
-        session_id: d.session_id,
-        message_id: d.message_id,
-        rev: d.rev,
-        text: nextText,
-        reasoning: nextReasoning,
-        role: d.role ?? prev?.role ?? "assistant",
-        thinking_tokens: nextThinkingTokens,
-        updated_at_ms: nextUpdatedAtMs,
-        lastEventSeq: changed && hasContent ? session.lastSeq : prev?.lastEventSeq,
-      };
-      return {
-        ...state,
-        sessions: {
-          ...state.sessions,
-          [d.session_id]: {
-            ...session,
-            liveBlocks: {
-              ...session.liveBlocks,
-              [d.message_id]: updated,
-            },
-          },
-        },
-      };
-    }
-
     case "stream.snapshot": {
-      const b = action.block;
-      const session = state.sessions[b.session_id] ?? createEmptySession(b.session_id);
-      if (session.messages.some((m) => m.message_id === b.message_id && m.finalized)) {
-        return state;
-      }
-      const prev = session.liveBlocks[b.message_id];
-      if (prev && compareDecimal(b.rev, prev.rev) < 0) {
-        return state;
-      }
-      const nextReasoning = b.reasoning ?? prev?.reasoning;
-      const nextThinkingTokens = b.thinking_tokens && b.thinking_tokens > 0 ? b.thinking_tokens : undefined;
-      const nextUpdatedAtMs = b.updated_at_ms && b.updated_at_ms > 0 ? b.updated_at_ms : undefined;
-      const changed =
-        !prev ||
-        compareDecimal(b.rev, prev.rev) > 0 ||
-        b.text !== prev.text ||
-        (b.reasoning !== undefined && b.reasoning !== prev.reasoning) ||
-        nextThinkingTokens !== prev.thinking_tokens;
-      const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0 || (nextThinkingTokens ?? 0) > 0;
-      return {
-        ...state,
-        sessions: {
-          ...state.sessions,
-          [b.session_id]: {
-            ...session,
-            liveBlocks: {
-              ...session.liveBlocks,
-              [b.message_id]: {
-                ...prev,
-                ...b,
-                thinking_tokens: nextThinkingTokens,
-                updated_at_ms: nextUpdatedAtMs,
-                role: b.role ?? prev?.role ?? "assistant",
-                lastEventSeq: changed && hasContent ? session.lastSeq : prev?.lastEventSeq,
-              },
-            },
-          },
-        },
-      };
+      const { block } = action;
+      const session = state.sessions[block.session_id] ?? createEmptySession(block.session_id);
+      const next = nextLiveBlock(session, block);
+      if (!next) return state;
+      const liveBlocks = { ...session.liveBlocks, [block.message_id]: next };
+      return { ...state, sessions: { ...state.sessions, [block.session_id]: { ...session, liveBlocks } } };
     }
 
     case "session.history_prepended": {

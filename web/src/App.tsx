@@ -407,10 +407,6 @@ export function App() {
           usage.noteStreamActivity(note.block.session_id);
           dispatch({ type: "stream.snapshot", block: note.block });
           break;
-        case "stream.delta":
-          usage.noteStreamActivity(note.delta.session_id);
-          dispatch({ type: "stream.delta", delta: note.delta });
-          break;
         case "watermark":
         case "resume.synced":
           scheduleDirectoryRefresh(note.gseq);

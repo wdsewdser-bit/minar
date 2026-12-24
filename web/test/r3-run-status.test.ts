@@ -84,15 +84,15 @@ test("provider retry phase is visible mid-turn, excluded from alert banner, and 
   assert.equal(runPhaseLabel(events, "r", true, "3"), retryMsg);
   assert.equal(runActivity(events, "r").lastOutputAtMs, 3);
 
-  // Live streaming delta arriving after PROVIDER_RETRYING immediately clears the retry pill
+  // Live output arriving after PROVIDER_RETRYING immediately clears the retry pill
   let s = createInitialState();
   for (const event of events) s = reduceState(s, { type: "event.received", event });
-  // Stale live block from before retry (simulate by emitting delta at earlier seq first)
+  // Stale live block from before retry (simulate by emitting output at an earlier seq first)
   let sBefore = createInitialState();
   for (const event of events.slice(0, 3)) sBefore = reduceState(sBefore, { type: "event.received", event });
   sBefore = reduceState(sBefore, {
-    type: "stream.delta",
-    delta: { session_id: "s", message_id: "m1", rev: "1", reasoning: "step1 thinking" },
+    type: "stream.snapshot",
+    block: { session_id: "s", message_id: "m1", rev: "1", text: "", reasoning: "step1 thinking" },
   });
   sBefore = reduceState(sBefore, { type: "event.received", event: events[3] });
   const liveBefore = Object.values(sBefore.sessions.s.liveBlocks);
@@ -103,8 +103,8 @@ test("provider retry phase is visible mid-turn, excluded from alert banner, and 
 
   // Once retry succeeds and live reasoning resumes, the retry phase clears even before message.part commits
   const sResumed = reduceState(sBefore, {
-    type: "stream.delta",
-    delta: { session_id: "s", message_id: "m1", rev: "2", reasoning: "step2 thinking" },
+    type: "stream.snapshot",
+    block: { session_id: "s", message_id: "m1", rev: "2", text: "", reasoning: "step2 thinking" },
   });
   const liveAfter = Object.values(sResumed.sessions.s.liveBlocks);
   assert.equal(

@@ -1,7 +1,8 @@
 import { batch, createComputed, createMemo, createSignal } from "solid-js";
 import { $RAW, createStore, unwrap } from "solid-js/store";
-import { compareDecimal, createEmptySession, createInitialState, reduceState, type StateAction } from "./stateCore.ts";
-import type { AppState, SessionLiveBlock, SessionView } from "./types.ts";
+import { nextLiveBlock } from "./state/liveBlocks.ts";
+import { createInitialState, reduceState, type StateAction } from "./stateCore.ts";
+import type { AppState, SessionView } from "./types.ts";
 
 export * from "./stateCore.ts";
 
@@ -113,101 +114,16 @@ export function createAppStore(initial?: AppState) {
     }
   };
 
-  const finalizedIdsCache = new WeakMap<readonly { message_id: string; finalized: boolean }[], Set<string>>();
-  const isFinalizedMessage = (
-    messages: readonly { message_id: string; finalized: boolean }[],
-    messageId: string,
-  ): boolean => {
-    let ids = finalizedIdsCache.get(messages);
-    if (!ids) {
-      ids = new Set<string>();
-      for (let i = 0; i < messages.length; i++) {
-        if (messages[i].finalized) ids.add(messages[i].message_id);
-      }
-      finalizedIdsCache.set(messages, ids);
-    }
-    return ids.has(messageId);
-  };
-
   const dispatch = (action: StateAction) => {
-    // Fast-path streaming updates: update ONLY the active live block path.
-    if (action.type === "stream.delta") {
-      const d = action.delta;
-      const raw = unwrap(store);
-      const existing = raw.sessions[d.session_id];
-      if (!existing) {
-        const created = createEmptySession(d.session_id);
-        const text = typeof d.text === "string" ? d.text : (d.delta ?? "");
-        const hasContent = text.length > 0 || (d.reasoning ?? "").length > 0;
-        const block: SessionLiveBlock = {
-          session_id: d.session_id,
-          message_id: d.message_id,
-          rev: d.rev,
-          text,
-          reasoning: d.reasoning,
-          role: d.role ?? "assistant",
-          lastEventSeq: hasContent ? created.lastSeq : undefined,
-        };
-        created.liveBlocks[d.message_id] = block;
-        setStore("sessions", d.session_id, created);
-        return;
-      }
-      if (isFinalizedMessage(existing.messages, d.message_id)) return;
-      const prev = existing.liveBlocks[d.message_id];
-      if (prev && compareDecimal(d.rev, prev.rev) < 0) return;
-      const nextText = typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
-      const nextReasoning = d.reasoning ?? prev?.reasoning;
-      const changed =
-        !prev ||
-        compareDecimal(d.rev, prev.rev) > 0 ||
-        prev.text !== nextText ||
-        (d.reasoning !== undefined && d.reasoning !== prev.reasoning);
-      const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0;
-      const updated: SessionLiveBlock = {
-        session_id: d.session_id,
-        message_id: d.message_id,
-        rev: d.rev,
-        text: nextText,
-        reasoning: nextReasoning,
-        role: d.role ?? prev?.role ?? "assistant",
-        lastEventSeq: changed && hasContent ? existing.lastSeq : prev?.lastEventSeq,
-      };
-      setStore("sessions", d.session_id, "liveBlocks", d.message_id, updated);
-      return;
-    }
-
+    // Streaming output touches only the block it belongs to, so nothing else on the page runs again.
     if (action.type === "stream.snapshot") {
-      const b = action.block;
-      const raw = unwrap(store);
-      const existing = raw.sessions[b.session_id];
-      if (!existing) {
-        const created = createEmptySession(b.session_id);
-        const hasContent = b.text.length > 0 || (b.reasoning ?? "").length > 0;
-        created.liveBlocks[b.message_id] = {
-          ...b,
-          role: b.role ?? "assistant",
-          lastEventSeq: hasContent ? created.lastSeq : undefined,
-        };
-        setStore("sessions", b.session_id, created);
+      const { block } = action;
+      const session = unwrap(store).sessions[block.session_id];
+      if (session) {
+        const next = nextLiveBlock(session, block);
+        if (next) setStore("sessions", block.session_id, "liveBlocks", block.message_id, next);
         return;
       }
-      if (isFinalizedMessage(existing.messages, b.message_id)) return;
-      const prev = existing.liveBlocks[b.message_id];
-      if (prev && compareDecimal(b.rev, prev.rev) < 0) return;
-      const nextReasoning = b.reasoning ?? prev?.reasoning;
-      const changed =
-        !prev ||
-        compareDecimal(b.rev, prev.rev) > 0 ||
-        b.text !== prev.text ||
-        (b.reasoning !== undefined && b.reasoning !== prev.reasoning);
-      const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0;
-      setStore("sessions", b.session_id, "liveBlocks", b.message_id, {
-        ...prev,
-        ...b,
-        role: b.role ?? prev?.role ?? "assistant",
-        lastEventSeq: changed && hasContent ? existing.lastSeq : prev?.lastEventSeq,
-      });
-      return;
     }
 
     // General path: run pure reducer on unwrapped snapshot and apply only changed paths inside batch().

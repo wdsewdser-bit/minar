@@ -234,7 +234,7 @@ test("stream.delta forward rev gap triggers timeline resync (event.subscribe) on
   }
 });
 
-test("createAppStore fine-grained streaming: 50 stream.delta updates cause 0 sidebar session partition recomputations", async () => {
+test("live output does not recompute the session list of the sidebar", async () => {
   const vite = await createServer({
     configFile: false,
     root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
@@ -278,16 +278,17 @@ test("createAppStore fine-grained streaming: 50 stream.delta updates cause 0 sid
         });
         assert.equal(activeLiveText(), "");
 
-        // Stream 50 incremental deltas into s-0.
+        let text = "";
         for (let i = 1; i <= 50; i++) {
+          text += `tok${i} `;
           dispatch({
-            type: "stream.delta",
-            delta: { session_id: "s-0", message_id: "m-live", rev: String(i), delta: `tok${i} ` },
+            type: "stream.snapshot",
+            block: { session_id: "s-0", message_id: "m-live", rev: String(i), text },
           });
         }
         assert.equal(activeLiveText().includes("tok50"), true);
         assert.equal(sidebarParts().active.length, 120);
-        assert.equal(sidebarComputes, before, "streaming deltas must NOT recompute sidebar session partitions");
+        assert.equal(sidebarComputes, before, "live output must NOT recompute sidebar session partitions");
         assert.ok(liveComputes >= 2, "active streaming block memo must react to deltas");
       } finally {
         dispose();
