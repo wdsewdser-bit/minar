@@ -232,11 +232,12 @@ where
             if let Some(message) = turn_messages.iter_mut().rev().find(|m| m.role == Role::Assistant) {
                 message.id = MessageId::new(format!("msg_{}", turn.run_id.as_str()));
             }
-            let stored_seqs = if let Some(store) = self.store.clone() {
-                let sid = self.session_id.to_string();
-                tokio::task::spawn_blocking(move || stored_message_seqs(&store, &sid)).await.unwrap_or_default()
-            } else {
-                BTreeSet::new()
+            let stored_seqs = match self.store.clone() {
+                Some(store) if self.may_hold_notes(&turn_messages) => {
+                    let sid = self.session_id.to_string();
+                    tokio::task::spawn_blocking(move || stored_message_seqs(&store, &sid)).await.unwrap_or_default()
+                }
+                _ => BTreeSet::new(),
             };
             let mut extracted_notes =
                 self.extract_turn_notes_with_stored(&mut turn_messages, &mut turn.rejections, stored_seqs);

@@ -2041,9 +2041,25 @@ where
         turn_messages: &mut [Message],
         rejections: &mut Vec<RejectionError>,
     ) -> Vec<LedgerNoteEntry> {
-        let stored =
-            self.store.as_ref().map(|store| stored_message_seqs(store, self.session_id.as_str())).unwrap_or_default();
+        let stored = match &self.store {
+            Some(store) if self.may_hold_notes(turn_messages) => stored_message_seqs(store, self.session_id.as_str()),
+            _ => BTreeSet::new(),
+        };
         self.extract_turn_notes_with_stored(turn_messages, rejections, stored)
+    }
+
+    /// Whether a reply can yield a note. The stored sequences only check the evidence of notes, so a
+    /// turn without one does not have to load every message sequence of the session.
+    pub(super) fn may_hold_notes(&self, messages: &[Message]) -> bool {
+        self.features.enable_inline_notes
+            && messages.iter().any(|message| {
+                message.role == Role::Assistant
+                    && message.extracted_notes.is_empty()
+                    && message
+                        .blocks
+                        .iter()
+                        .any(|block| matches!(block, Block::Text { text } if text.contains("<note")))
+            })
     }
 
     pub(super) fn extract_turn_notes_with_stored(
@@ -2357,11 +2373,14 @@ where
     }
 
     pub(super) fn set_auto_slump_protection(&mut self, n: u8) {
+        // Every turn start counts this down, and it is almost always zero already.
+        if self.auto_slump_protection == n {
+            return;
+        }
         self.auto_slump_protection = n;
         if let Some(store) = &self.store {
             let key = format!("auto_slump_protection:{}", self.session_id.as_str());
-            let value = n.to_string();
-            let _=store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,value))?;Ok(())});
+            let _ = store.write_with(move |tx, _| harness_store::meta::set(tx, &key, &n));
         }
     }
     pub(super) fn set_pending_slump(&mut self, pending: bool) {
