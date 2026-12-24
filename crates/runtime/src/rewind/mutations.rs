@@ -356,7 +356,7 @@ pub fn query_tx_writes_and_preflight(
                 "SELECT payload_json
                  FROM event
                  WHERE stream_id = ?1 AND gseq > ?2 AND type = 'preflight.checked'
-                 ORDER BY gseq DESC
+                 ORDER BY seq DESC
                  LIMIT 1",
             )?;
             let mut pf_rows = pf_stmt.query((sid.as_str(), cut_gseq))?;
