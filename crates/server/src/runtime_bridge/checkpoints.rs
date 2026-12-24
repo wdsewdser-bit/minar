@@ -122,6 +122,14 @@ pub(super) fn claim_native_model(
     })
 }
 
+/// Stores the native reference of a session, so that a restarted process resumes the same conversation.
+#[derive(Clone)]
+pub(super) struct BackendCheckpointSink {
+    pub store: Store,
+    pub session_id: String,
+    pub backend_kind: String,
+}
+
 impl BackendCheckpointSink {
     pub(super) fn persist(&self, native_ref: &str, run: &str) -> bool {
         persist_backend_resume(&self.store, &self.backend_kind, &self.session_id, native_ref, run)

@@ -952,23 +952,13 @@ impl ProviderRegistry {
             let step_id = request.step_id.as_str().to_owned();
             let message_id = format!("msg_{run_id}");
             let run_id_ev = run_id.clone();
+            let ids = StepIds { session: session_id.clone(), run: run_id.clone(), step: step_id.clone() };
             let live_state = {
                 let mut map = run_live_states.lock().expect("run_live");
-                Arc::clone(map.entry(run_id.clone()).or_insert_with(|| {
-                    Arc::new(Mutex::new(TurnLiveState {
-                        session_id: session_id.clone(),
-                        agy_gateway_route: None,
-                        message_id,
-                        last_step_id: String::new(),
-                        step_has_emitted: false,
-                        run_started_emitted: false,
-                        hot_persist_failed: false,
-                        rev: 0,
-                        text: String::new(),
-                        reasoning: String::new(),
-                        thinking_tokens: None,
-                    }))
-                }))
+                Arc::clone(
+                    map.entry(run_id.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(TurnLiveState::new(&session_id, message_id)))),
+                )
             };
             // 回合开始时读一次 agy_gateway 开关并锁死在 TurnLiveState 中，整轮工具循环保持路由不变。
             let (agy_gateway_enabled, emit_started) = {
@@ -1017,7 +1007,24 @@ impl ProviderRegistry {
             } else {
                 request.quota_bucket_id.clone()
             };
-            let mut cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"effective_model_id":expanded_model,"quota_bucket_id":metering_bucket,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking,"route":route,"billing_profile":billing_profile});
+            let mut identity = StepIdentity {
+                provider_id: entry.id.clone(),
+                kind: entry.kind.clone(),
+                ttl_secs: cache_ttl_secs,
+                model_id: request.model_id.clone(),
+                effective_model_id: expanded_model.clone(),
+                quota_bucket_id: metering_bucket,
+                window: StepWindow {
+                    tokens: context_window,
+                    source: context_window_source,
+                    physical: physical_window,
+                    clamped,
+                },
+                thinking: request.thinking,
+                route: route.to_owned(),
+                billing_profile,
+                session_constraint_revision: None,
+            };
 
             if let Some(reason) = fallback_reason {
                 append_observed_event(
@@ -1106,14 +1113,14 @@ impl ProviderRegistry {
                     .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "claude_bridge".to_owned() })?;
                 let channel = claude.channel();
                 let interactive = channel == harness_providers::ClaudeChannel::InteractiveCli;
-                cache_identity["route"] = json!(format!("claude_{}", channel.as_str()));
+                identity.route = format!("claude_{}", channel.as_str());
                 // Explicit SDK API-key mode is not subscription usage. Do not
                 // inherit the subscription assumptions or guess its invoice.
-                cache_identity["billing_profile"] = json!(if harness_providers::claude_bridge::claude_api_key_mode() {
+                identity.billing_profile = if harness_providers::claude_bridge::claude_api_key_mode() {
                     Profile::Unknown
                 } else {
                     Profile::ClaudeSubscription
-                });
+                };
                 let origin = request.messages.iter().rev().find(|message| {
                     matches!(message.source, Provenance::User { .. })
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
@@ -1501,26 +1508,9 @@ impl ProviderRegistry {
                     checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
                 });
-                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                    inner,
-                    dispatcher,
-                    session_id,
-                    step_id,
-                    live_state,
-                    provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
-                    model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
-                    context_window: cache_identity["context_window"].as_u64(),
-                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
-                    physical_window: cache_identity["physical_window"].as_u64(),
-                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
-                    run_id: run_id_ev.clone(),
-                    has_context_snapshot: false,
-                    hot_durable: true,
-                    part_failure: None,
-                    pending_event: None,
-                    stream_open: Arc::new(AtomicBool::new(true)),
-                });
-                let stream = with_request_backend(wrapped, cache_identity);
+                let wrapped: ModelStream =
+                    Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+                let stream = with_request_backend(wrapped, identity);
                 let stream = stream.map(move |event| {
                     // Let the bridge capture the last prefix before reporting the delegation as incomplete.
                     if matches!(event, Ok(ModelEvent::Finished { .. })) {
@@ -1633,7 +1623,7 @@ impl ProviderRegistry {
                     run_id_ev.clone(),
                     step_id.clone(),
                     "agy".to_owned(),
-                    cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
+                    identity.model_id.clone(),
                 );
                 let gw_start =
                     harness_providers::stream::with_retry_observer(retry_observer, provider.start(wire, cancel));
@@ -1655,31 +1645,13 @@ impl ProviderRegistry {
                         |e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") },
                     )?;
                 }
-                let mut gw_identity = cache_identity;
-                gw_identity["route"] = json!("agy_gateway");
-                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                    inner,
-                    dispatcher,
-                    session_id,
-                    step_id,
-                    live_state,
-                    provider_id: gw_identity["provider_id"].as_str().unwrap_or("").into(),
-                    model_id: gw_identity["model_id"].as_str().unwrap_or("").into(),
-                    context_window: gw_identity["context_window"].as_u64(),
-                    context_window_source: gw_identity["context_window_source"].as_str().map(str::to_owned),
-                    physical_window: gw_identity["physical_window"].as_u64(),
-                    clamped: gw_identity["clamped"].as_bool().unwrap_or(false),
-                    run_id: run_id_ev.clone(),
-                    has_context_snapshot: false,
-                    hot_durable: true,
-                    part_failure: None,
-                    pending_event: None,
-                    stream_open: Arc::new(AtomicBool::new(true)),
-                });
-                return Ok(with_request_backend(wrapped, gw_identity));
+                identity.route = "agy_gateway".to_owned();
+                let wrapped: ModelStream =
+                    Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+                return Ok(with_request_backend(wrapped, identity));
             }
             if entry.kind == "agy" {
-                cache_identity["route"] = json!("agy_native");
+                identity.route = "agy_native".to_owned();
                 let cancel = cancel.child_token();
                 request.model_id = expanded_model;
                 if request.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Image { .. })) {
@@ -1908,26 +1880,9 @@ impl ProviderRegistry {
                     checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
                 });
-                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                    inner,
-                    dispatcher,
-                    session_id,
-                    step_id,
-                    live_state,
-                    provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
-                    model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
-                    context_window: cache_identity["context_window"].as_u64(),
-                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
-                    physical_window: cache_identity["physical_window"].as_u64(),
-                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
-                    run_id: run_id_ev.clone(),
-                    has_context_snapshot: false,
-                    hot_durable: true,
-                    part_failure: None,
-                    pending_event: None,
-                    stream_open: Arc::new(AtomicBool::new(true)),
-                });
-                return Ok(with_request_backend(wrapped, cache_identity));
+                let wrapped: ModelStream =
+                    Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+                return Ok(with_request_backend(wrapped, identity));
             }
 
             let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
@@ -1981,10 +1936,9 @@ impl ProviderRegistry {
                     })?,
                     None => None,
                 };
-            let mut cache_identity = cache_identity;
             let has_constraint = constraint.is_some();
             if let Some(constraint) = constraint {
-                cache_identity["session_constraint_revision"] = json!(constraint.revision());
+                identity.session_constraint_revision = Some(constraint.revision().to_owned());
                 constraint.attach(&mut request);
             }
             request.model_id = expanded_model;
@@ -2025,7 +1979,7 @@ impl ProviderRegistry {
                 run_id_ev.clone(),
                 step_id.clone(),
                 entry.id.clone(),
-                cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
+                identity.model_id.clone(),
             );
             let std_start =
                 harness_providers::stream::with_retry_observer(retry_observer, provider.start(wire, cancel));
@@ -2087,26 +2041,8 @@ impl ProviderRegistry {
                 dispatcher: dispatcher.clone(),
                 session_id: session_id.clone(),
             });
-            let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                inner,
-                dispatcher,
-                session_id,
-                step_id,
-                live_state,
-                provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
-                model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
-                context_window: cache_identity["context_window"].as_u64(),
-                context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
-                physical_window: cache_identity["physical_window"].as_u64(),
-                clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
-                run_id: run_id_ev.clone(),
-                has_context_snapshot: false,
-                hot_durable: true,
-                part_failure: None,
-                pending_event: None,
-                stream_open: Arc::new(AtomicBool::new(true)),
-            });
-            Ok(with_request_backend(wrapped, cache_identity))
+            let wrapped: ModelStream = Box::pin(LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity));
+            Ok(with_request_backend(wrapped, identity))
         })
     }
 }
@@ -2138,11 +2074,11 @@ pub(super) fn append_team_offer(
 }
 
 /// 真实预取决策模型适配器：调用 low 档位 RequestProvider 并解析 JSON 切片决策。
-fn with_request_backend(stream: ModelStream, identity: Value) -> ModelStream {
+fn with_request_backend(stream: ModelStream, identity: StepIdentity) -> ModelStream {
     let item = harness_types::NativeItem {
-        backend: identity["kind"].as_str().unwrap_or("").into(),
+        backend: identity.kind.clone(),
         kind: "request_backend".into(),
-        payload: identity,
+        payload: json!(identity),
     };
     Box::pin(futures_util::stream::once(async move { Ok(ModelEvent::NativeItemCaptured { item }) }).chain(stream))
 }

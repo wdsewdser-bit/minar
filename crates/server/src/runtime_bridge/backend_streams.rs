@@ -2,6 +2,114 @@
 
 use super::*;
 
+/// The live message of a turn. All steps of the turn append to it, and the final message replaces it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct TurnLiveState {
+    pub session_id: String,
+    /// The AGY route is read once and stays the same for the whole turn.
+    pub agy_gateway_route: Option<bool>,
+    pub message_id: String,
+    pub last_step_id: String,
+    pub step_has_emitted: bool,
+    pub run_started_emitted: bool,
+    #[serde(default)]
+    pub hot_persist_failed: bool,
+    pub rev: u64,
+    pub text: String,
+    pub reasoning: String,
+    #[serde(default)]
+    pub thinking_tokens: Option<u64>,
+}
+
+impl TurnLiveState {
+    pub(super) fn new(session_id: &str, message_id: String) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            agy_gateway_route: None,
+            message_id,
+            last_step_id: String::new(),
+            step_has_emitted: false,
+            run_started_emitted: false,
+            hot_persist_failed: false,
+            rev: 0,
+            text: String::new(),
+            reasoning: String::new(),
+            thinking_tokens: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct StepIds {
+    pub session: String,
+    pub run: String,
+    pub step: String,
+}
+
+/// The context window a step may fill, and where the number comes from.
+#[derive(Clone, Default, serde::Serialize)]
+pub(super) struct StepWindow {
+    #[serde(rename = "context_window")]
+    pub tokens: Option<u64>,
+    #[serde(rename = "context_window_source")]
+    pub source: Option<String>,
+    #[serde(rename = "physical_window")]
+    pub physical: Option<u64>,
+    pub clamped: bool,
+}
+
+/// What answers a step. It is stored with the message as its `request_backend` item; the usage meter reads it.
+#[derive(Clone, serde::Serialize)]
+pub(super) struct StepIdentity {
+    pub provider_id: String,
+    pub kind: String,
+    pub ttl_secs: u64,
+    pub model_id: String,
+    /// The id on the wire, which can carry the thinking level.
+    pub effective_model_id: String,
+    pub quota_bucket_id: QuotaBucketId,
+    #[serde(flatten)]
+    pub window: StepWindow,
+    pub thinking: ThinkingLevel,
+    pub route: String,
+    pub billing_profile: harness_types::UsageBillingProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_constraint_revision: Option<String>,
+}
+
+/// Shows the model stream as one growing live message and stores its parts.
+pub(super) struct LiveBridgeStream {
+    inner: ModelStream,
+    dispatcher: Dispatcher,
+    ids: StepIds,
+    live_state: Arc<Mutex<TurnLiveState>>,
+    provider_id: String,
+    model_id: String,
+    window: StepWindow,
+    has_context_snapshot: bool,
+    hot_durable: bool,
+    part_failure: Option<Arc<Mutex<Option<String>>>>,
+    pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
+    stream_open: Arc<AtomicBool>,
+}
+
+/// Turns the events of a native CLI backend (Claude, AGY) into model events.
+pub(super) struct AgyModelStreamAdapter {
+    pub inner: BackendStream,
+    pub dispatcher: Dispatcher,
+    pub session_id: String,
+    pub run_id: String,
+    /// The native reference this step resumes. Another one in its events means that the backend lost the history.
+    pub expected_resume_ref: Option<String>,
+    /// From the reference in a checkpoint event to the one a later turn can resume.
+    pub resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    pub checkpoint_sink: Option<BackendCheckpointSink>,
+    pub persisted_ref: Option<String>,
+    pub warned_divergence: bool,
+    pub checkpoints_committed: bool,
+    pub pending_context_ack: Option<u64>,
+}
+
 /// `backend["live"]` of a parked step: what the next brain needs to go on writing the same live message.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct LiveHandoff {
@@ -28,16 +136,16 @@ impl LiveHandoff {
         LiveBridgeStream {
             inner,
             dispatcher,
-            session_id: self.session,
-            step_id: self.step,
-            run_id: self.run,
+            ids: StepIds { session: self.session, run: self.run, step: self.step },
             live_state: Arc::new(Mutex::new(self.state)),
             provider_id: self.provider,
             model_id: self.model,
-            context_window: self.window,
-            context_window_source: self.source,
-            physical_window: self.physical,
-            clamped: self.clamped,
+            window: StepWindow {
+                tokens: self.window,
+                source: self.source,
+                physical: self.physical,
+                clamped: self.clamped,
+            },
             has_context_snapshot: self.sampled,
             hot_durable: true,
             part_failure: None,
@@ -93,18 +201,18 @@ impl Stream for LiveBridgeStream {
                 _ => None,
             };
             let usage = context_tokens.filter(|tokens| *tokens > 0).map(|tokens|
-                json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"context_window_source":self.context_window_source,"physical_window":self.physical_window,"clamped":self.clamped,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()})
+                json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.window.tokens,"context_window_source":self.window.source,"physical_window":self.window.physical,"clamped":self.window.clamped,"used_percent":self.window.tokens.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()})
             );
             if let ModelEvent::ThinkingProgress { estimated_tokens } = &event {
                 let mut st = self.live_state.lock().expect("live_state");
-                if st.last_step_id != self.step_id {
-                    st.last_step_id = self.step_id.clone();
+                if st.last_step_id != self.ids.step {
+                    st.last_step_id = self.ids.step.clone();
                     st.step_has_emitted = false;
                 }
                 st.thinking_tokens = (*estimated_tokens > 0).then_some(*estimated_tokens);
                 st.rev += 1;
                 let _ = self.dispatcher.append_live_with_meta(
-                    &self.session_id,
+                    &self.ids.session,
                     &st.message_id,
                     st.rev,
                     &st.text,
@@ -119,7 +227,7 @@ impl Stream for LiveBridgeStream {
                 if st.thinking_tokens.take().is_some() {
                     st.rev += 1;
                     let _ = self.dispatcher.append_live_with_meta(
-                        &self.session_id,
+                        &self.ids.session,
                         &st.message_id,
                         st.rev,
                         &st.text,
@@ -137,8 +245,8 @@ impl Stream for LiveBridgeStream {
             if let Some((text, reasoning)) = chunk {
                 let payload = {
                     let mut st = self.live_state.lock().expect("live_state");
-                    if st.last_step_id != self.step_id {
-                        st.last_step_id = self.step_id.clone();
+                    if st.last_step_id != self.ids.step {
+                        st.last_step_id = self.ids.step.clone();
                         st.step_has_emitted = false;
                     }
                     if reasoning {
@@ -155,7 +263,7 @@ impl Stream for LiveBridgeStream {
                     }
                     st.rev += 1;
                     let _ = self.dispatcher.append_live_with_meta(
-                        &self.session_id,
+                        &self.ids.session,
                         &st.message_id,
                         st.rev,
                         &st.text,
@@ -163,15 +271,15 @@ impl Stream for LiveBridgeStream {
                         st.thinking_tokens,
                         Some(auth::now_ms()),
                     );
-                    json!({"message_id":st.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text})
+                    json!({"message_id":st.message_id,"step_id":self.ids.step,"kind":if reasoning{"reasoning"}else{"text"},"text":text})
                 };
                 // Admit synchronously to the same FIFO as tools and terminals,
                 // but do not wait for a commit to deliver this delta.
                 let failure = self.part_failure.get_or_insert_with(Default::default).clone();
                 if let Err(error) = persistence::queue_message_part(
                     &self.dispatcher,
-                    &self.session_id,
-                    &self.run_id,
+                    &self.ids.session,
+                    &self.ids.run,
                     payload,
                     failure.clone(),
                 ) {
@@ -183,8 +291,8 @@ impl Stream for LiveBridgeStream {
                 return Poll::Ready(Some(Ok(event)));
             }
             let dispatcher = self.dispatcher.clone();
-            let sid = self.session_id.clone();
-            let run = self.run_id.clone();
+            let sid = self.ids.session.clone();
+            let run = self.ids.run.clone();
             let stream_open = self.stream_open.clone();
             let at = auth::now_ms();
             self.pending_event = Some(tokio::task::spawn_blocking(move || {
@@ -209,18 +317,46 @@ impl Stream for LiveBridgeStream {
 }
 
 impl LiveBridgeStream {
+    pub(super) fn new(
+        inner: ModelStream,
+        dispatcher: Dispatcher,
+        ids: StepIds,
+        live_state: Arc<Mutex<TurnLiveState>>,
+        identity: &StepIdentity,
+    ) -> Self {
+        Self {
+            inner,
+            dispatcher,
+            ids,
+            live_state,
+            provider_id: identity.provider_id.clone(),
+            model_id: identity.model_id.clone(),
+            window: identity.window.clone(),
+            has_context_snapshot: false,
+            hot_durable: true,
+            part_failure: None,
+            pending_event: None,
+            stream_open: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// The run of this stream and its live message.
+    pub(super) fn live(&self) -> (String, Arc<Mutex<TurnLiveState>>) {
+        (self.ids.run.clone(), Arc::clone(&self.live_state))
+    }
+
     fn handoff(&self) -> LiveHandoff {
         LiveHandoff {
             state: self.live_state.lock().unwrap().clone(),
-            step: self.step_id.clone(),
-            session: self.session_id.clone(),
-            run: self.run_id.clone(),
+            step: self.ids.step.clone(),
+            session: self.ids.session.clone(),
+            run: self.ids.run.clone(),
             provider: self.provider_id.clone(),
             model: self.model_id.clone(),
-            window: self.context_window,
-            source: self.context_window_source.clone(),
-            physical: self.physical_window,
-            clamped: self.clamped,
+            window: self.window.tokens,
+            source: self.window.source.clone(),
+            physical: self.window.physical,
+            clamped: self.window.clamped,
             sampled: self.has_context_snapshot,
         }
     }
@@ -233,7 +369,7 @@ impl LiveBridgeStream {
         if let Some(error) = error {
             self.hot_durable = false;
             self.live_state.lock().expect("live state").hot_persist_failed = true;
-            record_runtime_error(&self.dispatcher, &self.session_id, Some(&self.run_id), "message.part", &error);
+            record_runtime_error(&self.dispatcher, &self.ids.session, Some(&self.ids.run), "message.part", &error);
         }
     }
 

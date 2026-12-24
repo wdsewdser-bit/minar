@@ -1192,7 +1192,8 @@ impl RuntimeService {
     /// Carry on with the live message of the parked step.
     fn resume_live_stream(&self, live: LiveHandoff, inner: ModelStream) -> ModelStream {
         let stream = live.resume(inner, self.dispatcher.clone());
-        self.registry.run_live_states.lock().unwrap().insert(stream.run_id.clone(), stream.live_state.clone());
+        let (run, state) = stream.live();
+        self.registry.run_live_states.lock().unwrap().insert(run, state);
         Box::pin(stream)
     }
 

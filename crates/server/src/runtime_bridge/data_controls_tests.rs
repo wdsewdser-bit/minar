@@ -14,6 +14,34 @@ async fn ui2_wait(f: &Fixture, sid: &str) {
     }
     panic!("run did not finish");
 }
+/// The live stream of one step that answers with `events`.
+fn live_stream(
+    f: &Fixture,
+    sid: &str,
+    run: &str,
+    events: Vec<std::result::Result<ModelEvent, ProviderError>>,
+) -> LiveBridgeStream {
+    let identity = StepIdentity {
+        provider_id: "test".into(),
+        kind: "test".into(),
+        ttl_secs: 0,
+        model_id: "one".into(),
+        effective_model_id: "one".into(),
+        quota_bucket_id: QuotaBucketId::new("test:api"),
+        window: StepWindow::default(),
+        thinking: ThinkingLevel::Off,
+        route: "api".into(),
+        billing_profile: harness_types::UsageBillingProfile::Unknown,
+        session_constraint_revision: None,
+    };
+    LiveBridgeStream::new(
+        Box::pin(futures_util::stream::iter(events)),
+        f.service.dispatcher.clone(),
+        StepIds { session: sid.into(), run: run.into(), step: "step".into() },
+        Arc::new(Mutex::new(TurnLiveState::new(sid, format!("msg_{run}")))),
+        &identity,
+    )
+}
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion() {
     let f = Fixture::new();
@@ -94,43 +122,12 @@ async fn replay_stream_batch_publishes_before_commit_and_flushes_on_end_or_drop(
             )
             .unwrap()
             .subscription;
-        let state = Arc::new(Mutex::new(TurnLiveState {
-            session_id: sid.clone(),
-            agy_gateway_route: None,
-            message_id: "stream-m".into(),
-            last_step_id: String::new(),
-            step_has_emitted: false,
-            run_started_emitted: true,
-            hot_persist_failed: false,
-            rev: 0,
-            text: String::new(),
-            reasoning: String::new(),
-            thinking_tokens: None,
-        }));
         let fragments = ["先", "🦀", "后", "!", "end"];
         let mut events: Vec<_> = fragments.into_iter().map(|s| Ok(ModelEvent::TextDelta { text: s.into() })).collect();
         if end == "finished" {
             events.push(Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }));
         }
-        let mut stream = LiveBridgeStream {
-            inner: Box::pin(futures_util::stream::iter(events)),
-            dispatcher: dispatcher.clone(),
-            session_id: sid.clone(),
-            step_id: "step".into(),
-            live_state: state,
-            provider_id: "test".into(),
-            model_id: "one".into(),
-            context_window: None,
-            context_window_source: None,
-            physical_window: None,
-            clamped: false,
-            run_id: "stream-run".into(),
-            has_context_snapshot: false,
-            hot_durable: true,
-            part_failure: None,
-            pending_event: None,
-            stream_open: Arc::new(AtomicBool::new(true)),
-        };
+        let mut stream = live_stream(&f, &sid, "stream-run", events);
         let read_parts = || {
             f.service.store.read_with(|db| {
             let mut stmt = db.prepare("SELECT json_extract(payload_json,'$.text') FROM event WHERE stream_id=?1 AND type='message.part' ORDER BY seq")?;
@@ -230,42 +227,16 @@ async fn replay_stream_batch_complete_when_turn_finishes() {
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let f = Fixture::new();
     let sid = f.create();
-    let state = Arc::new(Mutex::new(TurnLiveState {
-        session_id: sid.clone(),
-        agy_gateway_route: None,
-        message_id: "m".into(),
-        last_step_id: String::new(),
-        step_has_emitted: false,
-        run_started_emitted: true,
-        hot_persist_failed: false,
-        rev: 0,
-        text: String::new(),
-        reasoning: String::new(),
-        thinking_tokens: None,
-    }));
-    let mut stream = LiveBridgeStream {
-        inner: Box::pin(futures_util::stream::iter(vec![
+    let mut stream = live_stream(
+        &f,
+        &sid,
+        "ui2-run",
+        vec![
             Ok(ModelEvent::ReasoningDelta { text: "think".into() }),
             Ok(ModelEvent::TextDelta { text: "before".into() }),
             Ok(ModelEvent::TextDelta { text: "after".into() }),
-        ])),
-        dispatcher: f.service.dispatcher.clone(),
-        session_id: sid.clone(),
-        step_id: "step".into(),
-        live_state: state,
-        provider_id: "test".into(),
-        model_id: "one".into(),
-        context_window: Some(100),
-        context_window_source: Some("model".into()),
-        physical_window: None,
-        clamped: false,
-        run_id: "ui2-run".into(),
-        has_context_snapshot: false,
-        hot_durable: true,
-        part_failure: None,
-        pending_event: None,
-        stream_open: Arc::new(AtomicBool::new(true)),
-    };
+        ],
+    );
     use futures_util::StreamExt;
     stream.next().await;
     stream.next().await;
@@ -314,44 +285,13 @@ async fn thinking_progress_updates_live_block_without_persisting_empty_parts() {
         )
         .unwrap()
         .subscription;
-    let state = Arc::new(Mutex::new(TurnLiveState {
-        session_id: sid.clone(),
-        agy_gateway_route: None,
-        message_id: "think-m".into(),
-        last_step_id: String::new(),
-        step_has_emitted: false,
-        run_started_emitted: true,
-        hot_persist_failed: false,
-        rev: 0,
-        text: String::new(),
-        reasoning: String::new(),
-        thinking_tokens: None,
-    }));
     let events_in = vec![
         Ok(ModelEvent::ThinkingProgress { estimated_tokens: 120 }),
         Ok(ModelEvent::ReasoningDelta { text: String::new() }),
         Ok(ModelEvent::ThinkingProgress { estimated_tokens: 340 }),
         Ok(ModelEvent::TextDelta { text: "answer".into() }),
     ];
-    let mut stream = LiveBridgeStream {
-        inner: Box::pin(futures_util::stream::iter(events_in)),
-        dispatcher: dispatcher.clone(),
-        session_id: sid.clone(),
-        step_id: "step".into(),
-        live_state: state,
-        provider_id: "claude-bridge".into(),
-        model_id: "claude-opus-5-5".into(),
-        context_window: Some(100),
-        context_window_source: Some("model".into()),
-        physical_window: None,
-        clamped: false,
-        run_id: "think-run".into(),
-        has_context_snapshot: false,
-        hot_durable: true,
-        part_failure: None,
-        pending_event: None,
-        stream_open: Arc::new(AtomicBool::new(true)),
-    };
+    let mut stream = live_stream(&f, &sid, "think-run", events_in);
     use futures_util::StreamExt;
     // 1. ThinkingProgress(120) -> live snapshot carries thinking_tokens=120 & updated_at_ms; zero durable parts
     stream.next().await;
