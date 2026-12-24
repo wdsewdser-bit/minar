@@ -167,13 +167,14 @@ function fixture(t, scenario, options = {}) {
     env,
     spawn,
     python: "fake-python",
-    bootMs: 500,
-    promptMs: 500,
-    turnMs: 1000,
+    // Only the test of a limit makes that limit short.
+    bootMs: 60_000,
+    promptMs: 60_000,
+    turnMs: 60_000,
+    settleMs: 60_000,
+    killMs: 60_000,
     pollMs: 5,
     readyMs: 0,
-    settleMs: 20,
-    killMs: 250,
     ...options,
   });
   return {
@@ -254,14 +255,14 @@ test("spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
 });
 
 test("Stop waits for its final record, including a partially written JSONL line", async (t) => {
-  const f = fixture(t, "late", { settleMs: 1500 });
+  const f = fixture(t, "late");
   const frames = await collect(f.query({ prompt: "hello", options: f.options }));
   assert.equal(frames.at(-1).result, "OK");
 });
 
 for (const scenario of ["missing", "wrong-text", "legacy-incomplete"]) {
   test("Stop without the matching transcript record fails: " + scenario, async (t) => {
-    const f = fixture(t, scenario);
+    const f = fixture(t, scenario, { settleMs: 20 });
     const frames = [];
     await assert.rejects(
       async () => {
@@ -277,7 +278,7 @@ for (const scenario of ["missing", "wrong-text", "legacy-incomplete"]) {
 test("an immediate complete record does not wait for the transcript deadline or quota", {
   timeout: 30_000,
 }, async (t) => {
-  const f = fixture(t, "no-quota", { settleMs: 120_000 });
+  const f = fixture(t, "no-quota");
   const frames = await collect(f.query({ prompt: "hello", options: f.options }));
   assert.equal(frames.at(-1).result, "OK");
 });
@@ -322,8 +323,8 @@ test("Stop can finish a tool-only turn after the tool result has landed", async 
 
 test("thinking preserves measured zero but never reports a partly known sum", async (t) => {
   const a = fixture(t, "known-zero");
-  const b = fixture(t, "mixed-thinking", { settleMs: 500 });
-  const c = fixture(t, "missing-usage", { settleMs: 500 });
+  const b = fixture(t, "mixed-thinking");
+  const c = fixture(t, "missing-usage");
   const results = await Promise.all([a, b, c].map((f) => collect(f.query({ prompt: "hello", options: f.options }))));
   assert.equal(results[0].at(-1).usage.output_tokens_details.thinking_tokens, 0);
   assert.equal(results[1].at(-1).usage.output_tokens_details, undefined);
@@ -343,7 +344,7 @@ test("accepts the server extended-length cwd on Windows", { skip: process.platfo
 });
 
 test("the turn watchdog pauses while a tool runs and still ends a silent turn", async (t) => {
-  const f = fixture(t, "slow-tool", { turnMs: 100 });
+  const f = fixture(t, "slow-tool", { turnMs: 300 });
   const frames = await collect(f.query({ prompt: "hello", options: f.options }));
   assert.equal(frames.at(-1).result, "DONE");
   const silent = fixture(t, "interrupt", { turnMs: 100 });
@@ -391,10 +392,10 @@ test("resumes only the isolated transcript and does not replay old assistant row
   assert.ok(!f.calls[0].args.includes("--session-id"));
 });
 
-for (const [scenario, code] of [
+for (const [scenario, code, limit] of [
   ["trust", "PTY_WORKSPACE_UNTRUSTED"],
-  ["startup-timeout", "PTY_START_TIMEOUT"],
-  ["input-timeout", "PTY_PROMPT_TIMEOUT"],
+  ["startup-timeout", "PTY_START_TIMEOUT", { bootMs: 50 }],
+  ["input-timeout", "PTY_PROMPT_TIMEOUT", { promptMs: 50 }],
   ["mismatch", "PTY_PROMPT_MISMATCH"],
   ["crash", "PTY_CLI_EXIT"],
   ["error", "PTY_API_FAILED"],
@@ -402,7 +403,7 @@ for (const [scenario, code] of [
   ["tool", "PTY_UNEXPECTED_TOOL"],
 ]) {
   test("PTY terminates and fails explicitly: " + scenario, async (t) => {
-    const f = fixture(t, scenario);
+    const f = fixture(t, scenario, limit);
     await assert.rejects(collect(f.query({ prompt: "hello", options: f.options })), { code });
     assert.equal(f.inputs.at(-1).type, "kill");
     if (scenario === "trust" || scenario === "startup-timeout") assert.equal(f.inputs.length, 1);

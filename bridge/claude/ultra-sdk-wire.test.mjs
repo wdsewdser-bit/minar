@@ -10,6 +10,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createBridgeServer } from "./main.mjs";
 import { ClaudeBridgeSession } from "./session.mjs";
+import { listen } from "./test/listen.mjs";
 
 const marker = "MINAR-ULTRA-WIRE-只给下一请求";
 const toolId = "toolu_01TESTULTRAMARKER00000001";
@@ -249,11 +250,7 @@ for (const mode of ["ordinary", "rollover", "rollover_images", "hot", "hot_wait"
       }
     });
     try {
-      await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      const origin = `http://127.0.0.1:${server.address().port}`;
+      const origin = await listen(server);
       const env = Object.fromEntries(
         Object.keys(process.env)
           .filter((key) =>
