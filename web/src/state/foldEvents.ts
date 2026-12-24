@@ -31,7 +31,7 @@ function takePrefix<S>({ byList, recent }: FoldCache<S>, events: Events): Fold<S
   for (const ref of recent) {
     const list = ref.deref();
     const fold = list && byList.get(list);
-    if (!fold || fold.length >= events.length || fold.length <= (best?.fold.length ?? 0)) continue;
+    if (!fold || list === events || fold.length >= events.length || fold.length <= (best?.fold.length ?? 0)) continue;
     if (continues(events, list, fold.length)) best = { list, fold };
   }
   if (best) byList.delete(best.list);

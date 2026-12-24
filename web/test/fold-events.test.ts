@@ -51,6 +51,15 @@ test("a replaced event in the middle starts the fold again", () => {
   assert.equal(counted.starts, 2);
 });
 
+test("a list whose seen events were changed in place starts the fold again", () => {
+  const { fold, counted } = recorder();
+  const events = [event(1), event(2), event(4)];
+  fold(events);
+  events.splice(2, 0, event(3));
+  assert.deepEqual(fold(events), ["1", "2", "3", "4"]);
+  assert.equal(counted.starts, 2);
+});
+
 test("events are folded in the order of their seq", () => {
   const { fold, counted } = recorder();
   assert.deepEqual(fold([event(2), event(10), event(1)]), ["1", "2", "10"]);
