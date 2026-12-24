@@ -213,6 +213,7 @@ impl ClaudeBridge {
         let entry = self.ensure_session_entry(session, "", "", &[]);
         let active = Arc::clone(&self.active_turns);
         let session = session.to_owned();
+        let kills = self.kills.clone();
         let expiry = tokio::time::Instant::now() + remaining;
         Box::pin(async move {
             let mismatch = || ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() };
@@ -244,6 +245,7 @@ impl ClaudeBridge {
             let client = BridgeProcessClient::start(
                 runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?,
                 Arc::default(),
+                kills,
             );
             let work = async {
                 let mut init = json!({"cwd":harness_process::path_for_node(&cwd),"model":baseline.recipe.model,"session_id":baseline.native_id});

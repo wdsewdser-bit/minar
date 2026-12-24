@@ -211,10 +211,12 @@ impl ClaudeSessionState {
         if let Some(client) = &process {
             client.closed.store(true, Ordering::Release);
         }
+        let running = process.as_ref().map(|client| client.kills.begin());
         (process.is_some() || mcp_config.is_some()).then_some(move || {
             if let Some(client) = process {
                 client.kill_blocking();
             }
+            drop(running);
             if let Some(path) = mcp_config {
                 let _ = std::fs::remove_file(path);
             }

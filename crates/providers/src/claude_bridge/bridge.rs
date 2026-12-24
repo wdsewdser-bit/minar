@@ -30,6 +30,7 @@ pub struct ClaudeBridge {
     pub(super) capabilities: Arc<Mutex<RequestCapabilities>>,
     pub(super) sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
     pub(super) active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
+    pub(super) kills: RunningKills,
     pub(super) closing: Mutex<tokio::task::JoinSet<()>>,
     /// Per-session close tasks still stopping a keeper-owned bridge. The keeper
     /// names it session:<id>, so a fresh spawn must wait for the old one to go.
@@ -58,6 +59,7 @@ impl ClaudeBridge {
             capabilities: Arc::new(Mutex::new(caps)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            kills: RunningKills::default(),
             closing: Mutex::new(tokio::task::JoinSet::new()),
             closing_by_session: Arc::default(),
         }
@@ -245,6 +247,7 @@ impl ClaudeBridge {
         let selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let caps_arc = Arc::clone(&self.capabilities);
         let quota = Arc::clone(self.channel_quota(channel));
+        let kills = self.kills.clone();
 
         Box::pin(async move {
             let node_bin = resolve_node_bin(config.node_bin.as_deref());
@@ -257,7 +260,7 @@ impl ClaudeBridge {
             let report = match spawn_res {
                 Err(e) => ClaudeSelfCheckReport::degraded(e.to_string()),
                 Ok(sp) => {
-                    let client = BridgeProcessClient::start(sp, quota.clone());
+                    let client = BridgeProcessClient::start(sp, quota.clone(), kills);
                     let mut init_params = json!({
                         "cwd": harness_process::path_for_node(&cwd).to_string_lossy(),
                         "enable_thinking_tail_strip": config.enable_thinking_tail_strip,
@@ -484,6 +487,8 @@ impl ClaudeBridge {
             }
             closing.shutdown().await;
         }
+        // Dropped turns and sessions, and the tasks aborted above, leave their kills to other threads.
+        self.kills.finished().await;
         count
     }
 
@@ -628,6 +633,7 @@ impl ClaudeBridge {
         let capabilities_arc = Arc::clone(&self.capabilities);
         let quota = Arc::clone(self.channel_quota(channel));
         let closing_by_session = Arc::clone(&self.closing_by_session);
+        let kills = self.kills.clone();
 
         Box::pin(async move {
             let publish_check = |report: &ClaudeSelfCheckReport| {
@@ -657,8 +663,13 @@ impl ClaudeBridge {
                 let spawned = prepared.transport;
                 let (tx, rx) = mpsc::unbounded_channel();
                 let owner = batch.next_rpc;
-                let client =
-                    BridgeProcessClient::start_with_channel(spawned, quota.clone(), Some((owner, tx)), owner + 1);
+                let client = BridgeProcessClient::start_with_channel(
+                    spawned,
+                    quota.clone(),
+                    kills,
+                    Some((owner, tx)),
+                    owner + 1,
+                );
                 let mut guard = session_entry.state.lock().await;
                 guard.thinking = batch.thinking;
                 guard.process_channel = batch.channel;
@@ -881,7 +892,7 @@ impl ClaudeBridge {
                             return Err(e);
                         }
                     };
-                    let client = BridgeProcessClient::start(spawned, quota.clone());
+                    let client = BridgeProcessClient::start(spawned, quota.clone(), kills);
                     let init_res = match client.call_rpc("initialize", init_params, config.init_timeout).await {
                         Ok(res) => res,
                         Err(e) => {
