@@ -103,6 +103,46 @@ async fn subagent_list_acknowledges_pending_reports_and_foreground_resume_replac
     f.shutdown().await;
 }
 
+/// A report that was read is confirmed in the store, whose only writer may be busy. With a single async worker nothing
+/// else would move if that worker waited for the commit.
+#[harness_fixture_test::test(flavor = "current_thread")]
+async fn reading_a_child_report_leaves_the_worker_free_during_a_slow_commit() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let paused = format!("job_wake_paused:{sid}");
+    f.service.store.write_with(move |tx, _| harness_store::meta::set_raw(tx, &paused, "true")).unwrap();
+    let exec = |id: &str, input| {
+        runner.dispatch_subagent(CallId::new(id), input, CancellationToken::new(), Some(RunId::new("test-origin")))
+    };
+    provider.push_med(vec![ModelEvent::TextDelta { text: "CHILD_REPORT".into() }]);
+    let dispatched = exec("child", json!({"name":"review", "task":"review", "context":"fresh"})).await;
+    assert!(!dispatched.is_error, "{}", dispatched.output);
+    wait_for(|| {
+        let child = f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"][0].clone();
+        (child["resumable"] == true && child["result_pending"] == true).then_some(())
+    })
+    .await;
+
+    let writer = permissions::hot_tests::hold_writer(&f.service.store);
+    let (free, freed) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = freed.recv_timeout(Duration::from_secs(3));
+        drop(writer);
+    });
+    let list = exec("list", json!({"action":"list"}));
+    tokio::pin!(list);
+    tokio::select! {
+        biased;
+        _ = &mut list => panic!("the worker waited for the commit"),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    free.send(()).unwrap();
+    let list = list.await;
+    assert!(list.output.contains("CHILD_REPORT"), "{}", list.output);
+    assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    f.shutdown().await;
+}
+
 #[harness_fixture_test::test]
 async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;

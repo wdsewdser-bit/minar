@@ -148,7 +148,7 @@ pub(super) fn query_session_logs(
     limit: usize,
     only_errors: bool,
     keyword: Option<&str>,
-) -> Vec<Value> {
+) -> std::result::Result<Vec<Value>, harness_store::StoreError> {
     let sid = session_id.to_owned();
     let scan_limit = (limit * 4).clamp(20, 200) as i64;
     let rows: Vec<(i64, String, String)> = store
@@ -162,8 +162,7 @@ pub(super) fn query_session_logs(
             mapped
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(harness_store::StoreError::from)
-        })
-        .unwrap_or_default();
+        })?;
 
     let mut out = Vec::new();
     for (seq, ev_type, raw) in rows {
@@ -199,7 +198,7 @@ pub(super) fn query_session_logs(
         }
     }
     out.reverse();
-    out
+    Ok(out)
 }
 
 pub(super) async fn collect_prefetch_bounded(
@@ -368,7 +367,10 @@ fn collect_prefetch_db(store: &Store, session_id: &str) -> ((String, Vec<String>
             tlogs.reverse();
             Ok((notes.join("\n"), files, tlogs))
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|error| {
+            eprintln!("prefetch goes on without the notes and logs of session {session_id}: {error}");
+            Default::default()
+        });
     let db_ms = db_start.elapsed().as_millis() as u64;
     ((ledger_text, db_files, tool_logs), db_ms)
 }

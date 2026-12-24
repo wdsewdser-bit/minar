@@ -885,7 +885,7 @@ impl RuntimeService {
 }
 
 #[cfg(test)]
-mod hot_tests {
+pub(super) mod hot_tests {
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn always_rule_survives_restart_and_scoped_rules_are_narrow() {
         let f = Fixture::new();
@@ -1191,7 +1191,7 @@ mod hot_tests {
     }
 
     /// Keeps the only writer of the store busy, as a slow disk would, until the sender fires.
-    fn hold_writer(store: &Store) -> std::sync::mpsc::Sender<()> {
+    pub(in crate::runtime_bridge) fn hold_writer(store: &Store) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let (busy, writing) = std::sync::mpsc::channel::<()>();
         let store = store.clone();

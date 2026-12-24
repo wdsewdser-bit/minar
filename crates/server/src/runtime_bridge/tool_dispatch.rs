@@ -47,6 +47,16 @@ fn fail_call(
     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(msg) }
 }
 
+/// Runs work that waits for the disk or the database, which would hold up every session that shares the async worker.
+pub(super) async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // The runtime is shutting down, and whoever waits here goes with it.
+        Err(_) => std::future::pending().await,
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ToolLane {
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -791,12 +801,14 @@ impl SessionToolRunner {
             // report 附图先校验并复制进 blob；失败时不出汇报行，错误交还模型重试。
             // Validate and copy report images first; on failure no report row is shown and the model gets the error.
             let report_images: Vec<Value> = if name == "report" {
-                let published = harness_tools::report_images::parse_report_image_paths(input.get("images"))
-                    .and_then(|paths| {
-                        harness_tools::report_images::load_report_images(&report_workspace, &report_store, &paths)
-                    })
-                    .and_then(|images| tool_images::publish_report_images(&report_store, &tool_event_session, &images));
-                match published {
+                let (session, listed) = (tool_event_session.clone(), input.get("images").cloned());
+                let published = off_worker(move || {
+                    use harness_tools::report_images::{load_report_images, parse_report_image_paths};
+                    let paths = parse_report_image_paths(listed.as_ref())?;
+                    let images = load_report_images(&report_workspace, &report_store, &paths)?;
+                    tool_images::publish_report_images(&report_store, &session, &images)
+                });
+                match published.await {
                     Ok(previews) => previews,
                     Err(error) => {
                         let msg =
@@ -888,7 +900,10 @@ impl SessionToolRunner {
                 } else {
                     None
                 };
-                let out_val = run_code_host::session_logs_result(&self_subagent.store, &session_id, &input);
+                let (store, sid, query) = (self_subagent.store.clone(), session_id.clone(), input.clone());
+                let logs = off_worker(move || run_code_host::session_logs_result(&store, &sid, &query)).await;
+                let is_error = logs.is_err();
+                let out_val = logs.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
                 let out_str = serde_json::to_string_pretty(&out_val).unwrap_or_else(|_| "{}".to_owned());
                 let display = tool_display::build_tool_display(&name, &out_val);
                 append_observed_event(
@@ -898,7 +913,7 @@ impl SessionToolRunner {
                     None,
                     json!({
                         "call_id": call_id.as_str(),
-                        "state": "completed",
+                        "state": if is_error { "failed" } else { "completed" },
                         "name": name,
                         "effect_class": effect_class,
                         "output": out_str.chars().take(16000).collect::<String>(),
@@ -916,7 +931,7 @@ impl SessionToolRunner {
                 return ToolExecResult {
                     images: Vec::new(),
                     output: model_output,
-                    is_error: false,
+                    is_error,
                     applied_file_changes: 0,
                     squash_requested: false,
                     tracked_op_succeeded: false,
@@ -1318,13 +1333,20 @@ impl SessionToolRunner {
 
             // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
             // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
-            let approval_res = permissions::approval_resources(&name, &input, Some(&workspace_root));
-            if old_approval.is_some()
-                || (is_mutating_tool(&name)
-                    && policy != "auto_approve"
-                    && !(policy == "auto_edits" && is_file_write_tool(&name))
-                    && !permissions.always_allows(&permission_session, &[&name], &approval_res))
-            {
+            let may_ask = is_mutating_tool(&name)
+                && policy != "auto_approve"
+                && !(policy == "auto_edits" && is_file_write_tool(&name));
+            // Matching a rule for a directory resolves links on the disk.
+            let unruled = old_approval.is_none() && may_ask && {
+                let (permissions, session) = (permissions.clone(), permission_session.clone());
+                let (tool, input, root) = (name.clone(), input.clone(), workspace_root.clone());
+                off_worker(move || {
+                    let resources = permissions::approval_resources(&tool, &input, Some(&root));
+                    !permissions.always_allows(&session, &[&tool], &resources)
+                })
+                .await
+            };
+            if old_approval.is_some() || unruled {
                 if old_approval.is_none() && policy == "deny_unapproved" {
                     let msg = format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
                     let display = tool_display::build_tool_error_display(&name, &msg);
@@ -1362,10 +1384,11 @@ impl SessionToolRunner {
                 let opened = match old_approval {
                     Some(approval) => Ok(approval),
                     None => {
-                        let preview = tool_permission_preview(&workspace_root, &name, &input);
-                        permissions
-                            .open_request(&permission_session, call_id.as_str(), &name, approval_res, preview)
-                            .await
+                        let resources = permissions::approval_resources(&name, &input, Some(&workspace_root));
+                        // The preview reads the file and compares it with the new text.
+                        let (root, tool, args) = (workspace_root.clone(), name.clone(), input.clone());
+                        let preview = off_worker(move || tool_permission_preview(&root, &tool, &args)).await;
+                        permissions.open_request(&permission_session, call_id.as_str(), &name, resources, preview).await
                     }
                 };
                 let Ok((perm_id, rx, deadline)) = opened else {

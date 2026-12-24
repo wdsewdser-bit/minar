@@ -12,12 +12,16 @@ impl Drop for RpcCancelHookGuard {
     }
 }
 
-pub(super) fn session_logs_result(store: &Store, session_id: &str, input: &Value) -> Value {
+pub(super) fn session_logs_result(
+    store: &Store,
+    session_id: &str,
+    input: &Value,
+) -> std::result::Result<Value, harness_store::StoreError> {
     let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
     let only_errors = input["only_errors"].as_bool().unwrap_or(false);
     let keyword = input["keyword"].as_str().map(str::to_ascii_lowercase);
-    let entries = query_session_logs(store, session_id, limit, only_errors, keyword.as_deref());
-    json!({ "session_id": session_id, "count": entries.len(), "entries": entries })
+    let entries = query_session_logs(store, session_id, limit, only_errors, keyword.as_deref())?;
+    Ok(json!({ "session_id": session_id, "count": entries.len(), "entries": entries }))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -540,7 +544,7 @@ impl SessionRunCodeHost {
                     "PERMISSION_DENIED: session_logs is not enabled for this session".to_owned(),
                 ));
             }
-            return Ok(session_logs_result(&self.store, &self.session_id, &args));
+            return Ok(session_logs_result(&self.store, &self.session_id, &args)?);
         }
         if name == "evidence_slice" {
             let gw = self.gateway.lock().expect("gateway");

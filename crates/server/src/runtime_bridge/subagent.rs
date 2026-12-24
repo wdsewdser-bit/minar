@@ -393,7 +393,14 @@ impl SessionToolRunner {
         let runner = self.clone();
         Box::pin(async move {
             let mut result = runner.execute_once(call_id.clone(), name.clone(), input.clone(), cancel.clone()).await;
-            tool_images::retain(&runner, &call_id, &name, &mut result);
+            if !result.images.is_empty() {
+                let (owner, call, tool) = (runner.clone(), call_id.clone(), name.clone());
+                result = off_worker(move || {
+                    tool_images::retain(&owner, &call, &tool, &mut result);
+                    result
+                })
+                .await;
+            }
             if name == "subagent" || result.is_behavior_soft_reject() {
                 return result;
             }
@@ -450,12 +457,13 @@ impl SessionToolRunner {
                 let labels: Vec<String> = recent.iter().map(|(l, _)| l.clone()).collect();
                 let failures: Vec<String> = recent.into_iter().map(|(_, d)| d).collect();
                 let trigger_reason = format!("连续 {} 次工具失败：{}", labels.len(), labels.join(" → "));
-                let files = runner.workset_anchors();
                 // 失败命令里点名的文件也要给到子代理：只靠 file_workset 时，纯 bash 失败的回合常常一个锚点都没有，
                 // 子代理只能复述两个失败标记，主模型就会抱怨"不存在可采纳的结论"。
                 // Files named by the failed commands are added too: a bash-only failure turn often has an
                 // empty file_workset, and a brief without anchors yields a conclusion made of failure labels.
-                let referenced = runner.failure_file_anchors(&failures);
+                let (owner, failed) = (runner.clone(), failures.clone());
+                let (files, referenced) =
+                    off_worker(move || (owner.workset_anchors(), owner.failure_file_anchors(&failed))).await;
                 let brief = format!(
                     "Original user request:\n{}\nConsecutive failed tool operations (recorded by Harness):\n{}\nRelevant workset files and anchors:\n{}{}\n前面失败的做法不要重试。Do not repeat the failed operations above. Diagnose the blockage and return a concrete safe next step. This is an advisory consultation; do not perform writes or execute commands.",
                     bounded(&request, 6000),
@@ -497,41 +505,32 @@ impl SessionToolRunner {
         })
     }
 
+    /// The files this session worked on last, each with its first lines. Reads files: not on an async worker.
     fn workset_anchors(&self) -> String {
-        self.store
-            .read_with(|c| {
-                let mut q = c.prepare(
-                    "SELECT path_display, rev_short FROM file_workset WHERE session_id = ?1 ORDER BY is_pinned DESC, is_hot DESC, last_touched_seq DESC LIMIT 8",
-                )?;
-                let entries = q
-                    .query_map([&self.session_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                if entries.is_empty() {
-                    return Ok("No recorded workset files.".to_owned());
-                }
-                Ok(entries
-                    .into_iter()
-                    .map(|(path, rev)| {
-                        let excerpt = harness_tools::files::read_file(
-                            &self.workspace_root,
-                            &path,
-                            harness_tools::files::ReadOptions {
-                                start: Some(1),
-                                end: Some(24),
-                                ..Default::default()
-                            },
-                        )
-                        .ok()
-                        .map(|r| bounded(&r.content, 1600))
-                        .unwrap_or_default();
-                        format!("{path} rev={rev}\n{excerpt}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"))
+        let entries = self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT path_display, rev_short FROM file_workset WHERE session_id = ?1 ORDER BY is_pinned DESC, is_hot DESC, last_touched_seq DESC LIMIT 8",
+            )?;
+            let rows = q.query_map([&self.session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        });
+        let sections: Vec<String> = entries
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, rev)| {
+                let first_lines =
+                    harness_tools::files::ReadOptions { start: Some(1), end: Some(24), ..Default::default() };
+                let excerpt = harness_tools::files::read_file(&self.workspace_root, &path, first_lines)
+                    .map(|r| bounded(&r.content, 1600))
+                    .unwrap_or_default();
+                format!("{path} rev={rev}\n{excerpt}")
             })
-            .unwrap_or_else(|_| "No recorded workset files.".into())
+            .collect();
+        if sections.is_empty() {
+            "No recorded workset files.".to_owned()
+        } else {
+            sections.join("\n")
+        }
     }
 
     /// 从失败调用的参数里挑出源码文件名，附上有界摘录作为子代理锚点。
@@ -711,7 +710,9 @@ impl SessionToolRunner {
             if cancel.is_cancelled() {
                 return Err("CANCELLED".into());
             }
-            let mut children = sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None)
+            let (store, runs, parent) = (self.store.clone(), registry.clone(), self.session_id.clone());
+            let mut children = off_worker(move || sessions::list_subagents(&store, runs.as_deref(), &parent, None))
+                .await
                 .map_err(|e| e.to_string())?;
             if waiting {
                 // Freeze the default set so old, already delivered reports cannot satisfy a new wait-any.
@@ -813,8 +814,9 @@ impl SessionToolRunner {
             let changes = if receipts.is_empty() {
                 0
             } else {
-                self.store
-                    .write_with(move |tx, _| {
+                let store = self.store.clone();
+                let delivered = off_worker(move || {
+                    store.write_with(move |tx, _| {
                         let mut changes = 0;
                         for (id, count) in receipts {
                             if harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms())? {
@@ -823,7 +825,8 @@ impl SessionToolRunner {
                         }
                         Ok(changes)
                     })
-                    .map_err(|e| e.to_string())?
+                });
+                delivered.await.map_err(|e| e.to_string())?
             };
             return Ok((result, changes));
         }
@@ -1259,14 +1262,15 @@ impl SessionToolRunner {
                 return (subagent_error(format!("subagent context=fork inherits the parent route; conflicting {}. Use context=fresh to override it.", conflicts.join(", "))), SubagentRunMeta::default());
             }
         }
-        let extra_anchors = self.file_anchors_from_input(&input);
-        let shared_brief =
-            if extra_anchors.is_empty() { brief_base.to_owned() } else { format!("{brief_base}{extra_anchors}") };
-        let shared_brief = self.with_rollover_context(
-            shared_brief,
-            resumed_meta.as_ref().map(|m| m.child_id.as_str()),
-            input["done_when"].as_str(),
-        );
+        let shared_brief = {
+            let (runner, input, task) = (self.clone(), input.clone(), brief_base.to_owned());
+            let resumed = resumed_meta.as_ref().map(|m| m.child_id.clone());
+            off_worker(move || {
+                let brief = task + &runner.file_anchors_from_input(&input);
+                runner.with_rollover_context(brief, resumed.as_deref(), input["done_when"].as_str())
+            })
+            .await
+        };
         let full_brief = match perspective {
             Some(p) => harness_context::sandwich::build_review_subagent_brief(&shared_brief, p),
             None => shared_brief,
@@ -2094,8 +2098,9 @@ impl SessionToolRunner {
             && api_error
                 .as_deref()
                 .is_some_and(|reason| reason.contains(harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX));
-        if let Some(cid) = dispatched_child.as_ref() {
-            self.remember_rollover_context(&cid.to_string(), paused, done_when.as_deref());
+        if let Some(child) = dispatched_child.clone() {
+            let runner = self.clone();
+            off_worker(move || runner.remember_rollover_context(&child, paused, done_when.as_deref())).await;
         }
         let quota_checkpoint = !explicitly_cancelled
             && !timed_out
