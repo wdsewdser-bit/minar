@@ -9,6 +9,30 @@ const { SubagentDetail } = await load("/src/features/subagents/SubagentDetail.ts
 const { SubagentList } = await load("/src/features/subagents/SubagentList.tsx");
 const { applyChildMessageContent } = await load("/src/features/subagents/childView.ts");
 
+let seq = 0;
+const event = (type: string, data: object): DurableEvent => ({
+  event_id: `e${++seq}`,
+  stream_id: "child",
+  seq: String(seq),
+  gseq: String(seq),
+  type,
+  event_version: 1,
+  at_ms: seq,
+  data: data as DurableEvent["data"],
+});
+/** The detail of a child session with these events. */
+const detail = (events: DurableEvent[], props: object = {}) => ({
+  view: { id: "child", loading: false, events },
+  tab: "log",
+  now: 0,
+  onTab() {},
+  onScroll() {},
+  showLatest: false,
+  onLatest() {},
+  footer: () => null,
+  ...props,
+});
+
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 test("a list that could not be loaded names the children it is missing and can be retried", (t) => {
@@ -39,29 +63,14 @@ test("a list that could not be loaded names the children it is missing and can b
 test("a full text that could not be loaded keeps the preview and can be retried", async (t) => {
   stubPage(t);
   const [events, setEvents] = createSignal([
-    {
-      event_id: "e1",
-      stream_id: "child",
-      seq: "1",
-      gseq: "1",
-      type: "message.finalized",
-      event_version: 1,
-      at_ms: 0,
-      data: { message_id: "m1", role: "assistant", text: "REPORT-PREVIEW", content_deferred: true },
-    } as DurableEvent,
+    event("message.finalized", { message_id: "m1", role: "assistant", text: "REPORT-PREVIEW", content_deferred: true }),
   ]);
   const asked: string[][] = [];
   const { root, dispose } = mountWith(nodes, SubagentDetail, {
+    ...detail([]),
     get view() {
       return { id: "child", loading: false, events: events() };
     },
-    tab: "log",
-    now: 0,
-    onTab() {},
-    onScroll() {},
-    showLatest: false,
-    onLatest() {},
-    footer: () => null,
     readMessage: async (...ids: string[]) => {
       if (asked.push(ids) === 1) throw new Error("timeout");
       setEvents((prev: DurableEvent[]) => applyChildMessageContent(prev, "m1", "REPORT-PREVIEW and the conclusion"));
@@ -83,4 +92,32 @@ test("a full text that could not be loaded keeps the preview and can be retried"
     ["child", "m1"],
     ["child", "m1"],
   ]);
+});
+
+test("the open task of a subagent that has ended leads to its ledger", (t) => {
+  const { document } = stubPage(t);
+  const focused: string[] = [];
+  Object.assign(document, { getElementById: (id: string) => ({ focus: () => focused.push(id) }) });
+  const note = {
+    task_id: "job",
+    title: "Port the parser",
+    status: "in_progress",
+    text: "half done",
+    next_step: "tests",
+  };
+  const tabs: string[] = [];
+  const events = [
+    event("note.recorded", { task_key: "job", status: "in_progress", content: JSON.stringify(note) }),
+    event("run.finished", { status: "interrupted" }),
+  ];
+  const { root, dispose } = mountWith(
+    nodes,
+    SubagentDetail,
+    detail(events, { onTab: (tab: string) => tabs.push(tab) }),
+  );
+  t.after(dispose);
+  click(button(root, "进行中 · Port the parser — 下一步：tests"));
+  assert.deepEqual(tabs, ["ledger"]);
+  const tab = findAll(root, (node) => node.props.role === "tab").find((node) => /账本 1/.test(textOf(node)));
+  assert.deepEqual(focused, [tab?.props.id]);
 });
