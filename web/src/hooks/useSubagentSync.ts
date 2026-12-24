@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { createChildSession } from "../appChildSession.ts";
 import type { SafeRpc } from "../appRpc.ts";
+import { errorText } from "../lib/errors.ts";
 import { omitKey } from "../record.ts";
 import { type HarnessRpcClient, RpcError } from "../rpc.tsx";
 import {
@@ -56,7 +57,7 @@ export function useSubagentSync(opts: {
       if (error instanceof RpcError && error.isCapabilityUnsupported) return;
       setSubagentListErrors((prev) => ({
         ...prev,
-        [sessionId]: error instanceof Error ? error.message : String(error),
+        [sessionId]: errorText(error),
       }));
     } finally {
       if (subagentRefreshGate.leave(sessionId) && opts.agentsTabOpen() && opts.state().activeSessionId === sessionId) {

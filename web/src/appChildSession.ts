@@ -1,5 +1,6 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
+import { errorText } from "./lib/errors.ts";
 import { openHistoryLayer } from "./modalStack.ts";
 import { type HarnessRpcClient, readSessionEventsNewestFirst, readSessionEventsSince } from "./rpc.tsx";
 import { type ChildTab, childNearBottom, childScroller, followChildSessionEvents } from "./SubagentPanel.tsx";
@@ -183,9 +184,7 @@ export function createChildSession({
       scheduleChildPoll(id, gen);
     } catch (error) {
       if (childPollGen === gen && childView()?.id === id) {
-        setChildView((prev) =>
-          childViewLoadFailed(prev, id, parentId, error instanceof Error ? error.message : String(error)),
-        );
+        setChildView((prev) => childViewLoadFailed(prev, id, parentId, errorText(error)));
         // 已显示的部分仍然有效，继续跟进新事件 / What is shown is still valid; keep following new events.
         if ((childView()?.events.length ?? 0) > 0) scheduleChildPoll(id, gen);
       }

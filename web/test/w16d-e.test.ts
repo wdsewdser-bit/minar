@@ -78,12 +78,12 @@ test("E2 live output keeps thinking separate from text", () => {
   assert.equal(s.sessions.s.liveBlocks.m.text, "answer");
 });
 
-import { formatCountdown, formatQuotaPool } from "../src/usageCore.ts";
+import { cacheCountdown, formatQuotaPool } from "../src/usageCore.ts";
 
 test("E3 unavailable quotas explain their cause and cache never presents unknown as 00:00", () => {
-  assert.match(formatCountdown(null), /暂不可用/);
-  assert.equal(formatCountdown(0), "缓存已过期");
-  assert.equal(formatCountdown(61000), "01:01");
+  assert.match(cacheCountdown(null), /暂不可用/);
+  assert.equal(cacheCountdown(0), "缓存已过期");
+  assert.equal(cacheCountdown(61000), "01:01");
   const qb = {
     quota_bucket_id: "agy:gemini",
     provider_id: "agy",

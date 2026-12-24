@@ -1,5 +1,8 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { type ChatGptAccount, chatGptAuthorizationUrl, chatGptWindowLabel } from "./chatgptCore.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { errorText } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
 import type { FieldDrafts } from "./settingsDraft.ts";
 
@@ -50,7 +53,7 @@ export function ChatGptLogin(props: {
     return value.logged_in ? ACCOUNTS_POLL_MS : null;
   };
   const fail = (error: unknown) => {
-    if (!disposed) setMessage(error instanceof Error ? error.message : "ChatGPT 操作失败");
+    if (!disposed) setMessage(errorText(error));
   };
   const poll = createPoll({
     load: () => props.action("chatgpt.status", undefined, !!url()),
@@ -159,7 +162,7 @@ export function ChatGptLogin(props: {
                 <Show when={account.cooldown_until}>
                   {(until) => (
                     <div class="row-d">
-                      冷却至 {new Date(until()).toLocaleString()}
+                      冷却至 {formatTime(until())}
                       {account.cooldown_estimated ? "（本地估计）" : ""}
                     </div>
                   )}
@@ -185,10 +188,12 @@ export function ChatGptLogin(props: {
                   type="button"
                   class="btn-ghost btn-sm"
                   disabled={busy()}
-                  onClick={() => {
-                    if (window.confirm(`删除 ${account.email || account.display_name || `账号 ${i() + 1}`}？`))
-                      void run("delete", account.key);
-                  }}
+                  onClick={() =>
+                    void confirmDialog({
+                      title: `删除 ${account.email || account.display_name || `账号 ${i() + 1}`}？`,
+                      confirm: "删除",
+                    }).then((yes) => yes && void run("delete", account.key))
+                  }
                 >
                   删除
                 </button>

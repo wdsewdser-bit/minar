@@ -1,5 +1,8 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { zhOnly, zhReason } from "./prefs.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { errorText } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
+import { zhOnly, zhReason } from "./lib/text.ts";
 import { type ProviderStatus, providerAvailability, unavailableProviderLabel } from "./providerCore.ts";
 import {
   addCustomModel,
@@ -53,7 +56,7 @@ export const EMPTY_PROVIDER_DRAFT: ProviderDraft = {
 
 /** 删除接口的错误码转中文 / Chinese text for provider.delete errors. */
 export function providerDeleteError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
   if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号";
@@ -110,7 +113,7 @@ function ProviderForm(props: {
       setD((current) => (current === saved ? clean : current));
       setMsg({ ok: true, text });
     } catch (err) {
-      setMsg({ ok: false, text: "保存失败：" + (err instanceof Error ? err.message : String(err)) });
+      setMsg({ ok: false, text: "保存失败：" + errorText(err) });
     } finally {
       setBusy(false);
     }
@@ -342,8 +345,14 @@ export function ProvidersSection(props: {
     props.onSave(providerPayload(d, discoveredModels(props.items.find((p) => p.provider_id === d.id))));
   const native = (p: ProviderStatus) => KIND_OPTIONS.some((k) => k.value === p.kind);
   const builtin = (p: ProviderStatus) => p.provider_id === "chatgpt" || p.kind === "chatgpt";
-  const toggleForm = (id: string) => {
-    if (editDirty() && !window.confirm("这份供应商配置有未保存的改动，收起会丢弃草稿。继续？")) return;
+  const toggleForm = async (id: string) => {
+    const lose = () =>
+      confirmDialog({
+        title: "放弃未保存的改动？",
+        text: "这份供应商配置有未保存的改动，收起会丢弃草稿。",
+        confirm: "放弃并收起",
+      });
+    if (editDirty() && !(await lose())) return;
     setEditing(editing() === id ? "" : id);
   };
   // 第一次确认后才调用；服务端若要求确认（有引用），列出引用再二次确认并 force / Confirm first; force only after showing references.
@@ -445,7 +454,7 @@ export function ProvidersSection(props: {
                     <dt>检测时间</dt>
                     <dd>
                       {p().checked_at_ms
-                        ? new Date(p().checked_at_ms!).toLocaleString("zh-CN")
+                        ? formatTime(p().checked_at_ms)
                         : providerAvailability(p()) === "checking"
                           ? "检测中"
                           : "—"}

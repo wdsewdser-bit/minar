@@ -1,4 +1,4 @@
-import { formatElapsed } from "./runStatusCore.ts";
+import { formatDuration, formatElapsed } from "./lib/format/time.ts";
 import { type AppendCacheEntry, compareDecimal, runAppendCache } from "./stateCore.ts";
 import type { DurableEvent, LatestReport, SubagentItem } from "./types.ts";
 
@@ -133,12 +133,6 @@ export function subagentStateLabel(state: string | undefined): string {
   return STATE_LABELS[state ?? "running"] ?? (state || "运行中");
 }
 
-/** 给人看的耗时：一分钟以上按分、时 / Human duration; minutes and hours past one minute. */
-export function formatDurationMs(ms: number): string {
-  if (ms >= 60_000) return formatElapsed(ms / 1000);
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
-}
-
 export function formatSubagentDuration(
   item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">,
   now: number,
@@ -147,7 +141,7 @@ export function formatSubagentDuration(
     const ms = Math.max(Number(item.duration_ms ?? 0), now - item.started_at_ms);
     return "已 " + formatElapsed(ms / 1000);
   }
-  return typeof item.duration_ms === "number" ? formatDurationMs(item.duration_ms) : "";
+  return typeof item.duration_ms === "number" ? formatDuration(item.duration_ms) : "";
 }
 
 /** 列表与徽标共用的口径 / One source for the list header and the badge. */

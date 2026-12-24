@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explainError } from "../src/providerCore.ts";
+import { explainError } from "../src/lib/errors.ts";
 import { formatThinkingTokensHint, liveThinkingProgress, runActivity, waitingSinceMs } from "../src/runStatusCore.ts";
 import {
   backendNotices,

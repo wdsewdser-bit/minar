@@ -1,21 +1,13 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { createComponent, renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { buildChildSessionView, latestChildReport, mergeSubagentItems } from "../src/subagentCore.ts";
 import { turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ReportLine, ToolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+const { load } = await ssrServer();
+const { ReportLine, ToolActivity } = await load("/src/ToolActivity.tsx");
 
 const IMG = {
   url: "/api/sessions/child/attachments/att_tool_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

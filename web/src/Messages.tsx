@@ -13,17 +13,18 @@ import {
   Show,
   Switch,
 } from "solid-js";
-import { isServer } from "solid-js/web";
 import { MessageAttachments } from "./AttachmentPicker.tsx";
 import { copyText } from "./clipboard.ts";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.ts";
 import { copyMessageText } from "./interactionCore.ts";
+import { explainError } from "./lib/errors.ts";
+import { formatDuration, formatElapsed, formatExactTime, formatTime } from "./lib/format/time.ts";
+import { zhOnly } from "./lib/text.ts";
 import { Markdown } from "./Markdown.tsx";
 import { SLOT_MARGIN_PX, SlotWindow, slotInitiallyMounted, slotPinned } from "./renderWindow.ts";
-import { formatElapsed, formatThinkingTokensHint } from "./runStatusCore.ts";
+import { formatThinkingTokensHint } from "./runStatusCore.ts";
 import { createLogMemo, createQuiet } from "./state.tsx";
-import { formatDurationMs } from "./subagentCore.ts";
 import { Thinking } from "./Thinking.tsx";
 import {
   cleanRationale,
@@ -182,7 +183,7 @@ export function revealMessage(root: ParentNode, messageId: string): HTMLElement 
  * so history jumps still land) when far away. Tail and running turns stay mounted; SSR renders everything.
  */
 function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinned: boolean; children: JSX.Element }) {
-  if (isServer || typeof IntersectionObserver === "undefined") return <div class="msg-slot">{props.children}</div>;
+  if (typeof IntersectionObserver === "undefined") return <div class="msg-slot">{props.children}</div>;
   const [mounted, setMounted] = createSignal(props.initial || props.pinned);
   // Keep the last intersection independent of pinning: unpinning produces no new IO event.
   let near = props.initial;
@@ -259,9 +260,8 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
   );
 }
 
-import { formatMessageTime } from "./messageTime.ts";
-import { showTimePref, zhOnly } from "./prefs.ts";
-import { explainError, modelMismatch } from "./providerCore.ts";
+import { showTimePref } from "./prefs.ts";
+import { modelMismatch } from "./providerCore.ts";
 import { squashInfo, squashLabel } from "./squashCore.ts";
 import { blockerSummary, createTurnAuxScanner, SAFETY_RETRY_CODES, safetyBlockReason } from "./stateCore.ts";
 import {
@@ -870,7 +870,7 @@ export function MessageList(props: MessageListProps) {
           <div class="inline-alert" role="alert">
             <Icon name="alert" size={15} />
             <div>
-              {zhOnly(explainError(message))}
+              {explainError(message)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{message}</pre>
@@ -923,12 +923,8 @@ function QuotaText(props: { lines: string[] }) {
 function MessageTime(props: { at?: number }) {
   return (
     <Show when={showTimePref() && props.at}>
-      <time
-        class="msg-time"
-        dateTime={new Date(props.at!).toISOString()}
-        title={new Date(props.at!).toLocaleString("zh-CN")}
-      >
-        {formatMessageTime(props.at!)}
+      <time class="msg-time" dateTime={new Date(props.at!).toISOString()} title={formatExactTime(props.at!)}>
+        {formatTime(props.at!)}
       </time>
     </Show>
   );
@@ -1074,7 +1070,6 @@ function ToolGroup(props: {
   // 展开后的步骤在固定高度的内部区域里滚动：停在底部时跟随新步骤，往上翻时保持位置
   // Open steps scroll inside a bounded viewport: follow new steps when pinned to the bottom, hold still otherwise.
   const bindBody = (el: HTMLDivElement) => {
-    if (isServer) return;
     const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
     const restore = () => {
       el.scrollTop = flowGroupScroll.get(foldId()) ?? el.scrollHeight;
@@ -1176,10 +1171,10 @@ function ToolGroup(props: {
             <For each={timeline().marks}>{(mark) => <i class={"tl-mark is-" + mark} />}</For>
           </span>
           <Show when={timeline().totalMs > 0}>
-            <span class="t tl-total">{formatDurationMs(Math.round(timeline().totalMs))}</span>
+            <span class="t tl-total">{formatDuration(Math.round(timeline().totalMs))}</span>
           </Show>
         </summary>
-        <Show when={isServer || toggled() || open()}>
+        <Show when={toggled() || open()}>
           <div class="flow-group-body" ref={bindBody}>
             <For each={props.items}>
               {(item, idx) => (
@@ -1372,7 +1367,7 @@ function TurnBody(props: {
           <div class="inline-alert" role="alert">
             <Icon name="alert" size={15} />
             <div>
-              {zhOnly(explainError(message))}
+              {explainError(message)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{message}</pre>
@@ -1492,7 +1487,7 @@ function TurnBody(props: {
           <div class="inline-alert" role="alert">
             <Icon name="alert" size={15} />
             <div>
-              {zhOnly(explainError(message))}
+              {explainError(message)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{message}</pre>
@@ -1627,7 +1622,7 @@ function MessageItem(props: {
           <Icon name="alert" size={15} />
           <div>
             {m().status === "uncertain" ? "执行结果未确认，请先核对记录，勿重复发送。" : "本轮失败："}
-            {zhOnly(explainError(m().failureReason ?? ""))}
+            {explainError(m().failureReason ?? "")}
             <Show when={m().failureReason}>
               <details class="raw">
                 <summary>原因</summary>
@@ -1656,7 +1651,7 @@ function MessageItem(props: {
         <div class="inline-alert" role="alert">
           <Icon name="alert" size={15} />
           <div>
-            已收到回复，但后续步骤失败：{zhOnly(explainError(m().failureReason ?? ""))}
+            已收到回复，但后续步骤失败：{explainError(m().failureReason ?? "")}
             <details class="raw">
               <summary>原因</summary>
               <pre>{m().failureReason}</pre>
@@ -1724,7 +1719,7 @@ function MessageItem(props: {
                 .find((l) => l.trim()) ?? ""}
             </span>
           </summary>
-          <pre class="fold-body">{isServer || toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
+          <pre class="fold-body">{toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
         </details>
       </Show>
       <Show

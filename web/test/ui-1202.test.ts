@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
-import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
+import { formatElapsed } from "../src/lib/format/time.ts";
+import { idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
 import {
@@ -17,19 +17,12 @@ import {
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
 import { flatSource } from "./source.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
-const { SubagentButtons } = await vite.ssrLoadModule("/src/SubagentButton.tsx");
-const { Thinking } = await vite.ssrLoadModule("/src/Thinking.tsx");
+const { load } = await ssrServer();
+const { MessageList } = await load("/src/Messages.tsx");
+const { SubagentButtons } = await load("/src/SubagentButton.tsx");
+const { Thinking } = await load("/src/Thinking.tsx");
 
 let n = 0;
 const ev = (type: string, data: Record<string, unknown>, run_id?: string, at = 1000 + n): DurableEvent => {

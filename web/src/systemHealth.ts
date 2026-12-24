@@ -1,3 +1,4 @@
+import { formatBytes } from "./lib/format/bytes.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 
 export interface SystemHealthVolumeRaw {
@@ -71,15 +72,6 @@ export interface SystemHealthInfo {
   /** Compact summary line for the sidebar dock. */
   dockSummary: string;
   dockSeverity: "ok" | "warn" | "critical";
-}
-
-export function formatBytes(bytes: number | null | undefined): string {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "—";
-  if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(1)} TB`;
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(bytes >= 10 * 1024 ** 3 ? 1 : 2)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(bytes >= 100 * 1024 ** 2 ? 0 : 1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${Math.round(bytes)} B`;
 }
 
 const ROLE_LABELS: Record<string, string> = {

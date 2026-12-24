@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explainError } from "../src/providerCore.ts";
+import { explainError } from "../src/lib/errors.ts";
 import { backendNotices } from "../src/stateCore.ts";
 import { getSessionTimelineProjection } from "../src/turnCore.ts";
 
@@ -50,7 +50,8 @@ test("a requested continuation that did not start, and a turn that was not store
   assert.equal(leadingNoticesByAnchor.size, 0);
   assert.equal(shown.length, 2, shown.join("\n"));
   assert.match(shown[0], /没存进数据库.*重启后/);
-  assert.equal(shown[1], skipped);
+  // The English half of a server text is not shown.
+  assert.equal(shown[1], skipped.split(" / ")[0]);
 });
 
 test("a session notice that arrives while the session is open reaches the page", () => {

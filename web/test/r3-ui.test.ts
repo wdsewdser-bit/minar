@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solidPlugin from "vite-plugin-solid";
 import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/modalHistory.ts";
 import {
   SLOT_ESTIMATE_PX,
@@ -17,7 +16,7 @@ import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
 import { runTruncationReason, turnTruncation } from "../src/truncationCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { flatSource } from "./source.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
   ({
@@ -32,21 +31,10 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
     data,
   }) as unknown as DurableEvent;
 
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
-test.after(async () => {
-  await vite.close();
-});
-const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
-const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
-const { SETTINGS_SECTIONS, isAdvancedSection } = await vite.ssrLoadModule("/src/settings/SettingsNav.tsx");
+const { load } = await ssrServer();
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
+const { SessionPanel } = await load("/src/Sidebar.tsx");
+const { SETTINGS_SECTIONS, isAdvancedSection } = await load("/src/settings/SettingsNav.tsx");
 
 const session = (
   events: DurableEvent[],
@@ -133,7 +121,7 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
 });
 
 test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {
-  const { loadedMessageRows } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const { loadedMessageRows } = await load("/src/Messages.tsx");
   const ids = Array.from({ length: 80 }, (_, i) => "u" + i);
   const messages = new Map(ids.map((slot) => [slot, { text: "问题 " + slot }]));
   messages.set("reply", { text: "远处回答" });
@@ -410,7 +398,7 @@ test("reloading with nested modals skips stale layers and lands on the page belo
 });
 
 test("appearance preview does not persist; discard restores both saved choices", async (t) => {
-  const prefs = await vite.ssrLoadModule("/src/prefs.ts");
+  const prefs = await load("/src/prefs.ts");
   const dataset: Record<string, string> = {};
   const writes = new Map<string, string>();
   const saved = { theme: prefs.themePref(), accent: prefs.accentPref() };
@@ -446,7 +434,7 @@ test("appearance preview does not persist; discard restores both saved choices",
 
 // ---- 5. 离线可读 / Offline browsing
 test("offline sidebar stays usable: list and search render enabled, mutations are disabled", async () => {
-  const { SidebarFrame } = await vite.ssrLoadModule("/src/App.tsx");
+  const { SidebarFrame } = await load("/src/App.tsx");
   const frame = (signedIn: boolean) =>
     renderToString(() =>
       SidebarFrame({ authSession: () => (signedIn ? {} : null), ready: () => false, children: "会话" }),
@@ -493,7 +481,7 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
 });
 
 test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {
-  const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const { MessageList } = await load("/src/Messages.tsx");
   const render = (offline: boolean) =>
     renderToString(() =>
       MessageList({
@@ -593,7 +581,7 @@ test("secondary text reaches 4.5:1 on every surface in both themes; composer tex
 
 // ---- 没有会话也能先选附件 / Attachments before the first session exists
 test("attachments picked before a session exist are staged locally and uploaded once the first send creates one", async () => {
-  const { createAttachmentDrafts } = await vite.ssrLoadModule("/src/AttachmentPicker.tsx");
+  const { createAttachmentDrafts } = await load("/src/AttachmentPicker.tsx");
   const opened: string[] = [];
   class FakeXhr {
     status = 200;

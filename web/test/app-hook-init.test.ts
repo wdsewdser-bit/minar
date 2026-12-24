@@ -1,56 +1,27 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { FirstSession } from "../src/firstSessionCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient } from "../src/rpcCore.ts";
 import type { SessionView } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { reactiveServer, ssrServer } from "./viteServer.ts";
 
-// 1) SSR Vite server: compiles and renders the real <App /> component.
-const ssrVite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
+const { load: loadHtml } = await ssrServer();
+const { App } = await loadHtml("/src/App.tsx");
 
-// 2) Client-reactive Vite server: loads solid-js browser reactive runtime so
-//    createMemo, createEffect, and signal updates execute identically to the browser.
-const reactiveVite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: false })],
-  resolve: { conditions: ["browser"] },
-  ssr: {
-    resolve: { conditions: ["browser"], externalConditions: ["browser"] },
-    noExternal: ["solid-js"],
-  },
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-
-after(async () => {
-  await ssrVite.close();
-  await reactiveVite.close();
-});
-
-const { App } = await ssrVite.ssrLoadModule("/src/App.tsx");
-
-const solidReactive = await reactiveVite.ssrLoadModule("solid-js");
-const { createAppStore, createLogMemo, isMethodUnsupported, partitionSessions } =
-  await reactiveVite.ssrLoadModule("/src/state.tsx");
-const { createSafeRpc } = await reactiveVite.ssrLoadModule("/src/appRpc.ts");
-const { useAuth } = await reactiveVite.ssrLoadModule("/src/hooks/useAuth.ts");
-const { useRpcBootstrap } = await reactiveVite.ssrLoadModule("/src/hooks/useRpcBootstrap.ts");
-const { useSessionCrud } = await reactiveVite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
-const { useUsagePolling } = await reactiveVite.ssrLoadModule("/src/hooks/useUsagePolling.ts");
-const { useComposerSubmit } = await reactiveVite.ssrLoadModule("/src/hooks/useComposerSubmit.ts");
-const { useSubagentSync } = await reactiveVite.ssrLoadModule("/src/hooks/useSubagentSync.ts");
+const { load } = await reactiveServer();
+const solidReactive = await load("solid-js");
+const { createAppStore, createLogMemo, isMethodUnsupported, partitionSessions } = await load("/src/state.tsx");
+const { createSafeRpc } = await load("/src/appRpc.ts");
+const { useAuth } = await load("/src/hooks/useAuth.ts");
+const { useRpcBootstrap } = await load("/src/hooks/useRpcBootstrap.ts");
+const { useSessionCrud } = await load("/src/hooks/useSessionCrud.ts");
+const { useUsagePolling } = await load("/src/hooks/useUsagePolling.ts");
+const { useComposerSubmit } = await load("/src/hooks/useComposerSubmit.ts");
+const { useSubagentSync } = await load("/src/hooks/useSubagentSync.ts");
 
 function withStubDocument<T>(fn: () => T): T {
   const hadDoc = "document" in globalThis;

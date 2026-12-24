@@ -1,9 +1,11 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { errorText } from "./lib/errors.ts";
+import { formatCountdown, formatTime } from "./lib/format/time.ts";
 import {
   absolutePairUrl,
   type DeviceRow,
   describeScopes,
-  formatCountdown,
   formatPairCode,
   groupLocalBrowsers,
   isRevoked,
@@ -13,7 +15,6 @@ import {
   ROOT_DEVICE_ID,
 } from "./pairingCore.ts";
 import { qrSvg } from "./qr.ts";
-import { errorText } from "./settingsSave.ts";
 import { visibleClock } from "./visibility.ts";
 
 export interface DevicesProps {
@@ -24,18 +25,12 @@ export interface DevicesProps {
   onNotice: (message: string) => void;
 }
 
-function formatTime(ms: number | null | undefined): string {
-  if (!ms) return "—";
-  return new Date(ms).toLocaleString();
-}
-
 /** 电脑端配对与设备管理页：一次性短码 + 二维码 + 撤销 / Desktop pairing and device management. */
 export function Devices(props: DevicesProps) {
   const [pair, setPair] = createSignal<PairInfo | null>(null);
   const [devices, setDevices] = createSignal<DeviceRow[]>([]);
   const [busy, setBusy] = createSignal<string | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
-  const [confirmId, setConfirmId] = createSignal<string | null>(null);
   const [result, setResult] = createSignal("");
 
   const groupedDevices = createMemo(() => groupLocalBrowsers(devices()));
@@ -91,14 +86,13 @@ export function Devices(props: DevicesProps) {
     }
   }
 
-  async function handleRevoke(id: string) {
-    // 撤销不可恢复，先点一次进入确认态 / Revoking is irreversible: first click arms a confirmation.
-    if (confirmId() !== id) {
-      setConfirmId(id);
-      setTimeout(() => setConfirmId((v) => (v === id ? null : v)), 5000);
-      return;
-    }
-    setConfirmId(null);
+  async function handleRevoke({ id, label }: DeviceRow) {
+    const yes = await confirmDialog({
+      title: `撤销设备「${label}」？`,
+      text: "撤销后它要重新配对才能使用。",
+      confirm: "撤销",
+    });
+    if (!yes) return;
     setBusy(id);
     setResult("");
     try {
@@ -131,11 +125,11 @@ export function Devices(props: DevicesProps) {
       <Show when={device.id !== ROOT_DEVICE_ID} fallback={<span class="tag">根设备，不可撤销</span>}>
         <button
           type="button"
-          class={confirmId() === device.id ? "btn-danger btn-sm" : "btn-danger-ghost btn-sm"}
+          class="btn-danger-ghost btn-sm"
           disabled={!props.connected || isRevoked(device) || busy() === device.id}
-          onClick={() => void handleRevoke(device.id)}
+          onClick={() => void handleRevoke(device)}
         >
-          {busy() === device.id ? "撤销中…" : confirmId() === device.id ? "确认撤销" : "撤销"}
+          {busy() === device.id ? "撤销中…" : "撤销"}
         </button>
       </Show>
     </div>

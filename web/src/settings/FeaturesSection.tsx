@@ -2,7 +2,7 @@ import { createMemo, For, Show } from "solid-js";
 import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
 import { LoadError } from "../components/LoadError.tsx";
 import { NumberField } from "../components/NumberField.tsx";
-import { parseOutputLimitInput } from "../outputLimitCore.ts";
+import { parseContextWindowInput, parseOutputLimitInput } from "../lib/format/tokens.ts";
 import {
   detectPreset,
   FEATURE_CATEGORIES,
@@ -11,7 +11,6 @@ import {
   type FeatureFlagMeta,
   validateHandoffThresholds,
 } from "../settingsCore.ts";
-import { parseContextWindowInput } from "../turnCore.ts";
 import type { FeaturePreset, HarnessFeatures } from "../types.ts";
 import { Select, Toggle } from "../ui.tsx";
 

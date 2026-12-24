@@ -313,17 +313,6 @@ export function activityGroup(atMs: number | undefined, nowMs: number): string {
   return "更早";
 }
 
-/** 相对时间，列表里用短格式 / Short relative time for list rows. */
-export function relativeTime(atMs: number | undefined, nowMs: number): string {
-  if (!atMs) return "";
-  const sec = Math.max(0, Math.round((nowMs - atMs) / 1000));
-  if (sec < 60) return "刚刚";
-  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
-  if (sec < 86_400) return `${Math.floor(sec / 3600)} 小时前`;
-  const d = new Date(atMs);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
-}
-
 /** 额度常驻指示取最紧张的池，不把不同池相加 / The resident meter shows the most constrained pool, never a sum. */
 export function worstQuotaPercent(
   buckets: Array<{ windows: Array<{ used_percent?: number }> } | undefined>,

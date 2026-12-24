@@ -50,6 +50,31 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
       assert.equal(await evaluate("!document.querySelector('.back-link')"), true, "the settings page is left");
     });
 
+    await t.test("unsaved settings are dropped only after a yes", async () => {
+      await tab.resize(1440, 900);
+      await start(`
+        backend.replies["features.set"] = (params) => params;
+        backend.addSession("one", "Kept session")`);
+      const settings = "document.querySelector('.back-link')";
+      const toggle = "document.querySelector('.settings-v2-stack [role=switch]')";
+      const answer = (index: number) => `document.querySelectorAll('[role=dialog] .dialog-actions button')[${index}]`;
+      await evaluate("document.querySelector('.global-actions .foot-btn').click()");
+      await seen("document.querySelector('[data-section=advanced]')", "the settings page");
+      await evaluate("document.querySelector('[data-section=advanced]').click()");
+      await seen(toggle, "a setting");
+      const before = await evaluate(`${toggle}.checked`);
+      await evaluate(`${toggle}.click(); ${settings}.click()`);
+      await seen(answer(0), "the question");
+      await evaluate(`${answer(0)}.click()`);
+      await seen("!document.querySelector('[role=dialog]')", "the question is gone");
+      assert.equal(await evaluate(`!!${settings}`), true, "a no stays on the page");
+      assert.notEqual(await evaluate(`${toggle}.checked`), before, "with the draft");
+      await evaluate(`${settings}.click()`);
+      await seen(answer(1), "the question again");
+      await evaluate(`${answer(1)}.click()`);
+      await seen("document.querySelector('.session-row')", "the chat after a yes");
+    });
+
     await t.test("the first message opens one session and is sent once", async () => {
       await tab.resize(1440, 900);
       await start(
@@ -303,7 +328,7 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
           const texts = await evaluate(visible);
           return texts.length === 2 && texts;
         }, "both warnings");
-        assert.match(both[0], /5 小时额度已用 90%，\d\d:\d\d 重置/);
+        assert.match(both[0], /5 小时额度已用 90%，(\d+月\d+日 )?\d\d:\d\d 重置/);
         assert.match(both[1], /7 天额度已用 90%/);
         await seen(`${visible}.length === 1`, "the end of the window that was reset");
         assert.match((await evaluate(visible))[0], /5 小时/);

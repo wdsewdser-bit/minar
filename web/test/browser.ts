@@ -211,7 +211,8 @@ export async function inBrowser(
     };
     let visit = 0;
     const load = async () => {
-      await command("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "all" });
+      // A new profile is empty, and its first access to the storage can take a minute while seven browsers start.
+      if (visit) await command("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "all" });
       const navigation = await command("Page.navigate", { url: `${url}?visit=${++visit}` });
       assert.equal(navigation.errorText, undefined);
       // The first page load compiles the fixture and all its imports, which takes long when other test files run too.

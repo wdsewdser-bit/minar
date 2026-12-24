@@ -11,7 +11,7 @@ import { FEATURE_FLAGS_META } from "../src/settingsCore.ts";
 import { orderMessagesByRun } from "../src/turnCore.ts";
 import type { DurableEvent, TimelineMessage } from "../src/types.ts";
 import { fallbackAutomationsFromMakefun, fallbackJobsFromEvents, supportsRpcMethod } from "../src/workbenchRpc.ts";
-import { createServer } from "./viteServer.ts";
+import { reactiveServer } from "./viteServer.ts";
 
 class StubSocket implements WsLike {
   static instances: StubSocket[] = [];
@@ -232,68 +232,53 @@ test("stream.delta forward rev gap triggers timeline resync (event.subscribe) on
 });
 
 test("live output does not recompute the session list of the sidebar", async () => {
-  const vite = await createServer({
-    configFile: false,
-    root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-    appType: "custom",
-    resolve: { conditions: ["browser", "development"] },
-    ssr: {
-      noExternal: true,
-      resolve: { conditions: ["browser", "development"], externalConditions: ["browser", "development"] },
-    },
-    optimizeDeps: { noDiscovery: true },
-    server: { middlewareMode: true, ws: false, watch: null },
-  });
-  try {
-    const solid = (await vite.ssrLoadModule("solid-js")) as typeof import("solid-js");
-    const stateMod = (await vite.ssrLoadModule("/src/state.tsx")) as typeof import("../src/state.tsx");
-    solid.createRoot((dispose) => {
-      try {
-        const { state, dispatch } = stateMod.createAppStore();
-        // Populate 120 sessions to simulate real sidebar workload.
-        const items = Array.from({ length: 120 }, (_, i) => ({
-          session_id: `s-${i}`,
-          title: `Session ${i}`,
-          last_activity_at_ms: 1_700_000_000_000 + i * 1000,
-          archived: false,
-        }));
-        dispatch({ type: "session.directory_synced", items });
-        dispatch({ type: "session.select", sessionId: "s-0" });
+  const { load } = await reactiveServer();
+  const solid = (await load("solid-js")) as typeof import("solid-js");
+  const stateMod = (await load("/src/state.tsx")) as typeof import("../src/state.tsx");
+  solid.createRoot((dispose) => {
+    try {
+      const { state, dispatch } = stateMod.createAppStore();
+      // Populate 120 sessions to simulate real sidebar workload.
+      const items = Array.from({ length: 120 }, (_, i) => ({
+        session_id: `s-${i}`,
+        title: `Session ${i}`,
+        last_activity_at_ms: 1_700_000_000_000 + i * 1000,
+        archived: false,
+      }));
+      dispatch({ type: "session.directory_synced", items });
+      dispatch({ type: "session.select", sessionId: "s-0" });
 
-        let sidebarComputes = 0;
-        const sidebarParts = solid.createMemo(() => {
-          sidebarComputes++;
-          return stateMod.partitionSessions(state().sessions);
+      let sidebarComputes = 0;
+      const sidebarParts = solid.createMemo(() => {
+        sidebarComputes++;
+        return stateMod.partitionSessions(state().sessions);
+      });
+      assert.equal(sidebarParts().active.length, 120);
+      const before = sidebarComputes;
+
+      let liveComputes = 0;
+      const activeLiveText = solid.createMemo(() => {
+        liveComputes++;
+        return state().sessions["s-0"]?.liveBlocks["m-live"]?.text ?? "";
+      });
+      assert.equal(activeLiveText(), "");
+
+      let text = "";
+      for (let i = 1; i <= 50; i++) {
+        text += `tok${i} `;
+        dispatch({
+          type: "stream.snapshot",
+          block: { session_id: "s-0", message_id: "m-live", rev: String(i), text },
         });
-        assert.equal(sidebarParts().active.length, 120);
-        const before = sidebarComputes;
-
-        let liveComputes = 0;
-        const activeLiveText = solid.createMemo(() => {
-          liveComputes++;
-          return state().sessions["s-0"]?.liveBlocks["m-live"]?.text ?? "";
-        });
-        assert.equal(activeLiveText(), "");
-
-        let text = "";
-        for (let i = 1; i <= 50; i++) {
-          text += `tok${i} `;
-          dispatch({
-            type: "stream.snapshot",
-            block: { session_id: "s-0", message_id: "m-live", rev: String(i), text },
-          });
-        }
-        assert.equal(activeLiveText().includes("tok50"), true);
-        assert.equal(sidebarParts().active.length, 120);
-        assert.equal(sidebarComputes, before, "live output must NOT recompute sidebar session partitions");
-        assert.ok(liveComputes >= 2, "active streaming block memo must react to deltas");
-      } finally {
-        dispose();
       }
-    });
-  } finally {
-    await vite.close();
-  }
+      assert.equal(activeLiveText().includes("tok50"), true);
+      assert.equal(sidebarParts().active.length, 120);
+      assert.equal(sidebarComputes, before, "live output must NOT recompute sidebar session partitions");
+      assert.ok(liveComputes >= 2, "active streaming block memo must react to deltas");
+    } finally {
+      dispose();
+    }
+  });
 });
 
 test("orderMessagesByRun scales linearly and moves late-finalized messages before the next turn input", () => {

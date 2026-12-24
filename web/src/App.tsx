@@ -22,6 +22,7 @@ import {
   QuotaExpiry,
   SessionControls,
 } from "./Composer.tsx";
+import { ConfirmHost, confirmDialog } from "./components/ConfirmDialog.tsx";
 import { ComposerDrafts } from "./composerDraftCore.ts";
 import { type DecisionSettings, makeDecisionWarmer } from "./decisionCore.ts";
 import { FirstSession } from "./firstSessionCore.ts";
@@ -39,6 +40,9 @@ import { canWithdrawInput, type InputWithdrawal, withdrawInput } from "./inputCa
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
+import { errorText, explainError } from "./lib/errors.ts";
+import { formatElapsed } from "./lib/format/time.ts";
+import { zhOnly, zhReason } from "./lib/text.ts";
 import { MessageList, revealMessage } from "./Messages.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
 import { hasActiveModal } from "./modalStack.ts";
@@ -54,10 +58,8 @@ import {
   setSidebarCollapsed,
   setThemePref,
   sidebarCollapsed,
-  zhOnly,
-  zhReason,
 } from "./prefs.ts";
-import { displayTarget, explainError, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
+import { displayTarget, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
 import { QuotaBanners } from "./QuotaBanner.tsx";
 import { quotaWarnings } from "./quotaWarning.ts";
 import { RunReceiptDialog } from "./RunReceipt.tsx";
@@ -69,13 +71,7 @@ import {
   type SessionDirectory,
 } from "./rpc.tsx";
 import { receiptAvailable } from "./runReceiptCore.ts";
-import {
-  formatElapsed,
-  idleBackgroundNote,
-  liveThinkingProgress,
-  runActivity,
-  waitingSinceMs,
-} from "./runStatusCore.ts";
+import { idleBackgroundNote, liveThinkingProgress, runActivity, waitingSinceMs } from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
@@ -165,11 +161,19 @@ export function App() {
     setView("settings");
     setSheet(null);
   };
-  const leaveSettings = () => {
-    if (settingsDirty() && !window.confirm("设置里有未保存的改动，离开会丢弃这些草稿。确定离开？")) return false;
-    setSettingsDirty(false);
-    setView("chat");
-    return true;
+  /** Back to the chat. When that would lose drafts the user is asked first; `then` runs only after a yes. */
+  const leaveSettings = (then?: () => void) => {
+    const leave = () => {
+      setSettingsDirty(false);
+      setView("chat");
+      then?.();
+    };
+    if (!settingsDirty()) return leave();
+    void confirmDialog({
+      title: "放弃未保存的设置？",
+      text: "设置里有未保存的改动，离开会丢弃这些草稿。",
+      confirm: "放弃并离开",
+    }).then((yes) => yes && leave());
   };
 
   const [buildMismatch, setBuildMismatch] = createSignal("");
@@ -217,7 +221,7 @@ export function App() {
     subagents.closeChildSession();
   };
   const showInspectorTab = (tab: WorkbenchTab) => {
-    if (leaveSettings()) openInspectorTab(tab);
+    leaveSettings(() => openInspectorTab(tab));
   };
   const inspectorShows = (tab: WorkbenchTab) => view() === "chat" && inspectorOpenPref() && inspectorTabPref() === tab;
   const ledgerOpen = () => inspectorShows("ledger");
@@ -407,7 +411,6 @@ export function App() {
       bootstrapped = false;
     },
     openSettings,
-    settingsDirty,
     setSettingsDirty,
     setActionFeedback,
   });
@@ -538,7 +541,7 @@ export function App() {
         ...bootstrap.catalogTargets,
         applyDirectory,
         activeSession: () => state().activeSessionId,
-        onError: (err) => dispatch({ type: "notice.push", message: err instanceof Error ? err.message : String(err) }),
+        onError: (err) => dispatch({ type: "notice.push", message: errorText(err) }),
       });
       const features = firstBootstrap ? safeRpc(() => bootstrap.loadMachineFeatures(connection)) : undefined;
       await boot;
@@ -552,7 +555,7 @@ export function App() {
       await safeRpc(() => usage.fetchUsageOnce(connection));
     } catch (err) {
       if (client.isConnected) bootstrap.setTimelineFailed(true);
-      dispatch({ type: "notice.push", message: `连接失败：${err instanceof Error ? err.message : String(err)}` });
+      dispatch({ type: "notice.push", message: `连接失败：${errorText(err)}` });
     }
   }
 
@@ -952,10 +955,12 @@ export function App() {
       dispatch({ type: "session.directory_synced", items: [{ session_id: sessionId, title }] });
     }
     const session = state().sessions[sessionId];
-    if (!session || (view() === "settings" && !leaveSettings())) return;
-    selectSession(session);
-    subagents.closeChildSession();
-    setApprovalInboxOpen(false);
+    if (!session) return;
+    leaveSettings(() => {
+      selectSession(session);
+      subagents.closeChildSession();
+      setApprovalInboxOpen(false);
+    });
   }
   const openInboxSession = (item: InboxSession) => {
     if (ready() && approvalInboxSupported()) openSession(item.session_id, item.title);
@@ -1278,10 +1283,7 @@ export function App() {
         label: "新建会话",
         hint: shortcut("Ctrl+Shift+O"),
         keywords: "new create session",
-        onSelect: () => {
-          if (view() === "settings" && !leaveSettings()) return;
-          sessionCrud.openCreateModal();
-        },
+        onSelect: () => leaveSettings(sessionCrud.openCreateModal),
       },
       {
         id: "fork-session",
@@ -1289,9 +1291,7 @@ export function App() {
         label: "从当前节点 Fork 新分支",
         hint: "保留 KV-Cache",
         keywords: "fork branch session",
-        onSelect: () => {
-          if (leaveSettings()) void sessionCrud.handleForkSession(undefined, "当前节点");
-        },
+        onSelect: () => leaveSettings(() => void sessionCrud.handleForkSession(undefined, "当前节点")),
       },
       {
         id: "toggle-sidebar",
@@ -1315,7 +1315,7 @@ export function App() {
         label: view() === "settings" ? "返回对话工作台" : "打开设置中心",
         hint: "模型/供应商/自动化/MCP",
         keywords: "settings config",
-        onSelect: () => (view() === "settings" ? void leaveSettings() : openSettings()),
+        onSelect: () => (view() === "settings" ? leaveSettings() : openSettings()),
       },
       {
         id: "tab-diff",
@@ -1407,10 +1407,7 @@ export function App() {
         label: s.title || "未命名会话",
         hint: s.workspacePath ?? s.workspaceId ?? "default",
         keywords: `${s.session_id} ${s.workspacePath ?? ""}`,
-        onSelect: () => {
-          if (view() === "settings" && !leaveSettings()) return;
-          selectSession(s);
-        },
+        onSelect: () => leaveSettings(() => selectSession(s)),
       });
     }
     return items;
@@ -1429,12 +1426,8 @@ export function App() {
       deleting={sessionCrud.deletingSession()}
       filter={sessionFilter()}
       onFilter={setSessionFilter}
-      onCreate={() => {
-        if (leaveSettings()) sessionCrud.openCreateModal();
-      }}
-      onSelect={(s) => {
-        if (leaveSettings()) selectSession(s);
-      }}
+      onCreate={() => leaveSettings(sessionCrud.openCreateModal)}
+      onSelect={(s) => leaveSettings(() => selectSession(s))}
       onArchive={(s, archive) => void sessionCrud.handleArchiveToggle(s, archive)}
       onRename={sessionCrud.requestRename}
       onDelete={sessionCrud.requestDeleteSession}
@@ -1447,7 +1440,7 @@ export function App() {
       onOpenHealth={() => showInspectorTab("context")}
       quota={<QuotaIndicator {...quotaProps()} />}
       settingsActive={view() === "settings"}
-      onSettings={() => (view() === "settings" ? void leaveSettings() : openSettings())}
+      onSettings={() => (view() === "settings" ? leaveSettings() : openSettings())}
     />
   );
 
@@ -1555,7 +1548,7 @@ export function App() {
           <div class="banner" role="alert">
             <Icon name="info" size={15} />
             <div class="banner-text">
-              {zhOnly(explainError(msg))}
+              {explainError(msg)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{msg}</pre>
@@ -1717,7 +1710,7 @@ export function App() {
               when={view() === "chat"}
               fallback={
                 <>
-                  <button type="button" class="nav-item back-link" onClick={leaveSettings}>
+                  <button type="button" class="nav-item back-link" onClick={() => leaveSettings()}>
                     <Icon name="back" />
                     <span>返回对话</span>
                   </button>
@@ -1809,7 +1802,7 @@ export function App() {
               <button
                 type="button"
                 class={`top-alert${pendingPermissions().length > 0 ? " attn" : ""}`}
-                onClick={() => void leaveSettings()}
+                onClick={() => leaveSettings()}
               >
                 <span class="s-dot" aria-hidden="true" />
                 <span class="truncate">
@@ -2159,7 +2152,9 @@ export function App() {
                           : undefined
                       }
                       logout={
-                        authSession() ? <LogoutButton ready={ready()} onLogout={logoutFromSettings} /> : undefined
+                        authSession() ? (
+                          <LogoutButton ready={ready()} unsaved={settingsDirty()} onLogout={logoutFromSettings} />
+                        ) : undefined
                       }
                     />
                   </fieldset>
@@ -2605,13 +2600,12 @@ export function App() {
               type="button"
               class="bottom-nav-item"
               aria-current={view() === "chat" && !sheet() && !inspectorOpenPref() ? "page" : undefined}
-              onClick={() => {
-                if (view() === "settings") {
-                  if (!leaveSettings()) return;
-                }
-                setSheet(null);
-                closeInspector();
-              }}
+              onClick={() =>
+                leaveSettings(() => {
+                  setSheet(null);
+                  closeInspector();
+                })
+              }
             >
               <Icon name="chat" size={19} />
               <span>对话</span>
@@ -2667,7 +2661,7 @@ export function App() {
               type="button"
               class="bottom-nav-item"
               aria-current={view() === "settings" ? "page" : undefined}
-              onClick={() => (view() === "settings" ? void leaveSettings() : openSettings())}
+              onClick={() => (view() === "settings" ? leaveSettings() : openSettings())}
             >
               <Icon name="gear" size={19} />
               <span>设置</span>
@@ -2832,6 +2826,7 @@ export function App() {
         />
 
         <RevertDialog />
+        <ConfirmHost />
       </div>
     </Show>
   );

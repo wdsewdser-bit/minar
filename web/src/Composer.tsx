@@ -2,6 +2,8 @@ import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
 import { pasteHandling } from "./attachmentsCore.ts";
 import { Choices } from "./components/Choices.tsx";
 import type { DecisionSettings } from "./decisionCore.ts";
+import { formatCountdown, formatTime } from "./lib/format/time.ts";
+import { formatTokens } from "./lib/format/tokens.ts";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
 import type { ProviderStatus } from "./providerCore.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow, windowLabel } from "./turnCore.ts";
@@ -17,7 +19,7 @@ import type {
   TurnUsageSummary,
 } from "./types.ts";
 import { Icon, Popover, Select } from "./ui.tsx";
-import { type ExpiringQuotaWindow, formatQuotaResetClock } from "./usageCore.ts";
+import type { ExpiringQuotaWindow } from "./usageCore.ts";
 
 export const POLICY_OPTIONS: Array<[string, string, string]> = [
   ["default", "每次询问", "每个需要权限的操作都弹出审批"],
@@ -76,8 +78,7 @@ export function ApprovalCards(props: {
   const busy = (perm: PendingPermission) => props.unsupported || !!props.submitting[perm.permission_id];
   const expiresIn = (perm: PendingPermission) => {
     if (!props.nowMs || !perm.expires_at_ms) return "";
-    const sec = Math.max(0, Math.round((perm.expires_at_ms - props.nowMs) / 1000));
-    return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")} 后过期`;
+    return `${formatCountdown(perm.expires_at_ms - props.nowMs)} 后过期`;
   };
   return (
     <Show when={props.items[0]}>
@@ -376,7 +377,7 @@ export function DeliveryToggle(props: { value: "queue" | "steer"; onChange: (v: 
 
 /** 额度快到期时状态行里的提示 / Status-line note shown when a quota window is about to reset. */
 export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: number }) {
-  const clock = () => formatQuotaResetClock(props.expiring.resetAtMs, props.nowMs);
+  const clock = () => formatTime(props.expiring.resetAtMs, props.nowMs);
   return (
     <span
       class="quota-expiry"
@@ -386,13 +387,6 @@ export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: numb
     </span>
   );
 }
-
-const kTokens = (n: number) =>
-  n >= 1_000_000
-    ? (n / 1_000_000).toFixed(1) + "M"
-    : n >= 1000
-      ? (n / 1000).toFixed(n >= 100_000 ? 0 : 1) + "k"
-      : String(n);
 
 /**
  * 上下文用量条：当前窗口用量、第几窗（换窗标记）和本次运行的用量。handoffPercent 是换窗触发点在条上的位置，
@@ -412,7 +406,7 @@ export function ContextMeter(props: {
     const r = props.run;
     if (!r) return "";
     return (
-      `本次 ↑${kTokens(r.input_tokens)} ↓${kTokens(r.output_tokens)}` +
+      `本次 ↑${formatTokens(r.input_tokens)} ↓${formatTokens(r.output_tokens)}` +
       (typeof props.costUsd === "number" ? ` · $${props.costUsd.toFixed(props.costUsd < 1 ? 3 : 2)}` : "")
     );
   };

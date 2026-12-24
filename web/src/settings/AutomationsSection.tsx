@@ -1,5 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
+import { confirmDialog } from "../components/ConfirmDialog.tsx";
 import { LoadError } from "../components/LoadError.tsx";
+import { formatTime } from "../lib/format/time.ts";
 import { ModelChoice } from "../ModelChoice.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../types.ts";
@@ -436,7 +438,7 @@ export function AutomationsSection(props: AutomationsSectionProps) {
                       )}
                     </Show>
                     <Show when={auto.enabled && auto.status?.next_run_at_ms}>
-                      {(next) => <span>下次 {new Date(next()).toLocaleString("zh-CN")}</span>}
+                      {(next) => <span>下次 {formatTime(next())}</span>}
                     </Show>
                   </div>
 
@@ -463,11 +465,13 @@ export function AutomationsSection(props: AutomationsSectionProps) {
                         type="button"
                         class="btn-ghost btn-sm danger-text"
                         disabled={props.busyAction === `auto:del:${auto.id}`}
-                        onClick={() => {
-                          if (window.confirm(`确定删除定时任务「${title()}」？已创建的会话不会被删除。`)) {
-                            void props.onDelete(auto.id);
-                          }
-                        }}
+                        onClick={() =>
+                          void confirmDialog({
+                            title: `删除定时任务「${title()}」？`,
+                            text: "已创建的会话不会被删除。",
+                            confirm: "删除",
+                          }).then((yes) => yes && void props.onDelete(auto.id))
+                        }
                       >
                         删除
                       </button>

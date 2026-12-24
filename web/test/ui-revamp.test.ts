@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { resolveTheme, zhOnly } from "../src/prefs.ts";
+import { zhOnly } from "../src/lib/text.ts";
+import { resolveTheme } from "../src/prefs.ts";
 import {
   applyPreset,
   detectPreset,

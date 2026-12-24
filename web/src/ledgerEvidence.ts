@@ -1,5 +1,5 @@
 import type { LedgerRecord } from "./ledgerView.ts";
-import { formatMessageTime } from "./messageTime.ts";
+import { formatTime } from "./lib/format/time.ts";
 
 export type EvidenceAddress = { session_id: string; note_id: string; seq: string };
 export type ReadEvidence = (address: EvidenceAddress) => Promise<unknown>;
@@ -46,7 +46,7 @@ function describe(raw: unknown, seq: string): EvidenceView {
       return invalid;
   }
   if (typeof value.at_ms !== "number" || !Number.isFinite(new Date(value.at_ms).getTime())) return invalid;
-  const meta = [formatMessageTime(value.at_ms)];
+  const meta = [formatTime(value.at_ms)];
   if (value.archived === true) meta.push("已折叠或回退");
   if (value.kind === "tool") {
     const state =

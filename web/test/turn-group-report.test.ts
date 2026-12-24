@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solidPlugin from "vite-plugin-solid";
 import { turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { isFoldOpen, setFoldOpen } from "../src/uiCore.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
   ({
@@ -20,21 +19,9 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
     data,
   }) as unknown as DurableEvent;
 
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
+const { load, openTools } = await ssrServer();
 
-test.after(async () => {
-  await vite.close();
-});
-
-const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
 
 function makeSession(events: DurableEvent[]): SessionView {
   return {
@@ -126,6 +113,7 @@ test("renders report outside group as progress text (not tool card), and old ses
     }),
     ev(7, "message.part", { message_id: "m1", kind: "text", text: "已修复。" }),
   ];
+  openTools(eventsWithReport);
   const html = renderToString(() => ReplayTimeline({ session: makeSession(eventsWithReport) }));
   assert.match(html, /class="fold act flow-group"/);
   assert.match(html, /2 步/);
@@ -153,8 +141,8 @@ test("failed tools mark group header and interactive tools stay visible outside 
     ev(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
     ev(2, "run.started", { input_ids: ["i1"] }),
     ev(3, "message.part", { message_id: "m1", kind: "text", text: "开始执行。" }),
-    ev(4, "tool.state", { call_id: "c1", name: "bash", state: "failed", rationale: "运行构建失败", error: "exit 1" }),
-    ev(5, "tool.state", { call_id: "c2", name: "edit", state: "pending", rationale: "等待用户确认修改" }),
+    ev(4, "tool.state", { call_id: "f1", name: "bash", state: "failed", rationale: "运行构建失败", error: "exit 1" }),
+    ev(5, "tool.state", { call_id: "f2", name: "edit", state: "pending", rationale: "等待用户确认修改" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: makeSession(events) }));
   assert.match(html, /class="fold act flow-group is-failed"/);

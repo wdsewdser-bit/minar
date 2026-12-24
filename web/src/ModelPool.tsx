@@ -8,21 +8,17 @@ import {
   thresholdSecs,
 } from "./cacheKeepaliveCore.ts";
 import { LoadError } from "./components/LoadError.tsx";
-import {
-  DEFAULT_OUTPUT_TOKENS,
-  formatOutputLimit,
-  outputSourceLabel,
-  parseOutputLimitInput,
-} from "./outputLimitCore.ts";
+import { errorText } from "./lib/errors.ts";
+import { formatTokens, parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
+import { DEFAULT_OUTPUT_TOKENS, outputSourceLabel } from "./outputLimitCore.ts";
 import { modelLabel } from "./providerCore.ts";
 import type { FieldDrafts } from "./settingsDraft.ts";
-import { fmtTokens, parseContextWindowInput } from "./turnCore.ts";
 import type { ModelListResponse, ModelPoolItem, ProviderWindowInfo } from "./types.ts";
 import { Icon, Popover, Toggle } from "./ui.tsx";
 
 /** 启用开关的错误码转成可操作的中文 / Actionable Chinese text for model.set_enabled errors. */
 export function modelToggleError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/MODEL_TIER_BOUND/.test(code) || /MODEL_TIER_BOUND/.test(raw))
     return "这个模型被档位绑定（主模型或备选），请先在下方改绑定再关闭";
@@ -35,11 +31,6 @@ export function modelToggleError(err: unknown): string {
  * 状态存服务端（CLI 与网页共用），改完重读 model.list / tier.list /
  * One dropdown listing every model with a switch; disabled models are hidden from chat and tier pickers.
  */
-function formatWindowValue(n: number | null | undefined): string {
-  if (n == null) return "";
-  return n >= 1000 && n % 1000 === 0 ? `${n / 1000}k` : String(n);
-}
-
 export function ModelPoolDropdown(props: {
   load: () => Promise<ModelPoolItem[] | ModelListResponse>;
   setEnabled: (providerId: string, modelId: string, enabled: boolean) => Promise<void>;
@@ -77,7 +68,7 @@ export function ModelPoolDropdown(props: {
       }
       setLoadError("");
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e));
+      setLoadError(errorText(e));
     }
   };
   createEffect(
@@ -346,8 +337,8 @@ export function ModelPoolDropdown(props: {
                   type="text"
                   aria-label="默认输出上限"
                   title="仅作用于没有已知输出上限数据的模型；单个模型可在下方单独设置（支持 k 后缀，留空恢复 128k）"
-                  placeholder={formatOutputLimit(DEFAULT_OUTPUT_TOKENS)}
-                  value={formatOutputLimit(globalOutputValue())}
+                  placeholder={tokenInput(DEFAULT_OUTPUT_TOKENS)}
+                  value={tokenInput(globalOutputValue())}
                   disabled={props.saving}
                   onBlur={(e) => saveGlobalOutput(e.currentTarget.value)}
                   onKeyDown={(e) => {
@@ -358,7 +349,7 @@ export function ModelPoolDropdown(props: {
                   }}
                 />
                 <span class="muted">
-                  当前 {fmtTokens(globalOutput())}；优先级：模型单独设置 &gt; 已知能力 &gt; 此默认值
+                  当前 {formatTokens(globalOutput())}；优先级：模型单独设置 &gt; 已知能力 &gt; 此默认值
                 </span>
               </div>
             </Show>
@@ -394,8 +385,8 @@ export function ModelPoolDropdown(props: {
                           type="text"
                           aria-label={`${provider} 通用上下文上限`}
                           title="供应商通用上下文上限（支持 k 后缀，留空继承全局）"
-                          placeholder={`继承 ${fmtTokens(globalWindow())}`}
-                          value={formatWindowValue(providerWindow(provider))}
+                          placeholder={`继承 ${formatTokens(globalWindow())}`}
+                          value={tokenInput(providerWindow(provider))}
                           disabled={props.saving}
                           onBlur={(e) => void saveProviderWindow(provider, e.currentTarget.value)}
                           onKeyDown={(e) => {
@@ -502,8 +493,8 @@ export function ModelPoolDropdown(props: {
                                 type="text"
                                 aria-label={`${m.model_id} 上下文上限`}
                                 title="模型单独上下文上限（支持 k 后缀，留空继承供应商/全局）"
-                                placeholder={`继承 ${fmtTokens(pEff)}`}
-                                value={formatWindowValue(modelWindow(m))}
+                                placeholder={`继承 ${formatTokens(pEff)}`}
+                                value={tokenInput(modelWindow(m))}
                                 disabled={props.saving}
                                 onBlur={(e) => void saveModelWindow(m, e.currentTarget.value)}
                                 onKeyDown={(e) => {
@@ -519,9 +510,9 @@ export function ModelPoolDropdown(props: {
                                 class="ctx-win-input"
                                 type="text"
                                 aria-label={`${m.model_id} 输出上限`}
-                                title={`模型单独输出上限（支持 k 后缀，留空使用${m.max_output_override == null ? "当前来源" : "已知能力/全局默认"}）。当前生效 ${fmtTokens(m.max_output_tokens)}，来源：${outputSourceLabel(m.max_output_source)}`}
-                                placeholder={`输出 ${fmtTokens(m.max_output_tokens)}`}
-                                value={formatOutputLimit(modelOutput(m))}
+                                title={`模型单独输出上限（支持 k 后缀，留空使用${m.max_output_override == null ? "当前来源" : "已知能力/全局默认"}）。当前生效 ${formatTokens(m.max_output_tokens)}，来源：${outputSourceLabel(m.max_output_source)}`}
+                                placeholder={`输出 ${formatTokens(m.max_output_tokens)}`}
+                                value={tokenInput(modelOutput(m))}
                                 disabled={props.saving}
                                 onBlur={(e) => saveModelOutput(m, e.currentTarget.value)}
                                 onKeyDown={(e) => {
@@ -532,7 +523,7 @@ export function ModelPoolDropdown(props: {
                                 }}
                               />
                               <span class="tag" data-testid="output-source">
-                                输出 {fmtTokens(m.max_output_tokens)} · {outputSourceLabel(m.max_output_source)}
+                                输出 {formatTokens(m.max_output_tokens)} · {outputSourceLabel(m.max_output_source)}
                               </span>
                             </Show>
                             <Show when={props.keepalive.canSave() && Boolean(keepalive())}>

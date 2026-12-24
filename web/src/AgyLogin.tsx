@@ -1,8 +1,10 @@
 import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { type AgyAccount, agyAuthorizationUrl } from "./agyCore.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { LoadError } from "./components/LoadError.tsx";
+import { errorText } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
-import { errorText } from "./settingsSave.ts";
 
 export type AgyAction = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
@@ -88,7 +90,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
           apply(await props.action("agy.import", { json: text }));
           ok += 1;
         } catch (e) {
-          errors.push(`${file.name}: ${e instanceof Error ? e.message : String(e)}`);
+          errors.push(`${file.name}: ${errorText(e)}`);
         }
       }
       if (ok > 0 && errors.length === 0) {
@@ -161,7 +163,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
         apply(await props.action("agy.set_auto_rotate", { enabled: arg }));
       }
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : String(e));
+      setNotice(errorText(e));
       poll.resume();
     } finally {
       setBusy(false);
@@ -227,7 +229,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
                 <Show when={account.cooldown_until}>
                   {(until) => (
                     <div class="row-d">
-                      冷却至 {new Date(until()).toLocaleString()}
+                      冷却至 {formatTime(until())}
                       {account.cooldown_estimated ? "（本地估计）" : ""}
                     </div>
                   )}
@@ -247,11 +249,12 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
                   type="button"
                   class="btn-ghost btn-sm"
                   disabled={busy()}
-                  onClick={() => {
-                    if (window.confirm(`删除 AGY 账号 ${account.email || account.slot}？`)) {
-                      void run("delete", account.key);
-                    }
-                  }}
+                  onClick={() =>
+                    void confirmDialog({
+                      title: `删除 AGY 账号 ${account.email || account.slot}？`,
+                      confirm: "删除",
+                    }).then((yes) => yes && void run("delete", account.key))
+                  }
                 >
                   删除
                 </button>
