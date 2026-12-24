@@ -33,11 +33,7 @@ export function createLedgerReader({
     try {
       const res = await safeRpc(async () => {
         const sessionId = s.session_id;
-        const result = await client.call<{
-          summary?: { subagent_count?: number };
-          tower_summary: unknown;
-          view_revision: string;
-        }>("session.get", { session_id: sessionId, include: "tower" });
+        const result = await client.call("session.get", { session_id: sessionId, include: "tower" });
         if (typeof result.summary?.subagent_count === "number") {
           setSubagentCountsBySession((prev) => ({ ...prev, [sessionId]: result.summary!.subagent_count! }));
         }

@@ -18,7 +18,6 @@ import { copyText } from "./clipboard.ts";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.ts";
 import { copyMessageText } from "./interactionCore.ts";
-import { explainError } from "./lib/errors.ts";
 import { formatDuration, formatElapsed, formatExactTime, formatTime } from "./lib/format/time.ts";
 import { zhOnly } from "./lib/text.ts";
 import { Markdown } from "./Markdown.tsx";
@@ -260,6 +259,9 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
   );
 }
 
+import { ErrorNote } from "./components/ErrorNote.tsx";
+import { Fold } from "./components/Fold.tsx";
+import { isFoldOpen } from "./lib/foldState.ts";
 import { showTimePref } from "./prefs.ts";
 import { modelMismatch } from "./providerCore.ts";
 import { squashInfo, squashLabel } from "./squashCore.ts";
@@ -283,7 +285,6 @@ import {
 } from "./turnCore.ts";
 import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSummary } from "./types.ts";
 import { Icon, type MenuItem, MoreMenu } from "./ui.tsx";
-import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 
 const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
 export const roleLabel = (role: string | undefined) => ROLE_LABELS[role ?? "assistant"] ?? role ?? "助手";
@@ -346,7 +347,6 @@ function backgroundJob(m: TimelineMessage): string | undefined {
 
 function NotificationBody(props: { msg: TimelineMessage; onLoadFull: MessageListProps["onLoadFull"] }) {
   const job = createMemo(() => backgroundJob(props.msg));
-  const [open, setOpen] = createSignal(false);
   return (
     <>
       <div class="msg-meta">
@@ -357,17 +357,14 @@ function NotificationBody(props: { msg: TimelineMessage; onLoadFull: MessageList
         {(summary) => (
           <>
             <div>{summary()}</div>
-            <details class="raw" onToggle={(e) => setOpen(e.currentTarget.open)}>
-              <summary>查看原始输出</summary>
-              <Show when={open()}>
-                <pre>{props.msg.text}</pre>
-                <Show when={props.msg.contentDeferred}>
-                  <button type="button" class="btn-link" onClick={() => void props.onLoadFull(props.msg)}>
-                    加载完整正文
-                  </button>
-                </Show>
+            <Fold class="raw" summary="查看原始输出">
+              <pre>{props.msg.text}</pre>
+              <Show when={props.msg.contentDeferred}>
+                <button type="button" class="btn-link" onClick={() => void props.onLoadFull(props.msg)}>
+                  加载完整正文
+                </button>
               </Show>
-            </details>
+            </Fold>
           </>
         )}
       </Show>
@@ -865,20 +862,7 @@ export function MessageList(props: MessageListProps) {
           )}
         </For>
       </Show>
-      <For each={tailNotices()}>
-        {(message) => (
-          <div class="inline-alert" role="alert">
-            <Icon name="alert" size={15} />
-            <div>
-              {explainError(message)}
-              <details class="raw">
-                <summary>原始信息</summary>
-                <pre>{message}</pre>
-              </details>
-            </div>
-          </div>
-        )}
-      </For>
+      <For each={tailNotices()}>{(message) => <ErrorNote message={message} />}</For>
       <Show when={props.waiting}>
         {(w) => (
           <div class="run-status">
@@ -1066,7 +1050,6 @@ function ToolGroup(props: {
 }) {
   const foldId = () => props.foldId;
   const open = createMemo(() => isFoldOpen(foldId()));
-  const [toggled, setToggled] = createSignal(false);
   // 展开后的步骤在固定高度的内部区域里滚动：停在底部时跟随新步骤，往上翻时保持位置
   // Open steps scroll inside a bounded viewport: follow new steps when pinned to the bottom, hold still otherwise.
   const bindBody = (el: HTMLDivElement) => {
@@ -1141,62 +1124,58 @@ function ToolGroup(props: {
   };
   return (
     <div class="fold-wrap flow-group-wrap">
-      <details
+      <Fold
         class={`fold act flow-group${isRunning() ? " is-running" : ""}${failedCount() > 0 ? " is-failed" : ""}`}
-        open={open()}
-        onToggle={(e) => {
-          setToggled(e.currentTarget.open);
-          setFoldOpen(foldId(), e.currentTarget.open);
-        }}
-      >
-        <summary>
-          <span
-            class={`act-dot is-${isRunning() ? "running" : failedCount() > 0 ? "failed" : "done"}`}
-            aria-hidden="true"
-          />
-          <span class="chev" aria-hidden="true" />
-          <span class="k">{`${stepCount()} 步`}</span>
-          <span class="s">{actionSummary()}</span>
-          <Show when={runningAgents() > 0}>
-            <span class="t group-agents">{`${runningAgents()} 个子代理运行中`}</span>
-          </Show>
-          <Show when={failedCount() > 0}>
-            <span class="t group-fail-badge">{`${failedCount()} 项失败`}</span>
-          </Show>
-          {/* 每步一个点：折叠时也能看到进度、失败和合计耗时 / One mark per step plus the total time, visible while collapsed. */}
-          <span class="tl-strip" aria-hidden="true">
-            <Show when={timeline().more > 0}>
-              <span class="tl-more">+{timeline().more}</span>
+        id={foldId()}
+        summary={
+          <>
+            <span
+              class={`act-dot is-${isRunning() ? "running" : failedCount() > 0 ? "failed" : "done"}`}
+              aria-hidden="true"
+            />
+            <span class="chev" aria-hidden="true" />
+            <span class="k">{`${stepCount()} 步`}</span>
+            <span class="s">{actionSummary()}</span>
+            <Show when={runningAgents() > 0}>
+              <span class="t group-agents">{`${runningAgents()} 个子代理运行中`}</span>
             </Show>
-            <For each={timeline().marks}>{(mark) => <i class={"tl-mark is-" + mark} />}</For>
-          </span>
-          <Show when={timeline().totalMs > 0}>
-            <span class="t tl-total">{formatDuration(Math.round(timeline().totalMs))}</span>
-          </Show>
-        </summary>
-        <Show when={toggled() || open()}>
-          <div class="flow-group-body" ref={bindBody}>
-            <For each={props.items}>
-              {(item, idx) => (
-                <Show
-                  when={item.kind === "tool"}
-                  fallback={
-                    <Thinking
-                      reasoning={(item as Extract<GroupChildSegment, { kind: "reasoning" }>).text}
-                      live={props.running && props.isLast && idx() === props.items.length - 1}
-                      foldId={props.reasoningFoldId(item as Extract<GroupChildSegment, { kind: "reasoning" }>)}
-                      scrollPositions={props.thinkingScroll}
-                      layoutOrder={props.layoutOrder}
-                    />
-                  }
-                >
-                  {step((item as Extract<GroupChildSegment, { kind: "tool" }>).callId)}
-                </Show>
-              )}
-            </For>
-          </div>
-        </Show>
-      </details>
+            <Show when={failedCount() > 0}>
+              <span class="t group-fail-badge">{`${failedCount()} 项失败`}</span>
+            </Show>
+            {/* 每步一个点：折叠时也能看到进度、失败和合计耗时 / One mark per step plus the total time, visible while collapsed. */}
+            <span class="tl-strip" aria-hidden="true">
+              <Show when={timeline().more > 0}>
+                <span class="tl-more">+{timeline().more}</span>
+              </Show>
+              <For each={timeline().marks}>{(mark) => <i class={"tl-mark is-" + mark} />}</For>
+            </span>
+            <Show when={timeline().totalMs > 0}>
+              <span class="t tl-total">{formatDuration(Math.round(timeline().totalMs))}</span>
+            </Show>
+          </>
+        }
+      >
+        <div class="flow-group-body" ref={bindBody}>
+          <For each={props.items}>
+            {(item, idx) => (
+              <Show
+                when={item.kind === "tool"}
+                fallback={
+                  <Thinking
+                    reasoning={(item as Extract<GroupChildSegment, { kind: "reasoning" }>).text}
+                    live={props.running && props.isLast && idx() === props.items.length - 1}
+                    foldId={props.reasoningFoldId(item as Extract<GroupChildSegment, { kind: "reasoning" }>)}
+                    scrollPositions={props.thinkingScroll}
+                    layoutOrder={props.layoutOrder}
+                  />
+                }
+              >
+                {step((item as Extract<GroupChildSegment, { kind: "tool" }>).callId)}
+              </Show>
+            )}
+          </For>
+        </div>
+      </Fold>
       <Show when={!open() && interactiveTools().length > 0}>
         <div class="flow-group-alerts">
           <For each={interactiveTools()}>
@@ -1362,20 +1341,7 @@ function TurnBody(props: {
   return (
     <>
       <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
-      <For each={props.leadingNotices ?? []}>
-        {(message) => (
-          <div class="inline-alert" role="alert">
-            <Icon name="alert" size={15} />
-            <div>
-              {explainError(message)}
-              <details class="raw">
-                <summary>原始信息</summary>
-                <pre>{message}</pre>
-              </details>
-            </div>
-          </div>
-        )}
-      </For>
+      <For each={props.leadingNotices ?? []}>{(message) => <ErrorNote message={message} />}</For>
       <Show
         when={parts()}
         fallback={
@@ -1482,20 +1448,7 @@ function TurnBody(props: {
           </div>
         )}
       </For>
-      <For each={props.notices ?? []}>
-        {(message) => (
-          <div class="inline-alert" role="alert">
-            <Icon name="alert" size={15} />
-            <div>
-              {explainError(message)}
-              <details class="raw">
-                <summary>原始信息</summary>
-                <pre>{message}</pre>
-              </details>
-            </div>
-          </div>
-        )}
-      </For>
+      <For each={props.notices ?? []}>{(message) => <ErrorNote message={message} />}</For>
       <For each={safetyNotes()}>
         {(note) => (
           <div class="inline-note" role="status">
@@ -1551,7 +1504,6 @@ function MessageItem(props: {
   onFeedback: (text: string) => void;
 }) {
   const m = () => props.msg;
-  const [toggled, setToggled] = createSignal(false);
   const isUser = () => m().role === "user";
   const [withdrawal, setWithdrawal] = createSignal<InputWithdrawal | "busy">();
   const withdraw = async () => {
@@ -1618,46 +1570,30 @@ function MessageItem(props: {
       data-message-id={m().message_id}
     >
       <Show when={failed()}>
-        <div class="inline-alert" role="alert">
-          <Icon name="alert" size={15} />
-          <div>
-            {m().status === "uncertain" ? "执行结果未确认，请先核对记录，勿重复发送。" : "本轮失败："}
-            {explainError(m().failureReason ?? "")}
-            <Show when={m().failureReason}>
-              <details class="raw">
-                <summary>原因</summary>
-                <pre>{m().failureReason}</pre>
-              </details>
-            </Show>
-            <Show
-              when={
-                props.onRestoreFailed &&
-                !props.running &&
-                m().status === "failed" &&
-                isUser() &&
-                !m().contentDeferred &&
-                !m().attachments?.length &&
-                m().text.trim()
-              }
-            >
-              <button type="button" class="btn-link" onClick={() => props.onRestoreFailed?.(m())}>
-                恢复到草稿后重试（不自动发送）
-              </button>
-            </Show>
-          </div>
-        </div>
+        <ErrorNote
+          lead={m().status === "uncertain" ? "执行结果未确认，请先核对记录，勿重复发送。" : "本轮失败："}
+          message={m().failureReason ?? ""}
+          label="原因"
+        >
+          <Show
+            when={
+              props.onRestoreFailed &&
+              !props.running &&
+              m().status === "failed" &&
+              isUser() &&
+              !m().contentDeferred &&
+              !m().attachments?.length &&
+              m().text.trim()
+            }
+          >
+            <button type="button" class="btn-link" onClick={() => props.onRestoreFailed?.(m())}>
+              恢复到草稿后重试（不自动发送）
+            </button>
+          </Show>
+        </ErrorNote>
       </Show>
       <Show when={m().status === "partial"}>
-        <div class="inline-alert" role="alert">
-          <Icon name="alert" size={15} />
-          <div>
-            已收到回复，但后续步骤失败：{explainError(m().failureReason ?? "")}
-            <details class="raw">
-              <summary>原因</summary>
-              <pre>{m().failureReason}</pre>
-            </details>
-          </div>
-        </div>
+        <ErrorNote lead="已收到回复，但后续步骤失败：" message={m().failureReason ?? ""} label="原因" />
       </Show>
       <Show when={m().failureReason !== "quota_paused" && (m().status === "interrupted" || m().status === "cancelled")}>
         <div class="inline-note">已中断</div>
@@ -1701,26 +1637,24 @@ function MessageItem(props: {
         </div>
       </Show>
       <Show when={m().role === "tool"}>
-        <details
+        <Fold
           class="fold act tool-result"
-          open={isFoldOpen(`msg:${m().message_id}`)}
-          onToggle={(e) => {
-            setToggled(e.currentTarget.open);
-            setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open);
-          }}
+          id={`msg:${m().message_id}`}
+          summary={
+            <>
+              <span class="act-dot is-done" aria-hidden="true" />
+              <span class="chev" aria-hidden="true" />
+              <span class="k">工具结果</span>{" "}
+              <span class="s">
+                {m()
+                  .text.split(/\r?\n/)
+                  .find((l) => l.trim()) ?? ""}
+              </span>
+            </>
+          }
         >
-          <summary>
-            <span class="act-dot is-done" aria-hidden="true" />
-            <span class="chev" aria-hidden="true" />
-            <span class="k">工具结果</span>{" "}
-            <span class="s">
-              {m()
-                .text.split(/\r?\n/)
-                .find((l) => l.trim()) ?? ""}
-            </span>
-          </summary>
-          <pre class="fold-body">{toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
-        </details>
+          <pre class="fold-body">{m().text}</pre>
+        </Fold>
       </Show>
       <Show
         when={!isUser() && m().role !== "tool"}
@@ -1794,21 +1728,19 @@ function MessageItem(props: {
             }
           >
             {(info) => (
-              <details
+              <Fold
                 class="fold act squash-summary"
-                open={isFoldOpen(`msg:${m().message_id}`)}
-                onToggle={(e) => {
-                  setToggled(e.currentTarget.open);
-                  setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open);
-                }}
+                id={`msg:${m().message_id}`}
+                summary={
+                  <>
+                    <span class="act-dot is-done" aria-hidden="true" />
+                    <span class="chev" aria-hidden="true" />
+                    <span class="k">{squashLabel(info())}</span>
+                  </>
+                }
               >
-                <summary>
-                  <span class="act-dot is-done" aria-hidden="true" />
-                  <span class="chev" aria-hidden="true" />
-                  <span class="k">{squashLabel(info())}</span>
-                </summary>
-                <pre class="fold-body">{toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
-              </details>
+                <pre class="fold-body">{m().text}</pre>
+              </Fold>
             )}
           </Show>
         </Show>

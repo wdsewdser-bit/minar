@@ -11,7 +11,7 @@ import {
 } from "solid-js";
 import type { AccountAction, AccountCardProps } from "./AccountPool.tsx";
 import { createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
-import { type ClaudeChannel, createChannelDraft } from "./ClaudeChannelSettings.tsx";
+import { createChannelDraft } from "./ClaudeChannelSettings.tsx";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { SettingsCard, SettingsRow } from "./components/SettingsCard.tsx";
@@ -36,7 +36,7 @@ import {
   themePref,
 } from "./prefs.ts";
 import type { ProviderStatus } from "./providerCore.ts";
-import { createQuotaDraft, type QuotaAutomationConfig, QuotaAutomationSettings } from "./QuotaAutomationSettings.tsx";
+import { createQuotaDraft, QuotaAutomationSettings } from "./QuotaAutomationSettings.tsx";
 import { AppearanceSection, type AppearanceState } from "./settings/AppearanceSection.tsx";
 import { DevicesSection } from "./settings/DevicesSection.tsx";
 import { FeaturesSection, type SessionExperimentFlags } from "./settings/FeaturesSection.tsx";
@@ -72,11 +72,13 @@ import {
 import { isMethodUnsupported } from "./state.tsx";
 import type { SystemHealthInfo } from "./systemHealth.ts";
 import type {
+  ClaudeChannel,
   FeaturePreset,
   HarnessFeatures,
   ModelListResponse,
   ModelPoolItem,
   ProviderDeleteResult,
+  QuotaAutomationConfig,
   Tier,
   TierBindingInfo,
   TierBindingTarget,

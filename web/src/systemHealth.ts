@@ -1,5 +1,4 @@
 import { formatBytes } from "./lib/format/bytes.ts";
-import type { HarnessRpcClient } from "./rpcCore.ts";
 
 export interface SystemHealthVolumeRaw {
   label: string;
@@ -173,8 +172,4 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
     dockSummary,
     dockSeverity,
   };
-}
-
-export function fetchSystemHealthRpc(client: Pick<HarnessRpcClient, "call">): Promise<SystemHealthResponse> {
-  return client.call<SystemHealthResponse>("system.health", {});
 }

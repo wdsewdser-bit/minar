@@ -2,13 +2,8 @@ import { onMount, Show } from "solid-js";
 import { DraftPending } from "./components/LoadError.tsx";
 import { SettingsRow } from "./components/SettingsCard.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
+import type { QuotaAutomationConfig } from "./types.ts";
 import { Toggle } from "./ui.tsx";
-
-export interface QuotaAutomationConfig {
-  enabled: boolean;
-  threshold_percent: number;
-  credits_fallback: boolean;
-}
 
 export function createQuotaDraft(
   load: () => (() => Promise<QuotaAutomationConfig>) | undefined,

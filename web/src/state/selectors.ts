@@ -1,4 +1,5 @@
 import { compareSeq } from "../lib/seq.ts";
+import type { NewSession } from "../rpc/methods.ts";
 import { PRESET_FEATURES } from "../settingsCore.ts";
 import type {
   AppState,
@@ -315,7 +316,7 @@ export function buildCreateSessionParams(opts: {
   defaultTitle: string;
   baselineTier: Tier;
   ultra?: boolean;
-}): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
+}): { ok: true; params: NewSession } | { ok: false; error: string } {
   const title = opts.title.trim() || opts.defaultTitle;
   const route = opts.ultra ? { ultra: true } : { baseline_tier: opts.baselineTier };
   if (opts.mode === "custom") {

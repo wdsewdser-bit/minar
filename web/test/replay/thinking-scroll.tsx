@@ -99,18 +99,22 @@ Object.assign(window, {
       rev,
     });
     const snapshot = (liveBlock: LiveBlock) => store.dispatch({ type: "stream.snapshot", block: liveBlock });
+    const fold = (tag: string) => {
+      const found = [...document.querySelectorAll<HTMLDetailsElement>(".thinking-fold")].find((d) =>
+        d.querySelector("summary .s")?.textContent?.includes(tag),
+      );
+      if (!found) throw new Error("Missing fold: " + tag);
+      return found;
+    };
     const find = (tag: string) => {
-      // 折叠体按需渲染，按摘要行定位 / Bodies render on open, so locate folds by their summary.
-      const pre = [...document.querySelectorAll<HTMLElement>(".thinking-fold")]
-        .find((d) => d.querySelector("summary .s")?.textContent?.includes(tag))
-        ?.querySelector<HTMLPreElement>(":scope > pre");
-      if (!pre) throw new Error("Missing fold: " + tag);
+      const pre = fold(tag).querySelector<HTMLPreElement>(":scope > pre");
+      if (!pre) throw new Error("Closed fold: " + tag);
       return pre;
     };
     const scroll = async (tag: string, top: number) => {
-      const pre = find(tag);
-      if (!(pre.parentElement as HTMLDetailsElement).open) pre.parentElement!.querySelector("summary")!.click();
+      if (!fold(tag).open) fold(tag).querySelector("summary")!.click();
       await frame();
+      const pre = find(tag);
       pre.scrollTop = top;
       await frame();
       return pre;

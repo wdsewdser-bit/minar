@@ -44,7 +44,7 @@ export function useSubagentSync(opts: {
   async function refreshSubagents(sessionId: string, includeBoard = false) {
     if (!subagentRefreshGate.tryEnter(sessionId, includeBoard)) return;
     try {
-      const res = await opts.client.call<{ items: SubagentItem[]; team_board?: TeamBoard }>("session.subagents", {
+      const res = await opts.client.call("session.subagents", {
         session_id: sessionId,
         limit: 200,
         ...(includeBoard ? { include_team_board: true } : {}),

@@ -11,11 +11,11 @@ import {
 import { explainError } from "../lib/errors.ts";
 import { omitKey } from "../record.ts";
 import type { Can } from "../rpc/can.ts";
+import type { NewSession } from "../rpc/methods.ts";
 import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../rpc.tsx";
 import { buildCreateSessionParams, type StateAction } from "../state.tsx";
 import type { AppState, PermissionDecision, PermissionRule, SessionView, Tier, TierBindingTarget } from "../types.ts";
 import { randomUuid } from "../uuid.ts";
-import { forkSessionRpc } from "../workbenchRpc.ts";
 
 export function useSessionCrud(opts: {
   client: HarnessRpcClient;
@@ -138,7 +138,7 @@ export function useSessionCrud(opts: {
   };
 
   // 回执丢失时留着原请求，再点一次用同一个命令号确认，不会多建一个 / A lost receipt keeps its request: the next click confirms the same session.
-  let pendingCreate: { form: string; params: Record<string, unknown>; commandId: string } | undefined;
+  let pendingCreate: { form: string; params: NewSession; commandId: string } | undefined;
 
   const openCreateModal = () => {
     pendingCreate = undefined;
@@ -184,7 +184,7 @@ export function useSessionCrud(opts: {
     setCreating(true);
     setCreateError("");
     try {
-      const created = await opts.client.mutate<{ session_id?: string }>("session.create", attempt.params, {
+      const created = await opts.client.mutate("session.create", attempt.params, {
         commandId: attempt.commandId,
       });
       const sid = created?.session_id;
@@ -220,7 +220,7 @@ export function useSessionCrud(opts: {
     setArchivingId(sess.session_id);
     try {
       const res = await opts.safeRpc(() =>
-        opts.client.mutate<{ seq?: string }>("session.update", {
+        opts.client.mutate("session.update", {
           session_id: sess.session_id,
           expected_seq: opts.sessionRevisions.next(sess.session_id, sess.lastSeq),
           patch: { archived: archive },
@@ -261,7 +261,7 @@ export function useSessionCrud(opts: {
     setDeletingSession(true);
     try {
       const res = await opts.safeRpc(() =>
-        opts.client.mutate<{ deleted?: boolean; seq?: string }>("session.delete", {
+        opts.client.mutate("session.delete", {
           session_id: target.session_id,
           expected_seq: opts.sessionRevisions.next(target.session_id, target.lastSeq),
         }),
@@ -300,7 +300,7 @@ export function useSessionCrud(opts: {
     setRenaming(true);
     try {
       const res = await opts.safeRpc(() =>
-        opts.client.mutate<{ seq?: string }>("session.update", {
+        opts.client.mutate("session.update", {
           session_id: target.session_id,
           expected_seq: opts.sessionRevisions.next(target.session_id, target.lastSeq),
           patch: { title },
@@ -323,7 +323,7 @@ export function useSessionCrud(opts: {
     setUpdatingSession(true);
     try {
       const res = await opts.safeRpc(() =>
-        opts.client.mutate<{ seq: string }>("session.update", {
+        opts.client.mutate("session.update", {
           session_id: s.session_id,
           expected_seq: opts.sessionRevisions.next(s.session_id, s.lastSeq),
           patch,
@@ -398,7 +398,7 @@ export function useSessionCrud(opts: {
       const baseTitle = (s.title || "会话").replace(/^⑂\s*分支：/, "");
       const title = `⑂ 分支：${baseTitle}${label ? ` (${label})` : ""}`;
       const res = await opts.safeRpc(() =>
-        forkSessionRpc(opts.client, {
+        opts.client.mutate("session.fork", {
           session_id: s.session_id,
           ...(fromSeq ? { from_seq: fromSeq } : {}),
           title,

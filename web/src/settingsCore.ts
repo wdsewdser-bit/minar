@@ -1,3 +1,4 @@
+import type { RpcArgs } from "./rpc/methods.ts";
 import type {
   FeaturePreset,
   HarnessFeatures,
@@ -520,8 +521,8 @@ export function buildTierSetParams(
   scope: "machine" | "project",
   binding: TierBindingInfo,
   id?: string,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {
+): RpcArgs<"tier.set">[0] {
+  const out: RpcArgs<"tier.set">[0] = {
     scope,
     tier: binding.tier,
     primary: binding.primary,

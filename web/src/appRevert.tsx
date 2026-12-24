@@ -1,6 +1,6 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
-import { type RevertReply, revertOutcome, undoableRevert } from "./interactionCore.ts";
+import { revertOutcome, undoableRevert } from "./interactionCore.ts";
 import { explainError } from "./lib/errors.ts";
 import { compareSeq } from "./lib/seq.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
@@ -141,7 +141,7 @@ export function createRevert({
       const original = mode === "files_only" ? undefined : await fullMessageText(s.session_id, messageId);
       const res = await safeRpc(async () => {
         try {
-          return await client.mutate<RevertReply>("session.revert", params);
+          return await client.mutate("session.revert", params);
         } catch (err) {
           if (
             err instanceof RpcError &&

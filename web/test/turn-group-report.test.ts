@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
+import { isFoldOpen, setFoldOpen } from "../src/lib/foldState.ts";
 import { turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
-import { isFoldOpen, setFoldOpen } from "../src/uiCore.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>

@@ -5,19 +5,13 @@ import { createBusy } from "./lib/busy.ts";
 import { createPoll } from "./poll.ts";
 import type { Can } from "./rpc/can.ts";
 import { readError } from "./rpc/can.ts";
+import type { RpcArgs } from "./rpc/methods.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import type { DurableEvent, SessionView } from "./types.ts";
-import {
-  cancelJobRpc,
-  controlDaemonRpc,
-  fallbackJobsFromEvents,
-  listDaemonsRpc,
-  listJobsRpc,
-  updateLedgerRpc,
-} from "./workbenchRpc.ts";
+import { fallbackJobsFromEvents } from "./workbenchRpc.ts";
 import type { DaemonRecord, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
 
-type LedgerChange = Omit<Parameters<typeof updateLedgerRpc>[1], "session_id">;
+type LedgerChange = Omit<RpcArgs<"ledger.update">[0], "session_id">;
 
 const JOBS_POLL_MS = 5000;
 
@@ -67,8 +61,8 @@ export function createInspectorData(opts: {
       const session_id = sessionId();
       const workspace_id = opts.activeSession()?.workspaceId;
       return Promise.allSettled([
-        opts.can("job.list") ? listJobsRpc(opts.client, { session_id, include_finished: true, limit: 50 }) : null,
-        opts.can("daemon.list") ? listDaemonsRpc(opts.client, { session_id, workspace_id }) : null,
+        opts.can("job.list") ? opts.client.call("job.list", { session_id, include_finished: true, limit: 50 }) : null,
+        opts.can("daemon.list") ? opts.client.call("daemon.list", { session_id, workspace_id }) : null,
       ]);
     },
     // A list that could not be read keeps its last known rows.
@@ -106,7 +100,9 @@ export function createInspectorData(opts: {
 
   const cancelJob = (jobId: string) =>
     runBusy(`job:${jobId}`, async () => {
-      const res = await opts.safeRpc(() => cancelJobRpc(opts.client, { job_id: jobId, session_id: sessionId() }));
+      const res = await opts.safeRpc(() =>
+        opts.client.mutate("job.cancel", { job_id: jobId, session_id: sessionId() }),
+      );
       if (!res.ok) return;
       opts.setActionFeedback(`已发送停止信号给作业 ${jobId.slice(0, 12)}`);
       void refreshJobsAndDaemons();
@@ -116,7 +112,7 @@ export function createInspectorData(opts: {
     runBusy(`daemon:${daemon.daemon_id}:${action}`, async () => {
       const sid = sessionId();
       const res = await opts.safeRpc(() =>
-        controlDaemonRpc(opts.client, {
+        opts.client.mutate("daemon.control", {
           daemon_id: daemon.daemon_id,
           session_id: daemon.session_id ?? sid,
           workspace_id: daemon.workspace_id,
@@ -137,7 +133,9 @@ export function createInspectorData(opts: {
   const updateLedger = async (name: string, change: LedgerChange, done: string) => {
     const session_id = sessionId();
     if (!session_id) return false;
-    const res = await runBusy(name, () => opts.safeRpc(() => updateLedgerRpc(opts.client, { session_id, ...change })));
+    const res = await runBusy(name, () =>
+      opts.safeRpc(() => opts.client.mutate("ledger.update", { session_id, ...change })),
+    );
     if (!res?.ok) return false;
     opts.setActionFeedback(done);
     return true;

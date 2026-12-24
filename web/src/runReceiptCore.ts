@@ -55,7 +55,7 @@ export async function readRunReceipt(
   sessionId: string,
   runId: string,
 ): Promise<RunReceipt> {
-  const receipt = await client.call<RunReceipt>("usage.receipt", { session_id: sessionId, run_id: runId });
+  const receipt = await client.call("usage.receipt", { session_id: sessionId, run_id: runId });
   if (
     receipt?.version !== 1 ||
     receipt.session_id !== sessionId ||

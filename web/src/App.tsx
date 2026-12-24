@@ -23,8 +23,9 @@ import {
   SessionControls,
 } from "./Composer.tsx";
 import { ConfirmHost, confirmDialog } from "./components/ConfirmDialog.tsx";
+import { ErrorText } from "./components/ErrorNote.tsx";
 import { ComposerDrafts } from "./composerDraftCore.ts";
-import { type DecisionSettings, makeDecisionWarmer } from "./decisionCore.ts";
+import { makeDecisionWarmer } from "./decisionCore.ts";
 import { AutomationsTab } from "./features/automations/AutomationList.tsx";
 import { createAutomations } from "./features/automations/createAutomations.ts";
 import { FirstSession } from "./firstSessionCore.ts";
@@ -42,7 +43,7 @@ import { type InputWithdrawal, withdrawInput } from "./inputCancelCore.ts";
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
-import { errorText, explainError } from "./lib/errors.ts";
+import { errorText } from "./lib/errors.ts";
 import { formatElapsed } from "./lib/format/time.ts";
 import { compareSeq, laterSeq } from "./lib/seq.ts";
 import { zhOnly, zhReason } from "./lib/text.ts";
@@ -101,10 +102,8 @@ import { getSessionTimelineProjection } from "./turnCore.ts";
 import type {
   AuthSessionInfo,
   SessionView,
-  TeamBoard,
   ThinkingLevel,
   Tier,
-  TierBindingInfo,
   TierBindingTarget,
   TurnUsageSummary,
 } from "./types.ts";
@@ -405,7 +404,7 @@ export function App() {
     },
   });
 
-  const warmDecision = makeDecisionWarmer(() => client.call("decision.warm", {}));
+  const warmDecision = makeDecisionWarmer(() => client.call("decision.warm"));
 
   const auth = useAuth({
     client,
@@ -525,7 +524,7 @@ export function App() {
   async function refreshSessionDirectory(incremental = false): Promise<boolean> {
     const connection = client.initResult;
     const res = await safeRpc(() =>
-      client.call<SessionDirectory>(
+      client.call(
         "session.list",
         incremental && directoryGseq !== undefined
           ? { after_gseq: directoryGseq, limit: SESSION_DIRECTORY_LIMIT }
@@ -1274,6 +1273,11 @@ export function App() {
     onRun: () => void refreshSessionDirectory(false),
   });
 
+  const reloadUsage = async () => {
+    const session_id = state().activeSessionId;
+    if (session_id) usage.applyUsage(await client.call("usage.get", { session_id }));
+  };
+
   const recheckProvider = async (id: string) => {
     await client.call("provider.check", { provider_id: id });
     await bootstrap.refreshProviders();
@@ -1552,11 +1556,7 @@ export function App() {
           <div class="banner" role="alert">
             <Icon name="info" size={15} />
             <div class="banner-text">
-              {explainError(msg)}
-              <details class="raw">
-                <summary>原始信息</summary>
-                <pre>{msg}</pre>
-              </details>
+              <ErrorText message={msg} />
             </div>
             <button
               type="button"
@@ -1586,7 +1586,7 @@ export function App() {
           current = false;
         });
         void client
-          .call<{ team_board?: TeamBoard }>("session.subagents", {
+          .call("session.subagents", {
             session_id: sid,
             limit: 200,
             include_team_board: true,
@@ -1905,7 +1905,7 @@ export function App() {
                       onSection={setSettingsSection}
                       systemHealth={usage.systemHealth()}
                       providers={bootstrap.providers()}
-                      accountAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
+                      accountAction={(method, params) => client.call(method, params)}
                       onAccountsChanged={() => safeRpc(bootstrap.refreshProviders)}
                       onRecheck={recheckProvider}
                       onSaveProvider={async (provider) => {
@@ -1929,87 +1929,45 @@ export function App() {
                       activePreset={state().activePreset}
                       advertisedMethods={state().connection.advertisedMethods}
                       unsupportedMethods={state().connection.unsupportedMethods}
-                      loadClaudeChannel={async () =>
-                        (
-                          await client.call<{ channel: import("./ClaudeChannelSettings.tsx").ClaudeChannel }>(
-                            "claude.channel.get",
-                            {},
-                          )
-                        ).channel
-                      }
+                      loadClaudeChannel={async () => (await client.call("claude.channel.get")).channel}
                       saveClaudeChannel={async (channel) => {
-                        const saved = await client.call<{ channel: typeof channel }>("claude.channel.set", { channel });
+                        const saved = await client.call("claude.channel.set", { channel });
                         void safeRpc(bootstrap.refreshProviders);
                         return saved.channel;
                       }}
-                      loadCacheKeepalive={async () =>
-                        (
-                          await client.call<{ config: import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig }>(
-                            "cache.keepalive.get",
-                            {},
-                          )
-                        ).config
-                      }
+                      loadCacheKeepalive={async () => (await client.call("cache.keepalive.get")).config}
                       saveCacheKeepalive={async (config) =>
-                        (
-                          await client.call<{ config: import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig }>(
-                            "cache.keepalive.set",
-                            { config },
-                          )
-                        ).config
+                        (await client.call("cache.keepalive.set", { config })).config
                       }
-                      loadQuotaAutomation={async () =>
-                        (
-                          await client.call<{ config: import("./QuotaAutomationSettings.tsx").QuotaAutomationConfig }>(
-                            "quota.automation.get",
-                            {},
-                          )
-                        ).config
-                      }
+                      loadQuotaAutomation={async () => (await client.call("quota.automation.get")).config}
                       saveQuotaAutomation={async (config) =>
-                        (
-                          await client.call<{ config: import("./QuotaAutomationSettings.tsx").QuotaAutomationConfig }>(
-                            "quota.automation.set",
-                            { config },
-                          )
-                        ).config
+                        (await client.call("quota.automation.set", { config })).config
                       }
-                      loadMcp={async () => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.get", {})}
-                      saveMcp={async (config) =>
-                        await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.set", { config })
-                      }
-                      reconnectMcp={async (server) =>
-                        await client.call<import("./mcpCore.ts").McpStateResponse>(
-                          "mcp.reconnect",
-                          server ? { server } : {},
-                        )
-                      }
+                      loadMcp={async () => await client.call("mcp.get")}
+                      saveMcp={async (config) => await client.call("mcp.set", { config })}
+                      reconnectMcp={async (server) => await client.call("mcp.reconnect", server ? { server } : {})}
                       pool={state().availableModels}
-                      listModels={async () => await client.listModels(undefined, true)}
-                      setModelEnabled={async (providerId, modelId, enabled) => {
-                        await client.setModelEnabled(providerId, modelId, enabled);
+                      listModels={async () => await client.call("model.list", { include_disabled: true })}
+                      setModelEnabled={async (provider_id, model_id, enabled) => {
+                        await client.call("model.set_enabled", { provider_id, model_id, enabled });
                         await bootstrap.refreshProviders();
                       }}
-                      setProviderContextWindow={async (providerId, cw) => {
-                        await client.setProviderContextWindow(providerId, cw);
+                      setProviderContextWindow={async (provider_id, context_window) => {
+                        await client.call("provider.set_context_window", { provider_id, context_window });
                         await bootstrap.refreshProviders();
-                        const sid = state().activeSessionId;
-                        if (sid) {
-                          const u = await client.usage(sid);
-                          usage.applyUsage(u);
-                        }
+                        await reloadUsage();
                       }}
-                      setModelContextWindow={async (providerId, modelId, cw) => {
-                        await client.setModelContextWindow(providerId, modelId, cw);
+                      setModelContextWindow={async (provider_id, model_id, context_window) => {
+                        await client.call("model.set_enabled", { provider_id, model_id, override: { context_window } });
                         await bootstrap.refreshProviders();
-                        const sid = state().activeSessionId;
-                        if (sid) {
-                          const u = await client.usage(sid);
-                          usage.applyUsage(u);
-                        }
+                        await reloadUsage();
                       }}
-                      setModelMaxOutput={async (providerId, modelId, tokens) => {
-                        await client.setModelMaxOutput(providerId, modelId, tokens);
+                      setModelMaxOutput={async (provider_id, model_id, max_output_tokens) => {
+                        await client.call("model.set_enabled", {
+                          provider_id,
+                          model_id,
+                          override: { max_output_tokens },
+                        });
                         await bootstrap.refreshProviders();
                       }}
                       globalMaxOutputTokens={bootstrap.globalMaxOutputTokens()}
@@ -2022,26 +1980,25 @@ export function App() {
                       onSaveGlobalContextWindow={async (tokens) => {
                         await client.mutate("features.set", { scope: "machine", global_context_window: tokens });
                         bootstrap.setGlobalContextWindow(tokens ?? 256_000);
-                        const sid = state().activeSessionId;
-                        if (sid) void safeRpc(async () => usage.applyUsage(await client.usage(sid)));
+                        void safeRpc(reloadUsage);
                       }}
                       deleteProvider={async (providerId, force) => {
-                        const r = await client.deleteProvider(providerId, force);
+                        const r = await client.call("provider.delete", { provider_id: providerId, force });
                         if (r.deleted) await bootstrap.refreshProviders();
                         return r;
                       }}
                       deleteDecisionKey={async (keyId) => {
-                        const s = (await client.deleteDecisionKey(keyId)) as DecisionSettings;
+                        const s = await client.call("decision.key.delete", { key_id: keyId });
                         bootstrap.setAutoConfig(s);
                         return s;
                       }}
                       loadDecision={async () => {
-                        const s = await client.call<DecisionSettings>("decision.get", {});
+                        const s = await client.call("decision.get");
                         bootstrap.setAutoConfig(s);
                         return s;
                       }}
                       saveDecision={async (config, api_key) => {
-                        const s = await client.call<DecisionSettings>("decision.set", { config, api_key });
+                        const s = await client.call("decision.set", { config, api_key });
                         bootstrap.setAutoConfig(s);
                         return s;
                       }}
@@ -2049,10 +2006,7 @@ export function App() {
                       loadProjectTiers={
                         ready()
                           ? async (workspaceId) => {
-                              const { project_tiers } = await client.call<{ project_tiers?: TierBindingInfo[] }>(
-                                "tier.list",
-                                { workspace_id: workspaceId },
-                              );
+                              const { project_tiers } = await client.call("tier.list", { workspace_id: workspaceId });
                               if (!project_tiers) throw new Error("project tiers unavailable");
                               return project_tiers;
                             }
@@ -2081,16 +2035,7 @@ export function App() {
                           : undefined
                       }
                       loadSessionExperiment={async (id) =>
-                        (
-                          await client.call<{
-                            features: {
-                              enable_mistake_notes?: boolean;
-                              enable_subagents?: boolean;
-                              enable_claude_in_turn_handoff?: boolean;
-                              enable_skeletal_handoff?: boolean;
-                            };
-                          }>("features.get", { scope: "session", id })
-                        ).features
+                        (await client.call("features.get", { scope: "session", id })).features
                       }
                       saveSessionExperiment={async (id, patch) => {
                         await client.mutate("features.set", { scope: "session", id, patch });
@@ -2388,7 +2333,7 @@ export function App() {
                           }
                           load={() => client.call("session.get", { session_id: sid })}
                           save={async (expected_seq, text) => {
-                            const out = await client.mutate<{ seq: string }>("session.update", {
+                            const out = await client.mutate("session.update", {
                               session_id: sid,
                               expected_seq,
                               patch: constraintPatch(text),

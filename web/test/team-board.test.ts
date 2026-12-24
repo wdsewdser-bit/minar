@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderToString } from "solid-js/web";
 import { boardChanged, SubagentRefreshGate } from "../src/subagentCore.ts";
 import type { TeamBoard } from "../src/types.ts";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
 const { SubagentList, TeamCards } = await load("/src/SubagentPanel.tsx");
-const renderTeam = (board?: TeamBoard) => renderToString(() => TeamCards({ sessionId: "root", board }));
+const renderTeam = (board?: TeamBoard) => htmlOf(() => TeamCards({ sessionId: "root", board }));
 const renderAgents = (board?: TeamBoard) =>
-  renderToString(() =>
+  htmlOf(() =>
     SubagentList({
       sessionId: "root",
       items: [],
@@ -51,7 +51,7 @@ test("team board distinguishes a successful job from pending acceptance; renders
       },
     ],
   };
-  const html = renderTeam(board).replace(/<!--.*?-->/gs, "");
+  const html = renderTeam(board);
   for (const text of [
     "团队看板",
     "核对示例接口",

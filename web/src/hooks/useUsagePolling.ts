@@ -5,14 +5,13 @@ import { omitKey } from "../record.ts";
 import type { Can } from "../rpc/can.ts";
 import type { HarnessRpcClient } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
-import { fetchSystemHealthRpc, normalizeSystemHealth, type SystemHealthInfo } from "../systemHealth.ts";
+import { normalizeSystemHealth, type SystemHealthInfo } from "../systemHealth.ts";
 import { parseTurnUsage, selectContextUsage } from "../turnCore.ts";
 import type {
   AppState,
   ContextUsage,
   CurrentProvider,
   DurableEvent,
-  QuotaBucketStatus,
   SessionView,
   TierBindingTarget,
   TurnQuotaReadings,
@@ -123,12 +122,10 @@ export function useUsagePolling(opts: {
 
   const fetchUsageOnce = async (connection = opts.client.initResult, refresh = false) => {
     const usageSession = opts.state().activeSessionId;
-    const res = await opts.client.call<
-      Partial<UsageResult> & {
-        quota_buckets?: QuotaBucketStatus[];
-        refreshing?: boolean;
-      }
-    >("usage.get", { session_id: usageSession ?? undefined, ...(refresh ? { refresh: true } : {}) });
+    const res = await opts.client.call("usage.get", {
+      session_id: usageSession ?? undefined,
+      ...(refresh ? { refresh: true } : {}),
+    });
     if (connection !== opts.client.initResult || usageSession !== opts.state().activeSessionId) return;
     if (res?.refreshing || res?.turn_quota?.pending) setUsageRefreshPending(true);
     if (res) {
@@ -163,7 +160,7 @@ export function useUsagePolling(opts: {
     const connection = opts.client.initResult;
     healthBusy = true;
     try {
-      const raw = await fetchSystemHealthRpc(opts.client);
+      const raw = await opts.client.call("system.health");
       if (connection !== opts.client.initResult) return;
       setSystemHealth(normalizeSystemHealth(raw));
     } catch {
@@ -200,12 +197,7 @@ export function useUsagePolling(opts: {
         const usageSession = opts.state().activeSessionId;
         const usageConnection = opts.client.initResult;
         void opts.client
-          .call<
-            Partial<UsageResult> & {
-              quota_buckets?: QuotaBucketStatus[];
-              refreshing?: boolean;
-            }
-          >("usage.get", { session_id: usageSession ?? undefined })
+          .call("usage.get", { session_id: usageSession ?? undefined })
           .then((res) => {
             if (usageConnection !== opts.client.initResult || usageSession !== opts.state().activeSessionId) return;
             applyUsage(res);
