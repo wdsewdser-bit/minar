@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { type ChatGptAccount, chatGptAuthorizationUrl, chatGptWindowLabel } from "./chatgptCore.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
@@ -187,10 +188,12 @@ export function ChatGptLogin(props: {
                   type="button"
                   class="btn-ghost btn-sm"
                   disabled={busy()}
-                  onClick={() => {
-                    if (window.confirm(`删除 ${account.email || account.display_name || `账号 ${i() + 1}`}？`))
-                      void run("delete", account.key);
-                  }}
+                  onClick={() =>
+                    void confirmDialog({
+                      title: `删除 ${account.email || account.display_name || `账号 ${i() + 1}`}？`,
+                      confirm: "删除",
+                    }).then((yes) => yes && void run("delete", account.key))
+                  }
                 >
                   删除
                 </button>

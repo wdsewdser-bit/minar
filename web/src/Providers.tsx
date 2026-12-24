@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { zhOnly, zhReason } from "./lib/text.ts";
@@ -344,8 +345,14 @@ export function ProvidersSection(props: {
     props.onSave(providerPayload(d, discoveredModels(props.items.find((p) => p.provider_id === d.id))));
   const native = (p: ProviderStatus) => KIND_OPTIONS.some((k) => k.value === p.kind);
   const builtin = (p: ProviderStatus) => p.provider_id === "chatgpt" || p.kind === "chatgpt";
-  const toggleForm = (id: string) => {
-    if (editDirty() && !window.confirm("这份供应商配置有未保存的改动，收起会丢弃草稿。继续？")) return;
+  const toggleForm = async (id: string) => {
+    const lose = () =>
+      confirmDialog({
+        title: "放弃未保存的改动？",
+        text: "这份供应商配置有未保存的改动，收起会丢弃草稿。",
+        confirm: "放弃并收起",
+      });
+    if (editDirty() && !(await lose())) return;
     setEditing(editing() === id ? "" : id);
   };
   // 第一次确认后才调用；服务端若要求确认（有引用），列出引用再二次确认并 force / Confirm first; force only after showing references.

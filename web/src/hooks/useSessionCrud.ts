@@ -35,7 +35,7 @@ export function useSessionCrud(opts: {
   refreshSessionDirectory: () => Promise<boolean>;
   purgeSessionCaches: (sid: string) => void;
   setSessionFilter: (f: "active" | "archived" | "all") => void;
-  leaveSettings: () => boolean;
+  leaveSettings: () => void;
   setSheet: (sheet: null | "sessions" | "controls" | "quota") => void;
   setUsageRefreshPending: (pending: boolean) => void;
   setActionFeedback: (msg: string) => void;

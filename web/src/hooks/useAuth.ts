@@ -14,7 +14,6 @@ export function useAuth(opts: {
   connectAndBootstrap: () => Promise<void>;
   resetBootstrap: () => void;
   openSettings: (section?: SettingsSection) => void;
-  settingsDirty: () => boolean;
   setSettingsDirty: (dirty: boolean) => void;
   setActionFeedback: (msg: string) => void;
 }) {
@@ -132,7 +131,6 @@ export function useAuth(opts: {
   };
 
   const logoutFromSettings = async () => {
-    if (opts.settingsDirty() && !window.confirm("设置里有未保存的改动，注销会丢弃这些草稿。确定注销？")) return;
     await handleLogout();
     opts.setSettingsDirty(false);
   };

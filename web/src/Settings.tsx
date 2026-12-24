@@ -14,6 +14,7 @@ import { createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
 import type { ChatGptAction } from "./ChatGptLogin.tsx";
 import { type ClaudeChannel, createChannelDraft } from "./ClaudeChannelSettings.tsx";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import type { DevicesProps } from "./Devices.tsx";
 import { type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
@@ -760,8 +761,14 @@ export function Settings(props: SettingsProps) {
     }
   };
 
-  const refreshDecision = () => {
-    if (decisionDirty() && !window.confirm("智能决策设置有未保存的改动，刷新会用服务端配置覆盖草稿。继续？")) return;
+  const refreshDecision = async () => {
+    const lose = () =>
+      confirmDialog({
+        title: "放弃未保存的改动？",
+        text: "智能决策设置有未保存的改动，刷新会用服务端配置覆盖草稿。",
+        confirm: "放弃并刷新",
+      });
+    if (decisionDirty() && !(await lose())) return;
     setDecisionKey("");
     void loadDecision();
   };

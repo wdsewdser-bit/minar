@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { type AgyAccount, agyAuthorizationUrl } from "./agyCore.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
@@ -248,11 +249,12 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
                   type="button"
                   class="btn-ghost btn-sm"
                   disabled={busy()}
-                  onClick={() => {
-                    if (window.confirm(`删除 AGY 账号 ${account.email || account.slot}？`)) {
-                      void run("delete", account.key);
-                    }
-                  }}
+                  onClick={() =>
+                    void confirmDialog({
+                      title: `删除 AGY 账号 ${account.email || account.slot}？`,
+                      confirm: "删除",
+                    }).then((yes) => yes && void run("delete", account.key))
+                  }
                 >
                   删除
                 </button>

@@ -1,4 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
 import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
@@ -23,13 +24,13 @@ export function DecisionSection(props: {
   const [keyBusy, setKeyBusy] = createSignal("");
   const [keyError, setKeyError] = createSignal("");
   const removeKey = async (keyId: string, label: string) => {
-    if (
-      !props.onDeleteKey ||
-      !window.confirm(
-        `删除 ${label}？保存态密钥会从本机加密存储中移除，环境变量引用会尝试删除本机用户环境变量，不会撤销远端密钥。`,
-      )
-    )
-      return;
+    if (!props.onDeleteKey) return;
+    const yes = await confirmDialog({
+      title: `删除 ${label}？`,
+      text: "保存态密钥会从本机加密存储中移除，环境变量引用会尝试删除本机用户环境变量，不会撤销远端密钥。",
+      confirm: "删除",
+    });
+    if (!yes) return;
     setKeyBusy(keyId);
     setKeyError("");
     try {

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { button, click, findAll, labelled, mountServer, mountWith, stubPage, textOf, type } from "./mountNodes.ts";
+import { button, click, findAll, labelled, mountServer, mountWith, textOf, type } from "./mountNodes.ts";
 
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
 const { ProvidersSection } = await load("/src/Providers.tsx");
+const { ConfirmHost } = await load("/src/components/ConfirmDialog.tsx");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -45,23 +46,26 @@ test("an edited provider form survives a refresh of the list and its own save", 
   assert.match(textOf(root), /已保存/);
 });
 
-test("another provider card opens over an edited form only when the user agrees", (t) => {
+test("another provider card opens over an edited form only when the user agrees", async (t) => {
   const { root, dispose } = mountWith(nodes, ProvidersSection, {
     items: [provider("one"), provider("two")],
     busyId: "",
     canManage: true,
   });
   t.after(dispose);
-  let agree = false;
-  stubPage(t, { confirm: () => agree });
+  const question = mountWith(nodes, ConfirmHost, {});
+  t.after(question.dispose);
   const open = () => labelled(root, "供应商 ID").props.value;
   click(button(root, "编辑"));
   click(button(root, "编辑"));
   assert.equal(open(), "two", "an untouched form needs no question");
   type(labelled(root, "供应商地址"), "https://new.example/v1");
   click(button(root, "编辑"));
+  click(button(question.root, "取消"));
+  await settle();
   assert.equal(open(), "two");
-  agree = true;
   click(button(root, "编辑"));
+  click(button(question.root, "放弃并收起"));
+  await settle();
   assert.equal(open(), "one");
 });
