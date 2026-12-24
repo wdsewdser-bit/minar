@@ -1,6 +1,7 @@
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { LoadError } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
+import { SettingsRow } from "./components/SettingsCard.tsx";
 import { errorText } from "./lib/errors.ts";
 import {
   ANODE_DEFAULT_SERVER,
@@ -221,7 +222,6 @@ export function McpSettings(props: {
   model: ReturnType<typeof createMcpDraft>;
   load?: () => Promise<McpStateResponse>;
   canManage: boolean;
-  onSave: () => void;
 }) {
   const {
     pending,
@@ -304,50 +304,43 @@ export function McpSettings(props: {
       >
         <h3 class="group-h">工具目录</h3>
         <div class="settings-group">
-          <div class="row">
-            <div class="row-l">
-              <div>工具目录指纹（缓存稳定校验）</div>
-              <div class="row-d">
+          <SettingsRow
+            title="工具目录指纹（缓存稳定校验）"
+            desc={
+              <>
                 <code>{state()!.runtime.catalog_fingerprint.slice(0, 16)}…</code> · 已注入{" "}
                 {state()!.runtime.tools.length} 个 MCP 工具
-              </div>
-            </div>
+              </>
+            }
+          >
             <div class="settings-actions">
               <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void reconnect()}>
                 全部重连
               </button>
-              <button
-                type="button"
-                class="btn-primary btn-sm"
-                disabled={busy() || props.canManage === false}
-                onClick={() => props.onSave()}
-              >
-                {busy() ? "应用中…" : "保存并应用"}
-              </button>
             </div>
-          </div>
+          </SettingsRow>
         </div>
 
         <h3 class="group-h">已配置服务器</h3>
-        <p class="row-d">修改服务器参数后，用上方的「保存并应用」提交 MCP 草稿。</p>
+        <p class="row-d">修改服务器参数后，用底部的「保存」提交 MCP 草稿。</p>
         <For each={serverNames()}>
           {(name) => {
             const srv = () => draft().servers[name]!;
             const st = () => statusOf(name);
-            const timeoutId = createUniqueId();
             return (
               <div class="card" data-mcp-server={name}>
-                <div class="row">
-                  <div class="row-l">
-                    <div>
+                <SettingsRow
+                  title={
+                    <>
                       <strong>{name}</strong> <span class="muted">· {formatMcpStatusText(st())}</span>
-                    </div>
-                    <div class="row-d">
-                      <code>
-                        {srv().command} {srv().args.join(" ")}
-                      </code>
-                    </div>
-                  </div>
+                    </>
+                  }
+                  desc={
+                    <code>
+                      {srv().command} {srv().args.join(" ")}
+                    </code>
+                  }
+                >
                   <Show when={srv().enabled}>
                     <button
                       type="button"
@@ -368,98 +361,105 @@ export function McpSettings(props: {
                       setNotice("MCP 草稿已修改，保存后生效");
                     }}
                   />
-                </div>
+                </SettingsRow>
 
                 <details class="advanced inner">
                   <summary>参数、环境变量与工具过滤（{st()?.tool_count ?? 0} 个已加载工具）</summary>
-                  <label class="row">
-                    <span class="row-l">
-                      命令<span class="row-d">启动服务器时执行的程序。</span>
-                    </span>
-                    <input
-                      type="text"
-                      value={srv().command}
-                      disabled={busy() || props.canManage === false}
-                      onInput={(e) => patchServer(name, { command: e.currentTarget.value })}
-                    />
-                  </label>
-                  <label class="row">
-                    <span class="row-l">
-                      参数<span class="row-d">每行一个参数，或填写 JSON 数组。</span>
-                    </span>
-                    <textarea
-                      class="code-input"
-                      rows={2}
-                      value={rawDrafts()[name]?.args ?? JSON.stringify(srv().args)}
-                      disabled={busy() || props.canManage === false}
-                      onInput={(e) => {
-                        const v = e.currentTarget.value;
-                        setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], args: v } }));
-                        try {
-                          patchServer(name, { args: parseArgsText(v) });
-                          setError("");
-                        } catch (err) {
-                          setError(errorText(err));
-                        }
-                      }}
-                    />
-                  </label>
-                  <label class="row">
-                    <span class="row-l">
-                      环境变量<span class="row-d">以 JSON 对象填写。</span>
-                    </span>
-                    <textarea
-                      class="code-input"
-                      rows={3}
-                      value={rawDrafts()[name]?.env ?? JSON.stringify(srv().env, null, 2)}
-                      disabled={busy() || props.canManage === false}
-                      onInput={(e) => {
-                        const v = e.currentTarget.value;
-                        setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], env: v } }));
-                        try {
-                          patchServer(name, { env: parseEnvJson(v) });
-                          setError("");
-                        } catch (err) {
-                          setError(errorText(err));
-                        }
-                      }}
-                    />
-                  </label>
-                  <label class="row">
-                    <span class="row-l">
-                      工具白名单<span class="row-d">逗号分隔。留空不按白名单过滤。</span>
-                    </span>
-                    <input
-                      type="text"
-                      value={srv().allowed_tools.join(", ")}
-                      disabled={busy() || props.canManage === false}
-                      onInput={(e) => patchServer(name, { allowed_tools: parseCommaList(e.currentTarget.value) })}
-                    />
-                  </label>
-                  <label class="row">
-                    <span class="row-l">
-                      屏蔽工具<span class="row-d">用逗号分隔工具名。</span>
-                    </span>
-                    <input
-                      type="text"
-                      value={srv().blocked_tools.join(", ")}
-                      disabled={busy() || props.canManage === false}
-                      onInput={(e) => patchServer(name, { blocked_tools: parseCommaList(e.currentTarget.value) })}
-                    />
-                  </label>
-                  <label class="row" for={timeoutId}>
-                    <span class="row-l">
-                      超时秒数<span class="row-d">建议至少 120 秒。</span>
-                    </span>
+                  <SettingsRow
+                    title="命令"
+                    desc="启动服务器时执行的程序。"
+                    field={(id) => (
+                      <input
+                        id={id}
+                        type="text"
+                        value={srv().command}
+                        disabled={busy() || props.canManage === false}
+                        onInput={(e) => patchServer(name, { command: e.currentTarget.value })}
+                      />
+                    )}
+                  />
+                  <SettingsRow
+                    title="参数"
+                    desc="每行一个参数，或填写 JSON 数组。"
+                    field={(id) => (
+                      <textarea
+                        id={id}
+                        class="code-input"
+                        rows={2}
+                        value={rawDrafts()[name]?.args ?? JSON.stringify(srv().args)}
+                        disabled={busy() || props.canManage === false}
+                        onInput={(e) => {
+                          const v = e.currentTarget.value;
+                          setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], args: v } }));
+                          try {
+                            patchServer(name, { args: parseArgsText(v) });
+                            setError("");
+                          } catch (err) {
+                            setError(errorText(err));
+                          }
+                        }}
+                      />
+                    )}
+                  />
+                  <SettingsRow
+                    title="环境变量"
+                    desc="以 JSON 对象填写。"
+                    field={(id) => (
+                      <textarea
+                        id={id}
+                        class="code-input"
+                        rows={3}
+                        value={rawDrafts()[name]?.env ?? JSON.stringify(srv().env, null, 2)}
+                        disabled={busy() || props.canManage === false}
+                        onInput={(e) => {
+                          const v = e.currentTarget.value;
+                          setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], env: v } }));
+                          try {
+                            patchServer(name, { env: parseEnvJson(v) });
+                            setError("");
+                          } catch (err) {
+                            setError(errorText(err));
+                          }
+                        }}
+                      />
+                    )}
+                  />
+                  <SettingsRow
+                    title="工具白名单"
+                    desc="逗号分隔。留空不按白名单过滤。"
+                    field={(id) => (
+                      <input
+                        id={id}
+                        type="text"
+                        value={srv().allowed_tools.join(", ")}
+                        disabled={busy() || props.canManage === false}
+                        onInput={(e) => patchServer(name, { allowed_tools: parseCommaList(e.currentTarget.value) })}
+                      />
+                    )}
+                  />
+                  <SettingsRow
+                    title="屏蔽工具"
+                    desc="用逗号分隔工具名。"
+                    field={(id) => (
+                      <input
+                        id={id}
+                        type="text"
+                        value={srv().blocked_tools.join(", ")}
+                        disabled={busy() || props.canManage === false}
+                        onInput={(e) => patchServer(name, { blocked_tools: parseCommaList(e.currentTarget.value) })}
+                      />
+                    )}
+                  />
+                  <SettingsRow title="超时秒数" desc="建议至少 120 秒。">
                     <NumberField
-                      id={timeoutId}
+                      label="超时秒数"
                       min={1}
                       max={3600}
                       value={srv().timeout_secs}
                       disabled={busy() || props.canManage === false}
                       onChange={(n) => patchServer(name, { timeout_secs: n })}
                     />
-                  </label>
+                  </SettingsRow>
                   <div class="row stack">
                     <Show when={(st()?.tools.length ?? 0) > 0}>
                       <div>
@@ -524,56 +524,71 @@ export function McpSettings(props: {
 
         <h3 class="group-h">添加 stdio MCP 服务器</h3>
         <div class="settings-group">
-          <label class="row">
-            <span class="row-l">服务器名</span>
-            <input
-              type="text"
-              placeholder="服务器名（例如 mytools，不含 '__'）"
-              value={newName()}
-              disabled={busy() || props.canManage === false}
-              onInput={(e) => setNewName(e.currentTarget.value)}
-            />
-          </label>
-          <label class="row">
-            <span class="row-l">命令路径</span>
-            <input
-              type="text"
-              placeholder="命令路径（例如 node 或 npx）"
-              value={newCmd()}
-              disabled={busy() || props.canManage === false}
-              onInput={(e) => setNewCmd(e.currentTarget.value)}
-            />
-          </label>
-          <label class="row">
-            <span class="row-l">参数</span>
-            <input
-              type="text"
-              placeholder='参数（JSON 数组，例如 ["server.mjs"]，可留空）'
-              value={newArgs()}
-              disabled={busy() || props.canManage === false}
-              onInput={(e) => setNewArgs(e.currentTarget.value)}
-            />
-          </label>
-          <label class="row">
-            <span class="row-l">环境变量</span>
-            <input
-              type="text"
-              placeholder='环境变量 JSON（例如 {"FOO":"bar"}）'
-              value={newEnv()}
-              disabled={busy() || props.canManage === false}
-              onInput={(e) => setNewEnv(e.currentTarget.value)}
-            />
-          </label>
-          <label class="row">
-            <span class="row-l">工具白名单</span>
-            <input
-              type="text"
-              placeholder="可选白名单工具（逗号分隔，留空不按白名单过滤）"
-              value={newAllow()}
-              disabled={busy() || props.canManage === false}
-              onInput={(e) => setNewAllow(e.currentTarget.value)}
-            />
-          </label>
+          <SettingsRow
+            title="服务器名"
+            field={(id) => (
+              <input
+                id={id}
+                type="text"
+                placeholder="服务器名（例如 mytools，不含 '__'）"
+                value={newName()}
+                disabled={busy() || props.canManage === false}
+                onInput={(e) => setNewName(e.currentTarget.value)}
+              />
+            )}
+          />
+          <SettingsRow
+            title="命令路径"
+            field={(id) => (
+              <input
+                id={id}
+                type="text"
+                placeholder="命令路径（例如 node 或 npx）"
+                value={newCmd()}
+                disabled={busy() || props.canManage === false}
+                onInput={(e) => setNewCmd(e.currentTarget.value)}
+              />
+            )}
+          />
+          <SettingsRow
+            title="参数"
+            field={(id) => (
+              <input
+                id={id}
+                type="text"
+                placeholder='参数（JSON 数组，例如 ["server.mjs"]，可留空）'
+                value={newArgs()}
+                disabled={busy() || props.canManage === false}
+                onInput={(e) => setNewArgs(e.currentTarget.value)}
+              />
+            )}
+          />
+          <SettingsRow
+            title="环境变量"
+            field={(id) => (
+              <input
+                id={id}
+                type="text"
+                placeholder='环境变量 JSON（例如 {"FOO":"bar"}）'
+                value={newEnv()}
+                disabled={busy() || props.canManage === false}
+                onInput={(e) => setNewEnv(e.currentTarget.value)}
+              />
+            )}
+          />
+          <SettingsRow
+            title="工具白名单"
+            field={(id) => (
+              <input
+                id={id}
+                type="text"
+                placeholder="可选白名单工具（逗号分隔，留空不按白名单过滤）"
+                value={newAllow()}
+                disabled={busy() || props.canManage === false}
+                onInput={(e) => setNewAllow(e.currentTarget.value)}
+              />
+            )}
+          />
           <div class="row">
             <Show when={!draft().servers.anode}>
               <button

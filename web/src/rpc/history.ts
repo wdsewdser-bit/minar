@@ -1,3 +1,4 @@
+import { compareSeq } from "../lib/seq.ts";
 import type { ProviderStatus } from "../providerCore.ts";
 import type { HarnessRpcClient } from "../rpcCore.ts";
 import type { DurableEvent, ModelPoolItem, SessionDirectoryItem, TierBindingInfo, WorkspaceInfo } from "../types.ts";
@@ -15,7 +16,7 @@ export interface SessionDirectory {
  */
 export function directoryReplyIsCurrent(replyGseq: string | undefined, appliedGseq: string | undefined): boolean {
   if (replyGseq === undefined || appliedGseq === undefined) return true;
-  return BigInt(replyGseq) >= BigInt(appliedGseq);
+  return compareSeq(replyGseq, appliedGseq) >= 0;
 }
 
 export type CatalogTargets = {
@@ -136,7 +137,7 @@ export async function readOlderTimeline(
     first = false;
     events.push(...page.events);
     if (page.next_cursor == null) return { events, earlier };
-    if (BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(before)) {
+    if (compareSeq(page.next_cursor, after) <= 0 || compareSeq(page.next_cursor, before) >= 0) {
       throw new Error("Invalid history cursor");
     }
     after = page.next_cursor;
@@ -249,7 +250,7 @@ export async function readSessionEventsSince(
     if (!stillOpen()) return collected;
     collected.push(...page.events);
     options.onPage?.(collected);
-    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after)) {
+    if (!page.next_cursor || compareSeq(page.next_cursor, after) <= 0) {
       return collected;
     }
     after = page.next_cursor;
@@ -281,7 +282,7 @@ export async function readArchivedSession(
     if (!stillOpen()) return;
     through ??= page.through_seq;
     history.push(...page.events);
-    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(through)) {
+    if (!page.next_cursor || compareSeq(page.next_cursor, after) <= 0 || compareSeq(page.next_cursor, through) >= 0) {
       apply(history);
       return;
     }

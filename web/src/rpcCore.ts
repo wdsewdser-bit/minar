@@ -1,5 +1,6 @@
 import { retryWhileDraining } from "./hotRetry.ts";
 import { errorText } from "./lib/errors.ts";
+import { compareSeq } from "./lib/seq.ts";
 import { type AuthProbeResult, probeAuthSession } from "./rpc/auth.ts";
 import { type AssembledBaseline, BaselineAssembler, IncompleteBaselineError } from "./rpc/baseline.ts";
 import {
@@ -884,7 +885,7 @@ export class HarnessRpcClient {
           this.subscribePhase === "live" &&
           this.appliedCursor &&
           evt.gseq &&
-          BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq);
+          compareSeq(evt.gseq, this.appliedCursor.gseq) > 0;
         const cursor = advance && this.appliedCursor ? { ...this.appliedCursor, gseq: evt.gseq } : this.appliedCursor;
         this.deliverTimeline({ type: "event", event: evt }, cursor);
         if (evt.type === "message.finalized" && typeof evt.data.message_id === "string") {

@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use harness_types::clock;
 use harness_types::{
     BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, EventId, JobId, OperationId, RunId, SessionId,
     StreamId, Tier, WorkspaceId,
@@ -16,11 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blobs::{
-    available_disk_bytes, cleanup_stale_tmp_files, commit_staged_blob_in_tx, get_blob_meta_with_conn,
-    get_blob_with_conn, issue_evidence_handle_in_tx, link_event_blob_in_tx, link_event_blobs_in_tx,
-    put_blob_with_ref_in_tx_with_budget, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx,
-    stage_blob_outside_tx, stage_blob_with_ref_outside_tx, verify_evidence_file, BlobRecord, DiskSpaceBudget,
-    EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
+    available_disk_bytes, cleanup_stale_tmp_files, commit_staged_blob_in_tx, find_blob, get_blob_meta_with_conn,
+    issue_evidence_handle_in_tx, link_event_blob_in_tx, link_event_blobs_in_tx, path_inside_blobs,
+    read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, stage_blob_outside_tx,
+    stage_blob_with_ref_outside_tx, verify_evidence_file, BlobContent, BlobRecord, DiskSpaceBudget, EvidenceHandleMeta,
+    EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
 };
 use crate::cached_sql::{CachedSql, STATEMENT_CACHE};
 use crate::migrate::apply_migrations;
@@ -1253,41 +1254,10 @@ impl Store {
         })
     }
 
-    /// Write durable snapshots and the records that reference them in one transaction.
-    pub fn write_with_snapshot_blobs<F, T>(&self, f: F) -> Result<T, StoreError>
-    where
-        F: FnOnce(&Transaction<'_>, &mut dyn FnMut(&[u8]) -> Result<BlobRef, StoreError>) -> Result<T, StoreError>
-            + Send
-            + 'static,
-        T: Send + 'static,
-    {
-        self.write_with_config(move |tx, cfg, created| {
-            let now = now_unix_ms();
-            f(tx, &mut |bytes| {
-                let snapshot = BlobRef::from_bytes(bytes, "application/octet-stream");
-                // Reuse valid snapshots even when the store is below its new-write disk reserve.
-                if let Ok(Some(stored)) = get_blob_with_conn(tx, &cfg.root_dir, &snapshot.blake3) {
-                    if stored == bytes {
-                        return Ok(snapshot);
-                    }
-                    if bytes.len() <= crate::INLINE_BLOB_THRESHOLD {
-                        // The normal writer trusts existing inline blobs; repair a damaged one.
-                        tx.execute(
-                            "UPDATE blob SET storage='inline', inline_data=?1, relpath=NULL
-                             WHERE hash=?2 AND storage='inline'",
-                            (bytes, &snapshot.blake3),
-                        )?;
-                    }
-                }
-                put_blob_with_ref_in_tx_with_budget(tx, &cfg.root_dir, bytes, snapshot, now, cfg.disk_budget(), created)
-            })
-        })
-    }
-
     pub fn put_blob(&self, bytes: &[u8], media_type: impl Into<String>) -> Result<BlobRef, StoreError> {
         self.ensure_writable()?;
         let media_type = media_type.into();
-        let now_ms = now_unix_ms();
+        let now_ms = clock::now_ms();
         let staged =
             stage_blob_outside_tx(&self.inner.config.root_dir, bytes, &media_type, self.inner.config.disk_budget())?;
         self.write_with_config(move |tx, cfg, created| {
@@ -1300,46 +1270,17 @@ impl Store {
     }
 
     pub fn get_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let root_dir = self.inner.config.root_dir.clone();
-        // Only query SQLite metadata under the read-pool connection; perform external
-        // filesystem reads after returning the connection so slow disk I/O never starves ReadPool.
-        let row: Option<(String, Option<Vec<u8>>, Option<String>)> = self.read_with(|conn| {
-            Ok(conn
-                .query_row_cached(
-                    "SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1",
-                    params![hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?)
-        })?;
-        let result: Result<Option<Vec<u8>>, StoreError> = match row {
-            None => Ok(None),
-            Some((storage, inline_data, relpath)) => match storage.as_str() {
-                "inline" => Ok(inline_data),
-                "file" => {
-                    let rel = relpath
-                        .ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {hash}")))?;
-                    if self.inner.read_pool.quiet {
-                        // A supplied database must not redirect offline replay to arbitrary local files.
-                        let resolved = root_dir
-                            .canonicalize()
-                            .ok()
-                            .zip(root_dir.join("blobs").canonicalize().ok())
-                            .zip(root_dir.join(&rel).canonicalize().ok())
-                            .and_then(|((root, base), path)| {
-                                (base.starts_with(&root) && path.starts_with(&base) && path.is_file()).then_some(path)
-                            });
-                        match resolved {
-                            Some(path) => Ok(Some(fs::read(path)?)),
-                            None => Ok(None),
-                        }
-                    } else {
-                        Ok(Some(fs::read(root_dir.join(rel))?))
-                    }
-                }
-                "evicted" => Ok(None),
-                other => Err(StoreError::InvalidArgument(format!("unknown blob storage kind: {other}"))),
-            },
+        // Only the row is read on a pooled connection. The file is read after the connection is back, so that a
+        // slow disk does not use up the pool.
+        let root_dir = &self.inner.config.root_dir;
+        let result = match self.read_with(|conn| find_blob(conn, hash))? {
+            BlobContent::Absent => Ok(None),
+            BlobContent::Inline(bytes) => Ok(Some(bytes)),
+            // A supplied database must not redirect offline replay to arbitrary local files.
+            BlobContent::File(relpath) if self.inner.read_pool.quiet => {
+                path_inside_blobs(root_dir, &relpath).map(|path| Ok(fs::read(path)?)).transpose()
+            }
+            BlobContent::File(relpath) => Ok(Some(fs::read(root_dir.join(relpath))?)),
         };
         if self.inner.read_pool.quiet && matches!(&result, Ok(None)) {
             self.inner.offline_missing_blobs.fetch_add(1, Ordering::Relaxed);
@@ -1856,13 +1797,12 @@ impl Store {
                 Option<String>,
                 i64,
                 String,
-                i64,
                 Option<String>,
                 Option<String>,
             )> = tx
                 .query_row_cached(
                     "SELECT fc.workspace_id, fc.path_key, fc.before_blake3, fc.call_id,
-                            fc.prepared_gseq, e.stream_id, e.at_ms,
+                            fc.prepared_gseq, e.stream_id,
                             fc.before_blob_hash, fc.after_blob_hash
                      FROM file_change fc
                      JOIN event e ON e.gseq = fc.prepared_gseq
@@ -1878,7 +1818,6 @@ impl Store {
                             row.get(5)?,
                             row.get(6)?,
                             row.get(7)?,
-                            row.get(8)?,
                         ))
                     },
                 )
@@ -1890,7 +1829,6 @@ impl Store {
                 fc_call_id,
                 prepared_gseq,
                 stream_id,
-                prepared_at_ms,
                 fc_before_blob_hash,
                 fc_after_blob_hash,
             )) = prep_row
@@ -1914,10 +1852,7 @@ impl Store {
             if let Some(seq) = current_seq {
                 let next_seq = seq + 1;
                 tx.execute_cached("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, stream_id])?;
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(prepared_at_ms);
+                let now_ms = clock::now_ms();
                 let ev_id = format!("ev-fc-abort-{id}-{next_seq}");
                 let payload_str = serde_json::json!({
                     "change_id": id,
@@ -2095,10 +2030,6 @@ fn tier_to_str(tier: Tier) -> &'static str {
         Tier::High => "high",
         Tier::XHigh => "xhigh",
     }
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

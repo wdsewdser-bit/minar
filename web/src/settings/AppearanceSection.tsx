@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { Choices } from "../components/Choices.tsx";
+import { SettingsCard, SettingsRow } from "../components/SettingsCard.tsx";
 import { ACCENTS, type AccentPref, type ThemePref } from "../prefs.ts";
 import { Toggle } from "../ui.tsx";
 
@@ -33,14 +34,7 @@ export function AppearanceSection(props: {
 }) {
   return (
     <div class="settings-v2-stack">
-      <section class="sv2-card">
-        <div class="sv2-card-head">
-          <div>
-            <h3 class="sv2-card-title">主题与色彩</h3>
-            <p class="sv2-card-sub">切换即可实时预览效果，点击底部“保存”后记住本设备偏好。</p>
-          </div>
-        </div>
-
+      <SettingsCard title="主题与色彩" sub="切换即可实时预览效果，点击底部“保存”后记住本设备偏好。">
         <Choices
           label="主题"
           class="sv2-theme-grid"
@@ -67,11 +61,7 @@ export function AppearanceSection(props: {
         </Choices>
 
         <div class="sv2-card-body">
-          <div class="row">
-            <div class="row-l">
-              <div>强调色</div>
-              <div class="row-d">用于主按钮、高亮标签与当前选中项提示。</div>
-            </div>
+          <SettingsRow title="强调色" desc="用于主按钮、高亮标签与当前选中项提示。">
             <div class="settings-accents" role="radiogroup" aria-label="强调色">
               <For each={ACCENTS}>
                 {([id, label]) => (
@@ -89,59 +79,49 @@ export function AppearanceSection(props: {
                 )}
               </For>
             </div>
-          </div>
+          </SettingsRow>
         </div>
-      </section>
+      </SettingsCard>
 
-      <section class="sv2-card">
-        <div class="sv2-card-head">
-          <div>
-            <h3 class="sv2-card-title">消息、草稿与桌面通知</h3>
-            <p class="sv2-card-sub">仅保存在当前浏览器本机偏好中。</p>
-          </div>
-        </div>
+      <SettingsCard title="消息、草稿与桌面通知" sub="仅保存在当前浏览器本机偏好中。">
         <div class="sv2-card-body">
           <Show when={props.hasLocalDrafts}>
-            <div class="row">
-              <div class="row-l">
-                <div>本机保存文字草稿</div>
-                <div class="row-d">
-                  仅在此浏览器保存最近 12 个会话的输入草稿（7 天内可恢复，不存附件）；关闭或注销时自动清除。
-                </div>
-              </div>
+            <SettingsRow
+              title="本机保存文字草稿"
+              desc="仅在此浏览器保存最近 12 个会话的输入草稿（7 天内可恢复，不存附件）；关闭或注销时自动清除。"
+            >
               <Toggle
                 label="本机保存文字草稿"
                 checked={props.appearance.local}
                 onChange={(local) => props.onEdit({ local })}
               />
-            </div>
+            </SettingsRow>
           </Show>
-          <div class="row">
-            <div class="row-l">
-              <div>显示消息时间</div>
-              <div class="row-d">在每条消息旁按本机时区显示发送时间。</div>
-            </div>
+          <SettingsRow title="显示消息时间" desc="在每条消息旁按本机时区显示发送时间。">
             <Toggle label="消息时间" checked={props.appearance.time} onChange={(time) => props.onEdit({ time })} />
-          </div>
-          <div class="row">
-            <div class="row-l">
-              <div>后台完成桌面通知</div>
-              <div class="row-d">标签页位于后台时，回合完成、失败、需要权限审批或订阅额度快用完时推送浏览器通知。</div>
-              <Show when={props.notifyPerm === "denied"}>
-                <div class="row-d danger-text">浏览器已拒绝通知权限，请在网站权限设置中允许后再开启。</div>
-              </Show>
-              <Show when={props.notifyPerm === "unsupported"}>
-                <div class="row-d">当前浏览器环境不支持桌面通知。</div>
-              </Show>
-            </div>
+          </SettingsRow>
+          <SettingsRow
+            title="后台完成桌面通知"
+            desc="标签页位于后台时，回合完成、失败、需要权限审批或订阅额度快用完时推送浏览器通知。"
+            note={
+              <>
+                <Show when={props.notifyPerm === "denied"}>
+                  <div class="row-d danger-text">浏览器已拒绝通知权限，请在网站权限设置中允许后再开启。</div>
+                </Show>
+                <Show when={props.notifyPerm === "unsupported"}>
+                  <div class="row-d">当前浏览器环境不支持桌面通知。</div>
+                </Show>
+              </>
+            }
+          >
             <Toggle
               label="完成通知"
               checked={props.appearance.notify}
               onChange={(notify) => props.onEdit({ notify })}
             />
-          </div>
+          </SettingsRow>
         </div>
-      </section>
+      </SettingsCard>
     </div>
   );
 }

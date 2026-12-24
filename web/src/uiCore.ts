@@ -1,5 +1,5 @@
 import { createSignal, getListener, onCleanup, type Signal } from "solid-js";
-import { compareDecimal } from "./stateCore.ts";
+import { compareSeq } from "./lib/seq.ts";
 import type { ChildNote } from "./subagentCore.ts";
 import type { SessionView } from "./types.ts";
 
@@ -98,7 +98,7 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
     else groups.set(key, [update]);
   }
   return Array.from(groups, ([id, group]) => {
-    group.sort((a, b) => compareDecimal(a.seq, b.seq));
+    group.sort((a, b) => compareSeq(a.seq, b.seq));
     const title = [...group].reverse().find((note) => note.entry)?.entry?.title ?? id ?? "其他记录";
     const latest = group.pop()!;
     return { id, title, latest, history: group };
@@ -106,7 +106,7 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
     (a, b) =>
       Number(!a.id) - Number(!b.id) ||
       ledgerRank(a.latest.status ?? "") - ledgerRank(b.latest.status ?? "") ||
-      compareDecimal(b.latest.seq, a.latest.seq),
+      compareSeq(b.latest.seq, a.latest.seq),
   );
 }
 

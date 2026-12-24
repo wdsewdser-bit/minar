@@ -13,6 +13,7 @@ pub mod features;
 pub mod handoff_prompt;
 pub mod ids;
 pub mod rpc;
+pub mod text;
 pub mod tiers;
 
 pub use backend::{

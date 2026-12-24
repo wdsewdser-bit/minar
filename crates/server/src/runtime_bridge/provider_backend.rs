@@ -2,6 +2,8 @@
 
 use super::*;
 use harness_types::backend::StableDeveloperPrefix;
+use harness_types::text::clip_chars;
+use harness_types::{is_agy_kind, is_claude_kind};
 use stored_settings::{machine_features, session_features};
 
 pub(super) fn make_retry_observer(
@@ -329,7 +331,7 @@ impl RuntimeBackend for SessionBackend {
     }
     fn map_auto_effort(&self, provider: &ProviderId, model: &str, effort: ThinkingLevel) -> Option<ThinkingLevel> {
         let kind = self.tier_cache_provider_kind(provider);
-        if matches!(kind.as_str(), "claude" | "claude-bridge") {
+        if is_claude_kind(&kind) {
             if let Some(capability) = self.registry.thinking_capability(provider.as_str(), model) {
                 if capability["supports_effort"] != true {
                     return None;
@@ -503,7 +505,7 @@ impl RuntimeBackend for SessionBackend {
     fn max_output_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         let entry = self.registry.get_provider(provider.as_str())?;
         // Claude 通道由 SDK 自己管理输出上限 / The Claude bridge manages its own output limit.
-        if entry.kind.starts_with("claude") {
+        if is_claude_kind(&entry.kind) {
             return None;
         }
         self.registry.capability_table().resolve(provider.as_str(), &entry.kind, model).map(|cap| cap.max_output_tokens)
@@ -516,12 +518,12 @@ impl RuntimeBackend for SessionBackend {
     }
     fn capabilities_for(&self, provider_id: &ProviderId) -> RequestCapabilities {
         match self.registry.get_provider(provider_id.as_str()) {
-            Some(e) if e.kind.starts_with("claude") => self
+            Some(e) if is_claude_kind(&e.kind) => self
                 .registry
                 .claude_bridge()
                 .map(|b| b.session_capabilities(&self.session_id))
                 .unwrap_or_else(RequestCapabilities::claude_subscription),
-            Some(e) if e.kind == "agy" => {
+            Some(e) if is_agy_kind(&e.kind) => {
                 if self.registry.session_agy_gateway_enabled(&self.session_id) {
                     self.registry.agy_gateway().capabilities()
                 } else {
@@ -549,7 +551,7 @@ impl RuntimeBackend for SessionBackend {
     fn input_boundary(&self, sid: &SessionId, provider: &ProviderId, run: &RunId) -> harness_runtime::InputBoundary {
         use harness_runtime::InputBoundary;
         match self.registry.get_provider(provider.as_str()) {
-            Some(entry) if matches!(entry.kind.as_str(), "claude" | "claude-bridge") => {
+            Some(entry) if is_claude_kind(&entry.kind) => {
                 if self
                     .registry
                     .claude_bridge()
@@ -560,7 +562,7 @@ impl RuntimeBackend for SessionBackend {
                     InputBoundary::NextTurn
                 }
             }
-            Some(entry) if entry.kind == "agy" => {
+            Some(entry) if is_agy_kind(&entry.kind) => {
                 let pinned = self
                     .registry
                     .run_live_states
@@ -666,13 +668,13 @@ impl RuntimeBackend for ProviderRegistry {
         }
         for registered in map.values() {
             let e = &registered.entry;
-            if e.kind == "claude-bridge" || e.kind == "claude" {
+            if is_claude_kind(&e.kind) {
                 return self
                     .claude_bridge()
                     .map(|cb| cb.capabilities())
                     .unwrap_or_else(RequestCapabilities::claude_subscription);
             }
-            if e.kind == "agy" {
+            if is_agy_kind(&e.kind) {
                 return RequestCapabilities::agy_cli();
             }
         }
@@ -735,7 +737,7 @@ impl ProviderRegistry {
         }
         let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
             // These routes can resume a native transcript or execute tools.
-            if matches!(entry.kind.as_str(), "agy" | "claude" | "claude-bridge") {
+            if is_agy_kind(&entry.kind) || is_claude_kind(&entry.kind) {
                 return None;
             }
             let table = self.capability_table();
@@ -902,7 +904,7 @@ impl ProviderRegistry {
         let safety_switch =
             self.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
         let agy_bridge = self.agy_bridge();
-        let agy_gateway = provider.as_ref().filter(|(entry, _)| entry.kind == "agy").map(|_| self.agy_gateway());
+        let agy_gateway = provider.as_ref().filter(|(entry, _)| is_agy_kind(&entry.kind)).map(|_| self.agy_gateway());
         let keeper_http = self.keeper_http();
         let native_stream_tracker = Arc::clone(&self.native_stream_tracker);
         let claude_bridge = self.claude_bridge();
@@ -918,7 +920,7 @@ impl ProviderRegistry {
             .unwrap_or_else(|| request.model_id.clone());
 
         let claude_supports_effort = provider.as_ref().is_some_and(|(entry, _)| {
-            matches!(entry.kind.as_str(), "claude" | "claude-bridge")
+            is_claude_kind(&entry.kind)
                 && self.thinking_capability(&entry.id, &expanded_model).map_or_else(
                     || {
                         harness_providers::auto_effort::map_effort(&entry.kind, &expanded_model, ThinkingLevel::High)
@@ -930,9 +932,6 @@ impl ProviderRegistry {
         let resolved_window =
             provider.as_ref().map(|(entry, _)| self.resolve_context_window(&entry.id, &request.model_id));
         let context_window = resolved_window.map(|r| r.tokens);
-        let context_window_source = resolved_window.map(|r| r.source.as_str().to_owned());
-        let physical_window = resolved_window.and_then(|r| r.physical_window);
-        let clamped = resolved_window.is_some_and(|r| r.clamped);
 
         Box::pin(async move {
             let (entry, cache_registration) = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -956,7 +955,7 @@ impl ProviderRegistry {
             // 回合开始时读一次 agy_gateway 开关并锁死在 TurnLiveState 中，整轮工具循环保持路由不变。
             let (agy_gateway_enabled, emit_started) = {
                 let mut st = live_state.lock().expect("live_state");
-                let pinned_gw = if entry.kind == "agy" {
+                let pinned_gw = if is_agy_kind(&entry.kind) {
                     *st.agy_gateway_route.get_or_insert_with(|| {
                         resume_store
                             .as_ref()
@@ -1007,12 +1006,7 @@ impl ProviderRegistry {
                 model_id: request.model_id.clone(),
                 effective_model_id: expanded_model.clone(),
                 quota_bucket_id: metering_bucket,
-                window: StepWindow {
-                    tokens: context_window,
-                    source: context_window_source,
-                    physical: physical_window,
-                    clamped,
-                },
+                window: resolved_window.map(StepWindow::from).unwrap_or_default(),
                 thinking: request.thinking,
                 route: route.to_owned(),
                 billing_profile,
@@ -1056,9 +1050,7 @@ impl ProviderRegistry {
                     message: format!("could not persist run start: {error}"),
                 })?;
             }
-            if dispatch.is_some()
-                && (matches!(entry.kind.as_str(), "claude-bridge" | "claude")
-                    || (entry.kind == "agy" && !agy_gateway_enabled))
+            if dispatch.is_some() && (is_claude_kind(&entry.kind) || (is_agy_kind(&entry.kind) && !agy_gateway_enabled))
             {
                 if let Some(dispatch) = &dispatch {
                     dispatch.remove_planned_messages(&mut request.messages);
@@ -1085,13 +1077,13 @@ impl ProviderRegistry {
                     }
                 }
             }
-            if (auto_handoff.is_some() || safety_switch) && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
+            if (auto_handoff.is_some() || safety_switch) && !is_claude_kind(&entry.kind) {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
-            if !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
+            if !is_claude_kind(&entry.kind) {
                 agy_mcp.set_team_access(&session_id, false, false, false);
             }
-            if entry.kind == "claude-bridge" || entry.kind == "claude" {
+            if is_claude_kind(&entry.kind) {
                 // A host tool can stop the native provider without cancelling the actor step that drains it.
                 let cancel = cancel.child_token();
                 let claude = claude_bridge
@@ -1586,7 +1578,7 @@ impl ProviderRegistry {
                     LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
                 return Ok(with_request_backend(wrapped, identity));
             }
-            if entry.kind == "agy" {
+            if is_agy_kind(&entry.kind) {
                 identity.route = "agy_native".to_owned();
                 let cancel = cancel.child_token();
                 request.model_id = expanded_model;
@@ -1960,7 +1952,7 @@ pub(super) fn append_team_offer(
     Some((offer.through, note))
 }
 
-/// 真实预取决策模型适配器：调用 low 档位 RequestProvider 并解析 JSON 切片决策。
+/// Puts the identity of the step in front of its events, so the actor stores it with the message.
 fn with_request_backend(stream: ModelStream, identity: StepIdentity) -> ModelStream {
     let item = harness_types::NativeItem {
         backend: identity.kind.clone(),
@@ -2114,11 +2106,11 @@ fn tool_line(block: &Block) -> Option<String> {
     match block {
         Block::ToolUse { name, input, .. } => {
             let args = serde_json::to_string(input).unwrap_or_default();
-            Some(format!("[tool call {name}({})]", clip_summary_snippet(&args, 120)))
+            Some(format!("[tool call {name}({})]", clip_chars(&args, 120, "...")))
         }
         Block::ToolResult { content, is_error, .. } => {
             let status = if *is_error { "error" } else { "ok" };
-            Some(format!("[tool result ({status}): {}]", clip_summary_snippet(content, 160)))
+            Some(format!("[tool result ({status}): {}]", clip_chars(content.trim(), 160, "...")))
         }
         _ => None,
     }
@@ -2177,16 +2169,6 @@ fn load_agy_last_route(
     Ok(LastAgyRoute { route, recorded: false })
 }
 
-fn clip_summary_snippet(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(max_chars).collect();
-        format!("{head}...")
-    }
-}
-
 fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
     let cutoff = match messages
         .iter()
@@ -2218,10 +2200,10 @@ fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
         for b in &m.blocks {
             match b {
                 Block::Text { text } if !text.trim().is_empty() => {
-                    parts.push(clip_summary_snippet(text, 300));
+                    parts.push(clip_chars(text.trim(), 300, "..."));
                 }
                 Block::SystemSquash { summary, .. } if !summary.trim().is_empty() => {
-                    parts.push(clip_summary_snippet(summary, 300));
+                    parts.push(clip_chars(summary.trim(), 300, "..."));
                 }
                 other => parts.extend(tool_line(other)),
             }

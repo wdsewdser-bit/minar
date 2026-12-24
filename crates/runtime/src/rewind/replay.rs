@@ -306,15 +306,8 @@ pub fn reconstruct_session_context_up_to(
                 tier2_compile_status,
                 ..
             } => {
-                pending_preflight_status = Some(
-                    if tier1_syntax_failed
-                        || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
-                    {
-                        PreflightCompileStatus::Failed
-                    } else {
-                        tier2_compile_status
-                    },
-                );
+                pending_preflight_status =
+                    Some(checked_preflight_status(tier1_syntax_passed, tier1_syntax_failed, tier2_compile_status));
             }
             PersistentEvent::MessageFinalized { message_id, role, content_ref, complete, .. } => {
                 let msg = decode_message_from_blob(store, &message_id, role, rec.seq, &content_ref, complete)?;

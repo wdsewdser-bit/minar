@@ -1,5 +1,6 @@
 //! Durable, account-level subscription readings for user runs.
 use super::*;
+use harness_types::is_claude_kind;
 
 const STARTED: &str = "run.quota.started";
 const MAX_AGE_MS: i64 = 60_000;
@@ -177,7 +178,7 @@ pub(super) fn on_turn_start(registry: &ProviderRegistry, sid: &str, run: &str, e
         }
         return;
     }
-    if !events.iter().filter_map(kind_of).any(|k| matches!(k.as_str(), "claude" | "claude-bridge")) {
+    if !events.iter().filter_map(kind_of).any(|k| is_claude_kind(&k)) {
         return;
     }
     if !registry.store().is_some_and(|s| enabled(&s, Some(sid))) {

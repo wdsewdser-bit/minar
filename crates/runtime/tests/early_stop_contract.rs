@@ -194,11 +194,12 @@ async fn resumes_once_per_user_turn_preserves_prefix_target_and_tools() {
         .blocks
         .iter()
         .any(|b| matches!(b,Block::HarnessNote{source,text} if source=="early_stop"&&text==CONTINUE_NOTE)));
-    let records = b.records.lock().unwrap();
-    assert_eq!(records.iter().filter(|r| r.2).count(), 2);
-    assert_eq!(records.iter().filter(|r| r.3 == "resume_limit").count(), 2);
-    assert_eq!(records[0].0.step_id.as_str(), format!("{}-step-1", records[0].0.run_id));
-    drop(records);
+    {
+        let records = b.records.lock().unwrap();
+        assert_eq!(records.iter().filter(|r| r.2).count(), 2);
+        assert_eq!(records.iter().filter(|r| r.3 == "resume_limit").count(), 2);
+        assert_eq!(records[0].0.step_id.as_str(), format!("{}-step-1", records[0].0.run_id));
+    }
     actor.shutdown().await.unwrap();
 }
 #[tokio::test]

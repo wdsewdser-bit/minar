@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
 import { type RevertReply, revertOutcome, undoableRevert } from "./interactionCore.ts";
 import { explainError } from "./lib/errors.ts";
+import { compareSeq } from "./lib/seq.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
 import { type ReviewedRevert, readRevertPreview, revertReviewedParams } from "./revertPreviewCore.ts";
 import { type HarnessRpcClient, RpcError } from "./rpc.tsx";
@@ -267,7 +268,7 @@ export function createRevert({
                 plan={review.plan}
                 stale={
                   target().sessionId !== activeSessionId() ||
-                  BigInt(activeSession()?.lastSeq ?? "0") > BigInt(review.plan.expected_seq)
+                  compareSeq(activeSession()?.lastSeq, review.plan.expected_seq) > 0
                 }
               />
             )}

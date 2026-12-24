@@ -1192,7 +1192,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("small.txt"), "small").unwrap();
     std::fs::File::create(root.join("large.bin")).unwrap().set_len(256 * 1024 * 1024).unwrap();
-    let (files, _, _, _, _, _) = collect_prefetch_context(&f.service.store, &sid, &root, &[], true, vec![]);
+    let files = collect_prefetch_context(&f.service.store, &sid, &root, &[], true, vec![]).hot_files;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "small.txt");
     for (features, skip) in [(HarnessFeatures::vanilla_classic(), false), (HarnessFeatures::ultra_saver(), true)] {
@@ -1208,9 +1208,9 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
             f.service.prefetch_slots.clone(),
         )
         .await;
-        assert!(result.0.is_empty());
-        assert!(result.1.is_empty());
-        assert!(result.2.is_empty());
+        assert!(result.hot_files.is_empty());
+        assert!(result.ledger_and_notes.is_empty());
+        assert!(result.recent_turns.is_empty());
     }
     let permit = f.service.prefetch_slots.clone().acquire_many_owned(2).await.unwrap();
     let result = collect_prefetch_bounded(
@@ -1225,7 +1225,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
         f.service.prefetch_slots.clone(),
     )
     .await;
-    assert!(result.0.is_empty());
+    assert!(result.hot_files.is_empty());
     drop(permit);
 }
 

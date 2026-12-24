@@ -280,7 +280,7 @@ fn execute_store_revert_inner(
         return Ok(None);
     }
     let operation_id = req.operation_id.clone().unwrap_or_else(|| OperationId(next_uid("op-revert")));
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
     let intent_id = match &prepared_files {
         Some((prepared, _)) => persist_rewind_intent(
             store,

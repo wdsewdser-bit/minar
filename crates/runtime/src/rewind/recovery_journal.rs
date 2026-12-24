@@ -69,7 +69,7 @@ pub(super) fn persist_rewind_intent(
     let session_id = session_id.clone();
     let journal_stream = rewind_journal_stream_id(workspace_id);
     let id = next_uid("ev-rewind-intent");
-    Ok(Some(store.write_with_snapshot_blobs(move |tx, put_snapshot| {
+    Ok(Some(store.write_with_blobs(move |tx, blobs| {
         // Scope pending recovery lock per workspace (plus any legacy global journal entry)
         // so unrelated workspaces never block each other.
         let pending: bool = tx.query_row(
@@ -85,7 +85,7 @@ pub(super) fn persist_rewind_intent(
         for (file, bytes) in entries {
             if let Some(bytes) = bytes {
                 let hash = file.original_blob.as_deref().expect("sampled file hash");
-                if hashes.insert(hash.to_owned()) && put_snapshot(&bytes)?.blake3 != hash {
+                if hashes.insert(hash.to_owned()) && blobs.put_snapshot(tx, &bytes)?.blake3 != hash {
                     return Err(StoreError::InvalidArgument("rewind snapshot does not match sampled hash".into()));
                 }
             }
@@ -182,15 +182,18 @@ fn recover_rewind_file(store: &Store, root: &Path, file: &RewindIntentFile) -> R
     Ok(None)
 }
 
+/// Open journal entries, newest first. The journal streams are looked up in the small stream table: a LIKE on
+/// event.stream_id cannot use an index and made every cold start read the whole event table.
+const OPEN_INTENTS: &str = "SELECT e.event_id,e.type,m.value_json FROM event e
+     LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id
+     WHERE e.stream_id IN (SELECT id FROM stream WHERE id=?1 OR id LIKE ?2) AND e.type IN (?3,?4)
+     ORDER BY e.gseq DESC";
+
 /// Run on cold startup, before sessions and workspace writers are resumed.
 pub fn recover_interrupted_reverts(store: &Store) -> Result<(), StoreError> {
     let intents = store.read_with(|conn| {
         let workspace_journal_like = format!("{REWIND_JOURNAL}:%");
-        let mut stmt = conn.prepare(
-            "SELECT e.event_id,e.type,m.value_json FROM event e
-             LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id
-             WHERE (e.stream_id=?1 OR e.stream_id LIKE ?2) AND e.type IN (?3,?4) ORDER BY e.gseq DESC",
-        )?;
+        let mut stmt = conn.prepare(OPEN_INTENTS)?;
         let rows = stmt
             .query_map((REWIND_JOURNAL, workspace_journal_like.as_str(), REWIND_PENDING, REWIND_COMPLETE), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
@@ -260,7 +263,7 @@ fn report_unrestored_files_in_tx(tx: &Transaction<'_>, id: &str, intent: &Rewind
         event_id: &format!("{id}-notice"),
         stream_id: intent.session_id.as_str(),
         kind: "provider.warning",
-        at_ms: now_unix_ms(),
+        at_ms: clock::now_ms(),
         operation_id: None,
         run_id: None,
         payload: &json!({
@@ -272,5 +275,26 @@ fn report_unrestored_files_in_tx(tx: &Transaction<'_>, id: &str, intent: &Rewind
         // The session may have been deleted meanwhile.
         Ok(_) | Err(StoreError::NotFound { .. }) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_store::StoreConfig;
+
+    #[test]
+    fn looking_for_interrupted_reverts_does_not_read_the_event_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        let plan: Vec<String> = store
+            .read_with(|conn| {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {OPEN_INTENTS}"))?;
+                let rows = stmt.query_map((REWIND_JOURNAL, "x:%", REWIND_PENDING, REWIND_COMPLETE), |r| r.get(3))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(plan.iter().any(|step| step.starts_with("SEARCH e USING INDEX")), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.starts_with("SCAN e")), "{plan:?}");
     }
 }
