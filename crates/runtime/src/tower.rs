@@ -905,9 +905,8 @@ impl TowerEngine {
         let image_ttl_turns = features.effective_image_ttl_turns(self.config.image_ttl_turns);
         // Fold expired unpinned images strictly at this window transition (epoch boundary),
         // computing turn age against the full pre-handoff window before selecting retained messages.
-        let folded_window = fold_expired_images(window_messages, image_ttl_turns);
-        let folded_combined = fold_expired_images(&combined_messages, image_ttl_turns);
         let retained_messages = if live_briefs && self.delegation_tools_schema.is_none() {
+            let folded_window = fold_expired_images(window_messages, image_ttl_turns);
             let mut keep = vec![false; folded_window.len()];
             let trigger_idx = folded_window
                 .iter()
@@ -942,6 +941,7 @@ impl TowerEngine {
             mark_resumed_turn_trigger(&folded_window, &mut retained);
             retained
         } else if self.delegation_tools_schema.is_some() {
+            let folded_combined = fold_expired_images(&combined_messages, image_ttl_turns);
             let mut keep = vec![false; folded_combined.len()];
             for (idx, msg) in folded_combined.iter().enumerate() {
                 if msg.is_pinned {
@@ -1238,6 +1238,13 @@ impl TowerEngine {
         window_messages: &[Message],
         image_ttl_turns: u64,
     ) -> SkeletalTowerInput {
+        // The handoff message carries the standing rules of open tasks; a finished task keeps its own.
+        // The last note of a task holds its status.
+        let task_status: BTreeMap<_, _> = if self.omit_standing_notes {
+            self.state.notes.iter().map(|note| (note.task_key.as_deref(), note.status.as_deref())).collect()
+        } else {
+            BTreeMap::new()
+        };
         SkeletalTowerInput {
             budget,
             core_ledger_summary: self.state.core_ledger_summary.clone(),
@@ -1248,15 +1255,9 @@ impl TowerEngine {
                 .iter()
                 .cloned()
                 .map(|mut note| {
-                    // Only open tasks: the handoff message carries theirs, not a finished task's.
-                    let open = self
-                        .state
-                        .notes
-                        .iter()
-                        .rev()
-                        .find(|n| n.task_key == note.task_key)
-                        .is_some_and(|n| matches!(n.status.as_deref(), Some("active" | "blocked")));
-                    if self.omit_standing_notes && open && note.id.starts_with("bridge-ledger-") {
+                    let status = task_status.get(&note.task_key.as_deref()).copied().flatten();
+                    let open = matches!(status, Some("active" | "blocked"));
+                    if open && note.id.starts_with("bridge-ledger-") {
                         if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&note.content) {
                             entry.remove("standing");
                             note.content = serde_json::Value::Object(entry).to_string();
