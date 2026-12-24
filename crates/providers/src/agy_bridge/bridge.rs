@@ -772,11 +772,10 @@ impl AgyBridge {
                     if !prev.cancel_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         let _ = prev.cancel_tx.send(());
                     }
-                    if !prev.finished.load(std::sync::atomic::Ordering::Acquire) {
-                        tokio::select! {
-                            _ = notified => {}
-                            _ = tokio::time::sleep(config.tool_grace_period + Duration::from_secs(2)) => {}
-                        }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        _ = tokio::time::sleep(config.tool_grace_period + Duration::from_secs(2)) => {}
                     }
                 }
             }
@@ -1258,7 +1257,7 @@ impl AgyBridge {
                         let (exhausted, reset_time) = match &snap {
                             Some(s) => {
                                 let b = s.bucket_for_model(&model_id);
-                                (b.is_exhausted(), b.earliest_reset_time().map(str::to_owned))
+                                (b.is_exhausted(), b.usable_again_at().map(str::to_owned))
                             }
                             None => (false, None),
                         };
