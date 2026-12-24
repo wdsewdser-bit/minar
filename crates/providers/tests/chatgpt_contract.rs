@@ -1,4 +1,4 @@
-//! W08 OAuth/ChatGPT 离线契约；仅使用内存 keyring 和假传输。
+//! Offline contract of the ChatGPT login and channel, with a keyring in memory and a fake transport.
 //! W08 offline OAuth/ChatGPT contracts; memory keyring and fake transports only.
 use harness_providers::{
     chatgpt::*,
@@ -526,7 +526,7 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
     assert!(!format!("{:?}", seen[0]).contains("access-old"));
 }
 
-/// 结构化 HTTP 状态与授权换代的离线回归测试。
+/// Structured HTTP states and changes of the authorization.
 /// Offline regressions for structured HTTP status and authorization generations.
 #[cfg(feature = "chatgpt-experimental")]
 mod status_and_generation {
@@ -586,7 +586,7 @@ mod status_and_generation {
                         401
                     }
                 };
-                // body 故意误导，确保代码只依据结构化状态分支。
+                // The body misleads on purpose: only the structured state may count.
                 // Deliberately misleading body ensures branching uses structured status only.
                 Err(HttpTransportError::Status(HttpStatusFailure {
                     status,
@@ -741,7 +741,7 @@ mod status_and_generation {
             let p = p.clone();
             tokio::spawn(async move { p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await })
         };
-        // 在首个刷新持锁时释放旧 401，覆盖等待者复用结果的路径。
+        // Release the old 401 while the first refresh holds the lock: those who wait take its result.
         // Release the old 401 while the first refresh holds the lock to exercise waiter reuse.
         t.started.notified().await;
         release.notify_one();

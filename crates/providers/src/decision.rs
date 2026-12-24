@@ -46,11 +46,11 @@ pub fn effort_question() -> Value {
 }
 
 pub const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
-/// 预热节流窗口：同一后端 N 秒内只预热一次 / One warm-up per backend per throttle window.
+/// One warm-up per backend per throttle window.
 pub const WARM_INTERVAL: Duration = Duration::from_secs(30);
-/// 连接池空闲保活需长于节流窗口，预热建立的连接才能跨回合复用 / Idle keep-alive outlives the warm window.
+/// Idle keep-alive outlives the warm window.
 pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-/// TCP keepalive 探测间隔 / TCP keepalive probe interval.
+/// TCP keepalive probe interval.
 pub const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -64,13 +64,14 @@ pub struct DecisionConfig {
     pub prefetch_threshold: f64,
     pub relevance_threshold: f64,
     pub max_files: usize,
-    /// 预取模式：agent = 只读低档子代理调查（默认），local = 本地确定性 grep 定位，low = 原 low 模型定位。
+    /// Who looks for context before a turn: `agent` is a read-only subagent at a low level (default), `local` a deterministic
+    /// grep, `low` the decision model.
     /// Prefetch mode: agent (readonly low subagent, default), local (deterministic grep), or low (legacy low-model locate).
     pub prefetch_mode: String,
-    /// agent 模式下子代理调查时间上限（毫秒，默认 30000）。
+    /// Time limit of that subagent in milliseconds (30000 by default).
     /// Subagent investigation timeout in milliseconds under agent mode (default 30000).
     pub prefetch_subagent_timeout_ms: u64,
-    /// 旧版行段定位字段（向后兼容旧配置）。
+    /// Old fields of the range lookup, still read from old configurations.
     /// Legacy line-range locator field kept for backward compatibility.
     pub prefetch_locate: String,
     /// Opt-in PREFETCH-NEXT; cost gate can be disabled for controlled fault probes.
@@ -510,8 +511,8 @@ impl DecisionBackend {
             .filter(|(g, at, _)| *g == gen && at.elapsed() < Duration::from_secs(60))
             .map(|(_, _, keys)| keys.clone())
     }
-    /// 缓存过期（同一配置代）时先返回旧密钥，同时后台刷新一次；读密钥要起 PowerShell（约 300ms），
-    /// 回合间隔超过 60 秒时原来每轮都同步等这一下。
+    /// An expired key of the same configuration is used once more while it is read again in the background: reading it starts
+    /// PowerShell (about 300 ms), which every turn after a minute of silence used to wait for.
     /// Stale keys of the current config generation are returned at once while one background refresh
     /// runs; the lookup spawns PowerShell (~300ms), which previously blocked every turn spaced >60s apart.
     fn stale_keys_refreshing(&self, config: &DecisionConfig) -> Option<Vec<String>> {
@@ -591,7 +592,8 @@ impl DecisionBackend {
     pub fn set_audit_sink(&self, sink: AuditSink) {
         *self.sink.lock().expect("decision audit") = Some(sink);
     }
-    /// 决策 API 共用的连接池：90 秒空闲保活 + TCP keepalive，预热建立的连接才能跨回合复用。
+    /// Connection pool of the decision API: 90 s idle and TCP keepalive, so that a warm connection is still there at the next
+    /// turn.
     /// Shared pool with a 90s idle timeout and TCP keepalive so a pre-warmed socket survives between turns.
     fn http_client(&self) -> Option<reqwest::Client> {
         let mut cached = self.client.lock().expect("decision client");
@@ -600,17 +602,17 @@ impl DecisionBackend {
         }
         cached.clone()
     }
-    /// 预热决策 API 的连接池，供下一次真实决策直接复用（8787 冷连接约 1s、热连接约 0.56s）。
-    /// 不阻塞调用方：节流后 spawn 异步任务；未启用、配置无效或无可用密钥时什么都不做。
+    /// Opens a connection to the decision API for the next decision (a cold one costs about 1 s, a warm one 0.56 s).
+    /// Returns at once. The task is throttled, and does nothing if decisions are off, misconfigured or without a key.
     /// Warm the decision connection pool. Never blocks: the work is spawned as a task after throttling,
     /// and a disabled backend, invalid config or missing keys do nothing at all.
     pub fn warm(&self) {
         let _ = self.warm_spawn();
     }
-    /// 测试可等待的预热入口 / Warm-up entry point whose task the tests can await.
+    /// Warm-up entry point whose task the tests can await.
     fn warm_spawn(&self) -> Option<tokio::task::JoinHandle<()>> {
         let config = self.stored_config();
-        // 决策后端默认关闭（prefetch_backend=low）：预热是空操作 / Disabled by default: a no-op.
+        // Disabled by default: a no-op.
         if (config.prefetch_backend != "gemini" && !config.early_stop && !config.auto_tier && !config.auto_tier_shadow)
             || !config.valid()
         {
@@ -1024,7 +1026,7 @@ impl DecisionBackend {
     }
 }
 
-/// 预热共用的 HTTP 连接池 / HTTP pool shared by warm-up and real decisions.
+/// HTTP pool shared by warm-up and real decisions.
 fn build_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -1033,7 +1035,7 @@ fn build_client() -> Option<reqwest::Client> {
         .build()
         .ok()
 }
-/// 预热只打决策 API 同一 host 的根路径：不调用生成接口，不消耗模型额度。
+/// Only asks for the root path of that host: no generation, no quota.
 /// Warm-up hits the bare origin of the decision host: no generation endpoint, no model quota.
 fn warm_url(endpoint: &str) -> Option<String> {
     let url = reqwest::Url::parse(endpoint).ok()?;
@@ -1041,7 +1043,7 @@ fn warm_url(endpoint: &str) -> Option<String> {
     let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
     Some(format!("{}://{host}{port}/", url.scheme()))
 }
-/// 预热结果写入审计事件（phase="warm"），失败静默但留痕 / Warm results become audit events.
+/// Warm results become audit events.
 fn warm_audit(sink: &Mutex<Option<AuditSink>>, result: Value, reason: Option<String>, duration_ms: u64) {
     if let Some(sink) = sink.lock().expect("decision audit").as_ref() {
         sink(DecisionAudit {
@@ -1087,7 +1089,7 @@ async fn warm_connection(
             keys
         }
     };
-    // 密钥不可用时什么都不做 / No usable key means no request at all.
+    // No usable key means no request at all.
     if keys.is_empty() {
         return;
     }
@@ -1253,7 +1255,7 @@ mod tests {
         assert!(matches!(bad, DecisionResult::Unavailable(_)));
     }
 
-    /// 预热节流：连续触发只发一次请求；后端关闭（默认 low）时不发任何请求。
+    /// Repeated calls send one request; a disabled backend (low, the default) sends none.
     /// Warm-up throttle: repeated triggers send one request; a disabled backend sends none.
     #[tokio::test]
     async fn warm_up_is_throttled_and_never_runs_when_the_backend_is_disabled() {

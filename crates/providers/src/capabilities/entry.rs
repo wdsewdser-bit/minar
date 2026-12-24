@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::levels::{advertised_upper_effort, closest_level, dedupe_sorted_levels};
 use crate::prefetch_cost::TokenPrices;
 
-/// 模型能力条目来源（优先级：Override > Dynamic > Builtin）/ Provenance layer for capability entry.
+/// Where an entry comes from. Override wins over Dynamic, Dynamic over Builtin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelCapabilitySource {
@@ -17,7 +17,7 @@ pub enum ModelCapabilitySource {
     Override,
 }
 
-/// Anthropic 模型关闭思考（`ThinkingLevel::Off`）时的协议行为 / Anthropic behavior when thinking is Off.
+/// Anthropic behavior when thinking is Off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnthropicOffBehavior {
@@ -26,7 +26,7 @@ pub enum AnthropicOffBehavior {
     BetweenTools,
 }
 
-/// Anthropic Adaptive 模型允许的最高 effort 档位 / Maximum supported wire effort for Anthropic Adaptive models.
+/// Maximum supported wire effort for Anthropic Adaptive models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnthropicMaxEffort {
@@ -44,7 +44,7 @@ pub enum AnthropicThinkingMode {
     None,
 }
 
-/// OpenAI 推理能力档位支持 / OpenAI reasoning effort capability profile.
+/// OpenAI reasoning effort capability profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OpenAiReasoningMode {
@@ -57,7 +57,7 @@ pub enum OpenAiReasoningMode {
     None,
 }
 
-/// DeepSeek 思考能力支持 / DeepSeek thinking capability profile.
+/// DeepSeek thinking capability profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeepSeekThinkingMode {
@@ -65,16 +65,16 @@ pub enum DeepSeekThinkingMode {
     AlwaysOn,
 }
 
-/// 供应商侧思维档位协议描述 / Provider-specific thinking/reasoning mode descriptor.
+/// Provider-specific thinking/reasoning mode descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "family", rename_all = "snake_case")]
 pub enum ProviderThinkingMode {
     Anthropic(AnthropicThinkingMode),
     OpenAi(OpenAiReasoningMode),
     DeepSeek(DeepSeekThinkingMode),
-    /// AGY 等通过展开模型名切换思考档位的协议 / Variant-expanded model IDs (no independent wire effort).
+    /// Variant-expanded model IDs (no independent wire effort).
     Agy,
-    /// 自定义/动态模型（按 `supported_thinking_levels` 描述）/ Generic dynamic/custom profile.
+    /// Any other model; `supported_thinking_levels` says what it can do.
     Fixed,
 }
 
@@ -119,7 +119,7 @@ pub type DynamicModelCapabilities = ModelCapabilityPatch;
 /// Kept in the settings.
 pub type ModelCapabilityOverride = ModelCapabilityPatch;
 
-/// 单个模型在统一能力表中的登记项 / Unified model entry in the capability table.
+/// Unified model entry in the capability table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelCapabilityEntry {
     pub provider_id: ProviderId,
@@ -136,24 +136,24 @@ pub struct ModelCapabilityEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices: Option<TokenPrices>,
     pub source: ModelCapabilitySource,
-    /// 档位变体映射：`ThinkingLevel -> 实际线上传输模型名`（如 `High -> "gemini-4-argon-high"`）。
+    /// The name on the wire of each level, e.g. `High -> "gemini-4-argon-high"`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_variants: BTreeMap<ThinkingLevel, String>,
-    /// 展开模型名对应的独立上下文窗口（用于区分同一底模不同档位变体的历史窗口差异）。
+    /// Context windows of single names on the wire, where the levels of a model differ.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variant_context_windows: BTreeMap<String, u64>,
-    /// 规范化别名（如 `"haiku"` -> `"claude-haiku-5-5"`）。
+    /// Other names of the model (`"haiku"` for `"claude-haiku-5-5"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_aliases: Vec<String>,
 }
 
 impl ModelCapabilityEntry {
-    /// 默认缓存有效期（秒）/ Default cache TTL in seconds.
+    /// Default cache TTL in seconds.
     pub fn default_cache_ttl_secs(&self) -> u64 {
         self.capabilities.cache_ttl_secs
     }
 
-    /// 是否支持视觉输入 / Whether vision input is supported.
+    /// Whether vision input is supported.
     pub fn supports_vision(&self) -> bool {
         self.capabilities.supports_vision
     }

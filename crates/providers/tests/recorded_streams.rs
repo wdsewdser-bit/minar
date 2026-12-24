@@ -186,7 +186,7 @@ fn sample_message(id: &str, seq: u64, role: Role, blocks: Vec<Block>, complete: 
     }
 }
 
-// 所有原生 API 都须保留系统折叠前缀 / Every native API must retain system squash prefixes.
+// Every native API must retain system squash prefixes.
 #[test]
 fn w17_system_squash_is_present_in_all_native_wire_prefixes() {
     let marker = "W17_NATIVE_SNAPSHOT_DIFF";
@@ -569,7 +569,7 @@ fn a_claude_model_thinks_at_the_closest_level_it_has_and_shows_a_summary() {
 #[test]
 fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
     let mut req = base_prepared_request("anthropic", "claude-fable-5-2");
-    // 在活跃用户回合 m3 之后加入工具调用轮次（m4 complete=true 与 m5 tool_result）
+    // A tool loop after the active user message m3 (m4 complete=true, m5 tool_result)
     req.messages.push(sample_message(
         "m4",
         4,
@@ -601,7 +601,7 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
         false,
     ));
 
-    // 默认：不清除也不剥离，历史思维原样保留
+    // Default: nothing is cleared or stripped
     let provider = AnthropicProvider::new(anthropic_test_config());
     let p_default = provider.build_payload(&req).unwrap();
     assert!(p_default.get("context_management").is_none());
@@ -612,7 +612,7 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
         .any(|b| b["type"] == "thinking" && b["signature"] == "sig_hist"));
     assert!(!provider.capabilities().can_strip_thinking_in_window);
 
-    // 模式 1：启用服务端 clear_thinking_20251015 -> 不在客户端改写历史前缀
+    // clear_thinking_20251015 on the server: the history is not rewritten here
     let mut cfg_server = anthropic_test_config();
     cfg_server.strip_historical_thinking = true;
     cfg_server.emit_clear_thinking_edit = true;
@@ -623,7 +623,7 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
     let m4_blocks = p_server["messages"][3]["content"].as_array().unwrap();
     assert!(m4_blocks.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig_active"));
 
-    // 模式 2：关闭服务端 Edit 且启用剥离 -> 仅剥离 active_turn_start 之前的历史回合 m2，活跃工具循环 m4 必须保留
+    // No edit on the server, but stripping: only m2 before active_turn_start loses its thinking, the active loop m4 keeps it
     let mut cfg_client = anthropic_test_config();
     cfg_client.strip_historical_thinking = true;
     cfg_client.emit_clear_thinking_edit = false;
@@ -668,7 +668,7 @@ fn anthropic_a3_redacted_thinking_replay_and_no_unsigned_forgery() {
     assert_eq!(captured.kind, "redacted_thinking");
     assert_eq!(captured.payload["data"], "opaque_blob_xyz");
 
-    // 重放：redacted_thinking 原样保留；无 signature 的 Block::Reasoning 严禁伪造无签名 thinking 块
+    // redacted_thinking is replayed unchanged, a Block::Reasoning without a signature never becomes a thinking block
     let mut cfg = anthropic_test_config();
     cfg.strip_historical_thinking = false;
     let provider = AnthropicProvider::new(cfg);
@@ -732,7 +732,7 @@ async fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
     let parts: Vec<&str> = beta_val.split(',').collect();
     assert_eq!(parts, vec!["interleaved-thinking-2025-05-14", ANTHROPIC_CONTEXT_MANAGEMENT_BETA]);
 
-    // 无 context_management 且未配置 beta_headers 时不应多余注入 beta 头
+    // No beta header without context_management and beta_headers
     let mut cfg_off = anthropic_test_config();
     cfg_off.emit_clear_thinking_edit = false;
     let payload_off = AnthropicProvider::new(cfg_off.clone()).build_payload(&req).unwrap();
@@ -774,7 +774,7 @@ fn anthropic_a5_cache_breakpoints_never_placed_on_thinking_blocks() {
 fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
     let provider = AnthropicProvider::new(anthropic_test_config());
 
-    // 第一轮：[U1, A1, U2]
+    // Round 1: [U1, A1, U2]
     let mut r1 = base_prepared_request("anthropic", "claude-sonnet-5-5");
     r1.messages = vec![
         sample_message("u1", 1, Role::User, vec![Block::Text { text: "turn1 user".into() }], true, false),
@@ -789,7 +789,7 @@ fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
     assert!(p1["messages"][2]["content"][0].get("cache_control").is_some(), "the last breakpoint follows the tail");
     assert!(p1["messages"][0]["content"][0].get("cache_control").is_none());
 
-    // 第二轮：在第一轮基础上追加一轮工具对话 [A2(tool_use), T2(tool_result)]
+    // Round 2: a tool step more [A2 (tool_use), T2 (tool_result)]
     let mut r2 = r1.clone();
     r2.messages.push(sample_message(
         "a2",
@@ -823,7 +823,7 @@ fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
 
     assert!(p2["messages"][4]["content"][0].get("cache_control").is_some(), "a tool result carries it inside the loop");
 
-    // 前一步写入缓存的内容，在后一步里必须逐字节不变（断点标记不属于内容）。
+    // What one step wrote to the cache must be the same bytes in the next one (the breakpoints do not count).
     let without_markers = |payload: &Value| {
         let mut payload = payload.clone();
         for key in ["tools", "system"] {
@@ -842,7 +842,7 @@ fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
     assert_eq!((&c1["tools"], &c1["system"]), (&c2["tools"], &c2["system"]));
     assert_eq!(c1["messages"].as_array().unwrap()[..], c2["messages"].as_array().unwrap()[..3]);
 
-    // 再追加新用户消息 U3 后，最后一个断点仍跟随尾部
+    // After one more user message U3 the last breakpoint still follows the end
     let mut r3 = r1;
     r3.messages.push(sample_message(
         "a2",
@@ -1131,7 +1131,7 @@ async fn responses_reasoning_summary_parts_are_separated() {
 
 #[tokio::test]
 async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
-    // B2: 录制 SSE 含原生 reasoning item（summary + encrypted_content）
+    // A recorded stream with a native reasoning item (summary and encrypted_content)
     let sse = concat!(
         "event: response.reasoning_summary_text.delta\n",
         "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Plan: inspect.\"}\n\n",
@@ -1179,7 +1179,7 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     assert_eq!(usage.cache_read_tokens, 2000);
     assert!(!usage.cache_write_known);
     assert_eq!(usage.quota_bucket_id, Some(QuotaBucketId::new("openai:api")));
-    // 显式关闭摘除才重放 native_items；仅含 Block::Reasoning 绝不伪造 reasoning item。
+    // native_items are replayed when stripping is turned off; a lone Block::Reasoning never becomes a reasoning item.
     let mut replay_req = req.clone();
     let mut asst_with_native =
         sample_message("a_nat", 2, Role::Assistant, vec![Block::Text { text: "after".into() }], false, false);
@@ -1211,7 +1211,7 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     assert_eq!(reasoning_items.len(), 1, "only captured native reasoning item may be replayed");
     assert_eq!(reasoning_items[0]["encrypted_content"], "enc_blob_123");
 
-    // B3: Off 发 "none"，不支持的模型/档位明确报错
+    // Off goes out as "none", a model without that level refuses it
     let mut off_req = req;
     off_req.thinking = ThinkingLevel::Off;
     let off_payload = provider.build_payload(&off_req).unwrap();
@@ -1278,7 +1278,7 @@ fn refusal_streams_emit_each_part_once_and_keep_final_only_refusals() {
 
 #[tokio::test]
 async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
-    // 1. OpenAI 方言：绝不发送 DeepSeek reasoning_content；gpt-6-sol Off 发 "none"；gpt-5/gpt-5-mini Off 报错
+    // 1. OpenAI: never reasoning_content; gpt-6-sol sends Off as "none"; gpt-5 and gpt-5-mini refuse it
     let oai = ChatCompletionsProvider::with_transport(
         openai_chat_test_config(),
         MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6),
@@ -1315,8 +1315,8 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
     assert!(!oai_usage.cache_write_known);
     assert_eq!(oai_usage.quota_bucket_id, Some(QuotaBucketId::new("openai:api")));
 
-    // 2. DeepSeek 方言：默认通道桶为 deepseek:api，仅白名单模型进 deepseek:free_daily；
-    //    deepseek-reasoner 拒绝 Off；默认仅活跃工具循环回传 reasoning_content
+    // 2. DeepSeek: the bucket is deepseek:api, deepseek:free_daily only for the listed models;
+    //    deepseek-reasoner refuses Off; reasoning_content only goes back in an active tool loop
     assert_eq!(ChatCompletionsConfig::deepseek().default_quota_bucket_id, QuotaBucketId::new("deepseek:api"));
     assert_eq!(
         resolve_quota_bucket(
@@ -1410,7 +1410,7 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
 
 #[tokio::test]
 async fn u1_and_u3_quota_bucket_roundtrip_and_anthropic_5m_1h_breakdown() {
-    // U1: 请求指定自定义 quota_bucket_id，prepare -> start -> Usage 端到端保留
+    // A quota_bucket_id of the request survives prepare, start and the usage event
     let prov = AnthropicProvider::with_transport(
         anthropic_test_config(),
         MockTransport::single_stream(fixture_bytes("anthropic_stream.sse"), 64),
@@ -1430,7 +1430,7 @@ async fn u1_and_u3_quota_bucket_roundtrip_and_anthropic_5m_1h_breakdown() {
         .unwrap();
     assert_eq!(usage.quota_bucket_id, Some(QuotaBucketId::new("anthropic:enterprise_pool")));
 
-    // U3: Anthropic 5m / 1h 分项与 cache_write_known = true
+    // Anthropic reports 5m and 1h cache writes, and cache_write_known = true
     let mut dec = AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api"));
     let sse = concat!(
         "event: message_start\n",
@@ -1543,7 +1543,7 @@ async fn cut_off_tool_arguments_in_a_finished_stream_become_a_marked_call() {
 
 #[tokio::test]
 async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapters() {
-    // 1. Anthropic: 有未闭合的 tool_use 且缺少 message_stop -> 报 Protocol 错误且不发射 ToolCall
+    // 1. Anthropic: an open tool_use without message_stop is a protocol error and gives no tool call
     let ant_incomplete = concat!(
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_part\",\"name\":\"write\",\"input\":{}}}\n\n",
@@ -1559,7 +1559,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
     assert!(!ant_ev.iter().any(|r| matches!(r, Ok(ModelEvent::ToolCall { .. }))));
     assert!(matches!(ant_ev.last(), Some(Err(ProviderError::Protocol { .. }))));
 
-    // 2. Responses: function_call 无 response.completed -> 报 Protocol 错误且不发射 ToolCall
+    // 2. Responses: a function_call without response.completed is a protocol error and gives no tool call
     let rsp_incomplete = concat!(
         "event: response.output_item.added\n",
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"\"}}\n\n",
@@ -1575,7 +1575,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
     assert!(!rsp_ev.iter().any(|r| matches!(r, Ok(ModelEvent::ToolCall { .. }))));
     assert!(matches!(rsp_ev.last(), Some(Err(ProviderError::Protocol { .. }))));
 
-    // 3. Chat Completions: tool_calls 无 [DONE]/finish_reason -> 报 Protocol 错误且不刷新 ToolCall
+    // 3. Chat Completions: tool_calls without an end are a protocol error and give no tool call
     let cc_incomplete = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_x\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\"}}]},\"finish_reason\":null}]}\n\n";
     let cc_ev = collect_model_events(sse_bytes_to_model_stream(
         chunked_byte_stream(cc_incomplete.as_bytes().to_vec(), 8),
@@ -1586,8 +1586,8 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
     assert!(!cc_ev.iter().any(|r| matches!(r, Ok(ModelEvent::ToolCall { .. }))));
     assert!(matches!(cc_ev.last(), Some(Err(ProviderError::Protocol { .. }))));
 
-    // 4. edge_unclosed_and_unknown.sse 缺少 message_stop，应按 S2 报 Protocol 错误；
-    //    而在有 message_stop 的流末尾附加未知事件与半个 UTF-8 未闭合帧则安全忽略不崩
+    // 4. edge_unclosed_and_unknown.sse has no message_stop: a protocol error;
+    //    after a message_stop, unknown events and half a UTF-8 character are ignored
     let raw_unclosed = fixture_bytes("edge_unclosed_and_unknown.sse");
     let unclosed_ev = collect_model_events(sse_bytes_to_model_stream(
         chunked_byte_stream(raw_unclosed, 3),
@@ -1685,7 +1685,7 @@ fn o1_image_resolver_native_blocks_and_explicit_errors() {
         false,
     )];
 
-    // 无 ImageResolver 时，Anthropic / Responses / OpenAI Chat 均必须显式报错，绝不静默降级为文字
+    // Without an ImageResolver every API reports an error, the image never becomes text
     assert!(matches!(
         AnthropicProvider::new(anthropic_test_config()).build_payload(&req),
         Err(ProviderError::CapabilityUnsupported { .. })
@@ -1702,7 +1702,7 @@ fn o1_image_resolver_native_blocks_and_explicit_errors() {
         Err(ProviderError::CapabilityUnsupported { .. })
     ));
 
-    // 配置 ImageResolver 后各自生成原生 Base64 图像块
+    // With one, each API gets its own Base64 image block
     let p_ant = AnthropicProvider::new(anthropic_test_config())
         .with_image_resolver(resolver.clone())
         .build_payload(&req)
@@ -1722,7 +1722,7 @@ fn o1_image_resolver_native_blocks_and_explicit_errors() {
         .unwrap();
     assert_eq!(p_cc["messages"][1]["content"][0]["type"], "image_url");
 
-    // DeepSeek 方言显式不支持视觉图像
+    // The DeepSeek dialect refuses images
     let mut req_ds = req;
     req_ds.provider_id = ProviderId::new("deepseek");
     req_ds.model_id = "ds4.1f".to_owned();
@@ -1965,7 +1965,7 @@ fn n1_chat_completions_max_tokens_field_by_dialect() {
 
 #[test]
 fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
-    // 默认 300s (5m): cache_control 不带 ttl 字段
+    // Default 300 s (5m): cache_control has no ttl
     let prov_5m = AnthropicProvider::new(anthropic_test_config());
     let req = base_prepared_request("anthropic", "claude-opus-5-5");
     let p_5m = prov_5m.build_payload(&req).unwrap();
@@ -1973,7 +1973,7 @@ fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
     assert_eq!(p_5m["tools"].as_array().unwrap().last().unwrap()["cache_control"], json!({"type": "ephemeral"}));
     assert_eq!(p_5m["system"][0]["cache_control"], json!({"type": "ephemeral"}));
 
-    // cache_ttl_secs = 3600 (1h): 所有断点均带 "ttl": "1h"
+    // 3600 s (1h): every breakpoint has "ttl": "1h"
     let mut cfg_1h = anthropic_test_config();
     cfg_1h.cache_ttl_secs = 3600;
     let prov_1h = AnthropicProvider::new(cfg_1h);

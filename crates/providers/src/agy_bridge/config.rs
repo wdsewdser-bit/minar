@@ -9,21 +9,21 @@ use tokio_util::sync::CancellationToken;
 
 use super::resident::{DEFAULT_TRANSCRIPT_POLL_INTERVAL, DEFAULT_TRANSCRIPT_STALL_TIMEOUT};
 use crate::resolve_quota_bucket;
-/// 默认并发回合上限 / Default max concurrent agy turn processes.
+/// Default max concurrent agy turn processes.
 pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
-/// 工具步活跃时 Steer/Cancel 的默认宽限期 / Default grace period while a tool step is ACTIVE.
+/// Default grace period while a tool step is ACTIVE.
 pub const DEFAULT_TOOL_GRACE_PERIOD: Duration = Duration::from_secs(10);
-/// 暴露给 agy 的 harness MCP 服务器名 / Registered MCP server name for harness.
+/// Registered MCP server name for harness.
 pub const HARNESS_MCP_SERVER_NAME: &str = "harness";
-/// 退出码 0 缺失结构时附带的原始输出最大样本字节数 / Max raw stdout sample bytes for SCHEMA_DRIFT.
+/// Max raw stdout sample bytes for SCHEMA_DRIFT.
 pub(super) const SCHEMA_DRIFT_SAMPLE_MAX_BYTES: usize = 2048;
 
-/// AGY 桥接配置 / Configuration for `AgyBridge`.
+/// Configuration for `AgyBridge`.
 #[derive(Clone, Debug)]
 pub struct AgyBridgeConfig {
-    /// 按真实模型 ID 覆盖容量 / Override context capacity by exact model ID.
+    /// Override context capacity by exact model ID.
     pub context_windows: std::collections::BTreeMap<String, u64>,
-    /// 探针最长运行时间与缓存冷却 / Probe deadline and cache cooldown.
+    /// Probe deadline and cache cooldown.
     pub usage_timeout: Duration,
     pub usage_cache_ttl: Duration,
     pub startup_timeout: Duration,
@@ -32,7 +32,7 @@ pub struct AgyBridgeConfig {
     pub turn_timeout: Duration,
     pub agy_bin: Option<PathBuf>,
     pub agents_dir: Option<PathBuf>,
-    /// 归属数据目录；无归属标记的 agent 不参与启动清理。/ Data-directory owner; unmarked agents are never startup-cleaned.
+    /// Data directory that owns the agents; one without a mark is never cleaned up at startup.
     pub agent_owner: Option<PathBuf>,
     pub brain_dir: Option<PathBuf>,
     pub mcp_config_path: Option<PathBuf>,
@@ -54,7 +54,7 @@ impl Default for AgyBridgeConfig {
         Self {
             context_windows: std::collections::BTreeMap::new(),
             usage_timeout: Duration::from_secs(20),
-            // 每次探测约 200 MB；保活只认 5 分钟内的样本，留出刷新时间 / A probe takes about 200 MB; cache keepalive trusts samples of up to 5 minutes, so leave time to refresh.
+            // A probe takes about 200 MB; cache keepalive trusts samples of up to 5 minutes, so leave time to refresh.
             usage_cache_ttl: Duration::from_secs(180),
             startup_timeout: crate::process_job::START_LIMIT,
             idle_timeout: Duration::from_secs(30 * 60),
@@ -77,12 +77,12 @@ impl Default for AgyBridgeConfig {
     }
 }
 
-/// 已知模型容量查询（统一查能力表）；未知模型保守为 256k / Lookup AGY capacity from unified CapabilityTable.
+/// Lookup AGY capacity from unified CapabilityTable.
 pub fn model_context_window(model: &str) -> u64 {
     crate::capabilities::CapabilityTable::default().agy_wire_context_window(model)
 }
 
-/// 20 MiB 交接线为 25 MiB 硬上限保留 20% / 20 MiB handoff leaves 20% before the 25 MiB hard cap.
+/// 20 MiB handoff leaves 20% before the 25 MiB hard cap.
 pub fn conversation_data_bytes(root: &Path) -> u64 {
     let mut pending = vec![root.to_path_buf()];
     let mut bytes = 0u64;
@@ -112,16 +112,16 @@ pub fn conversation_data_bytes(root: &Path) -> u64 {
     bytes
 }
 
-/// 传递给子进程的每会话 MCP 端点与令牌 / Per-session MCP endpoint and token passed to `agy`.
+/// Per-session MCP endpoint and token passed to `agy`.
 #[derive(Clone, Default)]
 pub struct AgyMcpSessionEnv {
     pub catalog_id: Option<String>,
     pub tool_definitions: Arc<[Value]>,
     pub endpoint: String,
     pub token: String,
-    /// 可选工具取消句柄：仅在真正强杀进程树时取消（宽限期内保持不取消）。
+    /// Cancels the running tool, but only when the process tree is really killed, not during the grace period.
     pub tool_cancel: Option<CancellationToken>,
-    /// 回调更新当前活跃工具取消令牌（每次回合更新）。
+    /// Replaces the cancel token of the running tool, once per turn.
     pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
     pub tool_activity: crate::tool_activity::ToolActivity,
 }
@@ -135,7 +135,7 @@ impl std::fmt::Debug for AgyMcpSessionEnv {
     }
 }
 
-/// `agy usage --json` 单个时间窗配额 / Single quota window from `agy usage --json`.
+/// Single quota window from `agy usage --json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub id: String,
@@ -145,7 +145,7 @@ pub struct QuotaWindow {
     pub reset_time: String,
 }
 
-/// AGY 配额桶（`agy:gemini` 或 `agy:argon`）/ Dual-bucket quota entry.
+/// One AGY quota bucket, `agy:gemini` or `agy:argon`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgyBucketQuota {
     pub bucket_id: QuotaBucketId,
@@ -172,7 +172,7 @@ impl AgyBucketQuota {
     }
 }
 
-/// `agy usage --json` 完整快照 / Parsed AGY dual-bucket usage snapshot.
+/// Parsed AGY dual-bucket usage snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgyQuotaSnapshot {
     pub gemini: AgyBucketQuota,
@@ -191,7 +191,7 @@ impl AgyQuotaSnapshot {
     }
 }
 
-/// 根据模型名解析配额桶（`4a`/`argon` -> `agy:argon`，其余 -> `agy:gemini`）。
+/// The bucket of a model: `agy:argon` for a name with `4a` or `argon`, else `agy:gemini`.
 pub fn bucket_for_model(model_id: &str) -> QuotaBucketId {
     resolve_quota_bucket(&ProviderId::new("agy"), model_id, None, None)
 }
@@ -213,7 +213,7 @@ pub fn default_mcp_server_script() -> Option<PathBuf> {
     harness_process::resource("bridge/mcp/harness-tools.mjs")
 }
 
-/// 在 Windows `%LOCALAPPDATA%` 及其 MSIX 沙盒 `LocalCache` 中定位最新修改的 `agy.exe`。
+/// The newest `agy.exe` below `%LOCALAPPDATA%` or its MSIX `LocalCache`.
 /// Locate the newest `agy.exe` under `%LOCALAPPDATA%\agy\bin` or MSIX `Packages\*\LocalCache\Local\agy\bin`.
 pub fn resolve_agy_bin_in_local_app_data(local_app_data: &Path) -> Option<PathBuf> {
     let mut candidates = vec![local_app_data.join("agy").join("bin").join("agy.exe")];
@@ -247,7 +247,7 @@ pub fn resolve_agy_bin_in_local_app_data(local_app_data: &Path) -> Option<PathBu
     best.map(|(path, _)| path)
 }
 
-/// 解析官方 `agy` 可执行文件位置 / Resolve `agy` binary path.
+/// Resolve `agy` binary path.
 pub fn resolve_agy_bin(configured: Option<&Path>) -> PathBuf {
     if let Some(p) = configured {
         return p.to_path_buf();
@@ -267,7 +267,7 @@ pub fn resolve_agy_bin(configured: Option<&Path>) -> PathBuf {
     PathBuf::from("agy")
 }
 
-/// 会话专用 agent 目录名（`harness-<session_id>`）/ Safe session agent name.
+/// Agent directory name of a session, `harness-<session_id>`.
 pub fn agent_name_for_session(session_id: &str) -> String {
     let sanitized: String =
         session_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
@@ -369,7 +369,7 @@ pub(super) fn build_agent_markdown(
     out
 }
 
-/// 写入会话专用 `<agents_dir>/harness-<session_id>/agent.md`。
+/// Writes `<agents_dir>/harness-<session_id>/agent.md`.
 pub fn write_session_agent(agents_dir: &Path, session_id: &str, content: &str) -> Result<PathBuf, ProviderError> {
     let agent_name = agent_name_for_session(session_id);
     let dir = agents_dir.join(&agent_name);
@@ -385,7 +385,7 @@ pub fn write_session_agent(agents_dir: &Path, session_id: &str, content: &str) -
     Ok(file)
 }
 
-/// 删除会话专用 `<agents_dir>/harness-<session_id>` 目录。
+/// Removes `<agents_dir>/harness-<session_id>`.
 pub fn remove_session_agent(agents_dir: &Path, session_id: &str) -> std::io::Result<()> {
     let dir = agents_dir.join(agent_name_for_session(session_id));
     if dir.exists() {
@@ -394,7 +394,7 @@ pub fn remove_session_agent(agents_dir: &Path, session_id: &str) -> std::io::Res
     Ok(())
 }
 
-/// 写入可验证归属；只有同数据目录且数据库已无该会话才允许启动清理。/ Record ownership; cleanup requires the same data directory and a missing DB session.
+/// Marks the owner. Only an agent of the same data directory whose session is gone from the database may be cleaned up.
 pub fn write_owned_session_agent(
     dir: &Path,
     sid: &str,
@@ -411,7 +411,7 @@ pub fn write_owned_session_agent(
     Ok(path)
 }
 
-/// 不删除其他数据目录、数据库内仍存在、旧版未标记或标记损坏的 agent。/ Preserve foreign, live, legacy and malformed-marker agents.
+/// Leaves alone the agents of other data directories, of sessions still in the database, and those with no or a broken mark.
 pub fn cleanup_owned_harness_agents(
     dir: &Path,
     owner: &Path,
@@ -464,7 +464,7 @@ fn normalize_path_for_compare(p: &Path) -> String {
     s
 }
 
-/// 检查 `~/.gemini/config/mcp_config.json` 是否缺失或需要更新 `harness` MCP 注册。
+/// Whether the `harness` entry in `~/.gemini/config/mcp_config.json` is missing or outdated.
 pub fn check_mcp_config_needs_registration(mcp_config_path: &Path, script_path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(mcp_config_path) else {
         return true;
@@ -488,7 +488,7 @@ pub fn check_mcp_config_needs_registration(mcp_config_path: &Path, script_path: 
     normalize_path_for_compare(Path::new(first_arg)) != normalize_path_for_compare(script_path)
 }
 
-/// 确保全局 MCP 配置已注册 `harness`，仅在缺失或路径变化时调用注册回调（不动其他服务器）。
+/// Registers `harness` in the global MCP configuration if it is missing or its path changed. Other servers stay untouched.
 pub fn ensure_harness_mcp_registered_with<F>(
     mcp_config_path: &Path,
     script_path: &Path,
@@ -529,7 +529,7 @@ pub(super) fn build_turn_settings(tools: &[Value], extra_allow_rules: &[String])
     .to_string()
 }
 
-/// 构造单回合 `agy` CLI 参数（必须显式 `--model`，`--print=` 必须空值）。
+/// Arguments for one turn. `--model` must be explicit and `--print=` must stay empty.
 pub fn build_turn_argv(
     model_id: &str,
     agent_name: &str,
@@ -561,7 +561,7 @@ pub fn build_turn_argv(
     Ok(args)
 }
 
-/// 编码经 stdin 发送的一行 user 事件 / Encode single-line NDJSON user prompt for stdin.
+/// Encode single-line NDJSON user prompt for stdin.
 pub fn encode_stdin_user_message(prompt: &str) -> String {
     let mut line = serde_json::to_string(&json!({
         "event": "user",
@@ -572,13 +572,13 @@ pub fn encode_stdin_user_message(prompt: &str) -> String {
     line
 }
 
-/// 被中断后的续接前缀 / Prefix prepended on the resumed turn after user interruption.
+/// Prefix prepended on the resumed turn after user interruption.
 pub fn format_interrupted_resume_prefix(last_active_tool: Option<&str>, new_prompt: &str) -> String {
     let tool = last_active_tool.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("无");
     format!("上一回合被用户中断，最后活跃工具为 {tool}，不要盲目重跑非幂等命令。\n\n{new_prompt}")
 }
 
-/// 解析 `agy usage --json` 输出为 `agy:gemini` 与 `agy:argon` 双桶。
+/// Reads the buckets `agy:gemini` and `agy:argon` from the output of `agy usage --json`.
 pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError> {
     let v: Value = serde_json::from_str(raw.trim())
         .map_err(|e| ProviderError::Protocol { message: format!("failed to parse agy /usage json: {e}") })?;
@@ -609,7 +609,7 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
             let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
             let window = b.get("window").and_then(Value::as_str).unwrap_or("").to_owned();
-            // 同桶字段漂移时保守标整桶未知，不拿另一个窗口冒充 / Mark the bucket unknown on schema drift, never substitute a different window.
+            // Mark the bucket unknown on schema drift, never substitute a different window.
             let Some(remaining_fraction) = b
                 .get("remaining_fraction")
                 .and_then(Value::as_f64)

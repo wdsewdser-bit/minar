@@ -11,13 +11,20 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BackendControl, BackendStream, BoxFuture};
+use super::{
+    apply_turn_sample, bridge_effort_params, build_mcp_bundle, check_bridge_dependencies, normalize_claude_model,
+    parse_selfcheck_from_init_result, resolve_claude_transcript_path, resolve_node_bin,
+    thinking_level_to_bridge_params, update_quota_cache, ActiveClaudeTurnControl, AdoptedBridge, BridgeOutputFrame,
+    BridgeProcessClient, ChannelBackendStream, ClaudeCacheBaseline, ClaudeRunningBatch, ClaudeSessionEntry,
+    ClaudeSessionState, PreparedClaudeBatch, QuotaCache, RunningKills, StartingClaudeTurn, SystemClaudeBridgeRunner,
+    TailStripGuard,
+};
+use crate::{
+    BackendControl, BackendStream, BoxFuture, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel,
+    ClaudeMcpSessionEnv, ClaudeSelfCheckReport, ClaudeStreamParser, ClaudeTurnOptions,
+};
 
-use super::config::*;
-use super::process::*;
-use super::protocol::*;
-use super::session::*;
-/// Claude 官方订阅桥接 Rust 控制器 / Official Claude subscription bridge controller.
+/// Official Claude subscription bridge controller.
 pub struct ClaudeBridge {
     pub(super) config: ClaudeBridgeConfig,
     pub(super) channel: Arc<Mutex<ClaudeChannel>>,
@@ -134,7 +141,7 @@ impl ClaudeBridge {
             quota.lock().expect("quota").reading["stale"] = json!(true);
         }
     }
-    /// 后台刷新额度缓存，同一时刻只跑一个；调用方立即读 `cached_usage`，不等桥接回包。
+    /// Refreshes the quota cache in the background, one refresh at a time. Callers read `cached_usage` right away.
     /// Single-flight background refresh of the quota cache. Callers read `cached_usage`
     /// right away instead of waiting up to the bridge RPC timeout on the request path.
     pub fn request_usage_refresh(self: &Arc<Self>) {
@@ -230,7 +237,7 @@ impl ClaudeBridge {
         env
     }
 
-    /// 启动时自检：探测 SDK 与 CLI 可用性及 `resumeSessionAt` 支持度；失败时明确记录退化原因，绝不静默。
+    /// Checks at startup whether SDK and CLI work and whether `resumeSessionAt` is supported, and says why if not.
     pub fn startup_self_check(&self) -> BoxFuture<ClaudeSelfCheckReport> {
         let channel_guard = self.channel.lock().expect("Claude channel");
         if let Some(cached) = self.cached_self_check() {
@@ -430,7 +437,7 @@ impl ClaudeBridge {
         entry
     }
 
-    /// 当前活跃回合的 run_id（无活跃回合时返回 None）/ Run id of the active turn, if any.
+    /// Run id of the active turn, if any.
     pub fn active_turn_run_id(&self, session_id: &str) -> Option<String> {
         self.active_turns
             .lock()
@@ -440,7 +447,7 @@ impl ClaudeBridge {
             .map(|c| c.run_id.clone())
     }
 
-    /// 服务退出时关闭全部桥接进程与临时 MCP 配置，等待完成（带超时），再强杀残留进程。
+    /// On shutdown: closes all bridge processes and temporary MCP files, waits a bounded time, then kills the rest.
     /// Close every bridge process on service exit, bounded by `timeout`, then force-kill leftovers.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -496,7 +503,7 @@ impl ClaudeBridge {
         count
     }
 
-    /// 关闭并清理会话进程与临时 MCP 配置 / Close session process and clean up temp files.
+    /// Close session process and clean up temp files.
     pub fn close_session(&self, session_id: &str) {
         let mut closing = self.closing.lock().expect("closing sessions");
         while closing.try_join_next().is_some() {}
@@ -534,7 +541,7 @@ impl ClaudeBridge {
         }
     }
 
-    /// 启动单个 Claude 回合（自动管理进程初始化、自检退化告警、MCP 透传、闪回、Idle 尾部剥离）。
+    /// Starts one turn: the process and its self-check, the MCP servers, the rewind and the tail strip when idle.
     pub fn run_turn(
         &self,
         session_id: impl Into<String>,
@@ -741,7 +748,7 @@ impl ClaudeBridge {
                 if !system_layers.is_empty() {
                     guard.system_layers = system_layers.clone();
                 }
-                // 重启续接：仅在内存中尚无原生会话时套用持久化读回的 claude_session_id。
+                // After a restart: the stored claude_session_id only counts while there is no native session in memory.
                 if let Some(restore) = options.restore_session_id.as_deref() {
                     let restore = restore.trim();
                     if options.resume_session_at.is_some()
@@ -1168,7 +1175,8 @@ impl ClaudeBridge {
                         }
                         maybe_frame = frame_rx.recv() => match maybe_frame {
                             Some(f) => {
-                                // 超时按空闲计：桥还在出帧（模型在跑多步工具）就顺延，避免长任务在第 10 分钟被硬杀。
+                                // The limit is for silence: as long as the bridge sends frames (a model with many tool steps) the deadline moves, so that
+                                // long tasks are not killed after 10 minutes.
                                 // Idle-based turn timeout: any bridge frame extends the deadline unless cancelling or faulted.
                                 if !was_cancelled && !terminal_fault {
                                     turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
@@ -1392,7 +1400,7 @@ impl ClaudeBridge {
                                                         });
                                                     }
                                                 }
-                                                // 失败时保活不会跨重启，必须留下线索。/ Without this the baseline is silently never persisted.
+                                                // Without this the baseline is silently never stored, and the keep-alive does not survive a restart.
                                                 Err(error) => eprintln!("claude cache baseline {id}: {error}"),
                                             }
                                         }

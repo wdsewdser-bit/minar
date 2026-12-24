@@ -1,4 +1,4 @@
-//! SSE 字节流解析、429/529 指数退避重试与异步 HTTP 传输层（W07）。
+//! Parses SSE streams, retries 429 and 529 with a growing delay, and sends HTTP requests.
 //! Byte-level SSE parser, 429/529 exponential backoff with retry-after, and async HTTP transport (W07).
 
 use std::collections::VecDeque;
@@ -19,18 +19,18 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{BoxFuture, ModelStream, RequestBody};
 
-/// 默认连接超时（秒）/ Default HTTP TCP+TLS connect timeout.
+/// Default limit for TCP and TLS.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// 默认流空闲读超时（秒）/ Default SSE stream idle read timeout.
+/// Default idle limit of an SSE stream.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// 等响应头的默认上限。上游出首个字节前可能排队或思考很久，所以取得很宽。
+/// Default limit for the response headers. It is wide: a provider can queue or think for long before the first byte.
 /// Default limit on waiting for response headers. An upstream can queue or think for a long
 /// time before its first byte, so the limit is generous.
 pub const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
-/// 读错误响应正文的默认上限 / Default limit on reading the body of an error response.
+/// Default limit on reading the body of an error response.
 pub const DEFAULT_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 单个解析后的 SSE 事件帧 / Single decoded SSE event frame.
+/// Single decoded SSE event frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseEvent {
     pub event: Option<String>,
@@ -47,12 +47,12 @@ struct SseFrameState {
     retry_ms: Option<u64>,
 }
 
-/// 字节级流式 SSE 解析器：正确拼接跨 chunk 的多字节 UTF-8 与分段 JSON 行（LF / CRLF）。
+/// SSE parser for bytes: joins UTF-8 characters and lines (LF or CRLF) that are split across chunks.
 /// Byte-level streaming SSE parser: losslessly reassembles split multi-byte UTF-8 and chunked JSON.
 #[derive(Clone, Debug, Default)]
 pub struct SseParser {
     byte_buf: Vec<u8>,
-    /// 缓冲区开头已确认不含换行的字节数，长行分片到达时不必每次从头找。
+    /// Bytes at the start of the buffer known to have no line break: a long line in many pieces is not searched again.
     /// Leading bytes of the buffer known to hold no newline, so a long line that arrives in
     /// pieces is not searched from its start on every push.
     scanned: usize,
@@ -61,12 +61,12 @@ pub struct SseParser {
 }
 
 impl SseParser {
-    /// 创建新的 SSE 解析器 / Create a new SSE parser.
+    /// Create a new SSE parser.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 喂入一段原始字节切片，返回所有已完整闭合的 SSE 事件。
+    /// Takes the next bytes and returns the events that are complete now.
     /// Push a raw byte chunk and return all completely terminated SSE events.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
         if !chunk.is_empty() {
@@ -115,7 +115,7 @@ impl SseParser {
         Ok(out)
     }
 
-    /// 到达流 EOF 时收尾：刷新已完整接收但缺末尾空行的尾帧；截断的非法 UTF-8 尾部安全忽略。
+    /// At the end of the stream: returns a complete last frame that lacks its blank line and ignores a cut-off character.
     /// Finalize at stream EOF: flush a complete trailing frame missing its final blank line, while
     /// safely discarding truncated invalid UTF-8 bytes without panicking.
     pub fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
@@ -187,7 +187,7 @@ impl SseFrameState {
     }
 }
 
-/// 429 / 529 / 5xx 指数退避重试策略 / Exponential backoff retry policy for 429 / 529 / 5xx.
+/// Exponential backoff retry policy for 429 / 529 / 5xx.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RetryPolicy {
     pub max_retries: u32,
@@ -232,7 +232,7 @@ impl RetryPolicy {
     }
 }
 
-/// HTTP 连接超时与流空闲超时配置（SEC2）/ HTTP connect and stream idle read timeout settings (SEC2).
+/// Limits for connecting, for the response headers and for silence in the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpTimeoutConfig {
     pub connect_timeout: Duration,
@@ -245,7 +245,7 @@ impl Default for HttpTimeoutConfig {
     }
 }
 
-/// 解析 `retry-after-ms` 或 `retry-after`（整数/小数秒或 IMF-fixdate HTTP 日期）为毫秒。
+/// Milliseconds in `retry-after-ms` or `retry-after` (seconds, also with a fraction, or an HTTP date).
 /// Parse `retry-after-ms` or `retry-after` (numeric seconds or IMF-fixdate HTTP date) into milliseconds.
 pub fn parse_retry_after_ms(
     retry_after: Option<&str>,
@@ -322,10 +322,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// 原始字节块流类型别名 / Boxed stream of raw HTTP response byte chunks.
+/// Boxed stream of raw HTTP response byte chunks.
 pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send + 'static>>;
 
-/// 发往原生 API 端点的 HTTP POST 请求描述（自定义 `Debug` 屏蔽认证头，SEC1）。
+/// One POST request to a native API. `Debug` hides the authentication headers.
 /// HTTP POST SSE request spec (custom `Debug` redacts sensitive auth headers, SEC1).
 #[derive(Clone)]
 pub struct HttpRequestSpec {
@@ -370,13 +370,13 @@ fn is_sensitive_header(name: &str) -> bool {
     )
 }
 
-/// 成功的 SSE HTTP 响应 / Successful SSE HTTP response wrapping a byte stream.
+/// Successful SSE HTTP response wrapping a byte stream.
 pub struct HttpSseResponse {
     pub status: u16,
     pub stream: ByteChunkStream,
 }
 
-/// HTTP 状态码失败描述 / HTTP non-2xx failure payload.
+/// HTTP non-2xx failure payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpStatusFailure {
     pub status: u16,
@@ -405,7 +405,7 @@ fn context_overflow(upstream: &str) -> ProviderError {
     }
 }
 
-/// 判断 4xx 响应体是否在抱怨 max_tokens 过大 / Whether a 4xx body complains that the requested max_tokens is too large.
+/// Whether a 4xx body complains that the requested max_tokens is too large.
 pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     let names_field = lower.contains("max_tokens")
@@ -431,7 +431,7 @@ pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
     names_field && too_large
 }
 
-/// 将 HTTP 非 2xx 状态码映射为 `(ProviderError, retryable, retry_after_ms)`。
+/// What an HTTP status other than 2xx means: (error, retryable, retry_after_ms).
 /// Classify a non-2xx HTTP status into `(ProviderError, retryable, retry_after_ms)`.
 pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let summary = clip_chars(failure.body.trim(), 400, "...");
@@ -685,7 +685,7 @@ fn is_structured_overloaded_error(body: &str) -> bool {
     })
 }
 
-/// 可替换的异步 HTTP 传输抽象 / Pluggable async HTTP transport abstraction.
+/// Pluggable async HTTP transport abstraction.
 pub trait HttpTransport: Send + Sync + 'static {
     fn post_sse(
         &self,
@@ -694,7 +694,7 @@ pub trait HttpTransport: Send + Sync + 'static {
     ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>>;
 }
 
-/// 传输层单次尝试结果错误 / Single-attempt error returned by `HttpTransport`.
+/// Single-attempt error returned by `HttpTransport`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpTransportError {
     Status(HttpStatusFailure),
@@ -747,7 +747,7 @@ impl ClientOptions {
 
 type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
 
-/// 基于 `reqwest`（`rustls-tls`）的默认生产 HTTP SSE 传输实现（含连接超时配置）。
+/// The real transport, made with `reqwest` and `rustls`.
 /// Default HTTP SSE transport backed by `reqwest` (`rustls-tls`) with explicit connect timeout.
 #[derive(Clone)]
 pub struct ReqwestTransport {
@@ -769,12 +769,12 @@ impl Default for ReqwestTransport {
 }
 
 impl ReqwestTransport {
-    /// 使用默认连接超时（10s）构建 `rustls` 客户端 / Construct using default connect timeout (10s).
+    /// Construct using default connect timeout (10s).
     pub fn new() -> Self {
         Self::with_timeouts(HttpTimeoutConfig::default())
     }
 
-    /// 使用指定超时配置构建 `rustls` 客户端 / Construct with explicit `HttpTimeoutConfig`.
+    /// Construct with explicit `HttpTimeoutConfig`.
     pub fn with_timeouts(timeouts: HttpTimeoutConfig) -> Self {
         Self::with_options(ClientOptions::new(timeouts.connect_timeout))
     }
@@ -783,7 +783,7 @@ impl ReqwestTransport {
         Self::with_client(options.build())
     }
 
-    /// 使用自定义 `reqwest::Client` 构建传输实例 / Construct with a preconfigured `reqwest::Client`.
+    /// Construct with a preconfigured `reqwest::Client`.
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             client,
@@ -793,7 +793,7 @@ impl ReqwestTransport {
         }
     }
 
-    /// 覆盖等响应头与读错误正文的上限 / Override the limits on awaiting headers and on reading an error body.
+    /// Override the limits on awaiting headers and on reading an error body.
     pub fn with_response_timeouts(mut self, headers: Duration, error_body: Duration) -> Self {
         self.response_header_timeout = headers;
         self.error_body_timeout = error_body;
@@ -829,7 +829,7 @@ impl HttpTransport for ReqwestTransport {
             let send_fut = builder.send();
             let resp = tokio::select! {
                 _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
-                // 连接建立后对端一直不回响应头：不再无限等。
+                // A server that accepts the connection and then sends no headers: do not wait for ever.
                 // The peer accepted the connection and never answered: stop waiting.
                 _ = tokio::time::sleep(header_timeout) => return Err(HttpTransportError::Transport {
                     message: format!("no response headers after {}ms", header_timeout.as_millis()),
@@ -851,10 +851,10 @@ impl HttpTransport for ReqwestTransport {
                     resp.headers().get("retry-after-ms").and_then(|v| v.to_str().ok()).map(str::to_owned);
                 let retry_after_ms =
                     parse_retry_after_ms(retry_after.as_deref(), retry_after_ms_hdr.as_deref(), SystemTime::now());
-                // 错误响应体读取同样响应取消（S1）/ Make error-body read responsive to cancellation (S1).
+                // A cancel ends this read too.
                 let body = tokio::select! {
                     _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
-                    // 状态码已经拿到；正文读不完就按空正文上报这个状态。
+                    // The status is known; a body that cannot be read counts as empty.
                     // The status is known; a body that never completes is reported as empty.
                     _ = tokio::time::sleep(error_body_timeout) => String::new(),
                     text_res = resp.text() => text_res.unwrap_or_default(),
@@ -917,19 +917,19 @@ where
     }
 }
 
-/// 响应头超时跨重试的累计时间上限 / Total time budget for retrying response-header timeouts.
+/// Total time budget for retrying response-header timeouts.
 pub const MAX_HEADER_TIMEOUT_RETRY_TOTAL: Duration = DEFAULT_RESPONSE_HEADER_TIMEOUT;
 
-/// 供应商请求重试通知 / Notification emitted before sleeping for a provider retry attempt.
+/// Notification emitted before sleeping for a provider retry attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryNotice {
-    /// 第几次重试（从 1 开始）/ 1-based retry attempt index.
+    /// Number of this retry, starting at 1.
     pub attempt: u32,
-    /// 本步骤最多重试次数 / Maximum configured retry count.
+    /// Maximum configured retry count.
     pub max_retries: u32,
-    /// 退避等待毫秒数 / Backoff delay in milliseconds before the retry fires.
+    /// Backoff delay in milliseconds before the retry fires.
     pub delay_ms: u64,
-    /// 简短可读失败原因 / Compact human-readable reason for the retry.
+    /// Compact human-readable reason for the retry.
     pub reason: String,
 }
 
@@ -939,7 +939,7 @@ tokio::task_local! {
     static RETRY_OBSERVER: RetryObserver;
 }
 
-/// 在给定异步任务作用域内注册重试观察回调 / Scope a retry observer for provider calls in this task.
+/// Scope a retry observer for provider calls in this task.
 pub fn with_retry_observer<F: Future>(observer: RetryObserver, fut: F) -> impl Future<Output = F::Output> {
     RETRY_OBSERVER.scope(observer, fut)
 }
@@ -1112,7 +1112,7 @@ pub(crate) async fn post_within_budget(
     }
 }
 
-/// 上下文快照和服务档位只是元数据，之后仍可重放 / The context snapshot and service tier are metadata; a replay is still safe after them.
+/// The context snapshot and service tier are metadata; a replay is still safe after them.
 pub(crate) fn commits_output(event: &ModelEvent) -> bool {
     match event {
         ModelEvent::ContextSnapshot { .. } => false,
@@ -1240,12 +1240,12 @@ pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
     open_model_stream_with_opener(opener, budget, cancel, idle, decoder).await
 }
 
-/// 将单个 SSE 事件解码为零个或多个 `ModelEvent` 的状态机接口。
+/// Turns one SSE event into any number of `ModelEvent`s.
 /// Stateful decoder trait converting parsed `SseEvent` frames into `ModelEvent` items.
 pub trait SseEventDecoder: Send + 'static {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError>;
 
-    /// 流正常 EOF 时校验终止完整性；提前 EOF 应返回协议错误且不得刷新未确认工具调用（S2）。
+    /// At the end of the stream: an early end must be an error, and tool calls that were not confirmed must not come out.
     /// Validate stream termination on EOF; premature EOF must fail without flushing unconfirmed calls (S2).
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         Ok(Vec::new())

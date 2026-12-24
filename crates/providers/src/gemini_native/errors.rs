@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::agy_accounts::account_is_out_of_quota;
 use crate::stream::{HttpStatusFailure, HttpTransportError};
 
-/// 解析 Google / AGY-Gateway JSON 错误对象，保留 HTTP 状态码、Google status、details[].reason 与 message。
+/// Reads the JSON error of Google or the AGY gateway: HTTP status, Google status, details[].reason and message.
 /// Parse Google / AGY-gateway JSON error envelopes preserving HTTP status, status code, details[].reason, and message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiErrorInfo {
@@ -67,7 +67,7 @@ impl GeminiErrorInfo {
     }
 }
 
-/// 将流开始前的 HTTP 非 2xx 失败分类为 `ProviderError`，完整保留 HTTP 状态与 Google JSON 错误原因。
+/// Maps an HTTP failure before the stream starts to a `ProviderError` that keeps the status and the reason Google gave.
 /// Classify pre-stream HTTP failures while retaining HTTP status and Google `error.details[].reason`.
 pub fn classify_gemini_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let inferred_retry_after = failure.retry_after_ms.or_else(|| {

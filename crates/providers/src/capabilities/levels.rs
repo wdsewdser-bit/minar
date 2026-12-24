@@ -9,7 +9,7 @@ use super::entry::{
     ProviderThinkingMode,
 };
 
-/// 将思考档位后缀从模型 ID 中拆分 / Split `-off/-low/-medium/-high/-xhigh` variant suffix.
+/// Split `-off/-low/-medium/-high/-xhigh` variant suffix.
 pub fn split_effort_variant(model_id: &str) -> Option<(&str, ThinkingLevel)> {
     let (base, suffix) = model_id.rsplit_once('-')?;
     if base.is_empty() {
@@ -27,7 +27,7 @@ pub fn split_effort_variant(model_id: &str) -> Option<(&str, ThinkingLevel)> {
     Some((base, level))
 }
 
-/// 判断一组候选项是否应按档位变体折叠为单一基础模型。
+/// Whether names that only differ in the level are one model.
 pub fn should_fold_variants(provider_kind: &str, variants: &BTreeMap<ThinkingLevel, String>) -> bool {
     if variants.is_empty() {
         return false;
@@ -39,12 +39,12 @@ pub fn should_fold_variants(provider_kind: &str, variants: &BTreeMap<ThinkingLev
         && (variants.contains_key(&ThinkingLevel::Medium) || variants.contains_key(&ThinkingLevel::High))
 }
 
-/// 折叠模型名（去除末尾 `-off/-low/-medium/-high/-xhigh`）/ Fold variant suffix to base model ID.
+/// The model name without the level at its end.
 pub fn fold_model_id(model_id: &str) -> &str {
     split_effort_variant(model_id).map(|(base, _)| base).unwrap_or(model_id)
 }
 
-/// 思考档位标准后缀字符串 / Canonical suffix string for a `ThinkingLevel`.
+/// Canonical suffix string for a `ThinkingLevel`.
 pub fn thinking_level_suffix(level: ThinkingLevel) -> &'static str {
     match level {
         ThinkingLevel::Off => "off",
@@ -57,7 +57,7 @@ pub fn thinking_level_suffix(level: ThinkingLevel) -> &'static str {
     }
 }
 
-/// 按规范化规则生成默认显示名 / Derive a clean human-readable display name for a model ID.
+/// Derive a clean human-readable display name for a model ID.
 pub fn derive_display_name(model_id: &str) -> String {
     let trimmed = model_id.trim();
     if let Some(rest) = trimmed.strip_prefix("claude-") {
@@ -75,7 +75,7 @@ pub fn derive_display_name(model_id: &str) -> String {
     trimmed.to_owned()
 }
 
-/// 从 `ProviderThinkingMode` 推导支持的思考档位列表 / Derive supported levels from protocol mode.
+/// Derive supported levels from protocol mode.
 pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLevel> {
     match mode {
         ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive { off_behavior, max_effort }) => {
@@ -153,7 +153,7 @@ pub(super) fn default_thinking_for(levels: &[ThinkingLevel], preferred: Thinking
     }
 }
 
-/// 校验并返回 OpenAI 模型的 `reasoning.effort` / `reasoning_effort` 字符串值。
+/// The value of `reasoning.effort` or `reasoning_effort`, if the model has this level.
 /// Validate and map OpenAI `ThinkingLevel` according to `OpenAiReasoningMode`.
 pub fn resolve_openai_reasoning_effort(
     model_id: &str,

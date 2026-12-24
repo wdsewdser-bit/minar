@@ -1,4 +1,4 @@
-//! harness-providers：原生 API Adapters、SSE 流解析、能力表与异步后端 Trait（SPEC 3.2、W07）。
+//! harness-providers: native API adapters, SSE parsing, the capability table and the traits of the backends.
 //! harness-providers: Native API adapters, SSE parser, capability table, and async backend traits (SPEC 3.2, W07).
 
 pub mod agy_accounts;
@@ -96,16 +96,16 @@ pub use stream::{
     SseParser,
 };
 
-/// 零生命周期异步 Future 别名（SPEC 3.2）/ Lifetime-free boxed future alias (SPEC 3.2).
+/// A boxed future without a lifetime.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-/// 无状态模型事件流（SPEC 3.2）/ Streaming model event stream emitted by `RequestProvider`.
+/// The events of one model call.
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent, ProviderError>> + Send + 'static>>;
 
-/// 会话级后端事件流（SPEC 3.2）/ Streaming backend event stream emitted by a `SessionBackend`.
+/// The events of a session backend.
 pub type BackendStream = Pin<Box<dyn Stream<Item = Result<BackendEvent, ProviderError>> + Send + 'static>>;
 
-/// 无状态原生 API 请求提供者边界（SPEC 3.2）/ Stateless native request provider trait (SPEC 3.2).
+/// A native API: takes a request, returns events and keeps no state.
 pub trait RequestProvider: Send + Sync + 'static {
     fn capabilities(&self) -> RequestCapabilities;
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError>;
@@ -129,12 +129,12 @@ pub trait RequestProvider: Send + Sync + 'static {
     fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>>;
 }
 
-/// 会话后端控制面接口（SPEC 3.2）/ Control-plane trait for a running session backend (SPEC 3.2).
+/// What can be asked of a running session backend.
 pub trait BackendControl: Send + Sync + 'static {
     fn command(&self, cmd: BackendCommand) -> BoxFuture<Result<BackendAck, ProviderError>>;
 }
 
-/// 图像 Blob 内容解析接口（用于 O1：将 `Block::Image` 的 `BlobRef` 解析为真实图像字节，禁止静默降级为描述文字）。
+/// Reads the bytes of an image: a `Block::Image` only has a `BlobRef`. An image must not silently become a description.
 /// Image blob resolver trait: fetches raw bytes for `Block::Image` so adapters never silently downgrade images to text.
 pub trait ImageResolver: Send + Sync + 'static {
     fn resolve(&self, blob: &BlobRef) -> Result<Vec<u8>, ProviderError>;

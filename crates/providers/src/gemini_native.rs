@@ -1,4 +1,4 @@
-//! Gemini 官方原生协议适配器（面向本地 sidecars/agy-gateway 及 Gemini v1beta generateContent/streamGenerateContent）。
+//! Native Gemini protocol, for sidecars/agy-gateway and the v1beta API (generateContent, streamGenerateContent).
 //! Native Google Gemini v1beta adapter for the local AGY gateway sidecar (`:streamGenerateContent?alt=sse`).
 
 mod decoder;
@@ -32,21 +32,21 @@ use history::{convert_gemini_messages, maybe_log_route_switch_once, ForeignItemL
 pub use decoder::{parse_gemini_usage, GeminiNativeStreamDecoder};
 pub use errors::{classify_gemini_http_failure, extract_gemini_error_info, GeminiErrorInfo};
 
-/// 本地 AGY Gemini 网关默认基础地址 / Default loopback base URL for `sidecars/agy-gateway`.
+/// Default loopback base URL for `sidecars/agy-gateway`.
 pub const DEFAULT_AGY_GATEWAY_BASE_URL: &str = "http://127.0.0.1:8790";
 
-/// 默认流空闲读超时（两次收到字节之间的最大等待；网关本身不再有整回合硬截止）。
+/// Default idle limit of a stream: the longest wait between two reads. The gateway has no limit for a whole turn.
 /// Default SSE idle timeout between chunks; the gateway itself no longer enforces a total deadline.
 pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(330);
 
-/// `Message.native_items` 中标记 Gemini 原生项的 backend 名称 / Backend tag for Gemini native items.
+/// Backend tag for Gemini native items.
 pub const GEMINI_NATIVE_BACKEND: &str = "gemini_native";
 
-/// `Message.native_items` 中保存单个候选 `Part`（含 `thoughtSignature` / `thought` / `functionCall`）的 kind。
+/// Kind of a single candidate `Part` in `Message.native_items` (with `thoughtSignature`, `thought` or `functionCall`).
 /// NativeItem kind storing an opaque Gemini candidate `Part` verbatim for history replay.
 pub const GEMINI_CONTENT_PART_KIND: &str = "content_part";
 
-/// 从环境变量解析默认 AGY 网关地址：`HARNESS_AGY_GATEWAY_URL` > `AGY_GW_PORT` > `http://127.0.0.1:8790`。
+/// Address of the AGY gateway: `HARNESS_AGY_GATEWAY_URL`, then `AGY_GW_PORT`, then `http://127.0.0.1:8790`.
 /// Resolve the AGY gateway base URL from `HARNESS_AGY_GATEWAY_URL`, `AGY_GW_PORT`, or default `127.0.0.1:8790`.
 pub fn resolve_agy_gateway_base_url_from_env() -> String {
     if let Ok(url) = std::env::var("HARNESS_AGY_GATEWAY_URL") {
@@ -65,7 +65,7 @@ pub fn resolve_agy_gateway_base_url_from_env() -> String {
     DEFAULT_AGY_GATEWAY_BASE_URL.to_owned()
 }
 
-/// Gemini 原生适配器配置（自定义 `Debug` 脱敏 `api_key`）。
+/// Configuration of the adapter. `Debug` hides `api_key`.
 /// Configuration for `GeminiNativeProvider` (custom `Debug` redacts `api_key`).
 #[derive(Clone)]
 pub struct GeminiNativeConfig {
@@ -94,7 +94,8 @@ impl fmt::Debug for GeminiNativeConfig {
 }
 
 impl GeminiNativeConfig {
-    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key）。上游偶发 502/EOF 在发出任何输出前最多重试 5 次，300s 响应头超时仍受累计预算约束。
+    /// Defaults for the local AGY gateway (`127.0.0.1:8790`, no API key). An occasional 502 or EOF from upstream is retried up
+    /// to 5 times before any output; waits for response headers (300 s) still count against their total.
     /// Deterministic configuration for the local AGY gateway sidecar.
     pub fn agy_gateway() -> Self {
         Self {
@@ -119,7 +120,7 @@ impl GeminiNativeConfig {
         }
     }
 
-    /// 读取环境变量（`HARNESS_AGY_GATEWAY_URL` / `AGY_GW_PORT`）构造本地网关配置。
+    /// The same, with the address from `HARNESS_AGY_GATEWAY_URL` or `AGY_GW_PORT`.
     /// Construct AGY gateway configuration honoring environment overrides.
     pub fn agy_gateway_from_env() -> Self {
         let mut cfg = Self::agy_gateway();
@@ -237,8 +238,7 @@ impl NativeProtocol for GeminiNative {
     }
 }
 
-/// 折叠 AGY 档位后缀，得到 Gemini URL 基础模型名（如 `gemini-4-hydrogen` / `gemini-4-carbon` / `gemini-4-neon`）。
-/// Normalize AGY model IDs by stripping CLI effort suffixes so the base model name is placed in the URL.
+/// The name in the URL: AGY names without the level at their end, `gemini-4-neon` for `gemini-4-neon-high`.
 pub fn normalize_gemini_model_id(model_id: &str) -> String {
     let trimmed = model_id.trim();
     let without_prefix = trimmed.strip_prefix("agy/").unwrap_or(trimmed);
@@ -250,7 +250,7 @@ pub fn normalize_gemini_model_id(model_id: &str) -> String {
     without_prefix.to_owned()
 }
 
-/// 将 Harness `ThinkingLevel` 映射为 Gemini 官方 `generationConfig.thinkingConfig.thinkingLevel`。
+/// `generationConfig.thinkingConfig.thinkingLevel` of a `ThinkingLevel`.
 /// Map Harness `ThinkingLevel` to official Gemini `thinkingConfig.thinkingLevel`.
 pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
     match thinking {
@@ -262,13 +262,13 @@ pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
     }
 }
 
-/// 构造 `:streamGenerateContent?alt=sse` 完整端点 URL / Resolve Gemini streaming endpoint URL.
+/// Resolve Gemini streaming endpoint URL.
 pub fn resolve_gemini_stream_endpoint(base_url: &str, model_id: &str) -> String {
     let root = base_url.trim().trim_end_matches('/').trim_end_matches("/v1beta");
     format!("{root}/v1beta/models/{model_id}:streamGenerateContent?alt=sse")
 }
 
-/// 构造 Gemini `GenerateContentRequest` JSON 负载（严禁注入 `maxOutputTokens` 等输出上限）。
+/// The request body. It has no output limit (`maxOutputTokens`) on purpose.
 /// Build Gemini `GenerateContentRequest` payload without any output token cap.
 pub fn build_gemini_native_payload(req: &PreparedRequest, config: &GeminiNativeConfig) -> Result<Value, ProviderError> {
     build_payload(req, config, None, None)
@@ -326,7 +326,8 @@ fn build_payload(
     Ok(Value::Object(payload))
 }
 
-/// 本地 AGY 网关上游响应头超时跨重试累计时间预算：单次网关超时为 300s，允许至多重试 1 次（总计至多 2 次尝试），避免连续 3 次 300s 空等 15 分钟。
+/// How long all waits for response headers of the local gateway may take together. One wait is 300 s: this allows one
+/// retry, not 15 minutes of silence.
 /// Cumulative retry budget for upstream response-header timeouts via local AGY gateway (300s per attempt => at most 1 retry / 2 attempts).
 pub(crate) const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(420);
 
