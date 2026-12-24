@@ -2039,13 +2039,8 @@ where
         turn_messages: &mut [Message],
         rejections: &mut Vec<RejectionError>,
     ) -> Vec<LedgerNoteEntry> {
-        let stored = if let Some(store) = &self.store {
-            store
-                .read_with(|c| harness_store::part_compaction::session_seqs(c, self.session_id.as_str(), u64::MAX))
-                .unwrap_or_default()
-        } else {
-            BTreeSet::new()
-        };
+        let stored =
+            self.store.as_ref().map(|store| stored_message_seqs(store, self.session_id.as_str())).unwrap_or_default();
         self.extract_turn_notes_with_stored(turn_messages, rejections, stored)
     }
 

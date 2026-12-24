@@ -234,13 +234,7 @@ where
             }
             let stored_seqs = if let Some(store) = self.store.clone() {
                 let sid = self.session_id.to_string();
-                tokio::task::spawn_blocking(move || {
-                    store
-                        .read_with(|c| harness_store::part_compaction::session_seqs(c, &sid, u64::MAX))
-                        .unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default()
+                tokio::task::spawn_blocking(move || stored_message_seqs(&store, &sid)).await.unwrap_or_default()
             } else {
                 BTreeSet::new()
             };
@@ -997,6 +991,17 @@ impl std::io::Write for CountingWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Sequence numbers of the session's stored messages. When they cannot be read the set is empty,
+/// and a note that points at one of them is stored as unverified.
+pub(super) fn stored_message_seqs(store: &Store, session: &str) -> BTreeSet<u64> {
+    store.read_with(|c| harness_store::part_compaction::session_seqs(c, session, u64::MAX)).unwrap_or_else(|err| {
+        eprintln!(
+            "session {session}: could not read the stored sequence numbers, note evidence stays unverified: {err}"
+        );
+        BTreeSet::new()
+    })
 }
 
 /// Approximate JSON length of `value`, without formatting numbers or escapes.
