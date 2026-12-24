@@ -138,7 +138,7 @@ export function Settings(props: SettingsProps) {
   const { saving } = bar;
   const openProviders = () => props.onSection("providers");
   return (
-    <div class="settings settings-v2">
+    <div class="settings">
       <SettingsNav section={props.section} onSection={props.onSection} mobile />
       <div class="settings-body">
         <div
@@ -149,7 +149,7 @@ export function Settings(props: SettingsProps) {
             })
           }
         >
-          <div class="settings-inner sv2-inner">
+          <div class="settings-inner">
             <SettingsHeader section={props.section} query={query()} onQuery={setQuery} />
             <SettingsSearchResults
               section={props.section}

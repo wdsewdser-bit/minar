@@ -55,7 +55,7 @@
 .grab {
   width: 36px;
   height: 4px;
-  border-radius: 2px;
+  border-radius: var(--r-pill);
   background: var(--line-strong);
   margin: 8px auto 2px;
   flex: none;
@@ -70,7 +70,7 @@
 }
 
 .sheet-head strong {
-  font-size: 15px;
+  font-size: var(--fs-body);
 }
 
 .sheet-spacer {
@@ -163,7 +163,7 @@
   margin: var(--s2) 0 10px;
   overflow: hidden;
   max-width: 100%;
-  border-radius: 10px;
+  border-radius: var(--r2);
   background: var(--sunken);
   border: 1px solid var(--line);
 }
@@ -192,7 +192,7 @@
   flex: none;
   min-height: 26px;
   padding: 0 var(--s2);
-  border-radius: 6px;
+  border-radius: var(--r1);
   color: var(--sub);
   font-size: var(--fs-xs);
 }
@@ -360,7 +360,7 @@
   align-items: center;
   gap: 4px;
   padding: 3px 4px;
-  border-radius: 8px;
+  border-radius: var(--r1);
   background: var(--hover);
   border: 1px solid var(--line);
   flex: none;
@@ -369,7 +369,7 @@
 .theme-dot {
   width: 19px;
   height: 19px;
-  border-radius: 5px;
+  border-radius: var(--r0);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -382,7 +382,7 @@
 .theme-dot span {
   width: 7px;
   height: 7px;
-  border-radius: 99px;
+  border-radius: var(--r-pill);
   display: block;
 }
 
@@ -395,7 +395,7 @@
   transform: scale(1.08);
 }
 
-.sv2-card-head {
+.settings-card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -403,16 +403,16 @@
   flex-wrap: wrap;
 }
 
-.sv2-card-title {
+.settings-card-title {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--fs-body);
   font-weight: 620;
   color: var(--text);
 }
 
-.sv2-card-sub {
+.settings-card-sub {
   margin: 3px 0 0;
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   color: var(--sub);
   line-height: 1.5;
 }

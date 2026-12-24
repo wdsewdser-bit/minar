@@ -7,7 +7,11 @@ export function SaveBar(props: { bar: ReturnType<typeof createSaveBar> }) {
   const { dirtyLabels, savingLabels, saving, locked, results, summary, save, discard, clear } = props.bar;
   return (
     <Show when={dirtyLabels().length > 0 || saving() || results().length > 0}>
-      <div class={`savebar sv2-savebar tone-${saving() ? "saving" : summary().tone}`} role="region" aria-label="保存">
+      <div
+        class={`savebar settings-savebar tone-${saving() ? "saving" : summary().tone}`}
+        role="region"
+        aria-label="保存"
+      >
         <div class="savebar-msg" role="status">
           <Show when={!saving()} fallback={<span>正在保存：{savingLabels()?.join("、")}</span>}>
             <Show when={dirtyLabels().length > 0}>

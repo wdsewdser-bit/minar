@@ -48,7 +48,7 @@
 /* Attachments: the drafts stand above the field, the button at its bottom left. Theme variables only, so nothing stays white on dark. */
 .composer {
   position: relative;
-  border-radius: 16px;
+  border-radius: var(--r3);
   background: var(--surface);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow), var(--inset-shine);
@@ -67,11 +67,11 @@
 .composer textarea {
   display: block;
   width: 100%;
-  border: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   resize: none;
-  padding: 12px 16px 4px !important;
+  padding: 12px 16px 4px;
   min-height: 48px;
   max-height: 240px;
   /* iOS zooms into inputs below 16px. */
@@ -173,7 +173,7 @@
 .send-btn.is-sending {
   width: auto;
   padding: 0 12px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -197,7 +197,7 @@
   gap: 6px;
   height: 32px;
   padding: 0 12px;
-  border-radius: 16px;
+  border-radius: var(--r3);
   border: 1px solid var(--line-strong);
   color: var(--sub);
   font-size: var(--fs-sm);
@@ -340,6 +340,7 @@
   }
 }
 
+/* Only a zoomed page or a very old phone is this narrow: the buttons take a line of their own. */
 @media (max-width: 339px) {
   .composer-actions {
     flex-basis: 100%;
@@ -355,5 +356,5 @@
 .composer > .approvals:not(:empty) {
   background: linear-gradient(180deg, var(--attn-soft), color-mix(in srgb, var(--attn-soft) 30%, var(--surface)));
   border-bottom: 1px solid var(--attn-line);
-  border-radius: 15px 15px 0 0;
+  border-radius: calc(var(--r3) - 1px) calc(var(--r3) - 1px) 0 0;
 }

@@ -1,4 +1,4 @@
-.sv2-head-actions {
+.settings-head-actions {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -8,7 +8,7 @@
 .auto-item,
 .auto-editor {
   padding: 14px 16px;
-  border-radius: 11px;
+  border-radius: var(--r2);
   background: var(--sunken);
   border: 1px solid var(--line);
   display: flex;
@@ -40,7 +40,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px 14px;
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
   color: var(--sub);
 }
 
@@ -73,10 +73,10 @@
 
 .auto-empty {
   padding: 18px 14px;
-  border-radius: 10px;
+  border-radius: var(--r2);
   background: var(--sunken);
   border: 1px dashed var(--line-strong);
   color: var(--sub);
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   text-align: center;
 }

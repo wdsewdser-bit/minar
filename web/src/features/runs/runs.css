@@ -81,7 +81,7 @@
   background: var(--diag-color, #888);
   padding: 0;
   border: none;
-  border-radius: 3px;
+  border-radius: var(--r0);
 }
 
 .diag-timeline button.diag-cell {

@@ -13,7 +13,7 @@
   width: min(100%, 26rem);
   margin-left: auto;
   padding: var(--s1);
-  border-radius: 8px;
+  border-radius: var(--r1);
   background: var(--surface);
   box-shadow: 0 2px 12px #0003;
 }
@@ -105,7 +105,7 @@
   background: var(--bg-user-bubble, var(--surface));
   color: var(--text-user, var(--text));
   border: 1px solid var(--line);
-  border-radius: 16px 16px 4px 16px;
+  border-radius: var(--r3) var(--r3) var(--r0) var(--r3);
   padding: 10px 15px;
 }
 
@@ -180,7 +180,7 @@
   gap: 4px;
   height: 26px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: var(--r1);
   color: var(--mute);
   font-size: var(--fs-xs);
 }
@@ -324,7 +324,7 @@ details.nested > summary {
   margin: 6px 0;
   padding: 4px 12px 4px 8px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   background: var(--surface);
   font-size: var(--fs-sm);
   color: var(--sub);
@@ -490,7 +490,7 @@ details.nested > summary {
   min-height: 22px;
   padding: 0 8px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--r1);
   color: var(--mute);
   font-size: var(--fs-xs);
   opacity: 0;
@@ -627,7 +627,7 @@ details.nested > summary {
   padding-left: 0;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .flow-group-body,
   .flow-group-alerts {
     margin-left: 3px;
@@ -666,7 +666,7 @@ details.nested > summary {
   gap: 8px 14px;
   padding-top: 6px;
   margin-top: 2px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   color: var(--mute);
 }
 
@@ -775,7 +775,7 @@ details.nested > summary {
   background: var(--sunken);
   border: 1px solid var(--line);
   border-radius: var(--r1);
-  font: 12.5px / 1.55 var(--mono);
+  font: var(--fs-mono) / 1.55 var(--mono);
   color: var(--text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -790,7 +790,7 @@ details.nested > summary {
   border: 0;
   border-top: 1px solid var(--line);
   border-radius: 0 0 calc(var(--r2) - 1px) calc(var(--r2) - 1px);
-  font: 12.5px / 1.6 var(--mono);
+  font: var(--fs-mono) / 1.6 var(--mono);
   color: var(--text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -846,7 +846,7 @@ details.nested > summary {
 .act-skeleton i {
   display: block;
   height: 8px;
-  border-radius: 4px;
+  border-radius: var(--r0);
   background: var(--line-strong);
   animation: act-shimmer 1.4s ease-in-out infinite;
   will-change: opacity;
@@ -1007,7 +1007,7 @@ details.nested > summary {
   padding-left: 12px;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .run-status {
     border-radius: var(--r2);
   }
@@ -1064,7 +1064,7 @@ details.nested > summary {
 }
 
 .tl-more {
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   color: var(--mute);
   margin-right: 1px;
   font-variant-numeric: tabular-nums;
@@ -1080,7 +1080,7 @@ details.nested > summary {
   }
 }
 
-@media (max-width: 420px) {
+@media (max-width: 767px) {
   .tl-strip {
     display: none;
   }
@@ -1128,7 +1128,7 @@ details.nested > summary {
   background: var(--bg-elevated-2, var(--hover));
   color: var(--ac-text);
   padding: 1.5px 6px;
-  border-radius: 5px;
+  border-radius: var(--r0);
   font-size: 0.87em;
 }
 
@@ -1164,8 +1164,8 @@ details.nested > summary {
   align-items: center;
   gap: 8px;
   padding: 4px 12px;
-  border-radius: 99px;
-  font-size: 11.5px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-xs);
   background: var(--surface);
   border: 1px solid var(--line-strong);
   color: var(--sub);
@@ -1189,15 +1189,15 @@ details.nested > summary {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   padding: 11px 13px;
-  border-radius: 11px;
+  border-radius: var(--r2);
   background: var(--surface);
   border: 1px solid var(--line);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .hd-k {
   color: var(--mute);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   margin-bottom: 2px;
 }
 
@@ -1206,7 +1206,7 @@ details.nested > summary {
   font-weight: 500;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .handoff-detail {
     grid-template-columns: 1fr;
   }

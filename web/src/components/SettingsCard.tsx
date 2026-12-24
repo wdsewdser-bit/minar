@@ -13,11 +13,11 @@ export function SettingsCard(props: {
   children?: JSX.Element;
 }) {
   return (
-    <section class={`sv2-card${props.embed ? " sv2-card-embed" : ""}`} aria-label={props["aria-label"]}>
-      <div class="sv2-card-head">
+    <section class={`settings-card${props.embed ? " settings-card-embed" : ""}`} aria-label={props["aria-label"]}>
+      <div class="settings-card-head">
         <div>
-          <h3 class="sv2-card-title">{props.title}</h3>
-          <p class="sv2-card-sub">{props.sub}</p>
+          <h3 class="settings-card-title">{props.title}</h3>
+          <p class="settings-card-sub">{props.sub}</p>
         </div>
         {props.aside}
       </div>

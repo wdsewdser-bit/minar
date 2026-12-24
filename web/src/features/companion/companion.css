@@ -2,7 +2,7 @@
 .codex-companion-output {
   width: 100%;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--r1);
   background: var(--surface);
   color: inherit;
   padding: 8px;

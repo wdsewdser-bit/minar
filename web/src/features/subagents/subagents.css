@@ -2,10 +2,6 @@
   gap: var(--s4);
 }
 
-.mobile-only {
-  display: none !important;
-}
-
 .ledger-btn {
   display: inline-flex;
   align-items: center;
@@ -26,7 +22,7 @@
 }
 
 .ledger-btn .count {
-  font: 600 11px var(--mono);
+  font: 600 var(--fs-2xs) var(--mono);
   color: var(--ac-text);
 }
 
@@ -44,10 +40,10 @@
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
-  border-radius: 8px;
+  border-radius: var(--r1);
   background: var(--ac);
   color: var(--ac-on);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   line-height: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -138,7 +134,7 @@
   align-items: center;
   gap: 4px;
   padding: 2px 7px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   background: var(--sunken);
   color: var(--sub);
   font-size: var(--fs-xs);
@@ -188,7 +184,7 @@
   display: block;
   margin-top: 2px;
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--r1);
   background: var(--danger-soft);
   color: var(--danger);
   font-size: var(--fs-xs);
@@ -215,7 +211,7 @@
 
 .team-card code {
   padding: 1px 4px;
-  border-radius: 4px;
+  border-radius: var(--r0);
   background: var(--sunken);
 }
 
@@ -651,19 +647,6 @@ button.child-session-now.is-report:hover {
 
   .child-session-view .tool-card.is-running > summary .t {
     display: inline;
-  }
-
-  .mobile-only {
-    display: inline-grid !important;
-  }
-
-  span.mobile-only {
-    display: inline-block !important;
-  }
-
-  /* Keep the subagent button in one row. */
-  .subagent-mobile-btn.mobile-only {
-    display: inline-flex !important;
   }
 }
 

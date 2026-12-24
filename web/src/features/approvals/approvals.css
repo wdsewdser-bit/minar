@@ -94,7 +94,7 @@
   overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--r1);
 }
 
 .approval-actions {

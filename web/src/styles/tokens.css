@@ -16,6 +16,8 @@
   --fs-mono: 13px;
   --fs-sm: 13px;
   --fs-xs: 12px;
+  --fs-2xs: 11px;
+  --fs-title: 20px;
   --lh-body: 1.7;
   --s1: 4px;
   --s2: 8px;
@@ -24,9 +26,11 @@
   --s5: 20px;
   --s6: 24px;
   --s8: 32px;
+  --r0: 4px;
   --r1: 7px;
   --r2: 10px;
   --r3: 16px;
+  --r-pill: 999px;
   --topbar-h: 46px;
   --sidebar-w: 268px;
   --col-w: 760px;

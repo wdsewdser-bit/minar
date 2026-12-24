@@ -18,7 +18,7 @@ export function PresetsSection(props: {
   onOpenAdvanced: () => void;
 }) {
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <Show when={props.features.unsupported()}>
         <p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p>
       </Show>
@@ -32,25 +32,25 @@ export function PresetsSection(props: {
           </Show>
         }
       >
-        <div class="sv2-preset-grid">
+        <div class="settings-preset-grid">
           <For each={PRESET_META}>
             {(preset) => {
               const active = () => props.features.preset() === preset.id;
               return (
                 <button
                   type="button"
-                  class={`sv2-preset-card${active() ? " active" : ""}`}
+                  class={`settings-preset-card${active() ? " active" : ""}`}
                   title={PRESET_TITLE[preset.id]}
                   aria-pressed={active()}
                   disabled={props.features.unsupported()}
                   onClick={() => props.features.choosePreset(preset.id)}
                 >
-                  <div class="sv2-preset-top">
+                  <div class="settings-preset-top">
                     <strong>{preset.zh}</strong>
-                    <span class="sv2-preset-radio" aria-hidden="true" />
+                    <span class="settings-preset-radio" aria-hidden="true" />
                   </div>
-                  <p class="sv2-preset-desc">{preset.descZh}</p>
-                  <div class="sv2-chip-row">
+                  <p class="settings-preset-desc">{preset.descZh}</p>
+                  <div class="settings-chip-row">
                     <For each={preset.highlights}>{(tag) => <span class="micro-badge">{tag}</span>}</For>
                   </div>
                 </button>
@@ -60,10 +60,10 @@ export function PresetsSection(props: {
         </div>
 
         <Show when={PRESET_META.find((p) => p.id === props.features.newPreset())}>
-          {(preset) => <p class="sv2-hint-ok">已在草稿中选中预设「{preset().zh}」，点击底部“保存”后生效。</p>}
+          {(preset) => <p class="settings-hint-ok">已在草稿中选中预设「{preset().zh}」，点击底部“保存”后生效。</p>}
         </Show>
 
-        <div class="sv2-card-foot">
+        <div class="settings-card-foot">
           <span class="muted">需要微调单项开关、换窗阈值、图片留存或缓存保活？</span>
           <button type="button" class="btn-link" onClick={props.onOpenAdvanced}>
             <span>前往「功能与上下文」</span>
@@ -83,27 +83,27 @@ export function PresetsSection(props: {
               </span>
             }
           >
-            <div class="sv2-health-grid">
+            <div class="settings-health-grid">
               <For each={health().volumes}>
                 {(vol) => (
-                  <div class="sv2-metric">
-                    <div class="sv2-metric-top">
-                      <span class="sv2-metric-k">{vol.label}</span>
+                  <div class="settings-metric">
+                    <div class="settings-metric-top">
+                      <span class="settings-metric-k">{vol.label}</span>
                       <span
-                        class={`mono sv2-metric-v${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}
+                        class={`mono settings-metric-v${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}
                       >
                         剩余 {vol.freeLabel}
                       </span>
                     </div>
                     <Show when={vol.usedPercent !== null}>
-                      <div class="sv2-bar" aria-hidden="true">
+                      <div class="settings-bar" aria-hidden="true">
                         <i
                           class={`sev-${vol.severity}`}
                           style={{ width: `${Math.min(100, Math.max(0, vol.usedPercent!))}%` }}
                         />
                       </div>
                     </Show>
-                    <div class="sv2-metric-sub mono">
+                    <div class="settings-metric-sub mono">
                       {vol.totalLabel ? `总容量 ${vol.totalLabel}` : ""}
                       {vol.usedPercent !== null ? ` · 已用 ${vol.usedPercent}%` : ""}
                     </div>
@@ -111,12 +111,12 @@ export function PresetsSection(props: {
                 )}
               </For>
 
-              <div class="sv2-metric">
-                <div class="sv2-metric-top">
-                  <span class="sv2-metric-k">SQLite 数据库</span>
-                  <span class="mono sv2-metric-v">{health().dbLabel ?? "—"}</span>
+              <div class="settings-metric">
+                <div class="settings-metric-top">
+                  <span class="settings-metric-k">SQLite 数据库</span>
+                  <span class="mono settings-metric-v">{health().dbLabel ?? "—"}</span>
                 </div>
-                <div class="sv2-metric-sub mono">
+                <div class="settings-metric-sub mono">
                   Schema {health().schemaVersion ? `v${health().schemaVersion}` : "—"}
                   {health().readPoolSize
                     ? ` · 读池 ${health().rpcReadSlotsAvailable ?? health().readPoolSize}/${health().readPoolSize}`
@@ -124,14 +124,14 @@ export function PresetsSection(props: {
                 </div>
               </div>
 
-              <div class="sv2-metric">
-                <div class="sv2-metric-top">
-                  <span class="sv2-metric-k">活跃运行态</span>
-                  <span class="mono sv2-metric-v">
+              <div class="settings-metric">
+                <div class="settings-metric-top">
+                  <span class="settings-metric-k">活跃运行态</span>
+                  <span class="mono settings-metric-v">
                     {health().activeTurns} 回合 · {health().runningSubagents} 子代理
                   </span>
                 </div>
-                <div class="sv2-metric-sub mono">
+                <div class="settings-metric-sub mono">
                   作业 {health().runningBackgroundJobs} · 守护 {health().runningDaemons}
                   {health().backendCommit ? ` · #${health().backendCommit!.slice(0, 8)}` : ""}
                 </div>

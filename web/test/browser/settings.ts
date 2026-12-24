@@ -246,7 +246,7 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
         ]`);
       const choose = async () => {
         await click("document.querySelector('[aria-label=主题] button:nth-child(2)')");
-        await click("document.querySelector('[data-swatch=indigo] input')");
+        await click("document.querySelector('input[name=settings-accent][value=indigo]')");
       };
       await section("appearance");
       const before = await appearance();

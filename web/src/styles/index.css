@@ -21,3 +21,4 @@
 @import "../features/models/models.css";
 @import "../features/auth/auth.css";
 @import "../features/companion/companion.css";
+@import "./visibility.css";

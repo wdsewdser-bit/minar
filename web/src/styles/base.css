@@ -50,7 +50,11 @@ a {
 :focus-visible {
   outline: 2px solid var(--ac);
   outline-offset: 2px;
-  border-radius: 6px;
+}
+
+/* A rounded outline for what has no corners of its own. */
+:where(:focus-visible) {
+  border-radius: var(--r1);
 }
 
 code,
@@ -63,7 +67,7 @@ code {
   font-size: 0.9em;
   background: var(--sunken);
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: var(--r0);
 }
 
 pre {
@@ -101,7 +105,8 @@ details > summary {
   cursor: pointer;
 }
 
-input:not([type="checkbox"]):not([type="radio"]),
+/* :where keeps the weight of a plain element, so any class can change its own field. */
+input:where(:not([type="checkbox"], [type="radio"])),
 select,
 textarea {
   background: var(--surface);
@@ -152,7 +157,7 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--sub);
 }
@@ -222,7 +227,7 @@ textarea {
   flex-direction: column;
   background: var(--raised);
   border-top: 1px solid var(--line);
-  border-radius: 18px 18px 0 0;
+  border-radius: var(--r3) var(--r3) 0 0;
   box-shadow: var(--shadow);
   padding-bottom: env(safe-area-inset-bottom);
   animation: rise 0.2s ease-out;
@@ -556,7 +561,7 @@ textarea {
   align-items: center;
   gap: 4px;
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   font-size: var(--fs-xs);
   color: var(--sub);
   background: var(--hover);
@@ -684,7 +689,7 @@ details.raw pre {
   flex: none;
   width: 36px;
   height: 20px;
-  border-radius: 10px;
+  border-radius: var(--r2);
   background: var(--line-strong);
   transition: background 0.15s;
 }
@@ -727,7 +732,7 @@ details.raw pre {
 
 .segmented button {
   padding: 4px 12px;
-  border-radius: 6px;
+  border-radius: var(--r1);
   color: var(--sub);
   font-size: var(--fs-sm);
   min-height: 28px;
@@ -751,7 +756,7 @@ details.raw pre {
   width: 100%;
   text-align: left;
   padding: 7px var(--s2);
-  border-radius: 6px;
+  border-radius: var(--r1);
   color: var(--text);
   font-size: var(--fs-sm);
 }
@@ -769,10 +774,11 @@ details.raw pre {
 .menu-hint {
   margin-left: auto;
   color: var(--mute);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 
 .inline-field {
+  min-height: 34px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -780,8 +786,6 @@ details.raw pre {
 }
 
 .inline-field input {
-  min-height: 28px;
-  padding: 2px 8px;
   font-size: var(--fs-xs);
 }
 
@@ -822,7 +826,7 @@ fieldset[data-region="main"] > .empty-state {
   border: 1px solid var(--line);
   color: var(--mute);
   margin: 0 12px 8px;
-  border-radius: 8px;
+  border-radius: var(--r1);
   background: var(--hover);
   border-color: transparent;
   transition:
@@ -837,11 +841,11 @@ fieldset[data-region="main"] > .empty-state {
 }
 
 .search input {
-  border: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  padding: 0 !important;
-  min-height: 0 !important;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  min-height: 0;
   height: 30px;
   flex: 1;
   min-width: 0;
@@ -1032,6 +1036,7 @@ fieldset[data-region="main"] > .empty-state {
   }
 }
 
+/* Whatever display a class sets, a hidden element stays hidden. */
 [hidden] {
   display: none !important;
 }
@@ -1116,7 +1121,7 @@ fieldset[data-region="main"] > .empty-state {
 .mt-search {
   width: calc(100% - 12px);
   margin: 2px 6px 6px;
-  min-height: 30px !important;
+  min-height: 30px;
   font-size: var(--fs-sm);
 }
 
@@ -1134,8 +1139,8 @@ fieldset[data-region="main"] > .empty-state {
   font-size: var(--fs-xs);
 }
 
-.group-fail-badge {
-  color: var(--danger) !important;
+.fold .group-fail-badge {
+  color: var(--danger);
   font-weight: 500;
   flex: none;
 }
@@ -1155,14 +1160,15 @@ fieldset[data-region="main"] > .empty-state {
   border-width: 1.5px;
 }
 
-.danger-text {
-  color: var(--danger) !important;
+.danger-text,
+.btn-ghost.danger-text:hover:not(:disabled) {
+  color: var(--danger);
 }
 
 .code-input {
   width: 100%;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 @media (max-width: 767px) {
@@ -1269,12 +1275,12 @@ fieldset[data-region="main"] > .empty-state {
 
 .fold.act .group-fail-badge {
   padding: 0 7px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   background: var(--danger-soft);
   font-size: var(--fs-xs);
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .fold.act {
     --act-indent: 14px;
   }
@@ -1298,7 +1304,7 @@ fieldset[data-region="main"] > .empty-state {
 
 ::-webkit-scrollbar-thumb {
   background: var(--line-strong);
-  border-radius: 99px;
+  border-radius: var(--r-pill);
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -1314,10 +1320,10 @@ fieldset[data-region="main"] > .empty-state {
 .micro-badge {
   display: inline-flex;
   align-items: center;
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   line-height: 17px;
   padding: 0 6px;
-  border-radius: 4px;
+  border-radius: var(--r0);
   background: var(--hover);
   color: var(--sub);
   font-weight: 550;
@@ -1340,10 +1346,10 @@ fieldset[data-region="main"] > .empty-state {
 }
 
 .op-link {
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
   color: var(--sub);
   padding: 2px 7px;
-  border-radius: 5px;
+  border-radius: var(--r0);
   transition:
     background 0.12s,
     color 0.12s;
@@ -1362,12 +1368,12 @@ fieldset[data-region="main"] > .empty-state {
 .usage-link {
   color: var(--ac-text);
   font-weight: 550;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   display: inline-flex;
   align-items: center;
   gap: 3px;
   padding: 1px 4px;
-  border-radius: 5px;
+  border-radius: var(--r0);
   transition:
     background 0.12s,
     color 0.12s;
@@ -1390,7 +1396,7 @@ fieldset[data-region="main"] > .empty-state {
 .toggle-sw {
   width: 34px;
   height: 19px;
-  border-radius: 99px;
+  border-radius: var(--r-pill);
   padding: 2px;
   background: var(--sunken);
   border: 1px solid var(--line-strong);
@@ -1406,7 +1412,7 @@ fieldset[data-region="main"] > .empty-state {
   display: block;
   width: 13px;
   height: 13px;
-  border-radius: 99px;
+  border-radius: var(--r-pill);
   background: var(--mute);
   transition:
     transform 0.15s,
@@ -1423,26 +1429,26 @@ fieldset[data-region="main"] > .empty-state {
   background: var(--ac);
 }
 
-.sv2-card-embed .group-h:first-child {
+.settings-card-embed .group-h:first-child {
   margin-top: 0;
 }
 
-.sv2-card-body {
+.settings-card-body {
   display: flex;
   flex-direction: column;
 }
 
-.sv2-card-body > .row:first-child {
+.settings-card-body > .row:first-child {
   padding-top: 4px;
 }
 
-.sv2-card-body > .row:last-child {
+.settings-card-body > .row:last-child {
   border-bottom: 0;
   padding-bottom: 2px;
 }
 
-.sv2-subblock-h {
-  font-size: 12.5px;
+.settings-subblock-h {
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--sub);
   margin-bottom: 6px;

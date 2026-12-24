@@ -131,7 +131,7 @@
 .mt-levels button {
   flex: 1;
   min-height: 28px;
-  border-radius: 6px;
+  border-radius: var(--r1);
   color: var(--sub);
   font-size: var(--fs-sm);
 }

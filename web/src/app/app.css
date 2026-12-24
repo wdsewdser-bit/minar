@@ -8,11 +8,11 @@
   top: 3px;
   right: 0;
   padding: 1px 4px;
-  border-radius: 10px;
+  border-radius: var(--r2);
   color: var(--text);
   background: var(--attn-soft);
   border: 1px solid var(--attn-line);
-  font: 600 10px / 1.15 var(--font);
+  font: 600 var(--fs-2xs) / 1.15 var(--font);
   font-variant-numeric: tabular-nums;
 }
 
@@ -79,10 +79,10 @@ fieldset.auth-controls {
   place-items: center;
   width: 24px;
   height: 24px;
-  border-radius: 7px;
+  border-radius: var(--r1);
   background: linear-gradient(135deg, var(--ac), color-mix(in srgb, var(--ac) 62%, #6366f1));
   color: var(--on-ac);
-  font: 800 13px / 1 var(--font);
+  font: 800 var(--fs-sm) / 1 var(--font);
   box-shadow: 0 2px 10px var(--ac-soft);
   flex: none;
 }
@@ -140,7 +140,7 @@ fieldset.auth-controls {
   height: 24px;
   line-height: 24px;
   padding: 0 var(--s2);
-  border-radius: 6px;
+  border-radius: var(--r1);
   background: var(--sunken);
   color: var(--sub);
   overflow: hidden;
@@ -303,7 +303,7 @@ fieldset.auth-controls {
 .reconnect-stop .stop-btn.active {
   width: auto;
   padding: 0 12px;
-  border-radius: 16px;
+  border-radius: var(--r3);
 }
 
 /* Status line under the composer: context on the far left, away from the stop button, then run state and subagents, and the quota that ends next on the right. */
@@ -349,7 +349,7 @@ fieldset.auth-controls {
 }
 
 .login-card h1 {
-  font-size: 20px;
+  font-size: var(--fs-title);
 }
 
 .login-card p {
@@ -374,10 +374,6 @@ fieldset.auth-controls {
 @media (max-width: 767px) {
   .app {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .desktop-only {
-    display: none !important;
   }
 
   .topbar {
@@ -429,12 +425,6 @@ fieldset.auth-controls {
   }
 }
 
-@media (min-width: 768px) and (max-width: 1179px) {
-  .brand-ver {
-    display: none;
-  }
-}
-
 .revert-undo {
   display: flex;
   align-items: center;
@@ -444,8 +434,8 @@ fieldset.auth-controls {
   margin-bottom: 8px;
   padding: 8px 12px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  font-size: 13px;
+  border-radius: var(--r1);
+  font-size: var(--fs-sm);
 }
 
 /* Window-wide drop target. */
@@ -500,7 +490,7 @@ fieldset.auth-controls {
     justify-content: center;
     gap: 2px;
     color: var(--mute);
-    font-size: 11px;
+    font-size: var(--fs-2xs);
     border-radius: var(--r1);
   }
 
@@ -523,10 +513,10 @@ fieldset.auth-controls {
     min-width: 16px;
     height: 16px;
     padding: 0 4px;
-    border-radius: 8px;
+    border-radius: var(--r1);
     background: var(--sunken);
     color: var(--sub);
-    font-size: 10px;
+    font-size: var(--fs-2xs);
     line-height: 16px;
     text-align: center;
   }
@@ -548,21 +538,10 @@ fieldset.auth-controls {
 
 .brand-name {
   font-weight: 650;
-  font-size: 14.5px;
+  font-size: var(--fs-ui);
   letter-spacing: -0.01em;
   color: var(--text);
   white-space: nowrap;
-}
-
-.brand-ver {
-  font-size: 10px;
-  color: var(--mute);
-  padding: 1px 6px;
-  border-radius: 99px;
-  background: var(--hover);
-  line-height: 1.5;
-  white-space: nowrap;
-  flex: none;
 }
 
 .foot-bar {
@@ -576,22 +555,22 @@ fieldset.auth-controls {
   width: auto;
   flex: 1;
   padding: 6px 9px;
-  font-size: 12.5px;
-  border-radius: 8px;
+  font-size: var(--fs-sm);
+  border-radius: var(--r1);
 }
 
 .crumb-dir {
   background: var(--hover);
   color: var(--sub);
-  border-radius: 6px;
+  border-radius: var(--r1);
   padding: 0 8px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .crumb-sep {
   color: var(--mute);
   opacity: 0.6;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   margin: 0 -4px;
 }
 
@@ -600,8 +579,8 @@ fieldset.auth-controls {
   align-items: center;
   gap: 6px;
   padding: 2px 9px;
-  border-radius: 99px;
-  font-size: 11.5px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-xs);
   font-weight: 550;
   background: var(--ac-soft);
   color: var(--ac-text);
@@ -612,8 +591,8 @@ fieldset.auth-controls {
 .top-pill {
   height: 28px;
   padding: 0 10px;
-  border-radius: 7px;
-  font-size: 12px;
+  border-radius: var(--r1);
+  font-size: var(--fs-xs);
   color: var(--sub);
   background: var(--hover);
   border: 1px solid transparent;
@@ -688,7 +667,7 @@ fieldset.auth-controls {
   position: relative;
   width: 100%;
   max-width: 560px;
-  border-radius: 15px;
+  border-radius: calc(var(--r3) - 1px);
   background: var(--surface);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-modal);
@@ -713,12 +692,12 @@ fieldset.auth-controls {
 .cmd-top input {
   flex: 1;
   min-width: 0;
-  border: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  padding: 0 !important;
-  min-height: 0 !important;
-  font-size: 14px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  min-height: 0;
+  font-size: var(--fs-ui);
   color: var(--text);
 }
 
@@ -738,12 +717,12 @@ fieldset.auth-controls {
 .cmd-item {
   width: 100%;
   padding: 9px 11px;
-  border-radius: 8px;
+  border-radius: var(--r1);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  font-size: 13px;
+  font-size: var(--fs-sm);
   color: var(--text);
   text-align: left;
   transition: background 0.1s;
@@ -769,9 +748,9 @@ fieldset.auth-controls {
 }
 
 .cmd-cat {
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: var(--r0);
   background: var(--ac-soft);
   color: var(--ac-text);
   font-weight: 600;
@@ -779,7 +758,7 @@ fieldset.auth-controls {
 }
 
 .cmd-item .hint {
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
   color: var(--mute);
   margin: 0;
   flex: none;
@@ -793,7 +772,7 @@ fieldset.auth-controls {
   padding: 24px 16px;
   text-align: center;
   color: var(--mute);
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 
 /* Sidebar System Health Dock */
@@ -803,10 +782,10 @@ fieldset.auth-controls {
   align-items: center;
   gap: 7px;
   padding: 6px 10px;
-  border-radius: 8px;
+  border-radius: var(--r1);
   background: var(--surface);
   border: 1px solid var(--line);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   color: var(--sub);
   text-align: left;
   transition:
@@ -836,7 +815,7 @@ fieldset.auth-controls {
 .health-dot {
   width: 7px;
   height: 7px;
-  border-radius: 99px;
+  border-radius: var(--r-pill);
   flex: none;
   background: var(--ok);
 }

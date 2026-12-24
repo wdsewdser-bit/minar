@@ -2,7 +2,7 @@ import { For, Show } from "solid-js";
 import { Choices } from "../../../components/Choices.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
-import { ACCENTS, type ThemePref } from "../../../lib/prefs.ts";
+import { ACCENTS, shownTheme, type ThemePref } from "../../../lib/prefs.ts";
 import type { AppearanceDraft } from "../drafts/createAppearanceDraft.ts";
 
 const THEME_CARDS = {
@@ -23,12 +23,12 @@ const THEME_IDS = Object.keys(THEME_CARDS) as ThemePref[];
 export function AppearanceSection(props: { appearance: AppearanceDraft }) {
   const { current, edit, permission, canKeepDrafts } = props.appearance;
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <SettingsCard title="主题与色彩" sub="切换即可实时预览效果，点击底部“保存”后记住本设备偏好。">
         <Choices
           label="主题"
-          class="sv2-theme-grid"
-          optionClass="sv2-theme-card"
+          class="settings-theme-grid"
+          optionClass="settings-theme-card"
           options={THEME_IDS}
           value={current().theme}
           onChange={(theme) => edit({ theme })}
@@ -37,11 +37,11 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
             const t = THEME_CARDS[id];
             return (
               <>
-                <span class="sv2-theme-preview" style={{ background: t.bg }} aria-hidden="true">
-                  <span class="sv2-theme-bar" style={{ background: t.surface }} />
-                  <span class="sv2-theme-dot" style={{ background: t.dot }} />
+                <span class="settings-theme-preview" style={{ background: t.bg }} aria-hidden="true">
+                  <span class="settings-theme-bar" style={{ background: t.surface }} />
+                  <span class="settings-theme-dot" style={{ background: t.dot }} />
                 </span>
-                <span class="sv2-theme-label">
+                <span class="settings-theme-label">
                   <strong>{t.label}</strong>
                   <small>{t.sub}</small>
                 </span>
@@ -50,12 +50,12 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
           }}
         </Choices>
 
-        <div class="sv2-card-body">
+        <div class="settings-card-body">
           <SettingsRow title="强调色" desc="用于主按钮、高亮标签与当前选中项提示。">
             <div class="settings-accents" role="radiogroup" aria-label="强调色">
               <For each={ACCENTS}>
                 {([id, label]) => (
-                  <label data-swatch={id}>
+                  <label>
                     <input
                       type="radio"
                       name="settings-accent"
@@ -63,7 +63,7 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
                       checked={current().accent === id}
                       onChange={() => edit({ accent: id })}
                     />
-                    <span class="settings-swatch" aria-hidden="true" />
+                    <span class="settings-swatch" data-theme={shownTheme()} data-accent={id} aria-hidden="true" />
                     <span>{label}</span>
                   </label>
                 )}
@@ -74,7 +74,7 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
       </SettingsCard>
 
       <SettingsCard title="消息、草稿与桌面通知" sub="仅保存在当前浏览器本机偏好中。">
-        <div class="sv2-card-body">
+        <div class="settings-card-body">
           <Show when={canKeepDrafts()}>
             <SettingsRow
               title="本机保存文字草稿"
