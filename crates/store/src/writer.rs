@@ -17,13 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blobs::{
-    available_disk_bytes, cleanup_stale_tmp_files, commit_staged_blob_in_tx, find_blob, get_blob_meta_with_conn,
-    issue_evidence_handle_in_tx, link_event_blob_in_tx, link_event_blobs_in_tx, path_inside_blobs,
-    read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, stage_blob_outside_tx,
-    stage_blob_with_ref_outside_tx, verify_evidence_file, BlobContent, BlobRecord, DiskSpaceBudget, EvidenceHandleMeta,
-    EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
+    cleanup_stale_tmp_files, commit_staged_blob_in_tx, find_blob, get_blob_meta_with_conn, path_inside_blobs,
+    stage_blob_outside_tx, stage_blob_with_ref_outside_tx, BlobContent, BlobRecord,
 };
 use crate::cached_sql::{CachedSql, STATEMENT_CACHE};
+use crate::disk_space::{available_disk_bytes, DiskSpaceBudget};
+use crate::event_links::{link_event_blob_in_tx, link_event_blobs_in_tx};
+use crate::evidence::{
+    issue_evidence_handle_in_tx, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, verify_evidence_file,
+    EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
+};
 use crate::migrate::apply_migrations;
 use crate::queries::{get_stream_last_seq, list_events, EventRecord};
 use crate::StoreError;
