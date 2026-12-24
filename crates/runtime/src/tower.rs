@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, evaluate_handoff_at_limit, has_skeleton};
+use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, has_skeleton};
 use harness_context::{
     assemble_sandwich_with_prefix_and_patch, build_skeletal_tower, compress_messages_to_chapter_card,
-    effective_context_limit, fold_expired_images, normalize_newlines, AssembledContext, ChapterCard, HandoffDecision,
-    HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput, SkeletalTower, SkeletalTowerInput,
-    TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
+    effective_context_limit, evaluate_handoff_at_limit, fold_expired_images, normalize_newlines, AssembledContext,
+    ChapterCard, HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
+    SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
 use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
 use harness_types::{

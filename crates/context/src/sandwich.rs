@@ -12,8 +12,9 @@ use harness_types::tiers::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::handoff_policy::effective_context_limit;
 use crate::note_parser::strip_historical_thinking;
-use crate::skeletal_tower::{build_skeletal_tower, effective_context_limit, SkeletalTowerInput, TowerBudget};
+use crate::skeletal_tower::{build_skeletal_tower, SkeletalTowerInput, TowerBudget};
 use crate::{estimate_message_tokens, estimate_tokens, normalize_message, normalize_newlines};
 
 /// Layer 1 推荐体积上限（SPEC 4.1：<= 1,800 Tokens）/ Layer 1 recommended budget ceiling.
