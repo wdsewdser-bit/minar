@@ -423,6 +423,27 @@ async fn reported_blocker_stops_the_batch_and_allows_a_follow_up() {
 }
 
 #[tokio::test]
+async fn cut_off_tool_arguments_go_back_to_the_model() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let cut = harness_types::decode_tool_arguments(r#"{"code":"unfinished"#);
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("cut"), "run_code".into(), cut), tool_loop_call(1, 0)]),
+        FakeStepScript::text("recovered"),
+    ]);
+    tools.push_results([ToolExecResult::ok_readonly("ok")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("write the file")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert_eq!(outcome.assistant_text, "recovered");
+    assert!(outcome.tool_outputs[0].is_error && outcome.tool_outputs[0].output.contains("nothing ran"));
+    assert_eq!(outcome.tool_outputs[1].output, "ok");
+    assert_eq!(tools.executed_calls().len(), 1, "the cut-off call must not reach the tool");
+    assert_eq!(backend.recorded_requests().len(), 2);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn tool_loop_success_resets_the_streak() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());

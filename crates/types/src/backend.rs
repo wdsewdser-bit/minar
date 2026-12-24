@@ -334,6 +334,27 @@ pub struct BackendAck {
     pub detail: Option<String>,
 }
 
+const INVALID_TOOL_ARGUMENTS: &str = "_invalid_arguments";
+
+/// Decode a streamed tool call's arguments. A cut-off or malformed call becomes a small marker, so
+/// the runner can answer that one call with an error instead of the whole run failing.
+pub fn decode_tool_arguments(raw: &str) -> Value {
+    if raw.trim().is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::from_str(raw).unwrap_or_else(|err| {
+        serde_json::json!({ INVALID_TOOL_ARGUMENTS: format!("{err} ({} bytes received)", raw.len()) })
+    })
+}
+
+/// The error text for a call whose arguments could not be decoded. It never varies, so the
+/// repeated-failure guard can recognise a model that keeps sending cut-off calls.
+pub fn invalid_tool_arguments(input: &Value) -> Option<&'static str> {
+    let fields = input.as_object().filter(|fields| fields.len() == 1)?;
+    fields.get(INVALID_TOOL_ARGUMENTS)?;
+    Some("INVALID_ARGUMENT: the tool arguments were cut off or are not valid JSON, so nothing ran. Send the call again with complete arguments; split large content into several smaller calls.")
+}
+
 /// 无状态模型流事件 / Streaming event emitted by a RequestProvider.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

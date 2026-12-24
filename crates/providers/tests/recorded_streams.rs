@@ -1490,6 +1490,30 @@ async fn s1_cancel_wakes_idle_pending_stream_immediately() {
 }
 
 #[tokio::test]
+async fn cut_off_tool_arguments_in_a_finished_stream_become_a_marked_call() {
+    let responses = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"write\",\"arguments\":\"{\\\"p\\\":\"}}\n\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+    );
+    let chat = concat!(
+        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"p\\\":\"}}]},\"finish_reason\":\"length\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let quota = || QuotaBucketId::new("openai:api");
+    let events = [
+        collect_model_events(sse_bytes_to_model_stream(chunked_byte_stream(responses.as_bytes().to_vec(), 8),
+            harness_providers::ResponsesStreamDecoder::new(quota()), CancellationToken::new())).await,
+        collect_model_events(sse_bytes_to_model_stream(chunked_byte_stream(chat.as_bytes().to_vec(), 8),
+            harness_providers::ChatCompletionsStreamDecoder::new(quota()), CancellationToken::new())).await,
+    ];
+    for events in events {
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Ok(ModelEvent::ToolCall { input, .. })
+            if harness_types::invalid_tool_arguments(input).is_some())), "{events:?}");
+    }
+}
+
+#[tokio::test]
 async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapters() {
     // 1. Anthropic: 有未闭合的 tool_use 且缺少 message_stop -> 报 Protocol 错误且不发射 ToolCall
     let ant_incomplete = concat!(

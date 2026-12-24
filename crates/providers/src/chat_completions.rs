@@ -708,13 +708,7 @@ impl ChatCompletionsStreamDecoder {
     fn flush_tool_calls(&mut self, out: &mut Vec<ModelEvent>) -> Result<(), ProviderError> {
         let calls = std::mem::take(&mut self.tool_calls);
         for (_, tc) in calls {
-            let input: Value = if tc.arguments.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(&tc.arguments).map_err(|err| ProviderError::Protocol {
-                    message: format!("invalid Chat Completions tool arguments: {err}"),
-                })?
-            };
+            let input = harness_types::decode_tool_arguments(&tc.arguments);
             out.push(ModelEvent::ToolCall {
                 call_id: CallId::new(tc.id),
                 name: tc.name,

@@ -2532,9 +2532,7 @@ where
                                 );
                                 let (token, control) = (cancel.child_token(), control.clone());
                                 async move {
-                                    runner
-                                        .execute_in_turn_controlled(&run_id, call_id, name, input, token, control)
-                                        .await
+                                    run_tool_call(runner, &run_id, call_id, name, input, token, control).await
                                 }
                             }));
                             handles.push((tc, Some(inner)));
@@ -2632,7 +2630,7 @@ where
                         let runner = Arc::clone(&tools_runner);
                         let (run_id, call_id, name, input) = (run_id.clone(), tc.call_id.clone(), tc.name.clone(), tc.input.clone());
                         let (token, control) = (cancel.child_token(), control.clone());
-                        async move { runner.execute_in_turn_controlled(&run_id, call_id, name, input, token, control).await }
+                        async move { run_tool_call(runner, &run_id, call_id, name, input, token, control).await }
                     }));
                     let mut panicked = None;
                     let mut res = match (&mut inner.0).await {
@@ -2720,6 +2718,14 @@ where
         }
     }
 
+}
+
+async fn run_tool_call<T: ToolRunner>(runner: Arc<T>, run_id: &RunId, call_id: CallId, name: String, input: Value,
+    token: CancellationToken, control: Arc<crate::TurnInputControl>) -> ToolExecResult {
+    if let Some(error) = harness_types::invalid_tool_arguments(&input) {
+        return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error) };
+    }
+    runner.execute_in_turn_controlled(run_id, call_id, name, input, token, control).await
 }
 
 pub(super) fn consult_prefix(text: &str, bytes: usize) -> &str {

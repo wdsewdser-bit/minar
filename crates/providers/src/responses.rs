@@ -973,15 +973,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                                 .map(str::to_owned)
                                 .or_else(|| tracked.map(|t| t.arguments))
                                 .unwrap_or_default();
-                            let input: Value = if raw_args.trim().is_empty() {
-                                json!({})
-                            } else {
-                                serde_json::from_str(&raw_args).map_err(|err| {
-                                    ProviderError::Protocol {
-                                        message: format!("invalid Responses function_call arguments: {err}"),
-                                    }
-                                })?
-                            };
+                            let input = harness_types::decode_tool_arguments(&raw_args);
                             out.push(ModelEvent::ToolCall {
                                 call_id: CallId::new(call_id),
                                 name,

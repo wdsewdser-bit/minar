@@ -17,7 +17,7 @@ pub mod tiers;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use backend::{
-    BackendAck, BackendCommand, BackendEvent, ControlLevel, ModelEvent, OpenSession,
+    decode_tool_arguments, invalid_tool_arguments, BackendAck, BackendCommand, BackendEvent, ControlLevel, ModelEvent, OpenSession,
     OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
     ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
 };

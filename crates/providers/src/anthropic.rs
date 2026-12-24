@@ -1121,15 +1121,7 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                             });
                         }
                         ActiveAnthropicBlock::ToolUse { call_id, name, partial_json } => {
-                            let input: Value = if partial_json.trim().is_empty() {
-                                json!({})
-                            } else {
-                                serde_json::from_str(&partial_json).map_err(|err| {
-                                    ProviderError::Protocol {
-                                        message: format!("invalid Anthropic tool_use input JSON: {err}"),
-                                    }
-                                })?
-                            };
+                            let input = harness_types::decode_tool_arguments(&partial_json);
                             out.push(ModelEvent::ToolCall {
                                 call_id,
                                 name,
