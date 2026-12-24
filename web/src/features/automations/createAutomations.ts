@@ -1,4 +1,4 @@
-import { createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, on } from "solid-js";
 import type { SafeRpc } from "../../appRpc.ts";
 import { createBusy } from "../../lib/busy.ts";
 import { type Can, readError } from "../../rpc/can.ts";
@@ -13,6 +13,8 @@ export function createAutomations(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   ready: () => boolean;
+  /** Its tab shows how many tasks are switched on, whichever tab is open. */
+  inspectorOpen: () => boolean;
   can: Can;
   feedback: (message: string) => void;
   /** A run creates a session. */
@@ -44,6 +46,17 @@ export function createAutomations(opts: {
       (err) => apply(() => setError(readError(err))),
     );
   };
+
+  /** Reads the list, unless that is already happening: the inspector and the tab that it opens with both ask. */
+  const load = () => {
+    if (!loading()) void refresh();
+  };
+  createEffect(
+    on(
+      () => opts.inspectorOpen() && available(),
+      (needed) => needed && load(),
+    ),
+  );
 
   /** Tells whether the task is saved. */
   const save = async (input: AutomationInput) => {
@@ -83,6 +96,8 @@ export function createAutomations(opts: {
     /** The running action and its task, for example "run:a1" or "save:new". */
     busy,
     can: (action: "save" | "delete" | "run") => opts.can(`automation.${action}`),
+    load,
+    /** Reads the list again, also after a change that a running read may have missed. */
     refresh,
     save,
     remove,

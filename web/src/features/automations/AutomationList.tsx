@@ -82,7 +82,7 @@ function AutomationList(
 ) {
   createEffect(
     on(props.tasks.available, (available) => {
-      if (available) void props.tasks.refresh();
+      if (available) props.tasks.load();
     }),
   );
   // A form that was saved must not close the one that was opened meanwhile.
