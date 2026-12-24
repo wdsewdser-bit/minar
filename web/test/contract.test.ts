@@ -1,19 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { undoableRevert } from "../src/interactionCore.ts";
-import {
-  BaselineAssembler,
-  HarnessRpcClient,
-  interruptTurn,
-  probeAuthSession,
-  RPC_SUBPROTOCOL,
-  RpcError,
-} from "../src/rpcCore.ts";
-import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/settingsCore.ts";
-import { backendNotices, backgroundJobsFromEvents, createInitialState, reduceState } from "../src/stateCore.ts";
-import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
+import { undoableRevert } from "../src/features/revert/revertFlow.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { turnFlow } from "../src/features/timeline/turnFlow.ts";
+import { randomUuid } from "../src/lib/uuid.ts";
+import { probeAuthSession } from "../src/rpc/auth.ts";
+import { BaselineAssembler } from "../src/rpc/baseline.ts";
+import { HarnessRpcClient } from "../src/rpc/client.ts";
+import { RPC_SUBPROTOCOL, RpcError } from "../src/rpc/codec.ts";
+import { interruptTurn } from "../src/rpc/turn.ts";
+import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/state/features.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { backendNotices, backgroundJobsFromEvents, createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
-import { randomUuid } from "../src/uuid.ts";
 
 test("stop retries a lost HTTP reply with the same run-bound command, without a socket", async () => {
   const attempts: RequestInit[] = [];
@@ -546,9 +545,9 @@ import {
   readSessionEventsNewestFirst,
   readToolContent,
   refreshProviderCatalog,
-  sendComposerDraft,
-} from "../src/rpcCore.ts";
-import { isMethodUnsupported } from "../src/stateCore.ts";
+} from "../src/rpc/history.ts";
+import { sendComposerDraft } from "../src/rpc/turn.ts";
+import { isMethodUnsupported } from "../src/state/selectors.ts";
 
 async function connectMockClient(
   initOverrides: Partial<InitializeResult> = {},
@@ -886,7 +885,7 @@ for (const [code, codeName] of [
 ] as const) {
   test(`8. resume receiving ${codeName} (${code}) clears cursor and falls back to baseline`, async () => {
     const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
-    client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+    client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
     const subP = client.subscribe(["sess-1"], true);
     const req1 = JSON.parse(ws.sent[1]);
@@ -915,7 +914,7 @@ for (const [code, codeName] of [
 
 test("9. log_epoch change skips resume and goes directly to baseline", async () => {
   const { client, ws } = await connectMockClient({ log_epoch: "epoch-2" });
-  client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+  client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
   const subP = client.subscribe(["sess-1"], true);
   const req1 = JSON.parse(ws.sent[1]);
@@ -932,7 +931,7 @@ test("9. log_epoch change skips resume and goes directly to baseline", async () 
 
 test("11. disconnect mid-resume does not advance appliedCursor", async () => {
   const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
-  client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+  client.feed.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
 
   const subP = client.subscribe(["sess-1"], true);
   const req1 = JSON.parse(ws.sent[1]);
@@ -1898,7 +1897,7 @@ test("19. rejected baseline subscribe resets phase instead of sticking at baseli
     error: { code: -32602, message: "bad", data: { code_name: "INVALID_PARAMS" } },
   });
   await assert.rejects(sub);
-  assert.equal((client as any).subscribePhase, "idle");
+  assert.equal((client as any).feed.subscribePhase, "idle");
 });
 
 test("a failed event or watermark application never acknowledges its cursor", () => {
@@ -1910,8 +1909,8 @@ test("a failed event or watermark application never acknowledges its cursor", ()
     },
   });
   const cursor = { subscription_key: "k", log_epoch: "e", gseq: "1" };
-  client.appliedCursor = cursor;
-  (client as any).subscribePhase = "live";
+  client.feed.appliedCursor = cursor;
+  (client as any).feed.subscribePhase = "live";
   const event = JSON.stringify({ method: "event", params: makeEvent("2", "1", "run.started", {}) });
   const watermark = JSON.stringify({ method: "subscription.watermark", params: { ...cursor, gseq: "3" } });
   for (const raw of [event, watermark]) {
@@ -2058,7 +2057,7 @@ test("23. handshake failure probes /auth/session and stops after 401 but retries
 });
 
 test("W16d expired pair/local hashchange keeps exactly one initialized socket", async () => {
-  const { watchLoginFragments } = await import("../src/pairingCore.ts");
+  const { watchLoginFragments } = await import("../src/features/auth/pairing.ts");
   for (const hash of ["#p=01234567", "#local=" + "a".repeat(64)]) {
     const { client, ws } = await connectedClient();
     const before = MockWebSocket.instances.length;

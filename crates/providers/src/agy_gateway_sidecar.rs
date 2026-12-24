@@ -1,5 +1,6 @@
 //! On-demand ownership of the Windows AGY gateway. External gateways are never stopped.
 
+use std::ffi::OsString;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -352,22 +353,30 @@ fn gateway_command(
         command.env("AGY_GW_FORWARD_PORT", p.to_string());
         command.env("AGY_GW_UPSTREAM_PORT", p.to_string());
     }
-    // 部署版本各自一个目录，默认 .runtime 会随版本变化、找不到证书；未显式设置时固定到 ~/.harness/agy-gateway。
-    // Releases live in per-version dirs; pin the state (TLS leaf, logs) to a stable per-user dir unless overridden.
-    if std::env::var_os("AGY_GW_STATE").is_none() {
-        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            command.env("AGY_GW_STATE", Path::new(&home).join(".harness").join("agy-gateway"));
-        }
+    if let Some(state) = gateway_state_in(|name| std::env::var_os(name)) {
+        command.env("AGY_GW_STATE", state);
     }
-    if std::env::var_os("AGY_GW_ACCOUNTS_ROOT").is_none() {
-        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            command.env("AGY_GW_ACCOUNTS_ROOT", Path::new(&home).join(".harness").join("agy-accounts"));
-        }
-    }
+    command.env("AGY_GW_ACCOUNTS_ROOT", crate::agy_accounts::default_agy_accounts_root());
     if std::env::var_os("AGY_GW_BIN").is_none() {
         command.env("AGY_GW_BIN", crate::agy_bridge::resolve_agy_bin(None));
     }
     Ok(command)
+}
+
+/// The folder with the certificate and the built forwarder. By default the gateway would look next to its script,
+/// where every release has a folder of its own. An instance with its own home uses the certificate of the user until
+/// it has one itself.
+fn gateway_state_in(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(state) = var("AGY_GW_STATE").filter(|state| !state.is_empty()) {
+        return Some(state.into());
+    }
+    let has_certificate = |dir: &Path| dir.join("tls/leaf.key").is_file();
+    let own = harness_process::harness_home_in(&var)?.join("agy-gateway");
+    if has_certificate(&own) {
+        return Some(own);
+    }
+    let of_user = harness_process::user_home_in(&var).map(|home| home.join(".harness").join("agy-gateway"));
+    Some(of_user.filter(|dir| has_certificate(dir)).unwrap_or(own))
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -844,6 +853,7 @@ impl KeeperAgyGatewayPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_dir::TempDir;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1032,6 +1042,31 @@ mod tests {
             .unwrap();
         drop(_held);
         manager.shutdown(TEST_WAIT).await;
+    }
+
+    #[test]
+    fn an_instance_borrows_the_certificate_of_the_user_until_it_has_its_own() {
+        let temp = TempDir::new();
+        let home = |name: &str| {
+            ["HARNESS_HOME", "HOME"].iter().position(|key| *key == name).map(|i| temp.join(["own", "user"][i]).into())
+        };
+        let own = temp.join("own").join("agy-gateway");
+        let of_user = temp.join("user").join(".harness").join("agy-gateway");
+        for (certificate, expected) in [(None, &own), (Some(&of_user), &of_user), (Some(&own), &own)] {
+            if let Some(dir) = certificate {
+                std::fs::create_dir_all(dir.join("tls")).unwrap();
+                std::fs::write(dir.join("tls/leaf.key"), "").unwrap();
+            }
+            assert_eq!(gateway_state_in(home).as_ref(), Some(expected));
+        }
+        assert_eq!(gateway_state_in(|name| (name == "AGY_GW_STATE").then(|| "set".into())), Some("set".into()));
+    }
+
+    #[test]
+    fn the_gateway_uses_the_account_folder_of_the_server() {
+        let command = gateway_command(&resolve_current_gateway_dir().unwrap(), 20_000, None, None).unwrap();
+        let root = command.get_envs().find(|(name, _)| *name == "AGY_GW_ACCOUNTS_ROOT").and_then(|(_, root)| root);
+        assert_eq!(root, Some(crate::agy_accounts::default_agy_accounts_root().as_os_str()));
     }
 
     #[test]

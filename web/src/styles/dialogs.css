@@ -1,6 +1,11 @@
 /* =========================================================================
    对话框与底部弹层
    ========================================================================= */
+/* The layer itself is positioned too, or this would lie above it. */
+.backdrop {
+  position: absolute;
+  inset: 0;
+}
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -11,6 +16,7 @@
   padding: var(--s4);
 }
 .dialog {
+  position: relative;
   width: min(440px, 100%);
   max-height: calc(100dvh - 32px);
   overflow: auto;
@@ -127,8 +133,6 @@
   z-index: 70;
 }
 .scrim {
-  position: absolute;
-  inset: 0;
   background: var(--scrim);
 }
 .sheet {

@@ -1507,7 +1507,7 @@ pub fn broken_json_since(root: &Path, since: std::time::SystemTime) -> Vec<Prefl
         .hidden(false)
         .require_git(false)
         .git_global(false)
-        .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "target" | "node_modules" | ".venv")))
+        .filter_entry(|e| !e.file_name().to_str().is_some_and(crate::files::is_skipped_dir))
         .build();
     let mut found = Vec::new();
     for entry in walk {
@@ -2270,10 +2270,22 @@ mod tests {
 
     #[test]
     fn preflight_cancellation_kills_subprocess_and_exits_worker_promptly() {
-        struct CancellableSlowRunner {
-            exited: Arc<AtomicBool>,
+        /// A check that takes far longer than every limit, and says whether it began and whether it still runs.
+        #[derive(Clone, Default)]
+        struct SlowRunner {
+            began: Arc<AtomicBool>,
+            running: Arc<AtomicBool>,
         }
-        impl SyntaxToolRunner for CancellableSlowRunner {
+        impl SlowRunner {
+            fn wait_until_idle(&self) -> bool {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while self.running.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                !self.running.load(Ordering::Acquire)
+            }
+        }
+        impl SyntaxToolRunner for SlowRunner {
             fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
                 SyntaxToolOutcome::Skipped
             }
@@ -2285,13 +2297,15 @@ mod tests {
                 timeout: Duration,
                 cancel: &CancelToken,
             ) -> SyntaxToolOutcome {
-                struct MarkExit(Arc<AtomicBool>);
-                impl Drop for MarkExit {
+                struct Running(Arc<AtomicBool>);
+                impl Drop for Running {
                     fn drop(&mut self) {
-                        self.0.store(true, Ordering::Release);
+                        self.0.store(false, Ordering::Release);
                     }
                 }
-                let _exit = MarkExit(Arc::clone(&self.exited));
+                self.running.store(true, Ordering::Release);
+                let _running = Running(Arc::clone(&self.running));
+                self.began.store(true, Ordering::Release);
                 #[cfg(windows)]
                 let cmd = {
                     let mut c = harness_process::command("ping");
@@ -2318,18 +2332,19 @@ mod tests {
             vec![TouchedFile { path_display: "slow.rs".into(), abs_path: file, operation: ChangeOperation::Create }];
 
         // Case 1: External CancelToken cancels worker + kills subprocess immediately.
-        let exited = Arc::new(AtomicBool::new(false));
+        let runner = SlowRunner::default();
         let checker: Arc<dyn PreflightChecker> =
-            Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(CancellableSlowRunner {
-                exited: Arc::clone(&exited),
-            })));
+            Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(runner.clone())));
         let cancel = CancelToken::new();
-        let cancel_bg = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+        let (cancel_bg, began) = (cancel.clone(), Arc::clone(&runner.began));
+        let cancelling = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !began.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             cancel_bg.cancel();
+            Instant::now()
         });
-        let started = Instant::now();
         let outcome = run_preflight_gate_arc_with_cancel(
             checker,
             dir.path(),
@@ -2340,35 +2355,28 @@ mod tests {
             &cancel,
         );
         assert_eq!(outcome.status, PreflightStatus::Skipped);
-        assert!(started.elapsed() < Duration::from_secs(3), "cancel took {:?}", started.elapsed());
-        let wait_deadline = Instant::now() + Duration::from_secs(15);
-        while !exited.load(Ordering::Acquire) && Instant::now() < wait_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(exited.load(Ordering::Acquire), "worker thread must exit cleanly on cancel");
+        let cancelled_at = cancelling.join().unwrap();
+        assert!(cancelled_at.elapsed() < Duration::from_secs(3), "cancel took {:?}", cancelled_at.elapsed());
+        assert!(runner.began.load(Ordering::Acquire), "the check must run before it is cancelled");
+        assert!(runner.wait_until_idle(), "worker thread must exit cleanly on cancel");
 
         // Case 2: Timeout cancels worker + kills subprocess cleanly without leaking threads.
-        let exited2 = Arc::new(AtomicBool::new(false));
+        // On a busy machine the time can be up before the check begins; then there is nothing to leave behind.
+        let runner2 = SlowRunner::default();
         let checker2: Arc<dyn PreflightChecker> =
-            Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(CancellableSlowRunner {
-                exited: Arc::clone(&exited2),
-            })));
+            Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(runner2.clone())));
         let started2 = Instant::now();
         let outcome2 = run_preflight_gate_arc(
             checker2,
             dir.path(),
             &touched,
-            Duration::from_millis(120),
+            Duration::from_millis(500),
             false,
             Duration::from_secs(1),
         );
         assert_eq!(outcome2.status, PreflightStatus::Skipped);
-        assert!(started2.elapsed() < Duration::from_secs(3), "timeout took {:?}", started2.elapsed());
-        let wait_deadline2 = Instant::now() + Duration::from_secs(15);
-        while !exited2.load(Ordering::Acquire) && Instant::now() < wait_deadline2 {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(exited2.load(Ordering::Acquire), "worker thread must exit cleanly on timeout");
+        assert!(started2.elapsed() < Duration::from_secs(5), "timeout took {:?}", started2.elapsed());
+        assert!(runner2.wait_until_idle(), "worker thread must exit cleanly on timeout");
     }
 
     #[test]

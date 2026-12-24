@@ -225,20 +225,16 @@ pub fn bucket_for_model(model_id: &str) -> QuotaBucketId {
     resolve_quota_bucket(&ProviderId::new("agy"), model_id, None, None)
 }
 
-pub(super) fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
-}
-
 pub fn default_agents_dir() -> Option<PathBuf> {
-    user_home_dir().map(|h| h.join(".gemini").join("config").join("agents"))
+    harness_process::user_home().map(|h| h.join(".gemini").join("config").join("agents"))
 }
 
 pub fn default_brain_dir() -> Option<PathBuf> {
-    user_home_dir().map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
+    harness_process::user_home().map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
 }
 
 pub fn default_mcp_config_path() -> Option<PathBuf> {
-    user_home_dir().map(|h| h.join(".gemini").join("config").join("mcp_config.json"))
+    harness_process::user_home().map(|h| h.join(".gemini").join("config").join("mcp_config.json"))
 }
 
 pub fn default_mcp_server_script() -> Option<PathBuf> {

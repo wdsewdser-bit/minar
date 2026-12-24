@@ -303,19 +303,7 @@ impl ToolRunner for FakeToolRunner {
         let scripted = self.scripted.lock().expect("scripted lock").pop_front();
         Box::pin(async move {
             if cancel.is_cancelled() {
-                return ToolExecResult {
-                    images: Vec::new(),
-                    output: "cancelled".to_string(),
-                    is_error: true,
-                    applied_file_changes: 0,
-                    tracked_op_succeeded: false,
-                    squash_requested: false,
-                    preflight_status: None,
-                    slump_signal: None,
-                    slump_outcomes: Vec::new(),
-                    harness_notes: Vec::new(),
-                    hot_files: Vec::new(),
-                };
+                return ToolExecResult::failed("cancelled");
             }
             match scripted {
                 Some(FakeToolAction::Return(res)) => res,

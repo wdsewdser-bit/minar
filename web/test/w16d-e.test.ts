@@ -5,9 +5,10 @@ import {
   modelMismatch,
   modelOptionLabel,
   normalizeTarget,
-  type ProviderStatus,
-} from "../src/providerCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
+} from "../src/features/providers/providerStatus.ts";
+import type { ProviderStatus } from "../src/rpc/wire.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 
 const p: ProviderStatus = {
   provider_id: "claude-bridge",
@@ -78,7 +79,7 @@ test("E2 live output keeps thinking separate from text", () => {
   assert.equal(s.sessions.s.liveBlocks.m.text, "answer");
 });
 
-import { cacheCountdown, formatQuotaPool } from "../src/usageCore.ts";
+import { cacheCountdown, formatQuotaPool } from "../src/features/usage/usage.ts";
 
 test("E3 unavailable quotas explain their cause and cache never presents unknown as 00:00", () => {
   assert.match(cacheCountdown(null), /暂不可用/);

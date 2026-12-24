@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  HarnessRpcClient,
-  interruptTurn,
-  isTransientDisconnectError,
-  sendComposerDraft,
-  type WsLike,
-} from "../src/rpcCore.ts";
-import { FEATURE_FLAGS_META } from "../src/settingsCore.ts";
-import { orderMessagesByRun } from "../src/turnCore.ts";
+import { jobsFromEvents } from "../src/features/inspector/jobs.ts";
+import { FEATURE_FLAGS_META } from "../src/features/settings/featureMeta.ts";
+import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
+import { HarnessRpcClient, type WsLike } from "../src/rpc/client.ts";
+import { interruptTurn, isTransientDisconnectError, sendComposerDraft } from "../src/rpc/turn.ts";
+import { partitionSessions } from "../src/state/selectors.ts";
 import type { DurableEvent, TimelineMessage } from "../src/types.ts";
-import { fallbackJobsFromEvents } from "../src/workbenchRpc.ts";
-import { reactiveServer } from "./viteServer.ts";
+import { reactiveServer } from "./helpers/viteServer.ts";
 
 class StubSocket implements WsLike {
   static instances: StubSocket[] = [];
@@ -234,7 +230,7 @@ test("stream.delta forward rev gap triggers timeline resync (event.subscribe) on
 test("live output does not recompute the session list of the sidebar", async () => {
   const { load } = await reactiveServer();
   const solid = (await load("solid-js")) as typeof import("solid-js");
-  const stateMod = (await load("/src/state.tsx")) as typeof import("../src/state.tsx");
+  const stateMod = (await load("/src/state/store.ts")) as typeof import("../src/state/store.ts");
   solid.createRoot((dispose) => {
     try {
       const { state, dispatch } = stateMod.createAppStore();
@@ -251,7 +247,7 @@ test("live output does not recompute the session list of the sidebar", async () 
       let sidebarComputes = 0;
       const sidebarParts = solid.createMemo(() => {
         sidebarComputes++;
-        return stateMod.partitionSessions(state().sessions);
+        return partitionSessions(state().sessions);
       });
       assert.equal(sidebarParts().active.length, 120);
       const before = sidebarComputes;
@@ -338,7 +334,7 @@ test("orderMessagesByRun scales linearly and moves late-finalized messages befor
   assert.ok(dt < 500, `orderMessagesByRun on ${N * 2} messages should be linear & fast, took ${dt.toFixed(1)}ms`);
 });
 
-test("workbenchRpc local fallback projections work cleanly", () => {
+test("the events of a session tell its jobs when the server has no job list", () => {
   const events: DurableEvent[] = [
     makeEvent("3", "3", "job.changed", {
       background: true,
@@ -349,7 +345,7 @@ test("workbenchRpc local fallback projections work cleanly", () => {
     }),
   ];
 
-  const jobs = fallbackJobsFromEvents(events);
+  const jobs = jobsFromEvents(events);
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].job_id, "job-1");
   assert.equal(jobs[0].state, "running");

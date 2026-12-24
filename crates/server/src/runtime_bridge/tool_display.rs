@@ -191,7 +191,6 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
     ToolResultDisplay { summary, body, kind: "grep".to_owned() }
 }
 
-/// 从结构化工具返回值构造前端展示载荷（去掉哈希与转义，保留行号和摘要）。
 /// Build a server-formatted ToolResultDisplay from a structured tool output value.
 pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay {
     let tool = canonical_tool_name(name);
@@ -237,7 +236,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
     }
 }
 
-/// 从错误文本构造展示载荷 / Build a ToolResultDisplay for a failed tool call.
+/// Build a ToolResultDisplay for a failed tool call.
 pub(crate) fn build_tool_error_display(_name: &str, err: &str) -> ToolResultDisplay {
     let body = truncate_chars(&normalize_lines(err), MAX_DISPLAY_BODY_CHARS);
     let summary = first_line_preview(&body);

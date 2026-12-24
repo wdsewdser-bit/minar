@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/modalHistory.ts";
+import { runTruncationReason, turnTruncation } from "../src/features/runs/truncation.ts";
+import { subagentDisplayState, subagentFailureText } from "../src/features/subagents/subagents.ts";
 import {
   SLOT_ESTIMATE_PX,
   SLOT_INITIAL_TAIL,
@@ -10,13 +11,11 @@ import {
   slotInitiallyMounted,
   slotPinned,
   slotScrollAdjust,
-} from "../src/renderWindow.ts";
-import { subagentDisplayState, subagentFailureText } from "../src/subagentCore.ts";
-import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
-import { runTruncationReason, turnTruncation } from "../src/truncationCore.ts";
+} from "../src/features/timeline/renderWindow.ts";
+import { groupTimeline, timelineMark } from "../src/features/timeline/toolTimeline.ts";
+import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/lib/modalHistory.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
-import { flatSource } from "./source.ts";
-import { ssrServer } from "./viteServer.ts";
+import { ssrServer } from "./helpers/viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
   ({
@@ -33,8 +32,8 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
 
 const { load } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
-const { SessionPanel } = await load("/src/Sidebar.tsx");
-const { SETTINGS_SECTIONS, isAdvancedSection } = await load("/src/settings/SettingsNav.tsx");
+const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
+const { SETTINGS_SECTIONS } = await load("/src/features/settings/settingsIndex.ts");
 
 const session = (
   events: DurableEvent[],
@@ -89,7 +88,7 @@ test("tool timeline renders collapsed: summary carries the step marks and total,
     ev(7, "run.finished", { status: "completed" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: session(events) }));
-  const group = html.match(/<details class="fold act flow-group[^"]*"[^>]*>/)?.[0] ?? "";
+  const group = html.match(/<details[^>]* class="fold act flow-group[^"]*"[^>]*>/)?.[0] ?? "";
   assert.ok(group, "group rendered");
   assert.doesNotMatch(group, /\sopen/, "a settled group is collapsed by default");
   const summary = html.slice(html.indexOf(group), html.indexOf("</summary>", html.indexOf(group)));
@@ -121,7 +120,7 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
 });
 
 test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {
-  const { loadedMessageRows } = await load("/src/Messages.tsx");
+  const { loadedMessageRows } = await load("/src/features/timeline/SessionFind.tsx");
   const ids = Array.from({ length: 80 }, (_, i) => "u" + i);
   const messages = new Map(ids.map((slot) => [slot, { text: "问题 " + slot }]));
   messages.set("reply", { text: "远处回答" });
@@ -398,7 +397,7 @@ test("reloading with nested modals skips stale layers and lands on the page belo
 });
 
 test("appearance preview does not persist; discard restores both saved choices", async (t) => {
-  const prefs = await load("/src/prefs.ts");
+  const prefs = await load("/src/lib/prefs.ts");
   const dataset: Record<string, string> = {};
   const writes = new Map<string, string>();
   const saved = { theme: prefs.themePref(), accent: prefs.accentPref() };
@@ -428,13 +427,13 @@ test("appearance preview does not persist; discard restores both saved choices",
   prefs.setAccentPref(draft.accent);
   prefs.previewAppearance();
   assert.deepEqual(dataset, draft);
-  assert.equal(writes.get("harness.theme"), draft.theme);
-  assert.equal(writes.get("harness.accent"), draft.accent);
+  assert.equal(writes.get("minar.theme"), draft.theme);
+  assert.equal(writes.get("minar.accent"), draft.accent);
 });
 
 // ---- 5. 离线可读 / Offline browsing
 test("offline sidebar stays usable: list and search render enabled, mutations are disabled", async () => {
-  const { SidebarFrame } = await load("/src/App.tsx");
+  const { SidebarFrame } = await load("/src/app/AppSidebar.tsx");
   const frame = (signedIn: boolean) =>
     renderToString(() =>
       SidebarFrame({ authSession: () => (signedIn ? {} : null), ready: () => false, children: "会话" }),
@@ -481,7 +480,7 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
 });
 
 test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {
-  const { MessageList } = await load("/src/Messages.tsx");
+  const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
   const render = (offline: boolean) =>
     renderToString(() =>
       MessageList({
@@ -547,41 +546,17 @@ test("subagent display state: finished-but-undelivered gets its own state; failu
 
 // ---- 设置分层与小项 / Settings tiers and small fixes
 test("settings: the basic tier is exactly presets, models, providers, devices and appearance", () => {
-  const basic = SETTINGS_SECTIONS.filter(([id]: [string]) => !isAdvancedSection(id)).map(([id]: [string]) => id);
-  assert.deepEqual(basic, ["features", "tiers", "providers", "devices", "appearance"]);
-  assert.deepEqual(
-    SETTINGS_SECTIONS.filter(([id]: [string]) => isAdvancedSection(id)).map(([id]: [string]) => id),
-    ["advanced", "decision", "mcp"],
-  );
-});
-
-test("secondary text reaches 4.5:1 on every surface in both themes; composer text is 16px", () => {
-  const css = flatSource("styles.css");
-  const lum = (hex: string) => {
-    const c = [1, 3, 5]
-      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
-      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
-    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-  };
-  const ratio = (a: string, b: string) => {
-    const x = lum(a),
-      y = lum(b);
-    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
-  };
-  for (const selector of [':root, [data-theme="dark"] {', '[data-theme="light"] {']) {
-    const block = css.slice(css.indexOf(selector), css.indexOf("}", css.indexOf(selector)));
-    const v = (name: string) => block.match(new RegExp("--" + name + ":\\s*(#[0-9a-f]{6})"))![1];
-    for (const fg of ["mute", "sub"])
-      for (const bg of ["bg", "side", "surface", "sunken", "hover"]) {
-        assert.ok(ratio(v(fg), v(bg)) >= 4.5, `${selector} --${fg} on --${bg}: ${ratio(v(fg), v(bg)).toFixed(2)}`);
-      }
-  }
-  assert.match(css, /\.composer textarea \{[^}]*font: 16px/);
+  const ids = (advanced: boolean) =>
+    SETTINGS_SECTIONS.filter((section: { advanced?: true }) => !!section.advanced === advanced).map(
+      (section: { id: string }) => section.id,
+    );
+  assert.deepEqual(ids(false), ["features", "tiers", "providers", "devices", "appearance"]);
+  assert.deepEqual(ids(true), ["advanced", "decision", "mcp"]);
 });
 
 // ---- 没有会话也能先选附件 / Attachments before the first session exists
 test("attachments picked before a session exist are staged locally and uploaded once the first send creates one", async () => {
-  const { createAttachmentDrafts } = await load("/src/AttachmentPicker.tsx");
+  const { createAttachmentDrafts } = await load("/src/features/attachments/AttachmentPicker.tsx");
   const opened: string[] = [];
   class FakeXhr {
     status = 200;

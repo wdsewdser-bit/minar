@@ -11,29 +11,34 @@
 //! - Never depend on `HashMap` iteration order (use `BTreeMap` / `BTreeSet` / `Vec`);
 //! - Pure functions normalizing CRLF -> LF for 100% identical output bytes across platforms.
 
+mod handoff_policy;
 pub mod note_parser;
+mod note_text;
 pub mod rewind_squash;
 pub mod sandwich;
 pub mod skeletal_tower;
-mod tool_images;
+pub mod ultra_review;
 
-use harness_types::events::{Block, Message};
+use harness_types::message::{Block, Message};
 
+pub use handoff_policy::{
+    compute_handoff_input_usage, effective_context_limit, evaluate_handoff_at_limit, HandoffAction, HandoffDecision,
+    HandoffInputUsage, HandoffReason,
+};
 pub use note_parser::{extract_notes, extract_notes_with_seqs, strip_historical_thinking, NoteExtractionResult};
 pub use rewind_squash::{
-    assemble_rewind_squash, should_mark_tx_start, PreflightGateStatus, RewindSquashInput, SquashOutcome,
-    SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES,
-    SQUASH_SUMMARY_MAX_CHARS,
+    assemble_rewind_squash, should_mark_tx_start, squash_veto, PreflightGateStatus, RewindSquashInput, SquashOutcome,
+    SquashVeto, SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS,
+    SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 pub use sandwich::{
-    apply_bridge_tool_surface, assemble_sandwich, assemble_sandwich_with_prefix_and_patch, AssembledContext,
-    BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
+    apply_bridge_tool_surface, assemble_sandwich_with_prefix_and_patch, AssembledContext, BridgeOverheadReport,
+    LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
-    build_skeletal_tower, compress_messages_to_chapter_card, compute_handoff_input_usage, dehydrate_long_code_blocks,
-    effective_context_limit, evaluate_handoff, fold_expired_images, ChapterCard, HandoffAction, HandoffDecision,
-    HandoffInputUsage, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput,
-    TowerBudget, DEFAULT_IMAGE_TTL_TURNS, STANDING_LABEL,
+    build_skeletal_tower, compress_messages_to_chapter_card, dehydrate_long_code_blocks, fold_expired_images,
+    ChapterCard, HotFileEntry, LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput, TowerBudget,
+    DEFAULT_IMAGE_TTL_TURNS, STANDING_LABEL,
 };
 
 /// 将文本中的 Windows/Mac 换行符统一归一化为 `\n`，确保跨平台字节与 Token 统计一致。

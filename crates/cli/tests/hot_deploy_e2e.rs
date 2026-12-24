@@ -1,4 +1,8 @@
 //! Real keeper + two brain processes + locked SDK, but a loopback scripted provider.
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::{AppConfig, ProviderConfig};
 use harness_store::{Store, StoreConfig};
@@ -6,7 +10,6 @@ use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{BufRead, BufReader},
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -438,7 +441,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let cfg = auth.join("config.json");
     fs::write(&cfg, config.to_string()).unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let http = format!("http://127.0.0.1:{port}");
     #[cfg(windows)]
     let endpoint = format!(r"\\.\pipe\minar-hot-e2e-{}", root.file_name().unwrap().to_string_lossy());

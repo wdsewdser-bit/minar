@@ -1,7 +1,10 @@
 //! Long host waits have their own continuation: preserve the original approval
 //! and child selection, never resend a permission request or consume a result twice.
 use super::*;
+use harness_tools::exec::keeper::KeeperBash;
+use harness_types::JobId;
 use permissions::{PendingPermission, PermissionState};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Approval {
@@ -45,6 +48,7 @@ impl Approval {
             &self.action,
             self.background_child.clone(),
             self.expires_at_ms,
+            false, // the keeper's checkpoint moves it
             state,
         );
         manager.entries.lock().unwrap().insert(self.id.clone(), entry);
@@ -222,7 +226,7 @@ impl KeeperCallback<'_> {
                 )
             }
             _ => manager
-                .open_request(&host.permission_session, &host.call_id, action, resources, preview)
+                .open_request(&host.permission_session, &host.call_id, action, resources, preview, false)
                 .await
                 .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?,
         };

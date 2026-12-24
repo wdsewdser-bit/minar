@@ -12,7 +12,7 @@ fn rewind_journal_stream_id(workspace_id: &WorkspaceId) -> String {
     format!("{REWIND_JOURNAL}:{}", workspace_id.as_str())
 }
 
-pub(super) fn rewind_intent_key(id: &str) -> String {
+fn rewind_intent_key(id: &str) -> String {
     format!("rewind_intent:{id}")
 }
 
@@ -115,6 +115,17 @@ pub(super) fn persist_rewind_intent(
     })?))
 }
 
+/// Marks the file restore as committed, in the transaction that records its result.
+pub(super) fn complete_rewind_intent(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    let completed =
+        tx.execute("UPDATE event SET type=?1 WHERE event_id=?2 AND type=?3", (REWIND_COMPLETE, id, REWIND_PENDING))?;
+    if completed != 1 {
+        return Err(StoreError::InvalidArgument(format!("missing pending rewind intent {id}")));
+    }
+    meta::delete(tx, &rewind_intent_key(id))?;
+    Ok(())
+}
+
 pub(super) fn clear_rewind_intent(store: &Store, id: &str, kind: &'static str) -> Result<(), StoreError> {
     let id = id.to_owned();
     store.write_with(move |tx, _| clear_rewind_intent_in_tx(tx, &id, kind))
@@ -145,13 +156,10 @@ fn recover_rewind_file(store: &Store, root: &Path, file: &RewindIntentFile) -> R
     }
     let lock = file_write_lock(path)?;
     let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-    let current = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && !is_reparse_or_symlink(&meta) => {
-            Some(blake3::hash(&fs::read(path)?).to_hex().to_string())
-        }
-        Ok(_) => return Ok(Some("rewind target is no longer a regular file".into())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
+    let current = match read_regular_file(path) {
+        Ok(found) => found.map(|file| file.blake3),
+        Err(DiskProblem::NotAFile(_)) => return Ok(Some("rewind target is no longer a regular file".into())),
+        Err(DiskProblem::Metadata(err) | DiskProblem::Read(err)) => return Err(err.into()),
     };
     if current == file.original_blob {
         return Ok(None);

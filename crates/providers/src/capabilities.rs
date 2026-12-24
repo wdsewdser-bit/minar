@@ -53,12 +53,8 @@ pub fn set_model_data_dir(dir: &std::path::Path) {
 }
 
 static CLAUDE_MODELS: std::sync::LazyLock<Vec<ClaudeModel>> = std::sync::LazyLock::new(|| {
-    let home = std::env::var_os("HARNESS_HOME").map(std::path::PathBuf::from).or_else(|| {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(|h| std::path::PathBuf::from(h).join(".harness"))
-    });
-    if let Some(dir) = MODEL_DIR.get().cloned().or_else(|| home.map(|p| p.join("data"))) {
+    let default_dir = || harness_process::harness_home().map(|home| home.join("data"));
+    if let Some(dir) = MODEL_DIR.get().cloned().or_else(default_dir) {
         let path = dir.join("claude-models.json");
         if let Ok(raw) = std::fs::read_to_string(path) {
             match serde_json::from_str::<Vec<ClaudeModel>>(&raw) {

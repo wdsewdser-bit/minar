@@ -1,4 +1,4 @@
-import { MessageList } from "../../src/Messages.tsx";
+import { MessageList } from "../../src/features/timeline/MessageList.tsx";
 import type { SessionView } from "../../src/types.ts";
 
 export function ReplayTimeline(props: { session: SessionView }) {

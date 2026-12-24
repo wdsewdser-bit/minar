@@ -108,48 +108,13 @@ impl RuntimeService {
         workspace_id: Option<&str>,
     ) -> Result<TierRouterConfig> {
         let base_bindings = self.default_bindings.lock().expect("tiers").clone();
-        let ws = workspace_id.map(str::to_owned);
-        let rows: Vec<(String, String, String, String, Option<String>, Option<String>, Option<String>)> =
-            self.store.read_with(move |c| {
-                let mut out = Vec::new();
-                let mut q = c.prepare(
-                    "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
-                        fallback_provider_id, fallback_model_id, fallback_thinking
-                 FROM tier_binding WHERE scope='machine' AND owner_id='default'",
-                )?;
-                let mut r = q.query([])?;
-                while let Some(row) = r.next()? {
-                    out.push((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ));
-                }
-                if let Some(ws_id) = ws {
-                    let mut qp = c.prepare(
-                        "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
-                            fallback_provider_id, fallback_model_id, fallback_thinking
-                     FROM tier_binding WHERE scope='project' AND owner_id=?1",
-                    )?;
-                    let mut rp = qp.query([ws_id])?;
-                    while let Some(row) = rp.next()? {
-                        out.push((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                        ));
-                    }
-                }
-                Ok(out)
-            })?;
+        let rows = self.store.read_with(|c| {
+            let mut rows = tier_rows(c, "machine", "default")?;
+            if let Some(workspace) = workspace_id {
+                rows.extend(tier_rows(c, "project", workspace)?);
+            }
+            Ok(rows)
+        })?;
 
         let mut map: BTreeMap<Tier, TierBindingInfo> = base_bindings.into_iter().map(|b| (b.tier, b)).collect();
         for row in rows {
@@ -208,9 +173,7 @@ impl RuntimeService {
         parse_session_selector(&settings, tier)
     }
 
-    fn decode_tier_binding(
-        row: (String, String, String, String, Option<String>, Option<String>, Option<String>),
-    ) -> Result<TierBindingInfo> {
+    fn decode_tier_binding(row: TierRow) -> Result<TierBindingInfo> {
         let (tier, p_prov, p_mod, p_th, f_prov, f_mod, f_th) = row;
         let primary = TierBindingTarget {
             provider_id: ProviderId::new(p_prov),
@@ -236,17 +199,7 @@ impl RuntimeService {
         let cfg = self.load_tier_config("_list", Tier::Med, None)?;
         let mut tiers = serde_json::to_value(cfg.tier_bindings)?;
         let mut project_tiers = serde_json::to_value(if let Some(workspace) = workspace {
-            let rows = self.store.read_with(|c| {
-                let mut q = c.prepare(
-                    "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
-                            fallback_provider_id, fallback_model_id, fallback_thinking
-                     FROM tier_binding WHERE scope='project' AND owner_id=?1 ORDER BY tier",
-                )?;
-                let rows = q.query_map([workspace], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-                })?;
-                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-            })?;
+            let rows = self.store.read_with(|c| tier_rows(c, "project", workspace))?;
             rows.into_iter().map(Self::decode_tier_binding).collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
@@ -1202,6 +1155,39 @@ pub(super) fn parse_session_selector(value: &Value, tier: Tier) -> Result<harnes
         thinking,
         duration: harness_types::OverrideDuration::Pinned,
     })
+}
+
+type TierRow = (String, String, String, String, Option<String>, Option<String>, Option<String>);
+
+/// The stored tier bindings of the machine or of one project.
+fn tier_rows(
+    conn: &rusqlite::Connection,
+    scope: &str,
+    owner_id: &str,
+) -> std::result::Result<Vec<TierRow>, harness_store::StoreError> {
+    let mut query = conn.prepare(
+        "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
+                fallback_provider_id, fallback_model_id, fallback_thinking
+         FROM tier_binding WHERE scope = ?1 AND owner_id = ?2 ORDER BY tier",
+    )?;
+    let rows = query.query_map([scope, owner_id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The model a tier stands for in a project: the project's own binding, else the machine's.
+pub(super) fn tier_target(store: &Store, tier: Tier, workspace_id: &str) -> Result<Option<TierBindingTarget>> {
+    let name = tier_to_str(tier);
+    let row = store.read_with(|c| {
+        for (scope, owner) in [("project", workspace_id), ("machine", "default")] {
+            if let Some(row) = tier_rows(c, scope, owner)?.into_iter().find(|row| row.0 == name) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    })?;
+    Ok(row.map(RuntimeService::decode_tier_binding).transpose()?.map(|binding| binding.primary))
 }
 
 pub(super) fn parse_tier(s: &str) -> Result<Tier> {

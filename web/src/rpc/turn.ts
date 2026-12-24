@@ -1,7 +1,7 @@
-import { HotDrainingError, isDrainingStatus, retryWhileDraining } from "../hotRetry.ts";
-import type { HarnessRpcClient } from "../rpcCore.ts";
-import { randomUuid } from "../uuid.ts";
+import { randomUuid } from "../lib/uuid.ts";
+import type { HarnessRpcClient } from "./client.ts";
 import { RpcError, RpcUnconfirmedError } from "./codec.ts";
+import { HotDrainingError, isDrainingStatus, retryWhileDraining } from "./hotRetry.ts";
 
 export interface ComposerSendParams {
   session_id: string;

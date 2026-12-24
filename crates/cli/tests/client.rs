@@ -1,4 +1,8 @@
 //! Real CLI + real temporary serve + local HTTP/SSE provider. Never touches port 8787.
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::AppConfig;
 use harness_server::auth::{now_ms, Auth};
@@ -180,7 +184,7 @@ impl Fixture {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let provider = Provider::start();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         assert_ne!(port, 8787);
         let mut cfg = serde_json::to_value(AppConfig::default()).unwrap();
         cfg["schema_version"] = json!(20);

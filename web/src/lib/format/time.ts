@@ -1,3 +1,5 @@
+import type { SubagentItem } from "../../types.ts";
+
 /** 45 秒, 28 分 25 秒, 2 小时 3 分. */
 export function formatElapsed(seconds: number): string {
   const sec = Math.max(0, Math.floor(seconds));
@@ -42,4 +44,15 @@ export function relativeTime(atMs: number | undefined, nowMs: number): string {
   if (sec < 86_400) return `${Math.floor(sec / 3600)} 小时前`;
   const d = new Date(atMs);
   return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+export function formatSubagentDuration(
+  item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">,
+  now: number,
+): string {
+  if (item.state === "running" && typeof item.started_at_ms === "number") {
+    const ms = Math.max(Number(item.duration_ms ?? 0), now - item.started_at_ms);
+    return "已 " + formatElapsed(ms / 1000);
+  }
+  return typeof item.duration_ms === "number" ? formatDuration(item.duration_ms) : "";
 }

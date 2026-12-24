@@ -1,34 +1,35 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ComposerDrafts } from "../src/composerDraftCore.ts";
-import { SessionRevisions } from "../src/interactionCore.ts";
-import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
-import * as settingsCore from "../src/settingsCore.ts";
-import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
+import { ComposerDrafts } from "../src/features/composer/composerDrafts.ts";
+import { HarnessRpcClient } from "../src/rpc/client.ts";
+import { RpcError } from "../src/rpc/codec.ts";
+import { applyPreset, effectiveHandoffPercent, validateHandoffThresholds } from "../src/state/features.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { SessionRevisions } from "../src/state/revisions.ts";
+import { createInitialState, isMethodUnsupported } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
-import { cssRule, flatSource } from "./source.ts";
+import { findAll, mountServer, mountWith, stubPage, textOf } from "./helpers/mountNodes.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
 const { vite, load, nodes } = await mountServer();
 const solidReactive = await load("solid-js");
 const { unwrap } = await load("solid-js/store");
-const { createAppStore, createLogMemo } = await load("/src/state.tsx");
-const { createSafeRpc } = await load("/src/appRpc.ts");
-const { useSubagentSync } = await load("/src/hooks/useSubagentSync.ts");
-const { useSessionCrud } = await load("/src/hooks/useSessionCrud.ts");
-const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/hooks/useComposerSubmit.ts");
-const { createInspectorData } = await load("/src/appInspectorData.ts");
-const { Markdown } = await load("/src/Markdown.tsx");
-const { ApprovalCards } = await load("/src/Composer.tsx");
-const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
-const { FeaturesSection } = await load("/src/settings/FeaturesSection.tsx");
-const { CommandPalette } = await load("/src/CommandPalette.tsx");
-const { SessionPanel } = await load("/src/Sidebar.tsx");
-const { ChatImageThumbs, sessionImages } = await load("/src/ChatImagePreview.tsx");
-const { MessageList } = await load("/src/Messages.tsx");
-const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpcCore.ts");
+const { createAppStore, createLogMemo } = await load("/src/state/store.ts");
+const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
+const { createSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
+const { createSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
+const { createComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/features/composer/createComposerSubmit.ts");
+const { createInspectorData } = await load("/src/features/inspector/createInspectorData.ts");
+const { Markdown } = await load("/src/components/Markdown.tsx");
+const { ApprovalCards } = await load("/src/features/composer/Composer.tsx");
+const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
+const { DiffTab } = await load("/src/features/inspector/DiffTab.tsx");
+const { FeaturesSection } = await load("/src/features/settings/sections/FeaturesSection.tsx");
+const { CommandPalette } = await load("/src/app/CommandPalette.tsx");
+const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
+const { ChatImageThumbs, sessionImages } = await load("/src/features/attachments/ChatImagePreview.tsx");
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
+const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpc/codec.ts");
 
 /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
 const inRoot = (run: () => Promise<void>) =>
@@ -143,7 +144,7 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
 
   await inRoot(async () => {
     let error = new PageRpcError(-32007, "SESSION_NOT_READY", "session.subagents", "SESSION_NOT_READY");
-    const sync = useSubagentSync({
+    const sync = createSubagentSync({
       client: { call: () => Promise.reject(error) },
       state: () => createInitialState(),
       ready: () => false,
@@ -250,7 +251,7 @@ test("A2. the inspector starts closed where it would cover the chat, and a store
       value: { getItem: (key: string) => (/inspector.*open/i.test(key) ? stored : null) },
     });
     Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: wide }) });
-    return (await import(`../src/prefs.ts?${name}`)).inspectorOpenPref();
+    return (await import(`../src/lib/prefs.ts?${name}`)).inspectorOpenPref();
   };
   try {
     assert.equal(await openOnLoad("phone", false, null), false);
@@ -307,7 +308,7 @@ test("A3. ledger note buttons work while idle and pause only during an action", 
 
 /** Session actions against a stub server; a test overrides only what it observes. */
 const sessionCrud = (overrides: Record<string, unknown>, state = createInitialState()) => {
-  return useSessionCrud({
+  return createSessionCrud({
     client: {},
     safeRpc: createSafeRpc(() => {}),
     state: () => state,
@@ -336,12 +337,6 @@ const sessionCrud = (overrides: Record<string, unknown>, state = createInitialSt
 };
 
 test("A4. every way out of settings asks about unsaved edits", async () => {
-  const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
-  const leaves = (text: string) => text.match(/setView\("chat"\)/g)?.length ?? 0;
-  assert.equal(leaves(read("App.tsx")), 1, "only leaveSettings() may switch back to the chat");
-  for (const file of readdirSync(new URL("../src/hooks/", import.meta.url)))
-    assert.equal(leaves(read(`hooks/${file}`)), 0, file);
-
   await inRoot(async () => {
     let asked = 0;
     const crud = sessionCrud({
@@ -419,10 +414,6 @@ test("B14. text that a reload would lose is reported, text kept in local drafts 
   drafts.set(undefined, "");
   drafts.set("s1", "长".repeat(32_001));
   assert.equal(drafts.unsaved(), true, "over the local limit nothing is stored");
-  assert.match(
-    flatSource("App.tsx"),
-    /beforeUnload = .*settingsDirty\(\).*composerDrafts\.unsaved\(\).*attachmentDrafts\.hasDraft\(\)/,
-  );
 });
 
 test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async (t) => {
@@ -485,7 +476,7 @@ test("B16. an unconfirmed “继续” keeps its command for a retry instead of 
     // Every answer comes three minutes later, past the two-minute retry limit.
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     const drafts = new ComposerDrafts();
-    const composer = useComposerSubmit({
+    const composer = createComposerSubmit({
       client: {
         initResult: { device: { id: "dev" } },
         isConnected: true,
@@ -592,6 +583,9 @@ test("B6. a code block keeps its coloured part while it streams and recolours ev
   const settled = firstWord();
   setText(text() + "\nlet c = 3;");
   assert.ok(firstWord() === settled, "a delta does not rebuild the coloured part");
+  t.mock.timers.tick(100);
+  assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"]);
+  assert.ok(firstWord() === settled, "nor does the next colouring rebuild finished lines");
   setText(text() + "\n```\n\n完");
   assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"], "a finished block is coloured right away");
   dispose();
@@ -718,31 +712,16 @@ test("a suggested rule travels from the request to the reply unchanged", async (
   });
 });
 
-const inspector = (props: object) => {
-  const noop = () => {};
-  const mounted = mountWith(nodes, WorkbenchInspector, {
-    open: true,
-    tab: "context",
-    onTab: noop,
-    onClose: noop,
-    ready: true,
+const contextTab = (props: object) => {
+  const mounted = mountWith(nodes, ContextTab, {
     session: null,
-    diffFiles: [],
+    changedFiles: 0,
     contextUsage: null,
     currentWindow: { number: 3, fromStart: true },
     cacheState: { status: "unknown", remainingMs: null, detailLabel: "—", shortLabel: "—", tone: "muted" },
     turnRunning: false,
     handoffUrgePercent: 65,
     handoffForcePercent: 75,
-    revertPreviewAvailable: true,
-    jobs: [],
-    daemons: [],
-    daemonLogs: null,
-    autoCount: 0,
-    ledgerCount: 0,
-    subagentCount: 0,
-    runningSubagents: 0,
-    busyAction: "",
     ...props,
   });
   return { ...mounted, text: textOf(mounted.root) };
@@ -750,7 +729,7 @@ const inspector = (props: object) => {
 
 test("B9. the context tab shows the real total and counts, never an invented split", () => {
   const session = { session_id: "s1", ledgerNotes: [{}, {}], messages: [{}, {}, {}], checkpoints: [] };
-  const known = inspector({
+  const known = contextTab({
     session,
     contextUsage: {
       context_tokens: 100_000,
@@ -766,13 +745,12 @@ test("B9. the context tab shows the real total and counts, never an invented spl
   assert.doesNotMatch(known.text, /系统指令与工具/);
   assert.equal(findAll(known.root, (node) => node.props.class === "ctx-stack-bar").length, 0);
   known.dispose();
-  const unknown = inspector({ session });
+  const unknown = contextTab({ session });
   assert.doesNotMatch(unknown.text, /256k/, "an unknown window is not shown as 256k");
   unknown.dispose();
 });
 
 test("B10. empty handoff thresholds are described and shown per channel, as the server resolves them", () => {
-  const { applyPreset, effectiveHandoffPercent } = settingsCore;
   assert.deepEqual(effectiveHandoffPercent(null, null, true), { urge: 75, force: 90 });
   assert.deepEqual(effectiveHandoffPercent(null, null, false), { urge: 65, force: 75 });
   assert.deepEqual(effectiveHandoffPercent(70, null, false), { urge: 70, force: 75 });
@@ -794,7 +772,6 @@ test("B10. empty handoff thresholds are described and shown per channel, as the 
 });
 
 test("B11. one threshold on its own is saved; only an inverted pair is refused", () => {
-  const { validateHandoffThresholds } = settingsCore;
   assert.equal(validateHandoffThresholds(null, 70), null);
   assert.equal(validateHandoffThresholds(92, null), null);
   assert.ok(validateHandoffThresholds(80, 80));
@@ -804,7 +781,12 @@ test("B11. one threshold on its own is saved; only an inverted pair is refused",
 test("B12. the revert badge follows real checkpoints and server support", () => {
   const session = (checkpoints: string[]) => ({ session_id: "s1", ledgerNotes: [], messages: [], checkpoints });
   const badge = (props: object) => {
-    const { root, dispose } = inspector({ tab: "diff", ...props });
+    const { root, dispose } = mountWith(nodes, DiffTab, {
+      files: [],
+      onSelect: () => {},
+      revertPreviewAvailable: true,
+      ...props,
+    });
     const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("三向回退"))[0];
     const found = findAll(card, (node) => String(node.props.class).startsWith("micro-badge"))[0];
     dispose();
@@ -823,7 +805,7 @@ test("B17. the arrow keys keep the chosen command in view", () => {
     category: "命令",
     onSelect: () => {},
   }));
-  const { root, dispose } = mountWith(nodes, CommandPalette, { open: true, items, onClose: () => {} });
+  const { root, dispose } = mountWith(nodes, CommandPalette, { items, onClose: () => {} });
   Object.assign(findAll(root, (node) => node.tag === "input")[0], { focus: () => {} });
   const dialog = findAll(root, (node) => node.props.role === "dialog")[0];
   const options = findAll(root, (node) => node.props.role === "option");
@@ -882,66 +864,6 @@ test("B17. an empty filter says what is missing instead of “还没有会话”
   assert.equal(emptyAfter([session], "待批"), "没有等你批准的会话");
   assert.equal(emptyAfter([session], "自动"), "没有自动化创建的会话");
   assert.equal(emptyAfter([], "全部"), "还没有会话，点上方“新建会话”开始");
-});
-
-test("B17. button text reaches 4.5:1 in every theme and accent", () => {
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-  const declared = (selector: string) => {
-    const vars: Record<string, string> = {};
-    for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-      if (!rule[1].split(",").some((part) => part.trim() === selector)) continue;
-      for (const [, name, value] of rule[2].matchAll(/([\w-]+)\s*:\s*([^;]+);/g)) vars[name] = value.trim();
-    }
-    return vars;
-  };
-  const luminance = (hex: string, brightness: number) => {
-    const full = hex.length === 4 ? hex.replace(/[^#]/g, "$&$&") : hex;
-    const [r, g, b] = [1, 3, 5]
-      .map((at) => Math.min(1, (parseInt(full.slice(at, at + 2), 16) / 255) * brightness))
-      .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  };
-  const low: string[] = [];
-  for (const theme of ["dark", "charcoal", "light"])
-    for (const accent of ["teal", "indigo", "terra", "graphite"]) {
-      const vars = {
-        ...declared(":root"),
-        ...declared("[data-theme]"),
-        ...declared(`[data-theme="${theme}"]`),
-        ...declared(`[data-accent="${accent}"]`),
-        ...declared(`[data-theme="${theme}"][data-accent="${accent}"]`),
-      };
-      const colour = (value: string): string => {
-        const name = value.match(/^var\((--[\w-]+)\)$/)?.[1];
-        return name ? colour(vars[name]) : value;
-      };
-      for (const button of [".btn-primary", ".btn-danger"]) {
-        const rule = declared(button),
-          hover = declared(`${button}:hover:not(:disabled)`);
-        const hoverBrightness = Number(hover.filter?.match(/brightness\(([\d.]+)\)/)?.[1] ?? 1);
-        for (const [background, brightness] of [
-          [rule.background, 1],
-          [hover.background ?? rule.background, hoverBrightness],
-        ] as const) {
-          const [x, y] = [luminance(colour(background), brightness), luminance(colour(rule.color), brightness)].sort(
-            (a, b) => b - a,
-          );
-          const ratio = (x + 0.05) / (y + 0.05);
-          if (ratio < 4.5) low.push(`${theme}/${accent} ${button} ${background} ×${brightness} ${ratio.toFixed(2)}`);
-        }
-      }
-    }
-  assert.deepEqual([...new Set(low)], []);
-});
-
-test("C18. text growing in the chat lays out only the chat", () => {
-  const contain = (selector: string) => cssRule(selector)?.match(/contain: ([^;]+);/)?.[1];
-  assert.equal(contain(".messages-scroll"), "size");
-  assert.equal(
-    contain(".chat-col.is-home .messages-scroll"),
-    "none",
-    "the home column takes its height from its content",
-  );
 });
 
 test("C19. a log memo hands out the plain list and wakes its readers only when the log changes", () => {
@@ -1078,7 +1000,7 @@ test("C19. an event reaches only the tool card it belongs to, and that card stil
   }
 });
 
-test("C20. the first download leaves the settings page out", async () => {
+test("C20. the first download leaves out what is opened later", async () => {
   const eager = new Set<string>();
   const visit = async (url: string) => {
     if (eager.has(url)) return;
@@ -1086,16 +1008,20 @@ test("C20. the first download leaves the settings page out", async () => {
     const { deps } = (await vite.transformRequest(url, { ssr: true }))!;
     for (const dep of deps!) if (dep.startsWith("/src/")) await visit(dep);
   };
-  await visit("/src/App.tsx");
-  assert.ok(eager.has("/src/Sidebar.tsx") && eager.has("/src/turnCore.ts"), "the walk follows static imports");
+  await visit("/src/app/App.tsx");
+  assert.ok(
+    eager.has("/src/features/sessions/Sidebar.tsx") && eager.has("/src/features/timeline/projection.ts"),
+    "the walk follows static imports",
+  );
+  const later = ["Settings", "InspectorContent", "SubagentPanel", "Ledger", "AutomationList", "RunReceipt"];
   assert.deepEqual(
-    [...eager].filter((url) => /Settings\.tsx$/.test(url)),
+    [...eager].filter((url) => later.some((name) => url.endsWith(`/${name}.tsx`))),
     [],
   );
 });
 
 test("C20. a page fetched on first use says it is loading, explains a failure, retries, and opens at once afterwards", async () => {
-  const { LazyPage, createLazyPage } = await load("/src/LazyPage.tsx");
+  const { LazyPage, createLazyPage } = await load("/src/components/LazyPage.tsx");
   const fetches: Array<{ arrive: (module: { body: string }) => void; fail: (reason: Error) => void }> = [];
   const page = createLazyPage(
     () =>

@@ -20,7 +20,8 @@ pub const HARD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_AGENT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SLICES: usize = 16;
 const MAX_LINES: usize = 200;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Larger files are not read at all: they are data or generated code.
+pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 16 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub type PrefetchFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;

@@ -3,10 +3,14 @@
 //! 运行方式：
 //!   cargo test -p harness-cli --test agy_live -- --ignored --nocapture
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     collections::HashSet,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -213,7 +217,7 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
     let outside_file = std::env::temp_dir().join(format!("harness_agy_outside_{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&outside_file);
 
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 

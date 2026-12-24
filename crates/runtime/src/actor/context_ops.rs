@@ -69,36 +69,16 @@ where
                 file_change_cut,
                 migration,
             )?;
-            turn.events.extend(out.persisted_events.into_iter().map(|(_, ev)| ev));
+            turn.add_stored_events(out.persisted_events);
+            turn.forget_window_samples();
             self.last_file_change_cut = out.sealed_checkpoint.file_change_cut;
-            apply_checkpoint_sealed(
-                &mut self.checkpoints,
-                &mut self.active_checkpoint,
-                &mut self.tx_start_checkpoint,
-                out.sealed_checkpoint,
-            );
+            self.adopt_checkpoint(out.sealed_checkpoint);
             if std::mem::take(&mut self.safety_switch_pending) {
                 self.safety_window_switched = true;
             }
-            self.window_messages = out.handoff.retained_messages;
-            self.tx_start_checkpoint = None;
-            self.exploration_basis_checkpoint = None;
-            self.cumulative_tx_exploration_tokens = 0;
-            self.cumulative_tx_thinking_tokens = 0;
-            self.last_cache_activity_ms = None;
-            self.last_canonical_input_usage = None;
-            self.estimated_window_tokens = 0;
-            self.window_usage_source = WindowUsageSource::LocalEstimated;
-            self.hot_cache_preserved = false;
             self.backend.cache_keepalive_invalidate(&self.session_id);
             self.cache_keeper.pause("context_changed");
-            self.tier_router.notify_all_context_compacted();
-            turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
-            // The size of the window that was just left behind; a later failed step would report it again.
-            turn.last_reported_sample = 0;
-            turn.last_assembled = None;
-            turn.prepared_input_estimate = None;
-            self.last_assembled = None;
+            self.adopt_window(out.handoff.retained_messages, 0);
             return Ok(serde_json::json!({"epoch_id": out.handoff.new_epoch_id}));
         }
         let mut preview = engine.clone();
@@ -256,34 +236,19 @@ where
                 outcome.new_checkpoint.as_ref().map_or(outcome.target_file_change_cut, |cp| cp.file_change_cut);
         }
         if outcome.mode != RevertMode::FilesOnly && outcome.tower_state.is_some() {
-            self.window_messages = outcome.active_messages.clone();
-            if let Some(max_msg_seq) = self.window_messages.iter().map(|m| m.seq).max() {
-                self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
+            let messages = outcome.active_messages.clone();
+            if let Some(last_seq) = messages.iter().map(|m| m.seq).max() {
+                self.next_msg_seq = self.next_msg_seq.max(last_seq + 1);
             }
             if let Some(new_cp) = outcome.new_checkpoint.clone() {
-                apply_checkpoint_sealed(
-                    &mut self.checkpoints,
-                    &mut self.active_checkpoint,
-                    &mut self.tx_start_checkpoint,
-                    new_cp,
-                );
+                self.adopt_checkpoint(new_cp);
             }
-            self.tx_start_checkpoint = None;
-            self.exploration_basis_checkpoint = None;
-            self.cumulative_tx_exploration_tokens = 0;
-            self.cumulative_tx_thinking_tokens = 0;
-            self.last_cache_activity_ms = None;
-            self.invalidate_cache("context_changed");
-            self.last_canonical_input_usage = None;
             if let (Some(engine), Some(ts)) = (self.tower_engine.as_mut(), outcome.tower_state.clone()) {
                 engine.replace_state(ts);
             }
-            self.estimated_window_tokens =
-                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-            self.window_usage_source = WindowUsageSource::LocalEstimated;
-            self.last_assembled = None;
-            self.tier_router.notify_all_context_compacted();
-            self.hot_cache_preserved = false;
+            let estimated_tokens = estimate_local_window_tokens(self.tower_engine.as_ref(), &messages);
+            self.invalidate_cache("context_changed");
+            self.adopt_window(messages, estimated_tokens);
             self.publish_cache_status(false);
         }
         Ok(outcome)
@@ -406,35 +371,12 @@ where
                 )?;
                 persisted_events.extend(s_out.persisted_events);
                 if let Some(entry) = s_out.sealed_checkpoint {
-                    apply_checkpoint_sealed(
-                        &mut self.checkpoints,
-                        &mut self.active_checkpoint,
-                        &mut self.tx_start_checkpoint,
-                        entry,
-                    );
+                    self.adopt_checkpoint(entry);
                 }
                 let out = s_out.outcome;
 
                 if let SquashOutcome::Executed { ref rewound_messages, .. } = out {
-                    self.window_messages = rewound_messages.clone();
-                    if let Some(engine) = self.tower_engine.as_mut() {
-                        engine.invalidate_epoch_prefix();
-                    }
-                    self.tx_start_checkpoint = None;
-                    self.exploration_basis_checkpoint = None;
-                    self.cumulative_tx_exploration_tokens = 0;
-                    self.cumulative_tx_thinking_tokens = 0;
-                    self.last_cache_activity_ms = None;
-                    self.invalidate_cache("context_changed");
-                    self.last_assembled = None;
-                    // Squash 后上下文已变，旧的规范用量不再准确（快照中写的是 None）：
-                    // 在线也清空并回落到本地估算，保证在线快照与重启重放完全一致。
-                    self.last_canonical_input_usage = None;
-                    self.estimated_window_tokens =
-                        estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-                    self.window_usage_source = WindowUsageSource::LocalEstimated;
-                    self.tier_router.notify_all_context_compacted();
-                    self.hot_cache_preserved = false;
+                    self.adopt_squashed_window(rewound_messages.clone());
                     self.publish_cache_status(false);
                 }
                 squash_outcome = Some(out);
@@ -458,26 +400,10 @@ where
                     self.last_file_change_cut,
                 )?;
                 persisted_events.extend(out.persisted_events);
-                apply_checkpoint_sealed(
-                    &mut self.checkpoints,
-                    &mut self.active_checkpoint,
-                    &mut self.tx_start_checkpoint,
-                    out.sealed_checkpoint,
-                );
+                self.adopt_checkpoint(out.sealed_checkpoint);
                 let handoff = out.handoff;
-                self.window_messages = handoff.retained_messages.clone();
-                self.tx_start_checkpoint = None;
-                self.exploration_basis_checkpoint = None;
-                self.cumulative_tx_exploration_tokens = 0;
-                self.cumulative_tx_thinking_tokens = 0;
-                self.last_cache_activity_ms = None;
                 self.invalidate_cache("context_changed");
-                self.last_canonical_input_usage = None;
-                self.estimated_window_tokens = 0;
-                self.window_usage_source = WindowUsageSource::LocalEstimated;
-                self.last_assembled = None;
-                self.tier_router.notify_all_context_compacted();
-                self.hot_cache_preserved = false;
+                self.adopt_window(handoff.retained_messages.clone(), 0);
                 self.publish_cache_status(false);
                 handoff_result = Some(handoff);
             }
@@ -512,6 +438,16 @@ where
             target_id,
             pinned,
         )
+    }
+
+    /// Adds a block that the harness wrote. The model gets it as a user message.
+    pub(super) fn push_synthetic(&mut self, turn: &mut ActiveTurn, block: Block) {
+        let message = self.make_message(Role::User, vec![block], Provenance::CoreSynthetic);
+        turn.messages.push(message);
+    }
+
+    pub(super) fn push_note(&mut self, turn: &mut ActiveTurn, source: &str, text: String) {
+        self.push_synthetic(turn, Block::HarnessNote { source: source.to_owned(), text });
     }
 
     pub(super) fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {

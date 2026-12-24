@@ -3,10 +3,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{
-    part_compaction::{push_records, EventBounds, EVENT_COLS},
-    StoreError,
-};
+use crate::part_compaction::{push_records, EventBounds, EVENT_COLS};
+use crate::writer::Store;
+use crate::StoreError;
 
 /// Latest Claude bridge ledger entry per task at a live or historical session cut.
 /// Keep the handoff budget for open tasks first, not for repeated or completed work.
@@ -224,6 +223,17 @@ pub fn list_context_events_up_to(
     Ok((last_seq, events))
 }
 
+impl Store {
+    pub fn get_stream_last_seq(&self, stream_id: &str) -> Result<Option<u64>, StoreError> {
+        self.read_with(|conn| get_stream_last_seq(conn, stream_id))
+    }
+
+    pub fn list_events(&self, stream_id: &str, after_seq: u64, limit: u32) -> Result<Vec<EventRecord>, StoreError> {
+        self.flush_stream_parts()?;
+        self.read_with(|conn| list_events(conn, stream_id, after_seq, limit))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,7 +241,7 @@ mod tests {
     #[test]
     fn an_event_page_ends_at_its_upper_bound_and_not_at_the_end_of_the_stream() {
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::Store::open(crate::StoreConfig::new(dir.path())).unwrap();
+        let store = Store::open(crate::StoreConfig::new(dir.path())).unwrap();
         let plan: Vec<String> = store
             .read_with(|c| {
                 let sql = format!("EXPLAIN QUERY PLAN SELECT {EVENT_COLS} FROM event WHERE {IN_BOUNDS} ORDER BY seq");
