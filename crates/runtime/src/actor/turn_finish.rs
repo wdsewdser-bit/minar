@@ -2,6 +2,7 @@
 
 use super::tool_batch::unanswered_call;
 use super::*;
+use harness_store::job_notifications::{self, WakePause};
 
 /// How a turn ended.
 pub(super) struct TurnEnd {
@@ -11,8 +12,8 @@ pub(super) struct TurnEnd {
     pub(super) caps: RequestCapabilities,
     /// The turn reported results of background jobs. It is stored in one transaction with the receipt for them.
     pub(super) notification: bool,
-    /// No further job notice may wake the session until the user is back.
-    pub(super) pause_job_wakes: bool,
+    /// The turn was a wake and failed: how long no job notice may wake the session.
+    pub(super) wake_pause: Option<WakePause>,
     /// The model gave up and said what blocks it.
     pub(super) reported_blocker: bool,
     /// The `run.finished` event, still without the usage.
@@ -58,6 +59,10 @@ where
             if let Err(error) = self.seal_turn(&mut turn, &end).await {
                 return self.close_after_turn(turn, error);
             }
+        }
+        if matches!(end.wake_pause, Some(WakePause::Until(_))) {
+            // The worker sets the timer.
+            self.job_wake.notify_one();
         }
 
         // The checkpoint of this turn can be the start of the transaction that is squashed now.
@@ -123,10 +128,11 @@ where
         let failed = status == RunStatus::Failed;
         let reported_blocker = failed && (safety_block || reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX));
         let notification = !turn.request.job_notification_ids.is_empty();
-        let pause_job_wakes = notification
+        let wake_failed = notification
             && (status == RunStatus::Uncertain
                 || (failed && turn.provider_failed && !turn.quota_recovery_scheduled)
                 || (status != RunStatus::Succeeded && self.is_lead_member_wake(&turn.request)));
+        let wake_pause = wake_failed.then(|| self.wake_pause(turn, failed));
         let finished = PersistentEvent::RunFinished {
             run_id: turn.run_id.clone(),
             status,
@@ -135,9 +141,24 @@ where
             reverted_to_baseline_tier: turn.reverted_tier_name.take(),
             usage: None,
             truncation: if status == RunStatus::Succeeded { turn.truncation.clone() } else { None },
+            retry_at_ms: match wake_pause {
+                Some(WakePause::Until(at_ms)) => Some(at_ms),
+                Some(WakePause::UntilUser) | None => None,
+            },
         };
         let caps = self.backend.capabilities_for(&target.provider_id);
-        TurnEnd { status, target, caps, notification, pause_job_wakes, reported_blocker, finished, error }
+        TurnEnd { status, target, caps, notification, wake_pause, reported_blocker, finished, error }
+    }
+
+    /// Trouble that can pass by itself, like a lost connection or a machine too busy to start the model process, is
+    /// tried again without the user.
+    fn wake_pause(&self, turn: &ActiveTurn, failed: bool) -> WakePause {
+        if !failed || !turn.failure_can_pass || self.is_lead_member_wake(&turn.request) {
+            return WakePause::UntilUser;
+        }
+        let (sid, now) = (self.session_id.as_str(), clock::now_ms());
+        let next = self.store.read_with(|conn| job_notifications::next_wake_pause(conn, sid, now));
+        next.unwrap_or(WakePause::UntilUser)
     }
 
     fn finish_reason(

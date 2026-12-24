@@ -39,7 +39,7 @@ export function ProvidersSection(props: {
     }
   };
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <Show when={props.accountAction}>
         {(action) => (
           <For each={[ChatGptLogin, AgyLogin]}>
@@ -56,7 +56,7 @@ export function ProvidersSection(props: {
         )}
       </Show>
       <Show when={props.channel.available()}>
-        <section class="sv2-card sv2-card-embed">
+        <section class="settings-card settings-card-embed">
           <ClaudeChannelCard state={props.channel} saving={props.saving} canManage={props.canManage} />
         </section>
       </Show>

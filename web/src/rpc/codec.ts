@@ -15,7 +15,7 @@ export class RpcError extends Error {
     this.method = method;
   }
 
-  /** 服务端没有这个方法。其他 -32007 是普通业务错误，不能据此禁用功能 / The method is missing. Any other -32007 is a business error and must not disable it. */
+  /** The method is missing. Any other -32007 is a business error and must not disable it. */
   get isCapabilityUnsupported(): boolean {
     return this.code === -32601 || (this.code === -32007 && this.message === "CAPABILITY_UNSUPPORTED");
   }

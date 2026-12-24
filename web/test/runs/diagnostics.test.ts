@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compareRuns, inspectRun } from "../../src/features/runs/diagnostics.ts";
+import { explainError } from "../../src/lib/errors.ts";
 import type { ResponseSample, RunReceipt } from "../../src/rpc/wire.ts";
 
 const sample = (at: number, batch: number | null, extras: Partial<ResponseSample> = {}): ResponseSample => ({
@@ -67,6 +68,7 @@ test("one aggregate row can represent several observed responses; handoffs divid
   assert.equal(inspected.trailing[0].kind, "cooldown");
   assert.equal(inspected.metrics.cooldown, 1);
 });
+
 test("old, incomplete or truncated receipts never present missing measurements as zeros", () => {
   const receipt = fixture(sample(110, null, { class: null, duration_ms: null, estimated_usd: null }));
   const sampleOnly = inspectRun(receipt);
@@ -82,6 +84,7 @@ test("old, incomplete or truncated receipts never present missing measurements a
   assert.equal(inspectRun(receipt).metrics.responses, null);
   assert.equal(inspectRun(receipt).metrics.windows, null);
 });
+
 test("compare only like-for-like price bases and time spans, preserve known zero", () => {
   const a = inspectRun(fixture(sample(110, 1)));
   const b = inspectRun(fixture(sample(110, 0, { timing: "dispatch", basis: "API", estimated_usd: 0 })));
@@ -91,4 +94,9 @@ test("compare only like-for-like price bases and time spans, preserve known zero
   assert.equal(row("model").delta, null);
   assert.equal(row("single").delta, -1);
   assert.equal(row("read").delta, 0);
+});
+
+test("a bare error and an unavailable provider say what to check", () => {
+  assert.match(explainError("error"), /未提供具体原因/);
+  assert.match(explainError("capability unsupported: provider:chatgpt"), /模型通道/);
 });

@@ -49,7 +49,7 @@ where
                 .expect("active turn always has a start event")
                 .clone(),
             finished: end.finished.clone(),
-            pause_wakes: end.pause_job_wakes,
+            pause: end.wake_pause,
             quota_recovery_scheduled: turn.quota_recovery_scheduled,
         });
         let deferred_receipts = turn.deferred_job_receipts.take();
@@ -174,7 +174,7 @@ where
 /// The messages of the turn in the form in which they are stored.
 fn take_turn_messages(turn: &mut ActiveTurn, end: &TurnEnd) -> Vec<Message> {
     let mut messages = std::mem::take(&mut turn.messages);
-    if end.pause_job_wakes || (end.notification && turn.quota_recovery_scheduled) {
+    if end.wake_pause.is_some() || (end.notification && turn.quota_recovery_scheduled) {
         // The notice comes again. Until then the timeline shows its card, but the model does not see the failed prompt.
         messages.retain(|message| !message.native_items.iter().any(|item| item.kind == "job_notification"));
     }

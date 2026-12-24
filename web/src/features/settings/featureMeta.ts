@@ -61,7 +61,7 @@ export interface FeatureFlagMeta {
 }
 
 export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
-  // ---- 上下文与换窗 ----
+  // Context and handoff
   {
     key: "enable_skeletal_handoff",
     zh: "长对话自动换窗与历史压缩",
@@ -111,7 +111,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "context",
   },
 
-  // ---- 工具面与安全预检 ----
+  // Tool surface and safety check
   {
     key: "enable_silent_preflight",
     zh: "文件写入静默语法预检",
@@ -153,7 +153,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "tooling",
   },
 
-  // ---- 路由与防滑坡 ----
+  // Routing and guard rails
   {
     key: "enable_anti_slump",
     zh: "轻量档防滑坡保护",
@@ -179,7 +179,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "routing",
   },
 
-  // ---- 子代理与用量追踪 ----
+  // Subagents and usage
   {
     key: "enable_subagents",
     zh: "允许派发子代理与团队协作",
@@ -197,7 +197,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "subagents",
   },
 
-  // ---- 实验功能 ----
+  // Experiments
   {
     key: "agy_resident",
     zh: "AGY 后台常驻交互进程",

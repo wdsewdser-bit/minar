@@ -1096,7 +1096,7 @@ impl ProviderRegistry {
             let target_stream = parent.unwrap_or_else(|| req.session_id.as_str().to_owned());
             let observed_at = crate::auth::now_ms();
             let _ = tokio::task::spawn_blocking(move || {
-                crate::runtime_bridge::append_observed_event(
+                crate::runtime_bridge::observe_event(
                     &dispatcher,
                     &target_stream,
                     "cache.keepalive",

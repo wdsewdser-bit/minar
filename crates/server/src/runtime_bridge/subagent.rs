@@ -203,7 +203,7 @@ impl SessionToolRunner {
 
     pub(super) fn resident_board_changed(&self) {
         if let Ok(Some(root)) = self.store.read_with(|db| harness_store::team::owner_for_card(db, &self.session_id)) {
-            append_observed_event(&self.dispatcher, &root, "team.changed", None, json!({}), None, auth::now_ms());
+            observe_event(&self.dispatcher, &root, "team.changed", None, json!({}), None, auth::now_ms());
         }
     }
 
@@ -404,7 +404,7 @@ impl SessionToolRunner {
             "trigger": plan.trigger,
             "brief": bounded(&plan.brief, 12000),
         });
-        append_observed_event(&self.dispatcher, &self.session_id, "tool.state", None, card, None, auth::now_ms());
+        observe_event(&self.dispatcher, &self.session_id, "tool.state", None, card, None, auth::now_ms());
     }
 
     /// Claims the child, so that only one run of it is live, and lets it work until it reports.

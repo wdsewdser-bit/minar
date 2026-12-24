@@ -49,7 +49,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
         backend.replies["features.set"] = (params) => params;
         backend.addSession("one", "Kept session")`);
       const settings = "document.querySelector('.back-link')";
-      const toggle = "document.querySelector('.settings-v2-stack [role=switch]')";
+      const toggle = "document.querySelector('.settings-stack [role=switch]')";
       const answer = (index: number) => `document.querySelectorAll('[role=dialog] .dialog-actions button')[${index}]`;
       await evaluate("document.querySelector('.global-actions .foot-btn').click()");
       await seen("document.querySelector('[data-section=advanced]')", "the settings page");

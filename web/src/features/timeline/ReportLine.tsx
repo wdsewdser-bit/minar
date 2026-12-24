@@ -1,6 +1,6 @@
 import { ChatImageThumbs } from "../attachments/ChatImageThumbs.tsx";
 
-/** 进度汇报行；有附图时在下方按网格显示缩略图，点击开灯箱 / Report line with an optional thumbnail grid that opens the lightbox. */
+/** Report line with an optional thumbnail grid that opens the lightbox. */
 export function ReportLine(props: { text: string; images?: unknown }) {
   return (
     <div class="flow-report-wrap">

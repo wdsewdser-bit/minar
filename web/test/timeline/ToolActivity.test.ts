@@ -1,19 +1,27 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { renderToString } from "solid-js/web";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import type { DurableEvent } from "../../src/types.ts";
+import { runEvent } from "../helpers/events.ts";
 import { visibleText } from "../helpers/html.ts";
+import { sessionWith } from "../helpers/timeline.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, openTools } = await ssrServer();
+
 const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+
 const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
+
 /** The cards of these events after a click on each. */
 const openHtml = (events: { type: string; data: Record<string, unknown> }[]) => {
   openTools(events);
   return renderToString(() => ToolActivity({ events }));
 };
+
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
+
 test("native bridge tool lifecycle produces one safe card with output, also on replay", () => {
   const events = [
     { type: "tool.state", data: { call_id: "native-1", name: "bash", state: "running", rationale: "中文命令" } },
@@ -30,6 +38,7 @@ test("native bridge tool lifecycle produces one safe card with output, also on r
   assert(!html.includes("<script>"));
   assert.match(html, /中文命令/);
 });
+
 test("subagent card renders tier, model, automatic tag and separated trigger vs failure reason", () => {
   const events = [
     {
@@ -92,6 +101,7 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
   assert.match(html, /reasoning_extraction/);
   assert.match(html, /42 ms/);
 });
+
 test("subagent.completed event updates card state and separates trigger from conclusion", () => {
   const events = [
     {
@@ -140,6 +150,7 @@ test("subagent.completed event updates card state and separates trigger from con
   const conclusionIdx = html.indexOf("subagent-conclusion");
   assert.ok(triggerIdx >= 0 && conclusionIdx > triggerIdx);
 });
+
 test("pass decisions have one quiet collapsed replayable timeline entry", () => {
   const event = { type: "prefetch.timing", data: { input_id: "i1", action: "pass", decision_api_ms: 321 } };
   assert.equal(toolActivity([event, event]).length, 1);
@@ -150,6 +161,7 @@ test("pass decisions have one quiet collapsed replayable timeline entry", () => 
   assert(!html.includes("跳过调查"));
   assert.equal(toolActivity([{ ...event, data: { ...event.data, action: "prefetch" } }]).length, 0);
 });
+
 test("prefetch uses its own trigger label", () => {
   const html = renderToString(() =>
     ToolActivity({
@@ -164,6 +176,7 @@ test("prefetch uses its own trigger label", () => {
   assert.match(html, /预取调查/);
   assert(!html.includes("防滑坡"));
 });
+
 test("prefetch local/agent progress is replayable, timed and only active agents are skippable", () => {
   const e = (data: Record<string, unknown>) => ({ type: "prefetch.progress", data: { call_id: "p", ...data } });
   const local = renderToString(() =>
@@ -189,6 +202,7 @@ test("prefetch local/agent progress is replayable, timed and only active agents 
   assert.match(html, /25 ms/);
   assert(!html.includes("跳过调查"));
 });
+
 test("grep preview is the actual output prefix, not a relevance-selected source row", () => {
   const output = JSON.stringify({
     matches: [
@@ -271,6 +285,7 @@ test("tool card prefers server display for read/bash/grep and falls back when ab
   assert.match(grepWithDisplay, /10: fn main\(\)/);
   assert(!grepWithDisplay.includes("9a68979c"));
 });
+
 test("no-tool pass turn survives message filtering and renders on live and reverse replay", () => {
   const e = (seq: number, type: string, data: Record<string, unknown>) =>
     ({ seq: String(seq), type, data }) as DurableEvent;
@@ -333,6 +348,7 @@ test("effort mode renders actual thinking with reason and not a model tier", () 
     /自动 · 思考 high（深入分析）/,
   );
 });
+
 test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negative auto-off", () => {
   const ruleB = openHtml([
     {
@@ -420,4 +436,44 @@ test("run_code card separates JS completion from host outcomes, including deferr
     assert.match(line, /完成 执行检查/);
     assert.doesNotMatch(line, /失败|跳过|已写入/);
   }
+});
+
+test("a closed group shows the marks of its steps and the total time", () => {
+  const events = [
+    runEvent(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
+    runEvent(2, "run.started", { input_ids: ["i1"] }),
+    runEvent(3, "tool.state", {
+      call_id: "c1",
+      name: "read",
+      state: "completed",
+      rationale: "读 A",
+      duration_ms: 1200,
+    }),
+    runEvent(4, "tool.state", {
+      call_id: "c2",
+      name: "grep",
+      state: "failed",
+      rationale: "搜 B",
+      duration_ms: 300,
+      error: "boom",
+    }),
+    runEvent(5, "tool.state", {
+      call_id: "c3",
+      name: "bash",
+      state: "completed",
+      rationale: "跑测试",
+      duration_ms: 500,
+    }),
+    runEvent(6, "message.part", { message_id: "m1", kind: "text", text: "好了。" }),
+    runEvent(7, "run.finished", { status: "completed" }),
+  ];
+  const html = renderToString(() => ReplayTimeline({ session: sessionWith(events) }));
+  const group = html.match(/<details[^>]* class="fold act flow-group[^"]*"[^>]*>/)?.[0] ?? "";
+  assert.ok(group, "group rendered");
+  assert.doesNotMatch(group, /\sopen/, "a settled group is collapsed by default");
+  const summary = html.slice(html.indexOf(group), html.indexOf("</summary>", html.indexOf(group)));
+  assert.equal((summary.match(/class="tl-mark is-/g) ?? []).length, 3);
+  assert.match(summary, /tl-mark is-failed/);
+  assert.match(summary, /class="t tl-total"[^>]*>2\.0 s/);
+  assert.match(summary, /3 步/);
 });

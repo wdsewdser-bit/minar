@@ -195,6 +195,11 @@ function createNotices({ messages, owners, projection }: Order) {
   return {
     leadingNotices: (id: string) => unseen(id, projection().leadingNoticesByAnchor.get(id)),
     tailNotices: (id: string) => unseen(id, projection().tailNoticesByAnchor.get(id)),
+    /** When the session tries again what failed in this turn. */
+    nextTryMs: (id: string) => {
+      const next = projection().nextTry;
+      return next?.anchor === id ? next.atMs : undefined;
+    },
     /** Notices of the session, and a handoff that is about to start. */
     sessionNotices: createMemo(() => {
       const { orphanNotices, pendingAutoHandoffNotice } = projection();

@@ -2,19 +2,7 @@
 //! The native API child is covered in `subagent_tests/background.rs`, the AGY child in `agy_tests/children.rs`.
 use super::super::tests::{child_notices, finished, fixture, fixture_lead, send, wait_reset, MODEL, PROVIDER};
 use super::*;
-use crate::runtime_bridge::test_support::Fixture;
-
-async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    let polled = async {
-        loop {
-            if let Some(value) = ready() {
-                return value;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(30), polled).await.unwrap_or_else(|_| panic!("timed out: {what}"))
-}
+use crate::runtime_bridge::test_support::{until, Fixture};
 
 /// A parent whose account is over the threshold, and its child in the middle of a turn.
 struct Running {

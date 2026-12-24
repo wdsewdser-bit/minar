@@ -3,17 +3,8 @@ import test from "node:test";
 import { classifyAwayEvent } from "../../src/app/awayNotify.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { backendNotices, createInitialState } from "../../src/state/selectors.ts";
+import { event } from "../helpers/events.ts";
 
-const event = (n: number, type: string, data: Record<string, unknown>) => ({
-  event_id: "recovery-" + n,
-  stream_id: "s",
-  gseq: String(n),
-  seq: String(n),
-  type,
-  event_version: 1,
-  at_ms: 1000 + n,
-  data,
-});
 test("expired approval removes only its own card; restart events reset the thinking run", () => {
   let s = createInitialState();
   for (const e of [
@@ -43,7 +34,7 @@ test("a run cut short by a restart or a crashed session is reported, on the page
     assert.deepEqual(backendNotices([done]), [reason]);
     assert.equal(classifyAwayEvent(done)?.kind, "failed", reason);
   }
-  // 用户自己停的不提醒 / The user's own stop stays quiet.
+  // The user's own stop stays quiet.
   assert.equal(
     classifyAwayEvent({ ...event(2, "run.finished", { status: "cancelled", reason: "user_stop" }), run_id: "r" }),
     null,

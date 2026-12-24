@@ -11,7 +11,7 @@ export function AutomationsCard(props: AutomationViewProps) {
       title="定时自动化任务"
       sub="按定时计划或手动触发自动创建会话执行任务，支持独立工作目录、并发上限与模型覆盖。"
       aside={
-        <div class="sv2-head-actions">
+        <div class="settings-head-actions">
           <button
             type="button"
             class="btn-secondary btn-sm"

@@ -2,21 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { currentQuotaWarning, quotaWarningPlan, quotaWarnings } from "../../src/features/usage/quotaWarning.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 
 const HOUR = 3_600_000;
-const event = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
-  event_id: `e${seq}`,
-  stream_id: "s",
-  seq: String(seq),
-  gseq: String(seq),
-  type,
-  event_version: 1,
-  at_ms: seq * 1000,
-  data,
-});
-const run = (seq: number, backend: string) => event(seq, "run.started", { backend, input_ids: [] });
+const secondEvent = (seq: number, type: string, data: Record<string, unknown>) =>
+  event(seq, type, data, { at_ms: seq * 1000 });
+const run = (seq: number, backend: string) => secondEvent(seq, "run.started", { backend, input_ids: [] });
 const high = (seq: number, fields: Record<string, unknown> = {}) =>
-  event(seq, "provider.warning", {
+  secondEvent(seq, "provider.warning", {
     code: "QUOTA_HIGH",
     provider_id: "claude-bridge",
     message: "订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。",
@@ -26,7 +19,7 @@ const high = (seq: number, fields: Record<string, unknown> = {}) =>
     ...fields,
   });
 const child = (seq: number, id: string, state: string, fields: Record<string, unknown> = {}) =>
-  event(seq, "provider.warning", {
+  secondEvent(seq, "provider.warning", {
     code: "QUOTA_CHILD_NOTICE",
     state,
     provider_id: "claude-bridge",
@@ -54,7 +47,7 @@ test("the latest warning of each provider and window counts", () => {
     high(2),
     high(3, { window: "seven_day", used_percent: 92 }),
     high(4, { provider_id: "chatgpt" }),
-    event(5, "provider.warning", { code: "PROVIDER_RETRYING", message: "retry" }),
+    secondEvent(5, "provider.warning", { code: "PROVIDER_RETRYING", message: "retry" }),
     high(6, { used_percent: 95 }),
   ];
   assert.deepEqual(

@@ -1,0 +1,829 @@
+/* Shell of the page: sidebar, top bar, banners, home, command palette, bottom navigation */
+.approval-inbox-trigger {
+  position: relative;
+}
+
+.approval-badge {
+  position: absolute;
+  top: 3px;
+  right: 0;
+  padding: 1px 4px;
+  border-radius: var(--r2);
+  color: var(--text);
+  background: var(--attn-soft);
+  border: 1px solid var(--attn-line);
+  font: 600 var(--fs-2xs) / 1.15 var(--font);
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-details {
+  padding: var(--s2) var(--s5);
+  color: var(--sub);
+}
+
+.sheet-details summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+
+.badge-dot {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ac);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+/* Shell of the app */
+.app {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  height: 100vh;
+  /* biome-ignore lint/suspicious/noDuplicateProperties: 100vh is the fallback for browsers without dvh */
+  height: 100dvh;
+  overflow: hidden;
+  overflow: clip;
+}
+
+fieldset.auth-controls {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Left Sidebar Studio */
+.brand {
+  display: flex;
+  align-items: center;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  flex: none;
+  height: 50px;
+  padding: 0 8px 0 12px;
+  gap: 6px;
+}
+
+.brand .status-dot {
+  width: 7px;
+  height: 7px;
+}
+
+.logo {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r1);
+  background: linear-gradient(135deg, var(--ac), color-mix(in srgb, var(--ac) 62%, #6366f1));
+  color: var(--on-ac);
+  font: 800 var(--fs-sm) / 1 var(--font);
+  box-shadow: 0 2px 10px var(--ac-soft);
+  flex: none;
+}
+
+/* Sidebar footer with 3-theme switcher */
+.global-actions {
+  flex: none;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px 10px;
+  gap: 6px;
+}
+
+.back-link {
+  margin: var(--s1) 10px var(--s2);
+  width: auto;
+}
+
+.view-settings .sidebar .global-actions {
+  margin-top: auto;
+}
+
+/* Collapsed: the column goes away and the top bar offers to bring it back. */
+.app.side-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app.side-collapsed fieldset[data-region="sidebar"] {
+  display: none;
+}
+
+/* Top bar */
+/* TopBar Studio */
+.topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+  height: 50px;
+  padding: 0 16px 0 18px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(12px);
+  z-index: 10;
+}
+
+.topbar .side-expand {
+  margin-left: -10px;
+}
+
+.top-ws {
+  display: inline-block;
+  height: 24px;
+  line-height: 24px;
+  padding: 0 var(--s2);
+  border-radius: var(--r1);
+  background: var(--sunken);
+  color: var(--sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 32%;
+  font-size: var(--fs-xs);
+}
+
+.top-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r1);
+  min-width: 0;
+  background: var(--ac-soft);
+  color: var(--ac-text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
+.top-alert.attn {
+  background: var(--attn-soft);
+  color: var(--attn);
+}
+
+/* Banners */
+.banners {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.banners:empty {
+  display: none;
+}
+
+/* Conversation */
+.chat-area {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.chat-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Keep absolutely positioned descendants inside the scroller. */
+/* Growing text lays out only this box, not the inspector beside it. */
+.messages-scroll {
+  contain: size;
+  position: relative;
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  min-height: 0;
+}
+
+.col {
+  width: 100%;
+  max-width: var(--col-w);
+  margin: 0 auto;
+  padding-left: var(--s6);
+  padding-right: var(--s6);
+}
+
+.timeline-content {
+  padding-top: var(--s6);
+  padding-bottom: var(--s4);
+}
+
+/* Home without a session: one sentence, the folder, then the composer; centred on wide screens. */
+.home {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: 18vh 0 var(--s4);
+  color: var(--sub);
+}
+
+.home p {
+  margin: 0;
+}
+
+.home-title {
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.home-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin-top: var(--s2);
+}
+
+@media (min-width: 768px) {
+  .chat-col.is-home {
+    justify-content: center;
+    padding-bottom: 12vh;
+  }
+
+  .chat-col.is-home .messages-scroll {
+    flex: 0 1 auto;
+    contain: none;
+  }
+
+  .chat-col.is-home .timeline-content {
+    padding-bottom: 0;
+  }
+
+  .chat-col.is-home .home {
+    padding: 0 0 var(--s3);
+  }
+}
+
+/* Composer: at most one thing on top, the approval card. */
+/* Fused Composer + Approval Dock */
+.composer-dock {
+  flex: none;
+  padding-top: var(--s2);
+  padding-bottom: 10px;
+  background: linear-gradient(180deg, transparent, var(--bg) 20%);
+}
+
+.reconnect-stop {
+  position: fixed;
+  inset-inline-end: var(--s4);
+  bottom: max(var(--s4), env(safe-area-inset-bottom));
+  z-index: 59;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  max-width: calc(100% - 2 * var(--s4));
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+
+.reconnect-stop .stop-btn.active .stop-text {
+  display: inline;
+}
+
+/* The overlay keeps the labelled pill on phones. */
+.reconnect-stop .stop-btn.active {
+  width: auto;
+  padding: 0 12px;
+  border-radius: var(--r3);
+}
+
+/* Status line under the composer: context on the far left, away from the stop button, then run state and subagents, and the quota that ends next on the right. */
+.composer-status {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 28px;
+  padding: 4px 6px 0;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.composer-status > .spacer {
+  min-width: 0;
+}
+
+/* Login and pairing */
+.login-page {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.login-card {
+  width: min(420px, calc(100% - 32px));
+  margin: 12vh auto var(--s8);
+  padding: var(--s6);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+.login-card .brand {
+  padding: 0;
+  height: auto;
+}
+
+.login-card h1 {
+  font-size: var(--fs-title);
+}
+
+.login-card p {
+  margin: 0;
+}
+
+.login-card input {
+  width: 100%;
+  min-height: 44px;
+  font-family: var(--mono);
+  letter-spacing: 0.06em;
+}
+
+.login-card .btn-primary {
+  min-height: 44px;
+}
+
+.pair-error {
+  color: var(--warn-text);
+}
+
+@media (max-width: 767px) {
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .topbar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .topbar .top-title,
+  .topbar .top-title.as-button {
+    flex: 1;
+    max-width: none;
+    justify-content: center;
+    text-align: center;
+    margin: 0;
+  }
+
+  .topbar > .status-dot {
+    margin-left: 2px;
+  }
+
+  .topbar .spacer {
+    display: none;
+  }
+
+  .topbar .top-title.as-button {
+    min-height: 44px;
+  }
+
+  .col {
+    padding-left: var(--s3);
+    padding-right: var(--s3);
+  }
+
+  .timeline-content {
+    padding-top: var(--s4);
+  }
+
+  /* The nav owns the safe area. */
+  .composer-dock {
+    padding-bottom: var(--s2);
+  }
+
+  .composer-status {
+    gap: 10px;
+  }
+
+  .controls {
+    display: none;
+  }
+}
+
+.revert-undo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  font-size: var(--fs-sm);
+}
+
+/* Window-wide drop target. */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  box-shadow: inset 0 0 0 2px var(--ac);
+}
+
+.drop-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-radius: var(--r2);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-weight: 500;
+}
+
+/* Phone bottom navigation. */
+.bottom-nav {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .bottom-nav {
+    display: flex;
+    flex: none;
+    align-items: stretch;
+    justify-content: space-around;
+    border-top: 1px solid var(--line);
+    background: var(--side);
+    padding: 2px 4px env(safe-area-inset-bottom);
+  }
+
+  .bottom-nav-item {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 50px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    color: var(--mute);
+    font-size: var(--fs-2xs);
+    border-radius: var(--r1);
+  }
+
+  .bottom-nav-item[aria-current="page"] {
+    color: var(--text);
+  }
+
+  .bottom-nav-item[aria-current="page"] svg {
+    color: var(--ac-text);
+  }
+
+  .bottom-nav-item:disabled {
+    opacity: 0.45;
+  }
+
+  .bottom-nav-count {
+    position: absolute;
+    top: 5px;
+    left: calc(50% + 6px);
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: var(--r1);
+    background: var(--sunken);
+    color: var(--sub);
+    font-size: var(--fs-2xs);
+    line-height: 16px;
+    text-align: center;
+  }
+
+  .bottom-nav-count.is-live {
+    background: var(--ac);
+    color: var(--on-ac);
+  }
+
+  /* Typing: the keyboard owns the bottom edge. */
+  .app.is-typing .bottom-nav {
+    display: none;
+  }
+
+  .app.is-typing .composer-dock {
+    padding-bottom: calc(var(--s2) + env(safe-area-inset-bottom));
+  }
+}
+
+.brand-name {
+  font-weight: 650;
+  font-size: var(--fs-ui);
+  letter-spacing: -0.01em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.foot-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.foot-btn {
+  width: auto;
+  flex: 1;
+  padding: 6px 9px;
+  font-size: var(--fs-sm);
+  border-radius: var(--r1);
+}
+
+.crumb-dir {
+  background: var(--hover);
+  color: var(--sub);
+  border-radius: var(--r1);
+  padding: 0 8px;
+  font-size: var(--fs-xs);
+}
+
+.crumb-sep {
+  color: var(--mute);
+  opacity: 0.6;
+  font-size: var(--fs-xs);
+  margin: 0 -4px;
+}
+
+.live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  background: var(--ac-soft);
+  color: var(--ac-text);
+  border: 1px solid var(--ac-border);
+  flex: none;
+}
+
+.top-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r1);
+  font-size: var(--fs-xs);
+  color: var(--sub);
+  background: var(--hover);
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex: none;
+  transition:
+    background 0.12s,
+    color 0.12s,
+    border-color 0.12s;
+}
+
+.top-pill:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.top-pill.active {
+  background: var(--ac-soft);
+  border-color: var(--ac-border);
+  color: var(--ac-text);
+}
+
+.insp-toggle {
+  gap: 5px;
+}
+
+.insp-subagents-host,
+.insp-ledger-host,
+.insp-agent-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.insp-subagents-host .panel-scroll {
+  overflow: visible;
+  overscroll-behavior: auto;
+  padding: 0;
+}
+
+.insp-agent-detail {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.insp-agent-detail .panel-scroll {
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
+}
+
+/* Global Command Palette (Ctrl+K) */
+.cmd-modal-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  background: var(--scrim);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: min(11vh, 84px) 16px 24px;
+}
+
+.cmd-dialog {
+  position: relative;
+  width: 100%;
+  max-width: 560px;
+  border-radius: calc(var(--r3) - 1px);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.cmd-top {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cmd-icon {
+  color: var(--mute);
+  flex: none;
+}
+
+.cmd-top input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  min-height: 0;
+  font-size: var(--fs-ui);
+  color: var(--text);
+}
+
+.cmd-top input::placeholder {
+  color: var(--mute);
+}
+
+.cmd-list {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cmd-item {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--r1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  text-align: left;
+  transition: background 0.1s;
+}
+
+.cmd-item:hover,
+.cmd-item.active {
+  background: var(--hover);
+}
+
+.cmd-item.active {
+  box-shadow: inset 2px 0 0 var(--ac);
+}
+
+.cmd-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-cat {
+  font-size: var(--fs-2xs);
+  padding: 1px 6px;
+  border-radius: var(--r0);
+  background: var(--ac-soft);
+  color: var(--ac-text);
+  font-weight: 600;
+  flex: none;
+}
+
+.cmd-item .hint {
+  font-size: var(--fs-xs);
+  color: var(--mute);
+  margin: 0;
+  flex: none;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-empty {
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--mute);
+  font-size: var(--fs-sm);
+}
+
+/* Sidebar System Health Dock */
+.health-dock {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: var(--r1);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: var(--fs-2xs);
+  color: var(--sub);
+  text-align: left;
+  transition:
+    border-color 0.14s,
+    background 0.14s,
+    color 0.14s;
+}
+
+.health-dock:hover {
+  border-color: var(--line-strong);
+  background: var(--hover);
+  color: var(--text);
+}
+
+.health-dock.severity-warn {
+  border-color: var(--attn-line);
+  background: var(--attn-soft);
+  color: var(--text);
+}
+
+.health-dock.severity-critical {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.health-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+  flex: none;
+  background: var(--ok);
+}
+
+.health-dot.warn {
+  background: var(--attn);
+}
+
+.health-dot.critical {
+  background: var(--danger);
+}

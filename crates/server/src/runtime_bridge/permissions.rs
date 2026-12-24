@@ -411,15 +411,8 @@ impl PermissionManager {
         // Whoever finds the entry now, for example a turn that is being cancelled, waits until the request is stored.
         let _answering = entry.answering();
         self.entries.lock().expect("permissions").insert(permission_id.clone(), entry.clone());
-        let stored = append_internal_event(
-            &self.dispatcher,
-            session_id,
-            "permission.requested",
-            None,
-            payload,
-            Some(event_id),
-            now,
-        );
+        let stored =
+            commit_event(&self.dispatcher, session_id, "permission.requested", None, payload, Some(event_id), now);
         match stored {
             Ok(seq) => entry.state().seq = seq,
             Err(error) => {

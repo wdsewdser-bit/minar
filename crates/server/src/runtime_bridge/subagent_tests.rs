@@ -1,6 +1,6 @@
 //! Fixtures for the tests of subagents; the tests are in subagent_tests/, one file per topic.
 
-use super::test_support::{command, Fixture};
+use super::test_support::{command, until, Fixture};
 use super::*;
 use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
 use harness_types::{TokenUsage, WireRequest};

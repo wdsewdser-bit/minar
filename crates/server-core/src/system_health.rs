@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(health["ok"], true);
         assert_eq!(health["server_instance_id"], "inst_test");
         assert_eq!(health["frontend_commit"], "abc12345");
-        assert_eq!(health["database"]["schema_version"], 35);
+        assert_eq!(health["database"]["schema_version"], MIGRATIONS.last().unwrap().version);
         assert_eq!(health["database"]["read_pool_size"], 8);
         assert_eq!(health["database"]["rpc_read_slots_available"], 7);
         assert!(health["database"]["db_bytes"].as_u64().unwrap() > 0);

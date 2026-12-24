@@ -12,7 +12,7 @@ export function createSessionChoice(deps: {
   providerReady: (id: string) => boolean;
   providerUnavailable: (id: string) => boolean;
   updateSession: UpdateSession;
-  setUsageRefreshPending: (pending: boolean) => void;
+  readUsageSoon: () => void;
   setActionFeedback: (message: string) => void;
 }) {
   const { state, activeSession, tierReady } = deps;
@@ -71,7 +71,7 @@ export function createSessionChoice(deps: {
           target ? { ...prev, [s.session_id]: { target, seq: res.value.seq } } : omitKey(prev, s.session_id),
         );
       }
-      deps.setUsageRefreshPending(true);
+      deps.readUsageSoon();
       deps.setActionFeedback("会话设置已更新");
     } finally {
       setUpdatingSession(false);

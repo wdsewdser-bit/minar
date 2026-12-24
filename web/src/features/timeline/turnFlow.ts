@@ -4,13 +4,10 @@ import type { SessionTimelineProjection } from "./projection.ts";
 import { handoffDetail, isWindowSwitch } from "./windowSwitch.ts";
 
 /**
- * 工具所在的回合是否已经结束。回合被打断（比如服务重启）时工具收不到结束事件，
- * 之后会话又开始新回合，旧工具不能继续按“进行中”显示。按回合判断而不按界面上的
- * 回合块判断：回合中途插入的消息会把同一回合拆成两块，前一块里的工具可能还在跑。
- * Whether the run a tool call belongs to is over. An interrupted run (a server restart, say)
- * never delivers the tool's final event, and once the session starts another run the old tool
- * must stop showing as in progress. Decided by run, not by the turn block on screen: a message
- * arriving mid-run splits one run into two blocks, and a tool in the first may still be running.
+ * Whether the run a tool call belongs to is over. An interrupted run (a server restart, say) never delivers
+ * the tool's final event, and once the session starts another run the old tool must stop showing as in
+ * progress. Decided by run, not by the turn block on screen: a message arriving mid-run splits one run into
+ * two blocks, and a tool in the first may still be running.
  */
 export function callRunEnded(
   callRuns: ReadonlyMap<string, string>,
@@ -23,10 +20,8 @@ export function callRunEnded(
 }
 
 /**
- * 工具调用是否已转入后台、作业还在跑。插话会让运行中的工具转入后台：它所在的回合结束了，
- * 但工具没有被中断，结果稍后送达。
- * Whether a tool call was handed to the background and its job is still running. A steer hands
- * the running tool off: its run is over, but the tool was not interrupted and reports back later.
+ * Whether a tool call was handed to the background and its job is still running. A steer hands the running
+ * tool off: its run is over, but the tool was not interrupted and reports back later.
  */
 export function callInBackground(backgroundCalls: ReadonlyMap<string, string>, callId: string): boolean {
   const state = backgroundCalls.get(callId);
@@ -51,7 +46,7 @@ export const ofKind = <K extends FlowSegment["kind"]>(segment: FlowSegment, kind
 export const isQuotaWrapFinish = (e: DurableEvent) =>
   e.type === "run.finished" && e.data.reason === "quota_paused" && e.data.status === "cancelled";
 
-/** 正文里的 <note> 是账本记录，不展示；代码里的原样保留 / Inline notes are ledger records; keep ones quoted in code. */
+/** Inline notes are ledger records; keep ones quoted in code. */
 export const stripNotes = (text: string) =>
   !text.includes("<note")
     ? text.trimEnd()
@@ -63,8 +58,8 @@ export const stripNotes = (text: string) =>
         .trimEnd();
 
 /**
- * 按 seq 把思考、正文分块和工具调用排成一条时间线：相邻同类分块合并；
- * 同一 call_id 只占首次出现的位置 / Interleave parts and tool calls by seq; one slot per call_id.
+ * Puts thinking, text parts and tool calls into one timeline by seq: neighbours of the same kind are joined,
+ * and a call keeps the place where its call_id appeared first.
  */
 function extractReportText(d: Record<string, unknown>): string {
   if (typeof d.text === "string" && d.text.trim()) return d.text.trim();
@@ -97,7 +92,7 @@ export function pendingTurnTails(projection: SessionTimelineProjection, blocks: 
 export interface TurnFlowOptions {
   pending?: LiveTail;
   isPinnedOutside?: (seg: GroupChildSegment) => boolean;
-  /** 运行中：最后一段思考留在分组外，实时可见 / While running keep the trailing reasoning outside groups. */
+  /** While running keep the trailing reasoning outside groups. */
   liveTail?: boolean;
 }
 

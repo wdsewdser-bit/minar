@@ -1,20 +1,18 @@
 import type { DeviceRow } from "../../rpc/wire.ts";
 
 /**
- * 配对相关的纯函数：短码规范化、链接片段解析、倒计时。
- * Pure pairing helpers: short-code normalization, link fragment parsing, countdowns.
- * 与 Rust 侧 auth.rs 的 PAIR_CODE_ALPHABET / canonical_pair_code / format_pair_code 保持一致。
- * Mirrors PAIR_CODE_ALPHABET / canonical_pair_code / format_pair_code in crates/server/src/auth.rs.
+ * Pure helpers for pairing: normalizing codes, reading link fragments, countdowns.
+ * Mirrors PAIR_CODE_ALPHABET, canonical_pair_code and format_pair_code in crates/server/src/auth.rs.
  */
 
 export const PAIR_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/** 与 auth.key 对应的根设备 id；服务端拒绝撤销它 / Root device bound to auth.key; the server refuses to revoke it. */
+/** Root device bound to auth.key; the server refuses to revoke it. */
 export const ROOT_DEVICE_ID = "local-admin";
 
 export const PAIR_CODE_LENGTH = 8;
 
-/** 单用户自己的设备可执行文件操作，但不自动授予管理权限。/ Personal devices may execute, without granting Manage. */
+/** A personal device may run file operations; managing is never granted by itself. */
 export const PHONE_PAIR_SCOPES: Array<"read" | "send" | "approve" | "exec"> = ["read", "send", "approve", "exec"];
 
 export function normalizePairCode(input: string): string | null {
@@ -23,7 +21,7 @@ export function normalizePairCode(input: string): string | null {
     if (ch === "-" || ch === " ") continue;
     if (ch.charCodeAt(0) > 0x7f) return null; // Match the ASCII-only server alphabet.
     const upper = ch.toUpperCase();
-    // Crockford：O 视作 0，I/L 视作 1 / Crockford: O reads as 0, I/L as 1.
+    // Crockford: O reads as 0, I and L as 1.
     const up = upper === "O" ? "0" : upper === "I" || upper === "L" ? "1" : upper;
     if (!PAIR_CODE_ALPHABET.includes(up)) return null;
     out += up;
@@ -37,7 +35,7 @@ export function formatPairCode(code: string): string {
   return `${normalized.slice(0, 4)}-${normalized.slice(4)}`;
 }
 
-/** 从 "#p=XXXX" / "p=XXXX" / 完整链接里取出短码 / Extract a short code from a hash, query-like fragment or full URL. */
+/** Extract a short code from a hash, query-like fragment or full URL. */
 export function parsePairFragment(value: string): string | null {
   if (!value) return null;
   const hashIndex = value.indexOf("#");
@@ -59,7 +57,7 @@ export function parsePairFragment(value: string): string | null {
   return null;
 }
 
-/** 服务端返回的 pair_url 可能是相对路径；手机扫码必须拿到绝对地址。 */
+/** The server may send a relative pair_url; the phone that scans it needs an absolute one. */
 /** The server may return a relative pair_url; phones need an absolute URL to scan. */
 export function absolutePairUrl(pairUrl: string, origin: string): string {
   if (/^https?:\/\//i.test(pairUrl)) return pairUrl;
@@ -75,7 +73,7 @@ export function isRevoked(device: DeviceRow): boolean {
   return device.revoked_at_ms !== null && device.revoked_at_ms !== undefined;
 }
 
-/** 同名旧本机记录只折叠，不删除；展开后仍可逐个撤销 / Collapse, never delete, older local browser records. */
+/** Collapse, never delete, older local browser records. */
 export function groupLocalBrowsers(devices: DeviceRow[]): { visible: DeviceRow[]; older: DeviceRow[] } {
   const locals = devices
     .filter((d) => d.label === "Local browser")
@@ -96,7 +94,7 @@ export function describeScopes(scopes: string[]): string {
   return scopes.map((scope) => names[scope] ?? scope).join("·") || "—";
 }
 
-/** 启动与 hashchange 共用；兑换前清片段，队列避免并发消费 / Shared startup/hashchange path; clear before exchange and serialize consumption. */
+/** Shared startup/hashchange path; clear before exchange and serialize consumption. */
 export function watchLoginFragments(
   target: Pick<Window, "location" | "history" | "addEventListener" | "removeEventListener">,
   consume: (secret: string, local: boolean) => Promise<boolean>,
@@ -111,7 +109,7 @@ export function watchLoginFragments(
     target.history.replaceState(null, "", target.location.pathname + target.location.search);
     const next = pending.then(async () => {
       const exchanged = await consume(local ?? pair!, !!local).catch(() => false);
-      // 失效片段不能遮蔽已有 Cookie；hashchange 也走恢复路径 / Stale fragments must not mask cookies, including on hashchange.
+      // Stale fragments must not mask cookies, including on hashchange.
       return exchanged || (await recover());
     });
     pending = next.then(
@@ -127,7 +125,7 @@ export function watchLoginFragments(
   return { initial: handle(), dispose: () => target.removeEventListener("hashchange", changed) };
 }
 
-/** 手机入口是否走局域网（非回环）/ Whether the phone entry is on the LAN rather than loopback. */
+/** Whether the phone entry is on the LAN rather than loopback. */
 export function isLanEntry(hostname: string): boolean {
   if (!hostname) return false;
   if (hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]") return false;

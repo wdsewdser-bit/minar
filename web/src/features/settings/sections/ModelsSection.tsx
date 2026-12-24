@@ -41,7 +41,7 @@ function TierCard(props: ModelsSectionProps & { tier: Tier }) {
   const binding = () => props.tiers.binding(props.tier);
   const locked = () => props.tiers.locked() || props.saving;
   return (
-    <section class="tier-card sv2-tier-card" data-tier={props.tier}>
+    <section class="tier-card settings-tier-card" data-tier={props.tier}>
       <div class="tier-head">
         <h4>{TIER_LABELS[props.tier]}</h4>
       </div>
@@ -114,13 +114,13 @@ function TierCard(props: ModelsSectionProps & { tier: Tier }) {
 
 export function ModelsSection(props: ModelsSectionProps) {
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <Show when={props.listModels && props.setModelEnabled}>
         <SettingsCard
           title="共享模型池"
           sub="启用或停用可用模型，并按供应商或单模型微调上下文窗口、最大输出与保活 TTL。"
         >
-          <div class="sv2-card-body">
+          <div class="settings-card-body">
             <div class="row">
               <ModelPool
                 load={props.listModels!}
@@ -177,7 +177,7 @@ export function ModelsSection(props: ModelsSectionProps) {
           <LoadError message="无法读取项目档位。" onRetry={props.tiers.retryProject} />
         </Show>
 
-        <div class="tier-grid sv2-tier-grid">
+        <div class="tier-grid settings-tier-grid">
           <For each={TIER_ORDER}>{(tier) => <TierCard {...props} tier={tier} />}</For>
         </div>
       </SettingsCard>
@@ -189,7 +189,7 @@ export function ModelsSection(props: ModelsSectionProps) {
             sub="默认档位保存在本机，按上方选定范围预览生效模型。新建 Ultra 主会话或新成员未显式指定档位时使用此处配置。"
             aria-label="Ultra 角色默认档位"
           >
-            <div class="sv2-card-body">
+            <div class="settings-card-body">
               <For each={ULTRA_ROLES}>
                 {([role, label]) => {
                   const target = () => props.tiers.binding(tiers()[role]).primary;

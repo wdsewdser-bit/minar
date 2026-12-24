@@ -261,13 +261,7 @@ async function turn(p, env) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let started_all = f.events(&sid, "subagent.started");
     assert_eq!(started_all.len(), 2);
     let fail_child_id = started_all[1]["child_id"].as_str().unwrap().to_owned();
@@ -528,13 +522,7 @@ async function turn(p, env) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let msgs = f.events(&sid, "message.finalized");
     let fin2 = msgs.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
     let fin2_body = fin2["text"]

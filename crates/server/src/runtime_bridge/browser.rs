@@ -215,13 +215,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "permission.requested").is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.until("the question", || !f.events(&sid, "permission.requested").is_empty()).await;
         let event = f.events(&sid, "permission.requested")[0].clone();
         assert!(event.to_string().contains("example.test"));
         f.service

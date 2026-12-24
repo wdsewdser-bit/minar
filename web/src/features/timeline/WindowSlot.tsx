@@ -2,8 +2,7 @@ import { batch, createEffect, createSignal, type JSX, on, onCleanup, onMount, Sh
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { SLOT_MARGIN_PX, type SlotWindow } from "./renderWindow.ts";
 
-/** 同一个滚动容器的所有槽位共用一个观察器，先集中读布局再集中写 DOM，避免布局抖动 /
- * One IntersectionObserver per scroll container; batch reads before writes to avoid layout thrashing. */
+/** One IntersectionObserver per scroll container; batch reads before writes to avoid layout thrashing. */
 interface SlotObserverRecord {
   el: HTMLElement;
   isMounted: () => boolean;
@@ -89,8 +88,8 @@ function observeSlot(root: HTMLElement, record: SlotObserverRecord): () => void 
 }
 
 /**
- * 同步挂载视口及上方缓冲区内尚未渲染的槽位（用于加载更早历史后消除占位闪烁）/
- * Synchronously mount unmounted slots near the viewport (eliminates placeholder flash after prepending older history).
+ * Synchronously mount unmounted slots near the viewport (eliminates placeholder flash after prepending older
+ * history).
  */
 export function revealNearSlots(root: HTMLElement, marginAbove = 800, marginBelow = 200): number {
   const shared = slotObservers.get(root);
@@ -121,12 +120,9 @@ export function revealNearSlots(root: HTMLElement, marginAbove = 800, marginBelo
 
 const SLOT_REVEAL_EVENT = "minar-slot-reveal";
 
-/**
- * 找到某条消息的节点；它若是窗口化留下的占位，先同步渲染成真正的消息再返回 /
- * Find a message node; a windowed placeholder is rendered synchronously first.
- */
+/** Find a message node; a windowed placeholder is rendered synchronously first. */
 export function revealMessage(root: ParentNode, messageId: string): HTMLElement | null {
-  // 跳转意味着离开贴底跟随，先通知再展开，否则内容变高会把视口拉回底部 / A jump leaves bottom-follow; signal it before reveal so growth does not snap back.
+  // A jump leaves bottom-follow; signal it before reveal so growth does not snap back.
   (root instanceof Element ? root.closest(".messages-scroll") : null)?.dispatchEvent(
     new Event(TIMELINE_UNFOLLOW_EVENT),
   );
@@ -141,10 +137,9 @@ export function revealMessage(root: ParentNode, messageId: string): HTMLElement 
 }
 
 /**
- * 时间线的一个槽位：靠近视口才渲染内容，远离时换成等高占位（带 data-message-id，历史搜索跳转仍能定位）。
- * 末尾和运行中的回合常驻；服务端渲染或没有 IntersectionObserver 时全部渲染。
- * One timeline slot: content renders near the viewport and collapses to a same-height placeholder (keeping data-message-id
- * so history jumps still land) when far away. Tail and running turns stay mounted; SSR renders everything.
+ * One timeline slot: content renders near the viewport and collapses to a same-height placeholder (keeping
+ * data-message-id so history jumps still land) when far away. Tail and running turns stay mounted; SSR
+ * renders everything.
  */
 export function WindowSlot(props: {
   id: string;
@@ -165,7 +160,7 @@ export function WindowSlot(props: {
     const slotTop = rect.top;
     const oldHeight = rect.height;
     const viewTop = root ? root.getBoundingClientRect().top : 0;
-    // 贴底跟随时补偿后要重新贴底，否则 TimelineFollow 会当成用户上滚 / While following the bottom, stay at the bottom after the change.
+    // While following the bottom, stay at the bottom after the change.
     const atBottom = !!root && isTimelineFollowing(root) && root.scrollHeight - root.clientHeight - root.scrollTop <= 4;
     setMounted(true);
     const adjust = props.win.mount(props.id, el.getBoundingClientRect().height, slotTop, viewTop, oldHeight);
@@ -174,14 +169,14 @@ export function WindowSlot(props: {
     else if (adjust) adjustTimelineScroll(root, Math.max(0, root.scrollTop + adjust));
   };
   const hide = () => {
-    // 查找/跳转刚展开的目标不收回：展开前排队的离开视口回调会晚到 / Keep a just-revealed jump target; a stale "far" IO callback can arrive after reveal.
+    // Keep a just-revealed jump target; a stale "far" IO callback can arrive after reveal.
     if (!mounted() || props.pinned || el.querySelector(".history-jump-focus")) return;
     props.win.unmount(props.id, el.getBoundingClientRect().height);
     setMounted(false);
   };
   onMount(() => {
     root = el.closest<HTMLElement>(".messages-scroll");
-    // 跳转时同步渲染：revealMessage 发这个事件 / Synchronous reveal for jumps.
+    // Synchronous reveal for jumps.
     el.addEventListener(SLOT_REVEAL_EVENT, show);
     onCleanup(() => el.removeEventListener(SLOT_REVEAL_EVENT, show));
     if (!root) {

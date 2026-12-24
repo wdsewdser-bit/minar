@@ -8,7 +8,7 @@ export function DevicesSection(props: {
   logoutSlot?: JSX.Element;
 }) {
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <SettingsCard
         title="当前设备"
         sub="本浏览器的设备凭据、授权范围与实时连接状态。"
@@ -18,7 +18,7 @@ export function DevicesSection(props: {
           </span>
         }
       >
-        <div class="sv2-card-body">
+        <div class="settings-card-body">
           <SettingsRow title="设备 ID">
             <span class="mono">{props.devices.deviceId ? props.devices.deviceId.slice(0, 8) : "—"}</span>
           </SettingsRow>
@@ -33,7 +33,7 @@ export function DevicesSection(props: {
         when={props.devices.canManage}
         fallback={<p class="muted">当前设备没有管理（manage）权限，不能生成配对码或撤销设备。</p>}
       >
-        <section class="sv2-card sv2-card-embed">
+        <section class="settings-card settings-card-embed">
           <Devices {...props.devices} />
         </section>
       </Show>

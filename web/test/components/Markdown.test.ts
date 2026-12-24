@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { renderToString } from "solid-js/web";
 import { htmlOf } from "../helpers/html.ts";
+import { findAll, mountServer, mountWith, textOf } from "../helpers/mountNodes.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
+
 const { Markdown, createBlockParser, reuseBlocks } = await load("/src/components/Markdown.tsx");
+
 /** A fresh parser has nothing to reuse, so this is the full parse. */
 const parseBlocks = (text: string) => createBlockParser()(text);
+
 const { stripNotes } = await load("/src/features/timeline/turnFlow.ts");
+
+const { load: loadMounted, nodes, solid } = await mountServer();
+
+const { Markdown: MountedMarkdown } = await loadMounted("/src/components/Markdown.tsx");
+
 test("real Markdown rendering supports bold, lists, code blocks and safe links", () => {
   const html = renderToString(() =>
     Markdown({
@@ -26,6 +35,7 @@ test("real Markdown rendering supports bold, lists, code blocks and safe links",
   ])
     assert.match(html, pattern);
 });
+
 test("raw HTML, script tags, event attributes, javascript/data URLs are inert", () => {
   const html = renderToString(() =>
     Markdown({
@@ -38,6 +48,7 @@ test("raw HTML, script tags, event attributes, javascript/data URLs are inert", 
   assert(!/href="(?:javascript|data):/i.test(html));
   assert.match(html, /href="\/relative"/);
 });
+
 test("headings, GFM tables, rules and quotes render; code pipes stay in one cell", () => {
   const html = renderToString(() =>
     Markdown({ text: "## Title\ntext\n|a|b|\n|---|--:|\n|\x60x|y\x60|2|\n\n---\n> quoted" }),
@@ -55,12 +66,14 @@ test("headings, GFM tables, rules and quotes render; code pipes stay in one cell
   assert.equal((html.match(/<td/g) || []).length, 2);
   assert(!html.includes("##"));
 });
+
 test("inline notes are hidden, quoted ones are kept", () => {
   assert.equal(stripNotes('done\n\n<note kind="progress" evidence="1">a \x60b\x60</note>'), "done");
   assert.equal(stripNotes('tail <note kind="progress">half'), "tail");
   assert.equal(stripNotes('use \x60<note kind="x">y</note>\x60'), 'use \x60<note kind="x">y</note>\x60');
   assert.equal(stripNotes("a < b <notes>"), "a < b <notes>");
 });
+
 test("incremental block parser matches full parse through partial delimiters and replacements", async () => {
   const parse = createBlockParser();
   const text =
@@ -73,6 +86,7 @@ test("incremental block parser matches full parse through partial delimiters and
   assert.equal(parse(text + " more")[0], before[0]);
   assert.deepEqual(parse("changed\n\n" + text), parseBlocks("changed\n\n" + text));
 });
+
 test("streamed appends keep earlier blocks and rebuild only the changed tail", async () => {
   const first = reuseBlocks([], parseBlocks("# T\n\nsame\n\nsame\n\n- a\n- b\n\ntail"));
   assert.notEqual(first[1], first[2], "identical paragraphs stay distinct objects");
@@ -89,6 +103,7 @@ test("streamed appends keep earlier blocks and rebuild only the changed tail", a
   assert.equal(reuseBlocks(table, parseBlocks("|a|b|\n|---|--:|\n|1|2|"))[0], table[0]);
   assert.notEqual(reuseBlocks(table, parseBlocks("|a|b|\n|---|--:|\n|1|3|"))[0], table[0]);
 });
+
 test("code blocks show their language, a copy button and coloured tokens as text", async () => {
   const html = renderToString(() =>
     Markdown({ text: '\x60\x60\x60ts\nconst x = "<b>"; // note\n\x60\x60\x60\n\n\x60\x60\x60\nplain\n\x60\x60\x60' }),
@@ -109,6 +124,7 @@ test("code blocks show their language, a copy button and coloured tokens as text
     "a changed language rebuilds the block",
   );
 });
+
 test("a longer fence keeps shorter fences inside it; only a bare fence closes", async () => {
   const F = "\x60\x60\x60";
   const nested = parseBlocks(F + "\x60md\n" + F + "js\nx\n" + F + "\n" + F + "\x60\n\nafter");
@@ -122,6 +138,7 @@ test("a longer fence keeps shorter fences inside it; only a bare fence closes", 
   assert.equal(info[0].text, "a\n" + F + "js\nb");
   assert.equal(parseBlocks(F + "js\nopen while streaming")[0].text, "open while streaming");
 });
+
 test("indented list items nest instead of flattening or splitting the list", async () => {
   const src = "1. a\n   - x\n   - y\n2. b";
   const list = parseBlocks(src);
@@ -143,6 +160,7 @@ test("indented list items nest instead of flattening or splitting the list", asy
     ["ol", "ul", "ol"],
   );
 });
+
 test("loose numbered lists stay one list and interrupted lists keep their start number", async () => {
   const F = "\x60\x60\x60";
   const loose = parseBlocks("1. first\n\n2. second\n\n3. third");
@@ -180,6 +198,7 @@ test("loose numbered lists stay one list and interrupted lists keep their start 
     ["ol", "paragraph"],
   );
 });
+
 test("a line opening with inline triple-backtick code is not a fence", async () => {
   const F = "\x60\x60\x60";
   const src = F + "bash" + F + "\nrest of message";
@@ -198,6 +217,7 @@ test("a line opening with inline triple-backtick code is not a fence", async () 
   assert.equal(fenced[0].kind, "code");
   assert.equal(fenced[0].lang, "js");
 });
+
 test("link URLs keep balanced parentheses", () => {
   const html = renderToString(() =>
     Markdown({ text: "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) end" }),
@@ -213,6 +233,7 @@ test("link URLs keep balanced parentheses", () => {
     /href=/,
   );
 });
+
 test("a list cannot absorb a thematic break or the header of a table", async () => {
   const kinds = (text: string) => parseBlocks(text).map((b: { kind: string }) => b.kind);
   for (const marker of ["-", "*"]) {
@@ -223,6 +244,7 @@ test("a list cannot absorb a thematic break or the header of a table", async () 
   assert.deepEqual(kinds("- first\n\n- header | B\n---|---\na|b"), ["ul", "table"]);
   assert.deepEqual(kinds("1. first\n\n2. header | B\n---|---\na|b"), ["ol", "table"]);
 });
+
 test("inline code only matches whole runs of the same width on one line", () => {
   const render = (text: string) => htmlOf(() => Markdown({ text }));
   const tick = "\x60";
@@ -234,4 +256,57 @@ test("inline code only matches whole runs of the same width on one line", () => 
     tail = "prefix " + run + "x".repeat(20_000);
   assert.ok(render(tail).includes(tail));
   assert.match(render(tail + run + " **done**"), /<code[^>]*>x{20000}<\/code> <strong[^>]*>done<\/strong>/);
+});
+
+test("a delta rebuilds only the block it touches", () => {
+  const [text, setText] = solid.createSignal("# 标题\n\n第一段\n\n- 条目\n\n```js\nlet a = 1;\n```\n\n尾段");
+  const { root, dispose } = mountWith(nodes, MountedMarkdown, {
+    get text() {
+      return text();
+    },
+    streaming: true,
+  });
+  const body = root.children[0];
+  const kept = (delta: string) => {
+    const before = [...body.children];
+    setText(text() + delta);
+    return before.map((node) => body.children.includes(node));
+  };
+  assert.deepEqual(kept("继续"), [true, true, true, true, false]);
+  assert.deepEqual(kept("\n\n新段"), [true, true, true, true, true]);
+  assert.equal(textOf(body.children[5]), "新段");
+  dispose();
+});
+
+test("a code block keeps its colours while it grows and colours the new part every 100 ms", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const [text, setText] = solid.createSignal("```js\nlet a = 1;");
+  const { root, dispose } = mountWith(nodes, MountedMarkdown, {
+    get text() {
+      return text();
+    },
+    streaming: true,
+  });
+  const body = root.children[0],
+    box = body.children[0];
+  const code = () => findAll(body, (node) => node.tag === "code")[0];
+  const words = () => findAll(code(), (node) => node.tag === "span").map(textOf);
+  const firstWord = () => findAll(code(), (node) => node.tag === "span")[0];
+  assert.deepEqual(words(), ["let", "1"]);
+  for (const delta of ["\nlet b", " = 2;"]) {
+    setText(text() + delta);
+    t.mock.timers.tick(60);
+    assert.equal(textOf(code()), text().slice(6), "new text shows at once");
+  }
+  assert.ok(body.children[0] === box, "the box and its copy button stay");
+  assert.deepEqual(words(), ["let", "1", "let", "2"], "a steady stream still gets coloured");
+  const settled = firstWord();
+  setText(text() + "\nlet c = 3;");
+  assert.ok(firstWord() === settled, "a delta does not rebuild the coloured part");
+  t.mock.timers.tick(100);
+  assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"]);
+  assert.ok(firstWord() === settled, "nor does the next colouring rebuild finished lines");
+  setText(text() + "\n```\n\n完");
+  assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"], "a finished block is coloured right away");
+  dispose();
 });

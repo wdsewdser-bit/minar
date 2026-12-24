@@ -238,19 +238,9 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
         .await
         .unwrap();
     assert_eq!(real["status"], "requested");
-    let start = std::time::Instant::now();
-    while bridge.has_active_turn(&sid) {
-        assert!(start.elapsed() < Duration::from_secs(5), "turn did not stop");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    f.until("the end of the stopped turn in the bridge", || !bridge.has_active_turn(&sid)).await;
     // The bridge exits before the server's detached turn task commits its result.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("server did not finalize the interrupted turn");
+    f.runs_finish(&sid, 1).await;
 }
 
 // Both interrupt and steer use this exact await/fallback path. The controlled
@@ -454,13 +444,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     let finished = f.events(&sid, "run.finished");
     assert_eq!(finished[0]["status"], "failed");
     assert!(finished[0]["reason"].as_str().unwrap().contains("AGY_TIMEOUT"));
@@ -483,13 +467,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[1]["status"], "succeeded");
     let thinking: i64 = f
         .service
@@ -544,13 +522,7 @@ async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallb
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded");
     assert!(!f
         .events(&sid, "provider.warning")
@@ -575,13 +547,7 @@ async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallb
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[1]["status"], "succeeded");
     assert!(f
         .events(&sid, "provider.warning")
@@ -629,13 +595,7 @@ async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded", "{:?}", f.events(&sid, "run.finished"));
     let raw: String = f
         .service

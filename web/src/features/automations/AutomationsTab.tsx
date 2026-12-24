@@ -8,7 +8,7 @@ export function AutomationsTab(props: AutomationViewProps & { onOpenSettings: ()
     <>
       <div class="sec-head">
         <span>定时自动化</span>
-        <div class="sv2-head-actions">
+        <div class="settings-head-actions">
           <Show when={props.tasks.can("save")}>
             <button type="button" class="usage-link" onClick={() => setEditing((id) => (id === NEW ? "" : NEW))}>
               {editing() === NEW ? "收起" : "+ 新建"}

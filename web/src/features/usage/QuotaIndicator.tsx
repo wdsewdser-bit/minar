@@ -5,7 +5,10 @@ import { connectionLabel } from "../../lib/labels.ts";
 import { CLASS_LABELS, currentBucketIds, QuotaDetails, type QuotaProps } from "./QuotaDetails.tsx";
 import { worstQuotaPercent } from "./quota.ts";
 
-/** 侧栏底部的额度条：只显示当前供应商那一项（自定义 API 只显示缓存），点开看明细 / One resident indicator for the current provider. */
+/**
+ * The quota bar at the foot of the sidebar: only the current provider (for a custom API only the cache); a
+ * click opens the details.
+ */
 export function QuotaIndicator(props: QuotaProps) {
   const ids = () => currentBucketIds(props);
   const worst = () => worstQuotaPercent((ids() ?? props.order).map((id) => props.buckets[id]));

@@ -1,4 +1,4 @@
-//! W06/W16a：回环监听 + 可选局域网入口的认证 RPC 服务 / W06/W16a: authenticated RPC service on loopback plus an optional LAN ingress.
+//! The HTTP service: RPC with authentication on loopback, and on the addresses of the local network when it is switched on.
 pub mod agy_mcp;
 pub mod attachments;
 pub mod image_resolver;
@@ -10,22 +10,15 @@ pub use harness_server_core::{
 pub use harness_server_export::{prefetch_outcome, replay};
 
 mod agy_accounts;
+mod cache_keepalive;
 mod chatgpt;
 mod codex_companion;
-mod usage;
-#[cfg(test)]
-mod ui2_csp_tests {
-    #[test]
-    fn ui2_csp_adds_only_image_sources() {
-        assert_eq!(super::CSP_HEADER,"default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-    }
-}
-mod cache_keepalive;
 mod decision_settings;
 mod mcp_settings;
 pub mod provider_catalog;
 pub mod rpc;
 pub mod runtime_bridge;
+mod usage;
 use auth::{Allowlist, Auth};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},

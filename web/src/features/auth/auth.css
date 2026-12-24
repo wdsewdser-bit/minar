@@ -1,0 +1,77 @@
+.card.pad {
+  padding: var(--s4);
+}
+
+/* Devices and pairing */
+.device-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.device-panel .sec-head {
+  align-items: flex-start;
+}
+
+.pair-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s5);
+  align-items: flex-start;
+  margin-top: var(--s3);
+}
+
+.qr-box {
+  background: #fff;
+  padding: var(--s2);
+  border-radius: var(--r1);
+  line-height: 0;
+}
+
+.qr-box svg {
+  display: block;
+  max-width: min(100%, 220px);
+  height: auto;
+}
+
+.qr-fallback {
+  background: var(--warn-soft);
+  color: var(--text);
+  line-height: 1.5;
+  max-width: 280px;
+  padding: var(--s3);
+  font-size: var(--fs-sm);
+}
+
+.pair-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: min(100%, 240px);
+  flex: 1;
+  font-size: var(--fs-sm);
+}
+
+.pair-code {
+  display: block;
+  font-family: var(--mono);
+  font-size: clamp(32px, 7vw, 48px);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--text);
+}
+
+.pair-url {
+  overflow-wrap: anywhere;
+  font-size: var(--fs-xs);
+}
+
+.device-row.revoked {
+  opacity: 0.6;
+}
+
+@media (max-width: 767px) {
+  /* One more row of buttons. */
+  .pair-grid {
+    flex-direction: column;
+  }
+}

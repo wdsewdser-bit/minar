@@ -304,7 +304,7 @@ fn emit_behavior_soft_reject_state(
     effect_class: &str,
     reject: &harness_runtime::BehaviorSoftReject,
 ) {
-    append_observed_event(
+    observe_event(
         dispatcher,
         session_id,
         "tool.state",

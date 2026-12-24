@@ -49,13 +49,10 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     assert_eq!(result["job"]["exit_code"], 7);
     let holder = start(sleep, shell, 60_000).await;
     let holder_id = holder["job_id"].as_str().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the process of the first job", || {
+        runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_some()
     })
-    .await
-    .unwrap();
+    .await;
     assert!(runner.gateway.try_lock().is_ok(), "Bash must release the gateway while its child exists");
     let queued = start(sleep_queued, shell, 60_000).await;
     let queued_id = queued["job_id"].as_str().unwrap();
@@ -235,7 +232,7 @@ async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
             CallId::new("soft-wait"),
             "run_code".into(),
             json!({
-                "code":"return 'released';", "foreground_wait_ms":150, "timeout_ms":5000,
+                "code":"return 'released';", "foreground_wait_ms":150, "timeout_ms":60000,
                 "rationale":"Identify the current slot owner in the promotion receipt",
             }),
             CancellationToken::new(),
@@ -248,7 +245,7 @@ async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
         Some(&f.service.store),
         &sid,
         &runner.jobs,
-        &json!({"job_id":receipt["job_id"],"action":"wait","wait_ms":5000}),
+        &json!({"job_id":receipt["job_id"],"action":"wait","wait_ms":60000}),
         CancellationToken::new(),
     )
     .await;
@@ -298,13 +295,7 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
             .unwrap()
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !root.join("script-once.txt").is_file() && !launched.is_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the file of the script", || root.join("script-once.txt").is_file() || launched.is_finished()).await;
     assert!(root.join("script-once.txt").is_file() && !launched.is_finished());
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(600001)).await;

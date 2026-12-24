@@ -11,7 +11,6 @@ use harness_types::ProviderError;
 use tokio::time::{sleep, Instant};
 
 use super::process::{check_port, gateway_error, launch, wait_ready, Health, ManagedChild};
-use super::STARTUP_TIMEOUT;
 use crate::keeper_http::{GenRefHooks, KeeperAgyGatewayInfo};
 
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -120,7 +119,7 @@ impl KeeperAgyGatewayPool {
             refcounts: Default::default(),
             draining_gens: Default::default(),
             seq: AtomicU64::new(1),
-            startup_timeout: STARTUP_TIMEOUT,
+            startup_timeout: crate::process_job::START_LIMIT,
             launcher: Box::new(|dir, port, proxy, upstream| launch(dir, port, Some((proxy, upstream)))),
             internal_ports: (
                 env_port(&["AGY_GW_PROXY_PORT"], DEFAULT_PROXY_PORT),

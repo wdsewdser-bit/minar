@@ -1,7 +1,10 @@
 import type { ToolData } from "./toolCalls.ts";
 import { toolStateLabel } from "./toolText.ts";
 
-/** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
+/**
+ * Labels of the known reason codes of a prefetch. An unknown code counts as skipped; the raw code is never
+ * shown.
+ */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
   main_not_dearer: "主模型不比子代理贵，预取不省钱",
   non_positive_net: "预计省不下钱",
@@ -30,10 +33,7 @@ export const PREFETCH_REASON_LABELS: Record<string, string> = {
   evidence_ready: "预取证据已就绪",
 };
 
-/**
- * 只用服务端给的中文说明或已知码；原始 reason 文本和未知码一律显示“已跳过” /
- * Prefer the server label, then a known code; raw reasons and unknown codes fall back to “已跳过”.
- */
+/** The label of the server or of a known code. Raw reasons and unknown codes are shown as skipped. */
 export function prefetchReasonLabel(data: Record<string, unknown> | undefined): string | null {
   if (!data) return null;
   if (typeof data.reason_label === "string" && data.reason_label.trim() && /[一-鿿]/.test(data.reason_label))
@@ -109,7 +109,7 @@ export function prefetchStages(tool: ToolData): { label: string; text: string }[
   return rows;
 }
 
-/** 预取一行摘要：权威终态优先，阶段只在运行中显示 / Authoritative outcome wins; phases only while running. */
+/** Authoritative outcome wins; phases only while running. */
 export function prefetchSummary(tool: ToolData): string {
   const final = tool.final as ToolData | undefined;
   const ms =

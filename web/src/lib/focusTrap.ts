@@ -1,4 +1,4 @@
-/** 模态对话框 Tab 焦点圈定：到达首尾边界或焦点在框外时回绕到另一端 / Focus trap boundary helper for modal dialogs. */
+/** Keeps Tab inside a modal dialog: past either end, or from outside, the focus goes on at the other end. */
 export function trapFocusTarget<T>(focusables: readonly T[], active: T | null, shiftKey: boolean): T | undefined {
   if (focusables.length === 0) return undefined;
   const idx = active ? focusables.indexOf(active) : -1;

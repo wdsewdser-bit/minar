@@ -14,8 +14,8 @@ const FOCUSABLE =
   "button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
 
 /**
- * 点击触发的浮层：Esc / 点外面关闭并把焦点还给触发按钮，不依赖悬停，触屏和键盘都可用 /
- * Click-triggered popover: Esc or outside-click closes it; no hover dependency.
+ * Popover opened by a click: Escape or a click outside closes it and gives the focus back to the button. It
+ * needs no hover, so it works by touch and keyboard.
  */
 export function Popover(props: {
   label: JSX.Element;
@@ -30,7 +30,7 @@ export function Popover(props: {
   /** What opens, if not a dialog. The content then has this role itself, and the label. */
   role?: "menu" | "listbox";
   width?: number;
-  /** 打开时先聚焦的元素选择器 / Selector focused first on open. */
+  /** Selector focused first on open. */
   focusSelector?: string;
   /** Keep open on viewport changes and dismiss on outside click rather than pointerdown. */
   explicitDismissal?: boolean;

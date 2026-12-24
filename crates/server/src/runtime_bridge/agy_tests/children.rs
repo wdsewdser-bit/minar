@@ -134,13 +134,7 @@ async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
     if !automatic {
         stop.cancel();
     }
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while mock.killed_count() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the child process is stopped");
+    f.until("the child process is stopped", || mock.killed_count() != 0).await;
     let mut written = ToolExecResult::ok_readonly("wrote fixture.txt");
     written.applied_file_changes = 1;
     mcp.record_completed_for_test(&child_id, CallId::new("late-write"), "write".into(), written);

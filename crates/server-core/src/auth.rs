@@ -893,22 +893,5 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
     }
 }
 
-#[test]
-fn pairing_window_is_bounded_and_reopens_without_timers() {
-    let mut attempts = PairAttempts::default();
-    for now in 0..12 {
-        assert!(attempts.admit(now));
-    }
-    assert!(!attempts.admit(59_999));
-    assert!(attempts.admit(60_000));
-    assert!(!attempts.admit(60_000));
-    assert!(attempts.admit(60_001));
-    assert_eq!(attempts.0.len(), 12);
-}
-
-#[test]
-fn typed_pair_codes_map_confusable_letters_to_digits() {
-    assert_eq!(canonical_pair_code("IOAO-BLCO").as_deref(), Some("10A0B1C0"));
-    assert_eq!(canonical_pair_code("ioao blco").as_deref(), Some("10A0B1C0"));
-    assert_eq!(canonical_pair_code("UUUU-UUUU"), None);
-}
+#[cfg(test)]
+mod tests;

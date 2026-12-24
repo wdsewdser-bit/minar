@@ -4,11 +4,11 @@ use super::test_support::{command, Fixture};
 use super::*;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
+async fn ultra_saver_publishes_the_spec_of_run_code_with_an_optional_rationale() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("note.txt"), "SPEC_W12_CONTENT\n").unwrap();
+    std::fs::write(root.join("note.txt"), "SPEC_CONTENT\n").unwrap();
 
     // 1. Missing rationale still allows a real file read.
     std::fs::write(root.join("optional.txt"), "NO_RATIONALE_READ\n").unwrap();
@@ -33,10 +33,7 @@ async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
     f.service
         .turn_send(
             &f.admin,
-            command(
-                "w12-us-1",
-                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"run"}]}),
-            ),
+            command("us-1", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"run"}]})),
         )
         .await
         .unwrap();
@@ -65,7 +62,7 @@ async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
     let req_str = serde_json::to_string(&reqs).unwrap();
     assert!(!req_str.contains("MISSING_RATIONALE"));
     assert!(req_str.contains("NO_RATIONALE_READ"));
-    assert!(req_str.contains("SPEC_W12_CONTENT"));
+    assert!(req_str.contains("SPEC_CONTENT"));
 
     // 3. Disable enable_rationale -> run_code without rationale succeeds
     let runner = SessionToolRunner::new(

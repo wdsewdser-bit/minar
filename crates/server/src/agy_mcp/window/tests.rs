@@ -1334,7 +1334,7 @@ async fn completed_turn_auto_wake_still_observes_cooldown_at_the_force_line() {
         let (_dir, turn) = fixture();
         let turn = turn.with_route("test".into(), "model".into(), None);
         // The earlier switch must belong to another run: the wake has an independent same-run veto.
-        append_internal_event(
+        commit_event(
             &turn.dispatcher,
             &turn.session,
             SWITCH,

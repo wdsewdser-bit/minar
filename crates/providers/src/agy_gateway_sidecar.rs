@@ -16,8 +16,6 @@ pub use pool::KeeperAgyGatewayPool;
 pub use process::resolve_current_gateway_dir;
 use process::{check_port, gateway_error, launch, wait_ready, Health, ManagedChild};
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-
 type Launcher = dyn Fn(u16) -> Result<ManagedChild, String> + Send + Sync;
 
 pub struct AgyGatewaySidecar {
@@ -38,7 +36,7 @@ struct State {
 
 impl Default for AgyGatewaySidecar {
     fn default() -> Self {
-        Self::new(Box::new(|port| launch(&resolve_current_gateway_dir()?, port, None)), STARTUP_TIMEOUT)
+        Self::new(Box::new(|port| launch(&resolve_current_gateway_dir()?, port, None)), crate::process_job::START_LIMIT)
     }
 }
 

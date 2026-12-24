@@ -2516,7 +2516,7 @@ fn unrelated_history_empty_and_latest_subscriptions_do_not_read_event_bodies() {
 }
 // 真实 WS 方法识别、read scope 和分块上限 / Real WebSocket method recognition, read scope and chunk limit.
 #[tokio::test]
-async fn w17_r1_message_content_rpc_is_advertised_and_readable() {
+async fn message_content_is_advertised_and_readable() {
     let f = Fixture::new();
     let text = "x".repeat(300 * 1024);
     let blob = f.server.auth.store.put_blob(text.as_bytes(), "text/plain").unwrap();
@@ -2550,7 +2550,7 @@ async fn w17_r1_message_content_rpc_is_advertised_and_readable() {
 
 // 投影后分页：多条普通 Blob 不能挤爆一页，300 KiB 单正文仍可推进 / Page expanded blobs and advance past a 300 KiB body.
 #[test]
-fn w17_r1_expanded_blobs_page_and_oversized_body_remains_readable() {
+fn expanded_blobs_are_paged_and_an_oversized_body_stays_readable() {
     let f = Fixture::new();
     let texts = ["a".repeat(130 * 1024), "b".repeat(130 * 1024), "界".repeat(110 * 1024)];
     for (i, text) in texts.iter().enumerate() {

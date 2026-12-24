@@ -4,8 +4,8 @@ import { formatTurnUsage } from "../usage/turnUsage.ts";
 import { TURN_QUOTA_HINT } from "./turnQuota.ts";
 
 /**
- * 一轮的助手侧内容：预取/选档卡在上；有持久分块时按 seq 穿插“思考 → 文字 → 工具 → 文字”，
- * 否则（旧历史）沿用工具折叠行 / A turn's assistant side, interleaved by seq when durable parts exist.
+ * What the assistant did in a turn: prefetch and tier cards first, then thinking, text and tools in the order
+ * of seq. Older histories without stored parts fold the tools into one row.
  */
 function QuotaText(props: { lines: string[] }) {
   return (
@@ -18,8 +18,8 @@ function QuotaText(props: { lines: string[] }) {
 
 export function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[]; onShowReceipt?: () => void }) {
   const view = () => props.usage && formatTurnUsage(props.usage);
-  // 只按“有没有回调”决定显示；点击时再取回调，父组件每次传新函数也不重建按钮。
-  // Gate on presence only and read the handler at click time, so a fresh callback identity doesn't rebuild the button.
+  // Gate on presence only and read the handler at click time, so a fresh callback identity doesn't rebuild the
+  // button.
   const hasReceipt = createMemo(() => !!props.onShowReceipt);
   const link = () => (
     <Show when={hasReceipt()}>

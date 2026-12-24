@@ -161,7 +161,9 @@ async fn run_and_commit(
     let workspace_root = m.workspace_root.clone();
     let timings = m.timings.clone();
     let router = TierRouter::new(f.service.load_tier_config(sid, Tier::Low, None).unwrap()).unwrap();
+    // A clock that stands still: no deadline, whatever the machine does meanwhile.
     let mut out = SmartSlicePrefetcher::new(Arc::new(m), Arc::new(NoopPrefetchEvents))
+        .with_clock(Arc::new(harness_types::ManualClock::new(0)))
         .run(
             &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
             &router,

@@ -2070,7 +2070,7 @@ mod tests {
             complete: true,
         })
         .unwrap();
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             &sid,
             "message.finalized",
@@ -2201,26 +2201,6 @@ mod tests {
         assert!(!f.service.usage_projections.lock().unwrap().contains_key(&sid));
         assert!(!f.service.registry.subagent_projections.lock().unwrap().contains_key(&sid));
         assert!(!f.service.registry.safety_window_switch.lock().unwrap().contains(&sid));
-    }
-
-    #[test]
-    fn auth_constant_time_eq_and_connection_pruning() {
-        assert!(auth::constant_time_eq(b"secret123", b"secret123"));
-        assert!(!auth::constant_time_eq(b"secret123", b"secret124"));
-        assert!(!auth::constant_time_eq(b"short", b"longer"));
-        assert!(auth::constant_time_eq_opt(Some("abc"), "abc"));
-        assert!(!auth::constant_time_eq_opt(None, "abc"));
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
-        let auth_mgr = auth::Auth::new(store);
-        auth_mgr.bootstrap(&"a".repeat(64), auth::now_ms()).unwrap();
-        let admin = auth_mgr.local_admin().unwrap();
-        let rx = auth_mgr.watch(&admin);
-        assert_eq!(auth_mgr.connection_count(&admin), 1);
-        drop(rx);
-        auth_mgr.prune_disconnected(&admin.id);
-        assert_eq!(auth_mgr.connection_count(&admin), 0);
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

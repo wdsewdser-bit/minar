@@ -263,13 +263,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     let jobs = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.gateway.lock().unwrap().jobs().clone();
     let job = jobs.register_job(JobKind::Exec, "notice", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     let finalized = f.events(&sid, "message.finalized");
     assert!(finalized.iter().any(|e| e["text"] == "window armed"), "{finalized:?}");
     bridge.shutdown(Duration::from_secs(2)).await;
