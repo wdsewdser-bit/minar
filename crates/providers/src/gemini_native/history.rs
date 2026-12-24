@@ -1,9 +1,10 @@
 //! The conversation as Gemini contents. What another backend produced becomes plain text.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
-use harness_types::{Block, CallId, Message, Provenance, ProviderError, Role};
+use harness_types::{BlobRef, Block, CallId, Message, NativeItem, Provenance, ProviderError, Role, ToolImage};
 use serde_json::{json, Map, Value};
 
 use super::{GEMINI_CONTENT_PART_KIND, GEMINI_NATIVE_BACKEND};
@@ -185,343 +186,245 @@ fn format_function_response_object(text: &str, is_error: bool) -> Value {
     json!({ "output": text })
 }
 
+/// How many characters of one item another backend produced are kept.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ForeignItemLimits {
+    tool_result: usize,
+    /// The arguments of a call, and one block of reasoning.
+    detail: usize,
+}
+
+impl ForeignItemLimits {
+    /// 2,000 and 600 characters for a window of 100,000 tokens or less, and in proportion for a larger one.
+    pub(super) fn for_window(window: Option<u64>) -> Self {
+        let window = window.and_then(|tokens| usize::try_from(tokens).ok()).unwrap_or(0).max(100_000);
+        Self { tool_result: window / 50, detail: window / 1_000 * 6 }
+    }
+}
+
+/// A native call that waits for its results.
 #[derive(Clone, Debug)]
 struct PendingNativeGeminiCall {
     tool_name: String,
-    /// Some(wire_id) if the original Gemini functionCall Part carried `id`; None if it had no `id`.
+    /// The `id` of the `functionCall` part. A call without one gets its result without one.
     wire_id: Option<String>,
     remaining_responses: usize,
 }
 
-fn build_native_tool_result_parts(
-    tool_name: &str,
-    wire_id: Option<&str>,
-    content: &str,
-    is_error: bool,
-    images: &[harness_types::ToolImage],
-    image_resolver: Option<&dyn ImageResolver>,
-) -> Result<Vec<Value>, ProviderError> {
-    let text_with_fallback = if images.is_empty() || image_resolver.is_some() {
-        content.to_owned()
-    } else {
-        crate::tool_images::fallback(content, images)
-    };
-    let mut fr = Map::new();
-    if let Some(id) = wire_id {
-        fr.insert("id".to_owned(), json!(id));
-    }
-    fr.insert("name".to_owned(), json!(tool_name));
-    fr.insert("response".to_owned(), format_function_response_object(&text_with_fallback, is_error));
-    if let Some(resolver) = image_resolver {
-        // Embed multimodal tool outputs inside `functionResponse.parts` instead of as
-        // sibling `inlineData` parts in the `user` turn; Gemini 4 rejects sibling
-        // non-`functionResponse` parts following `functionResponse` with HTTP 400.
-        let mut nested_parts = Vec::with_capacity(images.len());
-        for image in images {
-            let b64 = resolve_image_base64(Some(resolver), &image.blob)?;
-            nested_parts.push(json!({
-                "inlineData": {
-                    "mimeType": image.blob.media_type,
-                    "data": b64,
-                }
-            }));
-        }
-        if !nested_parts.is_empty() {
-            fr.insert("parts".to_owned(), Value::Array(nested_parts));
-        }
-    }
-    Ok(vec![json!({ "functionResponse": Value::Object(fr) })])
+/// The contents of one request. Every tool result finds the call it answers.
+struct HistoryBuilder<'a> {
+    image_resolver: Option<&'a dyn ImageResolver>,
+    limits: ForeignItemLimits,
+    contents: Vec<Value>,
+    pending_calls: HashMap<String, PendingNativeGeminiCall>,
+    /// The calls that became text, so their results become text as well.
+    foreign_calls: HashMap<String, String>,
+    stats: HistoryConversionStats,
 }
 
-fn build_plain_text_tool_result_parts(
-    label: &str,
-    content: &str,
-    is_error: bool,
-    images: &[harness_types::ToolImage],
-    image_resolver: Option<&dyn ImageResolver>,
-) -> Result<Vec<Value>, ProviderError> {
-    let text_with_fallback = if images.is_empty() || image_resolver.is_some() {
-        content.to_owned()
-    } else {
-        crate::tool_images::fallback(content, images)
-    };
-    let status = if is_error { "error" } else { "ok" };
-    let preview = truncate_preview(&text_with_fallback, 2000);
-    let mut out = vec![json!({
-        "text": format!("[earlier tool result {label} ({status}): {preview}]")
-    })];
-    if let Some(resolver) = image_resolver {
-        for image in images {
-            let b64 = resolve_image_base64(Some(resolver), &image.blob)?;
-            out.push(json!({
-                "inlineData": {
-                    "mimeType": image.blob.media_type,
-                    "data": b64,
-                }
-            }));
-        }
+impl HistoryBuilder<'_> {
+    fn inline_image(&self, blob: &BlobRef) -> Result<Value, ProviderError> {
+        let data = resolve_image_base64(self.image_resolver, blob)?;
+        Ok(json!({ "inlineData": { "mimeType": blob.media_type, "data": data } }))
     }
-    Ok(out)
+
+    fn push_user(&mut self, msg: &Message) -> Result<(), ProviderError> {
+        let mut parts: Vec<Value> = Vec::new();
+        for block in &msg.blocks {
+            match block {
+                Block::Text { text } => parts.push(json!({ "text": text })),
+                Block::Image { blob, .. } => parts.push(self.inline_image(blob)?),
+                Block::PrefetchedContext { slices } => parts.extend(slices.iter().map(|slice| {
+                    json!({
+                        "text": format!(
+                            "[prefetch {}:{}..{} @ {}]\n{}",
+                            slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines
+                        ),
+                    })
+                })),
+                Block::SystemSquash { summary, .. } => parts.push(json!({ "text": summary })),
+                Block::HarnessNote { source, text } => {
+                    parts.push(json!({ "text": harness_types::format_harness_note(source, text) }));
+                }
+                Block::ToolResult { call_id, content, is_error, images, .. } => {
+                    parts.extend(self.tool_result(call_id, content, *is_error, images, msg.seq)?);
+                }
+                Block::Reasoning { .. } | Block::ToolUse { .. } => {}
+            }
+        }
+        push_or_merge_content(&mut self.contents, "user", parts);
+        Ok(())
+    }
+
+    fn push_tool_results(&mut self, msg: &Message) -> Result<(), ProviderError> {
+        let mut parts: Vec<Value> = Vec::new();
+        for block in &msg.blocks {
+            if let Block::ToolResult { call_id, content, is_error, images, .. } = block {
+                parts.extend(self.tool_result(call_id, content, *is_error, images, msg.seq)?);
+            }
+        }
+        push_or_merge_content(&mut self.contents, "user", parts);
+        Ok(())
+    }
+
+    fn tool_result(
+        &mut self,
+        call_id: &CallId,
+        content: &str,
+        is_error: bool,
+        images: &[ToolImage],
+        seq: u64,
+    ) -> Result<Vec<Value>, ProviderError> {
+        // Without a resolver no picture can be sent: the text says where it is saved.
+        let (text, pictures) = if self.image_resolver.is_some() {
+            let pictures = images.iter().map(|image| self.inline_image(&image.blob)).collect::<Result<Vec<_>, _>>()?;
+            (Cow::Borrowed(content), pictures)
+        } else if images.is_empty() {
+            (Cow::Borrowed(content), Vec::new())
+        } else {
+            (Cow::Owned(crate::tool_images::fallback(content, images)), Vec::new())
+        };
+        if let Some(call) = self.pending_calls.get_mut(call_id.as_str()).filter(|call| call.remaining_responses > 0) {
+            call.remaining_responses -= 1;
+            return Ok(vec![function_response(call, &text, is_error, pictures)]);
+        }
+        let label = match self.foreign_calls.get(call_id.as_str()) {
+            Some(name) => name,
+            // A function response without its call is refused with HTTP 400, so this one becomes text too.
+            None => {
+                self.stats.unmatched_tool_results += 1;
+                self.stats.boundary_seq = self.stats.boundary_seq.max(seq);
+                call_id.as_str()
+            }
+        };
+        let status = if is_error { "error" } else { "ok" };
+        let preview = truncate_preview(&text, self.limits.tool_result);
+        let mut parts = vec![json!({ "text": format!("[earlier tool result {label} ({status}): {preview}]") })];
+        parts.extend(pictures);
+        Ok(parts)
+    }
+
+    /// An answer of another backend. Its reasoning must never be sent as `thought`, nor its signature.
+    fn push_foreign_assistant(&mut self, msg: &Message) {
+        let mut parts: Vec<Value> = Vec::new();
+        for block in &msg.blocks {
+            match block {
+                Block::Reasoning { text, .. } if !text.trim().is_empty() => {
+                    let preview = truncate_preview(text, self.limits.detail);
+                    parts.push(json!({ "text": format!("[earlier reasoning: {preview}]") }));
+                }
+                Block::Text { text } if !text.is_empty() => parts.push(json!({ "text": text })),
+                Block::ToolUse { call_id, name, input, .. } => {
+                    self.stats.converted_legacy_tool_calls += 1;
+                    self.foreign_calls.insert(call_id.as_str().to_owned(), name.clone());
+                    let args = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
+                    let preview = truncate_preview(&args, self.limits.detail);
+                    parts.push(json!({ "text": format!("[earlier tool call {name}({preview})]") }));
+                }
+                _ => {}
+            }
+        }
+        if msg.source != Provenance::CoreSynthetic && !msg.blocks.is_empty() {
+            self.stats.converted_legacy_messages += 1;
+            self.stats.boundary_seq = self.stats.boundary_seq.max(msg.seq);
+        }
+        push_or_merge_content(&mut self.contents, "model", parts);
+    }
+
+    /// An answer of Gemini goes back exactly as it came, with thoughts, calls and signatures.
+    fn push_native_assistant(&mut self, msg: &Message) {
+        let native_parts: Vec<Value> =
+            msg.native_items.iter().filter(|item| is_gemini_part(item)).map(|item| item.payload.clone()).collect();
+        let mut call_ids = msg.blocks.iter().filter_map(|block| match block {
+            Block::ToolUse { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        });
+        for call in native_parts.iter().filter_map(|part| part.get("functionCall").and_then(Value::as_object)) {
+            // The calls of the answer and the tool blocks of the message have the same order.
+            let own_id = call_ids.next();
+            let wire_id = call.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+            let Some(id) = wire_id.or(own_id) else { continue };
+            self.pending_calls.entry(id.to_owned()).and_modify(|call| call.remaining_responses += 1).or_insert_with(
+                || PendingNativeGeminiCall {
+                    tool_name: call.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    wire_id: wire_id.map(str::to_owned),
+                    remaining_responses: 1,
+                },
+            );
+        }
+        push_or_merge_content(&mut self.contents, "model", coalesce_gemini_parts(native_parts));
+    }
+}
+
+fn function_response(call: &PendingNativeGeminiCall, text: &str, is_error: bool, pictures: Vec<Value>) -> Value {
+    let mut response = Map::new();
+    if let Some(id) = &call.wire_id {
+        response.insert("id".to_owned(), json!(id));
+    }
+    response.insert("name".to_owned(), json!(call.tool_name));
+    response.insert("response".to_owned(), format_function_response_object(text, is_error));
+    // Pictures belong inside the response: Gemini 4 refuses other parts behind one with HTTP 400.
+    if !pictures.is_empty() {
+        response.insert("parts".to_owned(), Value::Array(pictures));
+    }
+    json!({ "functionResponse": Value::Object(response) })
+}
+
+fn is_gemini_part(item: &NativeItem) -> bool {
+    item.backend == GEMINI_NATIVE_BACKEND && item.kind == GEMINI_CONTENT_PART_KIND
 }
 
 fn has_gemini_native_content_parts(msg: &Message) -> bool {
-    msg.native_items.iter().any(|item| item.backend == GEMINI_NATIVE_BACKEND && item.kind == GEMINI_CONTENT_PART_KIND)
+    msg.native_items.iter().any(is_gemini_part)
 }
 
-fn encode_legacy_assistant_as_text_parts(
-    msg: &Message,
-    legacy_tool_names: &mut HashMap<String, String>,
-    stats: &mut HistoryConversionStats,
-) -> Vec<Value> {
-    let mut parts: Vec<Value> = Vec::new();
-    let mut converted_non_text = false;
-    for block in &msg.blocks {
-        match block {
-            Block::Reasoning { text, .. } => {
-                // 严禁把非 Gemini 或切通道前的思考伪装成 thought:true 或塞入异源 signature。
-                converted_non_text = true;
-                if !text.trim().is_empty() {
-                    parts.push(json!({
-                        "text": format!("[earlier reasoning: {}]", truncate_preview(text, 600))
-                    }));
-                }
-            }
-            Block::Text { text } if !text.is_empty() => {
-                parts.push(json!({ "text": text }));
-            }
-            Block::ToolUse { call_id, name, input, .. } => {
-                converted_non_text = true;
-                stats.converted_legacy_tool_calls += 1;
-                legacy_tool_names.insert(call_id.as_str().to_owned(), name.clone());
-                let args_compact = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
-                let args_preview = truncate_preview(&args_compact, 600);
-                parts.push(json!({
-                    "text": format!("[earlier tool call {name}({args_preview})]")
-                }));
-            }
-            _ => {}
-        }
-    }
-    if msg.source != Provenance::CoreSynthetic && (converted_non_text || !msg.blocks.is_empty()) {
-        stats.converted_legacy_messages += 1;
-        stats.boundary_seq = stats.boundary_seq.max(msg.seq);
-    }
-    parts
+/// The last finished answer of another backend. Everything up to it is sent as text, and everything
+/// behind it unchanged.
+fn last_foreign_answer(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(|msg| {
+        msg.role == Role::Assistant
+            && msg.complete
+            && msg.source != Provenance::CoreSynthetic
+            && !has_gemini_native_content_parts(msg)
+    })
 }
 
+/// Returns the parts of the system instruction, the contents, and what became text on the way.
 pub(super) fn convert_gemini_messages(
     system_layers: &[String],
     messages: &[Message],
     image_resolver: Option<&dyn ImageResolver>,
+    limits: ForeignItemLimits,
 ) -> Result<(Vec<Value>, Vec<Value>, HistoryConversionStats), ProviderError> {
     let mut system_parts: Vec<Value> =
-        system_layers.iter().filter(|s| !s.is_empty()).map(|s| json!({ "text": s })).collect();
-
-    let mut contents: Vec<Value> = Vec::new();
-    let mut stats = HistoryConversionStats::default();
-
-    // 定位最近一次从非 Gemini 原生路径切入网关的边界：最后一个不含原生 parts、且非合成的 Assistant 消息。
-    // 该边界及之前的历史全部走纯文本降级，边界之后的当前网关区间必须 100% 原样重放。
-    let last_non_gateway_assistant_idx: Option<usize> = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, m)| {
-            m.role == Role::Assistant
-                && m.complete
-                && m.source != Provenance::CoreSynthetic
-                && !has_gemini_native_content_parts(m)
-        })
-        .map(|(idx, _)| idx);
-
-    let mut pending_gemini_calls: HashMap<String, PendingNativeGeminiCall> = HashMap::new();
-    let mut legacy_tool_names: HashMap<String, String> = HashMap::new();
-
-    for (idx, msg) in messages.iter().enumerate() {
-        let before_switch_boundary = last_non_gateway_assistant_idx.is_some_and(|boundary| idx <= boundary);
-
+        system_layers.iter().filter(|layer| !layer.is_empty()).map(|layer| json!({ "text": layer })).collect();
+    let mut builder = HistoryBuilder {
+        image_resolver,
+        limits,
+        contents: Vec::new(),
+        pending_calls: HashMap::new(),
+        foreign_calls: HashMap::new(),
+        stats: HistoryConversionStats::default(),
+    };
+    let foreign_until = last_foreign_answer(messages);
+    for (index, msg) in messages.iter().enumerate() {
         match msg.role {
-            Role::System => {
-                for block in &msg.blocks {
-                    match block {
-                        Block::Text { text } if !text.is_empty() => {
-                            system_parts.push(json!({ "text": text }));
-                        }
-                        Block::SystemSquash { summary, .. } if !summary.is_empty() => {
-                            system_parts.push(json!({ "text": summary }));
-                        }
-                        _ => {}
-                    }
+            Role::System => system_parts.extend(msg.blocks.iter().filter_map(|block| match block {
+                Block::Text { text } | Block::SystemSquash { summary: text, .. } if !text.is_empty() => {
+                    Some(json!({ "text": text }))
                 }
-            }
-            Role::User => {
-                let mut parts: Vec<Value> = Vec::new();
-                for block in &msg.blocks {
-                    match block {
-                        Block::Text { text } => {
-                            parts.push(json!({ "text": text }));
-                        }
-                        Block::Image { blob, .. } => {
-                            let b64 = resolve_image_base64(image_resolver, blob)?;
-                            parts.push(json!({
-                                "inlineData": {
-                                    "mimeType": blob.media_type,
-                                    "data": b64,
-                                }
-                            }));
-                        }
-                        Block::PrefetchedContext { slices } => {
-                            for slice in slices {
-                                parts.push(json!({
-                                    "text": format!(
-                                        "[prefetch {}:{}..{} @ {}]\n{}",
-                                        slice.path,
-                                        slice.start_line,
-                                        slice.end_line,
-                                        slice.rev_short,
-                                        slice.verbatim_lines
-                                    ),
-                                }));
-                            }
-                        }
-                        Block::SystemSquash { summary, .. } => {
-                            parts.push(json!({ "text": summary }));
-                        }
-                        Block::HarnessNote { source, text } => {
-                            parts.push(json!({
-                                "text": harness_types::format_harness_note(source, text),
-                            }));
-                        }
-                        Block::ToolResult { call_id, content, is_error, images, .. } => {
-                            parts.extend(encode_tool_result_block(
-                                call_id,
-                                content,
-                                *is_error,
-                                images,
-                                image_resolver,
-                                &mut pending_gemini_calls,
-                                &legacy_tool_names,
-                                &mut stats,
-                                msg.seq,
-                            )?);
-                        }
-                        Block::Reasoning { .. } | Block::ToolUse { .. } => {}
-                    }
-                }
-                push_or_merge_content(&mut contents, "user", parts);
-            }
-            Role::Tool => {
-                let mut parts: Vec<Value> = Vec::new();
-                for block in &msg.blocks {
-                    if let Block::ToolResult { call_id, content, is_error, images, .. } = block {
-                        parts.extend(encode_tool_result_block(
-                            call_id,
-                            content,
-                            *is_error,
-                            images,
-                            image_resolver,
-                            &mut pending_gemini_calls,
-                            &legacy_tool_names,
-                            &mut stats,
-                            msg.seq,
-                        )?);
-                    }
-                }
-                push_or_merge_content(&mut contents, "user", parts);
-            }
+                _ => None,
+            })),
+            Role::User => builder.push_user(msg)?,
+            Role::Tool => builder.push_tool_results(msg)?,
             Role::Assistant => {
-                if before_switch_boundary || !has_gemini_native_content_parts(msg) {
-                    let text_parts = encode_legacy_assistant_as_text_parts(msg, &mut legacy_tool_names, &mut stats);
-                    push_or_merge_content(&mut contents, "model", text_parts);
-                    continue;
+                if foreign_until.is_some_and(|last| index <= last) || !has_gemini_native_content_parts(msg) {
+                    builder.push_foreign_assistant(msg);
+                } else {
+                    builder.push_native_assistant(msg);
                 }
-
-                // 网关区间内：100% 原样重放捕获的 Gemini 原生 candidate parts（含 thought、functionCall、thoughtSignature 等）。
-                let block_tool_ids: Vec<(String, String)> = msg
-                    .blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::ToolUse { call_id, name, .. } => Some((call_id.as_str().to_owned(), name.clone())),
-                        _ => None,
-                    })
-                    .collect();
-
-                let native_parts: Vec<Value> = msg
-                    .native_items
-                    .iter()
-                    .filter(|item| item.backend == GEMINI_NATIVE_BACKEND && item.kind == GEMINI_CONTENT_PART_KIND)
-                    .map(|item| item.payload.clone())
-                    .collect();
-
-                let mut fc_idx = 0usize;
-                for part in &native_parts {
-                    if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
-                        let name = fc.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-                        if let Some(id) = fc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                            pending_gemini_calls
-                                .entry(id.to_owned())
-                                .and_modify(|e| e.remaining_responses += 1)
-                                .or_insert(PendingNativeGeminiCall {
-                                    tool_name: name,
-                                    wire_id: Some(id.to_owned()),
-                                    remaining_responses: 1,
-                                });
-                        } else if let Some((synthetic_id, _)) = block_tool_ids.get(fc_idx) {
-                            // 原 Part 无 id：线上 functionCall 保持无 id，配对的 functionResponse 也保持无 id。
-                            pending_gemini_calls
-                                .entry(synthetic_id.clone())
-                                .and_modify(|e| e.remaining_responses += 1)
-                                .or_insert(PendingNativeGeminiCall {
-                                    tool_name: name,
-                                    wire_id: None,
-                                    remaining_responses: 1,
-                                });
-                        }
-                        fc_idx += 1;
-                    }
-                }
-                let native_parts = coalesce_gemini_parts(native_parts);
-                push_or_merge_content(&mut contents, "model", native_parts);
             }
         }
     }
-
-    Ok((system_parts, contents, stats))
-}
-
-fn encode_tool_result_block(
-    call_id: &CallId,
-    content: &str,
-    is_error: bool,
-    images: &[harness_types::ToolImage],
-    image_resolver: Option<&dyn ImageResolver>,
-    pending_gemini_calls: &mut HashMap<String, PendingNativeGeminiCall>,
-    legacy_tool_names: &HashMap<String, String>,
-    stats: &mut HistoryConversionStats,
-    msg_seq: u64,
-) -> Result<Vec<Value>, ProviderError> {
-    if let Some(entry) = pending_gemini_calls.get_mut(call_id.as_str()) {
-        if entry.remaining_responses > 0 {
-            entry.remaining_responses -= 1;
-            let tool_name = entry.tool_name.clone();
-            let wire_id = entry.wire_id.clone();
-            return build_native_tool_result_parts(
-                &tool_name,
-                wire_id.as_deref(),
-                content,
-                is_error,
-                images,
-                image_resolver,
-            );
-        }
-    }
-
-    // 若属于切通道前的旧工具调用结果，成对转为普通文本；若是找不到对应 functionCall 的孤儿结果，也降级为文本避免上游 400。
-    if let Some(legacy_name) = legacy_tool_names.get(call_id.as_str()) {
-        build_plain_text_tool_result_parts(legacy_name, content, is_error, images, image_resolver)
-    } else {
-        stats.unmatched_tool_results += 1;
-        stats.boundary_seq = stats.boundary_seq.max(msg_seq);
-        build_plain_text_tool_result_parts(call_id.as_str(), content, is_error, images, image_resolver)
-    }
+    Ok((system_parts, builder.contents, builder.stats))
 }
