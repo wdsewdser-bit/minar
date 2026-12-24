@@ -1,7 +1,9 @@
 //! Shared constructor for child processes, including those started by a windowless parent.
 
 pub mod browser;
+mod home;
 pub mod keeper;
+pub use home::{harness_home, harness_home_in, user_home, user_home_in};
 use std::{borrow::Cow, ffi::OsStr, path::Path, process::Command};
 
 #[cfg(windows)]
