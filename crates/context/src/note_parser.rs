@@ -61,6 +61,11 @@ fn extract_notes_internal(
         return NoteExtractionResult { notes: Vec::new(), diagnostics: Vec::new(), cleaned_text: text };
     }
 
+    // Most replies hold no note; skip the Markdown parse for them.
+    if !text.contains("<note") {
+        return NoteExtractionResult { notes: Vec::new(), diagnostics: Vec::new(), cleaned_text: text };
+    }
+
     let mut mask_text = text.clone();
     let mut masks = compute_code_masks(&mask_text);
     let mut notes = Vec::new();
