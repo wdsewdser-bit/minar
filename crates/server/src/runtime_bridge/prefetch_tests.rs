@@ -67,7 +67,7 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     for (state, output) in [("running", "".to_string()), ("completed", json!({"results":[{"name":"bash","output":{"stdout":"","stderr":traceback,"status":"failed","exit_code":1}}]}).to_string())] {
         append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
     }
-    let (files, _, turns, outputs, _, _) =
+    let prefetch_context::PrefetchInputs { hot_files: files, recent_turns: turns, tool_outputs: outputs, .. } =
         collect_prefetch_context(&f.service.store, &sid, &root, &[], false, recent_turns);
     assert!(!files.is_empty());
     assert!(turns.join(" ").contains("先运行 python"));
@@ -636,7 +636,7 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     run_git(&["commit", "-m", "init"]);
 
     let sid = f.create();
-    let collect = |explicit| collect_prefetch_context(&f.service.store, &sid, dir, &[], explicit, vec![]).0;
+    let collect = |explicit| collect_prefetch_context(&f.service.store, &sid, dir, &[], explicit, vec![]).hot_files;
     assert!(collect(false).is_empty(), "git ls-files alone is not a session workset");
     assert!(!collect(true).is_empty(), "explicit locations still need the git index");
 
@@ -689,12 +689,11 @@ async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {
         None,
         auth::now_ms(),
     );
-    let (files, _, _, outputs, _, _) =
-        collect_prefetch_context(&f.service.store, &sid, repo.path(), &[], false, vec![]);
-    let paths: Vec<_> = files.into_iter().map(|file| file.path).collect();
+    let inputs = collect_prefetch_context(&f.service.store, &sid, repo.path(), &[], false, vec![]);
+    let paths: Vec<_> = inputs.hot_files.into_iter().map(|file| file.path).collect();
     assert_eq!(paths.first().map(String::as_str), Some("web/jobs/worker.py"));
     assert_eq!(paths.len(), 64, "the candidates stay limited");
-    assert_eq!(prefetch_stack_seeds(&outputs, &paths).len(), 1);
+    assert_eq!(prefetch_stack_seeds(&inputs.tool_outputs, &paths).len(), 1);
 }
 
 /// Reading the candidates can take long, and every session shares the async workers.

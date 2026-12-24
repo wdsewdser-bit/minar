@@ -44,27 +44,6 @@ pub(super) fn prefetch_skip_reason(prompt: &PrefetchPrompt) -> Option<&'static s
 
 /// The places that the newest tracebacks name, among the candidates. Decodes nested run_code JSON output first.
 pub(super) fn prefetch_stack_seeds(outputs: &[String], candidates: &[String]) -> Vec<SliceCoordinate> {
-    fn texts(value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::String(s) => {
-                out.push(s.clone());
-                if let Ok(v) = serde_json::from_str::<Value>(s) {
-                    texts(&v, out);
-                }
-            }
-            Value::Array(a) => {
-                for v in a {
-                    texts(v, out);
-                }
-            }
-            Value::Object(o) => {
-                for v in o.values() {
-                    texts(v, out);
-                }
-            }
-            _ => {}
-        }
-    }
     const MAX_SEEDS: usize = 8;
     let mut coords = Vec::new();
     let mut seen = BTreeSet::new();
@@ -72,9 +51,8 @@ pub(super) fn prefetch_stack_seeds(outputs: &[String], candidates: &[String]) ->
     for output in outputs.iter().rev() {
         let mut decoded = vec![output.clone()];
         // Event excerpts carry a header before the JSON result.
-        let json = output.find('{').and_then(|i| serde_json::from_str::<Value>(&output[i..]).ok());
-        if let Some(v) = json {
-            texts(&v, &mut decoded);
+        if let Some(json) = output.find('{').and_then(|i| serde_json::from_str::<Value>(&output[i..]).ok()) {
+            decoded.extend(prefetch_context::json_texts(&json, usize::MAX));
         }
         for text in decoded {
             for line in text.lines().rev() {
