@@ -6,9 +6,10 @@ use std::io::BufWriter;
 
 use harness_types::backend::{RequestCapabilities, SquashStrategy};
 use harness_types::events::{BlobRef, Block, Message, PrefetchedSlice, Provenance, Role};
-use harness_types::features::{tool_surface_for_features, ContextLimits, HarnessFeatures};
+use harness_types::features::{ContextLimits, HarnessFeatures};
 use harness_types::ids::MessageId;
 use harness_types::tiers::Tier;
+use harness_types::tool_schema::tool_surface_for_features;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -488,7 +489,7 @@ mod ultra_perspective_tests {
 
     #[test]
     fn subagent_schema_advertises_every_review_perspective() {
-        let schema = harness_types::features::subagent_tool_schema();
+        let schema = harness_types::tool_schema::subagent_tool_schema();
         let listed: Vec<&str> = schema["parameters"]["properties"]["perspective"]["enum"]
             .as_array()
             .expect("perspective enum")

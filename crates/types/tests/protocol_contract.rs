@@ -319,7 +319,7 @@ fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
 #[test]
 fn tool_surface_schemas_match_golden_fixtures() {
     let expected_compact: Value = serde_json::from_str(
-        &FIXTURE_TOOL_SURFACE_COMPACT2.replace("<<HOST_COMMANDS>>", harness_types::features::RUN_CODE_HOST_NOTE),
+        &FIXTURE_TOOL_SURFACE_COMPACT2.replace("<<HOST_COMMANDS>>", harness_types::tool_schema::RUN_CODE_HOST_NOTE),
     )
     .unwrap();
     let expected_classic: Value = serde_json::from_str(FIXTURE_TOOL_SURFACE_CLASSIC).unwrap();

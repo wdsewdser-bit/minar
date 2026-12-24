@@ -15,6 +15,7 @@ pub mod ids;
 pub mod rpc;
 pub mod text;
 pub mod tiers;
+pub mod tool_schema;
 
 pub use backend::{
     decode_tool_arguments, invalid_tool_arguments, is_agy_kind, is_claude_kind, BackendAck, BackendCommand,
@@ -29,8 +30,8 @@ pub use events::{
     PERSISTENT_EVENT_TYPES,
 };
 pub use features::{
-    tool_surface, ContextLimits, ContextLimitsError, ContextThresholds, FeaturePreset, HarnessFeatures,
-    HarnessFeaturesPatch, ToolSurfaceMode, HANDOFF_RESERVE_TOKENS,
+    ContextLimits, ContextLimitsError, ContextThresholds, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
+    ToolSurfaceMode, HANDOFF_RESERVE_TOKENS,
 };
 pub use ids::{
     CallId, ChangeId, ChapterId, CheckpointId, ClientInstanceId, CommandId, DaemonId, DeviceId, EpochId, EventId,
@@ -41,3 +42,4 @@ pub use rpc::{ClientInfo, CompactMode, DeviceScope, InitializeParams, ProtocolVe
 pub use tiers::{
     ModelPoolItem, ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };
+pub use tool_schema::tool_surface;

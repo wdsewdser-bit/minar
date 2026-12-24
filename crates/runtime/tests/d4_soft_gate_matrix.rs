@@ -15,8 +15,9 @@ use harness_runtime::{
     TurnRequest,
 };
 use harness_types::{
-    features::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, PreparedRequest,
-    ProviderError, ProviderId, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
+    tool_schema::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
+    PreparedRequest, ProviderError, ProviderId, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
+    TierBindingTarget,
 };
 use serde_json::Value;
 use std::sync::Mutex;

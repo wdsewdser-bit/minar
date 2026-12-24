@@ -23,8 +23,8 @@ use harness_store::{Store, StoreError};
 use harness_tools::ToolsError;
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::events::{PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus};
-use harness_types::features::tool_surface_for_features;
 use harness_types::rpc::{CompactMode, RevertMode};
+use harness_types::tool_schema::tool_surface_for_features;
 use harness_types::{
     clock, BlobRef, Block, CallId, CheckpointId, DeviceId, EphemeralNotification, EpochId, HarnessFeatures, InputId,
     Message, MessageId, ModelEvent, ModelSelector, OperationId, OverrideDuration, PersistentEvent, PreparedRequest,
