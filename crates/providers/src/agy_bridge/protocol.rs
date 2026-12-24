@@ -33,7 +33,7 @@ fn collect_thinking(
     out
 }
 
-/// 将 `call_mcp_tool`（或直接内置名）还原为 harness 工具名与参数。
+/// The harness tool name and arguments behind `call_mcp_tool` or a direct built-in name.
 pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) {
     if raw_name == "call_mcp_tool" {
         let server = params.get("ServerName").and_then(Value::as_str).unwrap_or("");
@@ -50,7 +50,7 @@ pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) 
     }
 }
 
-/// AGY 在 `-p` 模式下没登录时的提示，之后它会等人登录 / What a signed-out AGY prints in `-p` mode before it waits for a sign-in.
+/// What a signed-out AGY prints in `-p` mode before it waits for a sign-in.
 pub(super) fn is_signed_out(stderr: &str) -> bool {
     stderr.contains("Authentication required. Please visit the URL")
 }
@@ -60,7 +60,7 @@ pub(super) fn tail_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[text.ceil_char_boundary(text.len().saturating_sub(max_bytes))..]
 }
 
-/// 无状态/流式 `agy` `stream-json` 解析器 / Stateful parser for `agy` stream-json output lines.
+/// Stateful parser for `agy` stream-json output lines.
 pub struct AgyStreamParser {
     model_id: String,
     agy_version: String,
@@ -71,7 +71,7 @@ pub struct AgyStreamParser {
     pub emitted_finished: bool,
     emitted_conv_checkpoint: bool,
     emitted_text_any: bool,
-    /// 本回合是否已有工具步骤进入 ACTIVE/DONE/ERROR（即已产生副作用）。
+    /// Whether a tool step of this turn reached ACTIVE, DONE or ERROR, so that side effects may have happened.
     /// Whether any tool step reached ACTIVE/DONE/ERROR in this turn (side effects exist).
     pub had_tool_step: bool,
     pub active_tool: Option<String>,
@@ -361,7 +361,7 @@ impl AgyStreamParser {
         out.push(Err(ProviderError::Protocol { message: format!("agy turn failed (status={status}): {err_msg}") }));
     }
 
-    /// 喂入一行 JSONL，返回映射出的 `BackendEvent` 列表。
+    /// Takes one JSONL line and returns the events it stands for.
     pub fn feed_line(&mut self, line: &str) -> Vec<Result<BackendEvent, ProviderError>> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -477,7 +477,7 @@ impl AgyStreamParser {
         out
     }
 
-    /// 进程退出时收尾判定（Interrupted / SCHEMA_DRIFT / 异常退出）。
+    /// What the exit of the process means: interrupted, SCHEMA_DRIFT or a failure.
     pub fn finish_on_exit(
         &mut self,
         exit_code: Option<i32>,

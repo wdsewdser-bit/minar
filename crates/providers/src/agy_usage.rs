@@ -1,4 +1,4 @@
-//! 单实例额度探针与缓存 / Single-flight quota probe and cache.
+//! Single-flight quota probe and cache.
 use crate::{
     agy_bridge::{parse_agy_usage_json, AgyCommandRunner, AgyQuotaSnapshot},
     BoxFuture,
@@ -13,7 +13,7 @@ use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 type ProbeResult = Result<AgyQuotaSnapshot, ProviderError>;
-/// 主动查询可接受的样本年龄，也是失败后的重试间隔 / How old a sample may be for an explicit query; also the wait after a failed probe.
+/// How old a sample may be for an explicit query; also the wait after a failed probe.
 const RECENT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -26,7 +26,7 @@ struct State {
     stopped: bool,
 }
 
-/// 缓存状态由 RPC 立即读取，失败也有冷却时间 / RPC reads immediately; failures also have a cooldown.
+/// RPC reads immediately; failures also have a cooldown.
 pub struct UsageSnapshot {
     pub snapshot: Option<AgyQuotaSnapshot>,
     pub stale: bool,
@@ -42,7 +42,7 @@ pub(crate) struct UsageProbe {
     ttl: Duration,
     bin: PathBuf,
     runner: Arc<dyn AgyCommandRunner>,
-    /// 单个账号的登录目录；`None` 为本机默认登录 / Login directory of one account; `None` is the default login of the machine.
+    /// Login directory of one account; `None` is the default login of the machine.
     account_dir: Option<PathBuf>,
 }
 impl UsageProbe {
@@ -57,7 +57,7 @@ impl UsageProbe {
             account_dir: None,
         })
     }
-    /// 同一探针换成某个账号的登录，本探针关停时一并停止 / The same probe for the login of one account; shutting this one down stops it too.
+    /// The same probe for the login of one account; shutting this one down stops it too.
     pub(crate) fn for_account(&self, account_dir: &Path) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
@@ -79,7 +79,7 @@ impl UsageProbe {
         if state.stopped || self.cancel.is_cancelled() {
             return watch::channel(Some(Err(ProviderError::Cancelled))).1;
         }
-        // 没登录不会自己变，等缓存到期再查 / Being signed out does not change by itself: wait for the cache to expire.
+        // Being signed out does not change by itself: wait for the cache to expire.
         let failed = matches!(&state.result, Some(Err(e)) if !matches!(e, ProviderError::AuthRequired { .. }));
         let max_age = if failed { max_age.min(RECENT) } else { max_age };
         if state.attempted.is_some_and(|t| t.elapsed() < max_age) {
@@ -88,7 +88,7 @@ impl UsageProbe {
         let (tx, rx) = watch::channel(None);
         state.active = Some(rx.clone());
         let this = Arc::clone(self);
-        // 子进程的截止时间和取消由阻塞工作者执行，不靠丢弃 future / Worker enforces cancellation and deadline, not a dropped future.
+        // Worker enforces cancellation and deadline, not a dropped future.
         tokio::task::spawn_blocking(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 this.runner
@@ -130,7 +130,7 @@ impl UsageProbe {
     pub(crate) fn snapshot(self: &Arc<Self>) -> UsageSnapshot {
         self.snapshot_within(self.ttl)
     }
-    /// 不看缓存年龄，立即重新探测；已有探针在跑则沿用 / Probe again whatever the age of the cache, or join the probe already running.
+    /// Probe again whatever the age of the cache, or join the probe already running.
     pub(crate) fn refresh(self: &Arc<Self>) -> UsageSnapshot {
         self.snapshot_within(Duration::ZERO)
     }

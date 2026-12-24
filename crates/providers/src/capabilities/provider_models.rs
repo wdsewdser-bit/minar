@@ -119,7 +119,8 @@ impl Draft {
 }
 
 impl CapabilityTable {
-    /// 返回指定供应商登记的线上传输模型列表（AGY 会展开变体；Claude 排除仅补充的已知模型）。
+    /// All names on the wire of a provider: one per level where levels have names, and without the Claude models that are
+    /// only known to work.
     pub fn provider_wire_models(&self, provider_id: &str) -> Vec<String> {
         let mut out = Vec::new();
         for entry in self.entries.iter().filter(|e| e.provider_id.as_str() == provider_id) {

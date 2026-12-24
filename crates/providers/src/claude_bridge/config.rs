@@ -8,16 +8,16 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
-/// 初始化与自检超时 / Default timeout for initialize + selfcheck RPC.
+/// Default timeout for initialize + selfcheck RPC.
 pub const DEFAULT_CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 控制 RPC 默认超时 / Default timeout for control RPCs (strip_tail, interrupt, steer, shutdown).
+/// Default timeout for control RPCs (strip_tail, interrupt, steer, shutdown).
 pub const DEFAULT_CLAUDE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
-/// 单回合流式等待默认超时 / Default turn stream timeout.
+/// Default turn stream timeout.
 pub const DEFAULT_CLAUDE_TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// 优雅停机超时 / Graceful shutdown wait before process-tree kill.
+/// Graceful shutdown wait before process-tree kill.
 pub const DEFAULT_CLAUDE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// SPEC 5.2 / FEASIBILITY C3: 首轮与续接不可控固定开销常数 / Fixed overhead constants.
+/// Fixed overhead constants.
 pub const CLAUDE_CACHE_TTL_SECS: u64 = 3600;
 
 /// Machine-wide native Claude channel. The SDK choices share one transcript directory.
@@ -40,7 +40,7 @@ impl ClaudeChannel {
     }
 }
 
-/// Claude 桥接配置 / Configuration for `ClaudeBridge`.
+/// Configuration for `ClaudeBridge`.
 #[derive(Clone, Debug)]
 pub struct ClaudeBridgeConfig {
     pub node_bin: Option<PathBuf>,
@@ -58,7 +58,7 @@ pub struct ClaudeBridgeConfig {
 }
 
 impl ClaudeBridgeConfig {
-    /// 解析生效的 Claude 配置目录（优先 `claude_config_dir`，其次 `extra_env["CLAUDE_CONFIG_DIR"]`）。
+    /// The Claude configuration directory in use: `claude_config_dir`, then `extra_env["CLAUDE_CONFIG_DIR"]`.
     /// Effective Claude config dir, honoring `extra_env["CLAUDE_CONFIG_DIR"]` when `claude_config_dir` is unset.
     pub fn effective_claude_config_dir(&self) -> Option<&Path> {
         self.claude_config_dir.as_deref().or_else(|| {
@@ -91,7 +91,7 @@ impl Default for ClaudeBridgeConfig {
     }
 }
 
-/// 传递给子进程的每会话 MCP 端点与令牌 / Per-session MCP endpoint and token.
+/// Per-session MCP endpoint and token.
 #[derive(Clone, Default)]
 pub struct ClaudeMcpSessionEnv {
     pub catalog_id: Option<String>,
@@ -124,7 +124,7 @@ impl std::fmt::Debug for ClaudeContextHandoff {
     }
 }
 
-/// 单回合执行选项 / Options for `ClaudeBridge::run_turn_with_options`.
+/// Options for `ClaudeBridge::run_turn_with_options`.
 #[derive(Clone, Debug)]
 pub struct ClaudeTurnOptions {
     pub image_content: Vec<Value>,
@@ -132,14 +132,14 @@ pub struct ClaudeTurnOptions {
     pub effort_levels: Option<Vec<ThinkingLevel>>,
     /// Sealed checkpoint UUID reserved for this turn, bound to restore_session_id when provided.
     pub resume_session_at: Option<String>,
-    /// 重启后从持久化存储读回的 claude_session_id；仅在内存中尚无会话时套用。
+    /// The stored claude_session_id after a restart. Only used while there is no session in memory.
     /// Persisted claude_session_id restored after a restart (only applied when none is live).
     pub restore_session_id: Option<String>,
     pub system_squash: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
     pub streaming_input: bool,
     pub poll_quota: bool,
-    /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
+    /// Tail strip of this session; None takes the setting of the bridge.
     pub enable_thinking_tail_strip: Option<bool>,
     pub cache_ttl_secs: Option<u64>,
     pub capture_cache_baseline: bool,
@@ -180,7 +180,7 @@ impl ClaudeTurnOptions {
     }
 }
 
-/// 自检告警条目 / Single warning emitted by bridge self-check or degradation.
+/// Single warning emitted by bridge self-check or degradation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeSelfCheckWarning {
     pub code: String,
@@ -189,7 +189,7 @@ pub struct ClaudeSelfCheckWarning {
     pub details: Value,
 }
 
-/// 启动自检报告（含明确的退化原因，严禁静默失败）/ Startup self-check report with explicit degradation details.
+/// Result of the startup self-check, with the reasons if something does not work.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeSelfCheckReport {
     pub available: bool,
@@ -234,7 +234,7 @@ impl ClaudeSelfCheckReport {
     }
 }
 
-/// 解析 Node 可执行文件路径 / Resolve Node.js binary path.
+/// Resolve Node.js binary path.
 pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
     if let Some(p) = configured {
         return p.to_path_buf();
@@ -250,7 +250,7 @@ pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
 
 pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str = "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
 
-/// 检查 Claude 桥依赖目录（`bridge/claude/node_modules`）是否存在。
+/// Whether `bridge/claude/node_modules` exists.
 /// Check whether the Claude bridge dependency directory (`bridge/claude/node_modules`) exists.
 pub fn check_bridge_dependencies(bridge_script: Option<&Path>) -> Option<String> {
     let dir = bridge_script.and_then(|p| p.parent())?;
@@ -260,7 +260,7 @@ pub fn check_bridge_dependencies(bridge_script: Option<&Path>) -> Option<String>
     None
 }
 
-/// 定位 `bridge/claude/main.mjs` / Locate `bridge/claude/main.mjs`.
+/// Locate `bridge/claude/main.mjs`.
 pub fn default_claude_bridge_script() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("bridge/claude/main.mjs"),
@@ -275,7 +275,7 @@ pub fn default_claude_bridge_script() -> Option<PathBuf> {
     None
 }
 
-/// 解析 Claude 配置目录（默认 `~/.claude`）/ Resolve Claude config directory.
+/// The Claude configuration directory, `~/.claude` by default.
 pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = configured {
         return Some(p.to_path_buf());
@@ -289,7 +289,7 @@ pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
     harness_process::user_home().map(|h| h.join(".claude"))
 }
 
-/// 计算与 Node `path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-')` 一致的项目目录 slug。
+/// The project directory name as Node builds it: `path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-')`.
 pub fn compute_claude_project_slug(cwd: &Path) -> String {
     let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cleaned = harness_process::path_for_node(&resolved);
@@ -301,7 +301,7 @@ pub fn compute_claude_project_slug(cwd: &Path) -> String {
         .collect()
 }
 
-/// 推导 Claude 会话转写 `.jsonl` 默认路径 / Resolve default Claude session transcript path.
+/// Resolve default Claude session transcript path.
 pub fn resolve_claude_transcript_path(
     claude_session_id: &str,
     cwd: &Path,
@@ -316,7 +316,7 @@ pub fn resolve_claude_transcript_path(
     Some(config_dir.join("projects").join(slug).join(format!("{sid}.jsonl")))
 }
 
-/// 规范化模型名称 / Normalize model ID or alias via unified CapabilityTable.
+/// Normalize model ID or alias via unified CapabilityTable.
 pub fn normalize_claude_model(model_id: &str) -> String {
     crate::capabilities::CapabilityTable::default().normalize_claude_model(model_id)
 }
@@ -333,7 +333,7 @@ pub(super) fn bridge_effort_params(level: ThinkingLevel) -> (Option<&'static str
     (effort, Some(crate::capabilities::claude_thinking_budget(level)))
 }
 
-/// 剥离 `mcp__harness__` 前缀还原经典工具名 / Restore canonical tool name from MCP prefix.
+/// Restore canonical tool name from MCP prefix.
 pub fn restore_mcp_tool_name(raw_name: &str) -> String {
     harness_tools::mcp::restore_legacy_anode_tool_name(raw_name.strip_prefix("mcp__harness__").unwrap_or(raw_name))
 }
@@ -358,7 +358,7 @@ pub(super) fn sanitize_path_token(raw: &str) -> String {
     }
 }
 
-/// 从 `initialize` 响应解析自检报告与能力声明 / Parse selfcheck report from bridge `initialize` result.
+/// Parse selfcheck report from bridge `initialize` result.
 pub fn parse_selfcheck_from_init_result(result: &Value, enable_thinking_tail_strip: bool) -> ClaudeSelfCheckReport {
     let sc = result.get("selfcheck").unwrap_or(result);
     let sdk = sc.get("sdk");

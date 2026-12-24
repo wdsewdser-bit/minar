@@ -1,4 +1,4 @@
-//! Claude 增量文本与最终快照去重 / Claude partial-text and final-snapshot deduplication.
+//! Claude partial-text and final-snapshot deduplication.
 use harness_providers::claude_bridge::ClaudeStreamParser;
 use harness_types::{BackendEvent, ModelEvent};
 use serde_json::json;

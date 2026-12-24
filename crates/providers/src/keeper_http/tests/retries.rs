@@ -294,7 +294,7 @@ fn text_of(events: &[Result<ModelEvent, ProviderError>]) -> String {
         .collect()
 }
 
-/// (解码器, 先到的元数据, 正文, 过载, 正常结束) / (decoder, leading metadata, text, overload, normal end)
+/// (decoder, leading metadata, text, overload, normal end)
 fn overload_scripts() -> Vec<(NativeDecoderSpec, String, String, String, String)> {
     vec![
         (
@@ -338,7 +338,7 @@ async fn in_stream_overload_before_output_is_retried() {
 #[tokio::test]
 async fn in_stream_overload_after_output_is_not_replayed() {
     for (decoder, metadata, text, overload, _) in overload_scripts() {
-        // 正文和过载可能分两批到，也可能同一批到 / Text and overload arrive in separate chunks or in the same one.
+        // Text and overload arrive in separate chunks or in the same one.
         for body in
             [vec![metadata.clone(), text.clone(), overload.clone()], vec![format!("{metadata}{text}{overload}")]]
         {

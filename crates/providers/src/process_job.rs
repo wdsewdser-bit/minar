@@ -1,11 +1,11 @@
-//! 桥接子进程 Job Object 兜底（W14 r1 第 6 项）
+//! Job objects that end the child processes of the bridges.
 //! Kill-on-close Job Object guard for bridge child processes.
 //!
-//! Windows 上所有桥接子进程（agy / node MCP 及其全部子孙）都被放进同一个
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object：即使服务被强杀、Tokio runtime
-//! 直接被丢弃（不会执行 `taskkill`），操作系统在进程终止时关闭 Job 句柄，
-//! 仍会连带终止整棵进程树，杜绝残留进程。keeper 持有的 Claude 桥接各用独立 Job，
-//! 停止时直接终止该 Job，不再启动 `taskkill`。
+//! On Windows all of them (agy, the node MCP servers and everything they start) are in one
+//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job. If the server is killed, or the Tokio runtime is dropped
+//! without running `taskkill`, the system closes the handle of the job and ends the whole tree.
+//! A Claude bridge that the keeper holds has a job of its own,
+//! which is ended directly, without starting `taskkill`.
 
 use std::process::{Child, Command};
 
@@ -25,7 +25,7 @@ fn shared_job() -> Option<Arc<harness_tools::JobObject>> {
     .clone()
 }
 
-/// 在共享 Job Object 内启动子进程；Job 不可用（或分配失败）时退化为普通无窗口启动。
+/// Starts a child in the shared job object, or normally (without a window) if there is no job.
 /// Spawn a child inside the shared kill-on-close Job Object, degrading to a plain hidden spawn.
 pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child> {
     #[cfg(windows)]

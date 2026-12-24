@@ -1,4 +1,4 @@
-//! 账号绑定、密钥库提交与刷新单飞；永久失败绝不切换身份。
+//! Account binding, writes to the key store and one refresh at a time. A permanent failure never switches the account.
 //! Account binding, keyring commit and single-flight refresh; permanent failures never switch identity.
 use super::{keyring::TokenKeyring, oauth::CodeExchange};
 use crate::BoxFuture;
@@ -97,7 +97,7 @@ impl fmt::Debug for TokenSet {
 }
 /// OAuth transport abstraction; native.rs implements the audited direct HTTPS flow.
 /// Permanent OAuth failures map to Permanent; errors must never contain secrets.
-/// 只有明确未消耗轮换令牌的故障才能报 Temporary，结果不明须报 RefreshUncertain。
+/// Temporary only for a failure that surely did not use up the rotating token; an unclear one is RefreshUncertain.
 /// Use Temporary only when rotation is known not to have occurred; otherwise return RefreshUncertain.
 pub trait OAuthTransport: Send + Sync + 'static {
     fn exchange(&self, request: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>>;
@@ -113,7 +113,7 @@ struct State {
     generation: u64,
     authorization_epoch: u64,
 }
-/// 请求持有的凭据版本；不派生 Debug，避免泄漏令牌。
+/// Credential version of a request. No Debug: it would print the tokens.
 /// Credential version leased to a request; no Debug implementation to expose tokens.
 struct AccessCredential {
     token: String,
@@ -159,7 +159,7 @@ impl AuthManager {
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
-        // 锁跨刷新持有：等待者复用同一结果，轮换 refresh token 先落密钥库。
+        // The lock is held across the refresh: whoever waits takes its result, and a rotated refresh token is stored first.
         // Hold the lock across refresh: waiters share the result; persist rotated refresh tokens first.
         let mut state = self.state.clone().lock_owned().await;
         if let Some(e) = &state.terminal {

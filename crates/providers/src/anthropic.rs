@@ -1,12 +1,15 @@
 //! Anthropic Messages API native adapter (SPEC 3.2, W07).
 //!
-//! 支持特性 / Supported features:
-//! - 官方 Adaptive Thinking（`thinking: {type: adaptive}` + `output_config.effort`）与 Budgeted 兼容，拒绝不支持档位（A1）
-//! - 默认保留全部历史思维：清除思考块会让缓存从该块起失效；显式开启剥离时才发 `clear_thinking_20251015`（A2）
-//! - 完整捕获 `signature_delta` 与 `redacted_thinking`，通过 `NativeItemCaptured` 原样重放，严禁伪造无签名 thinking（A3）
-//! - 存在 `context_management` 时自动注入并去重 `context-management-2025-06-27` Beta 头（A4）
-//! - `cache_control` 断点绝不落在 `thinking`/`redacted_thinking` 上（A5），落在稳定层边界与请求尾部（A6），总数 <= 4
-//! - 流式提前 EOF 检测、`quota_bucket_id` 与 5m/1h 缓存写分项保留、真实 Base64 图像解析（S2/U1/U3/O1/SEC1/SEC2）
+//! Supported features:
+//! - Adaptive thinking (`thinking: {type: adaptive}` with `output_config.effort`) or a budget. A level the model lacks
+//!   becomes the closest one it has.
+//! - Keeps all earlier thinking: clearing a block ends the cache from there on. `clear_thinking_20251015` is only sent
+//!   when stripping is asked for.
+//! - Replays `signature_delta` and `redacted_thinking` as captured and never makes up thinking without a signature.
+//! - Adds the beta header `context-management-2025-06-27` once if the request has `context_management`.
+//! - At most 4 `cache_control` breakpoints: at the borders of the stable layers and at the end of the request, never on
+//!   a thinking block.
+//! - An early end of the stream is an error. 5m and 1h cache writes are reported apart.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,12 +37,12 @@ use crate::{
     RequestBody,
 };
 
-/// Anthropic 允许的最大 `cache_control` 断点数 / Maximum Anthropic `cache_control` breakpoints.
+/// Maximum Anthropic `cache_control` breakpoints.
 pub const MAX_ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
-/// `context_management` 所需 Beta 请求头值 / Required `anthropic-beta` header for `context_management`.
+/// Required `anthropic-beta` header for `context_management`.
 pub const ANTHROPIC_CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
 
-/// Anthropic 原生 Messages 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration of the adapter. `Debug` hides `api_key`.
 /// Configuration for `AnthropicProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct AnthropicConfig {
@@ -183,7 +186,7 @@ impl AnthropicConfig {
     }
 }
 
-/// 无图像解析器时的便捷构建函数（主要供无图像单元测试调用）。
+/// Builds a request that has no images.
 /// Convenience payload builder without image resolver.
 pub fn build_anthropic_payload(req: &PreparedRequest, config: &AnthropicConfig) -> Result<Value, ProviderError> {
     build_anthropic_payload_with_options(req, config, CapabilityTable::shared(), None)
@@ -200,11 +203,10 @@ pub fn build_anthropic_payload_with_options(
     payload.insert("max_tokens".to_owned(), json!(req.max_output_tokens));
     payload.insert("stream".to_owned(), json!(true));
 
-    // A1: 按模型能力映射 thinking / output_config，拒绝不支持档位。
     apply_anthropic_thinking_config(&mut payload, req, table)?;
 
-    // A2: 仅在显式开启剥离时使用服务端 clear_thinking_20251015（缓存从被清除的块起失效）；仅在思维实际开启时启用该 Edit，
-    // 思维关闭或被夹紧关闭时改走客户端历史剥离，避免向 Anthropic 发送无效的 context_management 编辑。
+    // clear_thinking_20251015 only when stripping is asked for, because the cache ends at the first cleared block, and only
+    // while thinking is on: with thinking off Anthropic refuses the edit, and the history is stripped here instead.
     let thinking_active = matches!(
         payload.get("thinking").and_then(|t| t.get("type")).and_then(Value::as_str),
         Some("adaptive" | "enabled")
@@ -227,13 +229,13 @@ pub fn build_anthropic_payload_with_options(
     }
     let strip_client_before_active = config.strip_historical_thinking && !use_server_clear_thinking;
 
-    // 系统提示 / 交接底座层 / System & handoff layers.
+    // System & handoff layers.
     let mut system_blocks: Vec<Value> =
         req.system_layers.iter().filter(|s| !s.is_empty()).map(|s| json!({ "type": "text", "text": s })).collect();
 
     let stable_system_len = system_blocks.len();
 
-    // 原生系统折叠不能被消息角色过滤丢弃 / Preserve native system squashes before role filtering.
+    // Preserve native system squashes before role filtering.
     system_blocks.extend(
         req.messages
             .iter()
@@ -248,7 +250,7 @@ pub fn build_anthropic_payload_with_options(
             .map(|text| json!({"type":"text","text":text})),
     );
 
-    // 工具定义 / Tool definitions.
+    // Tool definitions.
     let mut tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
         .into_iter()
         .map(|tool| {
@@ -270,7 +272,8 @@ pub fn build_anthropic_payload_with_options(
         image_resolver,
     )?;
 
-    // A5 + A6 + N2: 在稳定层边界注入 cache_control（<= 4 个断点，绝不落在 thinking 块，最后一个断点在请求尾部，3600s 带 ttl:"1h"）。
+    // At most 4 breakpoints at the borders of the stable layers, never on a thinking block, the last one at the end of the
+    // request. 3600 s needs ttl "1h".
     inject_anthropic_cache_breakpoints(
         &mut tools_arr,
         &mut system_blocks,
@@ -370,13 +373,13 @@ fn convert_anthropic_messages(
         };
         let is_real_user = msg.starts_user_turn();
 
-        // A2: 活跃回合及工具循环（msg_idx >= active_turn_start）绝不按 msg.complete 提前剥离思考块。
+        // Thinking of the active turn and its tool loop (msg_idx >= active_turn_start) stays, whatever msg.complete says.
         let strip_this_msg = strip_client_before_active && msg_idx < active_turn_start && msg.complete;
 
         let mut blocks_out = Vec::new();
 
         if wire_role == "assistant" && !strip_this_msg {
-            // A3: 优先原样重放已捕获的 native_items（thinking 必须带非空 signature；redacted_thinking 原样保留）。
+            // Replay the captured native_items unchanged: thinking needs its signature, redacted_thinking goes as it is.
             let mut replayed_native_thinking = false;
             for item in &msg.native_items {
                 if item.backend != "anthropic" {
@@ -406,7 +409,7 @@ fn convert_anthropic_messages(
                     _ => {}
                 }
             }
-            // 若没有 native_items 思考条目，仅当 Block::Reasoning 带真实非空 signature 时才重放；绝不伪造无签名 thinking。
+            // Without them a Block::Reasoning is replayed only with a real signature; thinking without one is never made up.
             if !replayed_native_thinking {
                 for block in &msg.blocks {
                     if let Block::Reasoning { text, signature } = block {
@@ -475,7 +478,7 @@ fn convert_anthropic_messages(
             continue;
         }
 
-        // 合并连续同角色消息（如相邻 ToolResult），但真实用户消息各自独立。
+        // Neighbours of the same role become one message (tool results), but every real user message stays on its own.
         let can_merge =
             wire.last().and_then(|prev| prev.get("role").and_then(Value::as_str)) == Some(wire_role) && !is_real_user;
         if can_merge {
@@ -514,7 +517,7 @@ fn attach_ephemeral_cache(obj: &mut Map<String, Value>, cache_ttl_secs: u64) {
     obj.insert("cache_control".to_owned(), val);
 }
 
-/// A5 + A6 断点注入：工具定义、稳定系统层，以及请求尾部。
+/// Sets the cache breakpoints: tool definitions, stable system layers and the end of the request.
 /// Content after the last breakpoint is billed at the full input price on every request, so the last
 /// one follows the tail: each tool-loop step then reads what the previous step wrote and pays only for
 /// what it adds. The window is append-only, so the earlier tail stays a valid prefix.
@@ -527,7 +530,7 @@ fn inject_anthropic_cache_breakpoints(
     max_breakpoints: usize,
     cache_ttl_secs: u64,
 ) {
-    // 先清理可能存在的非法 thinking cache_control。
+    // A breakpoint on a thinking block is not allowed: remove any first.
     for msg in messages.iter_mut() {
         if let Some(arr) = msg.get_mut("content").and_then(Value::as_array_mut) {
             for block in arr {
@@ -543,7 +546,7 @@ fn inject_anthropic_cache_breakpoints(
     let budget = max_breakpoints.min(MAX_ANTHROPIC_CACHE_BREAKPOINTS);
     let mut used = 0usize;
 
-    // 1. 工具定义尾块 / Tools definition boundary.
+    // Tools definition boundary.
     if used < budget {
         if let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
             attach_ephemeral_cache(last_tool, cache_ttl_secs);
@@ -551,7 +554,8 @@ fn inject_anthropic_cache_breakpoints(
         }
     }
 
-    // 2 & 3. 系统提示层边界：仅锚定稳定系统层（排除动态追加的 Role::System / SystemSquash），避免后续折叠破坏缓存前缀。
+    // Only the stable system layers: a Role::System or SystemSquash that is added later would break the cached prefix when
+    // it is folded.
     let stable_end = if stable_system_len > 0 { stable_system_len.min(system.len()) } else { system.len() };
     if used < budget && stable_end > 1 {
         if let Some(first_sys) = system.first_mut().and_then(Value::as_object_mut) {
@@ -566,7 +570,7 @@ fn inject_anthropic_cache_breakpoints(
         }
     }
 
-    // 4. 请求尾部最后一个可缓存块 / The last cacheable block of the request.
+    // The last cacheable block of the request.
     if used < budget {
         if let Some(tail) = messages
             .iter_mut()
@@ -588,7 +592,7 @@ enum ActiveAnthropicBlock {
     ToolUse { call_id: CallId, name: String, partial_json: String },
 }
 
-/// Anthropic SSE 流解码器 / Stateful decoder for Anthropic `/v1/messages` SSE streams.
+/// Stateful decoder for Anthropic `/v1/messages` SSE streams.
 pub struct AnthropicStreamDecoder {
     observed_id: Option<String>,
     counters_seen: [bool; 4],
@@ -873,7 +877,7 @@ impl SseEventDecoder for AnthropicStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         if !self.saw_message_stop {
-            // S2: 提前 EOF 不得刷新未闭合的 ToolUse，必须显式报协议错误。
+            // The stream ended early: an open tool call must not come out as complete, this is an error.
             self.blocks.clear();
             return Err(ProviderError::Protocol {
                 message: "Anthropic SSE stream ended prematurely before message_stop".to_owned(),

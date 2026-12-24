@@ -1,4 +1,4 @@
-//! 供应商目录、连通检测与模型能力 / Provider catalog, connectivity and model capabilities.
+//! Provider catalog, connectivity and model capabilities.
 use crate::{
     AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider, RequestProvider,
     ResponsesConfig, ResponsesProvider,
@@ -17,16 +17,16 @@ pub struct ProviderConfig {
     pub api_key_env: String,
     #[serde(default)]
     pub models: Vec<String>,
-    /// 手动添加的模型 ID，与自动拉取的 models 分开保存，刷新不会被覆盖 / Manually added model ids, kept apart from discovered `models`.
+    /// Manually added model ids, kept apart from discovered `models`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_models: Vec<String>,
-    /// 渠道级自定义请求 JSON（对象） / Channel-level custom request body (JSON object).
+    /// Channel-level custom request body (JSON object).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<Value>,
-    /// 模型级自定义请求 JSON，优先于渠道级 / Per-model custom request body; wins over channel.
+    /// Per-model custom request body; wins over channel.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_extra_body: std::collections::BTreeMap<String, Value>,
-    /// false 时不调用 /models，运行时模型仅取 custom_models 与配置里的 models / When false, /models is never called; runtime models are custom_models + configured models only.
+    /// When false, /models is never called; runtime models are custom_models + configured models only.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub discover_models: bool,
 }
@@ -54,7 +54,7 @@ impl Default for ProviderConfig {
     }
 }
 
-/// Windows 用户级密钥优先，显式重检能看到重新导入的值；进程变量仅兜底。
+/// The user environment of Windows first, so that a key imported again is seen. The process environment is the fallback.
 /// Prefer refreshed Windows user credentials; inherited process values are fallback only.
 pub fn user_key(name: &str) -> Option<String> {
     if name.is_empty() {
@@ -408,8 +408,8 @@ fn agy_credentials_exist() -> bool {
     }
     paths.into_iter().any(|p| p.is_file())
 }
-/// AGY 聊天模型家族：`gemini-4-<family>-<effort>` 或新命名的 `gemini-<family>-<effort>`（如 `gemini-helium-high`）。
-/// 排除 Argon、编排器（`gemini-pro-orchestrator*`）和带版本号的其他 Gemini（如 `gemini-3.8-flash-*`）。
+/// AGY chat models: `gemini-4-<family>-<effort>` or the newer `gemini-<family>-<effort>` (`gemini-helium-high`).
+/// Not Argon, not the orchestrators (`gemini-pro-orchestrator*`) and no other versions (`gemini-3.8-flash-*`).
 /// AGY chat model families: `gemini-4-<family>-<effort>` or the newer `gemini-<family>-<effort>`.
 pub fn is_agy_family_model(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("gemini-") else { return false };
@@ -421,7 +421,7 @@ pub fn is_agy_family_model(id: &str) -> bool {
         && matches!(effort, "low" | "medium" | "high" | "xhigh")
 }
 
-/// 解析 `agy models` 输出，仅保留 AGY 聊天模型家族（见 [`is_agy_family_model`]）并去重保序。
+/// The AGY chat models in the output of `agy models` (see [`is_agy_family_model`]), in its order and without duplicates.
 /// Parse `agy models` output (`<id>\t<display_name>`), keeping only AGY chat model families.
 pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
@@ -439,7 +439,7 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
     ids
 }
 
-/// 将新发现的 AGY 模型合并进现有配置列表，去重保序、不丢失已有项。
+/// Adds newly found AGY models to the configured list. Nothing is removed or moved.
 pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut merged = Vec::new();
@@ -451,7 +451,7 @@ pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<Strin
     merged
 }
 
-/// 执行 `agy models` 拉取 AGY 聊天模型 ID（仅在手动重新检测时调用）。
+/// Asks `agy models` for the chat models. Only for a manual refresh.
 pub async fn discover_agy_models() -> Result<Vec<String>, String> {
     let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
     command.arg("models");
@@ -554,7 +554,7 @@ pub async fn inspect_with_key(
                         result["models_error"] = Value::Null;
                     }
                     Err(err) => {
-                        // 失败时保留现有模型列表，不清空，并上报中文错误 / Keep existing models on failure.
+                        // Keep existing models on failure.
                         result["models_error"] = json!(err);
                         result["reason"] = json!(format!("AGY 模型列表刷新失败：{err}"));
                     }
@@ -789,7 +789,7 @@ pub async fn inspect_with_key(
     result
 }
 
-/// 从动态 /v1/models 响应提取可选能力元数据 / Extract optional dynamic capabilities from /v1/models.
+/// Extract optional dynamic capabilities from /v1/models.
 pub fn extract_api_model_capabilities(
     data: &Value,
 ) -> std::collections::BTreeMap<String, crate::capabilities::DynamicModelCapabilities> {
@@ -892,7 +892,7 @@ pub fn extract_api_model_capabilities(
     out
 }
 
-/// AGY 从统一能力表推导实际传输模型 ID / Expand AGY wire model ID via unified CapabilityTable.
+/// Expand AGY wire model ID via unified CapabilityTable.
 pub fn agy_model(model: &str, thinking: harness_types::ThinkingLevel) -> String {
     crate::capabilities::CapabilityTable::shared().expand_model("agy", "agy", model, thinking)
 }

@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::entry::AnthropicThinkingMode;
 
-/// Claude 订阅桥接回退与已知可用补充清单（单一来源）/ Claude fallback and known-available lists.
+/// Claude models used when the subscription cannot be asked, and those known to work although it does not list them.
 #[derive(Deserialize)]
 pub(super) struct ClaudeModel {
     pub(super) id: String,

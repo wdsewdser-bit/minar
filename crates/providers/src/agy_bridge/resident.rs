@@ -15,11 +15,11 @@ use super::{bucket_for_model, AgyMcpSessionEnv, AgySessionState};
 pub const DEFAULT_TRANSCRIPT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
-/// 单回合可选参数（保持旧 `run_turn` 签名兼容）。
+/// Options of a single turn.
 #[derive(Clone, Default)]
 pub struct AgyTurnOptions {
     pub mcp_env: Option<AgyMcpSessionEnv>,
-    /// 是否启用持续 NDJSON（默认关闭，走单次 `--print=` 模式）。
+    /// Keeps one NDJSON process for all turns instead of one `--print=` call per turn. Off by default.
     pub resident: bool,
 }
 
@@ -58,7 +58,7 @@ fn transcript_identity(_: &std::fs::File) -> Option<(u64, u128)> {
     None
 }
 
-/// 增量读取 `transcript_full.jsonl`（按文件偏移只解析新增行，避免长会话重复全量解析）。
+/// Reads only the new lines of `transcript_full.jsonl`, from the last file offset on.
 #[derive(Default)]
 pub struct IncrementalTranscriptReader {
     offset: u64,

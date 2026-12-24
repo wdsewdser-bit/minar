@@ -490,7 +490,8 @@ impl AgyCommandRunner for MockRunner {
     }
 }
 
-/// 没登录的 AGY 会自己打开浏览器；回合里它在 PATH 里先找到的必须什么都不做。这里只查找，绝不运行它。
+/// A signed-out AGY opens the browser by itself: the first program of that name in PATH must do nothing during a turn.
+/// This only looks it up and never runs it.
 /// Signed out, AGY opens a browser by itself; in a turn the first opener it finds on PATH must do nothing. This only looks for it and never runs it.
 #[tokio::test]
 async fn a_turn_gives_agy_no_way_to_open_a_browser() {
@@ -572,7 +573,7 @@ async fn a_signed_out_agy_does_not_keep_the_next_turn_waiting() {
     assert_eq!(ended, Ok(None), "still waiting for a sign-in");
 }
 
-/// 浏览器不弹了，没登录就要马上说清楚，不能干等 AGY 的 60 秒。
+/// No browser opens any more, so a missing sign-in must be reported at once instead of after the 60 s of AGY.
 /// With no browser opening, being signed out must be reported at once, not after the 60 seconds AGY waits.
 #[tokio::test]
 async fn a_signed_out_agy_fails_the_turn_at_once() {
@@ -707,7 +708,7 @@ async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
     }
     let bridge = AgyBridge::with_runner(
         AgyBridgeConfig {
-            // 取消替身也必须隔离 agent，不能写入用户全局目录。/ Cancellation mocks must also isolate agents from the user directory.
+            // Cancellation mocks must also isolate agents from the user directory.
             agents_dir: Some(tmp.path.join("agents")),
             auto_register_mcp: false,
             ..AgyBridgeConfig::default()
@@ -1065,11 +1066,11 @@ async fn a_session_has_its_agent_file_until_it_is_closed_and_the_version_is_aske
     assert!(!agent.parent().unwrap().exists());
 }
 
-// ── W14 r1 回归：usage 汇总 / 限流重放 / 重启续接 / 退出清理 ──
+// Usage totals, replay after a rate limit, resume after a restart, cleanup at exit
 
 #[test]
 fn multi_step_turn_keeps_result_usage_summary() {
-    // 真实夹具：一次工具调用前后各有 agent_response，result 里是整回合汇总。
+    // A recorded turn: an agent_response before and after one tool call, and the totals of the turn in the result.
     let raw = read_fixture("w14d/q4-mcp-skip.jsonl");
     let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
     let mut usages = Vec::new();
@@ -1150,7 +1151,7 @@ async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
     std::fs::create_dir_all(&work_dir).unwrap();
 
     let runner = Arc::new(MockRunner::new());
-    // 回合 1：工具成功执行后，下一次模型调用收到 429。
+    // Turn 1: the tool ran, then the next model call gets a 429.
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![
             r#"{"event":"init","conversation_id":"conv-side-effect"}"#.to_owned(),
@@ -1164,7 +1165,7 @@ async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
         exit_code: Some(1),
         stderr: String::new(),
     });
-    // 陷阱：任何自动重试都会消费这段脚本并"成功"。
+    // The trap: an automatic retry would use up this script and "succeed".
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![
             r#"{"event":"init","conversation_id":"conv-side-effect"}"#.to_owned(),
@@ -1176,7 +1177,7 @@ async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
         exit_code: Some(0),
         stderr: String::new(),
     });
-    // 回合 2：续接回合。
+    // Turn 2 continues.
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![
             r#"{"event":"init","conversation_id":"conv-side-effect"}"#.to_owned(),
@@ -1237,7 +1238,7 @@ async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
     assert!(interrupted, "turn with side effects must be marked interrupted");
     assert_eq!(last_tool.as_deref(), Some("bash"));
 
-    // 下一回合用既有的续接前缀恢复，而不是重放原任务。
+    // The next turn goes on with the prefix for interrupted turns instead of replaying the task.
     let mut s2 = bridge
         .run_turn(
             "ses-rl-tool",
@@ -1307,7 +1308,7 @@ async fn restored_conversation_ref_is_used_after_restart() {
     assert_eq!(captured, vec!["conv-restart-1".to_owned()]);
     assert_eq!(bridge1.session_conversation_id("ses-restore").as_deref(), Some("conv-restart-1"));
 
-    // 模拟进程重启：新 bridge 内存里没有会话，只能靠持久化引用恢复。
+    // A restarted process: the new bridge knows no session and only has the stored reference.
     let runner2 = Arc::new(MockRunner::new());
     runner2.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![
@@ -1369,7 +1370,7 @@ async fn shutdown_kills_live_child_processes() {
             stdin_payload: &str,
             env_vars: &[(String, String)],
         ) -> Result<SpawnedAgyTurn, ProviderError> {
-            // 真实长跑子进程：退出清理必须把它连根杀掉。
+            // A real child that runs for long: the cleanup must kill it with everything below it.
             SystemAgyCommandRunner.spawn_turn(
                 Path::new("ping.exe"),
                 &["-n".to_owned(), "120".to_owned(), "127.0.0.1".to_owned()],

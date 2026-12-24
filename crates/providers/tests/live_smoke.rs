@@ -1,4 +1,4 @@
-//! 真实 API 冒烟测试（默认跳过，仅在 HARNESS_LIVE_SMOKE=1 时执行）。
+//! Smoke test of the real APIs. Skipped unless HARNESS_LIVE_SMOKE=1.
 //! Live API smoke tests (skipped by default unless HARNESS_LIVE_SMOKE=1).
 
 use std::future::poll_fn;
@@ -14,33 +14,32 @@ use harness_types::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-/// 尽量小的最大输出 Token 上限 / Minimal max output tokens for smoke checks.
+/// Minimal max output tokens for smoke checks.
 const MAX_OUTPUT_TOKENS: u64 = 32;
 
-/// 检查总开关环境变量 HARNESS_LIVE_SMOKE=1 / Check global opt-in env var HARNESS_LIVE_SMOKE=1.
+/// Check global opt-in env var HARNESS_LIVE_SMOKE=1.
 fn is_live_smoke_enabled() -> bool {
     std::env::var("HARNESS_LIVE_SMOKE").as_deref() == Ok("1")
 }
 
-/// 读取并去除首尾空白的环境变量；缺失或为空返回 None。
+/// A trimmed environment variable, None if it is missing or empty.
 /// Read and trim an env var; returns None if missing or blank.
 fn read_nonempty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-/// 规范化 OpenAI 兼容服务根地址，去掉末尾 '/' 与 '/v1'。
+/// The root of an OpenAI compatible service, without a final '/' or '/v1':
 /// Normalize an OpenAI-compatible root URL by stripping trailing '/' and '/v1'.
 ///
-/// 原因 / Why:
-/// ChatCompletionsProvider::start 与 ResponsesProvider::start 都会在
-/// config.base_url.trim_end_matches('/') 后直接拼接 /v1/chat/completions
-/// 与 /v1/responses，因此 config.base_url 不能自带 /v1 后缀。
+/// ChatCompletionsProvider::start and ResponsesProvider::start append
+/// /v1/chat/completions and /v1/responses to config.base_url themselves,
+/// so it must not end in /v1.
 fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/').to_owned()
 }
 
-/// 脱敏文本中的 API 密钥，替换为 sk-***。
+/// Replaces the API key in a text by sk-***.
 /// Redact any API key occurrences in text with sk-***.
 fn sanitize_secret(text: &str, api_key: Option<&str>) -> String {
     let mut out = text.to_owned();
@@ -48,7 +47,7 @@ fn sanitize_secret(text: &str, api_key: Option<&str>) -> String {
         out = out.replace(key, "sk-***");
     }
 
-    // 兜底替换任何形如 sk-xxxx 的密钥字样 / Fallback redaction for any sk-<token> pattern.
+    // Fallback redaction for any sk-<token> pattern.
     let mut redacted = String::with_capacity(out.len());
     let bytes = out.as_bytes();
     let mut i = 0;
@@ -71,7 +70,7 @@ fn sanitize_secret(text: &str, api_key: Option<&str>) -> String {
     redacted
 }
 
-/// 生成确定性长系统提示（约 6000+ token，超过各家最小可缓存长度）。
+/// A long system prompt that is always the same (over 6000 tokens, more than any provider needs for a cache).
 /// Build a deterministic long system prompt (~6000+ tokens, above min cacheable thresholds).
 fn build_long_system_prompt() -> String {
     let mut s = String::with_capacity(24 * 1024);
@@ -83,7 +82,7 @@ fn build_long_system_prompt() -> String {
     s
 }
 
-/// 构造测试消息 / Construct a test message.
+/// Construct a test message.
 fn make_message(
     id: &str,
     seq: u64,
@@ -116,7 +115,7 @@ fn make_message(
     }
 }
 
-/// 构造 PreparedRequest / Construct a PreparedRequest.
+/// Construct a PreparedRequest.
 fn make_prepared_request(
     session_tag: &str,
     step_num: u64,
@@ -144,14 +143,14 @@ fn make_prepared_request(
     }
 }
 
-/// 单轮输出汇总 / Collected output of a single model round.
+/// Collected output of a single model round.
 struct RoundOutcome {
     text: String,
     usage: TokenUsage,
     native_items: Vec<NativeItem>,
 }
 
-/// 消费 ModelStream 并收集文本、用量和原生项 / Drain ModelStream into text, usage, and native items.
+/// Drain ModelStream into text, usage, and native items.
 async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, ProviderError> {
     let mut text = String::new();
     let mut usage: Option<TokenUsage> = None;
@@ -178,7 +177,7 @@ async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, Provider
     Ok(RoundOutcome { text, usage, native_items })
 }
 
-/// 判断错误是否可能是模型/服务端拒绝 Off 推理模式（从而回退到最低档 Low）。
+/// Whether an error can mean that the model or server refuses Off, so that Low is worth a try.
 /// Check whether an error indicates ThinkingLevel::Off is unsupported and Low should be tried.
 fn is_thinking_off_unsupported(err: &ProviderError) -> bool {
     match err {
@@ -195,7 +194,7 @@ fn is_thinking_off_unsupported(err: &ProviderError) -> bool {
     }
 }
 
-/// 执行单轮请求（使用指定 ThinkingLevel）/ Execute one round with a given ThinkingLevel.
+/// One round at the given level.
 async fn run_single_round<P: RequestProvider>(
     provider: &P,
     req: PreparedRequest,
@@ -206,7 +205,7 @@ async fn run_single_round<P: RequestProvider>(
     collect_round(stream).await
 }
 
-/// 打印单轮 Usage 汇总行 / Print one-line usage summary for a round.
+/// Print one-line usage summary for a round.
 fn print_round_usage(tag: &str, round: u8, usage: &TokenUsage) {
     let write_str = if usage.cache_write_known { usage.cache_write_tokens.to_string() } else { "unknown".to_owned() };
     println!(
@@ -215,7 +214,7 @@ fn print_round_usage(tag: &str, round: u8, usage: &TokenUsage) {
     );
 }
 
-/// 运行双轮冒烟测试通用流程 / Run the 2-round live smoke flow for any RequestProvider.
+/// Run the 2-round live smoke flow for any RequestProvider.
 async fn execute_two_round_smoke<P: RequestProvider>(
     tag: &str,
     provider: &P,
@@ -236,7 +235,7 @@ async fn execute_two_round_smoke<P: RequestProvider>(
         Vec::new(),
     );
 
-    // 第 1 轮：优先尝试 ThinkingLevel::Off；若模型/服务端不支持 Off 则回退到最低档 Low。
+    // Round 1: Off first, Low if the model or server does not have it.
     // Round 1: prefer ThinkingLevel::Off; fall back to lowest non-Off tier (Low) if unsupported.
     let mut chosen_thinking = ThinkingLevel::Off;
     let req1_off = make_prepared_request(
@@ -277,7 +276,7 @@ async fn execute_two_round_smoke<P: RequestProvider>(
     };
     print_round_usage(tag, 1, &round1.usage);
 
-    // 第 2 轮：携带第 1 轮用户消息与助手回复，询问口令。
+    // Round 2: with the first question and answer, ask for the code word.
     // Round 2: include round 1 user/assistant history and ask for the codeword.
     let assistant_msg_1 =
         make_message("smoke_a1", 2, Role::Assistant, round1.text, provider_id, model_id, round1.native_items);
@@ -307,7 +306,7 @@ async fn execute_two_round_smoke<P: RequestProvider>(
     print_round_usage(tag, 2, &round2.usage);
     println!("[live-smoke] {tag} round2 answer={}", sanitize_secret(round2.text.trim(), Some(api_key)));
 
-    // 断言第 2 轮答案包含 ORANGE（大小写不敏感）。
+    // The second answer must have ORANGE in it, in any case.
     // Assert round 2 answer contains ORANGE (case-insensitive).
     assert!(
         round2.text.to_ascii_uppercase().contains("ORANGE"),
@@ -315,7 +314,7 @@ async fn execute_two_round_smoke<P: RequestProvider>(
         sanitize_secret(round2.text.trim(), Some(api_key))
     );
 
-    // 校验第 2 轮缓存读取；若开启 *_CACHE_OPTIONAL=1 且 cache_read 为 0 则仅打印说明。
+    // Round 2 must read from the cache; with *_CACHE_OPTIONAL=1 a cache_read of 0 is only printed.
     // Verify round 2 cache_read; if *_CACHE_OPTIONAL=1 and cache_read == 0, only log unobservable.
     let cache_optional = std::env::var(cache_optional_env).as_deref() == Ok("1");
     if round2.usage.cache_read_tokens == 0 {
@@ -327,7 +326,7 @@ async fn execute_two_round_smoke<P: RequestProvider>(
     }
 }
 
-/// ChatCompletions（DeepSeek 方言）真实 API 双轮缓存冒烟测试。
+/// Chat Completions (DeepSeek dialect): two rounds and the cache.
 /// Live 2-round prompt-cache smoke test using ChatCompletionsProvider (DeepSeek dialect).
 #[tokio::test]
 async fn live_smoke_chat_completions() {
@@ -361,7 +360,7 @@ async fn live_smoke_chat_completions() {
     .await;
 }
 
-/// OpenAI Responses 真实 API 双轮缓存冒烟测试。
+/// OpenAI Responses: two rounds and the cache.
 /// Live 2-round prompt-cache smoke test using ResponsesProvider.
 #[tokio::test]
 async fn live_smoke_responses() {

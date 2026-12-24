@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::config::*;
 use crate::quota_reset::is_rate_limit_text;
 
-/// Claude stdio 桥接与 `stream-json` 逐行解析器（可离线注入夹具测试）。
+/// Reads the lines of the stdio bridge (`stream-json`).
 /// Line-by-line parser for both Node bridge event envelopes and raw Claude `stream-json` fixtures.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClaudeStreamParser {
@@ -119,7 +119,7 @@ impl ClaudeStreamParser {
         self.tail_strip_guard.is_some_and(TailStripGuard::is_degraded)
     }
 
-    /// 是否已产出终态（Finished 或错误）/ Whether a terminal event was already emitted.
+    /// Whether the last event (finished or an error) is out.
     pub fn has_finished(&self) -> bool {
         self.emitted_finished
     }
@@ -533,7 +533,7 @@ impl ClaudeStreamParser {
                         match btype {
                             "text" => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                    // SDK 快照可能压缩 thinking/tool 块后的索引；按原生消息身份和已发文本对齐。
+                                    // A snapshot of the SDK can renumber the blocks after thinking or tool blocks: go by the message id and the text sent.
                                     // SDK snapshots can compact thinking/tool indices; reconcile by native message identity and emitted text.
                                     let native_id = message["id"]
                                         .as_str()
@@ -548,7 +548,7 @@ impl ClaudeStreamParser {
                                     if previous.as_deref().is_some_and(|prior| prior.starts_with(text)) {
                                         continue;
                                     }
-                                    // CLI 代写的接口报错不是模型的回答，只当提示发出 / An API error the CLI writes in the model's place is a notice, not part of the answer.
+                                    // An API error the CLI writes in the model's place is a notice, not part of the answer.
                                     if message["model"] == "<synthetic>" && v["error"].is_string() {
                                         out.push(Ok(BackendEvent::Warning {
                                             message: format!("[CLAUDE_API_ERROR] {text}"),
@@ -837,7 +837,7 @@ impl ClaudeStreamParser {
         Some(total)
     }
 
-    /// 当桥接状态机回到 `Idle` 时刷新缓冲的 `Finished`。
+    /// Sends the `Finished` that was held back once the bridge is `Idle` again.
     pub fn flush_on_idle(&mut self) -> Option<Result<BackendEvent, ProviderError>> {
         if self.emitted_finished {
             return None;
@@ -854,7 +854,7 @@ impl ClaudeStreamParser {
         None
     }
 
-    /// 进程意外提前 EOF 时收尾 / Finalize on unexpected bridge EOF.
+    /// Finalize on unexpected bridge EOF.
     pub fn finish_on_eof(&mut self, detail: Option<&str>) -> Vec<Result<BackendEvent, ProviderError>> {
         let mut out = Vec::new();
         if self.emitted_finished {

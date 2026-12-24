@@ -1,10 +1,11 @@
 //! OpenAI Responses API native adapter (SPEC 3.2, W07).
 //!
-//! 支持特性 / Supported features:
-//! - 按模型能力校验 `ThinkingLevel`：`Off` 明确发送 `"none"`，拒绝不支持的 `Off`/`XHigh`（B3）
-//! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认只回传当前回合的（见 `optional_part`），显式关闭摘除则全部原样重放（B2）
+//! Supported features:
+//! - Thinking levels by model: `Off` goes out as `"none"`, a level the model lacks is refused.
+//! - Asks for the summary and encrypted_content and keeps the native `reasoning` items. Only those of the active turn go
+//!   back (see `optional_part`), or all of them if stripping is turned off.
 //! - Quota buckets survive normalization; optional OpenAI write counts are not inferred.
-//! - 提前 EOF 报错并丢弃未确认工具调用（S2）、真实 `input_image` 解析（O1）、配置密钥脱敏与超时（SEC1/SEC2）
+//! - An early end of the stream is an error, and open tool calls are dropped.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,7 +35,7 @@ use crate::{
     extract_tool_definitions, prefetched_text, prompt_cache_key, resolve_v1_endpoint, BoxFuture, ImageResolver,
 };
 
-/// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration of the adapter. `Debug` hides `api_key`.
 /// Configuration for `ResponsesProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct ResponsesConfig {
@@ -222,7 +223,7 @@ fn build_responses_payload_inner(
         payload.insert("instructions".to_owned(), json!(instructions.join("\n\n")));
     }
 
-    // B2 + B3: 按模型能力校验推理档位；Off 显式发 "none"；启用推理时请求 encrypted_content 与 summary。
+    // Off goes out as "none". With reasoning on, ask for encrypted_content and the summary.
     // Folded models express thinking in the advertised wire ID, never a second time in the payload.
     if !table
         .get(req.provider_id.as_str(), &req.model_id)
@@ -508,7 +509,7 @@ struct ActiveFunctionCall {
     arguments: String,
 }
 
-/// OpenAI Responses SSE 流解码器 / Stateful decoder for OpenAI `/v1/responses` SSE streams.
+/// Stateful decoder for OpenAI `/v1/responses` SSE streams.
 pub struct ResponsesStreamDecoder {
     observed_id: Option<String>,
     quota_bucket_id: QuotaBucketId,
@@ -839,7 +840,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 }
             }
             "response.reasoning_summary_part.added" => {
-                // 多段摘要之间补段落分隔，否则各段标题首尾相连。
+                // Separate the parts of a summary: otherwise their headings run together.
                 if val["summary_index"].as_u64().unwrap_or(0) > 0 {
                     out.push(ModelEvent::ReasoningDelta {
                         text: "
@@ -919,7 +920,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         }
                         Some("message") => self.finish_refusal_item(output_index, item, &mut out),
                         Some("reasoning") => {
-                            // B2: 完整捕获原生 reasoning item（含 id / summary / encrypted_content）。
+                            // The whole item: id, summary and encrypted_content.
                             out.push(ModelEvent::NativeItemCaptured {
                                 item: NativeItem {
                                     backend: "responses".to_owned(),
@@ -972,7 +973,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 out.push(ModelEvent::Finished { finish_reason, native_finish_reason: native_status });
             }
             "response.failed" | "error" => {
-                // response.failed 把错误放在 response.error；顶层 error 事件的 message、code 直接在事件上。
+                // response.failed has the error in response.error, the error event has message and code itself.
                 // response.failed nests the error under response.error; a top-level error event carries message and code itself.
                 let field = |name: &str| {
                     [val.pointer("/response/error"), val.get("error"), Some(&val)]
@@ -996,7 +997,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         if !self.saw_terminal_event {
-            // S2: 提前 EOF 不得刷新未闭合的 function_call，必须显式报协议错误。
+            // The stream ended early: an open function_call must not come out, this is an error.
             self.active_calls.clear();
             return Err(ProviderError::Protocol {
                 message: "OpenAI Responses SSE stream ended prematurely before response.completed".to_owned(),

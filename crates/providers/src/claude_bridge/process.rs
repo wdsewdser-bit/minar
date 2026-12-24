@@ -16,19 +16,19 @@ use super::protocol::classify_claude_error;
 #[cfg(test)]
 use super::protocol::ClaudeStreamParser;
 use super::session::CACHE_PREFIX_CHANGED;
-/// 终止子进程树 / Kill process tree（共享实现在 harness-process）。
+/// Kills a process tree.
 pub use harness_process::kill_process_tree;
 #[cfg(test)]
 use harness_types::{BackendEvent, ModelEvent};
 
-/// 已启动的 Claude Node 桥接进程抽象 / Spawned Claude Node bridge handle.
+/// Spawned Claude Node bridge handle.
 pub struct SpawnedClaudeBridge {
     pub stdin: Box<dyn Write + Send>,
     pub stdout: Box<dyn Read + Send>,
     pub kill: Arc<dyn Fn() + Send + Sync>,
 }
 
-/// Claude Node 桥接启动抽象（支持测试注入离线 Mock / Fixture）/ Process runner trait for `ClaudeBridge`.
+/// Starts the bridge process. Tests give it a recorded one.
 pub trait ClaudeBridgeRunner: Send + Sync + 'static {
     fn supports_hot_attach(&self) -> bool {
         false
@@ -60,7 +60,7 @@ pub trait ClaudeBridgeRunner: Send + Sync + 'static {
     ) -> Result<SpawnedClaudeBridge, ProviderError>;
 }
 
-/// 真实系统 Node 桥接启动器 / Production `ClaudeBridgeRunner` spawning `node bridge/claude/main.mjs`.
+/// Production `ClaudeBridgeRunner` spawning `node bridge/claude/main.mjs`.
 pub struct SystemClaudeBridgeRunner;
 
 /// Opt in with a mounted file; the parent never exports the credential.
@@ -142,7 +142,7 @@ impl SystemClaudeBridgeRunner {
             .transpose()?;
         let cleaned_script = harness_process::path_for_node(script_path);
         let node_bin = harness_process::path_for_node(node_bin);
-        // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
+        // The Node process is in a kill-on-close job object too, together with the claude process it starts.
         let build_cmd = || {
             let mut cmd = harness_process::command(node_bin.as_os_str());
             cmd.arg(cleaned_script.as_os_str());
@@ -255,7 +255,7 @@ impl SystemClaudeBridgeRunner {
 
         let child_kill = Arc::clone(&child_arc);
         let kill_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            // 区分服务端主动结束与进程自行退出 / Tell a requested kill apart from a crash.
+            // Tell a requested kill apart from a crash.
             eprintln!("[claude-bridge {pid}] kill requested");
             #[cfg(windows)]
             if let Some(job) = &job {
@@ -340,7 +340,8 @@ mod ui2_quota_tests {
         assert_eq!(v["observed_at_ms"], 100);
         assert_eq!(v["stale"], true);
     }
-    /// Ultra 20x 只有周额度：新的 claude:usage 快照没有 five_hour 时，旧的 five_hour 必须消失；限流事件仍按 id 合并。
+    /// Ultra 20x only has a weekly quota: a new claude:usage snapshot without five_hour removes the old one. Rate limit events
+    /// still merge by id.
     #[test]
     fn ultra_snapshot_without_five_hour_drops_stale_window() {
         let cache = Mutex::new(QuotaCache::default());
@@ -364,7 +365,7 @@ mod ui2_quota_tests {
         let v = &cache.lock().unwrap().reading;
         assert_eq!(v["windows"].as_array().unwrap().len(), 2);
     }
-    /// 空闲会话进程缓存的旧读数不得盖掉新读数。
+    /// The old reading of an idle session's process must not replace a newer one.
     #[test]
     fn superseded_turn_sample_does_not_replace_account_reading() {
         let cache = Mutex::new(QuotaCache::default());
@@ -526,8 +527,8 @@ pub(super) fn update_quota_cache(cache: &Mutex<QuotaCache>, value: &Value) {
     }
     let current = &mut cache.reading;
     if !windows.is_empty() {
-        // claude:usage 是完整快照：整体替换旧窗口，套餐没有的窗口（如 Ultra 20x 无 5 小时）不残留；
-        // rate_limit_event 只带单个窗口，继续按 id 合并。
+        // claude:usage is a full snapshot: it replaces all windows, so that none stays that the plan does not have (Ultra 20x has
+        // no 5 hours). A rate_limit_event has a single window and merges by id.
         // A claude:usage update is a full snapshot (Ultra 20x has no five_hour); rate_limit_event stays a per-id merge.
         let snapshot = windows.iter().any(|w| w["source"] == "claude:usage");
         let mut merged: std::collections::BTreeMap<String, Value> = if snapshot {

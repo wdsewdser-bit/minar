@@ -1,10 +1,11 @@
 //! OpenAI Chat Completions & DeepSeek compatible native adapter (SPEC 3.2, W07).
 //!
-//! 支持特性 / Supported features:
-//! - OpenAI 与 DeepSeek 双 Dialect：DeepSeek thinking 工具续轮回传 `reasoning_content`，OpenAI 绝不发送（B1）
-//! - 按模型能力校验 `ThinkingLevel`：OpenAI `Off` 发 `"none"`（拒绝 `o3` `Off`/`gpt-5` `XHigh`），DeepSeek `deepseek-reasoner` 拒绝 `Off`（B3）
-//! - DeepSeek 默认通道桶 `deepseek:api`，免费池显式白名单匹配（U2）；端到端 `quota_bucket_id` 与未知缓存写语义（U1/U3）
-//! - `[DONE]` + `finish_reason` 完整性校验与提前 EOF 丢弃未确认工具调用（S2）、O1 图像解析与 SEC1/SEC2
+//! Supported features:
+//! - Two dialects: DeepSeek gets its `reasoning_content` back while a tool loop runs, OpenAI never does.
+//! - Thinking levels by model: OpenAI sends `Off` as `"none"` where the model has it; `deepseek-reasoner` has no `Off`.
+//! - DeepSeek uses the quota bucket `deepseek:api`, only the listed free models the free one. Unknown cache writes stay
+//!   unknown.
+//! - A stream without a `finish_reason` was cut off: tool calls that were not confirmed are dropped with an error.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,7 +35,7 @@ use crate::{
     ImageResolver,
 };
 
-/// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
+/// Dialect for OpenAI-compatible Chat Completions adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatCompletionsDialect {
@@ -42,7 +43,7 @@ pub enum ChatCompletionsDialect {
     DeepSeek,
 }
 
-/// Chat Completions 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration of the adapter. `Debug` hides `api_key`.
 /// Configuration for `ChatCompletionsProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct ChatCompletionsConfig {
@@ -100,7 +101,7 @@ impl ChatCompletionsConfig {
             cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
             strip_historical_thinking: true,
             stream_include_usage: true,
-            // U2: DeepSeek 通道默认桶必须为 deepseek:api（免费池仅走显式模型白名单）。
+            // The free pool is only for the models in its list, everything else uses deepseek:api.
             default_quota_bucket_id: QuotaBucketId::new("deepseek:api"),
             retry_policy: RetryPolicy::default(),
             http_timeouts: HttpTimeoutConfig::default(),
@@ -216,7 +217,6 @@ pub fn build_chat_completions_payload_with_options(
         payload.insert("stream_options".to_owned(), json!({ "include_usage": true }));
     }
 
-    // B3: 按 Dialect 与模型能力校验并设置思考参数。
     apply_chat_thinking_config(&mut payload, req, config, table)?;
 
     let tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
@@ -524,7 +524,7 @@ struct ActiveChatToolCall {
     arguments: String,
 }
 
-/// Chat Completions SSE 流解码器 / Stateful decoder for OpenAI/DeepSeek Chat Completions SSE streams.
+/// Stateful decoder for OpenAI/DeepSeek Chat Completions SSE streams.
 pub struct ChatCompletionsStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     tool_calls: Vec<ActiveChatToolCall>,
@@ -560,7 +560,7 @@ impl ChatCompletionsStreamDecoder {
             input_tokens: uncached_input,
             output_tokens,
             cache_read_tokens,
-            // U3: Chat Completions 不报告显式缓存写入，保留 unknown 状态。
+            // Chat Completions does not report cache writes: leave them unknown.
             cache_write_tokens: 0,
             reasoning_tokens,
             cache_write_known: false,
@@ -694,7 +694,7 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         if !self.is_answered() {
-            // S2: 提前 EOF 不得刷新未确认的 tool_calls，必须显式报协议错误。
+            // The stream ended early: a tool call that was not confirmed must not come out, this is an error.
             return Err(ProviderError::Protocol {
                 message: "Chat Completions SSE stream ended prematurely without a finish_reason".to_owned(),
             });
