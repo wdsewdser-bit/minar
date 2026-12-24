@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use harness_types::{clock, BlobRef};
 use rusqlite::Transaction;
 
-use crate::blobs::{get_blob_with_conn, put_blob_with_ref_in_tx_with_budget, DiskSpaceBudget, INLINE_BLOB_THRESHOLD};
+use crate::blobs::{get_blob_with_conn, put_blob_with_ref_in_tx_with_budget, INLINE_BLOB_THRESHOLD};
+use crate::disk_space::DiskSpaceBudget;
 use crate::{Store, StoreError};
 
 /// Stores blobs for one write transaction. Files it creates are removed again if the transaction fails.

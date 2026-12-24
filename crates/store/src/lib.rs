@@ -3,8 +3,11 @@
 pub mod attachments;
 pub mod blobs;
 mod cached_sql;
+mod disk_space;
 mod event_contract;
+mod event_links;
 pub mod event_log;
+mod evidence;
 pub mod job_notifications;
 pub mod message_cleanup;
 pub mod meta;
@@ -21,14 +24,14 @@ pub mod writer;
 use harness_types::RpcErrorCode;
 use thiserror::Error;
 
-pub use blobs::{
-    is_bare_blake3_hex, is_valid_disk_blob, issue_evidence_handle_in_tx, link_event_blob_in_tx, link_event_blobs_in_tx,
-    read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, BlobRecord, BlobStorageKind, EvidenceAnchor,
-    EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice, DEFAULT_MAX_HANDLE_READ_BYTES,
-    DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, INLINE_BLOB_THRESHOLD, MAX_EVIDENCE_SLICE_BYTES, RUN_CODE_OUTPUT_SOURCE,
-    SUBAGENT_REPORT_SOURCE,
-};
+pub use blobs::{is_bare_blake3_hex, is_valid_disk_blob, BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
 pub use cached_sql::CachedSql;
+pub use event_links::{link_event_blob_in_tx, link_event_blobs_in_tx};
+pub use evidence::{
+    issue_evidence_handle_in_tx, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, EvidenceAnchor,
+    EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice, DEFAULT_MAX_HANDLE_READ_BYTES,
+    DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE,
+};
 pub use job_notifications::{
     enqueue_job_notification_in_tx, mark_job_notification_delivered_in_tx, withdraw_reverted_job_notifications,
     JobNotificationRecord,
