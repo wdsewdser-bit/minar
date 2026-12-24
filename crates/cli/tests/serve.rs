@@ -94,7 +94,7 @@ fn saved_lan_without_cli_override_and_no_open_survives_missing_interface() {
     }
     let log = std::fs::read_to_string(log_path).unwrap();
     assert!(log.contains("10.255.255.254"));
-    assert!(!log.contains("browser launch command"));
+    assert!(!log.contains("browser"));
     assert!(!log.contains("#local="));
 }
 #[test]
