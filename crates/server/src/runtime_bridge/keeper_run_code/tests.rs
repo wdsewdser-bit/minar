@@ -135,8 +135,16 @@ fn an_unanswered_poll_does_not_end_the_script() {
 fn a_frame_written_in_time_counts_after_the_deadline() {
     let wire = Wire { unanswered: 2.into(), ..Default::default() };
     let mut guest = Guest { deadline_ms: 0, ..guest(&wire, READY) };
-    guest.wait_ready(&wire, &CancellationToken::new()).unwrap();
+    guest.wait_ready(&wire, &CancellationToken::new(), Duration::from_secs(60)).unwrap();
     assert!(matches!(guest.look(&wire), Err(ToolsError::RunCode { code, .. }) if code == "TIMEOUT"));
+}
+
+#[test]
+fn a_runner_that_is_not_ready_in_time_ran_nothing_of_the_program() {
+    let wire = Wire::default();
+    let mut guest = Guest { deadline_ms: 0, ..guest(&wire, b"") };
+    let error = guest.wait_ready(&wire, &CancellationToken::new(), Duration::from_secs(60)).unwrap_err().to_string();
+    assert!(error.starts_with("RUNNER_NOT_STARTED") && error.contains("nothing of this program ran"), "{error}");
 }
 
 #[test]
