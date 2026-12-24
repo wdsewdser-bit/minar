@@ -15,56 +15,25 @@ export function createBridgeServer({
   stderr = process.stderr,
   sessionOptions = {},
   onShutdown = null,
+  onOutputClosed = null,
   flushTimeoutMs = 5000,
 } = {}) {
   const inFlightWrites = new Set();
   const writeWaiters = new Set();
 
+  // Without a listener, a host that closes stdout would crash the process before the session has
+  // stopped its Claude process.
+  stdout.on("error", () => onOutputClosed?.());
+
   const writeLine = (obj) => {
     if (stdout.writableEnded || stdout.destroyed) return Promise.resolve();
     const frame = JSON.stringify(obj) + "\n";
-
-    const p = new Promise((resolve) => {
-      let cbDone = false;
-      let drainDone = false;
-      const finish = () => {
-        if (cbDone && drainDone) resolve();
-      };
-      const onError = () => {
-        cbDone = true;
-        drainDone = true;
-        resolve();
-      };
-
-      let ok = true;
-      try {
-        ok = stdout.write(frame, () => {
-          cbDone = true;
-          stdout.off?.("error", onError);
-          finish();
-        });
-      } catch {
-        onError();
-        return;
-      }
-
-      if (ok) {
-        drainDone = true;
-        finish();
-      } else {
-        stdout.once?.("error", onError);
-        stdout.once?.("drain", () => {
-          drainDone = true;
-          stdout.off?.("error", onError);
-          finish();
-        });
-      }
-    });
-
-    inFlightWrites.add(p);
+    // The callback also runs when the stream fails; nobody is left to read the frame then.
+    const written = new Promise((resolve) => stdout.write(frame, () => resolve()));
+    inFlightWrites.add(written);
     for (const notify of writeWaiters) notify();
-    p.finally(() => inFlightWrites.delete(p));
-    return p;
+    written.finally(() => inFlightWrites.delete(written));
+    return written;
   };
 
   async function flushStdout(timeoutMs = flushTimeoutMs) {
@@ -377,6 +346,11 @@ if (isMain) {
     );
   }
   let exitScheduled = false;
+  const finish = () => {
+    if (exitScheduled) return;
+    exitScheduled = true;
+    void finishBridgeOnEof(server);
+  };
   const server = createBridgeServer({
     onShutdown: (exitCode) => {
       if (!exitScheduled) {
@@ -384,6 +358,7 @@ if (isMain) {
         process.exit(exitCode);
       }
     },
+    onOutputClosed: finish,
   });
 
   // 服务端拉起时才有这个变量，跑测试或手动启动不清理 / Only the Harness host sets this, so tests and manual runs never sweep.
@@ -393,9 +368,5 @@ if (isMain) {
     });
   }
 
-  process.stdin.on("end", () => {
-    if (exitScheduled) return;
-    exitScheduled = true;
-    void finishBridgeOnEof(server);
-  });
+  process.stdin.on("end", finish);
 }
