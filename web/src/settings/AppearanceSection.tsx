@@ -1,4 +1,5 @@
 import { For, Show } from "solid-js";
+import { Choices } from "../components/Choices.tsx";
 import { ACCENTS, type AccentPref, type ThemePref } from "../prefs.ts";
 import { Toggle } from "../ui.tsx";
 
@@ -10,52 +11,19 @@ export interface AppearanceState {
   local: boolean;
 }
 
-const THEME_CARDS: ReadonlyArray<{
-  id: ThemePref;
-  label: string;
-  sub: string;
-  bg: string;
-  surface: string;
-  text: string;
-  dot: string;
-}> = [
-  {
-    id: "dark",
-    label: "曜石暗",
-    sub: "Obsidian Dark",
-    bg: "#0b0d12",
-    surface: "#161a23",
-    text: "#eef1f7",
-    dot: "#2dd4bf",
-  },
-  {
-    id: "light",
-    label: "纸白亮",
-    sub: "Ivory Light",
-    bg: "#faf9f5",
-    surface: "#ffffff",
-    text: "#18181b",
-    dot: "#0f766e",
-  },
-  {
-    id: "charcoal",
-    label: "暖炭暗",
-    sub: "Charcoal Dark",
-    bg: "#171614",
-    surface: "#22201d",
-    text: "#f2efe9",
-    dot: "#e08a5f",
-  },
-  {
-    id: "system",
+const THEME_CARDS = {
+  dark: { label: "曜石暗", sub: "Obsidian Dark", bg: "#0b0d12", surface: "#161a23", dot: "#2dd4bf" },
+  light: { label: "纸白亮", sub: "Ivory Light", bg: "#faf9f5", surface: "#ffffff", dot: "#0f766e" },
+  charcoal: { label: "暖炭暗", sub: "Charcoal Dark", bg: "#171614", surface: "#22201d", dot: "#e08a5f" },
+  system: {
     label: "跟随系统",
     sub: "Auto",
     bg: "linear-gradient(135deg,#0b0d12 50%,#faf9f5 50%)",
     surface: "#8b93f8",
-    text: "#888",
     dot: "#8b93f8",
   },
-];
+};
+const THEME_IDS = Object.keys(THEME_CARDS) as ThemePref[];
 
 export function AppearanceSection(props: {
   appearance: AppearanceState;
@@ -73,16 +41,18 @@ export function AppearanceSection(props: {
           </div>
         </div>
 
-        <div class="sv2-theme-grid" role="radiogroup" aria-label="主题">
-          <For each={THEME_CARDS}>
-            {(t) => (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={props.appearance.theme === t.id}
-                class={`sv2-theme-card${props.appearance.theme === t.id ? " on" : ""}`}
-                onClick={() => props.onEdit({ theme: t.id })}
-              >
+        <Choices
+          label="主题"
+          class="sv2-theme-grid"
+          optionClass="sv2-theme-card"
+          options={THEME_IDS}
+          value={props.appearance.theme}
+          onChange={(theme) => props.onEdit({ theme })}
+        >
+          {(id) => {
+            const t = THEME_CARDS[id];
+            return (
+              <>
                 <span class="sv2-theme-preview" style={{ background: t.bg }} aria-hidden="true">
                   <span class="sv2-theme-bar" style={{ background: t.surface }} />
                   <span class="sv2-theme-dot" style={{ background: t.dot }} />
@@ -91,10 +61,10 @@ export function AppearanceSection(props: {
                   <strong>{t.label}</strong>
                   <small>{t.sub}</small>
                 </span>
-              </button>
-            )}
-          </For>
-        </div>
+              </>
+            );
+          }}
+        </Choices>
 
         <div class="sv2-card-body">
           <div class="row">

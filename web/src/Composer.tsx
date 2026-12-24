@@ -1,5 +1,6 @@
 import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
 import { pasteHandling } from "./attachmentsCore.ts";
+import { Choices } from "./components/Choices.tsx";
 import type { DecisionSettings } from "./decisionCore.ts";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
 import type { ProviderStatus } from "./providerCore.ts";
@@ -365,28 +366,18 @@ export function PermissionTag(props: { policyId?: string; disabled?: boolean; on
 /** 回合运行中才出现：排队 / 插话 / Queue-or-steer switch, only while a run is active. */
 export function DeliveryToggle(props: { value: "queue" | "steer"; onChange: (v: "queue" | "steer") => void }) {
   return (
-    <div class="segmented mini" role="radiogroup" aria-label="运行中发送方式">
-      <button
-        type="button"
-        role="radio"
-        aria-checked={props.value === "queue"}
-        class={props.value === "queue" ? "on" : ""}
-        title="等当前工具结束后送达"
-        onClick={() => props.onChange("queue")}
-      >
-        排队
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={props.value === "steer"}
-        class={props.value === "steer" ? "on" : ""}
-        title="打断当前输出立即送达，运行中的工具转入后台"
-        onClick={() => props.onChange("steer")}
-      >
-        插话
-      </button>
-    </div>
+    <Choices
+      label="运行中发送方式"
+      class="segmented mini"
+      options={["queue", "steer"]}
+      value={props.value}
+      onChange={props.onChange}
+      attrs={(id) => ({
+        title: id === "queue" ? "等当前工具结束后送达" : "打断当前输出立即送达，运行中的工具转入后台",
+      })}
+    >
+      {(id) => (id === "queue" ? "排队" : "插话")}
+    </Choices>
   );
 }
 

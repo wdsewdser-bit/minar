@@ -934,7 +934,7 @@ test("B17. an empty filter says what is missing instead of “还没有会话”
       onRename: noop,
       onDelete: noop,
     });
-    findAll(root, (node) => node.props.role === "tab" && textOf(node) === pill)[0].props.onClick();
+    findAll(root, (node) => node.props.role === "radio" && textOf(node) === pill)[0].props.onClick();
     const hint = findAll(root, (node) => node.props.class === "empty-hint")
       .map(textOf)
       .join();

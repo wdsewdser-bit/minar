@@ -22,6 +22,13 @@ export class FakeBackend {
       available_models: [],
     }),
     "session.list": () => ({ items: this.sessions, directory_gseq: String(this.gseq) }),
+    "session.events": ({ session_id, after_seq = "0", before_seq, limit = 500 }) => {
+      const timeline = this.timelines.get(session_id) ?? [];
+      const wanted = timeline.slice(Number(after_seq), before_seq ? Number(before_seq) - 1 : undefined);
+      const events = wanted.slice(0, limit);
+      const next_cursor = events.length < wanted.length ? events.at(-1)!.seq : null;
+      return { events, through_seq: String(timeline.length), next_cursor };
+    },
   };
   private readonly timelines = new Map<string, DurableEvent[]>();
   private readonly sockets = new Set<BackendSocket>();

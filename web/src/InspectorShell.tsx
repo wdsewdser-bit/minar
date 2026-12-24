@@ -35,7 +35,7 @@ export function InspectorShell(
         {...layer()}
       >
         <InspectorTabs active={props.active} counts={props.counts} onTab={props.onTab} onClose={props.onClose} />
-        <div class="insp-body" role="tabpanel">
+        <div class="insp-body" id="insp-panel" role="tabpanel" aria-labelledby={`insp-tab-${props.active}`}>
           {props.children}
         </div>
       </aside>

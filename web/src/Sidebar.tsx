@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
-import { type SessionGroupPref, sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
+import { Choices } from "./components/Choices.tsx";
+import { sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
 import { shortcut } from "./shortcut.ts";
 import { shortWorkspaceLabel } from "./state.tsx";
 import { sessionSortAtMs } from "./stateCore.ts";
@@ -34,10 +35,6 @@ export interface SessionPanelProps {
  * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
  */
 const OFFLINE_HINT = "连接已断开：已加载的会话仍可浏览，恢复连接后再操作";
-const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [
-  ["time", "按时间"],
-  ["project", "按项目"],
-];
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
 
@@ -47,16 +44,24 @@ const PILL_EMPTY = {
   attn: "没有等你批准的会话",
   auto: "没有自动化创建的会话",
 };
+type Pill = keyof typeof PILL_EMPTY;
+const PILLS = Object.keys(PILL_EMPTY) as Pill[];
 const META_ATTN = "等你批准";
 const META_RUN = "运行中";
 const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
 
 export function SessionPanel(props: SessionPanelProps) {
   const [query, setQuery] = createSignal("");
-  const [pillFilter, setPillFilter] = createSignal<"all" | "running" | "attn" | "auto">("all");
+  const [pillFilter, setPillFilter] = createSignal<Pill>("all");
   const archivedView = () => props.filter === "archived";
   const runningCount = createMemo(() => props.parts.active.filter((s) => !!s.activeRunId).length);
   const attnCount = createMemo(() => props.parts.active.filter((s) => s.pendingPermissions.length > 0).length);
+  const pillText: Record<Pill, () => string> = {
+    all: () => "全部",
+    running: () => `运行${runningCount() ? ` ${runningCount()}` : ""}`,
+    attn: () => `待批${attnCount() ? ` ${attnCount()}` : ""}`,
+    auto: () => "自动",
+  };
   const list = createMemo(() => {
     const base = filterSessions(props.parts, props.filter, query()).filter((s) => {
       if (archivedView()) return true;
@@ -171,44 +176,17 @@ export function SessionPanel(props: SessionPanelProps) {
         />
       </label>
       <Show when={!archivedView()}>
-        <div class="filter-strip" role="tablist" aria-label="会话筛选">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "all"}
-            class={`filter-pill${pillFilter() === "all" ? " active" : ""}`}
-            onClick={() => setPillFilter("all")}
-          >
-            全部
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "running"}
-            class={`filter-pill${pillFilter() === "running" ? " active" : ""}`}
-            onClick={() => setPillFilter("running")}
-          >
-            运行{runningCount() ? ` ${runningCount()}` : ""}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "attn"}
-            class={`filter-pill${pillFilter() === "attn" ? " active" : ""}`}
-            onClick={() => setPillFilter("attn")}
-          >
-            待批{attnCount() ? ` ${attnCount()}` : ""}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "auto"}
-            class={`filter-pill${pillFilter() === "auto" ? " active" : ""}`}
-            onClick={() => setPillFilter("auto")}
-          >
-            自动
-          </button>
-        </div>
+        <Choices
+          label="会话筛选"
+          class="filter-strip"
+          optionClass="filter-pill"
+          onClass="active"
+          options={PILLS}
+          value={pillFilter()}
+          onChange={setPillFilter}
+        >
+          {(id) => pillText[id]()}
+        </Choices>
       </Show>
       <div class="side-head">
         <Show when={archivedView()} fallback={<span>会话</span>}>
@@ -217,21 +195,15 @@ export function SessionPanel(props: SessionPanelProps) {
             <span>已归档</span>
           </button>
         </Show>
-        <div class="segmented mini" role="radiogroup" aria-label="会话分组方式">
-          <For each={GROUPS}>
-            {([key, label]) => (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={sessionGroupPref() === key}
-                class={sessionGroupPref() === key ? "on" : ""}
-                onClick={() => setSessionGroupPref(key)}
-              >
-                {label}
-              </button>
-            )}
-          </For>
-        </div>
+        <Choices
+          label="会话分组方式"
+          class="segmented mini"
+          options={["time", "project"]}
+          value={sessionGroupPref()}
+          onChange={setSessionGroupPref}
+        >
+          {(id) => (id === "time" ? "按时间" : "按项目")}
+        </Choices>
       </div>
       <div class="session-list" role="navigation" aria-label="会话列表">
         <For each={ids()} fallback={<p class="empty-hint">{emptyText()}</p>}>
