@@ -5,6 +5,7 @@ use super::*;
 mod approval;
 mod call;
 mod gateway_call;
+mod kept_call;
 mod mcp;
 mod names;
 mod report;
@@ -13,7 +14,10 @@ mod soft_gate;
 
 pub(super) use call::{card_output, failed, CallResult, ToolCall};
 pub(super) use gateway_call::gateway_slump_signal;
-pub(super) use names::{canonical_permission_action, is_file_write_tool, is_mutating_tool, is_supported_gateway_tool};
+pub(super) use kept_call::{kept_script_lifetime, KeptCalls, KEPT_WAIT};
+pub(super) use names::{
+    canonical_permission_action, is_file_write_tool, is_mutating_tool, is_supported_gateway_tool, switched_off,
+};
 pub(super) use run_code::{default_timeout, timed_out, RunCodeWorkerResult, Script, ScriptRun};
 pub(crate) use soft_gate::HIGH_CONTEXT_STALL_MESSAGE;
 pub(super) use soft_gate::{WHOLE_FILE_READ_HINT_MIN_BYTES, WHOLE_FILE_READ_HINT_MIN_LINES};
@@ -89,6 +93,7 @@ impl SessionToolRunner {
             keeper_bash_enabled: Arc::new(AtomicBool::new(false)),
             script_lane: Default::default(),
             keeper_run_code: Default::default(),
+            kept_calls: Default::default(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             readonly_tool_access: None,
@@ -123,7 +128,6 @@ impl SessionToolRunner {
         self.gateway.lock().expect("gateway").set_job_wake_notify(notify);
     }
 
-    /// 挂接共享的观察缓冲；测试构造的运行器默认持有一份独立缓冲。
     /// Attach shared observation buffers; runners built by tests keep a private pair by default.
     pub(crate) fn attach_mcp_host(&mut self, host: Arc<harness_tools::mcp::McpHost>) {
         self.mcp_host = Some(host);
@@ -169,12 +173,17 @@ impl SessionToolRunner {
 impl ToolRunner for SessionToolRunner {
     fn hot_wait_ref(&self, call: &CallId) -> Option<Value> {
         self.hot_child_wait_ref(call)
+            .or_else(|| self.hold_kept_call(call))
             .or_else(|| self.jobs.hot_keeper_wait(call).map(|wait| json!({"kind":"keeper_job","wait":wait})))
             .or_else(|| (!self.is_subagent).then(|| self.permissions.hot_wait_ref(&self.session_id, call)).flatten())
     }
     fn restore_hot_wait(&self, call: &CallId, wait: &Value) -> std::result::Result<(), String> {
         match wait["kind"].as_str() {
             Some("child") => self.restore_hot_child_wait(call, wait),
+            Some(KEPT_WAIT) => {
+                self.expect_kept_call(call);
+                Ok(())
+            }
             Some("keeper_job") => {
                 let saved = serde_json::from_value(wait["wait"].clone())
                     .map_err(|e| format!("invalid keeper job wait: {e}"))?;
@@ -248,6 +257,10 @@ impl ToolRunner for SessionToolRunner {
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
         (self.readonly_tool_access.is_none() && !self.is_subagent && self.api_child.is_none())
             .then(|| self.jobs.clone())
+    }
+
+    fn cancel_jobs(&self) {
+        self.jobs.cancel_all();
     }
 
     fn hot_deploy_tool_schema(&self) -> Option<Value> {
@@ -423,7 +436,12 @@ impl SessionToolRunner {
             }
             let artifact = (name == "read" && child.claude.is_none()).then(|| self.receipt_job()).flatten();
             let original_call = call_id.clone();
-            let future = self.execute(call_id, name.clone(), input.clone(), cancel);
+            let kept = self.keeps_calls_of(&name);
+            let future = if kept {
+                self.run_kept(run, call_id, name.clone(), input.clone(), cancel)
+            } else {
+                self.execute(call_id, name.clone(), input.clone(), cancel)
+            };
             return Box::pin(async move {
                 let _active = child.activity.start();
                 let mut result = future.await;
@@ -438,7 +456,8 @@ impl SessionToolRunner {
                         result.output.push_str(&handle);
                     }
                 }
-                if name != "report" {
+                // `execute` notes the finding of a Claude child itself.
+                if name != "report" && (kept || child.claude.is_none()) {
                     child.tool_finding(&name, &input, &result);
                 }
                 result
@@ -544,45 +563,41 @@ impl ToolCall {
     /// available, may it run, does the soft gate object.
     async fn run(self: &Arc<Self>) -> CallResult {
         let (runner, name) = (&self.runner, self.name.as_str());
-        // An approval that was open when a hot switch moved this call here: its card and arguments are recorded.
-        let resumed = runner.permissions.take_hot_wait(runner.permission_session(), &self.id, name);
-        if resumed.is_none() {
+        // The card and the arguments of a call that a hot switch moved here are recorded already.
+        let moved = runner.permissions.take_hot_wait(runner.permission_session(), &self.id);
+        if moved.is_none() {
             // Kept for this turn, to see later whether the prefetched files covered what the model asked for.
             runner.observations.record_tool_input(&self.input);
         }
         match name {
             "subagent" => return self.subagent().await,
             "report" => return self.report().await,
-            _ if resumed.is_none() => self.card("running", self.started()),
+            _ if moved.is_none() => self.card("running", self.started()),
             _ => (),
         }
         if name == "run_code" {
             return self.run_code().await;
         }
         if harness_tools::mcp::is_mcp_tool_name(name) {
-            return self.run_mcp().await;
+            return self.run_mcp(moved).await;
         }
         if !is_supported_gateway_tool(name) {
             return Err(self.fail(format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not available")));
         }
         let tool = canonical_permission_action(name);
-        let switched_off = match tool {
+        match tool {
             "session_logs" => return self.session_logs().await,
-            "browser" => return browser::execute(self).await,
-            "patch_proof" => (!self.features.proof_carrying_patch).then_some("proof_carrying_patch"),
-            "verify_targets" => (!self.features.targeted_verify).then_some("targeted_verify"),
-            _ => None,
-        };
-        if let Some(feature) = switched_off {
-            return Err(self.fail(format!(
-                "CAPABILITY_UNSUPPORTED: tool '{tool}' is disabled (HarnessFeatures::{feature} = false)"
-            )));
+            "browser" => return browser::execute(self, moved).await,
+            _ => (),
+        }
+        if let Some(message) = switched_off(name, &self.features) {
+            return Err(self.fail(message));
         }
         // Refused here with the parser that execution uses, so nobody is asked about a call that cannot run.
         if tool == "bash" {
             harness_tools::BashCall::parse(&self.input).map_err(|error| self.fail(error.to_string()))?;
         }
-        self.approve(resumed).await?;
+        self.approve(moved).await?;
         let path_safe = !self.features.soft_gate
             || !matches!(tool, "read" | "write" | "edit" | "grep" | "glob")
             || self.input["path"]

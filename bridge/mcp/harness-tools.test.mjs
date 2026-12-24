@@ -326,6 +326,7 @@ test("tools/call handles unreachable endpoint cleanly with isError=true", async 
   const client = startStdioClient({
     HARNESS_MCP_ENDPOINT: "http://127.0.0.1:1/mcp/tool",
     HARNESS_MCP_TOKEN: "tok-x",
+    HARNESS_MCP_HANDOFF_TIMEOUT_MS: "1",
   });
   try {
     const list = await client.call("tools/list");
@@ -436,6 +437,44 @@ test("hot handoff resends only after keeper verdict; JSON-RPC id is not the key"
   seen = [];
   assert.equal((await invoke()).isError, true);
   assert.equal(seen.length, 1, "an ordinary disconnect is never an instruction to replay");
+});
+
+function answerCalls(onCall = () => {}) {
+  return http.createServer((req, res) => {
+    req.resume().on("end", () => {
+      res.end(JSON.stringify({ ok: true, output: "ran" }));
+      onCall(req);
+    });
+  });
+}
+
+const readCall = { name: "read", arguments: { path: "a.txt" }, call_id: "1" };
+
+test("a tool call never goes out on a connection that the last brain closes", async (t) => {
+  const { forwardToolCall } = await import("./harness-tools.mjs");
+  // After a hot switch the old brain closes its idle connections. The adapter may send its next call before it knows.
+  const brain = answerCalls((req) => req.socket.end());
+  await new Promise((resolve) => brain.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => brain.close(resolve)));
+  for (let call = 0; call < 3; call++) {
+    const reply = await forwardToolCall(`http://127.0.0.1:${brain.address().port}/mcp/tool`, "token", readCall);
+    assert.deepEqual(reply, { content: [{ type: "text", text: "ran" }], isError: false });
+  }
+});
+
+test("a tool call waits for the next brain while nobody listens on the port", async (t) => {
+  const { forwardToolCall } = await import("./harness-tools.mjs");
+  let calls = 0;
+  const brain = answerCalls(() => calls++);
+  await new Promise((resolve) => brain.listen(0, "127.0.0.1", resolve));
+  const { port } = brain.address();
+  await new Promise((resolve) => brain.close(resolve));
+  t.after(() => new Promise((resolve) => brain.close(resolve)));
+  const reply = forwardToolCall(`http://127.0.0.1:${port}/mcp/tool`, "token", readCall);
+  const opens = setTimeout(() => brain.listen(port, "127.0.0.1"), 300);
+  t.after(() => clearTimeout(opens));
+  assert.deepEqual(await reply, { content: [{ type: "text", text: "ran" }], isError: false });
+  assert.equal(calls, 1);
 });
 
 test("stdin end aborts all pending in-flight requests cleanly and exits 0", { timeout: 5000 }, async (t) => {

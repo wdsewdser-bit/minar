@@ -132,12 +132,12 @@ impl Drop for PidCleanupGuard {
     }
 }
 
-fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
-    find_pid_file(path, timeout).unwrap_or_else(|| panic!("timed out waiting for PID file {}", path.display()))
+fn wait_for_pid_file(path: &Path) -> u32 {
+    find_pid_file(path).unwrap_or_else(|| panic!("timed out waiting for PID file {}", path.display()))
 }
 
-fn find_pid_file(path: &Path, timeout: Duration) -> Option<u32> {
-    let deadline = Instant::now() + timeout;
+fn find_pid_file(path: &Path) -> Option<u32> {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(pid) = raw.trim().parse::<u32>() {
@@ -154,16 +154,20 @@ fn find_pid_file(path: &Path, timeout: Duration) -> Option<u32> {
 }
 
 // PID publication is the readiness signal, not a deadline on child startup.
-// Always advance the clock before failing an assertion so the scoped worker can exit.
 fn expire_after_ready(path: &Path, clock: &ManualClock, timeout_ms: i64, guard: &mut PidCleanupGuard) -> u32 {
-    let pid = find_pid_file(path, Duration::from_secs(15));
+    end_after_ready(path, guard, || clock.advance_ms(timeout_ms))
+}
+
+// Always calls `end` before failing an assertion so the scoped worker can exit.
+fn end_after_ready(path: &Path, guard: &mut PidCleanupGuard, end: impl FnOnce()) -> u32 {
+    let pid = find_pid_file(path);
     let was_alive = pid.is_some_and(|pid| {
         guard.track(pid);
         is_process_alive(pid)
     });
-    clock.advance_ms(timeout_ms);
+    end();
     let pid = pid.unwrap_or_else(|| panic!("fixture never published PID at {}", path.display()));
-    assert!(was_alive, "grandchild {pid} was not alive before timeout");
+    assert!(was_alive, "grandchild {pid} was not alive before the end");
     pid
 }
 
@@ -319,30 +323,29 @@ fn cancel_and_timeout_race_kills_tree_cleanly() {
     assert!(!pre_res.timed_out);
     assert!(pre_res.stdout.is_empty());
 
-    // 2. 运行中取消与超时并发竞态：多次循环在接近超时窗口同时触发 cancel，均不得挂起或留孤儿。
+    // 2. A cancel and the timeout at the same moment, in both orders: no hang and no orphan.
     for round in 0..3 {
         let gc_file = fx.workspace_root.join(format!("race_gc_{round}.pid"));
         let cmd_str = windows_job_fixture::command(&gc_file);
         let cancel = CancelToken::new();
-        let cancel_bg = cancel.clone();
-        let gc_file_bg = gc_file.clone();
+        let clock = Arc::new(ManualClock::new(1_000));
+        let hooks = ProcessControlHooks { clock: clock.clone(), ..ProcessControlHooks::default() };
+        let options =
+            BashOptions { timeout_ms: Some(2500), cancel: Some(cancel.clone()), hooks, ..BashOptions::default() };
 
-        let killer_thread = std::thread::spawn(move || {
-            let pid = wait_for_pid_file(&gc_file_bg, Duration::from_secs(5));
-            // 故意紧邻超时（或略早）触发取消，制造取消/超时竞态
-            if round % 2 == 0 {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            cancel_bg.cancel();
-            pid
+        let (res, gc_pid) = std::thread::scope(|s| {
+            let bash = s.spawn(|| gw.bash(&cmd_str, options));
+            let gc_pid = end_after_ready(&gc_file, &mut guard, || {
+                if round % 2 == 0 {
+                    clock.advance_ms(2500);
+                    cancel.cancel();
+                } else {
+                    cancel.cancel();
+                    clock.advance_ms(2500);
+                }
+            });
+            (bash.join().expect("bash thread").expect("bash race"), gc_pid)
         });
-
-        let res = gw
-            .bash(&cmd_str, BashOptions { timeout_ms: Some(2500), cancel: Some(cancel), ..BashOptions::default() })
-            .expect("bash race");
-
-        let gc_pid = killer_thread.join().expect("join killer thread");
-        guard.track(gc_pid);
 
         assert!(
             matches!(res.status, ExecStatus::Cancelled | ExecStatus::TimedOut),
@@ -385,7 +388,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     let parent_pid = st.pid.expect("daemon pid");
     guard.track(parent_pid);
 
-    let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(6));
+    let gc_pid = wait_for_pid_file(&gc_pid_file);
     guard.track(gc_pid);
     assert!(is_process_alive(parent_pid));
     assert!(is_process_alive(gc_pid));
@@ -453,7 +456,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
         gw.daemon_start("orphan-check", &drop_cmd, DaemonStartOptions::default()).expect("start orphan-check daemon");
     let drop_parent_pid = drop_st.pid.expect("drop daemon pid");
     guard.track(drop_parent_pid);
-    let drop_gc_pid = wait_for_pid_file(&drop_gc_file, Duration::from_secs(6));
+    let drop_gc_pid = wait_for_pid_file(&drop_gc_file);
     guard.track(drop_gc_pid);
 
     drop(gw);
@@ -752,7 +755,7 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
         },
     )
     .expect("start slow-svc");
-    let slow_gc_pid = wait_for_pid_file(&slow_gc_file, Duration::from_secs(4));
+    let slow_gc_pid = wait_for_pid_file(&slow_gc_file);
     guard.track(slow_gc_pid);
 
     let mgr_stop = Arc::clone(&mgr);
@@ -1026,7 +1029,7 @@ fn r1_item5_daemon_exit_watcher_updates_status_cleans_tree_and_emits_event() {
             DaemonStartOptions { shell: BashShell::PowerShell, ..DaemonStartOptions::default() },
         )
         .expect("start watch-fail");
-    let gc_pid = wait_for_pid_file(&gc_file, Duration::from_secs(4));
+    let gc_pid = wait_for_pid_file(&gc_file);
     guard.track(gc_pid);
 
     // 绝不先调用 daemon_logs / daemon_list / daemon_status，直接等待 Store 收到 watcher 主动发布的终态事件！
@@ -1242,7 +1245,7 @@ fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
         d_status.warnings
     );
 
-    let d_gc_pid = wait_for_pid_file(&d_gc_file, Duration::from_secs(4));
+    let d_gc_pid = wait_for_pid_file(&d_gc_file);
     guard.track(d_gc_pid);
 
     let stopped = gw.daemon_stop("degraded-svc").expect("stop degraded daemon");

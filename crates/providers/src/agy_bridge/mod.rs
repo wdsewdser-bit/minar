@@ -16,7 +16,6 @@ mod protocol;
 
 use bridge::AgySessionState;
 pub use bridge::*;
-use config::user_home_dir;
 pub use config::*;
 pub use process::*;
 use protocol::is_rate_limit_text;

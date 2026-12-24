@@ -203,6 +203,12 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
         None
     }
+    /// The session ends: stop the jobs that still run.
+    fn cancel_jobs(&self) {
+        if let Some(jobs) = self.bridge_job_registry() {
+            jobs.cancel_all();
+        }
+    }
     fn execute_in_turn_controlled(
         &self,
         run: &RunId,

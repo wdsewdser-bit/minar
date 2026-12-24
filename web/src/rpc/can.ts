@@ -1,6 +1,7 @@
 import { createMemo, getOwner, runWithOwner } from "solid-js";
 import { explainError } from "../lib/errors.ts";
 import { RpcError } from "./codec.ts";
+import type { RpcMethod } from "./methods.ts";
 
 /** What the server offers and what this device may do. */
 export interface Offer {
@@ -10,7 +11,7 @@ export interface Offer {
 }
 
 /** Whether the server offers a method and this device has every scope that is named after it. */
-export type Can = (method: string, ...scopes: string[]) => boolean;
+export type Can = (method: RpcMethod, ...scopes: string[]) => boolean;
 
 /** Why a read failed. A method that the server does not have is no failure: `can` answers false from then on. */
 export const readError = (err: unknown): string =>

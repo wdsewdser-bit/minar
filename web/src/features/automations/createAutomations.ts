@@ -1,16 +1,10 @@
-import { createMemo, createSignal } from "solid-js";
-import type { SafeRpc } from "../../appRpc.ts";
+import { createEffect, createMemo, createSignal, on } from "solid-js";
 import { createBusy } from "../../lib/busy.ts";
 import { type Can, readError } from "../../rpc/can.ts";
-import type { HarnessRpcClient } from "../../rpcCore.ts";
-import {
-  deleteAutomationRpc,
-  displayAutomationName,
-  listAutomationsRpc,
-  runAutomationRpc,
-  saveAutomationRpc,
-} from "../../workbenchRpc.ts";
-import type { AutomationInput, AutomationRecord } from "../../workbenchTypes.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
+import type { SafeRpc } from "../../rpc/safeRpc.ts";
+import type { AutomationInput, AutomationRecord } from "../../rpc/wire.ts";
+import { displayAutomationName } from "./automationName.ts";
 
 export type Automations = ReturnType<typeof createAutomations>;
 
@@ -19,6 +13,8 @@ export function createAutomations(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   ready: () => boolean;
+  /** Its tab shows how many tasks are switched on, whichever tab is open. */
+  inspectorOpen: () => boolean;
   can: Can;
   feedback: (message: string) => void;
   /** A run creates a session. */
@@ -41,7 +37,7 @@ export function createAutomations(opts: {
       setLoading(false);
     };
     setLoading(true);
-    await listAutomationsRpc(opts.client).then(
+    await opts.client.call("automation.list").then(
       ({ automations }) =>
         apply(() => {
           setItems(automations);
@@ -51,10 +47,21 @@ export function createAutomations(opts: {
     );
   };
 
+  /** Reads the list, unless that is already happening: the inspector and the tab that it opens with both ask. */
+  const load = () => {
+    if (!loading()) void refresh();
+  };
+  createEffect(
+    on(
+      () => opts.inspectorOpen() && available(),
+      (needed) => needed && load(),
+    ),
+  );
+
   /** Tells whether the task is saved. */
   const save = async (input: AutomationInput) => {
     const res = await runBusy(`save:${input.id ?? "new"}`, () =>
-      opts.safeRpc(() => saveAutomationRpc(opts.client, input)),
+      opts.safeRpc(() => opts.client.mutate("automation.save", { automation: input })),
     );
     if (!res?.ok) return false;
     opts.feedback(`自动化「${displayAutomationName(res.value.automation)}」已保存`);
@@ -64,7 +71,7 @@ export function createAutomations(opts: {
 
   const remove = (id: string) =>
     runBusy(`delete:${id}`, async () => {
-      const res = await opts.safeRpc(() => deleteAutomationRpc(opts.client, id));
+      const res = await opts.safeRpc(() => opts.client.mutate("automation.delete", { id }));
       if (!res.ok) return;
       opts.feedback("自动化模板已删除");
       void refresh();
@@ -72,7 +79,7 @@ export function createAutomations(opts: {
 
   const run = (id: string) =>
     runBusy(`run:${id}`, async () => {
-      const res = await opts.safeRpc(() => runAutomationRpc(opts.client, { id }));
+      const res = await opts.safeRpc(() => opts.client.mutate("automation.run", { id }));
       if (!res.ok) return;
       opts.feedback(`已触发自动化任务（会话 ${res.value.session_id.slice(0, 8)}）`);
       opts.onRun();
@@ -89,6 +96,8 @@ export function createAutomations(opts: {
     /** The running action and its task, for example "run:a1" or "save:new". */
     busy,
     can: (action: "save" | "delete" | "run") => opts.can(`automation.${action}`),
+    load,
+    /** Reads the list again, also after a change that a running read may have missed. */
     refresh,
     save,
     remove,

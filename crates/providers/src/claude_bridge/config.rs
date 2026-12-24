@@ -289,10 +289,6 @@ pub fn default_claude_bridge_script() -> Option<PathBuf> {
     None
 }
 
-pub(super) fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
-}
-
 /// 解析 Claude 配置目录（默认 `~/.claude`）/ Resolve Claude config directory.
 pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = configured {
@@ -304,7 +300,7 @@ pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    user_home_dir().map(|h| h.join(".claude"))
+    harness_process::user_home().map(|h| h.join(".claude"))
 }
 
 /// 计算与 Node `path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-')` 一致的项目目录 slug。

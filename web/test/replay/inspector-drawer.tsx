@@ -1,7 +1,7 @@
 import { createSignal, Show } from "solid-js";
 import { render } from "solid-js/web";
-import { InspectorShell } from "../../src/InspectorShell.tsx";
-import "../../src/styles.css";
+import { InspectorShell } from "../../src/features/inspector/InspectorShell.tsx";
+import "../../src/styles/base.css";
 import "../../src/styles/studio-v2.css";
 
 const [open, setOpen] = createSignal(false);

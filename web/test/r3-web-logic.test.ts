@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type CacheKeepaliveConfig, mergeKeepalive } from "../src/cacheKeepaliveCore.ts";
-import { HarnessRpcClient } from "../src/rpcCore.ts";
-import { createFieldDrafts } from "../src/settingsDraft.ts";
-import { runSaveItems, saveWithSecret } from "../src/settingsSave.ts";
-import { backendNotices, createInitialState, reduceState } from "../src/stateCore.ts";
-import { getSessionTimelineProjection } from "../src/turnCore.ts";
+import { runSaveItems, saveWithSecret } from "../src/features/settings/settingsSave.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { mergeKeepalive } from "../src/features/usage/cacheKeepalive.ts";
+import { createFieldDrafts } from "../src/lib/fieldDrafts.ts";
+import { HarnessRpcClient } from "../src/rpc/client.ts";
+import type { CacheKeepaliveConfig } from "../src/rpc/wire.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { backendNotices, createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("decision key is retained on failure, cleared on success, and a newer edit survives", async () => {
@@ -170,7 +172,11 @@ test("transport advances the checkpoint only after application through partial r
       if (note.type === "event") state = reduceState(state, { type: "event.received", event: note.event });
     },
   });
-  Object.assign(client, { appliedCursor: cursor, activeSubscribeMode: "resume", subscribePhase: "resume_pending" });
+  Object.assign(client.feed, {
+    appliedCursor: cursor,
+    activeSubscribeMode: "resume",
+    subscribePhase: "resume_pending",
+  });
   const deliver = (method: string, params: unknown) => {
     client.handleRawMessage(JSON.stringify({ method, params }));
     return client.appliedCursor?.gseq;

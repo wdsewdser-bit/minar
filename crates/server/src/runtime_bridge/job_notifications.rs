@@ -51,6 +51,7 @@ pub(super) struct NotificationWorker {
     urgent_task: tokio::task::JoinHandle<()>,
     urgent: mpsc::Sender<()>,
     inflight: Arc<Mutex<BTreeSet<String>>>,
+    running: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
     pub(super) rounds: tokio::sync::watch::Receiver<u64>,
 }
@@ -63,9 +64,12 @@ impl Drop for NotificationWorker {
     }
 }
 
+/// The account, provider and model of a turn.
+type JobRoute = (String, String, String);
+
 type Reply = oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>;
 
-/// Notices carried by a run adopted in a hot switch, held in flight until that run ends.
+/// Notices held in flight until the run that carries them ends. No other round delivers them meanwhile.
 #[derive(Default)]
 pub(super) struct CarriedNotices {
     inflight: Arc<Mutex<BTreeSet<String>>>,
@@ -73,6 +77,11 @@ pub(super) struct CarriedNotices {
 }
 
 impl CarriedNotices {
+    fn hold(inflight: &Arc<Mutex<BTreeSet<String>>>, ids: Vec<String>) -> Self {
+        inflight.lock().unwrap().extend(ids.iter().cloned());
+        Self { inflight: Arc::clone(inflight), ids }
+    }
+
     /// Release the notices once the adopted run has replied.
     pub(super) fn until(self, reply: Reply) -> Reply {
         if self.ids.is_empty() {
@@ -114,6 +123,8 @@ struct Drain {
     features: Arc<Mutex<HarnessFeatures>>,
     /// Notification IDs admitted by either loop, or carried by an adopted run, and not yet settled.
     inflight: Arc<Mutex<BTreeSet<String>>>,
+    /// Read-locked by every database step on a blocking thread, which goes on when its round is aborted.
+    running: Arc<tokio::sync::RwLock<()>>,
     /// A delayed re-wake for a skipped resume cue is pending (at most one per session).
     retry_armed: Arc<AtomicBool>,
     retry_attempt: AtomicU32,
@@ -148,13 +159,13 @@ impl NotificationWorker {
         let _ = (&mut self.task).await;
         let _ = (&mut self.busy_task).await;
         let _ = (&mut self.urgent_task).await;
+        let _ = self.running.write().await;
     }
 
     /// A run adopted in a hot switch already carries these notices, and they stay undelivered until
     /// it ends. Queued again, they would end that run early and then start no turn of their own.
     pub(super) fn carry(&self, ids: &[String]) -> CarriedNotices {
-        self.inflight.lock().unwrap().extend(ids.iter().cloned());
-        CarriedNotices { inflight: Arc::clone(&self.inflight), ids: ids.to_vec() }
+        CarriedNotices::hold(&self.inflight, ids.to_vec())
     }
 
     /// Deliver steer-policy notices (quota.wrap) now, even while a long turn is running.
@@ -172,7 +183,7 @@ impl NotificationWorker {
         mut busy_wake: mpsc::Receiver<()>,
     ) -> Self {
         let drain = Arc::new(Drain::new(svc, sid, handle, jobs, features));
-        let inflight = Arc::clone(&drain.inflight);
+        let (inflight, running) = (Arc::clone(&drain.inflight), Arc::clone(&drain.running));
         #[cfg(test)]
         let (round_tx, rounds) = tokio::sync::watch::channel(0);
         let main = Arc::clone(&drain);
@@ -221,13 +232,13 @@ impl NotificationWorker {
             urgent_task,
             urgent,
             inflight,
+            running,
             #[cfg(test)]
             rounds,
         }
     }
 }
 
-/// 额度收尾通知以插话（Steer）送达：在当前回合的步边界结束后立即开新回合，而不是等长回合自然结束。
 /// The quota wrap-up notice is delivered as a steer at the next step boundary, not after the turn ends.
 pub(super) fn notification_policy(kind: &str) -> Option<harness_runtime::InputPolicy> {
     (kind == "quota.wrap").then_some(harness_runtime::InputPolicy::Steer)

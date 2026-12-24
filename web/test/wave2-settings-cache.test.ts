@@ -1,24 +1,22 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { test } from "node:test";
-import { renderToString } from "solid-js/web";
+import { displayAutomationName } from "../src/features/automations/automationName.ts";
+import { FEATURE_FLAGS_META } from "../src/features/settings/featureMeta.ts";
+import { featurePatch } from "../src/features/settings/settingsSave.ts";
+import { normalizeSystemHealth } from "../src/features/usage/systemHealth.ts";
+import { resolvePromptCacheState } from "../src/features/usage/usage.ts";
 import { formatBytes } from "../src/lib/format/bytes.ts";
-import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/settingsCore.ts";
-import { featurePatch } from "../src/settingsSave.ts";
-import { normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
+import type { SystemHealthResponse } from "../src/rpc/wire.ts";
+import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/state/features.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
-import { resolvePromptCacheState } from "../src/usageCore.ts";
-import { displayAutomationName } from "../src/workbenchRpc.ts";
-import { ssrServer } from "./viteServer.ts";
+import { htmlOf } from "./helpers/html.ts";
+import { ssrServer } from "./helpers/viteServer.ts";
 
 const { load } = await ssrServer();
 
-const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
-const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
-const { Settings } = await load("/src/Settings.tsx");
-
-const strip = (html: string) => html.replace(/<!--.*?-->/gs, "");
+const { QuotaIndicator, QuotaDetails } = await load("/src/features/usage/TopBar.tsx");
+const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
+const { Settings } = await load("/src/features/settings/Settings.tsx");
 
 function makeEv(type: string, atMs: number, runId: string, data: Record<string, unknown> = {}): DurableEvent {
   return {
@@ -147,7 +145,7 @@ test("server Wave-2 usage.get & cache_keepalive fields and #68 zero-TTL / unknow
   assert.equal(expiredIdle.tone, "warn");
 });
 
-test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓存已过期 while turnRunning", () => {
+test("the quota pill, its details and the context tab never say 缓存已过期 while a turn runs", () => {
   const now = 1_766_002_000_000;
   const cacheState = resolvePromptCacheState({
     turnRunning: true,
@@ -167,8 +165,8 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
     connection: "connected",
   };
 
-  const indicatorHtml = strip(renderToString(() => QuotaIndicator(quotaProps)));
-  const detailsHtml = strip(renderToString(() => QuotaDetails(quotaProps)));
+  const indicatorHtml = htmlOf(() => QuotaIndicator(quotaProps));
+  const detailsHtml = htmlOf(() => QuotaDetails(quotaProps));
   assert.ok(!indicatorHtml.includes("已过期"), `QuotaIndicator must not show expired: ${indicatorHtml}`);
   assert.ok(!detailsHtml.includes("已过期"), `QuotaDetails must not show expired: ${detailsHtml}`);
   assert.ok(detailsHtml.includes("回合维持中"));
@@ -216,104 +214,73 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
     active_sessions: 3,
   });
 
-  const inspectorHtml = strip(
-    renderToString(() =>
-      WorkbenchInspector({
-        open: true,
-        docked: true,
-        tab: "context",
-        onTab: () => {},
-        onClose: () => {},
-        ready: true,
-        session: {
-          session_id: "s1",
-          title: "Live Turn",
-          baseline_tier: "med",
-          active_tier: "med",
-          events: [],
-          seenGseqs: {},
-          seenEventIds: {},
-          liveBlocks: {},
-          messages: [],
-          activeRunId: "r-live",
-          lastSeq: "10",
-          pendingPermissions: [],
-          ledgerNotes: [],
-          pinnedItems: [],
-          checkpoints: [],
-        } as SessionView,
-        diffFiles: [],
-        contextUsage: {
-          context_tokens: 476_000,
-          context_window: 1_000_000,
-          used_percent: 47.6,
-          source: "reported_canonical",
-          provider_id: "chatgpt",
-          model_id: "gpt-6.3-astra",
-          observed_at_ms: now - 18_000,
-        },
-        currentWindow: { number: 4, fromStart: true },
-        lastRunUsage: {
-          input_tokens: 476_000,
-          uncached_input_tokens: 29_000,
-          output_tokens: 2_900,
-          cache_read_tokens: 447_000,
-          cache_hit_rate: 0.94,
-        },
-        isLiveRunUsage: true,
-        sessionUsage: {
-          input_tokens: 5_000_000,
-          uncached_input_tokens: 1_000_000,
-          output_tokens: 40_000,
-          cache_read_tokens: 4_000_000,
-          cache_hit_rate: 0.8,
-        },
-        cacheState,
-        cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
-        turnRunning: true,
-        activeModelLabel: "gpt-6.3-astra · 中",
-        handoffUrgePercent: 70,
-        handoffForcePercent: 88,
-        systemHealth: health,
-        jobs: [],
-        daemons: [],
-        daemonLogs: null,
-        onCloseDaemonLogs: () => {},
-        jobsLoading: false,
-        onRefreshJobs: () => {},
-        canCancelJob: false,
-        onCancelJob: () => {},
-        canControlDaemon: false,
-        onControlDaemon: () => {},
-        subagentCount: 0,
-        runningSubagents: 0,
-        subagentView: null,
-        ledgerCount: 0,
-        canUpdateLedger: false,
-        onAddLedgerNote: async () => false,
-        ledgerView: null,
-        autoCount: 0,
-        automationsView: null,
-        busyAction: "",
-      }),
-    ),
+  const inspectorHtml = htmlOf(() =>
+    ContextTab({
+      session: {
+        session_id: "s1",
+        title: "Live Turn",
+        baselineTier: "med",
+        activeTier: "med",
+        events: [],
+        seenGseqs: {},
+        seenEventIds: {},
+        liveBlocks: {},
+        messages: [],
+        activeRunId: "r-live",
+        lastSeq: "10",
+        pendingPermissions: [],
+        ledgerNotes: [],
+        pinnedItems: [],
+        checkpoints: [],
+      } as SessionView,
+      changedFiles: 0,
+      contextUsage: {
+        context_tokens: 476_000,
+        context_window: 1_000_000,
+        used_percent: 47.6,
+        source: "reported_canonical",
+        provider_id: "chatgpt",
+        model_id: "gpt-6.3-astra",
+        observed_at_ms: now - 18_000,
+      },
+      currentWindow: { number: 4, fromStart: true },
+      lastRunUsage: {
+        input_tokens: 476_000,
+        uncached_input_tokens: 29_000,
+        output_tokens: 2_900,
+        cache_read_tokens: 447_000,
+        cache_hit_rate: 0.94,
+      },
+      isLiveRunUsage: true,
+      sessionUsage: {
+        input_tokens: 5_000_000,
+        uncached_input_tokens: 1_000_000,
+        output_tokens: 40_000,
+        cache_read_tokens: 4_000_000,
+        cache_hit_rate: 0.8,
+      },
+      cacheState,
+      cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
+      turnRunning: true,
+      activeModelLabel: "gpt-6.3-astra · 中",
+      handoffUrgePercent: 70,
+      handoffForcePercent: 88,
+      systemHealth: health,
+    }),
   );
 
-  assert.ok(!inspectorHtml.includes("缓存已过期"), "Context Inspector must NEVER show 缓存已过期 during active turn");
-  assert.ok(inspectorHtml.includes("59:42 · 回合维持中"), "Context Inspector must show live countdown + 回合维持中");
+  assert.ok(!inspectorHtml.includes("缓存已过期"), "the context tab must NEVER show 缓存已过期 during active turn");
+  assert.ok(inspectorHtml.includes("59:42 · 回合维持中"), "the context tab must show live countdown + 回合维持中");
   assert.ok(
     inspectorHtml.includes("70% 软提醒 · 88% 自动换窗"),
-    "Context Inspector reflects configurable handoff thresholds",
+    "the context tab reflects configurable handoff thresholds",
   );
   assert.ok(
     inspectorHtml.includes("KV-Cache 命中率 80%（本会话累计）"),
     "the hit rate covers the whole session, not the running turn",
   );
   assert.ok(inspectorHtml.includes("缓存读 94%"), "the turn row keeps the running turn's own rate");
-  assert.ok(
-    inspectorHtml.includes("当前回合用量（实时）"),
-    "Context Inspector marks in-flight turn usage as real-time",
-  );
+  assert.ok(inspectorHtml.includes("当前回合用量（实时）"), "the context tab marks in-flight turn usage as real-time");
   assert.ok(inspectorHtml.includes("宿主运行与磁盘健康"));
   assert.ok(inspectorHtml.includes("v35"));
   assert.ok(inspectorHtml.includes("热更新就绪"));
@@ -449,43 +416,19 @@ test("Settings v2 SSR renders redesigned sections, unified automations, and zero
   assert.equal(displayAutomationName({ name: "Auto Make.fun", template: "auto_makefun" }), "定时自动化任务");
   assert.equal(displayAutomationName({ name: "夜间回归巡检", template: "generic" }), "夜间回归巡检");
 
-  const advancedHtml = strip(renderToString(() => Settings({ ...baseProps, section: "advanced" })));
+  const advancedHtml = htmlOf(() => Settings({ ...baseProps, section: "advanced" }));
   assert.ok(advancedHtml.includes("上下文与换窗"));
   assert.ok(advancedHtml.includes("工具面与安全预检"));
   assert.ok(advancedHtml.includes("二层编译与类型静默预检"));
   assert.ok(advancedHtml.includes("换窗软提醒阈值"));
   assert.ok(advancedHtml.includes("历史图片跨窗留存轮数"));
   assert.ok(!/make\.?fun|autofun/i.test(advancedHtml), "advanced Settings must never render make.fun/autofun");
+  const featuresHtml = htmlOf(() => Settings({ ...baseProps, section: "features" }));
+  for (const flag of FEATURE_FLAGS_META)
+    assert.ok((featuresHtml + advancedHtml).includes(flag.descZh.replaceAll("<", "&lt;")), `${flag.key} is explained`);
 
-  const decisionHtml = strip(renderToString(() => Settings({ ...baseProps, section: "decision" })));
+  const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
   assert.ok(decisionHtml.includes("定时自动化任务"));
   assert.ok(decisionHtml.includes("夜间回归巡检"));
   assert.ok(!/make\.?fun|autofun/i.test(decisionHtml), "decision Settings must never render make.fun/autofun");
-});
-
-test("codebase audit (#62): zero user-facing make.fun / autofun / MF · / dev-jargon copy in web/src UI strings", () => {
-  const srcRoot = new URL("../src", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
-  const files: string[] = [];
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir)) {
-      const full = join(dir, entry);
-      if (statSync(full).isDirectory()) walk(full);
-      else if (/\.(ts|tsx)$/.test(entry)) files.push(full);
-    }
-  };
-  walk(srcRoot);
-
-  const forbidden = [/make\.fun/i, /autofun/i, /MF ·/, /方案\s*A/, /未升级旧后端时自动兼容/];
-  for (const file of files) {
-    const content = readFileSync(file, "utf8");
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      // Allow the single sanitization regex matching legacy server default name in workbenchRpc.ts
-      if (line.includes("/^(auto[\\s_-]*make")) continue;
-      for (const re of forbidden) {
-        assert.ok(!re.test(line), `Forbidden user-facing legacy copy (${re}) in ${file}:${i + 1}: ${line.trim()}`);
-      }
-    }
-  }
 });

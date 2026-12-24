@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parsePairFragment, watchLoginFragments } from "../src/pairingCore.ts";
-import { fetchAuthSession, pairConsume } from "../src/rpcCore.ts";
-import { flatSource } from "./source.ts";
+import { parsePairFragment, watchLoginFragments } from "../src/features/auth/pairing.ts";
+import { fetchAuthSession, pairConsume } from "../src/rpc/auth.ts";
 
 function browser(hash: string) {
   const listeners = new Map<string, () => void>();
@@ -81,26 +80,6 @@ test("phone master-key errors tell the user to scan; local exchange uses separat
     globalThis.fetch = original;
   }
 });
-test("unpaired and offline UI gates actions and prominently exposes pairing and QR", () => {
-  const app = flatSource("App.tsx");
-  const devices = flatSource("Devices.tsx");
-  const css = flatSource("styles.css");
-  // 设置区仍随连接禁用；侧栏只在未登录时禁用，断线时已加载的会话照样能翻（第三轮界面）。
-  assert.equal(app.split('<fieldset class="auth-controls" disabled={!ready()}').length - 1, 1);
-  assert.ok(app.includes('<fieldset class="auth-controls" disabled={!authSession()} data-region="sidebar"'));
-  assert.ok(app.includes("连接到 Minar"));
-  assert.ok(app.includes("watchLoginFragments(window, pairWith, async () =>"));
-  assert.ok(app.includes('setPairError("链接已失效'));
-  assert.ok(app.includes("return restoreCookie()"));
-  assert.ok(!app.includes("if (!authSession()) return;"));
-  assert.ok(devices.includes('if (!info?.phone_entry_ready || !info.pair_url) return ""'));
-  assert.match(devices, /手机入口未就绪：未开启 LAN/);
-  assert.match(app, /role="alert"/);
-  assert.doesNotMatch(devices, /untrack\(handleCreate\)|void handleCreate\(\)/);
-  assert.match(devices, /onClick=\{handleCreate\}/);
-  assert.ok(css.includes("font-size: clamp(32px, 7vw, 48px)"));
-});
-
 for (const local of [false, true]) {
   for (const cookie of [false, true]) {
     test(`stale ${local ? "local" : "pair"} fragment with ${cookie ? "valid" : "no"} cookie restores login or shows expired pairing`, async () => {

@@ -1,5 +1,5 @@
 //! A running Claude child, driven through the quota tick and a scripted bridge process.
-//! The native API child is covered in `subagent_background_tests.rs`, the AGY child in `w11_review_tests.rs`.
+//! The native API child is covered in `subagent_tests/background.rs`, the AGY child in `w11_review_tests.rs`.
 use super::super::tests::{child_notices, finished, fixture, fixture_lead, send, wait_reset, MODEL, PROVIDER};
 use super::*;
 use crate::runtime_bridge::w11_review_tests::Fixture;

@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
-import { DecisionSection } from "../../src/DecisionSettings.tsx";
-import type { DecisionSettings } from "../../src/decisionCore.ts";
+import { DecisionSection } from "../../src/features/settings/cards/DecisionCard.tsx";
+import type { DecisionSettings } from "../../src/rpc/wire.ts";
 
 const [settings, setSettings] = createSignal<DecisionSettings>({
   api_key_env: "GEMINI_API_KEY",

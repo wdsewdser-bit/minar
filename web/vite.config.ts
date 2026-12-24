@@ -22,9 +22,10 @@ try {
     commit += "-dirty";
 } catch {}
 
-// 开发服务器的后端，默认是本机正在运行的服务 / Backend behind the dev server, by default the local running service.
+const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+
+// Backend behind the dev server, by default the local running service.
 const backend = new URL(process.env.HARNESS_DEV_TARGET || "http://127.0.0.1:8787");
-// 后端精确核对 Host/Origin，而本机入口免密登录：只替本机自己的浏览器改写，其他机器一律让后端拒绝。
 // The backend matches Host/Origin exactly and local entry needs no key: rewrite for this machine only, refuse others.
 const asLocal: ProxyOptions["configure"] = (proxy) => {
   const rewrite = (out: ClientRequest, req: IncomingMessage) => {
@@ -43,11 +44,14 @@ const asLocal: ProxyOptions["configure"] = (proxy) => {
 const route: ProxyOptions = { target: backend.origin, configure: asLocal };
 
 export default defineConfig(({ command }) => ({
-  // 开发时网页本来就和后端不是同一构建，不做版本核对 / The dev page is never the backend's build; skip the version check.
-  define: { __HARNESS_WEB_COMMIT__: JSON.stringify(command === "serve" ? "dev" : commit) },
+  define: {
+    // The dev page is never the backend's build; "dev" skips the version check.
+    __HARNESS_WEB_COMMIT__: JSON.stringify(command === "serve" ? "dev" : commit),
+    __HARNESS_WEB_VERSION__: JSON.stringify(version),
+  },
   plugins: [
     solidPlugin(),
-    // 预压缩文本资源，服务端按 Accept-Encoding 直接返回 / Precompress text assets for the server to send as-is.
+    // Precompress text assets; the server sends them as they are when the browser accepts gzip.
     {
       name: "harness-gzip",
       writeBundle(options, bundle) {

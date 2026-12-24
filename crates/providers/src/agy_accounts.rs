@@ -4,9 +4,11 @@
 //! authenticates with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so OAuth tokens and automatic
 //! refreshes stay strictly isolated per account without touching the Windows Credential Manager.
 
+use std::ffi::OsString;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,13 +16,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use harness_types::ProviderError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+use crate::private_file;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const BROWSER_URL_WAIT: Duration = Duration::from_millis(1800);
 const MANUAL_URL_WAIT: Duration = Duration::from_secs(6);
+/// How long `agy login`'s outputs are read after it ended. A program it started can keep them open.
+const LAST_OUTPUT_WAIT: Duration = Duration::from_secs(2);
 const LAST_USED_PERSIST_INTERVAL_MS: i64 = 60_000;
 
 fn now_ms() -> i64 {
@@ -42,16 +50,16 @@ fn random_hex(bytes: usize) -> String {
     out
 }
 
+/// The account folders of this Harness instance. The gateway is started with the same folder.
 pub fn default_agy_accounts_root() -> PathBuf {
-    std::env::var_os("AGY_GW_ACCOUNTS_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(|home| PathBuf::from(home).join(".harness").join("agy-accounts"))
-        })
-        .unwrap_or_else(|| PathBuf::from(".harness").join("agy-accounts"))
+    accounts_root_in(|name| std::env::var_os(name))
+}
+
+fn accounts_root_in(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    match var("AGY_GW_ACCOUNTS_ROOT").filter(|root| !root.is_empty()) {
+        Some(root) => root.into(),
+        None => harness_process::harness_home_in(var).unwrap_or_else(|| ".harness".into()).join("agy-accounts"),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -113,6 +121,10 @@ pub struct AgyAccountRecord {
 }
 
 impl AgyAccountRecord {
+    fn selected(&self) -> SelectedAgyAccount {
+        SelectedAgyAccount { key: self.key.clone(), slot: self.slot.clone(), email: self.email.clone() }
+    }
+
     pub fn active_cooldown(&self, now: i64) -> Option<&AgyCooldown> {
         self.cooldown.as_ref().filter(|c| c.until > now)
     }
@@ -150,6 +162,26 @@ impl AgyAccountIndex {
         }
         Some(find_next_eligible_index(&self.accounts, active, now).unwrap_or(active))
     }
+
+    /// Makes the next account that can serve requests the active one.
+    fn rotate_from(&mut self, failed: usize, now: i64) -> Option<SelectedAgyAccount> {
+        if !self.auto_rotate {
+            return None;
+        }
+        let next = find_next_eligible_index(&self.accounts, failed, now)?;
+        let selected = self.accounts[next].selected();
+        self.active = Some(selected.key.clone());
+        Some(selected)
+    }
+
+    /// Why no request can run: `account` is out of service, or every one is when they rotate.
+    fn unavailable(&self, account: usize, now: i64) -> ProviderError {
+        if self.auto_rotate {
+            all_accounts_unavailable_error(&self.accounts, now)
+        } else {
+            single_account_unavailable_error(&self.accounts[account], now)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +203,16 @@ enum LoginKind {
     Manual,
 }
 
+impl LoginKind {
+    /// The login state shown while the user signs in.
+    fn waiting(self) -> &'static str {
+        match self {
+            LoginKind::Browser => "pending_browser",
+            LoginKind::Manual => "pending_manual",
+        }
+    }
+}
+
 struct PendingLogin {
     id: u64,
     kind: LoginKind,
@@ -179,7 +221,17 @@ struct PendingLogin {
     plan_options: Vec<String>,
     plan_max: Option<u32>,
     cancel: CancellationToken,
-    stdin_tx: Option<mpsc::Sender<String>>,
+    /// Lines typed into `agy login`: the authorization code or the number of a plan.
+    answers: mpsc::Sender<String>,
+}
+
+/// What a running `agy login` has printed so far.
+struct LoginOutput {
+    url_found: Option<oneshot::Sender<()>>,
+    email: Option<String>,
+    plan_options: Vec<String>,
+    /// The last line of stdout and of stderr that is not empty.
+    last_lines: [String; 2],
 }
 
 struct InnerState {
@@ -206,6 +258,8 @@ pub struct AgyAccountSession {
     loaded: AtomicBool,
     next_login_id: AtomicU64,
     state: Mutex<InnerState>,
+    /// Held while the index is written.
+    saving: Mutex<()>,
 }
 
 impl Default for AgyAccountSession {
@@ -222,6 +276,7 @@ impl AgyAccountSession {
             loaded: AtomicBool::new(false),
             next_login_id: AtomicU64::new(1),
             state: Mutex::new(InnerState::default()),
+            saving: Mutex::new(()),
         }
     }
 
@@ -300,16 +355,19 @@ impl AgyAccountSession {
         Ok(())
     }
 
-    fn save_index(&self, index: &AgyAccountIndex) -> Result<(), AgyAccountError> {
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
-        let payload = serde_json::to_vec_pretty(index)
+    /// Writes the index as it is once the previous write is done, so that an older one never replaces a newer one.
+    fn save(&self) -> Result<(), AgyAccountError> {
+        let _saving = self.saving.lock().unwrap();
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        let payload = serde_json::to_vec_pretty(&self.state.lock().unwrap().index)
             .map_err(|e| AgyAccountError::Storage(format!("serializing index: {e}")))?;
         let tmp = self.root.join(format!("index.json.tmp.{}.{}", std::process::id(), random_hex(4)));
-        fs::write(&tmp, &payload).map_err(|e| AgyAccountError::Storage(format!("writing index tmp: {e}")))?;
+        private_file::write(&tmp, &payload).map_err(|e| AgyAccountError::Storage(format!("writing index tmp: {e}")))?;
         let dest = self.index_path();
         if let Err(err) = fs::rename(&tmp, &dest) {
             // Windows fallback if rename hits a transient lock.
-            if fs::write(&dest, &payload).is_ok() {
+            if private_file::write(&dest, &payload).is_ok() {
                 let _ = fs::remove_file(&tmp);
             } else {
                 let _ = fs::remove_file(&tmp);
@@ -317,6 +375,13 @@ impl AgyAccountSession {
             }
         }
         Ok(())
+    }
+
+    /// Saves what a request found out. The request goes on when that fails.
+    fn save_quietly(&self) {
+        if let Err(error) = self.save() {
+            eprintln!("[agy-accounts] the state of an account is not saved: {error}");
+        }
     }
 
     pub fn has_accounts(&self) -> bool {
@@ -331,10 +396,7 @@ impl AgyAccountSession {
     pub fn current_account(&self) -> Result<Option<SelectedAgyAccount>, AgyAccountError> {
         self.ensure_loaded()?;
         let guard = self.state.lock().unwrap();
-        Ok(guard.index.current(now_ms()).map(|i| {
-            let acc = &guard.index.accounts[i];
-            SelectedAgyAccount { key: acc.key.clone(), slot: acc.slot.clone(), email: acc.email.clone() }
-        }))
+        Ok(guard.index.current(now_ms()).map(|current| guard.index.accounts[current].selected()))
     }
 
     /// Whether another account takes over once the current one runs out.
@@ -413,46 +475,21 @@ impl AgyAccountSession {
 
     pub fn select_account_at(&self, now: i64) -> Result<Option<SelectedAgyAccount>, ProviderError> {
         self.ensure_loaded().map_err(|e| ProviderError::Transport { message: e.to_string(), retryable: true })?;
-        let (result, to_save) = {
-            let mut guard = self.state.lock().unwrap();
-            if guard.index.accounts.is_empty() {
-                return Ok(None);
+        let (selected, changed) = {
+            let index = &mut self.state.lock().unwrap().index;
+            let Some(current) = index.current(now) else { return Ok(None) };
+            if !index.accounts[current].eligible(now) {
+                return Err(index.unavailable(current, now));
             }
-            let active_idx = guard
-                .index
-                .active
-                .as_deref()
-                .and_then(|k| guard.index.accounts.iter().position(|a| a.key == k))
-                .unwrap_or(0);
-
-            if guard.index.accounts[active_idx].eligible(now) {
-                let selected = {
-                    let acc = &guard.index.accounts[active_idx];
-                    SelectedAgyAccount { key: acc.key.clone(), slot: acc.slot.clone(), email: acc.email.clone() }
-                };
-                let changed = guard.index.active.as_deref() != Some(selected.key.as_str());
-                if changed {
-                    guard.index.active = Some(selected.key.clone());
-                }
-                (Ok(Some(selected)), changed.then(|| guard.index.clone()))
-            } else if !guard.index.auto_rotate {
-                let acc = &guard.index.accounts[active_idx];
-                (Err(single_account_unavailable_error(acc, now)), None)
-            } else if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, active_idx, now) {
-                let selected = {
-                    let acc = &guard.index.accounts[next_idx];
-                    SelectedAgyAccount { key: acc.key.clone(), slot: acc.slot.clone(), email: acc.email.clone() }
-                };
-                guard.index.active = Some(selected.key.clone());
-                (Ok(Some(selected)), Some(guard.index.clone()))
-            } else {
-                (Err(all_accounts_unavailable_error(&guard.index.accounts, now)), None)
-            }
+            let selected = index.accounts[current].selected();
+            let before = index.active.replace(selected.key.clone());
+            let changed = before.as_ref() != Some(&selected.key);
+            (selected, changed)
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
+        if changed {
+            self.save_quietly();
         }
-        result
+        Ok(Some(selected))
     }
 
     pub fn record_success(&self, key: &str) {
@@ -461,7 +498,7 @@ impl AgyAccountSession {
 
     pub fn record_success_at(&self, key: &str, now: i64) {
         let _ = self.ensure_loaded();
-        let to_save = {
+        let should_persist = {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
                 return;
@@ -475,13 +512,11 @@ impl AgyAccountSession {
                 state_cleared || now.saturating_sub(guard.last_persisted_used_ms) >= LAST_USED_PERSIST_INTERVAL_MS;
             if should_persist {
                 guard.last_persisted_used_ms = now;
-                Some(guard.index.clone())
-            } else {
-                None
             }
+            should_persist
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
+        if should_persist {
+            self.save_quietly();
         }
     }
 
@@ -497,41 +532,24 @@ impl AgyAccountSession {
         now: i64,
     ) -> AgyRotateOutcome {
         let _ = self.ensure_loaded();
-        let (outcome, to_save) = {
-            let mut guard = self.state.lock().unwrap();
-            let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
+        let outcome = {
+            let index = &mut self.state.lock().unwrap().index;
+            let Some(failed) = index.accounts.iter().position(|a| a.key == failed_key) else {
                 return AgyRotateOutcome::NoAlternate(ProviderError::RateLimited {
                     message: message.to_owned(),
                     retry_after_ms: reset_at_ms.and_then(|at| at.checked_sub(now)).filter(|d| *d > 0).map(|d| d as u64),
                 });
             };
+            let account = &mut index.accounts[failed];
             let valid_reset = reset_at_ms.filter(|at| *at > now);
-            let cd = AgyCooldown::from_reset(now, valid_reset, guard.index.accounts[idx].cooldown.as_ref());
-            guard.index.accounts[idx].cooldown = Some(cd.clone());
-            guard.index.accounts[idx].last_error = Some(truncate_error(message));
-
-            if guard.index.auto_rotate {
-                if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, idx, now) {
-                    let selected = {
-                        let next = &guard.index.accounts[next_idx];
-                        SelectedAgyAccount { key: next.key.clone(), slot: next.slot.clone(), email: next.email.clone() }
-                    };
-                    guard.index.active = Some(selected.key.clone());
-                    (AgyRotateOutcome::Rotated(selected), Some(guard.index.clone()))
-                } else {
-                    (
-                        AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&guard.index.accounts, now)),
-                        Some(guard.index.clone()),
-                    )
-                }
-            } else {
-                let err = single_account_unavailable_error(&guard.index.accounts[idx], now);
-                (AgyRotateOutcome::NoAlternate(err), Some(guard.index.clone()))
+            account.cooldown = Some(AgyCooldown::from_reset(now, valid_reset, account.cooldown.as_ref()));
+            account.last_error = Some(truncate_error(message));
+            match index.rotate_from(failed, now) {
+                Some(next) => AgyRotateOutcome::Rotated(next),
+                None => AgyRotateOutcome::NoAlternate(index.unavailable(failed, now)),
             }
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
-        }
+        self.save_quietly();
         outcome
     }
 
@@ -541,57 +559,37 @@ impl AgyAccountSession {
 
     pub fn handle_auth_failure_at(&self, failed_key: &str, message: &str, now: i64) -> AgyRotateOutcome {
         let _ = self.ensure_loaded();
-        let (outcome, to_save) = {
-            let mut guard = self.state.lock().unwrap();
-            let Some(idx) = guard.index.accounts.iter().position(|a| a.key == failed_key) else {
+        let outcome = {
+            let index = &mut self.state.lock().unwrap().index;
+            let Some(failed) = index.accounts.iter().position(|a| a.key == failed_key) else {
                 return AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() });
             };
             let temporary = is_temporary_denial(message);
-            guard.index.accounts[idx].needs_login = !temporary;
-            guard.index.accounts[idx].last_error = Some(truncate_error(message));
-
-            if guard.index.auto_rotate {
-                if let Some(next_idx) = find_next_eligible_index(&guard.index.accounts, idx, now) {
+            index.accounts[failed].needs_login = !temporary;
+            index.accounts[failed].last_error = Some(truncate_error(message));
+            match index.rotate_from(failed, now) {
+                Some(next) => {
                     if temporary {
                         // Only while another account takes over: with none left, this one still
                         // serves the requests it does have access to.
-                        let previous = guard.index.accounts[idx].cooldown.as_ref();
-                        let cooldown = AgyCooldown::from_reset(now, None, previous);
-                        guard.index.accounts[idx].cooldown = Some(cooldown);
+                        let account = &mut index.accounts[failed];
+                        account.cooldown = Some(AgyCooldown::from_reset(now, None, account.cooldown.as_ref()));
                     }
-                    let selected = {
-                        let next = &guard.index.accounts[next_idx];
-                        SelectedAgyAccount { key: next.key.clone(), slot: next.slot.clone(), email: next.email.clone() }
-                    };
-                    guard.index.active = Some(selected.key.clone());
-                    (AgyRotateOutcome::Rotated(selected), Some(guard.index.clone()))
-                } else if temporary {
-                    (
-                        AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() }),
-                        Some(guard.index.clone()),
-                    )
-                } else {
-                    (
-                        AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&guard.index.accounts, now)),
-                        Some(guard.index.clone()),
-                    )
+                    AgyRotateOutcome::Rotated(next)
                 }
-            } else {
-                (
-                    AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() }),
-                    Some(guard.index.clone()),
-                )
+                None if index.auto_rotate && !temporary => {
+                    AgyRotateOutcome::NoAlternate(all_accounts_unavailable_error(&index.accounts, now))
+                }
+                None => AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message: message.to_owned() }),
             }
         };
-        if let Some(index) = to_save {
-            let _ = self.save_index(&index);
-        }
+        self.save_quietly();
         outcome
     }
 
     pub fn switch_account(&self, key: &str) -> Result<Value, AgyAccountError> {
         self.ensure_loaded()?;
-        let index = {
+        {
             let mut guard = self.state.lock().unwrap();
             let Some(acc) = guard.index.accounts.iter_mut().find(|a| a.key == key) else {
                 return Err(AgyAccountError::AccountNotFound);
@@ -602,15 +600,14 @@ impl AgyAccountSession {
             acc.cooldown = None;
             acc.last_error = None;
             guard.index.active = Some(key.to_owned());
-            guard.index.clone()
-        };
-        self.save_index(&index)?;
+        }
+        self.save()?;
         Ok(self.status())
     }
 
     pub fn delete_account(&self, key: &str) -> Result<Value, AgyAccountError> {
         self.ensure_loaded()?;
-        let (slot_dir, index) = {
+        let slot_dir = {
             let mut guard = self.state.lock().unwrap();
             let Some(pos) = guard.index.accounts.iter().position(|a| a.key == key) else {
                 return Err(AgyAccountError::AccountNotFound);
@@ -619,36 +616,37 @@ impl AgyAccountSession {
             if guard.index.active.as_deref() == Some(key) {
                 guard.index.active = guard.index.accounts.first().map(|a| a.key.clone());
             }
-            (self.root.join(&removed.slot), guard.index.clone())
+            self.root.join(&removed.slot)
         };
-        self.save_index(&index)?;
+        self.save()?;
         let _ = fs::remove_dir_all(&slot_dir);
         Ok(self.status())
     }
 
     pub fn set_auto_rotate(&self, enabled: bool) -> Result<Value, AgyAccountError> {
         self.ensure_loaded()?;
-        let index = {
-            let mut guard = self.state.lock().unwrap();
-            guard.index.auto_rotate = enabled;
-            guard.index.clone()
-        };
-        self.save_index(&index)?;
+        self.state.lock().unwrap().index.auto_rotate = enabled;
+        self.save()?;
         Ok(self.status())
     }
 
     pub fn cancel_login(&self) -> Value {
         let _ = self.ensure_loaded();
-        let old = {
-            let mut guard = self.state.lock().unwrap();
-            guard.login_state = "idle".to_owned();
-            guard.pending.take()
-        };
-        if let Some(pending) = old {
-            pending.cancel.cancel();
-            let _ = fs::remove_dir_all(&pending.staging_dir);
-        }
+        self.set_pending("idle", None);
         self.status()
+    }
+
+    /// Replaces the login in progress. The old one is stopped, also when two logins start at the same time.
+    fn set_pending(&self, login_state: &str, login: Option<PendingLogin>) {
+        let previous = {
+            let mut guard = self.state.lock().unwrap();
+            guard.login_state = login_state.to_owned();
+            std::mem::replace(&mut guard.pending, login)
+        };
+        if let Some(previous) = previous {
+            previous.cancel.cancel();
+            let _ = fs::remove_dir_all(&previous.staging_dir);
+        }
     }
 
     pub async fn browser_begin(self: &Arc<Self>) -> Result<Value, AgyAccountError> {
@@ -665,10 +663,12 @@ impl AgyAccountSession {
         let _ = self.ensure_loaded();
         let parsed = parse_imported_credentials(raw_json)?;
 
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
         let staging_dir = self.root.join(format!("_staging-{}", random_hex(8)));
         let cli_dir = staging_dir.join("antigravity-cli");
-        fs::create_dir_all(&cli_dir).map_err(|e| AgyAccountError::Storage(format!("creating staging cli dir: {e}")))?;
+        private_file::create_dir_all(&cli_dir)
+            .map_err(|e| AgyAccountError::Storage(format!("creating staging cli dir: {e}")))?;
 
         let write_res = write_imported_credentials_to_cli_dir(&cli_dir, &parsed);
         if let Err(err) = write_res {
@@ -692,33 +692,69 @@ impl AgyAccountSession {
         Ok(self.status())
     }
 
-    async fn verify_slot_credentials(&self, dir: &Path) -> Result<Option<String>, AgyAccountError> {
-        let agy_bin = self.resolve_bin();
-        let mut std_cmd = harness_process::command(&agy_bin);
-        std_cmd
-            .arg(format!("--gemini_dir={}", dir.display()))
-            .arg("login")
-            .arg("--status")
-            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let output = tokio::time::timeout(Duration::from_secs(20), tokio::process::Command::from(std_cmd).output())
-            .await
-            .map_err(|_| AgyAccountError::LoginFailed("校验 AGY 凭证超时（20 秒）".into()))?
-            .map_err(|e| AgyAccountError::LoginFailed(format!("无法启动 agy 校验凭证 ({}): {e}", agy_bin.display())))?;
+    async fn probe_email(&self, dir: &Path) -> Option<String> {
+        let (_, output) = self.login_status(dir, tokio::time::sleep(Duration::from_secs(10))).await.ok()?;
+        output.lines().find_map(extract_logged_in_email)
+    }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!(
-            "{stdout}
-{stderr}"
-        );
-        if !output.status.success() {
-            let detail = combined.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("凭证无效或已过期");
+    async fn verify_slot_credentials(&self, dir: &Path) -> Result<Option<String>, AgyAccountError> {
+        let (status, output) = self.login_status(dir, tokio::time::sleep(Duration::from_secs(20))).await?;
+        if !status.success() {
+            let detail = output.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("凭证无效或已过期");
             return Err(AgyAccountError::LoginFailed(format!("AGY 凭证校验失败: {}", truncate_error(detail))));
         }
-        Ok(combined.lines().find_map(extract_logged_in_email))
+        Ok(output.lines().find_map(extract_logged_in_email))
+    }
+
+    /// Runs `agy login --status` on the credentials in `dir` and returns what it printed. It is stopped once `limit`
+    /// completes.
+    async fn login_status(
+        &self,
+        dir: &Path,
+        limit: impl Future<Output = ()>,
+    ) -> Result<(ExitStatus, String), AgyAccountError> {
+        let failed = |e: std::io::Error| AgyAccountError::LoginFailed(format!("agy login --status: {e}"));
+        let mut command = self.login_command(dir);
+        command.arg("--status").stdin(Stdio::null());
+        let mut child = self.start(command)?;
+        let pid = child.id();
+        let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let finished = async {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))?;
+            let output = format!("{}\n{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+            Ok((child.wait().await?, output))
+        };
+        let result = tokio::select! {
+            result = finished => Some(result.map_err(failed)),
+            () = limit => None,
+        };
+        match result {
+            Some(result) => result,
+            None => {
+                terminate_child(&mut child, pid).await;
+                Err(AgyAccountError::LoginFailed("校验 AGY 凭证超时".into()))
+            }
+        }
+    }
+
+    /// `agy login` for the credentials in `dir`.
+    fn login_command(&self, dir: &Path) -> std::process::Command {
+        let mut command = harness_process::command(self.resolve_bin());
+        command
+            .arg(format!("--gemini_dir={}", dir.display()))
+            .arg("login")
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn start(&self, command: std::process::Command) -> Result<Child, AgyAccountError> {
+        tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| AgyAccountError::LoginFailed(format!("无法启动 agy ({}): {e}", self.resolve_bin().display())))
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<Value, AgyAccountError> {
@@ -734,15 +770,12 @@ impl AgyAccountSession {
                 .pending
                 .as_ref()
                 .filter(|p| waiting_plan || p.kind == LoginKind::Manual)
-                .and_then(|p| p.stdin_tx.clone());
-            if waiting_plan && tx.is_some() {
+                .map(|p| p.answers.clone());
+            if waiting_plan {
                 if let Some(p) = guard.pending.as_mut() {
                     p.plan_options.clear();
                     p.plan_max = None;
-                    guard.login_state = match p.kind {
-                        LoginKind::Browser => "pending_browser".to_owned(),
-                        LoginKind::Manual => "pending_manual".to_owned(),
-                    };
+                    guard.login_state = p.kind.waiting().to_owned();
                 }
             }
             tx
@@ -755,285 +788,182 @@ impl AgyAccountSession {
 
     async fn begin_login(self: &Arc<Self>, kind: LoginKind) -> Result<Value, AgyAccountError> {
         let _ = self.ensure_loaded();
-        fs::create_dir_all(&self.root).map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
-
-        // Cancel any previous in-flight login first.
-        if let Some(prev) = self.state.lock().unwrap().pending.take() {
-            prev.cancel.cancel();
-            let _ = fs::remove_dir_all(&prev.staging_dir);
-        }
+        private_file::create_dir_all(&self.root)
+            .map_err(|e| AgyAccountError::Storage(format!("creating accounts root: {e}")))?;
 
         let login_id = self.next_login_id.fetch_add(1, Ordering::Relaxed);
         let staging_dir = self.root.join(format!("_staging-{}", random_hex(8)));
-        fs::create_dir_all(&staging_dir).map_err(|e| AgyAccountError::Storage(format!("creating staging dir: {e}")))?;
+        private_file::create_dir_all(&staging_dir)
+            .map_err(|e| AgyAccountError::Storage(format!("creating staging dir: {e}")))?;
 
-        let agy_bin = self.resolve_bin();
-        let mut std_cmd = harness_process::command(&agy_bin);
-        std_cmd.arg(format!("--gemini_dir={}", staging_dir.display()));
-        std_cmd.arg("login");
+        let mut command = self.login_command(&staging_dir);
+        command.stdin(Stdio::piped());
         if kind == LoginKind::Manual {
-            std_cmd.arg("--no-browser");
+            command.arg("--no-browser");
         }
-        std_cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-        std_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = tokio::process::Command::from(std_cmd).spawn().map_err(|e| {
+        let mut child = self.start(command).inspect_err(|_| {
             let _ = fs::remove_dir_all(&staging_dir);
-            AgyAccountError::LoginFailed(format!("failed to spawn agy ({}): {e}", agy_bin.display()))
         })?;
+        let (answers, typed) = mpsc::channel(4);
+        tokio::spawn(type_answers(child.stdin.take().unwrap(), typed));
 
         let cancel = CancellationToken::new();
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(4);
-
-        if let Some(mut child_stdin) = child.stdin.take() {
-            tokio::spawn(async move {
-                while let Some(code) = stdin_rx.recv().await {
-                    let line = format!("{code}\n");
-                    if child_stdin.write_all(line.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    let _ = child_stdin.flush().await;
-                }
-            });
-        }
-
-        let state_label = match kind {
-            LoginKind::Browser => "pending_browser",
-            LoginKind::Manual => "pending_manual",
+        let login = PendingLogin {
+            id: login_id,
+            kind,
+            staging_dir: staging_dir.clone(),
+            authorization_url: None,
+            plan_options: Vec::new(),
+            plan_max: None,
+            cancel: cancel.clone(),
+            answers: answers.clone(),
         };
-        {
-            let mut guard = self.state.lock().unwrap();
-            guard.login_state = state_label.to_owned();
-            guard.pending = Some(PendingLogin {
-                id: login_id,
-                kind,
-                staging_dir: staging_dir.clone(),
-                authorization_url: None,
-                plan_options: Vec::new(),
-                plan_max: None,
-                cancel: cancel.clone(),
-                stdin_tx: Some(stdin_tx.clone()),
-            });
-        }
+        self.set_pending(kind.waiting(), Some(login));
 
-        let (url_tx, url_rx) = oneshot::channel::<String>();
-        let url_tx = Arc::new(Mutex::new(Some(url_tx)));
-        let parsed_email = Arc::new(Mutex::new(None::<String>));
-        let output_tail = Arc::new(Mutex::new(String::new()));
-        let seen_plan_options = Arc::new(Mutex::new(Vec::<String>::new()));
-
-        let spawn_reader = |mut reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-                            session: Arc<AgyAccountSession>,
-                            url_tx: Arc<Mutex<Option<oneshot::Sender<String>>>>,
-                            parsed_email: Arc<Mutex<Option<String>>>,
-                            output_tail: Arc<Mutex<String>>,
-                            seen_plan_options: Arc<Mutex<Vec<String>>>,
-                            stdin_tx: mpsc::Sender<String>| {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let mut pending = String::new();
-                let handle_line = |line: &str| {
-                    {
-                        let mut tail = output_tail.lock().unwrap();
-                        if tail.len() < 4096 {
-                            if !tail.is_empty() {
-                                tail.push('\n');
-                            }
-                            tail.push_str(line);
-                        }
-                    }
-                    if let Some(url) = extract_oauth_url(line) {
-                        {
-                            let mut guard = session.state.lock().unwrap();
-                            if let Some(p) = guard.pending.as_mut().filter(|p| p.id == login_id) {
-                                if p.authorization_url.is_none() {
-                                    p.authorization_url = Some(url.clone());
-                                }
-                            }
-                        }
-                        if let Some(tx) = url_tx.lock().unwrap().take() {
-                            let _ = tx.send(url);
-                        }
-                    }
-                    if let Some(email) = extract_logged_in_email(line) {
-                        let mut slot = parsed_email.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(email);
-                        }
-                    }
-                    if let Some(opt) = parse_plan_option_line(line) {
-                        let mut opts = seen_plan_options.lock().unwrap();
-                        if !opts.contains(&opt) {
-                            opts.push(opt);
-                        }
-                    }
-                };
-                loop {
-                    match reader.read(&mut buf).await {
-                        Ok(0) => {
-                            let rem = pending.trim_end_matches('\r');
-                            if !rem.is_empty() {
-                                handle_line(rem);
-                            }
-                            break;
-                        }
-                        Ok(n) => {
-                            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            while let Some(nl) = pending.find('\n') {
-                                let line = pending[..nl].trim_end_matches('\r').to_owned();
-                                pending.drain(..=nl);
-                                handle_line(&line);
-                                if let Some(max_plans) = parse_plan_number_prompt(&line) {
-                                    if max_plans == 1 {
-                                        let _ = stdin_tx.try_send("1".to_owned());
-                                    } else if max_plans > 1 {
-                                        let opts = seen_plan_options.lock().unwrap().clone();
-                                        let mut guard = session.state.lock().unwrap();
-                                        if let Some(p) = guard.pending.as_mut().filter(|p| p.id == login_id) {
-                                            p.plan_options = opts;
-                                            p.plan_max = Some(max_plans);
-                                            guard.login_state = "pending_plan".to_owned();
-                                        }
-                                    }
-                                }
-                            }
-                            // Handle interactive prompts printed without a trailing newline
-                            // (e.g. "Enter plan number (1-1, or q to cancel): ").
-                            if let Some(max_plans) = parse_plan_number_prompt(&pending) {
-                                let prompt_text = pending.trim_end_matches('\r').to_owned();
-                                pending.clear();
-                                handle_line(&prompt_text);
-                                if max_plans == 1 {
-                                    let _ = stdin_tx.try_send("1".to_owned());
-                                } else if max_plans > 1 {
-                                    let opts = seen_plan_options.lock().unwrap().clone();
-                                    let mut guard = session.state.lock().unwrap();
-                                    if let Some(p) = guard.pending.as_mut().filter(|p| p.id == login_id) {
-                                        p.plan_options = opts;
-                                        p.plan_max = Some(max_plans);
-                                        guard.login_state = "pending_plan".to_owned();
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
-
-        let mut reader_tasks = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            reader_tasks.push(spawn_reader(
-                Box::new(stdout),
-                Arc::clone(self),
-                Arc::clone(&url_tx),
-                Arc::clone(&parsed_email),
-                Arc::clone(&output_tail),
-                Arc::clone(&seen_plan_options),
-                stdin_tx.clone(),
-            ));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            reader_tasks.push(spawn_reader(
-                Box::new(stderr),
-                Arc::clone(self),
-                Arc::clone(&url_tx),
-                Arc::clone(&parsed_email),
-                Arc::clone(&output_tail),
-                Arc::clone(&seen_plan_options),
-                stdin_tx.clone(),
-            ));
-        }
-        drop(stdin_tx);
-
-        let session_bg = Arc::clone(self);
-        let staging_bg = staging_dir.clone();
-        let cancel_bg = cancel.clone();
-        let email_bg = Arc::clone(&parsed_email);
-        let tail_bg = Arc::clone(&output_tail);
-        tokio::spawn(async move {
-            let pid = child.id();
-            let wait_res = tokio::select! {
-                biased;
-                _ = cancel_bg.cancelled() => {
-                    terminate_child(&mut child, pid).await;
-                    Err("cancelled".to_owned())
-                }
-                _ = tokio::time::sleep(LOGIN_TIMEOUT) => {
-                    terminate_child(&mut child, pid).await;
-                    Err("登录超时（5 分钟）".to_owned())
-                }
-                status = child.wait() => {
-                    match status {
-                        Ok(s) if s.success() => Ok(()),
-                        Ok(s) => {
-                            let tail = tail_bg.lock().unwrap().clone();
-                            let detail = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-                            Err(if detail.is_empty() {
-                                format!("agy login 退出异常 ({s})")
-                            } else {
-                                format!("agy login 失败: {detail}")
-                            })
-                        }
-                        Err(e) => Err(format!("等待 agy login 失败: {e}")),
-                    }
-                }
-            };
-
-            for t in reader_tasks {
-                let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
-            }
-
-            match wait_res {
-                Ok(()) => {
-                    let hint_email = email_bg.lock().unwrap().clone();
-                    match session_bg.finalize_staging_login(login_id, &staging_bg, hint_email).await {
-                        Ok(()) => {}
-                        Err(err) => {
-                            let _ = fs::remove_dir_all(&staging_bg);
-                            session_bg.finish_login_error(login_id, format!("failed: {err}"));
-                        }
-                    }
-                }
-                Err(reason) => {
-                    let _ = fs::remove_dir_all(&staging_bg);
-                    if reason == "cancelled" {
-                        let mut guard = session_bg.state.lock().unwrap();
-                        if guard.pending.as_ref().is_some_and(|p| p.id == login_id) {
-                            guard.pending = None;
-                            guard.login_state = "idle".to_owned();
-                        }
-                    } else {
-                        session_bg.finish_login_error(login_id, format!("failed: {reason}"));
-                    }
-                }
-            }
-        });
+        // Resolves with the sign-in address, and also when the login is over without one.
+        let (url_found, url_or_end) = oneshot::channel();
+        let output = Arc::new(Mutex::new(LoginOutput {
+            url_found: Some(url_found),
+            email: None,
+            plan_options: Vec::new(),
+            last_lines: Default::default(),
+        }));
+        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let readers = [
+            tokio::spawn(Arc::clone(self).read_login_output(login_id, stdout, 0, output.clone(), answers.clone())),
+            tokio::spawn(Arc::clone(self).read_login_output(login_id, stderr, 1, output.clone(), answers)),
+        ];
+        tokio::spawn(Arc::clone(self).finish_login(login_id, child, staging_dir, cancel, readers, output));
 
         let wait_limit = match kind {
             LoginKind::Browser => BROWSER_URL_WAIT,
             LoginKind::Manual => MANUAL_URL_WAIT,
         };
-        let captured_url = tokio::time::timeout(wait_limit, url_rx).await.ok().and_then(|r| r.ok());
+        let _ = tokio::time::timeout(wait_limit, url_or_end).await;
 
-        let (current_state, fallback_url) = {
+        let (login_state, auth_url) = {
             let guard = self.state.lock().unwrap();
             let url = guard.pending.as_ref().filter(|p| p.id == login_id).and_then(|p| p.authorization_url.clone());
             (guard.login_state.clone(), url)
         };
-        let auth_url = captured_url.or(fallback_url);
-
-        if kind == LoginKind::Manual && auth_url.is_none() && current_state.starts_with("failed:") {
-            return Err(AgyAccountError::LoginFailed(current_state));
+        if kind == LoginKind::Manual && auth_url.is_none() && login_state.starts_with("failed:") {
+            return Err(AgyAccountError::LoginFailed(login_state));
         }
-
         Ok(json!({
             "method": if kind == LoginKind::Browser { "browser" } else { "manual" },
-            "login_state": current_state,
+            "login_state": login_state,
             "authorization_url": auth_url,
             "browser_opened_by_cli": kind == LoginKind::Browser,
         }))
+    }
+
+    /// Reads stdout (`stream` 0) or stderr (1) of `agy login` until it closes.
+    async fn read_login_output(
+        self: Arc<Self>,
+        login_id: u64,
+        mut reader: impl AsyncRead + Unpin,
+        stream: usize,
+        output: Arc<Mutex<LoginOutput>>,
+        answers: mpsc::Sender<String>,
+    ) {
+        let mut unread = Vec::with_capacity(1024);
+        loop {
+            let ended = !matches!(reader.read_buf(&mut unread).await, Ok(1..));
+            while let Some(line) = next_login_line(&mut unread, ended) {
+                self.on_login_line(login_id, &line, stream, &output, &answers);
+            }
+            if ended {
+                return;
+            }
+        }
+    }
+
+    fn on_login_line(
+        &self,
+        login_id: u64,
+        line: &str,
+        stream: usize,
+        output: &Mutex<LoginOutput>,
+        answers: &mpsc::Sender<String>,
+    ) {
+        let mut output = output.lock().unwrap();
+        if !line.trim().is_empty() {
+            output.last_lines[stream] = line.trim().to_owned();
+        }
+        if output.email.is_none() {
+            output.email = extract_logged_in_email(line);
+        }
+        if let Some(option) = parse_plan_option_line(line).filter(|option| !output.plan_options.contains(option)) {
+            output.plan_options.push(option);
+        }
+        let url = extract_oauth_url(line);
+        let plans = parse_plan_number_prompt(line);
+        if plans == Some(1) {
+            let _ = answers.try_send("1".to_owned());
+        }
+        {
+            let mut guard = self.state.lock().unwrap();
+            let state = &mut *guard;
+            let Some(login) = state.pending.as_mut().filter(|login| login.id == login_id) else { return };
+            if login.authorization_url.is_none() {
+                login.authorization_url.clone_from(&url);
+            }
+            if let Some(max) = plans.filter(|max| *max > 1) {
+                login.plan_options.clone_from(&output.plan_options);
+                login.plan_max = Some(max);
+                state.login_state = "pending_plan".to_owned();
+            }
+        }
+        if let Some(found) = url.and_then(|_| output.url_found.take()) {
+            let _ = found.send(());
+        }
+    }
+
+    /// Waits for `agy login` to end, then stores the account or the reason why there is none.
+    async fn finish_login(
+        self: Arc<Self>,
+        login_id: u64,
+        mut child: Child,
+        staging_dir: PathBuf,
+        cancel: CancellationToken,
+        readers: [JoinHandle<()>; 2],
+        output: Arc<Mutex<LoginOutput>>,
+    ) {
+        let pid = child.id();
+        let ended = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            ended = tokio::time::timeout(LOGIN_TIMEOUT, child.wait()) => Some(ended),
+        };
+        if !matches!(ended, Some(Ok(_))) {
+            terminate_child(&mut child, pid).await;
+        }
+        let read_the_rest = async {
+            for reader in readers {
+                let _ = reader.await;
+            }
+        };
+        let _ = tokio::time::timeout(LAST_OUTPUT_WAIT, read_the_rest).await;
+        let (email, reason) = {
+            let mut output = output.lock().unwrap();
+            let [stdout, stderr] = std::mem::take(&mut output.last_lines);
+            (output.email.take(), if stderr.is_empty() { stdout } else { stderr })
+        };
+        let result = match ended {
+            None => Err("cancelled".to_owned()),
+            Some(Err(_)) => Err("登录超时（5 分钟）".to_owned()),
+            Some(Ok(Err(e))) => Err(format!("等待 agy login 失败: {e}")),
+            Some(Ok(Ok(status))) if status.success() => {
+                self.finalize_staging_login(login_id, &staging_dir, email).await.map_err(|e| e.to_string())
+            }
+            Some(Ok(Ok(status))) if reason.is_empty() => Err(format!("agy login 退出异常 ({status})")),
+            Some(Ok(Ok(_))) => Err(format!("agy login 失败: {}", truncate_error(&reason))),
+        };
+        if let Err(reason) = result {
+            let _ = fs::remove_dir_all(&staging_dir);
+            // Whoever cancelled a login has already set the state.
+            self.finish_login_error(login_id, format!("failed: {reason}"));
+        }
     }
 
     fn finish_login_error(&self, login_id: u64, state_msg: String) {
@@ -1055,33 +985,9 @@ impl AgyAccountSession {
         })?;
         let mut email = token_info.email.or(hint_email);
         if email.is_none() {
-            email = self.probe_login_status_email(staging_dir).await;
+            email = self.probe_email(staging_dir).await;
         }
         self.commit_staging_dir(Some(login_id), staging_dir, email, now_ms())
-    }
-
-    async fn probe_login_status_email(&self, dir: &Path) -> Option<String> {
-        let agy_bin = self.resolve_bin();
-        let mut std_cmd = harness_process::command(&agy_bin);
-        std_cmd
-            .arg(format!("--gemini_dir={}", dir.display()))
-            .arg("login")
-            .arg("--status")
-            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let output = tokio::time::timeout(Duration::from_secs(10), tokio::process::Command::from(std_cmd).output())
-            .await
-            .ok()?
-            .ok()?;
-        let combined = format!(
-            "{}
-{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        combined.lines().find_map(extract_logged_in_email)
     }
 
     /// Commit a populated staging directory into the persistent account index (deduplicating by email).
@@ -1130,7 +1036,7 @@ impl AgyAccountSession {
             (key, slot)
         };
 
-        let index = {
+        {
             let mut guard = self.state.lock().unwrap();
             if let Some(existing) = guard.index.accounts.iter_mut().find(|a| a.key == key) {
                 if normalized_email.is_some() {
@@ -1158,11 +1064,8 @@ impl AgyAccountSession {
                 }
             }
             guard.login_state = "complete".to_owned();
-            guard.index.clone()
-        };
-
-        self.save_index(&index)?;
-        Ok(())
+        }
+        self.save()
     }
 }
 
@@ -1272,12 +1175,12 @@ fn write_imported_credentials_to_cli_dir(cli_dir: &Path, cred: &ImportedAgyCrede
         .map_err(|e| AgyAccountError::Storage(format!("serializing imported credential: {e}")))?;
 
     if cred.unified {
-        fs::write(cli_dir.join("antigravity-oauth-token-unified"), bytes)
+        private_file::write(&cli_dir.join("antigravity-oauth-token-unified"), &bytes)
             .map_err(|e| AgyAccountError::Storage(format!("writing unified token: {e}")))?;
-        fs::write(cli_dir.join("antigravity-oauth-token-unified-session"), [])
+        private_file::write(&cli_dir.join("antigravity-oauth-token-unified-session"), &[])
             .map_err(|e| AgyAccountError::Storage(format!("writing unified session marker: {e}")))?;
     } else {
-        fs::write(cli_dir.join("antigravity-oauth-token"), bytes)
+        private_file::write(&cli_dir.join("antigravity-oauth-token"), &bytes)
             .map_err(|e| AgyAccountError::Storage(format!("writing oauth token: {e}")))?;
     }
     Ok(())
@@ -1369,7 +1272,7 @@ fn move_dir_with_fallback(src: &Path, dst: &Path) -> Result<(), AgyAccountError>
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
+    private_file::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -1399,7 +1302,28 @@ fn cleanup_stale_staging_dirs(root: &Path, preserve: Option<&Path>) {
     }
 }
 
-async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+async fn type_answers(mut stdin: ChildStdin, mut answers: mpsc::Receiver<String>) {
+    while let Some(answer) = answers.recv().await {
+        if stdin.write_all(format!("{answer}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Takes the next line from `unread`: up to a line break, or all of it when the output ended or asks for the number of
+/// a plan, which comes without a line break.
+fn next_login_line(unread: &mut Vec<u8>, ended: bool) -> Option<String> {
+    let end = match unread.iter().position(|byte| *byte == b'\n') {
+        Some(line_break) => line_break + 1,
+        None if unread.is_empty() => return None,
+        None if ended || parse_plan_number_prompt(&String::from_utf8_lossy(unread)).is_some() => unread.len(),
+        None => return None,
+    };
+    let line: Vec<u8> = unread.drain(..end).collect();
+    Some(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned())
+}
+
+async fn terminate_child(child: &mut Child, pid: Option<u32>) {
     if let Some(pid) = pid {
         let _ = tokio::task::spawn_blocking(move || harness_process::kill_process_tree(pid)).await;
     }
@@ -1555,6 +1479,7 @@ fn parse_plan_option_line(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_dir::TempDir;
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir =
@@ -1585,6 +1510,16 @@ mod tests {
         )
         .unwrap();
         staging
+    }
+
+    #[test]
+    fn an_instance_with_its_own_home_has_its_own_accounts() {
+        let root = |vars: &[(&str, &str)]| {
+            accounts_root_in(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()))
+        };
+        assert_eq!(root(&[("HARNESS_HOME", "own"), ("USERPROFILE", "user")]), Path::new("own").join("agy-accounts"));
+        assert_eq!(root(&[("AGY_GW_ACCOUNTS_ROOT", "set"), ("HARNESS_HOME", "own")]), Path::new("set"));
+        assert_eq!(root(&[("USERPROFILE", "user")]), Path::new("user").join(".harness").join("agy-accounts"));
     }
 
     #[test]
@@ -1782,6 +1717,24 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn requests_that_end_together_leave_the_newest_state_on_disk() {
+        let (root, session, key_a, key_b) = two_accounts("save-order");
+        for round in 0..50 {
+            std::thread::scope(|scope| {
+                for key in [&key_a, &key_b] {
+                    let session = &session;
+                    scope.spawn(move || {
+                        session.handle_rate_limit_at(key, Some(1_000_000 + round), "HTTP 429", 20_000);
+                    });
+                }
+            });
+            let saved: Value = serde_json::from_slice(&fs::read(root.join("index.json")).unwrap()).unwrap();
+            assert_eq!(saved, json!(session.state.lock().unwrap().index), "round {round}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// What the provider hands over after an upstream rejection with this status and reason.
     fn rejection(status: u16, google_status: &str, reason: &str) -> String {
         let body = json!({"error": {"code": status, "status": google_status, "message": "no access",
@@ -1874,137 +1827,167 @@ mod tests {
         assert_eq!(parse_plan_number_prompt("Enter plan number (1-"), None);
     }
 
-    #[cfg(windows)]
-    fn write_fake_agy_login_cmd(root: &Path, name: &str, js_body: &str) -> PathBuf {
-        let js_path = root.join(format!("{name}.cjs"));
-        fs::write(&js_path, js_body).unwrap();
-        let cmd_path = root.join(format!("{name}.cmd"));
-        fs::write(&cmd_path, format!("@echo off\r\nnode \"{}\" %*\r\n", js_path.display())).unwrap();
-        cmd_path
+    /// Stands in for the AGY command line. `script` runs in Node, with the folder from `--gemini_dir` in `dir`.
+    fn fake_agy(root: &Path, script: &str) -> PathBuf {
+        let js = root.join("fake-agy.cjs");
+        let intro = "const fs = require('fs'), path = require('path');
+const dir = process.argv.find((arg) => arg.startsWith('--gemini_dir=')).slice('--gemini_dir='.length);
+";
+        fs::write(&js, format!("{intro}{script}")).unwrap();
+        #[cfg(windows)]
+        let program = {
+            let program = root.join("fake-agy.cmd");
+            fs::write(&program, format!("@node \"{}\" %*\r\n", js.display())).unwrap();
+            program
+        };
+        // Written by another process: a program that this one has just had open for writing can be busy when it starts.
+        #[cfg(unix)]
+        let program = {
+            let program = root.join("fake-agy");
+            let write = r##"printf '#!/bin/sh\nexec node "%s" "$@"\n' "$0" > "$1" && chmod +x "$1""##;
+            let written = std::process::Command::new("sh").args(["-c", write]).args([&js, &program]).status().unwrap();
+            assert!(written.success());
+            program
+        };
+        program
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn browser_login_auto_selects_single_plan_prompt_without_newline() {
-        let root = temp_root("auto-plan");
-        let fake_agy = write_fake_agy_login_cmd(
-            &root,
-            "fake-agy-single",
-            r#"
-const fs = require('fs');
-const path = require('path');
-const gdArg = process.argv.find(a => a.startsWith('--gemini_dir='));
-const gd = gdArg.slice('--gemini_dir='.length);
-process.stdout.write('Opening browser for Google sign-in: https://accounts.google.com/o/oauth2/v2/auth?test=1\n');
-process.stdout.write('Select a plan for team1@example.com:\n');
-process.stdout.write('  1. Antigravity Team\n');
-process.stdout.write('Enter plan number (1-1, or q to cancel): ');
-process.stdin.setEncoding('utf8');
-let buf = '';
-process.stdin.on('data', chunk => {
-  buf += chunk;
-  if (buf.includes('\n')) {
-    const pick = buf.trim();
-    if (pick !== '1') { process.exit(2); }
-    fs.mkdirSync(path.join(gd, 'antigravity-cli'), { recursive: true });
-    fs.writeFileSync(path.join(gd, 'antigravity-unified-session'), '');
-    fs.writeFileSync(path.join(gd, 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
-      token: { access_token: 'tok-1', refresh_token: 'ref-1' },
-      id_token_email: 'team1@example.com'
-    }));
-    process.stdout.write('Signed in (team1@example.com).\n');
-    process.exit(0);
-  }
-});
-"#,
-        );
-
-        let session = Arc::new(AgyAccountSession::with_root(root.clone(), Some(fake_agy)));
-        let res = session.browser_begin().await.unwrap();
-        assert_eq!(res["method"], "browser");
-
-        let mut completed = false;
-        for _ in 0..40 {
-            let st = session.status();
-            if st["login_state"] == "complete" {
-                assert_eq!(st["accounts"].as_array().unwrap().len(), 1);
-                assert_eq!(st["accounts"][0]["email"], "team1@example.com");
-                completed = true;
-                break;
+    async fn wait_for_login(session: &AgyAccountSession, wanted: impl Fn(&str) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = session.status();
+            if wanted(status["login_state"].as_str().unwrap()) {
+                return status;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(std::time::Instant::now() < deadline, "{status}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(completed, "expected browser login to auto-select plan 1-1 and complete; status={}", session.status());
-        let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn browser_login_exposes_multi_plan_prompt_and_accepts_selection() {
-        let root = temp_root("multi-plan");
-        let fake_agy = write_fake_agy_login_cmd(
-            &root,
-            "fake-agy-multi",
-            r#"
-const fs = require('fs');
-const path = require('path');
-const gdArg = process.argv.find(a => a.startsWith('--gemini_dir='));
-const gd = gdArg.slice('--gemini_dir='.length);
-process.stdout.write('Opening browser for Google sign-in: https://accounts.google.com/o/oauth2/v2/auth?test=2\n');
-process.stdout.write('Select a plan for multi@example.com:\n');
-process.stdout.write('  1. Personal\n');
-process.stdout.write('  2. Team Pro\n');
-process.stdout.write('Enter plan number (1-2, or q to cancel): ');
-process.stdin.setEncoding('utf8');
-let buf = '';
-process.stdin.on('data', chunk => {
-  buf += chunk;
-  if (buf.includes('\n')) {
-    const pick = buf.trim();
-    if (pick !== '2') { process.exit(3); }
-    fs.mkdirSync(path.join(gd, 'antigravity-cli'), { recursive: true });
-    fs.writeFileSync(path.join(gd, 'antigravity-unified-session'), '');
-    fs.writeFileSync(path.join(gd, 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
-      token: { access_token: 'tok-2', refresh_token: 'ref-2' },
-      id_token_email: 'multi@example.com'
-    }));
-    process.stdout.write('Signed in (multi@example.com).\n');
-    process.exit(0);
-  }
-});
-"#,
+    /// Asks for a plan, stores a login once `plan` was picked and exits.
+    fn login_with_plans(email: &str, plans: &[&str], plan: &str) -> String {
+        let list: String = plans.iter().zip(1..).map(|(name, number)| format!("  {number}. {name}\n")).collect();
+        let intro = format!(
+            "Opening browser for Google sign-in: https://accounts.google.com/o/oauth2/v2/auth?test=1\n\
+             Select a plan for {email}:\n{list}Enter plan number (1-{}, or q to cancel): ",
+            plans.len()
         );
+        format!(
+            "const [intro, email, plan] = {};
+process.stdout.write(intro);
+let typed = '';
+process.stdin.setEncoding('utf8').on('data', (text) => {{
+  typed += text;
+  if (!typed.includes('\\n')) return;
+  if (typed.trim() !== plan) process.exit(2);
+  fs.mkdirSync(path.join(dir, 'antigravity-cli'), {{ recursive: true }});
+  fs.writeFileSync(path.join(dir, 'antigravity-unified-session'), '');
+  fs.writeFileSync(path.join(dir, 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({{
+    token: {{ access_token: 'access', refresh_token: 'refresh' }},
+    id_token_email: email,
+  }}));
+  process.stdout.write('Signed in (' + email + ').\\n');
+  process.exit(0);
+}});",
+            json!([intro, email, plan])
+        )
+    }
 
-        let session = Arc::new(AgyAccountSession::with_root(root.clone(), Some(fake_agy)));
+    fn assert_only_account(status: &Value, email: &str) {
+        assert_eq!(status["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(status["accounts"][0]["email"], email);
+    }
+
+    #[tokio::test]
+    async fn a_browser_login_takes_the_only_plan_by_itself() {
+        let root = TempDir::new();
+        let agy = fake_agy(&root, &login_with_plans("team1@example.com", &["Antigravity Team"], "1"));
+        let session = Arc::new(AgyAccountSession::with_root(root.to_path_buf(), Some(agy)));
+        let begun = session.browser_begin().await.unwrap();
+        assert_eq!(begun["method"], "browser");
+        let status = wait_for_login(&session, |state| state == "complete").await;
+        assert_only_account(&status, "team1@example.com");
+    }
+
+    #[tokio::test]
+    async fn a_browser_login_asks_which_of_several_plans_to_use() {
+        let root = TempDir::new();
+        let agy = fake_agy(&root, &login_with_plans("multi@example.com", &["Personal", "Team Pro"], "2"));
+        let session = Arc::new(AgyAccountSession::with_root(root.to_path_buf(), Some(agy)));
         session.browser_begin().await.unwrap();
-
-        let mut saw_pending_plan = false;
-        for _ in 0..40 {
-            let st = session.status();
-            if st["login_state"] == "pending_plan" {
-                assert_eq!(st["plan_max"], 2);
-                assert_eq!(st["plan_options"].as_array().unwrap().len(), 2);
-                saw_pending_plan = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(saw_pending_plan, "expected pending_plan state; status={}", session.status());
+        let status = wait_for_login(&session, |state| state == "pending_plan").await;
+        assert_eq!(status["plan_max"], 2);
+        assert_eq!(status["plan_options"].as_array().unwrap().len(), 2);
 
         session.submit_code("2").await.unwrap();
-        let mut completed = false;
-        for _ in 0..40 {
-            let st = session.status();
-            if st["login_state"] == "complete" {
-                assert_eq!(st["accounts"].as_array().unwrap().len(), 1);
-                assert_eq!(st["accounts"][0]["email"], "multi@example.com");
-                completed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(completed, "expected multi-plan login to complete after submit_code(2); status={}", session.status());
-        let _ = fs::remove_dir_all(&root);
+        let status = wait_for_login(&session, |state| state == "complete").await;
+        assert_only_account(&status, "multi@example.com");
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_shows_the_last_line_of_its_errors() {
+        let root = TempDir::new();
+        let agy = fake_agy(
+            &root,
+            "for (let i = 0; i < 200; i++) console.log('line ' + i + ' of a long log on the other output');
+const reason = Buffer.from('Error: 登录已过期\\n');
+// The first part ends inside a character.
+process.stderr.write(reason.subarray(0, 8));
+setTimeout(() => { process.stderr.write(reason.subarray(8)); process.exitCode = 1; }, 200);",
+        );
+        let session = Arc::new(AgyAccountSession::with_root(root.to_path_buf(), Some(agy)));
+        let _ = session.manual_begin().await;
+        let status = wait_for_login(&session, |state| state.starts_with("failed:")).await;
+        assert_eq!(status["login_state"], "failed: agy login 失败: Error: 登录已过期");
+        let left: Vec<_> = fs::read_dir(&*root).unwrap().flatten().filter(|entry| entry.path().is_dir()).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_login_that_another_one_replaces_is_stopped() {
+        let root = TempDir::new();
+        let session = AgyAccountSession::with_root(root.to_path_buf(), None);
+        let begin = |id: u64| {
+            let staging_dir = root.join(format!("_staging-{id}"));
+            fs::create_dir_all(&staging_dir).unwrap();
+            let cancel = CancellationToken::new();
+            let login = PendingLogin {
+                id,
+                kind: LoginKind::Browser,
+                staging_dir: staging_dir.clone(),
+                authorization_url: None,
+                plan_options: Vec::new(),
+                plan_max: None,
+                cancel: cancel.clone(),
+                answers: mpsc::channel(1).0,
+            };
+            session.set_pending("pending_browser", Some(login));
+            (cancel, staging_dir)
+        };
+        let (first, first_dir) = begin(1);
+        let (second, second_dir) = begin(2);
+        assert!(first.is_cancelled() && !first_dir.exists());
+        assert!(!second.is_cancelled() && second_dir.exists());
+        assert_eq!(session.status()["login_state"], "pending_browser");
+
+        assert_eq!(session.cancel_login()["login_state"], "idle");
+        assert!(second.is_cancelled() && !second_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_status_check_without_an_answer_is_stopped() {
+        let root = TempDir::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Holds a connection as long as it runs.
+        let hangs = format!("require('net').connect({port}, '127.0.0.1'); setTimeout(() => process.exit(), 120000);");
+        let session = AgyAccountSession::with_root(root.to_path_buf(), Some(fake_agy(&root, &hangs)));
+        let mut connection = None;
+        let until_it_runs = async { connection = Some(listener.accept().await.unwrap().0) };
+        assert!(session.login_status(&root, until_it_runs).await.is_err());
+        let mut connection = connection.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(50), async { connection.read(&mut [0; 1]).await }).await;
+        assert!(matches!(end, Ok(Ok(0) | Err(_))), "still running: {end:?}");
     }
 
     #[test]
@@ -2044,34 +2027,20 @@ process.stdin.on('data', chunk => {
         assert!(matches!(parse_imported_credentials("not-json"), Err(AgyAccountError::InvalidArgument(_))));
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn import_credentials_validates_with_agy_and_deduplicates_by_email() {
-        let root = std::env::temp_dir().join(format!("harness-agy-import-{}", random_hex(6)));
-        fs::create_dir_all(&root).unwrap();
-        let fake_agy = write_fake_agy_login_cmd(
+        let root = TempDir::new();
+        let agy = fake_agy(
             &root,
-            "fake-agy-import",
-            r#"
-const fs = require('fs');
-const path = require('path');
-const gdArg = process.argv.find(a => a.startsWith('--gemini_dir=')) || '';
-const gd = gdArg.slice('--gemini_dir='.length);
-const tokPath = path.join(gd, 'antigravity-cli', 'antigravity-oauth-token');
-if (!fs.existsSync(tokPath)) {
-  process.stderr.write('Error: not signed in\n');
-  process.exit(1);
-}
-const data = JSON.parse(fs.readFileSync(tokPath, 'utf8'));
+            "const token = path.join(dir, 'antigravity-cli', 'antigravity-oauth-token');
+const data = fs.existsSync(token) ? JSON.parse(fs.readFileSync(token, 'utf8')) : {};
 if (!data.token || data.token.refresh_token === 'bad-token') {
-  process.stderr.write('Error: not signed in (saved credentials are expired or revoked)\n');
+  process.stderr.write('Error: not signed in (saved credentials are expired or revoked)\\n');
   process.exit(1);
 }
-process.stdout.write('Signed in as ' + data.id_token_email + ' (Google OAuth).\n');
-"#,
+process.stdout.write('Signed in as ' + data.id_token_email + ' (Google OAuth).\\n');",
         );
-
-        let session = Arc::new(AgyAccountSession::with_root(root.clone(), Some(fake_agy)));
+        let session = Arc::new(AgyAccountSession::with_root(root.to_path_buf(), Some(agy)));
 
         // Invalid token is rejected and leaves no accounts behind.
         let bad = r#"{"access_token":"ya29.x","refresh_token":"bad-token","email":"bad@example.com","expired":"2026-12-20T12:00:00Z"}"#;
@@ -2095,6 +2064,11 @@ process.stdout.write('Signed in as ' + data.id_token_email + ' (Google OAuth).\n
             fs::read_to_string(root.join(&slot1).join("antigravity-cli").join("antigravity-oauth-token")).unwrap();
         assert!(raw_tok.contains("1//0good2"));
 
-        let _ = fs::remove_dir_all(&root);
+        #[cfg(unix)]
+        for path in ["index.json", &slot1, &format!("{slot1}/antigravity-cli/antigravity-oauth-token")] {
+            use std::os::unix::fs::PermissionsExt;
+            let rights = fs::metadata(root.join(path)).unwrap().permissions().mode();
+            assert_eq!(rights & 0o077, 0, "{path} is open to others: {rights:o}");
+        }
     }
 }

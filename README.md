@@ -215,7 +215,7 @@ Minar 低约 13%。另一套长任务（77 张工单，每组 3 轮）里 Minar 
 
 [GitHub Actions](.github/workflows/ci.yml) 分四个任务：
 
-- **web（Ubuntu）**：类型检查、构建和全部离线测试（零挂起，跳过需要服务端的 `test/e2e.serve.test.ts`），最后用 Chrome 单独运行 `*.browser.test.ts`。
+- **web（Ubuntu）**：类型检查、构建和全部离线测试（零挂起，`npm run test:offline`），最后用 Chrome 单独运行浏览器测试（`npm run test:browser`）。
 - **rust（Windows）**：运行部署与热切脚本测试（含 `scripts/hot-dev.test.mjs`）、`run-code` 沙箱和网关协议测试，再检查工作区全部目标并运行 Rust 工作区离线测试。
 - **rust-linux（Ubuntu）**：执行 Linux 无头工作区编译检查（`cargo check --locked --workspace`）。
 - **bridge（Ubuntu）**：先运行 `node --test scripts/bench/*.test.mjs`（以仓库根目录为准），再安装 Claude 桥接依赖并运行桥接测试。
@@ -236,7 +236,7 @@ Minar 低约 13%。另一套长任务（77 张工单，每组 3 轮）里 Minar 
   cd web && npm test
   ```
 
-  离线 `web/test/*.test.ts` 测试可无挂起直接通过。`npm test` 也会运行需要真实服务端的 `test/e2e.serve.test.ts`：它读取调试构建产物 `$CARGO_TARGET_DIR/debug/harness`（未设置时为仓库下的 `target/debug/harness`，Windows 加 `.exe`），找不到即失败。请先执行 `cargo build -p harness-cli`（不加 `--release`），或用 `HARNESS_TEST_BIN` 指向已构建的 `harness`；只跑离线测试时可排除 `test/e2e.serve.test.ts` 与 `test/thinking-scroll.test.ts`，再单独运行需要 Chrome 的 `node --test test/thinking-scroll.test.ts`。
+  `npm test` 运行全部测试；也可以分开跑：`npm run test:offline`（不需要浏览器和服务端）、`npm run test:browser`（需要 Chrome、Edge 或 Chromium）、`npm run test:server`（启动真实服务端）。最后一项读取调试构建产物 `$CARGO_TARGET_DIR/debug/harness`（未设置时为仓库下的 `target/debug/harness`，Windows 加 `.exe`），找不到即失败。请先执行 `cargo build -p harness-cli`（不加 `--release`），或用 `HARNESS_TEST_BIN` 指向已构建的 `harness`。
 
 - **Node.js 脚本 / 桥接 / 沙箱 / Sidecar 测试**：
 

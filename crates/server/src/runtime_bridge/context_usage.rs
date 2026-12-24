@@ -88,7 +88,7 @@ pub(super) fn usage_sample(
 }
 
 impl ProviderRegistry {
-    /// 未知模型的全局默认输出上限（meta 表，缺省 131072）/ Global fallback output cap for models without known capability data.
+    /// Output cap for models without known capability data (meta table, 131072 by default).
     pub(crate) fn global_default_max_output_tokens(&self) -> u64 {
         self.store()
             .and_then(|store| stored_setting(&store, "default_max_output_tokens"))
@@ -181,8 +181,6 @@ impl CapabilitySnapshot<'_> {
     }
 }
 
-/// 本地估算某个窗口下一次请求的体积：消息块加上系统提示与工具定义的开销。开销取本会话
-/// 同一模型第一条实报与当时窗口估算之差；没有实报时只能算消息本身。
 /// Estimate the next request for a window: message blocks plus system/tool overhead,
 /// calibrated from this session's first reported sample for the same model.
 pub(super) fn local_context_estimate(
@@ -221,7 +219,7 @@ pub(super) fn local_context_estimate(
     Ok(overhead + window_estimate(window))
 }
 
-/// 历史思考不随下一次请求发送，不计入 / Historical reasoning is not resent.
+/// Historical reasoning is not resent.
 fn window_estimate(window: &[Message]) -> u64 {
     window
         .iter()

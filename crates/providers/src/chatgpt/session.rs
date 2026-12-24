@@ -1322,9 +1322,7 @@ impl ChatGptSession {
     }
     pub async fn import_codex(&self) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        let home =
-            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or(AuthError::InvalidConfig)?;
-        let path = std::path::PathBuf::from(home).join(".codex/auth.json");
+        let path = harness_process::user_home().ok_or(AuthError::InvalidConfig)?.join(".codex/auth.json");
         let metadata = tokio::fs::metadata(&path).await.map_err(|_| AuthError::LoginRequired)?;
         if metadata.len() > 1024 * 1024 {
             return Err(AuthError::InvalidTokens);

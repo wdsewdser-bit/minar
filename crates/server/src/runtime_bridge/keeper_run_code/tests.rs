@@ -2,8 +2,9 @@
 //! The CLI hot_deploy_e2e suite covers real clocks, Node and OS process trees.
 use super::*;
 use crate::runtime_bridge::w11_review_tests::Fixture;
-use harness_process::keeper::{OutputChunk, ProcessStatus};
-use harness_tools::JobState;
+use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
+use harness_tools::{exec::keeper::Silence, JobState};
+use harness_types::JobId;
 use std::io;
 
 #[derive(Default)]
@@ -105,12 +106,12 @@ impl KeeperProcesses for Wire {
     }
 }
 
-#[test]
-fn an_unanswered_poll_does_not_end_the_script() {
-    let wire = Wire { unanswered: 2.into(), ..Default::default() };
-    let ready = b"{\"type\":\"ready\"}\n".to_vec();
-    wire.streams.lock().unwrap().insert("guest".into(), ready);
-    let mut guest = Guest {
+const READY: &[u8] = b"{\"type\":\"ready\"}\n";
+
+/// A guest that has already printed `output`.
+fn guest(wire: &Wire, output: &[u8]) -> Guest {
+    wire.streams.lock().unwrap().insert("guest".into(), output.to_vec());
+    Guest {
         id: "guest".into(),
         pid: 42,
         started_ms: 0,
@@ -118,9 +119,42 @@ fn an_unanswered_poll_does_not_end_the_script() {
         offset: 0,
         pending: vec![],
         silence: Silence::default(),
-    };
+        idle: Pause::default(),
+    }
+}
+
+#[test]
+fn an_unanswered_poll_does_not_end_the_script() {
+    let wire = Wire { unanswered: 2.into(), ..Default::default() };
+    let mut guest = guest(&wire, READY);
     let frame = (0..8).find_map(|_| guest.next(&wire).unwrap());
     assert_eq!(frame.unwrap()["type"], "ready");
+}
+
+#[test]
+fn a_frame_written_in_time_counts_after_the_deadline() {
+    let wire = Wire { unanswered: 2.into(), ..Default::default() };
+    let mut guest = Guest { deadline_ms: 0, ..guest(&wire, READY) };
+    guest.wait_ready(&wire, &CancellationToken::new()).unwrap();
+    assert!(matches!(guest.look(&wire), Err(ToolsError::RunCode { code, .. }) if code == "TIMEOUT"));
+}
+
+#[test]
+fn the_waits_for_a_script_grow_while_it_is_silent_and_start_short_again_after_its_answer() {
+    let mut pause = Pause::default();
+    assert_eq!([0; 6].map(|_| pause.next(15).as_millis()), [1, 2, 4, 8, 15, 15]);
+    let mut pause = Pause::default();
+    assert_eq!([0; 8].map(|_| pause.next(50).as_millis()), [1, 2, 4, 8, 16, 32, 50, 50]);
+
+    let wire = Wire::default();
+    let mut guest = guest(&wire, b"");
+    for _ in 0..4 {
+        assert!(guest.next(&wire).unwrap().is_none());
+    }
+    assert_eq!(guest.idle.next(15).as_millis(), 15);
+    wire.streams.lock().unwrap().insert("guest".into(), READY.to_vec());
+    assert!(guest.next(&wire).unwrap().is_none() && guest.next(&wire).unwrap().is_some());
+    assert_eq!(guest.idle.next(15).as_millis(), 1);
 }
 
 async fn until(mut done: impl FnMut() -> bool) {

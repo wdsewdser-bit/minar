@@ -46,11 +46,10 @@ async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
         first.events
     );
     wait_round(&mut rounds, 1).await;
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2, "the first run went on to its next step; the read result gets no turn of its own");
     assert!(!serde_json::to_string(&requests[1].messages).unwrap().contains("READ_COMMAND_OUTPUT"));
-    drop(requests);
-    // 没有文件改动要记：空闲后直接结清，不再补发。 / No file changes to checkpoint: settled once idle, not delivered again.
+    // No file changes to checkpoint: settled once idle, not delivered again.
     assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
     assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
     f.shutdown().await;
@@ -186,22 +185,7 @@ async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
     // Reattach the timed-out wait. Let the daemon finish before the adapter retries.
     jobs.restore_keeper_wait(&call, KeeperJobWait { job_id: id.clone(), deadline_ms: Some(1), finished: None });
     keeper.0.store(true, Ordering::Release);
-    let drain = Drain {
-        hot_drain: f.service.hot_drain.clone(),
-        store: f.service.store.clone(),
-        dispatcher: f.service.dispatcher.clone(),
-        registry: f.service.registry.clone(),
-        submissions: f.service.pending_submissions.clone(),
-        update_gate: f.service.update_gate.clone(),
-        rewinding: f.service.rewinding.clone(),
-        sid: sid.clone(),
-        handle: handle.clone(),
-        jobs: jobs.clone(),
-        features: runner.features.clone(),
-        inflight: Default::default(),
-        retry_armed: Default::default(),
-        retry_attempt: Default::default(),
-    };
+    let drain = Drain::new(&f.service, sid.clone(), handle.clone(), jobs.clone(), runner.features.clone());
     tokio::time::timeout(Duration::from_secs(30), async {
         while jobs.keeper_daemon(&id).unwrap().borrow().state == harness_types::events::DaemonState::Running {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -50,7 +50,7 @@ pub fn default_pty_script() -> Option<PathBuf> {
 
 /// 默认 `~/.gemini/antigravity-cli/settings.json` 路径。
 pub fn default_agy_settings_path() -> Option<PathBuf> {
-    super::user_home_dir().map(|h| h.join(".gemini").join("antigravity-cli").join("settings.json"))
+    harness_process::user_home().map(|h| h.join(".gemini").join("antigravity-cli").join("settings.json"))
 }
 
 pub fn transcript_file_path(brain_dir: &Path, conv_id: &str) -> PathBuf {

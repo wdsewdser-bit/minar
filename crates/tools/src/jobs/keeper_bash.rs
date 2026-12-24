@@ -9,9 +9,16 @@ pub struct KeeperBashHandoff {
     origin_run: String,
     call_id: Option<CallId>,
     cancelled: bool,
+    /// A frozen call waits for the result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 
 impl KeeperBashHandoff {
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
     pub fn prepare(&self, host: &dyn KeeperProcesses) -> std::io::Result<()> {
         self.bash.prepare(host)
     }
@@ -23,6 +30,9 @@ pub struct KeeperRunCodeJob {
     pub origin_run: String,
     pub call_id: CallId,
     pub cancelled: bool,
+    /// A frozen call waits for the result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 impl JobRegistry {
@@ -60,13 +70,14 @@ impl JobRegistry {
             origin_run: e.origin_run.clone()?,
             call_id: e.call_id.clone()?,
             cancelled: e.cancel.is_cancelled(),
+            held: e.held,
         })
     }
 
     pub fn freeze_keeper_run_code(&self, id: &JobId) -> bool {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(e) = jobs.get_mut(id.as_str()) else { return false };
-        if !e.background
+        if !e.detached()
             || e.origin_run.is_none()
             || e.record.kind != JobKind::RunCode
             || e.record.state.is_terminal()
@@ -111,7 +122,8 @@ impl JobRegistry {
             JobEntry {
                 record: saved.record.clone(),
                 cancel: cancel.clone(),
-                background: true,
+                background: !saved.held,
+                held: saved.held,
                 explicit_background: true,
                 result: None,
                 result_ref: None,
@@ -129,6 +141,9 @@ impl JobRegistry {
 pub struct AdoptedBash {
     pub id: JobId,
     pub call_id: Option<CallId>,
+    /// The call that waits for the result, if any.
+    pub held_call: Option<CallId>,
+    pub command: String,
     slot: BashSlot,
     cancel: CancelToken,
 }
@@ -199,14 +214,14 @@ impl JobRegistry {
             .unwrap()
             .values()
             .filter(|e| {
-                if e.background && e.record.kind == JobKind::RunCode && handoff.contains(&e.record.job_id) {
+                if e.detached() && e.record.kind == JobKind::RunCode && handoff.contains(&e.record.job_id) {
                     return false;
                 }
                 // Keep the old gate for brain-owned kinds. A keeper Bash that
                 // just reached EOF still owns its final durable write until settled.
                 match &e.keeper_bash {
-                    Some(slot) => !e.settled && !(e.background && slot.lock().unwrap().active()),
-                    None if e.background && e.origin_run.is_some() && e.record.kind == JobKind::RunCode => !e.settled,
+                    Some(slot) => !e.settled && !(e.detached() && slot.lock().unwrap().active()),
+                    None if e.detached() && e.origin_run.is_some() && e.record.kind == JobKind::RunCode => !e.settled,
                     None => !e.record.state.is_terminal(),
                 }
             })
@@ -222,7 +237,7 @@ impl JobRegistry {
             .unwrap()
             .values()
             .filter_map(|e| {
-                if !e.background || e.settled {
+                if !e.detached() || e.settled {
                     return None;
                 }
                 let bash = e.keeper_bash.as_ref()?.lock().unwrap().pause()?;
@@ -232,6 +247,7 @@ impl JobRegistry {
                     origin_run: e.origin_run.clone().unwrap(),
                     call_id: e.call_id.clone(),
                     cancelled: e.cancel.is_cancelled(),
+                    held: e.held,
                 })
             })
             .collect()
@@ -252,13 +268,15 @@ impl JobRegistry {
         }
         let slot = saved.bash.slot();
         let id = saved.record.job_id.clone();
+        let command = saved.record.command.clone();
         let call_id = saved.call_id;
         self.jobs.lock().unwrap().insert(
             id.to_string(),
             JobEntry {
                 record: saved.record,
                 cancel: cancel.clone(),
-                background: true,
+                background: !saved.held,
+                held: saved.held,
                 explicit_background: true,
                 result: None,
                 result_ref: None,
@@ -269,7 +287,8 @@ impl JobRegistry {
                 keeper_bash: Some(slot.clone()),
             },
         );
-        AdoptedBash { id, call_id, slot, cancel }
+        let held_call = call_id.clone().filter(|_| saved.held);
+        AdoptedBash { id, call_id, held_call, command, slot, cancel }
     }
 }
 
@@ -466,8 +485,9 @@ mod routing_tests {
         // Pause & serialize handoff on old brain, then adopt & finish on new brain.
         let handoffs = jobs.pause_keeper_bash();
         assert_eq!(handoffs.len(), 1);
-        let wire = serde_json::to_vec(&handoffs[0]).unwrap();
-        let decoded: KeeperBashHandoff = serde_json::from_slice(&wire).unwrap();
+        let wire = serde_json::to_value(&handoffs[0]).unwrap();
+        assert!(wire.get("held").is_none(), "no call waits for a background job");
+        let decoded: KeeperBashHandoff = serde_json::from_value(wire).unwrap();
 
         let new_jobs = JobRegistry::new(Some(store.clone()));
         new_jobs.attach_session(SessionId::new("sess-hot-1"), None);
@@ -505,5 +525,59 @@ mod routing_tests {
         // Once protection drops, hot_update promotes run_code and handoff clears blockers!
         assert!(jobs.promote_with_reason(&rc_id, "hot_update").unwrap());
         assert!(jobs.hot_job_blockers_except([&rc_id]).is_empty());
+    }
+
+    /// The call of the shell is frozen: the next process runs the shell for that call, not as a background job.
+    #[test]
+    fn a_held_shell_changes_hands_together_with_its_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(harness_store::StoreConfig::new(dir.path().join("store"))).unwrap();
+        seed_durable_run(&store, "sess-held", "run-held");
+        let keeper = Arc::new(StatefulKeeper {
+            exited: AtomicBool::new(false),
+            forgotten: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let registry = || {
+            let jobs = JobRegistry::new(Some(store.clone()));
+            jobs.attach_session(SessionId::new("sess-held"), None);
+            jobs.set_keeper_processes(keeper.clone());
+            jobs
+        };
+        let old = registry();
+        let (call, execution) = (CallId::new("call-held"), JobExecution::default());
+        let cancel = CancelToken::new().with_job_execution(execution.clone());
+        let id = old.admit_bridge_call(JobKind::Exec, "cargo test".into(), cancel.clone(), "run-held", &call).unwrap();
+        assert!(!old.can_hold(&id) && old.hold_call(&call).is_none(), "the shell does not run yet");
+
+        let options = crate::BashOptions::default();
+        let features = harness_types::HarnessFeatures::default();
+        let shell = KeeperBash::start_nested(
+            dir.path(),
+            "cargo test",
+            id.clone(),
+            &options,
+            &features,
+            keeper.as_ref(),
+            &cancel,
+            None,
+        );
+        old.track_keeper_bash(&id, 4242, shell.unwrap().slot());
+        let _running = execution.start_until(Instant::now() + Duration::from_secs(60));
+        assert!(old.can_hold(&id) && old.pause_keeper_bash().is_empty(), "its call is still open");
+        assert_eq!(old.hold_call(&call), Some(id.clone()));
+        assert!(old.hot_job_blockers_except(std::iter::empty()).is_empty());
+        let wire = serde_json::to_value(old.pause_keeper_bash().remove(0)).unwrap();
+        assert_eq!(wire["held"], true);
+
+        let new = registry();
+        let adopted = new.adopt_keeper_bash(serde_json::from_value(wire).unwrap());
+        assert_eq!(adopted.held_call, Some(call.clone()));
+        assert!(new.has_call(&call));
+        keeper.exited.store(true, Ordering::Release);
+        assert_eq!(adopted.collect(&new, &store).unwrap().stdout, "part-1 part-2\n");
+        new.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("done".into()), 0);
+        assert!(!new.has_call(&call));
+        let rows = store.read_with(|c| Ok(c.query_row("SELECT COUNT(*) FROM job", [], |r| r.get::<_, i64>(0))?));
+        assert_eq!(rows.unwrap(), 0, "the session never hears of a background job");
     }
 }

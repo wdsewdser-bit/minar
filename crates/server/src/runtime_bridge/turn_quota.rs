@@ -127,7 +127,7 @@ fn comparison(start: &Value, end: &Value) -> Value {
                 status = "stale";
             } else if let (Some(a), Some(b)) = (before["used_percent"].as_f64(), after["used_percent"].as_f64()) {
                 let resets = (before["reset_at_ms"].as_i64(), after["reset_at_ms"].as_i64());
-                // 两次读数的重置时间可能有毫秒级抖动 / Reset timestamps jitter by milliseconds between samples.
+                // Reset timestamps jitter by milliseconds between samples.
                 if b < a || matches!(resets, (Some(x), Some(y)) if x.abs_diff(y) >= 1_000) {
                     status = "reset";
                 } else if matches!(resets, (Some(_), Some(_))) {

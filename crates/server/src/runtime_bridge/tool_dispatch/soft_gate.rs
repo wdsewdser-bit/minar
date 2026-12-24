@@ -2,10 +2,10 @@
 
 use super::*;
 
-const REPEATED_CALL_MESSAGE: &str =
-    "自上次文件写入以来重复调用了相同参数操作；建议先调整参数范围或改用更直接的工具路径。";
-pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "上下文占用较高，连续多轮没有新增读取得到的证据或文件修改。若在重复探索，请收敛范围或验证已有结论；不要为了提示而改文件。";
-const DELEGATION_MESSAGE: &str = "高上下文多步只读侦察可委派只读 subagent 隔离上下文。";
+const REPEATED_CALL_MESSAGE: &str = "You already made this call with the same arguments, and no file has been written since. Change the arguments, or take a more direct way.";
+pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "The context is filling up, and the last steps brought neither new evidence nor a file change. If you are going in circles, narrow the search or check what you already have. Do not change files because of this hint.";
+const DELEGATION_MESSAGE: &str =
+    "The context is filling up. A read-only subagent can do a search of many steps in a context of its own.";
 
 impl SessionToolRunner {
     fn behavior_gate_now_ms(&self) -> u64 {
@@ -442,7 +442,7 @@ fn classic_read_micro_hint_spec(name: &str, input: &Value, result: &Value) -> Op
     let total_lines = result.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
     let bytes = result.get("bytes").and_then(Value::as_u64).unwrap_or(0);
     (total_lines > WHOLE_FILE_READ_HINT_MIN_LINES || bytes > WHOLE_FILE_READ_HINT_MIN_BYTES).then_some((
-        "整文件读取消耗较多上下文；已知目标区间时可传 start/end 分段或 outline_only: true。",
+        "Reading a whole large file takes much context. Pass start and end if you know the range, or outline_only: true.",
         "read({ path, start, end })",
     ))
 }
@@ -454,7 +454,7 @@ fn classic_micro_hint_spec(name: &str, input: &Value) -> Option<(&'static str, &
                 || input.get("before").and_then(Value::as_u64).is_some_and(|n| n > 0)
                 || input.get("after").and_then(Value::as_u64).is_some_and(|n| n > 0);
             (!has_ctx).then_some((
-                "grep 未传 context_lines；传 context_lines: 3 可直接获得命中上下文与 rev_short。",
+                "grep without context_lines: with context_lines: 3 the same call returns the lines around each match, and rev_short.",
                 "grep({ pattern, path, context_lines: 3 })",
             ))
         }
@@ -469,19 +469,19 @@ fn run_code_micro_hint_spec(summary: &run_code_host::HSummary) -> Option<(&'stat
         && summary.grep.after_calls == 0
     {
         return Some((
-            "h.grep 未带 context_lines；传 context_lines: 3 可直接获得命中上下文与 rev_short，省去额外 h.read 往返。",
+            "h.grep without context_lines: with context_lines: 3 the same call returns the lines around each match, and rev_short, so no h.read is needed.",
             "h.grep(pattern, { path, context_lines: 3 })",
         ));
     }
     if summary.read.large_whole_file_calls > 0 {
         return Some((
-            "h.read 读取了整文件；如已知目标区域，可用 start/end 分段或 outline_only: true 减少上下文开销。",
+            "h.read read a whole large file. Pass start and end if you know the range, or outline_only: true, to use less context.",
             "h.read(path, { start, end })",
         ));
     }
     if summary.read.overlap_calls > 0 {
         return Some((
-            "本次 run_code 内存在重叠区间重复 h.read；可复用已有行号切片并合并读取范围。",
+            "This run_code read overlapping ranges of a file. Reuse the numbered lines you have, and merge the ranges.",
             "h.read(path, { start, end })",
         ));
     }
@@ -490,7 +490,7 @@ fn run_code_micro_hint_spec(summary: &run_code_host::HSummary) -> Option<(&'stat
             && summary.by_tool.keys().next().is_some_and(|k| matches!(k.as_str(), "read" | "grep" | "glob"));
         if is_single_simple_probe {
             return Some((
-                "本次 run_code 仅执行了 1 次 h.* 调用；可在同一段脚本内组合搜索、读取与校验以减少往返轮次。",
+                "This run_code made a single h.* call. Put search, reads and checks into one script to save round trips.",
                 "await h.grep(...); await h.read(...);",
             ));
         }
@@ -500,7 +500,36 @@ fn run_code_micro_hint_spec(summary: &run_code_host::HSummary) -> Option<(&'stat
 
 #[cfg(test)]
 mod tests {
-    use super::text_is_readonly_intent;
+    use super::*;
+
+    #[test]
+    fn every_hint_is_english_and_fits_a_text_result() {
+        let large = json!({"total_lines": WHOLE_FILE_READ_HINT_MIN_LINES + 1});
+        let after = |change: fn(&mut run_code_host::HSummary)| {
+            let mut summary = run_code_host::HSummary::default();
+            change(&mut summary);
+            run_code_micro_hint_spec(&summary).unwrap().0
+        };
+        for hint in [
+            REPEATED_CALL_MESSAGE,
+            HIGH_CONTEXT_STALL_MESSAGE,
+            DELEGATION_MESSAGE,
+            classic_read_micro_hint_spec("read", &json!({}), &large).unwrap().0,
+            classic_micro_hint_spec("grep", &json!({})).unwrap().0,
+            after(|s| s.grep.calls = 1),
+            after(|s| s.read.large_whole_file_calls = 1),
+            after(|s| s.read.overlap_calls = 1),
+            after(|s| {
+                s.total_calls = 1;
+                s.by_tool.insert("read".into(), 1);
+            }),
+        ] {
+            assert!(hint.is_ascii(), "{hint}");
+            // A text result cuts a longer hint, and the window then no longer recognizes one it has already shown.
+            assert!(hint.len() <= harness_runtime::MAX_TEXT_HINT_CHARS, "{hint}");
+        }
+    }
+
     #[test]
     fn detects_explicit_readonly_requests_only() {
         assert!(text_is_readonly_intent("只读分析这个仓库，不要提交"));

@@ -25,6 +25,11 @@ impl Silence {
         self.0 = None;
         false
     }
+
+    /// Whether the last poll was left unanswered, so nothing is known about the process.
+    pub fn lasts(&self) -> bool {
+        self.0.is_some()
+    }
 }
 
 /// Whether a request or its answer got lost on the way, unlike one the keeper refused.

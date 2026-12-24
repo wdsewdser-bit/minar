@@ -56,7 +56,8 @@ fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limi
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if meta.is_dir() {
-            if matches!(name, ".git" | "target" | "node_modules" | ".next" | "dist") {
+            // No .gitignore is read here, so the usual names of build output are skipped as well.
+            if harness_tools::files::is_skipped_dir(name) || matches!(name, ".next" | "dist") {
                 continue;
             }
             walk_workspace_recursive(root, &p, out, limit);
@@ -290,7 +291,7 @@ pub(super) fn collect_prefetch_context(
     explicit_request: bool,
     recent_turns: Vec<String>,
 ) -> PrefetchInputs {
-    // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
+    // The scan of the workspace files and the queries over the history run at the same time: both can be slow.
     let (tracked, (SessionHistory { notes, files, tool_outputs }, db_ms), scan_ms) = std::thread::scope(|s| {
         let fs_handle = s.spawn(|| {
             let t0 = std::time::Instant::now();

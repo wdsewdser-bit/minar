@@ -7,10 +7,14 @@
 
 #![cfg(windows)]
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -183,7 +187,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     }
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let log_path = root.join("serve.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut serve = harness_process::command(env!("CARGO_BIN_EXE_harness"))

@@ -1,6 +1,7 @@
 //! How notices reach an idle or a busy session.
 
 use super::*;
+use crate::runtime_bridge::backend_streams::tests::poll_with_a_busy_writer;
 
 // A recovery trigger carries the exhausted member's account and route, not
 // a model override for the actor that consumes the notification.
@@ -62,6 +63,27 @@ async fn an_unreadable_notice_is_recorded_and_the_later_ones_go_on() {
     f.shutdown().await;
 }
 
+/// A round shares its worker threads with every other session, so none of its steps may wait there for a busy database.
+#[harness_fixture_test::test]
+async fn a_round_waits_for_the_database_off_the_worker_threads() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let (jobs, _) = worker_state(&f.service, &sid);
+    script_reply(&f);
+    let store = &f.service.store;
+    let read = json!({"job_id": "read", "status": "exited", "result_read": true}).to_string();
+    let whole = json!({"job_id": "whole", "status": "succeeded", "summary": "WHOLE"}).to_string();
+    store.enqueue_job_notification("read", &sid, "daemon", &read, 1).unwrap();
+    store.enqueue_job_notification("whole", &sid, "job.bridge", &whole, 2).unwrap();
+    let drain = Arc::new(Drain::new(&f.service, sid.clone(), handle, jobs, Default::default()));
+    poll_with_a_busy_writer(&f, drain.round(Scope::All), || ()).await.unwrap();
+    assert_eq!(f.model.requests.lock().unwrap().len(), 1, "the notice was delivered");
+    assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    drop(drain);
+    f.shutdown().await;
+}
+
 /// Only a full round knows whether a cue still waits: the other listeners never see one.
 #[harness_fixture_test::test]
 async fn rounds_of_the_other_listeners_do_not_restart_the_retry_delay() {
@@ -69,7 +91,7 @@ async fn rounds_of_the_other_listeners_do_not_restart_the_retry_delay() {
     let sid = f.create();
     let handle = f.service.ensure_session(&sid).unwrap();
     let (jobs, _) = worker_state(&f.service, &sid);
-    let drain = Drain::new(&f.service, sid, handle, jobs, Default::default());
+    let drain = Arc::new(Drain::new(&f.service, sid, handle, jobs, Default::default()));
     drain.retry_attempt.store(3, Ordering::Release);
     for (scope, attempt) in [(Scope::Running, 3), (Scope::Urgent, 3), (Scope::All, 0)] {
         drain.round(scope).await.unwrap();
@@ -113,11 +135,10 @@ async fn subagent_completion_reaches_tool_boundary_inside_a_notification_turn() 
     })
     .await
     .unwrap();
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     let text = serde_json::to_string(&requests[1].messages).unwrap();
     assert!(text.find("notice-read").unwrap() < text.find("SECOND_NOTICE").unwrap());
-    drop(requests);
     assert_eq!(f.events(&sid, "input.enqueued").len(), 2);
     f.shutdown().await;
 }
@@ -240,7 +261,7 @@ async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
         first.events
     );
     wait_round(&mut rounds, 1).await;
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2, "the first run must not request another model step before the notice");
     let sent = serde_json::to_string(&requests[1].messages).unwrap();
     let (tool_at, notice_at) = (
@@ -249,7 +270,6 @@ async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
     );
     assert!(tool_at < notice_at, "the notice follows the finished tool batch");
     assert!(sent.contains("continue that work"), "the model is told it may be mid-task");
-    drop(requests);
     f.shutdown().await;
 }
 
@@ -380,7 +400,6 @@ async fn repeated_completion_and_queue_rescan_do_not_repeat_the_model_turn() {
     f.shutdown().await;
 }
 
-/// 线上：会话忙了一小时，攒下十几条守护进程结束通知，空闲后一条一个回合地送，白开了十几轮。
 /// A backlog of finished daemons and commands is delivered as one notice in one turn.
 #[harness_fixture_test::test]
 async fn a_backlog_of_daemon_and_command_notices_is_delivered_in_one_turn() {
@@ -401,7 +420,7 @@ async fn a_backlog_of_daemon_and_command_notices_is_delivered_in_one_turn() {
         .enqueue_job_notification("notif-job-job-1", &sid, "job.bridge", &payload.to_string(), 20)
         .unwrap());
     script_reply(&f);
-    // 重启后恢复积压的通知。 / A restart resumes the pending notices.
+    // A restart resumes the pending notices.
     let restarted = f.restart();
     let (_, mut rounds) = worker_state(&restarted, &sid);
     wait_round(&mut rounds, 1).await;
@@ -409,24 +428,21 @@ async fn a_backlog_of_daemon_and_command_notices_is_delivered_in_one_turn() {
     let inputs = f.events(&sid, "input.enqueued");
     assert_eq!(inputs.len(), 1, "one notice for the whole backlog");
     assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(), 11);
-    // 批里靠后的命令改过文件：改动数照样记在这条通知上，由这个回合做检查点。
     // A command later in the batch changed a file: the count is still carried by the notice, whose turn checkpoints it.
     assert_eq!(inputs[0]["notification"]["applied_file_changes"], 1);
     assert_eq!(f.events(&sid, "run.finished").len(), 1);
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1, "one model turn for the whole backlog");
     let sent = serde_json::to_string(&requests[0].messages).unwrap();
     for mark in ["BACKLOG_0_DONE", "BACKLOG_9_DONE", "COMMAND_DONE"] {
         assert!(sent.contains(mark), "{mark}");
     }
-    drop(requests);
     for id in (0..10).map(|n| format!("notif-daemon-{n}")).chain(["notif-job-job-1".to_owned()]) {
         assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_some(), "{id}");
     }
     f.shutdown().await;
 }
 
-/// 结果已经被 job wait 读过、又没有文件改动要记的通知，不再为它单开一个回合。
 /// A result the model already read, with no file changes to checkpoint, is settled without a turn.
 #[harness_fixture_test::test]
 async fn a_read_result_without_file_changes_is_settled_without_a_turn() {
@@ -438,7 +454,7 @@ async fn a_read_result_without_file_changes_is_settled_without_a_turn() {
         .store
         .enqueue_job_notification("notif-job-job-read", &sid, "job.bridge", &read.to_string(), 1)
         .unwrap());
-    // 有文件改动的仍然送达：那个回合给改动做检查点。 / One with file changes is still delivered: its turn checkpoints them.
+    // One with file changes is still delivered: its turn checkpoints them.
     let changed = json!({"version":1,"job_id":"job-changed","job_kind":"exec","status":"succeeded","summary":"CHANGED_FILES","result_read":true,"applied_file_changes":1});
     assert!(f
         .service
@@ -446,7 +462,7 @@ async fn a_read_result_without_file_changes_is_settled_without_a_turn() {
         .enqueue_job_notification("notif-job-job-changed", &sid, "job.bridge", &changed.to_string(), 2)
         .unwrap());
     script_reply(&f);
-    // 重启后恢复积压的通知。 / A restart resumes the pending notices.
+    // A restart resumes the pending notices.
     let restarted = f.restart();
     let (_, mut rounds) = worker_state(&restarted, &sid);
     wait_round(&mut rounds, 1).await;
@@ -457,15 +473,13 @@ async fn a_read_result_without_file_changes_is_settled_without_a_turn() {
     let inputs = f.events(&sid, "input.enqueued");
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0]["notification"]["id"], "notif-job-job-changed");
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
     let sent = serde_json::to_string(&requests[0].messages).unwrap();
     assert!(sent.contains("CHANGED_FILES") && !sent.contains("READ_ALREADY"), "{sent}");
-    drop(requests);
     f.shutdown().await;
 }
 
-/// 模型自己停掉的守护进程，终态已经在工具结果里：不再发结束通知。自己退出的照常通知。
 /// A daemon stopped on request already reported its final state as the tool result: no completion notice. One that exits by itself still notifies.
 #[harness_fixture_test::test]
 async fn a_daemon_stopped_on_request_sends_no_completion_notice() {

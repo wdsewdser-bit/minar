@@ -7,11 +7,13 @@ use harness_providers::keeper_http::{KeeperHttpClient, NativeStreamContext, Nati
 use harness_runtime::actor::ActorHandoff;
 use serde::{Deserialize, Serialize};
 
+mod hold;
+
 pub const HOT_HANDOFF_VERSION: u32 = 6;
+/// A manifest with commands whose calls are frozen. A release that does not know such calls must refuse it: it would
+/// take the commands for background jobs, and the calls would get no answer.
+const WITH_HELD_CALLS: u32 = 7;
 type Hot<T> = std::result::Result<T, String>;
-/// A Claude turn that has not reached a tool-batch boundary this long is cut mid-stream.
-const STREAM_CUT_AFTER: Duration = Duration::from_secs(3);
-const STREAM_CUT_RETRY: Duration = Duration::from_millis(250);
 
 /// Why the old brain did not hand over its turns.
 #[derive(Debug)]
@@ -102,7 +104,7 @@ struct Manifest {
 }
 fn decode(bytes: &[u8]) -> Hot<Manifest> {
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| "invalid hot manifest")?;
-    if m.version != HOT_HANDOFF_VERSION {
+    if !matches!(m.version, HOT_HANDOFF_VERSION | WITH_HELD_CALLS) {
         return Err("incompatible hot manifest".into());
     }
     for turn in &m.turns {
@@ -305,7 +307,7 @@ impl RuntimeService {
                 .iter()
                 .filter(|j| matches!(j.state, harness_tools::JobState::Running | harness_tools::JobState::Queued))
                 .count();
-            for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(false)) {
+            for (job, kind) in runner.hot_job_blockers() {
                 blockers.push(format!("brain-owned job running: session_id={sid} job_id={job} kind={}", kind.as_str()));
             }
             match runner.gateway.try_lock() {
@@ -377,7 +379,7 @@ impl RuntimeService {
         let sessions = self.hot_sessions();
         let mut owned = Vec::new();
         for (sid, _, runner) in &sessions {
-            for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(false)) {
+            for (job, kind) in runner.hot_job_blockers() {
                 owned.push(format!("session_id={sid} job_id={job} kind={}", kind.as_str()));
             }
             if runner.gateway.try_lock().is_err() {
@@ -420,10 +422,10 @@ impl RuntimeService {
         Ok(None)
     }
 
-    fn request_keeper_pauses(&self) -> bool {
+    fn request_keeper_pauses(&self, calls_open: bool) -> bool {
         let mut ready = true;
         for (_, _, runner) in self.hot_sessions() {
-            ready &= runner.request_keeper_pause();
+            ready &= runner.request_keeper_pause(calls_open);
         }
         ready
     }
@@ -439,7 +441,7 @@ impl RuntimeService {
         deadline: Duration,
     ) -> Hot<Vec<u8>> {
         let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
-        // 执行体已退出的会话不会再回应，留着会让每次热部署都失败 / An exited actor never answers and would fail every switch.
+        // An exited actor never answers and would fail every switch.
         let service = self.clone();
         crate::blocking(move || {
             service.rebuild_exited_sessions();
@@ -454,6 +456,7 @@ impl RuntimeService {
         }
         let mut native = self.hot_native_armed(id).await?;
         let mut fenced_native_streams = std::collections::HashSet::<String>::new();
+        let mut hold = hold::ClaudeHold::new(self, Arc::clone(&bridge), id);
         let mut last_blocker = "work is still running".to_owned();
         let pre = async {
             self.registry.cache_keepalive.hot_probes.close().await;
@@ -463,12 +466,19 @@ impl RuntimeService {
                 }
                 self.hot_native_arm_new(id, &mut native).await?;
                 self.fence_active_native_streams(id, &native, &mut fenced_native_streams).await;
+                let all_held = self.hot_can_hold(&native).await? && hold.arm_all().await;
                 let mut live = bridge.hot_active_turns();
                 live.extend(self.hot_native_ready(id, &native).await?);
                 match self.transient_hot_blocker(&live).await? {
                     Some(reason) => last_blocker = reason,
+                    None if !all_held => {
+                        last_blocker = match hold.blockers() {
+                            arming if arming.is_empty() => "a running turn cannot be handed over".into(),
+                            arming => blocker_detail(&arming),
+                        }
+                    }
                     None => {
-                        if self.request_keeper_pauses() {
+                        if self.request_keeper_pauses(true) {
                             return Ok::<(), String>(());
                         }
                         last_blocker = "waiting for keeper run_code callback boundary".into();
@@ -483,66 +493,17 @@ impl RuntimeService {
         let mut waiting = String::from("ingress drain");
         let rendezvous = async {
             ingress.close().await;
-            let mut kept = Vec::new();
-            let deployer = self.hot_deployer.lock().unwrap().clone();
-            for (sid, run) in bridge.hot_active_turns() {
-                waiting = format!("arm session_id={sid} run_id={run}");
-                if !deployer.as_ref().is_some_and(|(d, s)| *d == id && s == &sid)
-                    && bridge.hot_control(&sid, &run, "hot_arm", id, None).await.map_err(serr)?["armed"] != true
-                {
-                    return Err("running Claude transport cannot park".into());
-                }
-                kept.push((sid, run));
+            waiting.clear();
+            while !hold.arm_all().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let mcp = self.registry.agy_mcp();
             mcp.hot_begin_handoff(id);
-            for (sid, run) in &kept {
-                waiting = format!("park session_id={sid} run_id={run}");
-                let parked = bridge.hot_wait_parked(sid, run, id);
-                tokio::pin!(parked);
-                let began = tokio::time::Instant::now();
-                let mut last_cut = began;
-                let (mut is_parked, mut stream_cut) = (false, false);
-                loop {
-                    // A turn cut mid-stream is only settled once tool calls admitted before the
-                    // block have finished or frozen; later ones wait for GO via not_started.
-                    if is_parked && (!stream_cut || mcp.hot_session_inflight(sid) == 0) {
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        p = &mut parked, if !is_parked => { p.map_err(serr)?; is_parked = true; }
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                            // The hook was armed above. The SDK confirms every still-open tool
-                            // is one of these *same* durable waits after the model stream ended.
-                            // A leftover receipt that matches no open tool must not hide the stream cut.
-                            let wait_parked = mcp.freeze_hot_waits(sid).await > 0
-                                && bridge.hot_park_wait(sid, run, id, mcp.hot_wait_ids(sid)).await.map_err(serr)?;
-                            if !wait_parked && !is_parked && !stream_cut
-                                && began.elapsed() >= STREAM_CUT_AFTER
-                                && last_cut.elapsed() >= STREAM_CUT_RETRY {
-                                // Still inside one model stream with nothing open: hand the live
-                                // stream to the new brain instead of waiting for a step boundary.
-                                last_cut = tokio::time::Instant::now();
-                                match bridge.hot_park_stream(sid, run, id).await {
-                                    Ok(()) => {
-                                        mcp.hot_block_session(sid);
-                                        stream_cut = true;
-                                    }
-                                    Err(why) => waiting = format!("park session_id={sid} run_id={run} (stream not cut: {why})"),
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for (sid, run) in &kept {
-                waiting = format!("fence session_id={sid} run_id={run}");
-                bridge.hot_control(sid, run, "hot_fence", id, None).await.map_err(serr)?;
-            }
+            let kept = hold.park_all().await;
             mcp.hot_set_admission(false);
-            if mcp.hot_requests_pending() != 0 {
-                return Err("MCP callbacks have not settled".into());
+            waiting = "MCP callbacks".into();
+            while mcp.hot_requests_pending() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             if let Some(b) = self.persistent_hot_blocker() {
                 return Err(b);
@@ -570,7 +531,7 @@ impl RuntimeService {
             // A previously admitted turn may have started another job while
             // ingress was closing. Freeze it before detaching shared services.
             waiting = "keeper run_code callbacks".into();
-            while !self.request_keeper_pauses() {
+            while !self.request_keeper_pauses(false) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let mut native_turns = Vec::new();
@@ -655,7 +616,7 @@ impl RuntimeService {
             validate_child_waits(&turns)?;
             // Close CDP and join the daemon watchers before recording their last cursors.
             // Keep a local copy until old exit, for a standby refusal before detach.
-            let keeper_tools = self.detach_keeper_tools()?;
+            let mut keeper_tools = self.detach_keeper_tools()?;
             *self.hot_detached_tools.lock().unwrap() = keeper_tools.clone();
             // If a collector reached EOF just before the pause, its old brain still
             // owns the final receipt. Let it publish before flushing the store.
@@ -667,9 +628,13 @@ impl RuntimeService {
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            if let Some(tools) = &mut keeper_tools {
+                tools.take_finished_calls(self);
+            }
             self.store.flush().map_err(serr)?;
+            let held = keeper_tools.as_ref().is_some_and(KeeperToolHandoff::holds_calls);
             serde_json::to_vec(&Manifest {
-                version: HOT_HANDOFF_VERSION,
+                version: if held { WITH_HELD_CALLS } else { HOT_HANDOFF_VERSION },
                 deploy: id,
                 mcp_port: mcp.hot_port(),
                 turns,
@@ -681,11 +646,12 @@ impl RuntimeService {
             .map_err(serr)
         };
         tokio::time::timeout(deadline, rendezvous).await.map_err(|_| {
-            let mut blockers = vec![if waiting == "ingress drain" {
-                format!("ingress drain: permits still held: {}", ingress.inflight_report(5))
-            } else {
-                waiting
-            }];
+            let mut blockers = hold.blockers();
+            if waiting == "ingress drain" {
+                blockers.push(format!("ingress drain: permits still held: {}", ingress.inflight_report(5)));
+            } else if !waiting.is_empty() {
+                blockers.push(waiting);
+            }
             for (sid, _, runner) in self.hot_sessions() {
                 for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(true)) {
                     blockers.push(format!("session_id={sid} job_id={job} kind={}", kind.as_str()));
@@ -964,11 +930,9 @@ impl RuntimeService {
         let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
         for turn in &manifest.turns {
             let (sid, run) = (turn.actor.session_id.as_str(), turn.actor.run_id().as_str());
-            // Parked since the fence, so anything but an immediate answer means the turn moved on.
-            tokio::time::timeout(Duration::from_secs(1), bridge.hot_wait_parked(sid, run, id))
-                .await
-                .map_err(|_| format!("Claude turn left its boundary before commit: session_id={sid}"))?
-                .map_err(serr)?;
+            if !bridge.hot_is_parked(sid, run, id) {
+                return Err(format!("Claude turn left its boundary before commit: session_id={sid}"));
+            }
         }
         let claude = manifest.turns.iter().map(|t| (&t.actor, matches!(t.supervisor, Supervisor::Child { .. })));
         let native = manifest.native_turns.iter().map(|t| (&t.actor, t.child.is_some()));
@@ -1268,6 +1232,8 @@ fn rendezvous_error(items: &[String]) -> String {
     format!("batch rendezvous deadline; blockers: {}", blocker_detail(items))
 }
 
+#[cfg(test)]
+mod busy_children_tests;
 #[cfg(test)]
 #[path = "hot_tests.rs"]
 mod tests;

@@ -1,8 +1,9 @@
 import { compareSeq } from "../lib/seq.ts";
-import type { ProviderStatus } from "../providerCore.ts";
-import type { HarnessRpcClient } from "../rpcCore.ts";
 import type { DurableEvent, ModelPoolItem, SessionDirectoryItem, TierBindingInfo, WorkspaceInfo } from "../types.ts";
+import type { HarnessRpcClient } from "./client.ts";
 import { RpcError } from "./codec.ts";
+import type { TextChunk } from "./methods.ts";
+import type { ProviderStatus } from "./wire.ts";
 
 export interface SessionDirectory {
   items?: SessionDirectoryItem[];
@@ -49,10 +50,10 @@ export async function refreshProviderCatalog(client: HarnessRpcClient, targets: 
     fn();
   };
   const replies = await Promise.allSettled([
-    client.call<{ items: ProviderStatus[] }>("provider.list", {}).then((reply) => {
+    client.call("provider.list").then((reply) => {
       apply("providers", () => targets.onProviders(reply.items));
     }),
-    client.call<{ tiers: TierBindingInfo[]; available_models: ModelPoolItem[] }>("tier.list", {}).then((reply) => {
+    client.call("tier.list").then((reply) => {
       apply("tiers", () => targets.onTiers(reply.tiers, reply.available_models));
     }),
   ]);
@@ -77,12 +78,10 @@ export async function bootstrapSessionSubscription(
     if (connection === client.initResult && !(err instanceof RpcError && err.isCapabilityUnsupported))
       options.onError?.(err);
   };
-  const directoryRead = client
-    .call<SessionDirectory>("session.list", { limit: SESSION_DIRECTORY_LIMIT })
-    .catch((err) => {
-      report(err);
-      return undefined;
-    });
+  const directoryRead = client.call("session.list", { limit: SESSION_DIRECTORY_LIMIT }).catch((err) => {
+    report(err);
+    return undefined;
+  });
   void refreshProviderCatalog(client, options).catch(report);
   const directory = await directoryRead;
   if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
@@ -120,17 +119,13 @@ export async function readOlderTimeline(
   let first = true;
   const events: DurableEvent[] = [];
   while (stillOpen()) {
-    const page = await client.call<{
-      events: DurableEvent[];
-      next_cursor: string | null;
-      history_before_seq?: string | null;
-    }>("session.events", {
+    const page = await client.call("session.events", {
       session_id: id,
       after_seq: after,
       before_seq: before,
       bounded: true,
       timeline_v1: true,
-      ...(first ? { recent: true } : {}),
+      ...(first ? { recent: true as const } : {}),
     });
     if (!stillOpen()) return;
     if (first) earlier = page.history_before_seq ?? undefined;
@@ -144,10 +139,8 @@ export async function readOlderTimeline(
   }
 }
 
-type ContentChunk = { text: string; next_offset: number | null };
-
 /** Reads a long text part by part. An offset that does not advance would repeat the same request forever. */
-async function readChunks(read: (offset: number) => Promise<ContentChunk>): Promise<string> {
+async function readChunks(read: (offset: number) => Promise<TextChunk>): Promise<string> {
   let offset = 0;
   let text = "";
   for (;;) {
@@ -194,11 +187,10 @@ export async function readSessionEventsNewestFirst(
   stillOpen: () => boolean,
   options: { window?: number; olderWindow?: number; view?: "child"; onPage?: (collected: DurableEvent[]) => void } = {},
 ): Promise<DurableEvent[]> {
-  type Page = { events: DurableEvent[]; through_seq: string; next_cursor: string | null };
   let span = BigInt(options.window ?? 500);
   const olderSpan = BigInt(options.olderWindow ?? options.window ?? 5000);
   const view = options.view ? { view: options.view } : {};
-  const probe = await client.call<Page>("session.events", { session_id: id, after_seq: "0", limit: 1, bounded: true });
+  const probe = await client.call("session.events", { session_id: id, after_seq: "0", limit: 1, bounded: true });
   if (!stillOpen()) return [];
   let upper = BigInt(probe.through_seq) + 1n;
   let collected: DurableEvent[] = [];
@@ -207,7 +199,7 @@ export async function readSessionEventsNewestFirst(
     const chunk: DurableEvent[] = [];
     let after = lower;
     for (;;) {
-      const page = await client.call<Page>("session.events", {
+      const page = await client.call("session.events", {
         session_id: id,
         after_seq: after.toString(),
         before_seq: upper.toString(),
@@ -243,10 +235,13 @@ export async function readSessionEventsSince(
   const collected: DurableEvent[] = [];
   const limit = options.limit ?? 100;
   while (stillOpen()) {
-    const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
-      "session.events",
-      { session_id: id, after_seq: after, limit, bounded: true, ...view },
-    );
+    const page = await client.call("session.events", {
+      session_id: id,
+      after_seq: after,
+      limit,
+      bounded: true,
+      ...view,
+    });
     if (!stillOpen()) return collected;
     collected.push(...page.events);
     options.onPage?.(collected);
@@ -269,16 +264,13 @@ export async function readArchivedSession(
   let through: string | undefined;
   const history: DurableEvent[] = [];
   while (stillOpen()) {
-    const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
-      "session.events",
-      {
-        session_id: id,
-        after_seq: after,
-        limit: 100,
-        bounded: true,
-        ...(through === undefined ? {} : { before_seq: (BigInt(through) + 1n).toString() }),
-      },
-    );
+    const page = await client.call("session.events", {
+      session_id: id,
+      after_seq: after,
+      limit: 100,
+      bounded: true,
+      ...(through === undefined ? {} : { before_seq: (BigInt(through) + 1n).toString() }),
+    });
     if (!stillOpen()) return;
     through ??= page.through_seq;
     history.push(...page.events);

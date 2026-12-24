@@ -1,9 +1,10 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
-import { followTimeline } from "../../src/followScroll.ts";
-import { MessageList, revealMessage } from "../../src/Messages.tsx";
+import { followTimeline } from "../../src/features/timeline/followScroll.ts";
+import { MessageList } from "../../src/features/timeline/MessageList.tsx";
+import { revealMessage } from "../../src/features/timeline/WindowSlot.tsx";
 import type { DurableEvent, SessionView } from "../../src/types.ts";
-import "../../src/styles.css";
+import "../../src/styles/base.css";
 
 // 300 turns with answers of different lengths. Turn 100 and the last one ran tools; the last one was cut off.
 const TURNS = 300;

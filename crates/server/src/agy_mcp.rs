@@ -370,9 +370,7 @@ impl AgyMcpServer {
         self.inner.token_index.lock().expect("token_index").clear();
         for (_, reg) in drained {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
-            if let Some(jobs) = reg.tool_runner.bridge_job_registry() {
-                jobs.cancel_all();
-            }
+            reg.tool_runner.cancel_jobs();
         }
     }
 
@@ -474,9 +472,7 @@ impl AgyMcpServer {
         let removed = self.inner.sessions.lock().expect("mcp_sessions").remove(session_id);
         if let Some(reg) = removed {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
-            if let Some(jobs) = reg.tool_runner.bridge_job_registry() {
-                jobs.cancel_all();
-            }
+            reg.tool_runner.cancel_jobs();
             let mut index = self.inner.token_index.lock().expect("token_index");
             index.remove(&reg.token);
             if let Some(token) = reg.scoped_token {
@@ -1214,7 +1210,9 @@ async fn execute_mcp_tool(
             set_effort(args).await
         }
     } else {
-        match reg.turn_jobs.as_deref().filter(|_| req.tool == "subagent") {
+        // A shell or script of a child runs as a job of its turn, so that a hot switch can take it over.
+        let owned = req.tool == "subagent" || (reg.is_subagent && matches!(req.tool.as_str(), "bash" | "run_code"));
+        match reg.turn_jobs.as_deref().filter(|_| owned) {
             Some(turn) => {
                 reg.tool_runner.execute_in_turn(&turn.run_id(), call_id.clone(), req.tool.clone(), args, cancel).await
             }

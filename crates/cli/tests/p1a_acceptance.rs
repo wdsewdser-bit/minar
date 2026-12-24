@@ -7,11 +7,15 @@
 //! - tier.set 改绑档位后，下一回合确实走新档位/模型
 //! - 静态 web/dist 托管与缺失降级
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -260,7 +264,7 @@ impl TestHarness {
     async fn start_at(root: &std::path::Path, web_dist: Option<std::path::PathBuf>) -> Self {
         let auth_dir = root.join("auth");
         let data_dir = root.join("data");
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let host = format!("127.0.0.1:{port}");
         let origin = format!("http://127.0.0.1:{port}");
 
