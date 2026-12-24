@@ -404,6 +404,46 @@ test("h.mcp_call and h.read_skill return explicit CAPABILITY_UNSUPPORTED error",
   assert.equal(runner.rpcCalls.length, 0);
 });
 
+test("an error names the line of the script, without the frames of the runner", async (t) => {
+  const runner = new RunnerHarness(async () => {
+    throw Object.assign(new Error("no such file"), { code: "NOT_FOUND" });
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const thrown = await runner.exec("thrown", 'const f = () => {\n  throw new Error("boom\\n    at home");\n};\nf();');
+  assert.equal(thrown.error.message, "boom\n    at home");
+  assert.equal(thrown.error.stack, "at f (run_code.mjs:2:9)\nat run_code.mjs:4:1");
+
+  const syntax = await runner.exec("syntax", "const a = 1;\nconst b = ;\nreturn a;");
+  assert.equal(syntax.error.code, "SYNTAX_ERROR");
+  assert.equal(syntax.error.stack, "run_code.mjs:2\nconst b = ;\n          ^");
+
+  const refused = await runner.exec("refused", 'const path = "a.txt";\nawait h.read(path);');
+  assert.equal(refused.error.code, "NOT_FOUND");
+  assert.equal(refused.error.stack, "at run_code.mjs:2:9");
+
+  // A printed error keeps its text as well, even where that looks like a frame.
+  const printed = await runner.exec("printed", 'console.log(new Error("boom\\n    at home"));');
+  assert.deepEqual(printed.logs, ["Error: boom\n    at home\n    at run_code.mjs:1:13"]);
+});
+
+test("timers that never ran are reported when the script has no other output", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const lost = await runner.exec("lost", 'setTimeout(() => console.log("late"), 1000);');
+  assert.equal(lost.ok, true);
+  assert.equal(lost.revoked_late_timers, 1);
+  assert.equal(lost.warnings.length, 1);
+  assert.match(lost.warnings[0], /1 timer\(s\) .*never ran.*await/);
+
+  const race = "Promise.race([Promise.resolve(7), new Promise((r) => setTimeout(r, 1000))])";
+  const raced = await runner.exec("raced", `return await ${race};`);
+  assert.deepEqual([raced.value, raced.revoked_late_timers, raced.warnings], [7, 1, undefined]);
+});
+
 test("late setTimeout, setInterval, and delayed Promise callbacks are revoked after call ends", async (t) => {
   const runner = new RunnerHarness(async (msg) => ({ ok: true, tool: msg.tool }));
   t.after(() => runner.close());
