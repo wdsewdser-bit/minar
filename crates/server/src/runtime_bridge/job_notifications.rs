@@ -67,8 +67,6 @@ impl Drop for NotificationWorker {
 /// The account, provider and model of a turn.
 type JobRoute = (String, String, String);
 
-type Reply = oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>;
-
 /// Notices held in flight until the run that carries them ends. No other round delivers them meanwhile.
 #[derive(Default)]
 pub(super) struct CarriedNotices {
@@ -83,7 +81,7 @@ impl CarriedNotices {
     }
 
     /// Release the notices once the adopted run has replied.
-    pub(super) fn until(self, reply: Reply) -> Reply {
+    pub(super) fn until(self, reply: turns::TurnReply) -> turns::TurnReply {
         if self.ids.is_empty() {
             return reply;
         }
