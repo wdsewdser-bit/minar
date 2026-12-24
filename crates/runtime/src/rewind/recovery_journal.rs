@@ -69,7 +69,7 @@ pub(super) fn persist_rewind_intent(
     let session_id = session_id.clone();
     let journal_stream = rewind_journal_stream_id(workspace_id);
     let id = next_uid("ev-rewind-intent");
-    Ok(Some(store.write_with_snapshot_blobs(move |tx, put_snapshot| {
+    Ok(Some(store.write_with_blobs(move |tx, blobs| {
         // Scope pending recovery lock per workspace (plus any legacy global journal entry)
         // so unrelated workspaces never block each other.
         let pending: bool = tx.query_row(
@@ -85,7 +85,7 @@ pub(super) fn persist_rewind_intent(
         for (file, bytes) in entries {
             if let Some(bytes) = bytes {
                 let hash = file.original_blob.as_deref().expect("sampled file hash");
-                if hashes.insert(hash.to_owned()) && put_snapshot(&bytes)?.blake3 != hash {
+                if hashes.insert(hash.to_owned()) && blobs.put_snapshot(tx, &bytes)?.blake3 != hash {
                     return Err(StoreError::InvalidArgument("rewind snapshot does not match sampled hash".into()));
                 }
             }

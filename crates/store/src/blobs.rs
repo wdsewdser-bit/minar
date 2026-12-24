@@ -246,7 +246,7 @@ pub(crate) fn stage_blob_with_ref_outside_tx(
         return Ok(StagedBlob::File { blob_ref, staged_tmp: None, fallback_bytes: Some(bytes.to_vec()) });
     }
 
-    let tmp_path = write_staged_tmp_file(&blobs_dir, &blob_ref.blake3, bytes, true)?;
+    let tmp_path = write_staged_tmp_file(&blobs_dir, &blob_ref.blake3, bytes)?;
     Ok(StagedBlob::File { blob_ref, staged_tmp: Some(StagedTmpFile::new(tmp_path)), fallback_bytes: None })
 }
 
@@ -268,15 +268,7 @@ pub(crate) fn commit_staged_blob_in_tx(
             if existing.as_deref() == Some("inline") {
                 return Ok(blob_ref);
             }
-            tx.execute_cached(
-                "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)
-                 ON CONFLICT(hash) DO UPDATE SET
-                   storage = 'inline',
-                   inline_data = excluded.inline_data,
-                   relpath = NULL",
-                params![blob_ref.blake3, blob_ref.rev_short, blob_ref.bytes as i64, blob_ref.media_type, bytes, now_ms],
-            )?;
+            upsert_inline_blob(tx, &blob_ref, &bytes, now_ms)?;
             Ok(blob_ref)
         }
         StagedBlob::File { blob_ref, mut staged_tmp, fallback_bytes } => {
@@ -324,45 +316,36 @@ pub(crate) fn commit_staged_blob_in_tx(
                     .ok_or_else(|| StoreError::NotFound { entity: "blob_file", id: blob_ref.blake3.clone() })?;
                 let blobs_dir = root_dir.join("blobs");
                 fs::create_dir_all(&blobs_dir)?;
-                write_atomic_blob_file_inner(&blobs_dir, &final_path, &blob_ref.blake3, bytes, false)?;
+                write_atomic_blob_file(&blobs_dir, &final_path, &blob_ref.blake3, bytes)?;
                 if !had_file_row {
                     created_files.push(final_path);
                 }
             }
 
-            tx.execute_cached(
-                "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)
-                 ON CONFLICT(hash) DO UPDATE SET
-                   storage = 'file',
-                   inline_data = NULL,
-                   relpath = excluded.relpath",
-                params![
-                    blob_ref.blake3,
-                    blob_ref.rev_short,
-                    blob_ref.bytes as i64,
-                    blob_ref.media_type,
-                    relpath,
-                    now_ms
-                ],
-            )?;
+            upsert_file_blob(tx, &blob_ref, &relpath, now_ms)?;
             Ok(blob_ref)
         }
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn put_blob_in_tx_with_budget(
-    tx: &Transaction<'_>,
-    root_dir: &Path,
-    bytes: &[u8],
-    media_type: &str,
-    now_ms: i64,
-    budget: DiskSpaceBudget,
-    created_files: &mut Vec<PathBuf>,
-) -> Result<BlobRef, StoreError> {
-    let blob_ref = BlobRef::from_bytes(bytes, media_type);
-    put_blob_with_ref_in_tx_with_budget(tx, root_dir, bytes, blob_ref, now_ms, budget, created_files)
+fn upsert_inline_blob(tx: &Transaction<'_>, blob: &BlobRef, bytes: &[u8], now_ms: i64) -> Result<(), StoreError> {
+    tx.execute_cached(
+        "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)
+         ON CONFLICT(hash) DO UPDATE SET storage='inline', inline_data=excluded.inline_data, relpath=NULL",
+        params![blob.blake3, blob.rev_short, blob.bytes as i64, blob.media_type, bytes, now_ms],
+    )?;
+    Ok(())
+}
+
+fn upsert_file_blob(tx: &Transaction<'_>, blob: &BlobRef, relpath: &str, now_ms: i64) -> Result<(), StoreError> {
+    tx.execute_cached(
+        "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)
+         ON CONFLICT(hash) DO UPDATE SET storage='file', inline_data=NULL, relpath=excluded.relpath",
+        params![blob.blake3, blob.rev_short, blob.bytes as i64, blob.media_type, relpath, now_ms],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn put_blob_with_ref_in_tx_with_budget(
@@ -388,15 +371,7 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
         if matches!(existing.as_ref(), Some((s, _)) if s == "inline") {
             return Ok(blob_ref);
         }
-        tx.execute_cached(
-            "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)
-             ON CONFLICT(hash) DO UPDATE SET
-               storage = 'inline',
-               inline_data = excluded.inline_data,
-               relpath = NULL",
-            params![blob_ref.blake3, blob_ref.rev_short, blob_ref.bytes as i64, blob_ref.media_type, bytes, now_ms],
-        )?;
+        upsert_inline_blob(tx, &blob_ref, bytes, now_ms)?;
         return Ok(blob_ref);
     }
 
@@ -424,22 +399,14 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
 
     if !canonical_valid {
         fs::create_dir_all(&blobs_dir)?;
-        write_atomic_blob_file_inner(&blobs_dir, &final_path, &blob_ref.blake3, bytes, false)?;
+        write_atomic_blob_file(&blobs_dir, &final_path, &blob_ref.blake3, bytes)?;
         if !had_file_row {
             created_files.push(final_path);
         }
     }
 
     if !had_file_row {
-        tx.execute_cached(
-            "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)
-             ON CONFLICT(hash) DO UPDATE SET
-               storage = 'file',
-               inline_data = NULL,
-               relpath = excluded.relpath",
-            params![blob_ref.blake3, blob_ref.rev_short, blob_ref.bytes as i64, blob_ref.media_type, relpath, now_ms],
-        )?;
+        upsert_file_blob(tx, &blob_ref, &relpath, now_ms)?;
     }
 
     Ok(blob_ref)
@@ -472,15 +439,14 @@ pub(crate) fn cleanup_stale_tmp_files(blobs_dir: &Path) {
     }
 }
 
-fn write_staged_tmp_file(blobs_dir: &Path, blake3_hex: &str, bytes: &[u8], sync: bool) -> Result<PathBuf, StoreError> {
+/// Writes the bytes through to the disk: the row that names the file can survive a power loss, so the file must too.
+fn write_staged_tmp_file(blobs_dir: &Path, blake3_hex: &str, bytes: &[u8]) -> Result<PathBuf, StoreError> {
     let tmp_path = create_unique_tmp_path(blobs_dir, blake3_hex)?;
     let write_result = (|| -> Result<(), StoreError> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
-        if sync {
-            file.sync_all()?;
-        }
+        file.sync_all()?;
         Ok(())
     })();
 
@@ -491,14 +457,13 @@ fn write_staged_tmp_file(blobs_dir: &Path, blake3_hex: &str, bytes: &[u8], sync:
     Ok(tmp_path)
 }
 
-fn write_atomic_blob_file_inner(
+fn write_atomic_blob_file(
     blobs_dir: &Path,
     final_path: &Path,
     blake3_hex: &str,
     bytes: &[u8],
-    sync: bool,
 ) -> Result<(), StoreError> {
-    let tmp_path = write_staged_tmp_file(blobs_dir, blake3_hex, bytes, sync)?;
+    let tmp_path = write_staged_tmp_file(blobs_dir, blake3_hex, bytes)?;
     let rename_result = match fs::rename(&tmp_path, final_path) {
         Ok(()) => Ok(()),
         Err(err) if final_path.exists() => {
@@ -530,28 +495,48 @@ fn create_unique_tmp_path(blobs_dir: &Path, blake3_hex: &str) -> Result<PathBuf,
     Err(StoreError::InvalidArgument("failed to allocate unique temporary blob file".to_owned()))
 }
 
-pub fn get_blob_with_conn(conn: &Connection, root_dir: &Path, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
+/// Where the content of a blob is kept.
+pub(crate) enum BlobContent {
+    /// No such blob, or its content was evicted.
+    Absent,
+    Inline(Vec<u8>),
+    /// A file, by its path below the store directory.
+    File(String),
+}
+
+pub(crate) fn find_blob(conn: &Connection, hash: &str) -> Result<BlobContent, StoreError> {
     let row: Option<(String, Option<Vec<u8>>, Option<String>)> = conn
         .query_row_cached("SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1", params![hash], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?;
-
     let Some((storage, inline_data, relpath)) = row else {
-        return Ok(None);
+        return Ok(BlobContent::Absent);
     };
-
     match storage.as_str() {
-        "inline" => Ok(inline_data),
-        "file" => {
-            let rel =
-                relpath.ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {hash}")))?;
-            let bytes = fs::read(root_dir.join(rel))?;
-            Ok(Some(bytes))
-        }
-        "evicted" => Ok(None),
+        "inline" => Ok(inline_data.map_or(BlobContent::Absent, BlobContent::Inline)),
+        "file" => relpath
+            .map(BlobContent::File)
+            .ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {hash}"))),
+        "evicted" => Ok(BlobContent::Absent),
         other => Err(StoreError::InvalidArgument(format!("unknown blob storage kind: {other}"))),
     }
+}
+
+pub fn get_blob_with_conn(conn: &Connection, root_dir: &Path, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    match find_blob(conn, hash)? {
+        BlobContent::Absent => Ok(None),
+        BlobContent::Inline(bytes) => Ok(Some(bytes)),
+        BlobContent::File(relpath) => Ok(Some(fs::read(root_dir.join(relpath))?)),
+    }
+}
+
+/// The path of a blob file, or nothing if it is missing or leads out of the blob directory.
+pub(crate) fn path_inside_blobs(root_dir: &Path, relpath: &str) -> Option<PathBuf> {
+    let root = root_dir.canonicalize().ok()?;
+    let blobs = root_dir.join("blobs").canonicalize().ok()?;
+    let path = root_dir.join(relpath).canonicalize().ok()?;
+    (blobs.starts_with(&root) && path.starts_with(&blobs) && path.is_file()).then_some(path)
 }
 
 /// Read an immutable reference under a strict allocation cap. Treat a stale,
