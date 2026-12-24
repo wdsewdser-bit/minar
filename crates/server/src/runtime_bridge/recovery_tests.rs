@@ -8,7 +8,7 @@ async fn restart_skips_malformed_pending_input_and_resumes_the_next() {
     let contents = serde_json::to_vec(&[Block::Text { text: "queued".into() }]).unwrap();
     let content_ref = f.service.store.put_blob(&contents, "application/json").unwrap();
     for id in [json!(null), json!(42), json!("good")] {
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             &sid,
             "input.enqueued",
@@ -44,7 +44,7 @@ async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() 
     let contents = serde_json::to_vec(&[Block::Text { text: "durable queued input".into() }]).unwrap();
     let content_ref = f.service.store.put_blob(&contents, "application/json").unwrap();
     for input_id in ["maybe-sent", "never-sent"] {
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             &sid,
             "input.enqueued",
@@ -58,7 +58,7 @@ async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() 
         )
         .unwrap();
     }
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.started",
@@ -68,7 +68,7 @@ async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() 
         auth::now_ms(),
     )
     .unwrap();
-    append_internal_event(&f.service.dispatcher, &sid, "input.dispatching", Some("dead"), json!({"input_id":"maybe-sent","run_id":"dead","step_id":"dead-step-2","message_id":"msg-maybe-sent","segment_ref":content_ref}), None, auth::now_ms()).unwrap();
+    commit_event(&f.service.dispatcher, &sid, "input.dispatching", Some("dead"), json!({"input_id":"maybe-sent","run_id":"dead","step_id":"dead-step-2","message_id":"msg-maybe-sent","segment_ref":content_ref}), None, auth::now_ms()).unwrap();
     f.service.shutdown().await;
     let restarted = f.restart();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -151,16 +151,8 @@ async fn cold_start_compensates_an_uncommitted_file_rewind() {
 }
 
 fn abandon(f: &Fixture, sid: &str, run: &str) -> String {
-    append_internal_event(
-        &f.service.dispatcher,
-        sid,
-        "run.started",
-        Some(run),
-        json!({"run_id":run}),
-        None,
-        auth::now_ms(),
-    )
-    .unwrap();
+    commit_event(&f.service.dispatcher, sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms())
+        .unwrap();
     let (permission, _, _) = f.service.permissions.request_permission(sid, "orphan", "bash", json!([])).unwrap();
     permission
 }
@@ -169,7 +161,7 @@ fn abandon(f: &Fixture, sid: &str, run: &str) -> String {
 async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs() {
     let f = Fixture::new();
     let sid = f.create();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.started",
@@ -179,7 +171,7 @@ async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs(
         auth::now_ms(),
     )
     .unwrap();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.finished",
@@ -353,7 +345,7 @@ async fn part_compaction_preserves_history_resume_and_startup_watermark() {
     let store = &f.service.store;
     let dispatcher = &f.service.dispatcher;
     let append = |run: &str, kind: &str, data: Value| {
-        append_internal_event(dispatcher, &sid, kind, Some(run), data, None, auth::now_ms()).unwrap()
+        commit_event(dispatcher, &sid, kind, Some(run), data, None, auth::now_ms()).unwrap()
     };
     let chunk =
         |run: &str, text: &str| append(run, "message.part", json!({"message_id":run,"kind":"text","text":text}));
@@ -464,10 +456,9 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
     let store = &f.service.store;
     let dispatcher = &f.service.dispatcher;
     let seed = |run: &str| {
-        append_internal_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms())
-            .unwrap();
+        commit_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms()).unwrap();
         for text in ["中", "🙂"] {
-            append_internal_event(
+            commit_event(
                 dispatcher,
                 &sid,
                 "message.part",
@@ -524,10 +515,9 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     let store = &f.service.store;
     let dispatcher = &f.service.dispatcher;
     let run = "rollback";
-    append_internal_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms())
-        .unwrap();
+    commit_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms()).unwrap();
     for text in ["中", "🙂"] {
-        append_internal_event(
+        commit_event(
             dispatcher,
             &sid,
             "message.part",
@@ -589,8 +579,7 @@ async fn a_long_turn_is_folded_in_several_short_writes() {
     let store = &f.service.store;
     let dispatcher = &f.service.dispatcher;
     let seed = |run: &'static str| {
-        append_internal_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms())
-            .unwrap();
+        commit_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms()).unwrap();
         let sid = sid.clone();
         store.write_with(move |tx, _| {
             tx.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
@@ -612,7 +601,7 @@ async fn a_long_turn_is_folded_in_several_short_writes() {
     for run in ["stopped", "committed"] {
         seed(run);
         if run == "committed" {
-            append_internal_event(
+            commit_event(
                 dispatcher,
                 &sid,
                 "run.finished",
@@ -628,7 +617,7 @@ async fn a_long_turn_is_folded_in_several_short_writes() {
         if run == "committed" {
             persistence::compact_turn_parts(dispatcher, &sid, run).unwrap();
         } else {
-            persistence::append_finished_event(
+            persistence::commit_run_finished(
                 dispatcher,
                 &sid,
                 run,
@@ -652,9 +641,8 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     let f = Fixture::new();
     let sid = f.create();
     let dispatcher = &f.service.dispatcher;
-    let append = |kind: &str, data: Value| {
-        append_internal_event(dispatcher, &sid, kind, Some("r"), data, None, auth::now_ms()).unwrap()
-    };
+    let append =
+        |kind: &str, data: Value| commit_event(dispatcher, &sid, kind, Some("r"), data, None, auth::now_ms()).unwrap();
     let read_all = |child: bool, limit: usize| {
         let (mut after, mut pages, mut out) = (0u64, 0, Vec::new());
         loop {

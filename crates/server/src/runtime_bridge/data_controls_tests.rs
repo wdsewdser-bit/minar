@@ -213,7 +213,7 @@ async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     use futures_util::StreamExt;
     stream.next().await;
     stream.next().await;
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",
@@ -577,7 +577,7 @@ async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_wi
         usage["context_tokens"] = json!(tokens);
         usage["source"] = json!(source);
         usage["model_id"] = json!(model);
-        append_observed_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
+        observe_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
     }
     let restarted = f.restart();
     let before = restarted.usage_get(json!({"session_id":sid})).unwrap();
@@ -599,7 +599,7 @@ async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_wi
     assert_eq!(after["context_usage"]["used_percent"], 12.34);
     let mut usage = sample;
     usage["context_tokens"] = json!(2_000);
-    append_observed_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
+    observe_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
     let newer = restarted.usage_get(json!({"session_id":sid})).unwrap();
     assert_ne!(newer["context_usage_view_revision"], after["context_usage_view_revision"]);
     assert_eq!(newer["context_usage"]["context_tokens"], 2_000);

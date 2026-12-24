@@ -209,7 +209,7 @@ pub(super) fn user_message(text: &str) -> Message {
 
 /// Raw run_step bypasses the actor, which would otherwise close each run.
 fn finish_raw_run(f: &Fixture, sid: &str, run: &str) {
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "run.finished",

@@ -456,7 +456,7 @@ async fn hot_deploy_continue_retries_when_terminal_not_yet_durable() {
     // The first worker round sees no durable terminal and must not drop the cue.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 1);
-    append_observed_event(
+    observe_event(
         &svc.dispatcher,
         &sid,
         "run.finished",
@@ -528,7 +528,7 @@ async fn hot_deploy_continue_opens_turn_after_batch_boundary_terminal() {
     runner.jobs.wake_notifications();
     // The first worker round sees no durable terminal and must not drop the cue.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    append_observed_event(
+    observe_event(
         &svc.dispatcher,
         &sid,
         "run.finished",

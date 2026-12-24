@@ -8,7 +8,7 @@ impl ProviderRegistry {
         let dispatcher = self.dispatcher.clone();
         self.decision.set_audit_sink(std::sync::Arc::new(move |audit| {
             let sid = audit.session_id.clone().unwrap_or_else(|| "global".into());
-            crate::runtime_bridge::append_observed_event(
+            crate::runtime_bridge::observe_event(
                 &dispatcher,
                 &sid,
                 "decision.completed",
@@ -268,7 +268,7 @@ impl ProviderRegistry {
             self.decision.configure(next);
             saved.is_ok()
         };
-        crate::runtime_bridge::append_observed_event(
+        crate::runtime_bridge::observe_event(
             &self.dispatcher,
             session_id,
             "prefetch.auto_off",

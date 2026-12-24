@@ -323,7 +323,7 @@ fn execute_action(
     match result {
         Ok((value, owner)) => {
             if let (Some(dispatcher), Some(owner)) = (dispatcher, owner) {
-                crate::runtime_bridge::append_observed_event(
+                crate::runtime_bridge::observe_event(
                     dispatcher,
                     &owner,
                     "team.changed",

@@ -21,7 +21,7 @@ pub(super) type TurnReply = oneshot::Receiver<std::result::Result<harness_runtim
 /// The input will never run. Clients show it with the reason.
 pub(super) fn cancel_input(dispatcher: &Dispatcher, sid: &str, input_id: &str, reason: &dyn std::fmt::Display) {
     let payload = json!({"input_id":input_id,"reason":reason.to_string()});
-    append_observed_event(dispatcher, sid, "input.cancelled", None, payload, None, auth::now_ms());
+    observe_event(dispatcher, sid, "input.cancelled", None, payload, None, auth::now_ms());
 }
 
 // Accepted inputs awaiting prefetch also block rewinds; Drop releases every failure path.

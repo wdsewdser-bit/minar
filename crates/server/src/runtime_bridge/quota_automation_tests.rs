@@ -1630,16 +1630,9 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         .unwrap());
     // Mirror the real sequence: the quota wrap succeeds, then the ordinary
     // skeletal handoff advances the session epoch and seals a new checkpoint.
-    let event_seq = append_internal_event(
-        &rt.dispatcher,
-        &sid,
-        "context.activated",
-        None,
-        json!({"reason":"skeletal_handoff"}),
-        None,
-        now,
-    )
-    .unwrap();
+    let event_seq =
+        commit_event(&rt.dispatcher, &sid, "context.activated", None, json!({"reason":"skeletal_handoff"}), None, now)
+            .unwrap();
     let owner = sid.clone();
     rt.store
         .write_with(move |tx, _| {
