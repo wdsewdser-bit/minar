@@ -22,6 +22,8 @@ export interface WorkbenchInspectorProps {
   tab: WorkbenchTab;
   onTab: (tab: WorkbenchTab) => void;
   onClose: () => void;
+  approvals: number;
+  onApprovals: () => void;
   ready: boolean;
   session: SessionView | null;
   // Tab 1: Diff & 3-way revert
@@ -202,6 +204,8 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
         counts={tabCounts()}
         onTab={props.onTab}
         onClose={props.onClose}
+        approvals={props.approvals}
+        onApprovals={props.onApprovals}
         onBack={() => {
           if (props.tab !== "agents" || !props.showingAgentDetail || !props.onBackFromAgentDetail) return false;
           props.onBackFromAgentDetail();

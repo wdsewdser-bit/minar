@@ -267,7 +267,7 @@ test("non-terminal turn warnings render above turn-flow while terminal failures 
 
 // ---- 3. 返回键关弹层 / Back closes modals
 function fakeHistory() {
-  const entries: unknown[] = [{ minarPanel: { token: "p", stack: [{ kind: "ledger" }] } }];
+  const entries: unknown[] = [{ other: "kept" }];
   let index = 0;
   const listeners: ((state: unknown) => void)[] = [];
   const queue: (() => void)[] = [];
@@ -323,11 +323,7 @@ test("modal history: Back closes the top layer only, and a UI close pops its own
     releaseDialog();
   });
   assert.equal(h.index, 2);
-  assert.deepEqual(
-    (h.port.state as Record<string, unknown>).minarPanel,
-    { token: "p", stack: [{ kind: "ledger" }] },
-    "panel snapshot survives the push",
-  );
+  assert.equal((h.port.state as Record<string, unknown>).other, "kept", "state of someone else survives the push");
   h.userBack();
   assert.deepEqual(closed, ["dialog"]);
   assert.equal(mh.depth(), 1);
@@ -395,7 +391,7 @@ test("modal history: close-then-open in one tick leaves an orphan that Back skip
   assert.equal((h.port.state as Record<string, unknown>)[MODAL_STATE_KEY] !== undefined, true);
 });
 
-test("reloading with nested modals skips stale layers, retaining the underlying panel", () => {
+test("reloading with nested modals skips stale layers and lands on the page below", () => {
   const h = fakeHistory();
   const previous = createModalHistory({ history: h.port, token: "before" });
   previous.open(() => {});
@@ -405,7 +401,7 @@ test("reloading with nested modals skips stale layers, retaining the underlying 
   h.listeners.push((state) => current.popstate(state));
   h.flush();
   assert.equal(h.index, 0);
-  assert.deepEqual(h.port.state, { minarPanel: { token: "p", stack: [{ kind: "ledger" }] } });
+  assert.deepEqual(h.port.state, { other: "kept" });
   let closed = 0;
   current.open(() => {
     closed++;

@@ -2204,131 +2204,28 @@ pre.fold-body {
   padding: var(--s1) var(--s2) var(--s2) calc(var(--s2) * 2 + 22px);
 }
 
-/* =========================================================================
-   右侧面板：账本、子代理列表、子代理详情。宽屏停靠，中等宽度抽屉，手机整屏
-   ========================================================================= */
-.side-panel {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  background: var(--bg);
-  border-left: 1px solid var(--line);
-}
-.side-panel.docked {
-  flex: none;
-  width: var(--panel-w);
-}
-.side-panel:not(.docked) {
-  position: fixed;
-  top: 0;
-  bottom: 0;
-  right: 0;
-  z-index: 55;
-  width: min(440px, 100%);
-  box-shadow: var(--shadow);
-  padding-bottom: env(safe-area-inset-bottom);
-  animation: panel-in 0.18s ease-out;
-}
+/* 检查器的列表与详情 */
 .panel-scrim {
   position: fixed;
   inset: 0;
   z-index: 54;
   background: var(--scrim);
 }
-@keyframes panel-in {
-  from {
-    transform: translateX(100%);
-  }
-  to {
-    transform: none;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .side-panel:not(.docked) {
-    animation: none;
-  }
-}
-.panel-head {
+.insp-approvals {
   flex: none;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s1);
-  min-height: calc(var(--topbar-h) + 1px);
-  padding: var(--s1) var(--s2) var(--s1) var(--s3);
-  border-bottom: 1px solid var(--line);
 }
-.panel-tabs {
+.insp-approvals button {
   display: flex;
   align-items: center;
-  gap: 2px;
-}
-.panel-tab,
-.panel-back {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--s1);
-  min-height: 32px;
-  padding: 0 var(--s2);
-  border-radius: var(--r1);
-  color: var(--sub);
-  font-size: var(--fs-sm);
-  white-space: nowrap;
-}
-.panel-tab:hover,
-.panel-back:hover {
-  background: var(--hover);
-}
-.panel-tab[aria-selected="true"] {
-  background: var(--hover);
-  color: var(--text);
-  font-weight: 600;
-}
-.panel-tab-count {
-  color: var(--sub);
-  font: 500 var(--fs-xs) var(--mono);
-}
-.panel-back {
-  flex: none;
-  margin-left: calc(-1 * var(--s1));
-}
-.panel-title {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  font-size: var(--fs-ui);
-}
-.panel-title strong {
-  font-weight: 650;
-}
-.panel-head-actions {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-}
-.panel-approvals {
-  display: inline-flex;
-  align-items: center;
+  justify-content: center;
   gap: 4px;
-  min-height: 32px;
-  padding: 0 var(--s2);
-  border-radius: var(--r1);
-  border: 1px solid var(--attn-line);
+  width: 100%;
+  min-height: 40px;
+  border-bottom: 1px solid var(--attn-line);
   background: var(--attn-soft);
   color: var(--attn);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 500;
-  white-space: nowrap;
-}
-.panel-view {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
 }
 .panel-scroll {
   position: relative;
@@ -2577,21 +2474,6 @@ button.child-session-now.is-report:hover {
   background: var(--raised);
 }
 @media (max-width: 767px) {
-  .side-panel:not(.docked) {
-    width: 100%;
-    border-left: 0;
-  }
-  .panel-head {
-    padding-left: var(--s2);
-    padding-right: var(--s1);
-  }
-  .panel-tab {
-    min-height: 40px;
-    padding-inline: 6px;
-  }
-  .panel-back {
-    min-height: 44px;
-  }
   .panel-scroll {
     padding-left: var(--s3);
     padding-right: var(--s3);
@@ -2606,9 +2488,6 @@ button.child-session-now.is-report:hover {
   .panel-foot .btn-secondary,
   .panel-foot .btn-danger-ghost {
     min-height: 44px;
-  }
-  .panel-approvals {
-    min-height: 36px;
   }
   .cs-tabs button {
     min-height: 32px;

@@ -150,9 +150,7 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
       ready: () => false,
       activeSession: () => null,
       activeSessionId: () => null,
-      boardPanelOpen: () => false,
-      teamBoardOpen: () => false,
-      subagentListOpen: () => false,
+      agentsTabOpen: () => false,
     });
     await sync.refreshSubagents("s1");
     assert.equal(sync.subagentListErrors().s1, "SESSION_NOT_READY");

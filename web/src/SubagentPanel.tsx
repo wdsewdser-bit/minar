@@ -125,7 +125,6 @@ export interface ListMemory {
   /** 刚看过的子代理：恢复焦点 / The child just viewed, refocused on return. */
   childId?: string;
   /** 从时间线进的详情转到列表时，把那一行滚到中间 / Scroll that row into view when there was no saved position. */
-  reveal?: boolean;
 }
 
 const cardStateLabel = {
@@ -346,30 +345,24 @@ export function SubagentList(props: {
     if (finished) props.onDoneToggle(true);
     remember();
     props.memory.childId = item.child_id;
-    props.memory.reveal = false;
     props.onOpen(item);
   };
 
   onMount(() => {
     const memory = props.memory;
     if (memory.sessionId !== props.sessionId) return;
-    const childId = memory.childId;
-    const reveal = memory.reveal;
+    const { childId, scrollTop } = memory;
+    memory.childId = undefined;
     // 看过的子代理在详情期间结束了会挪进折叠组，先展开 / It may have moved into the finished group meanwhile.
     if (childId && finishedKeys().includes(childId)) props.onDoneToggle(true);
-    scroller.scrollTop = memory.scrollTop;
+    scroller.scrollTop = scrollTop;
     if (!childId) return;
-    const target = memory.scrollTop;
     requestAnimationFrame(() => {
       if (!scroller.isConnected) return;
-      if (!reveal) scroller.scrollTop = target;
-      const row = scroller.querySelector<HTMLElement>(`[data-child="${CSS.escape(childId)}"]`);
-      if (!row) return;
-      if (reveal) row.scrollIntoView({ block: "center" });
-      memory.childId = undefined;
-      memory.reveal = false;
+      scroller.scrollTop = scrollTop;
       // A user who came by a tab stays on it.
-      if (!document.activeElement?.matches("[role=tab]")) row.focus({ preventScroll: true });
+      if (document.activeElement?.matches("[role=tab]")) return;
+      scroller.querySelector<HTMLElement>(`[data-child="${CSS.escape(childId)}"]`)?.focus({ preventScroll: true });
     });
   });
 

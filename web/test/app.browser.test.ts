@@ -141,6 +141,54 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
       await seen(`${updates} === 1`, "the chosen level is sent");
     });
 
+    await t.test("the focus stays on a tab and returns to the row of a closed child session", async () => {
+      await tab.resize(1440, 900);
+      await start(`
+        backend.replies["session.subagents"] = () => ({ items: [
+          { child_id: "child", child_session: true, name: "Scout", state: "completed", brief: "Look around" },
+        ] });
+        backend.addSession("one", "Parent session");
+        backend.emit("child", "message.part", { message_id: "m1", kind: "text", text: "All clear" }, "c1")`);
+      const row = "document.querySelector('.subagent-row[data-child=child]')";
+      const agentsTab = "document.querySelector('[data-insp-tab=agents]')";
+      const openChild = async () => {
+        await seen(row, "the child in the list");
+        await evaluate(`${row}.focus(); ${row}.click()`);
+        await seen("document.querySelector('.child-session-head')", "the child session");
+      };
+      await evaluate(`${agentsTab}.click()`);
+      await openChild();
+      await evaluate(`${agentsTab}.focus()`);
+      await keyboard.press("ArrowLeft");
+      await seen("!document.querySelector('.child-session-head')", "another tab closes the child session");
+      await keyboard.press("ArrowRight");
+      await seen(row, "the list");
+      // The list moves the focus in the next frame.
+      await evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))");
+      assert.equal(await evaluate(`document.activeElement === ${agentsTab}`), true, "the focus stays on the tab");
+      await openChild();
+      await evaluate("document.querySelector('.agent-all').click()");
+      await seen(`${row} && document.activeElement === ${row}`, "the focus is back on the row");
+    });
+
+    await t.test("a request for approval shows in the drawer that covers the chat", async () => {
+      await tab.resize(390, 844);
+      await start('backend.addSession("one", "Waiting session")');
+      await seen("document.querySelector('.bottom-nav-item')", "the page");
+      await evaluate("document.querySelector('.bottom-nav-item:nth-child(3)').click()");
+      await seen("document.querySelector('.wb-inspector.drawer')", "the drawer");
+      await evaluate(`
+        backend.emit("one", "run.started", { input_ids: [] }, "r1");
+        backend.emit("one", "permission.requested", {
+          permission_id: "p1", call_id: "c1", action: "bash", resource: "npm test",
+        }, "r1"); undefined`);
+      const notice = "document.querySelector('.insp-approvals button')";
+      await seen(`${notice}?.innerText.includes("1 个待审批")`, "the notice");
+      await evaluate(`${notice}.focus(); ${notice}.click()`);
+      await seen("document.activeElement.matches('.approvals')", "the focus is on the request");
+      assert.equal(await evaluate("!document.querySelector('.wb-inspector')"), true, "the drawer is closed");
+    });
+
     for (const [width, height] of [
       [1440, 900],
       [390, 844],
