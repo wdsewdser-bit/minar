@@ -263,7 +263,7 @@ fn report_unrestored_files_in_tx(tx: &Transaction<'_>, id: &str, intent: &Rewind
         event_id: &format!("{id}-notice"),
         stream_id: intent.session_id.as_str(),
         kind: "provider.warning",
-        at_ms: now_unix_ms(),
+        at_ms: clock::now_ms(),
         operation_id: None,
         run_id: None,
         payload: &json!({

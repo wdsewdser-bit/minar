@@ -16,7 +16,7 @@ pub fn execute_store_pin_toggle(
     let mut working_engine = tower_engine.clone();
     let mut working_msgs = window_messages.to_vec();
     let changed = working_engine.toggle_pin(features, &mut working_msgs, target_kind, target_id, pinned);
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
 
     let state = working_engine.state().clone();
     let spec = build_context_spec_payload(
@@ -155,7 +155,7 @@ pub fn execute_store_record_note(
     session_id: &SessionId,
     note: &LedgerNoteEntry,
 ) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
     let sid = session_id.clone();
     let note = note.clone();
 
@@ -233,7 +233,7 @@ pub fn execute_store_upsert_hot_files(
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
     let sid = session_id.clone();
     let files = files.to_vec();
 

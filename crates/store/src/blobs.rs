@@ -4,9 +4,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
-use harness_types::BlobRef;
+use harness_types::{clock, BlobRef};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -676,10 +676,6 @@ pub fn link_event_blobs_in_tx(tx: &Transaction<'_>, event_id: &str, payload: &Va
     Ok(())
 }
 
-fn now_ms_blobs() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(std::time::Duration::ZERO).as_millis() as i64
-}
-
 pub fn is_bare_blake3_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -698,7 +694,7 @@ pub fn issue_evidence_handle_in_tx(
         ));
     }
     let seq = HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let now = now_ms_blobs();
+    let now = clock::now_ms();
     let rand_bits = RandomState::new().build_hasher().finish();
     let pid = std::process::id();
     let digest =
@@ -913,7 +909,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
     }
 
     // 7. Record read-back metering in handle table, read log, and meta summary.
-    let now = now_ms_blobs();
+    let now = clock::now_ms();
     let caller = if req.caller.trim().is_empty() { "gateway" } else { req.caller.trim() };
     tx.execute_cached(
         "UPDATE evidence_handle SET read_bytes = read_bytes + ?1 WHERE handle = ?2",
@@ -985,7 +981,7 @@ fn record_evidence_read_in_tx(
     slice_end: usize,
     bytes_read: usize,
 ) -> Result<(), StoreError> {
-    let now = now_ms_blobs();
+    let now = clock::now_ms();
     let caller = if caller.trim().is_empty() { "gateway" } else { caller.trim() };
     tx.execute_cached(
         "INSERT INTO evidence_read_log(

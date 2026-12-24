@@ -439,8 +439,7 @@ where
                         // Write the fence before releasing the stopped run or admitting queued work.
                         if self.in_turn_rollover_limit.is_none() {
                             let store = Arc::clone(&self.store);
-                            let (sid, run_id, now) =
-                                (self.session_id.clone(), turn.run_id.clone(), now_unix_ms_actor());
+                            let (sid, run_id, now) = (self.session_id.clone(), turn.run_id.clone(), clock::now_ms());
                             let fence_res = tokio::task::spawn_blocking(move || {
                                 store.write_with(move |tx, _| {
                                     harness_store::job_notifications::fence_stopped_job_wakes_in_tx(
@@ -586,11 +585,8 @@ where
     fn attach_deferred_job_results(&self, message: &mut Message) -> (MessageId, Vec<String>) {
         let mut receipts = Vec::new();
         let mut remaining = DEFERRED_JOB_BATCH_BYTES;
-        match self.store.deferred_job_notifications(
-            self.session_id.as_str(),
-            DEFERRED_JOB_BATCH_ROWS,
-            now_unix_ms_actor(),
-        ) {
+        match self.store.deferred_job_notifications(self.session_id.as_str(), DEFERRED_JOB_BATCH_ROWS, clock::now_ms())
+        {
             Ok(results) => {
                 for row in results {
                     let text = match serde_json::from_str::<Value>(&row.payload) {
@@ -619,7 +615,7 @@ where
             let store = Arc::clone(&self.store);
             let sid = self.session_id.to_string();
             let mut request = queued.request;
-            let now = now_unix_ms_actor();
+            let now = clock::now_ms();
             let checked = tokio::task::spawn_blocking(move || {
                 if let Err(error) = prune_read_reports(&store, &sid, &mut request) {
                     return (request, Some(error));
@@ -2066,7 +2062,7 @@ where
             last_canonical_input_usage,
             tower_state: engine.state().clone(),
             context_hash: engine.snapshot_blob().blake3,
-            at_ms: now_unix_ms_actor(),
+            at_ms: clock::now_ms(),
         };
         let (outcome, request) = tokio::task::spawn_blocking(move || {
             crate::rewind::persist_turn_commit(&store, &mut request).map(|outcome| (outcome, request))

@@ -9,10 +9,6 @@ pub(crate) fn next_uid(prefix: &str) -> String {
     format!("{prefix}-{ts_nanos:x}-{pid:x}-{n}")
 }
 
-pub(super) fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
-
 /// 三向回退目标定位方式 / Target locator for three-way revert.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]

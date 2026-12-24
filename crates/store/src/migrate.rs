@@ -1,5 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::StoreError;
@@ -164,7 +162,7 @@ pub fn apply_migrations_with(conn: &mut Connection, migrations: &[Migration]) ->
             }
             tx.execute(
                 "INSERT INTO schema_migration (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
-                params![m.version, expected, now_unix_ms()],
+                params![m.version, expected, harness_types::clock::now_ms()],
             )?;
             tx.commit()?;
             Ok(())
@@ -179,10 +177,6 @@ pub fn apply_migrations_with(conn: &mut Connection, migrations: &[Migration]) ->
     }
 
     Ok(())
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

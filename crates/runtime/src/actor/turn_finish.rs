@@ -342,7 +342,7 @@ where
                 last_canonical_input_usage: self.last_canonical_input_usage,
                 tower_state: tower_snapshot,
                 context_hash: context_hash.clone(),
-                at_ms: now_unix_ms_actor(),
+                at_ms: clock::now_ms(),
             };
             let notification = notification_turn.then(|| NotificationTurnCommit {
                 ids: std::mem::take(&mut turn.request.job_notification_ids),
@@ -763,7 +763,7 @@ where
             let sid = self.session_id.to_string();
             let rid = turn.run_id.to_string();
             let payload = serde_json::json!({"status": status});
-            let finished_at = now_unix_ms_actor();
+            let finished_at = clock::now_ms();
             let metering_res = tokio::task::spawn_blocking(move || {
                 store.write_with(move |tx, _| {
                     harness_store::metering::project_event_in_tx(
@@ -1019,10 +1019,6 @@ pub(super) fn estimate_local_window_tokens(engine: Option<&TowerEngine>, window_
     let msg_tokens: u64 = window_messages.iter().map(harness_context::estimate_message_tokens).sum();
     let layer3_tokens = engine.and_then(|e| e.state().sealed_layer3_text.as_deref()).map(estimate_tokens).unwrap_or(0);
     msg_tokens.saturating_add(layer3_tokens)
-}
-
-pub(crate) fn now_unix_ms_actor() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

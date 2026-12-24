@@ -17,6 +17,7 @@ use harness_store::event_log::{append_in_tx, NewEvent};
 use harness_store::{FileChangeRecord, OptionalExtension, Store, StoreError, Transaction, INLINE_BLOB_THRESHOLD};
 use harness_tools::files::{atomic_remove_file, atomic_write_bytes_cas, file_write_lock, resolve_workspace_path};
 use harness_tools::ToolsError;
+use harness_types::clock;
 use harness_types::events::{
     Block, ContextActivationReason, FileChangePhase, NoteSource, PersistentEvent, PinTargetKind,
     PreflightCompileStatus, Provenance, Role,
@@ -53,7 +54,7 @@ use tx_helpers::{
     build_context_spec_payload, is_reparse_or_symlink, query_file_changes_after_cut, resolve_target_from_store,
     write_external_blob_file, REWIND_FILE_SOURCES,
 };
-use types::{checked_preflight_status, now_unix_ms, PlannedFileRestore, PreparedFileRestore, ID_SEQ};
+use types::{checked_preflight_status, PlannedFileRestore, PreparedFileRestore, ID_SEQ};
 
 pub(crate) use types::next_uid;
 pub use types::{

@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use harness_types::clock;
 use harness_types::{
     BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, EventId, JobId, OperationId, RunId, SessionId,
     StreamId, Tier, WorkspaceId,
@@ -1262,7 +1263,7 @@ impl Store {
         T: Send + 'static,
     {
         self.write_with_config(move |tx, cfg, created| {
-            let now = now_unix_ms();
+            let now = clock::now_ms();
             f(tx, &mut |bytes| {
                 let snapshot = BlobRef::from_bytes(bytes, "application/octet-stream");
                 // Reuse valid snapshots even when the store is below its new-write disk reserve.
@@ -1287,7 +1288,7 @@ impl Store {
     pub fn put_blob(&self, bytes: &[u8], media_type: impl Into<String>) -> Result<BlobRef, StoreError> {
         self.ensure_writable()?;
         let media_type = media_type.into();
-        let now_ms = now_unix_ms();
+        let now_ms = clock::now_ms();
         let staged =
             stage_blob_outside_tx(&self.inner.config.root_dir, bytes, &media_type, self.inner.config.disk_budget())?;
         self.write_with_config(move |tx, cfg, created| {
@@ -1849,13 +1850,12 @@ impl Store {
                 Option<String>,
                 i64,
                 String,
-                i64,
                 Option<String>,
                 Option<String>,
             )> = tx
                 .query_row_cached(
                     "SELECT fc.workspace_id, fc.path_key, fc.before_blake3, fc.call_id,
-                            fc.prepared_gseq, e.stream_id, e.at_ms,
+                            fc.prepared_gseq, e.stream_id,
                             fc.before_blob_hash, fc.after_blob_hash
                      FROM file_change fc
                      JOIN event e ON e.gseq = fc.prepared_gseq
@@ -1871,7 +1871,6 @@ impl Store {
                             row.get(5)?,
                             row.get(6)?,
                             row.get(7)?,
-                            row.get(8)?,
                         ))
                     },
                 )
@@ -1883,7 +1882,6 @@ impl Store {
                 fc_call_id,
                 prepared_gseq,
                 stream_id,
-                prepared_at_ms,
                 fc_before_blob_hash,
                 fc_after_blob_hash,
             )) = prep_row
@@ -1907,10 +1905,7 @@ impl Store {
             if let Some(seq) = current_seq {
                 let next_seq = seq + 1;
                 tx.execute_cached("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, stream_id])?;
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(prepared_at_ms);
+                let now_ms = clock::now_ms();
                 let ev_id = format!("ev-fc-abort-{id}-{next_seq}");
                 let payload_str = serde_json::json!({
                     "change_id": id,
@@ -2078,10 +2073,6 @@ fn tier_to_str(tier: Tier) -> &'static str {
         Tier::High => "high",
         Tier::XHigh => "xhigh",
     }
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
