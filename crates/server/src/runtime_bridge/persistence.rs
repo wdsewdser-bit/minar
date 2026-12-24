@@ -1,6 +1,7 @@
 //! Durable runtime events, idempotent commands, and RPC error mapping.
 
 use super::*;
+use harness_store::event_log::{append_projected_in_tx, NewEvent};
 
 macro_rules! query_dedupe_in_tx {
     ($tx:expr, $cmd:expr) => {{
@@ -134,7 +135,7 @@ pub(crate) fn append_internal_event(
     at_ms: i64,
 ) -> Result<u64> {
     let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
-    dispatcher.commit(|store| store.write_with(move |tx, _| event.apply(tx).map(|seq| seq as u64)).map_err(Error::from))
+    dispatcher.commit(|store| store.write_with(move |tx, _| event.apply(tx)).map_err(Error::from))
 }
 
 #[derive(Clone)]
@@ -145,7 +146,6 @@ struct PreparedEvent {
     etype: String,
     rid: Option<String>,
     payload: Value,
-    payload_str: String,
 }
 
 impl PreparedEvent {
@@ -167,47 +167,29 @@ impl PreparedEvent {
             sid: stream_id.to_owned(),
             etype: event_type.to_owned(),
             rid: run_id.map(str::to_owned),
-            payload_str: serde_json::to_string(&payload)?,
             payload,
         })
     }
 
-    fn insert(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<i64, harness_store::StoreError> {
-        let Self { evt_id, sid, etype, rid, payload, payload_str, at_ms } = self;
-        let current_seq: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [sid], |r| r.get(0))?;
-        let next_seq = current_seq + 1;
-        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, sid))?;
-        tx.execute(
-            "INSERT INTO event (
-                event_id, stream_id, seq, type, event_version, at_ms,
-                operation_id, run_id, payload_json
-             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, ?6, ?7)",
-            (evt_id, sid, next_seq, etype, at_ms, rid, payload_str),
-        )?;
-
-        harness_store::link_event_blobs_in_tx(tx, evt_id, payload)?;
-        if etype == "message.part" {
-            if let Some(run) = rid.as_deref() {
-                harness_store::part_compaction::mark_pending(tx, sid, run)?;
-            }
-        }
-        if let Err(e) = harness_store::metering::project_event_in_tx(tx, sid, etype, rid.as_deref(), payload, *at_ms) {
-            eprintln!("metering {etype} transaction failed for {sid}: {e}");
-            return Err(e);
-        }
-        Ok(next_seq)
-    }
-
     /// Insert the event together with the session state that follows from it.
-    fn apply(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<i64, harness_store::StoreError> {
-        let next_seq = self.insert(tx)?;
-        let Self { sid, etype, payload_str, at_ms, .. } = self;
+    fn apply(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<u64, harness_store::StoreError> {
+        let Self { evt_id, sid, etype, rid, payload, at_ms } = self;
+        let event = NewEvent {
+            event_id: evt_id,
+            stream_id: sid,
+            kind: etype,
+            at_ms: *at_ms,
+            operation_id: None,
+            run_id: rid.as_deref(),
+            payload,
+        };
+        let seq = append_projected_in_tx(tx, &event)?.seq;
         if etype == "run.started" {
-            tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,sid,payload_str))?;
+            tx.execute("UPDATE session SET state='running',active_tier=COALESCE(?3,active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,sid,payload["tier"].as_str()))?;
         } else if etype == "run.finished" {
             tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,sid))?;
         }
-        Ok(next_seq)
+        Ok(seq)
     }
 }
 

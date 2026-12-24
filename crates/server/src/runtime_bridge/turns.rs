@@ -3,6 +3,7 @@
 use super::persistence::lookup_dedupe_async;
 use super::*;
 use crate::prefetch_outcome::{ObservedRead, TurnObservations};
+use harness_store::event_log::{append_in_tx, NewEvent};
 use serde::{Deserialize, Serialize};
 
 /// Captured at preparation, not reloaded from possibly edited settings at the end of the turn.
@@ -249,7 +250,7 @@ impl RuntimeService {
                 && attachments.is_empty()
                 && !user_text.trim().is_empty()
                 && display_blocks.iter().all(|block| matches!(block, Block::Text { .. }));
-            let payload_str = serde_json::to_string(&json!({
+            let payload = json!({
                 "input_id": inp_tx,
                 "message_id": user_msg_id,
                 "command_id": cmd.command_id.as_str(),
@@ -266,7 +267,7 @@ impl RuntimeService {
                 "device_id": dev_tx,
                 "attachments": attachments,
                 "attachment_delivery": attachment_delivery,
-            }))?;
+            });
             let body_hash = content_ref.blake3.clone();
             let display_body_hash = display_content_ref.blake3;
             let accepted_message_id = harness_types::MessageId::new(&user_msg_id);
@@ -280,17 +281,18 @@ impl RuntimeService {
                             return Ok((prev, true));
                         }
                         harness_store::attachments::claim_in_tx(tx, &sid_tx, &attachment_ids)?;
-                        let current_seq: i64 =
-                            tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid_tx], |r| r.get(0))?;
-                        let next_seq = current_seq + 1;
-                        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid_tx))?;
-                        tx.execute(
-                            "INSERT INTO event (
-                                event_id, stream_id, seq, type, event_version, at_ms, payload_json
-                             ) VALUES (?1, ?2, ?3, 'input.enqueued', 1, ?4, ?5)",
-                            (&evt_id, &sid_tx, next_seq, now, &payload_str),
+                        let enqueued = append_in_tx(
+                            tx,
+                            &NewEvent {
+                                event_id: &evt_id,
+                                stream_id: &sid_tx,
+                                kind: "input.enqueued",
+                                at_ms: now,
+                                operation_id: None,
+                                run_id: None,
+                                payload: &payload,
+                            },
                         )?;
-                        let gseq = tx.last_insert_rowid() as u64;
                         tx.execute(
                             "INSERT INTO event_blob(event_id,blob_hash,purpose) VALUES
                              (?1,?2,'input_model_content'), (?1,?3,'input_display_content')",
@@ -301,7 +303,7 @@ impl RuntimeService {
                                 id, session_id, run_id, role, finalized_seq, body_hash,
                                 skeletal_summary, is_pinned, complete, source_event_id
                              ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
-                            (&user_msg_id, &sid_tx, next_seq, &body_hash, &u_summary, &evt_id),
+                            (&user_msg_id, &sid_tx, enqueued.seq as i64, &body_hash, &u_summary, &evt_id),
                         )?;
                         // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
                         // The first user message replaces a placeholder title; only the server decides titles.
@@ -312,25 +314,27 @@ impl RuntimeService {
                         } else {
                             None
                         };
-                        let mut final_seq = next_seq;
+                        let mut final_seq = enqueued.seq;
                         if let Some(title) = auto_title {
-                            final_seq = next_seq + 1;
                             tx.execute(
                                 "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
                                 (&title, now, &sid_tx),
                             )?;
-                            tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (final_seq, &sid_tx))?;
-                            let payload = serde_json::to_string(&json!({
+                            let payload = json!({
                                 "session_id": sid_tx,
                                 "patch": { "title": title },
                                 "revision_reason": "first_user_message",
-                            }))?;
-                            tx.execute(
-                                "INSERT INTO event (
-                                    event_id, stream_id, seq, type, event_version, at_ms, payload_json
-                                 ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
-                                (&title_evt_id, &sid_tx, final_seq, now, &payload),
-                            )?;
+                            });
+                            let changed = NewEvent {
+                                event_id: &title_evt_id,
+                                stream_id: &sid_tx,
+                                kind: "session.changed",
+                                at_ms: now,
+                                operation_id: None,
+                                run_id: None,
+                                payload: &payload,
+                            };
+                            final_seq = append_in_tx(tx, &changed)?.seq;
                         }
                         let acc = json!({
                             "input_id": inp_tx,
@@ -339,7 +343,7 @@ impl RuntimeService {
                             "effective_at": "next_turn",
                         });
                         let acc_str = serde_json::to_string(&acc)?;
-                        insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acc_str)?;
+                        insert_dedupe_in_tx!(tx, &cmd_clone, enqueued.gseq, &acc_str)?;
                         Ok((acc, false))
                     })
                     .map_err(Error::from)
@@ -1269,7 +1273,6 @@ pub(super) fn finalize_turn_outcome(
         "finish": if body_ref.is_none() { "error" } else if complete { "stop" } else { "cancelled" },
         "complete": complete,
     });
-    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     let body_hash = body_ref.as_ref().map(|b| b.blake3.clone());
     let summary: String = finalized_text.chars().take(160).collect();
 
@@ -1278,15 +1281,26 @@ pub(super) fn finalize_turn_outcome(
     let msg_owned = msg_id.clone();
     let finalized_commit = dispatcher.commit(move |s| {
         s.write_with(move |tx, _| {
-            let cur: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid_owned], |r| r.get(0))?;
-            let mut next_seq = cur;
+            let append = |event_id: &str, kind: &str, payload: &Value| {
+                append_in_tx(
+                    tx,
+                    &NewEvent {
+                        event_id,
+                        stream_id: &sid_owned,
+                        kind,
+                        at_ms: now_fin,
+                        operation_id: None,
+                        run_id: Some(&run_owned),
+                        payload,
+                    },
+                )
+            };
             for (nid, note) in &note_records {
                 if let Some(seq) = note.evidence_seq {
                     harness_store::part_compaction::materialize_seq(tx, &sid_owned, seq)?;
                 }
-                next_seq += 1;
                 let n_evt_id = format!("evt_{}", auth::random_secret().unwrap_or_else(|_| nid.clone()));
-                let n_payload = serde_json::to_string(&json!({
+                let n_payload = json!({
                     "note_id": nid,
                     "session_id": sid_owned,
                     "kind": note.kind,
@@ -1297,14 +1311,8 @@ pub(super) fn finalize_turn_outcome(
                     "evidence_status": note.evidence_status,
                     "is_pinned": false,
                     "source": "inline_note",
-                }))?;
-                tx.execute(
-                    "INSERT INTO event (
-                        event_id, stream_id, seq, type, event_version, at_ms,
-                        operation_id, run_id, payload_json
-                     ) VALUES (?1, ?2, ?3, 'note.recorded', 1, ?4, NULL, ?5, ?6)",
-                    (&n_evt_id, &sid_owned, next_seq, now_fin, &run_owned, &n_payload),
-                )?;
+                });
+                append(&n_evt_id, "note.recorded", &n_payload)?;
                 tx.execute(
                     "INSERT INTO ledger_note (
                         id, session_id, kind, task_key, status, content,
@@ -1323,14 +1331,7 @@ pub(super) fn finalize_turn_outcome(
                     ),
                 )?;
             }
-            next_seq += 1;
-            tx.execute(
-                "INSERT INTO event (
-                    event_id, stream_id, seq, type, event_version, at_ms,
-                    operation_id, run_id, payload_json
-                 ) VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, NULL, ?5, ?6)",
-                (&fin_evt_id, &sid_owned, next_seq, now_fin, &run_owned, &payload_str),
-            )?;
+            let finalized = append(&fin_evt_id, "message.finalized", &payload)?;
             if let Some(bh) = &body_hash {
                 tx.execute(
                     "INSERT INTO message (
@@ -1341,7 +1342,7 @@ pub(super) fn finalize_turn_outcome(
                         &msg_owned,
                         &sid_owned,
                         &run_owned,
-                        next_seq,
+                        finalized.seq as i64,
                         bh,
                         &summary,
                         if complete { 1i64 } else { 0i64 },
@@ -1349,7 +1350,6 @@ pub(super) fn finalize_turn_outcome(
                     ),
                 )?;
             }
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid_owned))?;
             Ok(())
         })
         .map_err(|e| {

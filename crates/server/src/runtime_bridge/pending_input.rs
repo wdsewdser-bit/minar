@@ -1,6 +1,7 @@
 //! Withdraw a specific plain-text input while it still belongs to the actor FIFO.
 use super::persistence::{lookup_dedupe_async, runtime_rpc_error};
 use super::*;
+use harness_store::event_log::{append_in_tx, NewEvent};
 
 const NOT_PENDING: &str = "INPUT_NOT_PENDING";
 const CANCEL_REASON: &str = "user_cancelled_before_delivery";
@@ -90,8 +91,7 @@ fn commit_withdrawal(
     let now = auth::now_ms();
     let payload = json!({
         "input_id": input_id, "message_id": message_id, "reason": CANCEL_REASON, "device_id": cmd.device_id,
-    })
-    .to_string();
+    });
     let reply = reply.to_string();
     // The source message gives an indexed ticket, not a scan of previous inputs.
     // Recheck the same terminal/claim barrier as startup recovery while holding
@@ -119,16 +119,11 @@ fn commit_withdrawal(
             (&sid, &input_id, &message_id), |r| r.get(0),
         )?;
         if !still_pending { return Ok(false); }
-        let seq: i64 = tx.query_row(
-            "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
-            [&sid], |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-             VALUES (?1,?2,?3,'input.cancelled',1,?4,?5)",
-            (&event_id, &sid, seq, now, &payload),
-        )?;
-        let gseq = tx.last_insert_rowid() as u64;
+        let cancelled = NewEvent {
+            event_id: &event_id, stream_id: &sid, kind: "input.cancelled", at_ms: now,
+            operation_id: None, run_id: None, payload: &payload,
+        };
+        let gseq = append_in_tx(tx, &cancelled)?.gseq;
         if insert_dedupe_in_tx!(tx, &cmd, gseq, &reply)? != 1 {
             return Err(harness_store::StoreError::CommandConflict {
                 device_id: cmd.device_id.to_string(), command_id: cmd.command_id.to_string(),
