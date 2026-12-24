@@ -1267,6 +1267,9 @@ const QUOTED_BODY_CHARS: usize = 200;
 /// How much of it is kept until the first event. More than the quote, so that a credential is redacted as a whole.
 const KEPT_BODY_BYTES: usize = 4096;
 
+/// Shown instead of an answer that repeats a credential of its request. The keeper sends this text too.
+pub(crate) const CREDENTIAL_ECHOED: &str = "Upstream echoed a credential; response suppressed";
+
 /// From response bytes to model events. The direct stream and the keeper-hosted stream share it, so both judge a
 /// body in the same way: one that holds no SSE event is an error, not an empty answer.
 pub(crate) struct SseDecoding<D> {
@@ -1317,9 +1320,7 @@ impl<D: SseEventDecoder> SseDecoding<D> {
             // Whole events, not network chunks: an echoed key can straddle reads. Data that holds a credential
             // must never become a model event, a diagnostic or a tool call.
             if self.secrets.iter().flatten().any(|key| event_contains(&event, key)) {
-                return Err(ProviderError::Protocol {
-                    message: "Upstream echoed a credential; response suppressed".into(),
-                });
+                return Err(ProviderError::Protocol { message: CREDENTIAL_ECHOED.into() });
             }
             out.extend(self.decoder.on_sse_event(event)?);
         }

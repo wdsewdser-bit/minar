@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use base64::Engine as _;
 use futures_core::Stream;
@@ -25,6 +25,8 @@ use crate::stream::{
 };
 use crate::BoxFuture;
 
+type StreamItem = Result<ModelEvent, ProviderError>;
+
 pub(super) enum KeeperStreamPhase {
     AwaitingHead {
         attempt_started: tokio::time::Instant,
@@ -42,7 +44,7 @@ pub(super) enum KeeperStreamPhase {
     Reopening {
         fut: BoxFuture<Result<AttachedStream, ProviderError>>,
     },
-    /// 先交出同一批里已解出的事件，再报错 / Hand out the events already decoded from the same batch, then the error.
+    /// The events decoded before the error go out first.
     Failed {
         err: Option<ProviderError>,
     },
@@ -112,14 +114,6 @@ impl KeeperModelStream {
                     "native": handoff,
                 }),
             },
-        }
-    }
-
-    fn process_bytes(&mut self, bytes: &[u8], emit: bool) -> Result<(), ProviderError> {
-        if emit {
-            self.decoding.push(bytes, &mut self.pending_events)
-        } else {
-            self.decoding.push(bytes, &mut VecDeque::new())
         }
     }
 
@@ -195,8 +189,137 @@ impl KeeperModelStream {
     }
 }
 
+impl KeeperModelStream {
+    /// Ends the stream with `err`.
+    fn fail(&mut self, err: ProviderError) -> Option<StreamItem> {
+        self.phase = KeeperStreamPhase::Done;
+        Some(Err(err))
+    }
+
+    /// The keeper has a new stream for this request.
+    fn switch_to(&mut self, (stream_id, rx): AttachedStream) {
+        self.stream_id = stream_id.clone();
+        *self.stream_id_slot.lock().unwrap() = stream_id;
+        self.rx = rx;
+        self.decoding.restart(self.decoder_spec.build());
+        self.phase = KeeperStreamPhase::AwaitingHead { attempt_started: tokio::time::Instant::now() };
+    }
+
+    /// Before the answer begins. Like the other `on_` functions it returns what the reader gets now, if anything.
+    fn on_head(&mut self, frame: Option<KeeperHttpFrame>, attempt_started: tokio::time::Instant) -> Option<StreamItem> {
+        match frame {
+            // A refusal arrives as an error frame: the keeper only reports a head for a 2xx answer.
+            Some(KeeperHttpFrame::Head { .. }) => {
+                if let Some(request) = &self.agy_request {
+                    request.rotation.served();
+                }
+                self.phase = KeeperStreamPhase::Streaming { consumed_offset: 0 };
+            }
+            Some(KeeperHttpFrame::Fence { deploy_id, offset, head_received }) => {
+                return Some(Ok(self.build_fence_event(deploy_id, offset, head_received)));
+            }
+            Some(frame @ KeeperHttpFrame::Error { .. }) => {
+                if let Err(err) = self.handle_head_error(frame, attempt_started) {
+                    return self.fail(err);
+                }
+            }
+            Some(KeeperHttpFrame::Chunk { .. } | KeeperHttpFrame::Eof { .. }) => {}
+            None => {
+                let err = detached("before response headers", true);
+                self.handle_stream_failure(err, true, None, Some(attempt_started));
+            }
+        }
+        None
+    }
+
+    /// Decodes again, without showing it, what the previous server process has already shown: the bytes before `target`.
+    fn on_replay(&mut self, frame: Option<KeeperHttpFrame>, target: u64) -> Option<StreamItem> {
+        match frame {
+            // The previous process has already judged the head.
+            Some(KeeperHttpFrame::Head { .. }) => {}
+            Some(KeeperHttpFrame::Chunk { offset, data_b64 }) => {
+                let bytes = match decode_chunk(&data_b64) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return self.fail(err),
+                };
+                let end = offset.saturating_add(bytes.len() as u64);
+                let shown = target.saturating_sub(offset).min(bytes.len() as u64) as usize;
+                if let Err(err) = self.decoding.push(&bytes[..shown], &mut VecDeque::new()) {
+                    return self.fail(err);
+                }
+                if end < target {
+                    self.phase = KeeperStreamPhase::Replaying { target_offset: target, replayed_offset: end };
+                    return None;
+                }
+                self.phase = match self.decoding.push(&bytes[shown..], &mut self.pending_events) {
+                    Ok(()) => KeeperStreamPhase::Streaming { consumed_offset: end },
+                    Err(err) => KeeperStreamPhase::Failed { err: Some(err) },
+                };
+            }
+            Some(KeeperHttpFrame::Fence { deploy_id, offset, head_received }) => {
+                return Some(Ok(self.build_fence_event(deploy_id, offset, head_received)));
+            }
+            // The answer ended exactly at the cut.
+            Some(KeeperHttpFrame::Eof { .. }) => {
+                self.phase = match self.decoding.finish(&mut self.pending_events) {
+                    Ok(()) => KeeperStreamPhase::Done,
+                    Err(err) => KeeperStreamPhase::Failed { err: Some(err) },
+                };
+            }
+            Some(frame @ KeeperHttpFrame::Error { .. }) => {
+                let (err, _, _) = frame.into_retry_parts(self.decoder_spec.is_gemini());
+                return self.fail(err);
+            }
+            None => return self.fail(detached("during handoff replay", false)),
+        }
+        None
+    }
+
+    fn on_answer(&mut self, frame: Option<KeeperHttpFrame>, consumed_offset: u64) -> Option<StreamItem> {
+        match frame {
+            Some(KeeperHttpFrame::Head { .. }) => {}
+            Some(KeeperHttpFrame::Chunk { offset, data_b64 }) => {
+                let bytes = match decode_chunk(&data_b64) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return self.fail(err),
+                };
+                let end = offset.saturating_add(bytes.len() as u64);
+                match self.decoding.push(&bytes, &mut self.pending_events) {
+                    Ok(()) => {
+                        self.phase = KeeperStreamPhase::Streaming { consumed_offset: end.max(consumed_offset) };
+                    }
+                    Err(err) => self.handle_decode_failure(err),
+                }
+            }
+            Some(KeeperHttpFrame::Fence { deploy_id, offset, head_received }) => {
+                return Some(Ok(self.build_fence_event(deploy_id, offset.max(consumed_offset), head_received)));
+            }
+            Some(KeeperHttpFrame::Eof { .. }) => match self.decoding.finish(&mut self.pending_events) {
+                Ok(()) => self.phase = KeeperStreamPhase::Done,
+                Err(err) => self.handle_decode_failure(err),
+            },
+            Some(frame @ KeeperHttpFrame::Error { .. }) => {
+                let (err, retryable, retry_after_ms) = frame.into_retry_parts(self.decoder_spec.is_gemini());
+                self.handle_stream_failure(err, retryable, retry_after_ms, None);
+            }
+            None => self.handle_stream_failure(detached("unexpectedly", true), true, None, None),
+        }
+        None
+    }
+}
+
+fn decode_chunk(data_b64: &str) -> Result<Vec<u8>, ProviderError> {
+    let decoded = base64::engine::general_purpose::STANDARD.decode(data_b64);
+    decoded.map_err(|e| ProviderError::Protocol { message: format!("invalid keeper http base64 chunk: {e}") })
+}
+
+/// The keeper stopped sending frames without a last one.
+fn detached(when: &str, retryable: bool) -> ProviderError {
+    ProviderError::Transport { message: format!("keeper http attachment closed {when}"), retryable }
+}
+
 impl Stream for KeeperModelStream {
-    type Item = Result<ModelEvent, ProviderError>;
+    type Item = StreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -205,192 +328,52 @@ impl Stream for KeeperModelStream {
                 this.committed |= !is_keeper_fence_event(&ev) && commits_output(&ev);
                 return Poll::Ready(Some(Ok(ev)));
             }
-            // Poll cancel_fut so cancellation always registers a waker and wakes promptly
-            // even while sleeping in retry backoff or awaiting upstream headers/chunks.
+            // Polled in every phase, so that a cancelled stream wakes at once, even in a pause before a retry.
             if this.cancel.is_cancelled() || this.cancel_fut.as_mut().poll(cx).is_ready() {
-                this.phase = KeeperStreamPhase::Done;
-                return Poll::Ready(Some(Err(ProviderError::Cancelled)));
+                return Poll::Ready(this.fail(ProviderError::Cancelled));
             }
 
-            match &mut this.phase {
+            let item = match &mut this.phase {
                 KeeperStreamPhase::Done => return Poll::Ready(None),
                 KeeperStreamPhase::Failed { err } => {
                     let err = err.take();
                     this.phase = KeeperStreamPhase::Done;
                     return Poll::Ready(err.map(Err));
                 }
-                KeeperStreamPhase::SleepingRetry { sleep } => match sleep.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        let request = StreamRequest::Reopen(this.stream_id.clone());
-                        this.phase = KeeperStreamPhase::Reopening { fut: this.replace_stream(request) };
+                KeeperStreamPhase::SleepingRetry { sleep } => {
+                    ready!(sleep.as_mut().poll(cx));
+                    let request = StreamRequest::Reopen(this.stream_id.clone());
+                    this.phase = KeeperStreamPhase::Reopening { fut: this.replace_stream(request) };
+                    None
+                }
+                KeeperStreamPhase::Reopening { fut } => match ready!(fut.as_mut().poll(cx)) {
+                    Ok(attached) => {
+                        this.switch_to(attached);
+                        None
                     }
+                    Err(err) => this.fail(err),
                 },
-                KeeperStreamPhase::Reopening { fut } => match fut.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok((new_id, new_rx))) => {
-                        this.stream_id = new_id.clone();
-                        *this.stream_id_slot.lock().unwrap() = new_id;
-                        this.rx = new_rx;
-                        this.decoding.restart(this.decoder_spec.build());
-                        this.phase = KeeperStreamPhase::AwaitingHead { attempt_started: tokio::time::Instant::now() };
-                    }
-                    Poll::Ready(Err(err)) => {
-                        this.phase = KeeperStreamPhase::Done;
-                        return Poll::Ready(Some(Err(err)));
-                    }
-                },
-                KeeperStreamPhase::AwaitingHead { attempt_started } => {
-                    let started = *attempt_started;
-                    match this.rx.poll_recv(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(None) => {
-                            let err = ProviderError::Transport {
-                                message: "keeper http attachment closed before response headers".to_owned(),
-                                retryable: true,
-                            };
-                            this.handle_stream_failure(err, true, None, Some(started));
-                        }
-                        // A refusal arrives as an error frame: the keeper only reports a head for a 2xx answer.
-                        Poll::Ready(Some(KeeperHttpFrame::Head { .. })) => {
-                            if let Some(request) = &this.agy_request {
-                                request.rotation.served();
-                            }
-                            this.phase = KeeperStreamPhase::Streaming { consumed_offset: 0 };
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Fence { deploy_id, offset, head_received })) => {
-                            let ev = this.build_fence_event(deploy_id, offset, head_received);
-                            return Poll::Ready(Some(Ok(ev)));
-                        }
-                        Poll::Ready(Some(err_frame @ KeeperHttpFrame::Error { .. })) => {
-                            if let Err(err) = this.handle_head_error(err_frame, started) {
-                                this.phase = KeeperStreamPhase::Done;
-                                return Poll::Ready(Some(Err(err)));
-                            }
-                        }
-                        Poll::Ready(Some(_)) => {}
-                    }
+                &mut KeeperStreamPhase::AwaitingHead { attempt_started } => {
+                    let frame = ready!(this.rx.poll_recv(cx));
+                    this.on_head(frame, attempt_started)
                 }
-                KeeperStreamPhase::Replaying { target_offset, replayed_offset } => {
-                    let target = *target_offset;
-                    let current = *replayed_offset;
-                    if current >= target {
-                        this.phase = KeeperStreamPhase::Streaming { consumed_offset: current };
-                        continue;
-                    }
-                    match this.rx.poll_recv(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(None) => {
-                            this.phase = KeeperStreamPhase::Done;
-                            return Poll::Ready(Some(Err(ProviderError::Transport {
-                                message: "keeper http attachment closed during handoff replay".to_owned(),
-                                retryable: false,
-                            })));
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Head { .. })) => {
-                            // Expected first frame from attach(stream_id, 0); head was already validated.
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Chunk { offset, data_b64 })) => {
-                            let bytes = match base64::engine::general_purpose::STANDARD.decode(&data_b64) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    this.phase = KeeperStreamPhase::Done;
-                                    return Poll::Ready(Some(Err(ProviderError::Protocol {
-                                        message: format!("invalid keeper http base64 chunk: {e}"),
-                                    })));
-                                }
-                            };
-                            let end = offset.saturating_add(bytes.len() as u64);
-                            if end <= target {
-                                if let Err(err) = this.process_bytes(&bytes, false) {
-                                    this.phase = KeeperStreamPhase::Done;
-                                    return Poll::Ready(Some(Err(err)));
-                                }
-                                if end == target {
-                                    this.phase = KeeperStreamPhase::Streaming { consumed_offset: end };
-                                } else {
-                                    this.phase =
-                                        KeeperStreamPhase::Replaying { target_offset: target, replayed_offset: end };
-                                }
-                            } else {
-                                // Chunk straddles `target`: replay prefix silently, emit suffix live.
-                                let split = target.saturating_sub(offset) as usize;
-                                if split > 0 {
-                                    if let Err(err) = this.process_bytes(&bytes[..split], false) {
-                                        this.phase = KeeperStreamPhase::Done;
-                                        return Poll::Ready(Some(Err(err)));
-                                    }
-                                }
-                                this.phase = match this.process_bytes(&bytes[split..], true) {
-                                    Ok(()) => KeeperStreamPhase::Streaming { consumed_offset: end },
-                                    Err(err) => KeeperStreamPhase::Failed { err: Some(err) },
-                                };
-                            }
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Fence { deploy_id, offset, head_received })) => {
-                            let ev = this.build_fence_event(deploy_id, offset, head_received);
-                            return Poll::Ready(Some(Ok(ev)));
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Eof { .. })) => {
-                            // Stream reached EOF exactly at cut_offset before we transitioned.
-                            this.phase = match this.decoding.finish(&mut this.pending_events) {
-                                Ok(()) => KeeperStreamPhase::Done,
-                                Err(err) => KeeperStreamPhase::Failed { err: Some(err) },
-                            };
-                        }
-                        Poll::Ready(Some(err_frame @ KeeperHttpFrame::Error { .. })) => {
-                            let (mapped, _, _) = err_frame.into_retry_parts(this.decoder_spec.is_gemini());
-                            this.phase = KeeperStreamPhase::Done;
-                            return Poll::Ready(Some(Err(mapped)));
-                        }
-                    }
+                &mut KeeperStreamPhase::Replaying { target_offset, replayed_offset }
+                    if replayed_offset >= target_offset =>
+                {
+                    this.phase = KeeperStreamPhase::Streaming { consumed_offset: replayed_offset };
+                    None
                 }
-                KeeperStreamPhase::Streaming { consumed_offset } => {
-                    let cur_off = *consumed_offset;
-                    match this.rx.poll_recv(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(None) => {
-                            let err = ProviderError::Transport {
-                                message: "keeper http attachment closed unexpectedly".to_owned(),
-                                retryable: true,
-                            };
-                            this.handle_stream_failure(err, true, None, None);
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Head { .. })) => {}
-                        Poll::Ready(Some(KeeperHttpFrame::Chunk { offset, data_b64 })) => {
-                            let bytes = match base64::engine::general_purpose::STANDARD.decode(&data_b64) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    this.phase = KeeperStreamPhase::Done;
-                                    return Poll::Ready(Some(Err(ProviderError::Protocol {
-                                        message: format!("invalid keeper http base64 chunk: {e}"),
-                                    })));
-                                }
-                            };
-                            let end = offset.saturating_add(bytes.len() as u64);
-                            if let Err(err) = this.process_bytes(&bytes, true) {
-                                this.handle_decode_failure(err);
-                                continue;
-                            }
-                            this.phase = KeeperStreamPhase::Streaming { consumed_offset: end.max(cur_off) };
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Fence { deploy_id, offset, head_received })) => {
-                            let ev = this.build_fence_event(deploy_id, offset.max(cur_off), head_received);
-                            return Poll::Ready(Some(Ok(ev)));
-                        }
-                        Poll::Ready(Some(KeeperHttpFrame::Eof { .. })) => {
-                            match this.decoding.finish(&mut this.pending_events) {
-                                Ok(()) => this.phase = KeeperStreamPhase::Done,
-                                Err(err) => this.handle_decode_failure(err),
-                            }
-                        }
-                        Poll::Ready(Some(err_frame @ KeeperHttpFrame::Error { .. })) => {
-                            let (mapped, retryable, retry_after_ms) =
-                                err_frame.into_retry_parts(this.decoder_spec.is_gemini());
-                            this.handle_stream_failure(mapped, retryable, retry_after_ms, None);
-                        }
-                    }
+                &mut KeeperStreamPhase::Replaying { target_offset, .. } => {
+                    let frame = ready!(this.rx.poll_recv(cx));
+                    this.on_replay(frame, target_offset)
                 }
+                &mut KeeperStreamPhase::Streaming { consumed_offset } => {
+                    let frame = ready!(this.rx.poll_recv(cx));
+                    this.on_answer(frame, consumed_offset)
+                }
+            };
+            if item.is_some() {
+                return Poll::Ready(item);
             }
         }
     }

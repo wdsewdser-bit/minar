@@ -15,7 +15,7 @@ use crate::native::NativeRequest;
 use crate::responses::ResponsesStreamDecoder;
 use crate::stream::{
     classify_http_failure, ClientOptions, HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransportError,
-    SseEventDecoder, DEFAULT_RESPONSE_HEADER_TIMEOUT,
+    SseEventDecoder, CREDENTIAL_ECHOED, DEFAULT_RESPONSE_HEADER_TIMEOUT,
 };
 use crate::{BoxFuture, RequestBody};
 
@@ -78,6 +78,9 @@ impl KeeperHttpOpen {
     }
 }
 
+/// The message of an error frame when the request was cancelled.
+pub(super) const CANCELLED: &str = "cancelled";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KeeperHttpFrame {
@@ -111,6 +114,18 @@ pub enum KeeperHttpFrame {
 }
 
 impl KeeperHttpFrame {
+    /// An error without an HTTP answer. `phase` is "head" until the answer begins, then "body".
+    pub(super) fn error(phase: &str, message: impl Into<String>, retryable: bool) -> Self {
+        Self::Error {
+            phase: phase.to_owned(),
+            status: None,
+            retry_after_ms: None,
+            body: None,
+            message: message.into(),
+            retryable,
+        }
+    }
+
     pub(super) fn from_transport_err(phase: &str, err: HttpTransportError) -> Self {
         match err {
             HttpTransportError::Status(s) => Self::Error {
@@ -121,51 +136,16 @@ impl KeeperHttpFrame {
                 message: format!("HTTP {}", s.status),
                 retryable: false,
             },
-            HttpTransportError::Transport { message, retryable } => Self::Error {
-                phase: phase.to_owned(),
-                status: None,
-                retry_after_ms: None,
-                body: None,
-                message,
-                retryable,
-            },
-            HttpTransportError::Cancelled => Self::Error {
-                phase: phase.to_owned(),
-                status: None,
-                retry_after_ms: None,
-                body: None,
-                message: "cancelled".to_owned(),
-                retryable: false,
-            },
+            HttpTransportError::Transport { message, retryable } => Self::error(phase, message, retryable),
+            HttpTransportError::Cancelled => Self::error(phase, CANCELLED, false),
         }
     }
 
     pub(super) fn from_provider_err(phase: &str, err: ProviderError) -> Self {
         match err {
-            ProviderError::Cancelled => Self::Error {
-                phase: phase.to_owned(),
-                status: None,
-                retry_after_ms: None,
-                body: None,
-                message: "cancelled".to_owned(),
-                retryable: false,
-            },
-            ProviderError::Transport { message, retryable } => Self::Error {
-                phase: phase.to_owned(),
-                status: None,
-                retry_after_ms: None,
-                body: None,
-                message,
-                retryable,
-            },
-            other => Self::Error {
-                phase: phase.to_owned(),
-                status: None,
-                retry_after_ms: None,
-                body: None,
-                message: other.to_string(),
-                retryable: false,
-            },
+            ProviderError::Cancelled => Self::error(phase, CANCELLED, false),
+            ProviderError::Transport { message, retryable } => Self::error(phase, message, retryable),
+            other => Self::error(phase, other.to_string(), false),
         }
     }
 
@@ -180,10 +160,10 @@ impl KeeperHttpFrame {
                 }
             }
             Self::Error { message, retryable, .. } => {
-                if message == "cancelled" {
+                if message == CANCELLED {
                     return (ProviderError::Cancelled, false, None);
                 }
-                if message == "Upstream echoed a credential; response suppressed" {
+                if message == CREDENTIAL_ECHOED {
                     return (ProviderError::Protocol { message }, false, None);
                 }
                 (ProviderError::Transport { message, retryable }, retryable, None)

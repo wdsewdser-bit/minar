@@ -11,9 +11,10 @@ use harness_types::ProviderError;
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::protocol::{KeeperHttpClient, KeeperHttpFrame, KeeperHttpOpen};
+use super::protocol::{KeeperHttpClient, KeeperHttpFrame, KeeperHttpOpen, CANCELLED};
 use crate::stream::{
-    event_contains, ClientOptions, HttpTransport, ReqwestTransport, SseParser, DEFAULT_ERROR_BODY_TIMEOUT,
+    event_contains, ByteChunkStream, ClientOptions, HttpTransport, ReqwestTransport, SseParser, CREDENTIAL_ECHOED,
+    DEFAULT_ERROR_BODY_TIMEOUT,
 };
 use crate::BoxFuture;
 
@@ -22,10 +23,8 @@ pub const MAX_REPLAY_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 const ATTACH_CHANNEL_CAPACITY: usize = 32;
 
-/// Retain lightweight open request specs briefly after terminal frame delivery so brain-side
-/// backoff retries can always call `http_reopen` without racing against active-stream eviction.
+/// How long the request of a finished stream is kept, so that the server can have it sent again after a pause.
 const REOPEN_SPEC_TTL: Duration = Duration::from_secs(300);
-
 const MAX_REOPEN_SPECS: usize = 512;
 
 /// How long a finished stream waits for its reader.
@@ -54,6 +53,24 @@ struct StreamBufferState {
     fenced_deploy: Option<u64>,
 }
 
+impl StreamBufferState {
+    fn append(&mut self, bytes: Bytes) {
+        let offset = self.total_bytes;
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
+        if self.total_bytes as usize > MAX_REPLAY_BUFFER_BYTES {
+            self.replayable = false;
+        }
+        self.chunks.push((offset, bytes));
+    }
+
+    /// The rest of the chunk that holds `offset`.
+    fn chunk_from(&self, offset: u64) -> Option<Bytes> {
+        let next = self.chunks.partition_point(|(start, bytes)| start.saturating_add(bytes.len() as u64) <= offset);
+        let (start, bytes) = self.chunks.get(next)?;
+        Some(bytes.slice(offset.saturating_sub(*start) as usize..))
+    }
+}
+
 pub(super) struct ManagedHttpStream {
     open_req: KeeperHttpOpen,
     state: Mutex<StreamBufferState>,
@@ -61,12 +78,175 @@ pub(super) struct ManagedHttpStream {
     cancel: CancellationToken,
     /// Set when the reader has everything or nobody will read any more: the buffer can go.
     drained: CancellationToken,
-    agy_gen_id: Option<String>,
     gen_hooks: Option<GenRefHooks>,
     released_gen: AtomicBool,
 }
 
+/// How far one attachment has read.
+struct Reader {
+    /// Which attachment this is; a newer one replaces it.
+    attachment: u64,
+    head_sent: bool,
+    offset: u64,
+    /// The deploy this reader has already told about its cut.
+    fence_sent: Option<u64>,
+}
+
+enum NextFrame {
+    Send(KeeperHttpFrame),
+    /// Nothing follows this frame.
+    Last(KeeperHttpFrame),
+    Wait,
+    /// Another attachment reads the stream now.
+    Replaced,
+}
+
+/// Looks for the credentials of a request in the events of its answer. Whole events, not chunks: an echoed key can
+/// straddle two reads.
+struct EchoGuard {
+    parser: SseParser,
+    secrets: Vec<String>,
+}
+
+impl EchoGuard {
+    fn finds_secret(&mut self, bytes: &[u8]) -> bool {
+        if self.secrets.is_empty() {
+            return false;
+        }
+        let events = self.parser.push_bytes(bytes).unwrap_or_default();
+        events.iter().any(|event| self.secrets.iter().any(|key| event_contains(event, key)))
+    }
+}
+
 impl ManagedHttpStream {
+    /// Counts the request on its gateway generation until `release_gen_once`.
+    fn new(open_req: KeeperHttpOpen, gen_hooks: Option<GenRefHooks>) -> Self {
+        if let (Some(gen_id), Some(hooks)) = (&open_req.agy_gen_id, &gen_hooks) {
+            (hooks.on_acquire)(gen_id);
+        }
+        let state = StreamBufferState {
+            head: StreamHeadState::Pending,
+            chunks: Vec::new(),
+            total_bytes: 0,
+            replayable: true,
+            eof: false,
+            body_error: None,
+            attachment_gen: 0,
+            fenced_deploy: None,
+        };
+        Self {
+            open_req,
+            state: Mutex::new(state),
+            notify: Notify::new(),
+            cancel: CancellationToken::new(),
+            drained: CancellationToken::new(),
+            gen_hooks,
+            released_gen: AtomicBool::new(false),
+        }
+    }
+
+    /// Changes the state and wakes the reader.
+    fn update(&self, change: impl FnOnce(&mut StreamBufferState)) {
+        change(&mut self.state.lock().unwrap());
+        self.notify.notify_waiters();
+    }
+
+    /// Sends the request and buffers the answer until it ends, breaks off or is cancelled.
+    async fn pump(&self, transport: Arc<dyn HttpTransport>) {
+        let spec = self.open_req.to_spec();
+        let mut echo_guard = EchoGuard { parser: SseParser::new(), secrets: spec.secrets() };
+        let mut answer = match transport.post_sse(spec, self.cancel.clone()).await {
+            Ok(answer) => answer,
+            Err(err) => {
+                let frame = KeeperHttpFrame::from_transport_err("head", err);
+                return self.update(|st| st.head = StreamHeadState::Failed(frame));
+            }
+        };
+        self.update(|st| st.head = StreamHeadState::Ready { status: answer.status, headers: Vec::new() });
+
+        let idle_timeout = Duration::from_millis(self.open_req.idle_timeout_ms.max(1_000));
+        let failure = loop {
+            let next = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => break KeeperHttpFrame::error("body", CANCELLED, false),
+                _ = tokio::time::sleep(idle_timeout) => {
+                    let message = format!("SSE stream idle timeout after {}s", idle_timeout.as_secs());
+                    break KeeperHttpFrame::error("body", message, true);
+                }
+                item = next_chunk(&mut answer.stream) => item,
+            };
+            match next {
+                Some(Ok(bytes)) if bytes.is_empty() => {}
+                Some(Ok(bytes)) if echo_guard.finds_secret(&bytes) => {
+                    break KeeperHttpFrame::error("body", CREDENTIAL_ECHOED, false);
+                }
+                Some(Ok(bytes)) => self.update(|st| st.append(bytes)),
+                Some(Err(err)) => break KeeperHttpFrame::from_provider_err("body", err),
+                None => return self.update(|st| st.eof = true),
+            }
+        };
+        self.update(|st| st.body_error = Some(failure));
+    }
+
+    /// Takes over the stream from `offset`; the previous reader ends. A cut that was meant for it is lifted.
+    fn new_reader(&self, offset: u64) -> Reader {
+        let mut st = self.state.lock().unwrap();
+        st.attachment_gen += 1;
+        st.fenced_deploy = None;
+        let attachment = st.attachment_gen;
+        drop(st);
+        self.notify.notify_waiters();
+        Reader { attachment, head_sent: false, offset, fence_sent: None }
+    }
+
+    fn next_frame(&self, reader: &mut Reader) -> NextFrame {
+        let st = self.state.lock().unwrap();
+        if st.attachment_gen != reader.attachment {
+            return NextFrame::Replaced;
+        }
+        // Set while the state is locked: from here on the stream can no longer be cut.
+        let last = |frame| {
+            self.drained.cancel();
+            NextFrame::Last(frame)
+        };
+        if !reader.head_sent {
+            match &st.head {
+                StreamHeadState::Ready { status, headers } => {
+                    reader.head_sent = true;
+                    return NextFrame::Send(KeeperHttpFrame::Head { status: *status, headers: headers.clone() });
+                }
+                StreamHeadState::Failed(err) => return last(err.clone()),
+                StreamHeadState::Pending => {}
+            }
+        }
+        if let Some(deploy_id) = st.fenced_deploy {
+            // Told once; then the reader waits until the cut is lifted or another attachment takes over.
+            if reader.fence_sent.replace(deploy_id) == Some(deploy_id) {
+                return NextFrame::Wait;
+            }
+            let offset = if reader.head_sent { reader.offset } else { 0 };
+            return NextFrame::Send(KeeperHttpFrame::Fence { deploy_id, offset, head_received: reader.head_sent });
+        }
+        reader.fence_sent = None;
+        if !reader.head_sent {
+            return NextFrame::Wait;
+        }
+        if let Some(bytes) = st.chunk_from(reader.offset) {
+            drop(st);
+            let offset = reader.offset;
+            reader.offset += bytes.len() as u64;
+            let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            return NextFrame::Send(KeeperHttpFrame::Chunk { offset, data_b64 });
+        }
+        if st.eof {
+            return last(KeeperHttpFrame::Eof { total_bytes: st.total_bytes });
+        }
+        match &st.body_error {
+            Some(err) => last(err.clone()),
+            None => NextFrame::Wait,
+        }
+    }
+
     /// Stops the upstream request; nobody reads the rest.
     fn give_up(&self) {
         self.cancel.cancel();
@@ -77,7 +257,7 @@ impl ManagedHttpStream {
 
     fn release_gen_once(&self) {
         if !self.released_gen.swap(true, Ordering::AcqRel) {
-            if let (Some(gen_id), Some(hooks)) = (&self.agy_gen_id, &self.gen_hooks) {
+            if let (Some(gen_id), Some(hooks)) = (&self.open_req.agy_gen_id, &self.gen_hooks) {
                 (hooks.on_release)(gen_id);
             }
         }
@@ -157,143 +337,20 @@ impl HttpStreamHub {
 
     pub fn open_stream(&self, req: KeeperHttpOpen) -> String {
         let id = format!("khttp-{}", self.seq.fetch_add(1, Ordering::Relaxed));
-        if let (Some(gen_id), Some(hooks)) = (&req.agy_gen_id, &self.gen_hooks) {
-            (hooks.on_acquire)(gen_id);
-        }
-        let cancel = CancellationToken::new();
-        let entry = Arc::new(ManagedHttpStream {
-            agy_gen_id: req.agy_gen_id.clone(),
-            gen_hooks: self.gen_hooks.clone(),
-            open_req: req.clone(),
-            state: Mutex::new(StreamBufferState {
-                head: StreamHeadState::Pending,
-                chunks: Vec::new(),
-                total_bytes: 0,
-                replayable: true,
-                eof: false,
-                body_error: None,
-                attachment_gen: 0,
-                fenced_deploy: None,
-            }),
-            notify: Notify::new(),
-            cancel: cancel.clone(),
-            drained: CancellationToken::new(),
-            released_gen: AtomicBool::new(false),
-        });
+        let transport = (self.transport_factory)(&req);
+        let entry = Arc::new(ManagedHttpStream::new(req, self.gen_hooks.clone()));
         self.streams.lock().unwrap().insert(id.clone(), Arc::clone(&entry));
 
-        let transport = (self.transport_factory)(&req);
-        let idle_timeout = Duration::from_millis(req.idle_timeout_ms.max(1_000));
-        let spec = req.to_spec();
-        let secrets = spec.secrets();
-        let streams_map = Arc::clone(&self.streams);
+        let streams = Arc::clone(&self.streams);
         let stream_id = id.clone();
-
         tokio::spawn(async move {
-            let mut secret_scanner = if secrets.is_empty() { None } else { Some((SseParser::new(), secrets)) };
-            match transport.post_sse(spec, cancel.clone()).await {
-                Ok(mut resp) => {
-                    {
-                        let mut st = entry.state.lock().unwrap();
-                        st.head = StreamHeadState::Ready { status: resp.status, headers: Vec::new() };
-                    }
-                    entry.notify.notify_waiters();
-
-                    loop {
-                        let next = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                let mut st = entry.state.lock().unwrap();
-                                st.body_error = Some(KeeperHttpFrame::Error {
-                                    phase: "body".to_owned(),
-                                    status: None,
-                                    retry_after_ms: None,
-                                    body: None,
-                                    message: "cancelled".to_owned(),
-                                    retryable: false,
-                                });
-                                entry.notify.notify_waiters();
-                                break;
-                            }
-                            _ = tokio::time::sleep(idle_timeout) => {
-                                let mut st = entry.state.lock().unwrap();
-                                st.body_error = Some(KeeperHttpFrame::Error {
-                                    phase: "body".to_owned(),
-                                    status: None,
-                                    retry_after_ms: None,
-                                    body: None,
-                                    message: format!("SSE stream idle timeout after {}s", idle_timeout.as_secs()),
-                                    retryable: true,
-                                });
-                                entry.notify.notify_waiters();
-                                break;
-                            }
-                            item = futures_util_next(&mut resp.stream) => item,
-                        };
-
-                        match next {
-                            Some(Ok(bytes)) => {
-                                if bytes.is_empty() {
-                                    continue;
-                                }
-                                if let Some((parser, secrets)) = secret_scanner.as_mut() {
-                                    if let Ok(events) = parser.push_bytes(&bytes) {
-                                        let leaked =
-                                            events.iter().any(|ev| secrets.iter().any(|key| event_contains(ev, key)));
-                                        if leaked {
-                                            let mut st = entry.state.lock().unwrap();
-                                            st.body_error = Some(KeeperHttpFrame::Error {
-                                                phase: "body".to_owned(),
-                                                status: None,
-                                                retry_after_ms: None,
-                                                body: None,
-                                                message: "Upstream echoed a credential; response suppressed".to_owned(),
-                                                retryable: false,
-                                            });
-                                            entry.notify.notify_waiters();
-                                            break;
-                                        }
-                                    }
-                                }
-                                let mut st = entry.state.lock().unwrap();
-                                let offset = st.total_bytes;
-                                st.total_bytes = st.total_bytes.saturating_add(bytes.len() as u64);
-                                if st.total_bytes as usize > MAX_REPLAY_BUFFER_BYTES {
-                                    st.replayable = false;
-                                }
-                                st.chunks.push((offset, bytes));
-                                entry.notify.notify_waiters();
-                            }
-                            Some(Err(err)) => {
-                                let mut st = entry.state.lock().unwrap();
-                                st.body_error = Some(KeeperHttpFrame::from_provider_err("body", err));
-                                entry.notify.notify_waiters();
-                                break;
-                            }
-                            None => {
-                                let mut st = entry.state.lock().unwrap();
-                                st.eof = true;
-                                entry.notify.notify_waiters();
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    let mut st = entry.state.lock().unwrap();
-                    st.head = StreamHeadState::Failed(KeeperHttpFrame::from_transport_err("head", err));
-                    entry.notify.notify_waiters();
-                }
-            }
-
-            // Release AGY generation refcount as soon as the upstream HTTP connection finishes.
+            entry.pump(transport).await;
+            // The connection is closed: the gateway generation may end.
             entry.release_gen_once();
-
             // Keep the finished stream for a while: after a hot switch the new server still reads it.
             let _ = tokio::time::timeout(FINISHED_STREAM_TTL, entry.drained.cancelled()).await;
-            streams_map.lock().unwrap().remove(&stream_id);
+            streams.lock().unwrap().remove(&stream_id);
         });
-
         id
     }
 
@@ -325,119 +382,36 @@ impl HttpStreamHub {
             message: format!("keeper http stream {stream_id} not found"),
             retryable: false,
         })?;
-
-        let my_gen = {
-            let mut st = entry.state.lock().unwrap();
-            st.attachment_gen += 1;
-            // New attachment clears any fence intended for the previous attachment.
-            st.fenced_deploy = None;
-            st.attachment_gen
-        };
-        entry.notify.notify_waiters();
-
+        let mut reader = entry.new_reader(from_offset);
         let (tx, rx) = mpsc::channel(ATTACH_CHANNEL_CAPACITY);
-        let streams_map = Arc::clone(&self.streams);
+        let streams = Arc::clone(&self.streams);
         let reopen_specs = Arc::clone(&self.reopen_specs);
-        let sid = stream_id.to_owned();
-
+        let stream_id = stream_id.to_owned();
         tokio::spawn(async move {
-            let mut head_sent = false;
-            let mut cursor = from_offset;
-            let mut fenced_emitted: Option<u64> = None;
-
             loop {
-                let notified = entry.notify.notified();
-                let next_frame: Option<(KeeperHttpFrame, bool)> = {
-                    let st = entry.state.lock().unwrap();
-                    if st.attachment_gen != my_gen {
-                        break;
+                let changed = entry.notify.notified();
+                let (frame, last) = match entry.next_frame(&mut reader) {
+                    NextFrame::Send(frame) => (frame, false),
+                    NextFrame::Last(frame) => (frame, true),
+                    NextFrame::Wait => {
+                        changed.await;
+                        continue;
                     }
-                    if !head_sent {
-                        match &st.head {
-                            StreamHeadState::Ready { status, headers } => {
-                                head_sent = true;
-                                Some((KeeperHttpFrame::Head { status: *status, headers: headers.clone() }, false))
-                            }
-                            StreamHeadState::Failed(err) => {
-                                entry.drained.cancel();
-                                Some((err.clone(), true))
-                            }
-                            StreamHeadState::Pending => {
-                                if let Some(deploy_id) = st.fenced_deploy {
-                                    if fenced_emitted != Some(deploy_id) {
-                                        fenced_emitted = Some(deploy_id);
-                                        Some((
-                                            KeeperHttpFrame::Fence { deploy_id, offset: 0, head_received: false },
-                                            false,
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    fenced_emitted = None;
-                                    None
-                                }
-                            }
-                        }
-                    } else if let Some(deploy_id) = st.fenced_deploy {
-                        if fenced_emitted != Some(deploy_id) {
-                            fenced_emitted = Some(deploy_id);
-                            Some((KeeperHttpFrame::Fence { deploy_id, offset: cursor, head_received: true }, false))
-                        } else {
-                            None
-                        }
-                    } else {
-                        fenced_emitted = None;
-                        // Find next unread byte slice starting at `cursor`.
-                        let mut found = None;
-                        for (start, bytes) in &st.chunks {
-                            let end = start.saturating_add(bytes.len() as u64);
-                            if end > cursor {
-                                let skip = cursor.saturating_sub(*start) as usize;
-                                let slice = &bytes[skip..];
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
-                                let off = cursor;
-                                cursor = end;
-                                found = Some((KeeperHttpFrame::Chunk { offset: off, data_b64: b64 }, false));
-                                break;
-                            }
-                        }
-                        if found.is_some() {
-                            found
-                        } else if st.eof {
-                            entry.drained.cancel();
-                            Some((KeeperHttpFrame::Eof { total_bytes: st.total_bytes }, true))
-                        } else if let Some(err) = st.body_error.clone() {
-                            entry.drained.cancel();
-                            Some((err, true))
-                        } else {
-                            None
-                        }
-                    }
+                    NextFrame::Replaced => break,
                 };
-
-                if let Some((frame, terminal)) = next_frame {
-                    if terminal {
-                        // Retain lightweight open spec BEFORE delivering the terminal frame so
-                        // brain-side backoff retries can call `reopen_stream` without racing
-                        // against immediate eviction of the heavy chunk buffer from `streams_map`.
-                        retain_reopen_spec(&reopen_specs, &sid, entry.open_req.clone());
-                    }
-                    if tx.send(frame).await.is_err() {
-                        break;
-                    }
-                    if terminal {
-                        entry.notify.notify_waiters();
-                        // Heavy chunk buffer is safe to evict immediately once terminal frame is delivered.
-                        streams_map.lock().unwrap().remove(&sid);
-                        break;
-                    }
-                } else {
-                    notified.await;
+                if last {
+                    // Before the frame goes out: the server may ask for the request again as soon as it has it.
+                    retain_reopen_spec(&reopen_specs, &stream_id, entry.open_req.clone());
+                }
+                if tx.send(frame).await.is_err() {
+                    break;
+                }
+                if last {
+                    streams.lock().unwrap().remove(&stream_id);
+                    break;
                 }
             }
         });
-
         Ok(rx)
     }
 
@@ -525,6 +499,6 @@ impl KeeperHttpClient for HttpStreamHub {
     }
 }
 
-async fn futures_util_next(stream: &mut crate::stream::ByteChunkStream) -> Option<Result<Bytes, ProviderError>> {
+async fn next_chunk(stream: &mut ByteChunkStream) -> Option<Result<Bytes, ProviderError>> {
     std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
 }
