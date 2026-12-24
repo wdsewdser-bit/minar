@@ -1,42 +1,27 @@
 //! Conservative one-time acceptance/finalization repair, not text deduplication.
-use crate::{blobs::get_blob_with_conn, StoreError};
+use crate::{blobs::get_blob_with_conn, update_copy::StagedCopy, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 const MARKER: &str = "w16d_r2_duplicate_user_cleanup";
 
-// Only create a plaintext recovery copy when a destructive repair is
-// actually needed. Restrict the *empty* file before SQLite writes any data.
+// Only create a plaintext recovery copy when a destructive repair is actually needed.
 fn snapshot(conn: &Connection, root: &Path) -> Result<(), StoreError> {
     let backup = root.join("before-w16d-r2-message-cleanup.sqlite");
-    // VACUUM runs outside the write transaction, so another cold opener can
-    // own any existing partial (including the legacy fixed name). Only ever
-    // publish or unlink a file we created exclusively for this invocation.
-    let nonce: String = conn.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
-    let staging = backup.with_extension(format!("{nonce}.sqlite.partial"));
-    drop(std::fs::File::create_new(&staging)?);
-    let result = (|| -> Result<(), StoreError> {
-        harness_process::restrict_to_user(&staging, harness_process::Access::Full)?;
-        let path =
-            staging.to_str().ok_or_else(|| StoreError::InvalidArgument("non-UTF8 cleanup staging path".into()))?;
-        conn.execute("VACUUM INTO ?1", [path])?;
-        std::fs::OpenOptions::new().write(true).open(&staging)?.sync_all()?;
-        // Never overwrite a previous recovery point or a manual replacement:
-        // the marker is still missing, so add a numbered copy beside it.
-        let mut attempt = 0u32;
-        loop {
-            let target = if attempt == 0 {
-                backup.clone()
-            } else {
-                root.join(format!("before-w16d-r2-message-cleanup-{attempt}.sqlite"))
-            };
-            match std::fs::hard_link(&staging, &target) {
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
-                result => return Ok(result?),
-            }
+    let copy = StagedCopy::create(conn, &backup)?;
+    // Never overwrite a previous recovery point or a manual replacement:
+    // the marker is still missing, so add a numbered copy beside it.
+    let mut attempt = 0u32;
+    loop {
+        let target = if attempt == 0 {
+            backup.clone()
+        } else {
+            root.join(format!("before-w16d-r2-message-cleanup-{attempt}.sqlite"))
+        };
+        match std::fs::hard_link(copy.path(), &target) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
+            result => return Ok(result?),
         }
-    })();
-    let _ = std::fs::remove_file(&staging);
-    result
+    }
 }
 
 struct Repair {

@@ -171,6 +171,10 @@ impl Store {
         let mut write_conn = open_writer(&db_path, !hot, WRITER_CHECKPOINT_PAGES)?;
         if !hot {
             write_conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            if let Err(e) = crate::update_copy::copy_before_update(&write_conn, &config.root_dir) {
+                // The update itself needs little room and is undone as a whole when it fails.
+                eprintln!("Warning: there is no copy of the database from before this update: {e}");
+            }
             apply_migrations(&mut write_conn)?;
             crate::message_cleanup::cleanup_duplicate_user_messages(&mut write_conn, &config.root_dir)?;
         }
