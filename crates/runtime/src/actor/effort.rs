@@ -1,0 +1,182 @@
+//! Changes of the model tier during a turn: slumps, and the effort the model asks for itself.
+
+use super::*;
+
+impl<B, T> SessionActor<B, T>
+where
+    B: RuntimeBackend,
+    T: ToolRunner,
+{
+    pub(super) fn set_auto_slump_protection(&mut self, n: u8) {
+        // Every turn start counts this down, and it is almost always zero already.
+        if self.auto_slump_protection == n {
+            return;
+        }
+        self.auto_slump_protection = n;
+        let key = format!("auto_slump_protection:{}", self.session_id.as_str());
+        let _ = self.store.write_with(move |tx, _| harness_store::meta::set(tx, &key, &n));
+    }
+    pub(super) fn set_pending_slump(&mut self, pending: bool) {
+        if pending {
+            self.set_auto_slump_protection(self.backend.auto_thresholds().2);
+        }
+        self.pending_slump = pending;
+        let key = format!("pending_slump:{}", self.session_id.as_str());
+        let result = self.store.write_with(move |tx, _| {
+            if pending {
+                tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,'true')", [key])?;
+            } else {
+                tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("persist pending slump failed: {error}");
+        }
+    }
+
+    pub(super) fn observe_tool_slump(
+        &mut self,
+        turn: &mut ActiveTurn,
+        name: &str,
+        res: &mut ToolExecResult,
+    ) -> Option<SlumpEscalation> {
+        if res.is_behavior_soft_reject() {
+            return None;
+        }
+        let mut escalation_record = None;
+        // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
+        let outcomes = if res.slump_outcomes.is_empty() {
+            if let Some(sig) = res.slump_signal.take() {
+                vec![Some(sig)]
+            } else if !res.is_error
+                && (SlumpGuard::is_tracked_tool(name) || res.tracked_op_succeeded || res.applied_file_changes > 0)
+            {
+                vec![None]
+            } else {
+                Vec::new()
+            }
+        } else {
+            std::mem::take(&mut res.slump_outcomes)
+        };
+        let is_subagent_mode = self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Subagent;
+        for outcome in outcomes {
+            let Some(sig) = outcome else {
+                self.slump_guard.record_tracked_success();
+                continue;
+            };
+            let active_tier = self.tier_router.active().tier;
+            if let Some(esc) = self.slump_guard.observe_failure(&self.features, active_tier, sig) {
+                if is_subagent_mode {
+                    // Subagent mode: keep the active tier/tool output untouched, surface escalation
+                    // cleanly via ProviderWarning, harness_note advisory, rejections, and slump_escalations.
+                    turn.events.push(PersistentEvent::ProviderWarning {
+                        code: "SLUMP_GUARD_SUBAGENT".into(),
+                        message: "连续工具失败：当前处于子代理防滑坡模式，已触发排查升级建议 / Consecutive failures in Subagent anti-slump mode; subagent diagnosis escalation triggered".into(),
+                    });
+                    if !res.harness_notes.iter().any(|(src, _)| {
+                        src == "harness_runtime" || src == "slump_guard_subagent" || src == "anti_slump_subagent"
+                    }) {
+                        res.harness_notes.push((
+                            "slump_guard_subagent".into(),
+                            "Consecutive tool failures detected (anti_slump_mode=subagent): stop repeating the failing call and delegate diagnosis to a subagent or switch approach.".into(),
+                        ));
+                    }
+                } else {
+                    if !self.pending_slump {
+                        self.set_pending_slump(true);
+                        turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_QUEUED".into(), message:"连续工具失败：已安排下一完整回合使用 med，本回合保持原模型 / Consecutive failures; med scheduled for the next complete turn".into() });
+                    }
+                    res.output = SlumpGuard::inject_header(&esc.header, &res.output);
+                }
+                turn.rejections.push(esc.rejection.clone());
+                turn.slump_escalations.push(esc.clone());
+                escalation_record = Some(esc);
+            }
+        }
+        escalation_record
+    }
+
+    pub(super) fn apply_effort_tool_call(&mut self, turn: &mut ActiveTurn, input: &Value) -> (String, bool) {
+        match parse_effort_selector(input) {
+            Ok(selector) => {
+                self.include_discovered_model(&selector);
+                let caps = self.switch_capabilities(&selector);
+                match self.tier_router.apply_override(selector, &caps, self.estimated_window_tokens) {
+                    Ok(outcome) => {
+                        self.next_step_routing_mode = outcome.routing_mode;
+                        if outcome.previous != outcome.active {
+                            turn.events.push(outcome.event.clone());
+                            self.tools.on_turn_context(turn.request.user_input.clone(), outcome.active.tier);
+                        }
+                        let msg = json!({
+                            "ok": true,
+                            "active_tier": outcome.active.tier,
+                            "active_model": outcome.active.alias.as_deref().unwrap_or(&outcome.active.model_id),
+                            "active_thinking": outcome.active.thinking,
+                            "duration": outcome.duration,
+                            "routing_mode": outcome.routing_mode,
+                        })
+                        .to_string();
+                        turn.shadowed_target = None;
+                        turn.override_outcomes.push(outcome);
+                        (msg, false)
+                    }
+                    Err(rej) => {
+                        turn.rejections.push(rej.clone());
+                        (serde_json::to_string(&rej).unwrap_or_else(|_| rej.to_string()), true)
+                    }
+                }
+            }
+            Err(err_msg) => (err_msg, true),
+        }
+    }
+}
+
+pub(super) fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {
+    let obj = input.as_object().ok_or_else(|| "INVALID_ARGUMENT: effort input must be a JSON object".to_string())?;
+
+    // 严格按 DESIGN.md 6.3 effort schema 校验键名，拒绝未知字段（含旧别名 explicit_model）。
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "tier" | "model" | "thinking" | "duration" | "reason") {
+            return Err(format!("INVALID_ARGUMENT: unknown field '{key}' in effort tool input"));
+        }
+    }
+
+    if let Some(reason_val) = obj.get("reason") {
+        if !reason_val.is_null() && !reason_val.is_string() {
+            return Err("INVALID_ARGUMENT: effort field 'reason' must be a string".to_string());
+        }
+    }
+
+    let tier = match obj.get("tier") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<Tier>(v.clone()).map_err(|e| format!("INVALID_ARGUMENT: invalid 'tier': {e}"))?,
+        ),
+        _ => None,
+    };
+
+    let explicit_model = match obj.get("model") {
+        Some(v) if !v.is_null() => {
+            let s = v.as_str().ok_or_else(|| "INVALID_ARGUMENT: effort field 'model' must be a string".to_string())?;
+            Some(s.to_string())
+        }
+        _ => None,
+    };
+
+    let thinking = match obj.get("thinking") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<ThinkingLevel>(v.clone())
+                .map_err(|e| format!("INVALID_ARGUMENT: invalid 'thinking': {e}"))?,
+        ),
+        _ => None,
+    };
+
+    let duration = match obj.get("duration") {
+        Some(v) if !v.is_null() => serde_json::from_value::<OverrideDuration>(v.clone())
+            .map_err(|e| format!("INVALID_ARGUMENT: invalid 'duration': {e}"))?,
+        _ => OverrideDuration::Turn,
+    };
+
+    Ok(ModelSelector { tier, explicit_model, thinking, duration })
+}

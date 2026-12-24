@@ -1,14 +1,16 @@
 //! Cost ledger helpers. Call inside the owning write transaction; errors must propagate.
-use crate::{CachedSql, Store, StoreError};
 use harness_types::clock::now_ms;
 use harness_types::{PreparedRequest, TokenUsage, UsageBillingProfile};
-use rusqlite::OptionalExtension;
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::blobs::is_bare_blake3_hex;
+use crate::event_log::{append_in_tx, NewEvent};
+use crate::{CachedSql, Store, StoreError};
+
 fn opaque_account_ref(value: Option<&str>) -> Option<String> {
-    value.filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned)
+    value.filter(|v| is_bare_blake3_hex(v)).map(str::to_owned)
 }
 
 /// Request identity is stable across updates/replay; no tool.state/prefetch mirrors are billed.
@@ -574,7 +576,7 @@ impl RequestMeter {
             }
             let native_json = Value::Object(native_obj).to_string();
 
-            let published_payload = usage.as_ref().filter(|_| publish).map(|usage| {
+            let published = usage.as_ref().filter(|_| publish).map(|usage| {
                 let run = req.run_id.as_str();
                 let key = req.step_id.as_str();
                 let quota = usage.quota_bucket_id.as_ref().map_or(effective_bucket.as_str(), |q| q.as_str());
@@ -607,7 +609,6 @@ impl RequestMeter {
                         "partial": partial,
                     },
                 })
-                .to_string()
             });
 
             store.write_with(move |tx, _| {
@@ -626,18 +627,20 @@ impl RequestMeter {
                     &native_json,
                     purpose == "subagent",
                 )?;
-                if let Some(payload_str) = published_payload {
-                    let sid = req.session_id.as_str();
-                    let run = req.run_id.as_str();
-                    let seq: i64 = tx.query_row_cached(
-                        "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
-                        [sid],
-                        |row| row.get(0),
-                    )?;
-                    tx.execute_cached(
-                        "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-                         VALUES ('evt_' || lower(hex(randomblob(16))),?1,?2,'usage.recorded',1,?3,?4,?5)",
-                        params![sid, seq, at, run, payload_str],
+                if let Some(payload) = published {
+                    let event_id: String =
+                        tx.query_row_cached("SELECT 'evt_' || lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+                    append_in_tx(
+                        tx,
+                        &NewEvent {
+                            event_id: &event_id,
+                            stream_id: req.session_id.as_str(),
+                            kind: "usage.recorded",
+                            at_ms: at,
+                            operation_id: None,
+                            run_id: Some(req.run_id.as_str()),
+                            payload: &payload,
+                        },
                     )?;
                 }
                 Ok(())

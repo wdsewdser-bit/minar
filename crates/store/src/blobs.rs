@@ -6,11 +6,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use harness_types::BlobRef;
+use harness_types::{clock, BlobRef};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+use crate::cached_sql::CachedSql;
 use crate::disk_space::{check_disk_space_budget, DiskSpaceBudget};
-use crate::{CachedSql, StoreError};
+use crate::event_links::link_event_blob_in_tx;
+use crate::writer::Store;
+use crate::StoreError;
 
 pub use crate::disk_space::DEFAULT_FAIL_CLOSED_FREE_BYTES;
 
@@ -56,7 +59,7 @@ impl StagedTmpFile {
         self.path.as_deref()
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.path = None;
     }
 }
@@ -484,4 +487,46 @@ pub fn get_blob_meta_with_conn(conn: &Connection, hash: &str) -> Result<Option<B
 
 pub fn is_bare_blake3_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Store {
+    pub fn put_blob(&self, bytes: &[u8], media_type: impl Into<String>) -> Result<BlobRef, StoreError> {
+        self.ensure_writable()?;
+        let media_type = media_type.into();
+        let now_ms = clock::now_ms();
+        let staged = stage_blob_outside_tx(self.root_dir(), bytes, &media_type, self.disk_budget())?;
+        self.write_with_config(move |tx, cfg, created| {
+            commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, now_ms, created)
+        })
+    }
+
+    pub fn get_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        // Only the row is read on a pooled connection. The file is read after the connection is back, so that a
+        // slow disk does not use up the pool.
+        let root_dir = self.root_dir();
+        let result = match self.read_with(|conn| find_blob(conn, hash))? {
+            BlobContent::Absent => Ok(None),
+            BlobContent::Inline(bytes) => Ok(Some(bytes)),
+            // A supplied database must not redirect offline replay to arbitrary local files.
+            BlobContent::File(relpath) if self.is_offline() => {
+                path_inside_blobs(root_dir, &relpath).map(|path| Ok(fs::read(path)?)).transpose()
+            }
+            BlobContent::File(relpath) => Ok(Some(fs::read(root_dir.join(relpath))?)),
+        };
+        if self.is_offline() && matches!(&result, Ok(None)) {
+            self.count_missing_offline_blob();
+        }
+        result
+    }
+
+    pub fn get_blob_meta(&self, hash: &str) -> Result<Option<BlobRecord>, StoreError> {
+        self.read_with(|conn| get_blob_meta_with_conn(conn, hash))
+    }
+
+    pub fn link_event_blob(&self, event_id: &str, blob_hash: &str, purpose: &str) -> Result<(), StoreError> {
+        let ev = event_id.to_owned();
+        let hash = blob_hash.to_owned();
+        let purp = purpose.to_owned();
+        self.write_with(move |tx, _| link_event_blob_in_tx(tx, &ev, &hash, &purp))
+    }
 }

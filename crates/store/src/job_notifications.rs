@@ -4,6 +4,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::event_log::{append_in_tx, NewEvent};
 use crate::{Store, StoreError};
 
 /// 持久化后台作业通知记录 / Persistent background job notification row.
@@ -393,14 +394,17 @@ pub fn settle_background_subagent_in_tx(
     event["background"] = json!(true);
     event["child_id"] = json!(job.child);
     event["child_session"] = json!(true);
-    let seq: i64 =
-        tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [&job.parent], |r| {
-            r.get(0)
-        })?;
-    tx.execute(
-        "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-        VALUES (?1,?2,?3,?4,1,?5,?6,?7)",
-        (format!("evt_subagent_{}", job.id), &job.parent, seq, event_type, now, &job.origin_run, event.to_string()),
+    append_in_tx(
+        tx,
+        &NewEvent {
+            event_id: &format!("evt_subagent_{}", job.id),
+            stream_id: &job.parent,
+            kind: event_type,
+            at_ms: now,
+            operation_id: None,
+            run_id: Some(&job.origin_run),
+            payload: &event,
+        },
     )?;
     crate::metering::project_event_in_tx(tx, &job.parent, event_type, Some(&job.origin_run), &event, now)?;
     Ok(true)
