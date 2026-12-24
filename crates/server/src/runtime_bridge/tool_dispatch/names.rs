@@ -1,5 +1,7 @@
 //! Classes of tools by name. A script writes `h.<name>` for a tool; both spellings mean the same one.
 
+use super::*;
+
 /// The name of a tool without the prefix that scripts use.
 pub(in crate::runtime_bridge) fn canonical_permission_action(name: &str) -> &str {
     name.strip_prefix("h.").unwrap_or(name)
@@ -44,6 +46,16 @@ pub(in crate::runtime_bridge) fn is_mutating_tool(name: &str) -> bool {
             canonical_permission_action(name),
             "bash" | "daemon_start" | "daemon_stop" | "verify_targets" | "makefun_deliver" | "image_gen"
         )
+}
+
+/// Why a tool that exists cannot be used under these settings.
+pub(in crate::runtime_bridge) fn switched_off(name: &str, features: &HarnessFeatures) -> Option<String> {
+    let (tool, feature) = match canonical_permission_action(name) {
+        "patch_proof" if !features.proof_carrying_patch => ("patch_proof", "proof_carrying_patch"),
+        "verify_targets" if !features.targeted_verify => ("verify_targets", "targeted_verify"),
+        _ => return None,
+    };
+    Some(format!("CAPABILITY_UNSUPPORTED: tool '{tool}' is disabled (HarnessFeatures::{feature} = false)"))
 }
 
 pub(super) fn tool_effect_class(name: &str) -> &'static str {

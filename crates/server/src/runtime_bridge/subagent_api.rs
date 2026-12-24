@@ -279,7 +279,8 @@ pub(super) struct Report {
     pub actual_model: Option<String>,
     pub timed_out: bool,
     pub cancelled: bool,
-    pub failure_reason: Option<String>,
+    /// The error as it was raised. The settlement makes the failure reason for the reader of it.
+    pub raw_error: Option<String>,
     pub partial: bool,
     pub child_session: bool,
     pub resume_fallback_reason: Option<String>,
@@ -295,7 +296,7 @@ impl Report {
             actual_model: None,
             timed_out: false,
             cancelled: false,
-            failure_reason: None,
+            raw_error: None,
             partial: false,
             child_session: false,
             resume_fallback_reason: None,
@@ -1020,7 +1021,7 @@ impl SessionToolRunner {
                 None
             }
         });
-        let failure_reason = error.clone();
+        let raw_error = error.clone();
         let paused = !timed_out && error.as_deref().is_some_and(|error| error.contains(ROLLOVER_PAUSE_PREFIX));
         let mut has_partial = false;
         let output = if let Some(error) = error {
@@ -1086,7 +1087,7 @@ impl SessionToolRunner {
             actual_model: partial.actual_model.clone(),
             timed_out,
             cancelled: !timed_out && (stopped.is_some() || outcome.status == RunStatus::Cancelled),
-            failure_reason,
+            raw_error,
             partial: has_partial,
             child_session: true,
             resume_fallback_reason: saved.resume_fallback_reason,

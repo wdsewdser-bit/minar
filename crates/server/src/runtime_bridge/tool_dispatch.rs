@@ -13,7 +13,9 @@ mod soft_gate;
 
 pub(super) use call::{card_output, failed, CallResult, ToolCall};
 pub(super) use gateway_call::gateway_slump_signal;
-pub(super) use names::{canonical_permission_action, is_file_write_tool, is_mutating_tool, is_supported_gateway_tool};
+pub(super) use names::{
+    canonical_permission_action, is_file_write_tool, is_mutating_tool, is_supported_gateway_tool, switched_off,
+};
 pub(super) use run_code::{default_timeout, timed_out, RunCodeWorkerResult, Script, ScriptRun};
 pub(crate) use soft_gate::HIGH_CONTEXT_STALL_MESSAGE;
 pub(super) use soft_gate::{WHOLE_FILE_READ_HINT_MIN_BYTES, WHOLE_FILE_READ_HINT_MIN_LINES};
@@ -566,17 +568,13 @@ impl ToolCall {
             return Err(self.fail(format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not available")));
         }
         let tool = canonical_permission_action(name);
-        let switched_off = match tool {
+        match tool {
             "session_logs" => return self.session_logs().await,
             "browser" => return browser::execute(self).await,
-            "patch_proof" => (!self.features.proof_carrying_patch).then_some("proof_carrying_patch"),
-            "verify_targets" => (!self.features.targeted_verify).then_some("targeted_verify"),
-            _ => None,
-        };
-        if let Some(feature) = switched_off {
-            return Err(self.fail(format!(
-                "CAPABILITY_UNSUPPORTED: tool '{tool}' is disabled (HarnessFeatures::{feature} = false)"
-            )));
+            _ => (),
+        }
+        if let Some(message) = switched_off(name, &self.features) {
+            return Err(self.fail(message));
         }
         // Refused here with the parser that execution uses, so nobody is asked about a call that cannot run.
         if tool == "bash" {

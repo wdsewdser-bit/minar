@@ -4356,3 +4356,33 @@ async fn main_api_window_switches_at_once_at_the_hard_limit() {
     let second = request_text(&requests[1]);
     assert!(second.contains(HANDOFF_TEXT) && !second.contains(NEED_LEDGER_TEXT), "{second}");
 }
+
+#[harness_fixture_test::test]
+async fn a_tier_stands_for_the_model_of_the_project_and_else_of_the_machine() {
+    let f = Fixture::new();
+    let store = &f.service.store;
+    let bind = |scope: &'static str, owner: &'static str, model: &'static str| {
+        store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT INTO tier_binding(scope,owner_id,tier,primary_provider_id,primary_model_id,default_thinking,updated_at_ms) VALUES (?1,?2,'high','p',?3,'low',1)",
+                    [scope, owner, model],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let model = |workspace: &str| {
+        session_settings::tier_target(store, Tier::High, workspace).unwrap().map(|target| target.model_id)
+    };
+    store
+        .write_with(|tx, _| {
+            tx.execute("DELETE FROM tier_binding", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(model("ws"), None);
+    bind("machine", "default", "everywhere");
+    bind("project", "ws", "here");
+    assert_eq!((model("ws").as_deref(), model("other").as_deref()), (Some("here"), Some("everywhere")));
+}
