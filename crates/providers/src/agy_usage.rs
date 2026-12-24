@@ -70,7 +70,9 @@ impl UsageProbe {
         })
     }
     fn request(self: &Arc<Self>, max_age: Duration) -> watch::Receiver<Option<ProbeResult>> {
-        let mut state = self.state.lock().expect("usage_state");
+        self.request_locked(&mut self.state.lock().expect("usage_state"), max_age)
+    }
+    fn request_locked(self: &Arc<Self>, state: &mut State, max_age: Duration) -> watch::Receiver<Option<ProbeResult>> {
         if let Some(rx) = &state.active {
             return rx.clone();
         }
@@ -133,8 +135,9 @@ impl UsageProbe {
         self.snapshot_within(Duration::ZERO)
     }
     fn snapshot_within(self: &Arc<Self>, max_age: Duration) -> UsageSnapshot {
-        let _ = self.request(max_age);
-        let state = self.state.lock().expect("usage_state");
+        // One lock for both: a quick probe could end in between, and the refresh would look as if it had not begun.
+        let mut state = self.state.lock().expect("usage_state");
+        let _ = self.request_locked(&mut state, max_age);
         UsageSnapshot {
             snapshot: state.last_good.clone(),
             observed_at_ms: state.observed_at_ms,
