@@ -26,6 +26,7 @@ export function Overlays() {
     authSession,
     client,
     closeHistorySearch,
+    closeReceipt,
     cmdOpen,
     fileDragging,
     historySearchSession,
@@ -36,7 +37,6 @@ export function Overlays() {
     sessionCrud,
     setApprovalInboxOpen,
     setCmdOpen,
-    setShownReceipt,
     shownReceipt,
     state,
   } = app;
@@ -52,13 +52,13 @@ export function Overlays() {
       </Show>
       <Show when={shownReceipt()} keyed>
         {(shown) => (
-          <LazyDialog name="本轮用量明细" page={receiptDialog} onClose={() => setShownReceipt(undefined)}>
+          <LazyDialog name="本轮用量明细" page={receiptDialog} onClose={closeReceipt}>
             {({ RunReceiptDialog }) => (
               <RunReceiptDialog
                 sessionId={shown.sessionId}
                 runId={shown.runId}
                 client={client}
-                onClose={() => setShownReceipt(undefined)}
+                onClose={closeReceipt}
               />
             )}
           </LazyDialog>

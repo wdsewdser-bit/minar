@@ -1,21 +1,25 @@
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import type { Can } from "../../rpc/can.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
+import type { InboxSession } from "../../rpc/wire.ts";
+import type { AuthSessionInfo } from "../../types.ts";
 import { approvalBadge, readApprovalInbox } from "./approvals.ts";
 
-export function createApprovalBadge({
-  client,
-  ready,
-  approvalInboxSupported,
-  approvalInboxOpen,
-  currentApprovalCount,
-}: {
+/** The requests for approval of all sessions: their number, and the dialog that lists them. */
+export function createApprovalInbox(deps: {
   client: HarnessRpcClient;
+  authSession: () => AuthSessionInfo | null;
   ready: () => boolean;
-  approvalInboxSupported: () => boolean;
-  approvalInboxOpen: () => boolean;
-  currentApprovalCount: () => number;
+  can: Can;
+  /** The requests of the open session. */
+  pendingPermissions: () => readonly unknown[];
+  openSession: (sessionId: string, title: string) => void;
 }) {
+  const { client, authSession, ready, can } = deps;
+  const [approvalInboxOpen, setApprovalInboxOpen] = createSignal(false);
   const [pendingBadge, setPendingBadge] = createSignal("");
+  const approvalInboxSupported = () => can("permission.inbox", "read", "approve");
+  const currentApprovalCount = createMemo(() => deps.pendingPermissions().length);
   // Other sessions are not subscribed. Reread the authoritative inbox only on
   // visible pages, not on every token; skip while the inbox has its own reader.
   createEffect(() => {
@@ -57,5 +61,17 @@ export function createApprovalBadge({
     });
   });
 
-  return { pendingBadge };
+  createEffect(() => {
+    if (!authSession() || (ready() && !approvalInboxSupported())) setApprovalInboxOpen(false);
+  });
+
+  return {
+    approvalInboxOpen,
+    setApprovalInboxOpen,
+    approvalInboxSupported,
+    pendingBadge,
+    openInboxSession: (item: InboxSession) => {
+      if (ready() && approvalInboxSupported()) deps.openSession(item.session_id, item.title);
+    },
+  };
 }
