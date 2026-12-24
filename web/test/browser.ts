@@ -72,11 +72,20 @@ export interface Keyboard {
   press(key: keyof typeof VIRTUAL_KEYS, options?: { shift?: boolean }): Promise<void>;
 }
 
+export interface Tab {
+  /** Loads the page again, with nothing left from before. */
+  reload(): Promise<void>;
+  /** Sizes the page. Below 500 px it also behaves like a phone. */
+  resize(width: number, height: number): Promise<void>;
+  /** A PNG of what the page shows now. */
+  screenshot(): Promise<Buffer>;
+}
+
 /** Runs `run` in an isolated headless browser. `source` is a page of the web root, or a .tsx module that gets a bare page with #root. */
 export async function inBrowser(
-  t: TestContext,
+  t: Pick<TestContext, "after" | "skip">,
   source: string,
-  run: (evaluate: (expression: string) => Promise<any>, keyboard: Keyboard) => Promise<void>,
+  run: (evaluate: (expression: string) => Promise<any>, keyboard: Keyboard, tab: Tab) => Promise<void>,
 ) {
   const exe = await browserPath();
   if (!exe) {
@@ -88,13 +97,14 @@ export async function inBrowser(
   const server = await createServer({
     root,
     configFile: false,
+    define: { __HARNESS_WEB_COMMIT__: '"dev"' },
     plugins: [
       solid(),
       {
         name: "browser-fixture",
         configureServer(vite) {
           vite.middlewares.use((req, res, next) => {
-            if (req.url !== "/" + FIXTURE) return next();
+            if (req.url?.split("?")[0] !== "/" + FIXTURE) return next();
             res.setHeader("Content-Type", "text/html; charset=utf-8");
             res.end(fixturePage("/" + source));
           });
@@ -186,8 +196,6 @@ export async function inBrowser(
         throw new Error("DevTools connection timed out");
       }),
     ]);
-    const navigation = await command("Page.navigate", { url });
-    assert.equal(navigation.errorText, undefined);
     await command("Page.bringToFront");
     const evaluate = async (expression: string) => {
       const result = await command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
@@ -198,13 +206,20 @@ export async function inBrowser(
       await command("Input.dispatchKeyEvent", { type: "keyDown", ...event });
       await command("Input.dispatchKeyEvent", { type: "keyUp", ...event, text: undefined });
     };
-    // The first page load compiles the fixture and all its imports, which takes long when other test files run too.
-    await until(
-      () => evaluate("location.href !== 'about:blank' && document.readyState === 'complete'").catch(() => false),
-      "page load",
-      40_000,
-    );
-    await run(evaluate, {
+    let visit = 0;
+    const load = async () => {
+      const navigation = await command("Page.navigate", { url: `${url}?visit=${++visit}` });
+      assert.equal(navigation.errorText, undefined);
+      // The first page load compiles the fixture and all its imports, which takes long when other test files run too.
+      await until(
+        () =>
+          evaluate(`location.search === "?visit=${visit}" && document.readyState === "complete"`).catch(() => false),
+        "page load",
+        40_000,
+      );
+    };
+    await load();
+    const keyboard: Keyboard = {
       type: async (text) => {
         for (const char of text) await key({ key: char, text: char });
       },
@@ -216,7 +231,17 @@ export async function inBrowser(
           modifiers: shift ? 8 : 0,
           ...(name === "Enter" ? { text: "\r" } : {}),
         }),
-    });
+    };
+    const tab: Tab = {
+      reload: load,
+      resize: async (width, height) => {
+        const mobile = width < 500;
+        await command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
+        await command("Emulation.setTouchEmulationEnabled", { enabled: mobile });
+      },
+      screenshot: async () => Buffer.from((await command("Page.captureScreenshot", { format: "png" })).data, "base64"),
+    };
+    await run(evaluate, keyboard, tab);
   } finally {
     if (ws?.readyState === WebSocket.OPEN) await command("Browser.close").catch(() => undefined);
     try {
