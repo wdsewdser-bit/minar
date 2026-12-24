@@ -1734,14 +1734,13 @@ where
                             && turn.tool_outputs.is_empty()
                             && turn.applied_file_changes == 0
                             && turn.steps_executed == 1;
+                        let mut step_hot_files = Vec::new();
                         for (call, name, mut result) in completed {
                             self.archive_tool_images(&mut turn, call, &name, &result);
-                            turn.applied_file_changes += result.applied_file_changes;
-                            if let Some(status) = result.preflight_status {
-                                turn.preflight_status = Some(status);
-                            }
+                            book_tool_effects(&mut turn, &mut result, &mut step_hot_files);
                             self.observe_tool_slump(&mut turn, &name, &mut result);
                         }
+                        self.record_tool_hot_files(step_hot_files);
                         if let Some(stop) = blocker {
                             self.finish_native_blocker(turn, stop).await;
                             return;
@@ -1853,18 +1852,18 @@ where
             InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason, diagnose }) => {
                 turn.tool_failure_streak = streak;
                 if turn.cancel.is_cancelled() {
-                    // 已执行的结果照实回填；未执行的调用补上取消结果，持久化的历史里不留孤立 tool_use。
-                    let results = executed
-                        .into_iter()
-                        .filter(|(_, res)| res.output != "__DEFER_EFFORT_TO_ACTOR__")
-                        .map(|(tc, res)| Block::ToolResult {
-                            content: model_tool_text(&tc.name, res.output),
-                            call_id: tc.call_id,
-                            is_error: res.is_error,
-                            images: res.images,
-                            artifact_ref: None,
-                        })
-                        .collect();
+                    // Calls that ran keep their results; close_open_tool_calls answers the others, so that the stored
+                    // history has no tool_use without a result.
+                    let mut results = Vec::with_capacity(executed.len());
+                    let mut step_hot_files = Vec::new();
+                    for (tc, mut res) in executed {
+                        if res.output == "__DEFER_EFFORT_TO_ACTOR__" {
+                            continue;
+                        }
+                        book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
+                        results.push(record_tool_result(&mut turn, tc, res, None));
+                    }
+                    self.record_tool_hot_files(step_hot_files);
                     self.close_open_tool_calls(&mut turn, results, "tool batch stopped");
                     self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
@@ -1909,7 +1908,7 @@ where
                         continue;
                     }
 
-                    turn.applied_file_changes += res.applied_file_changes;
+                    book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
                     if !res.is_error
                         && !res.is_behavior_soft_reject()
                         && (res.squash_requested
@@ -1917,34 +1916,14 @@ where
                     {
                         turn.explicit_squash_requested = true;
                     }
-                    if let Some(pf) = res.preflight_status {
-                        turn.preflight_status = Some(pf);
-                    }
-
                     let escalation_record = self.observe_tool_slump(&mut turn, &tc.name, &mut res);
-                    for hf in std::mem::take(&mut res.hot_files) {
-                        TowerEngine::merge_hot_file_entry(&mut step_hot_files, hf);
-                    }
                     for (source, text) in std::mem::take(&mut res.harness_notes) {
                         if !text.trim().is_empty() {
                             harness_note_blocks.push(Block::HarnessNote { source, text });
                         }
                     }
 
-                    turn.tool_outputs.push(ToolOutputRecord {
-                        call_id: tc.call_id.clone(),
-                        name: tc.name.clone(),
-                        output: res.output.clone(),
-                        is_error: res.is_error,
-                        slump_escalation: escalation_record,
-                    });
-                    tool_result_blocks.push(Block::ToolResult {
-                        content: model_tool_text(&tc.name, res.output),
-                        call_id: tc.call_id,
-                        is_error: res.is_error,
-                        images: res.images,
-                        artifact_ref: None,
-                    });
+                    tool_result_blocks.push(record_tool_result(&mut turn, tc, res, escalation_record));
                 }
 
                 // Pair unexecuted calls with results in history, without recording tool executions.
@@ -2579,15 +2558,9 @@ where
                 blocker = res.reported_stop();
             }
             self.archive_tool_images(&mut turn, call, &name, &res);
-            turn.applied_file_changes += res.applied_file_changes;
+            book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
             if !res.is_error && !res.is_behavior_soft_reject() && res.squash_requested {
                 turn.explicit_squash_requested = true;
-            }
-            if let Some(status) = res.preflight_status {
-                turn.preflight_status = Some(status);
-            }
-            for hf in std::mem::take(&mut res.hot_files) {
-                TowerEngine::merge_hot_file_entry(&mut step_hot_files, hf);
             }
             self.observe_tool_slump(&mut turn, &name, &mut res);
         }
@@ -3056,6 +3029,40 @@ async fn run_tool_call<T: ToolRunner>(
         return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error) };
     }
     runner.execute_in_turn_controlled(run_id, call_id, name, input, token, control).await
+}
+
+/// What a call did counts, however its batch or turn ended.
+fn book_tool_effects(turn: &mut ActiveTurn, res: &mut ToolExecResult, hot_files: &mut Vec<HotFileEntry>) {
+    turn.applied_file_changes += res.applied_file_changes;
+    if let Some(status) = res.preflight_status {
+        turn.preflight_status = Some(status);
+    }
+    for file in std::mem::take(&mut res.hot_files) {
+        TowerEngine::merge_hot_file_entry(hot_files, file);
+    }
+}
+
+/// Keep the output for the turn's outcome and return the block that answers the call.
+fn record_tool_result(
+    turn: &mut ActiveTurn,
+    call: CollectedToolCall,
+    res: ToolExecResult,
+    slump_escalation: Option<SlumpEscalation>,
+) -> Block {
+    turn.tool_outputs.push(ToolOutputRecord {
+        call_id: call.call_id.clone(),
+        name: call.name.clone(),
+        output: res.output.clone(),
+        is_error: res.is_error,
+        slump_escalation,
+    });
+    Block::ToolResult {
+        content: model_tool_text(&call.name, res.output),
+        call_id: call.call_id,
+        is_error: res.is_error,
+        images: res.images,
+        artifact_ref: None,
+    }
 }
 
 pub(super) fn consult_prefix(text: &str, bytes: usize) -> &str {
