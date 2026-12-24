@@ -30,7 +30,9 @@ use crate::stream::{
     classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
     SseEvent, SseEventDecoder,
 };
-use crate::{extract_tool_definitions, prefetched_text, resolve_v1_endpoint, BoxFuture, ImageResolver};
+use crate::{
+    extract_tool_definitions, prefetched_text, prompt_cache_key, resolve_v1_endpoint, BoxFuture, ImageResolver,
+};
 
 /// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
 /// Configuration for `ResponsesProvider` (custom `Debug` redacts `api_key`, SEC1).
@@ -307,10 +309,9 @@ fn build_responses_payload_inner(
     }
     payload.insert("input".to_owned(), Value::Array(input));
 
-    // OpenAI (and relays forwarding it) route cache lookups by prompt_cache_key; without it
-    // multi-node relays never hit. Session-scoped, hashed so the raw id is not exposed.
-    // chatgpt adds its own key in its adapter; endpoints resolved to a non-OpenAI thinking
-    // mode (same signal as openai_extensions above) are compatible-only and may reject it.
+    // Behind several machines there is no cache hit without this key. ChatGPT gets its own key in its adapter;
+    // endpoints resolved to a non-OpenAI thinking mode (same signal as openai_extensions above) are compatible-only
+    // and may reject it.
     let openai_semantics = req.provider_id.as_str() != "chatgpt"
         && !matches!(
             table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
@@ -318,9 +319,7 @@ fn build_responses_payload_inner(
             Some(t) if !matches!(t, ProviderThinkingMode::OpenAi(_))
         );
     if openai_semantics {
-        let digest =
-            blake3::hash(format!("minar-prompt-cache:{}", crate::cache_cohort(req.session_id.as_str())).as_bytes());
-        payload.insert("prompt_cache_key".to_owned(), json!(format!("minar-{}", &digest.to_hex()[..32])));
+        payload.insert("prompt_cache_key".to_owned(), json!(prompt_cache_key(req.session_id.as_str())));
     }
 
     let mut payload = Value::Object(payload);

@@ -13,6 +13,13 @@ pub(crate) fn cache_cohort(session_id: &str) -> &str {
     session_id.split_once("-subagent-").map_or(session_id, |(root, _)| root)
 }
 
+/// The `prompt_cache_key` of OpenAI and of endpoints that forward to it: requests with the same key go to the machine
+/// that holds their prefix. Hashed, so that it does not show the session id.
+pub(crate) fn prompt_cache_key(session_id: &str) -> String {
+    let digest = blake3::hash(format!("minar-prompt-cache:{}", cache_cohort(session_id)).as_bytes());
+    format!("minar-{}", &digest.to_hex()[..32])
+}
+
 /// The base64 text of a picture. A request that shows one fails when nothing can read it, so that no picture turns
 /// into a description unnoticed.
 pub(crate) fn resolve_image_base64(

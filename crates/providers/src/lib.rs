@@ -87,7 +87,7 @@ pub use request_body::RequestBody;
 pub use request_parts::{
     build_request_key, compute_wire_hash, encode_base64, extract_tool_definitions, ToolDefinition,
 };
-pub(crate) use request_parts::{cache_cohort, prefetched_text, resolve_image_base64};
+pub(crate) use request_parts::{cache_cohort, prefetched_text, prompt_cache_key, resolve_image_base64};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
 pub use stream::{
     classify_http_failure, parse_retry_after_ms, sse_bytes_to_model_stream,

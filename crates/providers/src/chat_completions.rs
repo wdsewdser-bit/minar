@@ -29,7 +29,10 @@ use crate::stream::{
     classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
     SseEvent, SseEventDecoder,
 };
-use crate::{extract_tool_definitions, prefetched_text, resolve_v1_endpoint, tool_images, BoxFuture, ImageResolver};
+use crate::{
+    extract_tool_definitions, prefetched_text, prompt_cache_key, resolve_v1_endpoint, tool_images, BoxFuture,
+    ImageResolver,
+};
 
 /// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,14 +241,7 @@ pub fn build_chat_completions_payload_with_options(
             .resolve(req.provider_id.as_str(), "openai", &req.model_id)
             .is_some_and(|entry| matches!(entry.thinking_mode, ProviderThinkingMode::OpenAi(_)))
     {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(crate::cache_cohort(req.session_id.as_str()).as_bytes());
-        hasher.update(b":");
-        hasher.update(req.provider_id.as_str().as_bytes());
-        hasher.update(b":");
-        hasher.update(req.model_id.as_bytes());
-        let digest = hasher.finalize();
-        payload.insert("prompt_cache_key".to_owned(), Value::String(format!("minar-{}", &digest.to_hex()[..32])));
+        payload.insert("prompt_cache_key".to_owned(), json!(prompt_cache_key(req.session_id.as_str())));
     }
 
     let shows_tool_images = config.dialect == ChatCompletionsDialect::OpenAi
