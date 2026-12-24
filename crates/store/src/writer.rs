@@ -22,6 +22,7 @@ use crate::blobs::{
     stage_blob_outside_tx, stage_blob_with_ref_outside_tx, BlobRecord, DiskSpaceBudget, EvidenceHandleMeta,
     EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
 };
+use crate::cached_sql::{CachedSql, STATEMENT_CACHE};
 use crate::migrate::apply_migrations;
 use crate::queries::{get_stream_last_seq, list_events, query_revert_plan, EventRecord, RevertPlanQueryResult};
 use crate::StoreError;
@@ -497,6 +498,7 @@ impl ReadPool {
                  PRAGMA temp_store = MEMORY;
                  PRAGMA mmap_size = 268435456;",
             )?;
+            conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
             conns.push(conn);
         }
         Ok(Self {
@@ -562,6 +564,7 @@ fn open_writer(path: &Path, create: bool, checkpoint_pages: u32) -> Result<Conne
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.pragma_update(None, "wal_autocheckpoint", checkpoint_pages)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     // The only triggers in the schema copy each message into message_search, which nothing reads.
     // They find the row by a column FTS5 does not index, so every message write scanned the text of
     // the whole history. Temporary triggers, such as the event envelope check, still fire.
@@ -1270,7 +1273,7 @@ impl Store {
             }
 
             let current_seq: Option<i64> = tx
-                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![req.stream_id.as_str()], |row| {
+                .query_row_cached("SELECT last_seq FROM stream WHERE id = ?1", params![req.stream_id.as_str()], |row| {
                     row.get(0)
                 })
                 .optional()?;
@@ -1291,11 +1294,11 @@ impl Store {
             }
 
             let next_seq = current_seq + 1;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
                 params![next_seq as i64, req.stream_id.as_str()],
             )?;
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms,
                     operation_id, run_id, payload_json
@@ -1379,9 +1382,11 @@ impl Store {
         // filesystem reads after returning the connection so slow disk I/O never starves ReadPool.
         let row: Option<(String, Option<Vec<u8>>, Option<String>)> = self.read_with(|conn| {
             Ok(conn
-                .query_row("SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1", params![hash], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
+                .query_row_cached(
+                    "SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1",
+                    params![hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .optional()?)
         })?;
         let result: Result<Option<Vec<u8>>, StoreError> = match row {
@@ -1503,8 +1508,9 @@ impl Store {
     pub fn evidence_read_meter(&self, session_id: &str) -> Result<Option<Value>, StoreError> {
         let key = format!("evidence_read_meter:{}", session_id.trim());
         self.read_with(|conn| {
-            let raw: Option<String> =
-                conn.query_row("SELECT value_json FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()?;
+            let raw: Option<String> = conn
+                .query_row_cached("SELECT value_json FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+                .optional()?;
             match raw {
                 Some(s) => Ok(Some(serde_json::from_str(&s)?)),
                 None => Ok(None),
@@ -1742,9 +1748,11 @@ impl Store {
 
         self.write_with_config(move |tx, cfg, created| {
             let session_ws: Option<String> = tx
-                .query_row("SELECT workspace_id FROM session WHERE id = ?1", params![session_id.as_str()], |row| {
-                    row.get(0)
-                })
+                .query_row_cached(
+                    "SELECT workspace_id FROM session WHERE id = ?1",
+                    params![session_id.as_str()],
+                    |row| row.get(0),
+                )
                 .optional()?;
             let Some(session_ws) = session_ws else {
                 return Err(StoreError::NotFound { entity: "session", id: session_id.to_string() });
@@ -1757,7 +1765,9 @@ impl Store {
             }
 
             let current_seq: i64 = tx
-                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| row.get(0))
+                .query_row_cached("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| {
+                    row.get(0)
+                })
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound { entity: "stream", id: session_id.to_string() })?;
 
@@ -1782,7 +1792,7 @@ impl Store {
             };
 
             let next_seq = current_seq + 1;
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
+            tx.execute_cached("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
 
             let mut fc_payload = serde_json::json!({
                 "change_id": change_id.as_str(),
@@ -1801,7 +1811,7 @@ impl Store {
                 "{}".to_owned()
             };
             let fc_payload = fc_payload.to_string();
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
                  ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
@@ -1813,7 +1823,7 @@ impl Store {
                 _ => None,
             };
 
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO file_change (
                     id, workspace_id, call_id, source_checkpoint_id, path_display, path_key,
                     operation, before_exists, before_blob_hash, before_blake3,
@@ -1894,7 +1904,7 @@ impl Store {
         }
         self.write_with(move |tx, _| {
             let mut updated = 0usize;
-            let mut stmt = tx.prepare("UPDATE file_change SET preflight_status = ?1 WHERE id = ?2")?;
+            let mut stmt = tx.prepare_cached("UPDATE file_change SET preflight_status = ?1 WHERE id = ?2")?;
             for (id, status) in &updates {
                 if !matches!(status.as_str(), "passed" | "failed" | "skipped" | "not_run") {
                     return Err(StoreError::InvalidArgument(format!("invalid preflight_status: {status}")));
@@ -1930,7 +1940,7 @@ impl Store {
 
         self.write_with_config(move |tx, cfg, created| {
             let existing: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT workspace_id, path_key, operation, phase, before_blake3, call_id
                      FROM file_change WHERE id = ?1",
                     params![change_id.as_str()],
@@ -1948,9 +1958,11 @@ impl Store {
             }
 
             let session_ws: Option<String> = tx
-                .query_row("SELECT workspace_id FROM session WHERE id = ?1", params![session_id.as_str()], |row| {
-                    row.get(0)
-                })
+                .query_row_cached(
+                    "SELECT workspace_id FROM session WHERE id = ?1",
+                    params![session_id.as_str()],
+                    |row| row.get(0),
+                )
                 .optional()?;
             let Some(session_ws) = session_ws else {
                 return Err(StoreError::NotFound { entity: "session", id: session_id.to_string() });
@@ -1972,7 +1984,9 @@ impl Store {
             }
 
             let current_seq: i64 = tx
-                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| row.get(0))
+                .query_row_cached("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| {
+                    row.get(0)
+                })
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound { entity: "stream", id: session_id.to_string() })?;
 
@@ -1985,7 +1999,7 @@ impl Store {
             };
 
             let next_seq = current_seq + 1;
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
+            tx.execute_cached("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
             let applied_payload = serde_json::json!({
                 "change_id": change_id.as_str(),
                 "workspace_id": &fc_ws,
@@ -1996,7 +2010,7 @@ impl Store {
                 "call_id": &fc_call_id,
             })
             .to_string();
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
                  ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
@@ -2004,7 +2018,7 @@ impl Store {
             )?;
             let gseq = tx.last_insert_rowid() as u64;
 
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE file_change
                  SET after_exists = ?1,
                      after_blob_hash = ?2,
@@ -2039,7 +2053,7 @@ impl Store {
         let ev_str = event_id.as_str().to_owned();
         self.write_with(move |tx, _| {
             let meta: Option<(String, String, Option<String>, Option<String>)> = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT workspace_id, path_key, before_blake3, call_id
                      FROM file_change WHERE id = ?1 AND phase = 'prepared'",
                     params![change_str],
@@ -2049,7 +2063,7 @@ impl Store {
             let Some((fc_ws, fc_path_key, fc_before_blake3, fc_call_id)) = meta else {
                 return Ok(false);
             };
-            let changed = tx.execute(
+            let changed = tx.execute_cached(
                 "UPDATE file_change SET phase = 'uncertain' WHERE id = ?1 AND phase = 'prepared'",
                 params![change_str],
             )?;
@@ -2057,11 +2071,11 @@ impl Store {
                 return Ok(false);
             }
             let current_seq: Option<i64> = tx
-                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![sess_str], |row| row.get(0))
+                .query_row_cached("SELECT last_seq FROM stream WHERE id = ?1", params![sess_str], |row| row.get(0))
                 .optional()?;
             if let Some(seq) = current_seq {
                 let next_seq = seq + 1;
-                tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, sess_str])?;
+                tx.execute_cached("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, sess_str])?;
                 let unc_payload = serde_json::json!({
                     "change_id": &change_str,
                     "workspace_id": fc_ws,
@@ -2071,7 +2085,7 @@ impl Store {
                     "call_id": fc_call_id,
                 })
                 .to_string();
-                tx.execute(
+                tx.execute_cached(
                     "INSERT INTO event (
                         event_id, stream_id, seq, type, event_version, at_ms, payload_json
                      ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
@@ -2098,7 +2112,7 @@ impl Store {
                 Option<String>,
                 Option<String>,
             )> = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT fc.workspace_id, fc.path_key, fc.before_blake3, fc.call_id,
                             fc.prepared_gseq, e.stream_id, e.at_ms,
                             fc.before_blob_hash, fc.after_blob_hash
@@ -2135,7 +2149,8 @@ impl Store {
             else {
                 return Ok((false, Vec::new()));
             };
-            let deleted = tx.execute("DELETE FROM file_change WHERE id = ?1 AND phase = 'prepared'", params![id])?;
+            let deleted =
+                tx.execute_cached("DELETE FROM file_change WHERE id = ?1 AND phase = 'prepared'", params![id])?;
             if deleted == 0 {
                 return Ok((false, Vec::new()));
             }
@@ -2146,11 +2161,11 @@ impl Store {
                 crate::session_cleanup::delete_unreferenced_blob_in_tx(tx, root, hash, &mut blob_files)?;
             }
             let current_seq: Option<i64> = tx
-                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![stream_id], |row| row.get(0))
+                .query_row_cached("SELECT last_seq FROM stream WHERE id = ?1", params![stream_id], |row| row.get(0))
                 .optional()?;
             if let Some(seq) = current_seq {
                 let next_seq = seq + 1;
-                tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, stream_id])?;
+                tx.execute_cached("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, stream_id])?;
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
@@ -2169,7 +2184,7 @@ impl Store {
                     "reason": "prepared_aborted",
                 })
                 .to_string();
-                tx.execute(
+                tx.execute_cached(
                     "INSERT INTO event (
                         event_id, stream_id, seq, type, event_version, at_ms, payload_json
                      ) VALUES (?1, ?2, ?3, 'file.change.aborted', 1, ?4, ?5)",
@@ -2267,7 +2282,7 @@ fn check_command_dedupe<T: for<'de> Deserialize<'de>>(
     cmd: &IdempotentCommand,
 ) -> Result<Option<CommandOutcome<T>>, StoreError> {
     let existing: Option<(String, String, String, i64)> = tx
-        .query_row(
+        .query_row_cached(
             "SELECT method, params_hash, accepted_result_json, accepted_gseq
              FROM command_dedupe
              WHERE device_id = ?1 AND command_id = ?2",
@@ -2298,7 +2313,7 @@ fn record_command_dedupe<T: Serialize>(
     result: &T,
 ) -> Result<(), StoreError> {
     let result_json = serde_json::to_string(result)?;
-    tx.execute(
+    tx.execute_cached(
         "INSERT INTO command_dedupe (
             device_id, command_id, method, params_hash, accepted_result_json, accepted_gseq, created_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

@@ -1,5 +1,5 @@
 //! Cost ledger helpers. Call inside the owning write transaction; errors must propagate.
-use crate::{Store, StoreError};
+use crate::{CachedSql, Store, StoreError};
 use harness_types::{PreparedRequest, TokenUsage, UsageBillingProfile};
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Transaction};
@@ -56,7 +56,7 @@ fn upsert_usage_in_tx(
     } else {
         "{}"
     };
-    tx.execute(
+    tx.execute_cached(
         "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,input_uncached,cache_write_5m,cache_write_1h,cache_read,output_total,reasoning_output_subset,native_json,cost_policy_json,finalized_at_ms,purpose,provider_id,model_id,cache_write_total,cache_write_30m,cache_write_12h)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
          ON CONFLICT(run_id,request_key) DO UPDATE SET
@@ -131,24 +131,24 @@ pub fn project_event_in_tx(
             eprintln!("metering legacy run.started for {sid} has no run id; cannot attribute usage");
             return Ok(());
         };
-        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+        tx.execute_cached("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
             SELECT ?1,id,epoch_no,COALESCE(?3,active_tier),COALESCE(?4,backend_id),COALESCE(?5,model_id),COALESCE(?6,'off'),'running',?7,?8,?9 FROM session WHERE id=?2
             ON CONFLICT(id) DO NOTHING",
             params![rid,sid,p["tier"].as_str(),p["backend"].as_str(),p["model"].as_str(),p["thinking"].as_str(),p["budget_ref"].to_string(),p["authorization_ref"].to_string(),at])?;
-        tx.execute(
+        tx.execute_cached(
             "UPDATE job SET parent_run_id=?1 WHERE session_id=?2 AND kind='subagent' AND parent_run_id IS NULL
             AND json_extract(spec_json,'$.origin_run_id')=?1",
             (rid, sid),
         )?;
     } else if kind == "run.finished" {
         if let Some(rid) = run.or_else(|| p["run_id"].as_str()) {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE run SET state=?2,ended_at_ms=?3 WHERE id=?1",
                 params![rid, p["status"].as_str().unwrap_or("uncertain"), at],
             )?;
             // A failed/cancelled turn before provider launch still has an explicit unknown row.
             let identity: Option<(String, String)> = {
-                let mut q=tx.prepare("SELECT backend_id,model_id FROM run WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM usage WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM session WHERE id=run.session_id AND parent_session_id IS NOT NULL)")?;
+                let mut q=tx.prepare_cached("SELECT backend_id,model_id FROM run WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM usage WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM session WHERE id=run.session_id AND parent_session_id IS NOT NULL)")?;
                 let mut rows = q.query([rid])?;
                 rows.next()?.map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?))).transpose()?
             };
@@ -164,9 +164,9 @@ pub fn project_event_in_tx(
         let model = p["model"].as_str().unwrap_or("unknown");
         let usage =
             if p["usage"].is_null() { None } else { Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?) };
-        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms) SELECT ?1,id,epoch_no,active_tier,?3,?4,?8,?5,'{}','{}',?6,?7 FROM session WHERE id=?2 ON CONFLICT(id) DO NOTHING",params![rid,sid,provider,model,p["status"].as_str().unwrap_or("failed"),at-p["duration_ms"].as_i64().unwrap_or(0),at,p["thinking"].as_str().unwrap_or("off")])?;
+        tx.execute_cached("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms) SELECT ?1,id,epoch_no,active_tier,?3,?4,?8,?5,'{}','{}',?6,?7 FROM session WHERE id=?2 ON CONFLICT(id) DO NOTHING",params![rid,sid,provider,model,p["status"].as_str().unwrap_or("failed"),at-p["duration_ms"].as_i64().unwrap_or(0),at,p["thinking"].as_str().unwrap_or("off")])?;
         record_usage_in_tx(tx, &rid, key, "cache_keepalive", provider, model, "unknown", usage.as_ref(), at)?;
-        tx.execute(
+        tx.execute_cached(
             "UPDATE usage SET native_json=?3,cost_policy_json=?4 WHERE run_id=?1 AND request_key=?2",
             params![rid, key, p.to_string(), json!({"cost_usd":p["cost_usd"],"basis":p["cost_basis"]}).to_string()],
         )?;
@@ -201,7 +201,7 @@ pub fn project_subagent_usage_in_tx(
         if p["usage"].is_null() { None } else { Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?) };
     // This aggregate is not an active parent turn. Until settlement (or a
     // restart with no job to settle) its outcome is unknown.
-    let changed = tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
+    let changed = tx.execute_cached("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
         SELECT ?1,id,epoch_no,COALESCE(?3,'low'),?4,?5,'off',COALESCE(?6,'uncertain'),'{}','{}',?7,?8 FROM session WHERE id=?2
         ON CONFLICT(id) DO UPDATE SET state=excluded.state,ended_at_ms=excluded.ended_at_ms,
         model_id=CASE WHEN ?5='unknown' THEN run.model_id ELSE excluded.model_id END WHERE run.ended_at_ms IS NULL",
@@ -211,7 +211,7 @@ pub fn project_subagent_usage_in_tx(
     }
     // Crash recovery has no fresh counters; retain the last reported snapshot.
     if usage.is_none()
-        && tx.query_row(
+        && tx.query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM usage WHERE run_id=?1 AND request_key=?2 AND source='reported')",
             params![rid, key],
             |r| r.get::<_, bool>(0),
@@ -221,13 +221,12 @@ pub fn project_subagent_usage_in_tx(
     }
     record_usage_in_tx(tx, &rid, key, purpose, provider, model, "subagent", usage.as_ref(), at)?;
     if terminal_state.is_none() || p["usage_partial"] == true {
-        tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2", params![rid,key])?;
+        tx.execute_cached("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2", params![rid,key])?;
     }
     Ok(())
 }
 
 fn request_purpose(store: Option<&Store>, session: &str) -> &'static str {
-    use rusqlite::OptionalExtension;
     if session.contains("-subagent-")
         && store.is_some_and(|store| {
             store
@@ -332,7 +331,10 @@ impl RequestMeter {
                     &p,
                     now_ms(),
                 )?;
-                tx.execute("UPDATE run SET epoch_no=?2 WHERE id=?1", params![req.run_id.as_str(), epoch as i64])?;
+                tx.execute_cached(
+                    "UPDATE run SET epoch_no=?2 WHERE id=?1",
+                    params![req.run_id.as_str(), epoch as i64],
+                )?;
                 record_usage_in_tx(
                     tx,
                     req.run_id.as_str(),
@@ -514,7 +516,7 @@ impl RequestMeter {
                     let sid = req.session_id.as_str();
                     let key = req.step_id.as_str();
                     let private_run = format!("{sid}:{key}");
-                    tx.execute(
+                    tx.execute_cached(
                         "INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
                          SELECT ?1,id,epoch_no,?2,?3,?4,?5,'uncertain','{}','{}',?6,?7 FROM session WHERE id=?8
                          ON CONFLICT(id) DO UPDATE SET ended_at_ms=excluded.ended_at_ms",
@@ -637,12 +639,12 @@ impl RequestMeter {
                 if let Some(payload_str) = published_payload {
                     let sid = req.session_id.as_str();
                     let run = req.run_id.as_str();
-                    let seq: i64 = tx.query_row(
+                    let seq: i64 = tx.query_row_cached(
                         "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
                         [sid],
                         |row| row.get(0),
                     )?;
-                    tx.execute(
+                    tx.execute_cached(
                         "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
                          VALUES ('evt_' || lower(hex(randomblob(16))),?1,?2,'usage.recorded',1,?3,?4,?5)",
                         params![sid, seq, at, run, payload_str],

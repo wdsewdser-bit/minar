@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod blobs;
+mod cached_sql;
 mod event_contract;
 pub mod event_log;
 pub mod job_notifications;
@@ -26,6 +27,7 @@ pub use blobs::{
     DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, INLINE_BLOB_THRESHOLD,
     MAX_EVIDENCE_SLICE_BYTES, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE,
 };
+pub use cached_sql::CachedSql;
 pub use job_notifications::{
     enqueue_job_notification_in_tx, mark_job_notification_delivered_in_tx, withdraw_reverted_job_notifications,
     JobNotificationRecord,
