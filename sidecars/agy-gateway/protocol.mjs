@@ -10,6 +10,12 @@ export class GatewayError extends Error {
     Object.assign(this, { code, status });
   }
 }
+/** The path of a request target; the target may also be an absolute URL (sent through a proxy). */
+export function requestPath(target) {
+  const url = URL.parse(target, "http://gateway.local");
+  if (!url) throw new GatewayError("INVALID_REQUEST", 400, "Malformed request URL");
+  return url.pathname;
+}
 export const clean = (x) =>
   Array.isArray(x)
     ? x.map(clean)

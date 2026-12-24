@@ -20,6 +20,7 @@ import {
   parseIdleTimeoutMs,
   relay,
   replaceRequest,
+  requestPath,
   resolveAccountGeminiDir,
   resolveDefaultAgyBin,
   upstreamEvents,
@@ -349,25 +350,26 @@ proxy.on("connect", (req, sock, head) => {
   sock.on("close", () => destSock.destroy());
 });
 const service = http.createServer(async (req, res) => {
-  const url = new URL(req.url, "http://local");
-  if (req.method === "GET" && url.pathname === "/health") {
-    send(res, 200, { ok: !stopping, pid: process.pid });
-    return;
-  }
-  if (
-    !managed &&
-    req.method === "POST" &&
-    url.pathname === "/_shutdown" &&
-    req.headers.authorization === "Bearer " + stopKey
-  ) {
-    send(res, 200, { ok: true });
-    void shutdown();
-    return;
-  }
   const ref = id();
   const job = { ref, res };
+  // Everything runs inside the try: an error thrown outside it would end the process and every running turn.
   try {
-    const m = /^\/v1beta\/models\/([a-z0-9-]+):(generateContent|streamGenerateContent)$/.exec(url.pathname);
+    const pathname = requestPath(req.url);
+    if (req.method === "GET" && pathname === "/health") {
+      send(res, 200, { ok: !stopping, pid: process.pid });
+      return;
+    }
+    if (
+      !managed &&
+      req.method === "POST" &&
+      pathname === "/_shutdown" &&
+      req.headers.authorization === "Bearer " + stopKey
+    ) {
+      send(res, 200, { ok: true });
+      void shutdown();
+      return;
+    }
+    const m = /^\/v1beta\/models\/([a-z0-9-]+):(generateContent|streamGenerateContent)$/.exec(pathname);
     if (!m || req.method !== "POST")
       throw new GatewayError("NOT_FOUND", 404, "Use the Gemini generateContent endpoint");
     if (stopping) throw new GatewayError("GATEWAY_STOPPING", 503, "Gateway is stopping");
