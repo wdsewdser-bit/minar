@@ -22,6 +22,34 @@ struct MessagePin<'a> {
     source_seq: Option<u64>,
 }
 
+/// A line that is either there in full or not at all: a pinned record, note or file.
+struct FixedLine {
+    /// Newer lines get room first.
+    seq: u64,
+    text: String,
+    /// The same note as the previous renderer wrote it, where that differs.
+    original: Option<String>,
+}
+
+/// The newest note of each bridge task, in the order the notes were appended.
+struct BridgeTaskHeads<'a>(HashMap<&'a str, &'a str>);
+
+impl<'a> BridgeTaskHeads<'a> {
+    /// Looks at every note, also pinned and revoked ones: a tombstone still closes its task.
+    fn of(notes: &'a [LedgerNoteEntry]) -> Self {
+        Self(notes.iter().filter_map(|note| Some((bridge_task(note)?, note.id.as_str()))).collect())
+    }
+
+    fn is_historical(&self, note: &LedgerNoteEntry) -> bool {
+        bridge_task(note).and_then(|task| self.0.get(task)).is_some_and(|&head| head != note.id)
+    }
+}
+
+fn bridge_task(note: &LedgerNoteEntry) -> Option<&str> {
+    note.task_key.as_deref().filter(|_| note.id.starts_with("bridge-ledger-"))
+}
+
+/// The text of tier 1, its tokens, and whether the pins did not fit their budget.
 pub(super) fn build_tier1(
     input: &SkeletalTowerInput,
     messages: &[Message],
@@ -31,7 +59,51 @@ pub(super) fn build_tier1(
 ) -> (String, u64, bool) {
     let mut tracker = LineTokenTracker::default();
     tracker.push(TIER1_HEADER.to_owned());
+    let heads = BridgeTaskHeads::of(&input.notes);
+    let reserve_bridge_notes = input.notes.iter().any(|note| heads.is_historical(note))
+        && input.notes.iter().any(|note| {
+            bridge_task(note).is_some()
+                && !note.is_pinned
+                && note.kind != "progress"
+                && note.status.as_deref() != Some("revoked")
+        });
 
+    let (mut fixed, mut message_pins) = collect_pins(input, messages, live_pins);
+    fixed.extend(pinned_note_lines(&input.notes, &heads, reserve_bridge_notes));
+    fixed.extend(pinned_file_lines(&input.hot_files));
+    let evicted = evict_to_room(&mut fixed, hard_limit.saturating_sub(tracker.current_tokens()));
+    let mut originals = Vec::new();
+    for line in fixed {
+        originals.extend(line.original.map(|original| (tracker.lines.len(), original)));
+        tracker.push(line.text);
+    }
+
+    // Reserve all pin index lines before spending the remaining room on bodies.
+    // A pinned latest input gets first claim; always leave a durable #seq for a shortened pin.
+    message_pins.sort_by_key(|pin| latest_user.is_none_or(|id| id.as_str() != pin.id));
+    let shortened_pins = push_message_pins(&mut tracker, message_pins, hard_limit);
+    let pinned_overflow = evicted || shortened_pins || tracker.current_tokens() > input.budget.tier1_tokens;
+
+    let limit = input.budget.tier1_tokens.min(hard_limit);
+    let legacy = reserve_bridge_notes.then(|| {
+        let mut legacy = legacy_lines(&tracker, originals);
+        push_tier1_summary(&mut legacy, &input.core_ledger_summary, limit);
+        legacy
+    });
+    push_tier1_summary(&mut tracker, &input.core_ledger_summary, limit);
+    push_notes(&mut tracker, legacy, &input.notes, &heads, limit);
+    push_hot_files(&mut tracker, &input.hot_files, limit);
+
+    let (text, tokens) = tracker.finish();
+    (text, tokens, pinned_overflow)
+}
+
+/// The pinned records: a fixed line each, except for messages, whose text may be shortened.
+fn collect_pins<'a>(
+    input: &'a SkeletalTowerInput,
+    messages: &'a [Message],
+    live_pins: &BTreeSet<MessageId>,
+) -> (Vec<FixedLine>, Vec<MessagePin<'a>>) {
     // Keep one projection per message ID, not per sequence or by matching text.
     // Prefer the rich projection while the structured message is still available;
     // older snapshots can still render just the durable Pin record.
@@ -40,9 +112,9 @@ pub(super) fn build_tier1(
     let by_id: HashMap<_, _> = pinned_msgs.iter().map(|m| (m.id.as_str(), *m)).collect();
     let mut seen_messages = HashSet::new();
     let live_ids: HashSet<_> = live_pins.iter().map(MessageId::as_str).collect();
-    let mut message_pins = Vec::new();
 
     let mut fixed = Vec::new();
+    let mut message_pins = Vec::new();
     let mut sorted_pins: Vec<_> = input.pinned_items.iter().collect();
     sorted_pins.sort_by(|a, b| {
         a.source_seq
@@ -59,7 +131,11 @@ pub(super) fn build_tier1(
         let prefix =
             format!("- 📌 [PIN:{}{}] {}: ", normalize_newlines(&pin.kind), seq_hint, normalize_newlines(&pin.title),);
         if pin.kind != "message" {
-            fixed.push((source_seq.unwrap_or_default(), format!("{prefix}{}", normalize_newlines(&pin.content)), None));
+            fixed.push(FixedLine {
+                seq: source_seq.unwrap_or_default(),
+                text: format!("{prefix}{}", normalize_newlines(&pin.content)),
+                original: None,
+            });
         } else if seen_messages.insert(pin.id.as_str()) && !live_ids.contains(pin.id.as_str()) {
             let body = source.and_then(render_pinned_message).unwrap_or_else(|| normalize_newlines(&pin.content));
             message_pins.push(MessagePin { id: &pin.id, prefix, body, source_seq });
@@ -75,113 +151,90 @@ pub(super) fn build_tier1(
             });
         }
     }
+    (fixed, message_pins)
+}
 
-    // Bridge appends have distinct IDs, and notes retain append order across checkpoints and replay.
-    // Choose the head before filtering pins or revoked entries (a tombstone still closes its task).
-    fn bridge_task(n: &LedgerNoteEntry) -> Option<&str> {
-        n.task_key.as_deref().filter(|_| n.id.starts_with("bridge-ledger-"))
-    }
-    let mut heads = HashMap::new();
-    for n in &input.notes {
-        if let Some(task) = bridge_task(n) {
-            heads.insert(task, n.id.as_str());
-        }
-    }
-    let historical =
-        |n: &LedgerNoteEntry| bridge_task(n).and_then(|task| heads.get(task)).is_some_and(|&id| id != n.id);
-
-    let reserve_bridge_notes = input.notes.iter().any(historical)
-        && input.notes.iter().any(|n| {
-            bridge_task(n).is_some() && !n.is_pinned && n.kind != "progress" && n.status.as_deref() != Some("revoked")
-        });
-    let mut original_pins = Vec::new();
-    let mut pinned_notes: Vec<&LedgerNoteEntry> = input.notes.iter().filter(|n| n.is_pinned).collect();
-    pinned_notes.sort_by(|a, b| {
+fn pinned_note_lines(notes: &[LedgerNoteEntry], heads: &BridgeTaskHeads<'_>, keep_originals: bool) -> Vec<FixedLine> {
+    let mut pinned: Vec<_> = notes.iter().filter(|note| note.is_pinned).collect();
+    pinned.sort_by(|a, b| {
         b.evidence_seq.cmp(&a.evidence_seq).then_with(|| a.id.cmp(&b.id)).then_with(|| a.content.cmp(&b.content))
     });
-    for n in pinned_notes {
-        let old = historical(n);
-        let original = (old && reserve_bridge_notes).then(|| format_note_line(n, false));
-        fixed.push((n.evidence_seq.unwrap_or_default(), format_note_line(n, old), original));
-    }
+    let line = |note: &LedgerNoteEntry| {
+        let old = heads.is_historical(note);
+        FixedLine {
+            seq: note.evidence_seq.unwrap_or_default(),
+            text: format_note_line(note, old),
+            original: (old && keep_originals).then(|| format_note_line(note, false)),
+        }
+    };
+    pinned.into_iter().map(line).collect()
+}
 
-    let mut pinned_files: Vec<&HotFileEntry> = input.hot_files.iter().filter(|f| f.is_pinned).collect();
-    pinned_files.sort_by(|a, b| {
+fn pinned_file_lines(files: &[HotFileEntry]) -> Vec<FixedLine> {
+    let mut pinned: Vec<_> = files.iter().filter(|file| file.is_pinned).collect();
+    pinned.sort_by(|a, b| {
         a.path_display
             .cmp(&b.path_display)
             .then_with(|| a.rev_short.cmp(&b.rev_short))
             .then_with(|| a.last_touched_seq.cmp(&b.last_touched_seq))
     });
-    for f in pinned_files {
-        fixed.push((
-            f.last_touched_seq,
-            format!(
-                "- 📌 [FILE] {} (rev: {}, seq: #{})",
-                normalize_newlines(&f.path_display),
-                f.rev_short,
-                f.last_touched_seq
-            ),
-            None,
-        ));
-    }
+    let line = |file: &HotFileEntry| FixedLine {
+        seq: file.last_touched_seq,
+        text: format_file_line("📌 [FILE]", file),
+        original: None,
+    };
+    pinned.into_iter().map(line).collect()
+}
 
-    // Only the rendered projection is evicted. Retain the durable records for
-    // history/replay, and keep the old rendering order when everything fits.
-    let mut room = (hard_limit.saturating_sub(tracker.current_tokens()) * 4).min(32 * 1024);
-    let mut token_room = hard_limit.saturating_sub(tracker.current_tokens());
-    let mut order = (0..fixed.len()).collect::<Vec<_>>();
-    order.sort_by_key(|&i| (fixed[i].0, i));
-    let mut evicted = false;
+/// Drops the oldest lines that do not fit and says whether there were any. Only the rendered line goes: the record
+/// stays in the history, and the remaining lines keep their order.
+fn evict_to_room(lines: &mut Vec<FixedLine>, limit: u64) -> bool {
+    let mut token_room = limit;
+    let mut room = (limit * 4).min(32 * 1024);
+    let mut order = (0..lines.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&i| (lines[i].seq, i));
+    let mut keep = vec![false; lines.len()];
     for i in order.into_iter().rev() {
-        let line = &mut fixed[i].1;
-        let bytes = line.len() as u64 + 1;
-        let tokens = estimate_tokens(line) + 1;
-        if bytes > room || tokens > token_room {
-            evicted = true;
-            line.clear();
-        } else {
+        let bytes = lines[i].text.len() as u64 + 1;
+        let tokens = estimate_tokens(&lines[i].text) + 1;
+        if bytes <= room && tokens <= token_room {
             room -= bytes;
             token_room -= tokens;
+            keep[i] = true;
         }
     }
-    for (_, line, original) in fixed {
-        if line.is_empty() {
-            continue;
+    let mut kept = keep.iter();
+    lines.retain(|_| *kept.next().expect("one flag per line"));
+    keep.contains(&false)
+}
+
+/// The lines so far as the previous renderer wrote them. `originals` are the lines that got shorter since, with their
+/// index.
+fn legacy_lines(tracker: &LineTokenTracker, originals: Vec<(usize, String)>) -> LineTokenTracker {
+    let mut legacy = LineTokenTracker::default();
+    let mut originals = originals.into_iter().peekable();
+    for (i, line) in tracker.lines.iter().enumerate() {
+        match originals.next_if(|(index, _)| *index == i) {
+            Some((_, original)) => legacy.push(original),
+            None => legacy.push(line.clone()),
         }
-        if let Some(old) = original {
-            original_pins.push((tracker.lines.len(), old));
-        }
-        tracker.push(line);
     }
+    legacy
+}
 
-    // Reserve all pin index lines before spending the remaining room on bodies.
-    // A pinned latest input gets first claim; always leave a durable #seq for a shortened pin.
-    message_pins.sort_by_key(|pin| latest_user.is_none_or(|id| id.as_str() != pin.id));
-    let shortened_pins = push_message_pins(&mut tracker, message_pins, hard_limit);
-    let pinned_overflow = evicted || shortened_pins || tracker.current_tokens() > input.budget.tier1_tokens;
-    let limit = input.budget.tier1_tokens.min(hard_limit);
-    // Reconstruct the previous renderer's exact starting budget if a historical Pin changed size.
-    let mut legacy = reserve_bridge_notes.then(|| {
-        let mut prefix = LineTokenTracker::default();
-        let mut originals = original_pins.into_iter().peekable();
-        for (i, line) in tracker.lines.iter().enumerate() {
-            if originals.peek().is_some_and(|(idx, _)| *idx == i) {
-                prefix.push(originals.next().expect("matched pinned note").1);
-            } else {
-                prefix.push(line.clone());
-            }
-        }
-        push_tier1_summary(&mut prefix, &input.core_ledger_summary, limit);
-        prefix
-    });
-    push_tier1_summary(&mut tracker, &input.core_ledger_summary, limit);
-
+/// Adds the notes that are not pinned. `legacy` is set when current bridge notes and old decisions compete for the room.
+fn push_notes(
+    tracker: &mut LineTokenTracker,
+    mut legacy: Option<LineTokenTracker>,
+    notes: &[LedgerNoteEntry],
+    heads: &BridgeTaskHeads<'_>,
+    limit: u64,
+) {
     // Preserve the old relative order; admission is decided independently under contention.
-    let mut notes: Vec<_> = input
-        .notes
+    let mut notes: Vec<_> = notes
         .iter()
         .filter(|n| !n.is_pinned && n.status.as_deref() != Some("revoked"))
-        .map(|n| (n, historical(n)))
+        .map(|n| (n, heads.is_historical(n)))
         .filter(|(n, old)| legacy.is_some() || !*old || n.kind != "progress")
         .collect();
     notes.sort_by(|(a, _), (b, _)| {
@@ -198,47 +251,46 @@ pub(super) fn build_tier1(
         );
     if labelled {
         tracker.push(STANDING_LABEL.to_owned());
-        if let Some(legacy) = legacy.as_mut() {
+        if let Some(legacy) = &mut legacy {
             legacy.push(STANDING_LABEL.to_owned());
         }
     }
-    if let Some(legacy) = legacy.as_mut() {
-        push_budgeted_bridge_notes(&mut tracker, legacy, notes, limit);
-    } else {
-        for (note, old) in notes {
-            let line = format_note_line(note, old);
-            if tracker.tokens_if_push(&line) <= limit {
-                tracker.push(line);
-            }
+    if let Some(legacy) = legacy {
+        push_budgeted_bridge_notes(tracker, legacy, notes, limit);
+        return;
+    }
+    for (note, old) in notes {
+        let line = format_note_line(note, old);
+        if tracker.tokens_if_push(&line) <= limit {
+            tracker.push(line);
         }
     }
+}
 
-    // 4. 非 Pin 热文件工作集（按最近访问 seq 降序，全序兜底）
-    let mut hot_files: Vec<&HotFileEntry> = input.hot_files.iter().filter(|f| !f.is_pinned).collect();
-    hot_files.sort_by(|a, b| {
+/// Adds the files that are not pinned, last touched first.
+fn push_hot_files(tracker: &mut LineTokenTracker, files: &[HotFileEntry], limit: u64) {
+    let mut files: Vec<_> = files.iter().filter(|file| !file.is_pinned).collect();
+    files.sort_by(|a, b| {
         b.last_touched_seq
             .cmp(&a.last_touched_seq)
             .then_with(|| a.path_display.cmp(&b.path_display))
             .then_with(|| a.rev_short.cmp(&b.rev_short))
     });
-    for f in hot_files {
-        let line = format!(
-            "- [HOT] {} (rev: {}, seq: #{})",
-            normalize_newlines(&f.path_display),
-            f.rev_short,
-            f.last_touched_seq
-        );
+    for file in files {
+        let line = format_file_line("[HOT]", file);
         if tracker.tokens_if_push(&line) <= limit {
             tracker.push(line);
         }
     }
+}
 
-    let (text, tokens) = tracker.finish();
-    (text, tokens, pinned_overflow)
+fn format_file_line(label: &str, file: &HotFileEntry) -> String {
+    let path = normalize_newlines(&file.path_display);
+    format!("- {label} {path} (rev: {}, seq: #{})", file.rev_short, file.last_touched_seq)
 }
 
 fn push_message_pins(tracker: &mut LineTokenTracker, pins: Vec<MessagePin<'_>>, limit: u64) -> bool {
-    let pins: Vec<_> = pins
+    let mut pins: Vec<_> = pins
         .into_iter()
         .map(|pin| {
             let hint = pin.source_seq.map_or_else(|| "[原文见消息记录]".to_owned(), |seq| format!("[原文见 #{seq}]"));
@@ -252,7 +304,6 @@ fn push_message_pins(tracker: &mut LineTokenTracker, pins: Vec<MessagePin<'_>>, 
             (pin, hint, full, reference, reserve)
         })
         .collect();
-    let mut pins = pins;
     let mut remaining = pins.iter().map(|(_, _, _, _, reserve)| *reserve).sum::<u64>();
     let mut shortened = false;
     if tracker.current_tokens() + remaining > limit {
@@ -316,7 +367,7 @@ fn push_tier1_summary(tracker: &mut LineTokenTracker, summary: &str, limit: u64)
 /// even that is too large, preserve old admissions before admitting additional current steps.
 fn push_budgeted_bridge_notes(
     tracker: &mut LineTokenTracker,
-    legacy: &mut LineTokenTracker,
+    mut legacy: LineTokenTracker,
     notes: Vec<(&LedgerNoteEntry, bool)>,
     limit: u64,
 ) {
