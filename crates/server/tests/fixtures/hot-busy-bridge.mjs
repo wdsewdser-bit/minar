@@ -27,12 +27,14 @@ async function relay(who, n) {
   console.log(`${who}${n}`);
 }
 
-// What a waiting adapter asks the keeper for. The test writes the verdict into the file.
+// What a waiting adapter asks the keeper for. The test writes the verdict into the file, which is empty for
+// a moment while that happens.
 function verdict(pipe, file) {
+  const status = () => readFileSync(file, "utf8") || "queued";
   net
     .createServer((socket) => {
       socket.on("error", () => {});
-      socket.on("data", () => socket.end(JSON.stringify({ status: { status: readFileSync(file, "utf8") } }) + "\n"));
+      socket.on("data", () => socket.end(JSON.stringify({ status: { status: status() } }) + "\n"));
     })
     .listen(pipe, () => console.log("listening"));
 }
@@ -75,9 +77,14 @@ async function* answer(prompt, options) {
   const usage = { input_tokens: 1, output_tokens: 1 };
   const message = (id, content) => ({ id, type: "message", role: "assistant", model, content, usage });
 
-  async function* batch(calls, results) {
+  async function* batch(calls, results, who) {
     const id = "msg-" + randomUUID();
     yield frame({ type: "stream_event", event: { type: "message_start", message: message(id, []) } });
+    // The model thinks for as long as the test wants it to.
+    while (existsSync(`think-${who}`)) {
+      writeFileSync(`thinking-${who}`, "");
+      await delay(20);
+    }
     const blocks = calls.map(([name, input], i) => ({ type: "tool_use", id: `${id}-${i}`, name, input }));
     for (const block of blocks) yield frame({ type: "assistant", message: message(id, [block]) });
     yield frame({ type: "stream_event", event: { type: "message_stop" } });
@@ -109,7 +116,7 @@ async function* answer(prompt, options) {
     reply = "dispatched";
   } else if (child) {
     const run = (n) => ["mcp__harness__bash", { cmd: `node "${self}" relay ${child} ${n}` }];
-    for (let n = 1; !existsSync("stop"); n += 2) yield* batch([run(n), run(n + 1)], results);
+    for (let n = 1; !existsSync("stop"); n += 2) yield* batch([run(n), run(n + 1)], results, child);
     const seen = results.map((text) => new RegExp(`${child}(\\d+)`).exec(text)?.[1] ?? `(${text})`);
     reply = `RESULTS_${child}:${seen.join(",")};`;
   }
