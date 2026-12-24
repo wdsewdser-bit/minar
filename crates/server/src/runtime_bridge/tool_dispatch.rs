@@ -5,8 +5,10 @@ use super::*;
 // Immutable origin carried by this invocation, not inferred from the run projection.
 tokio::task_local! { static SUBAGENT_ORIGIN: RunId; }
 
-fn cancelled_queued_tool(dispatcher: &Dispatcher, sid: &str, call: &CallId, name: &str) -> ToolExecResult {
-    let output = "CANCELLED: tool cancelled while waiting for the execution slot";
+const CANCELLED_IN_QUEUE: &str = "CANCELLED: tool cancelled while waiting for the execution slot";
+
+/// Closes a call that was stopped before it started.
+fn cancelled_call(dispatcher: &Dispatcher, sid: &str, call: &CallId, name: &str, output: &str) -> ToolExecResult {
     append_observed_event(
         dispatcher,
         sid,
@@ -1025,7 +1027,7 @@ impl SessionToolRunner {
                     (script, slot)
                 };
                 let guards = tokio::select! { biased;
-                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    _ = cancel.cancelled() => return cancelled_call(&dispatcher, &tool_event_session, &call_id, &name, CANCELLED_IN_QUEUE),
                     guards = tokio::time::timeout(budget, acquire) => guards.ok(),
                     _ = queue.promotion_failed.cancelled() => None,
                 };
@@ -1392,37 +1394,17 @@ impl SessionToolRunner {
                     }
                 };
                 let Ok((perm_id, rx, deadline)) = opened else {
-                    return ToolExecResult {
-                        images: Vec::new(),
-                        output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
-                        is_error: true,
-                        applied_file_changes: 0,
-                        squash_requested: false,
-                        tracked_op_succeeded: false,
-                        preflight_status: None,
-                        slump_signal: None,
-                        slump_outcomes: Vec::new(),
-                        harness_notes: Vec::new(),
-                        hot_files: Vec::new(),
-                    };
+                    let msg = "PERMISSION_DENIED: failed to open permission request".to_owned();
+                    return fail_call(&dispatcher, &tool_event_session, &call_id, &name, effect_class, msg);
                 };
 
                 let decision = match permissions.await_decision(&perm_id, rx, deadline, &cancel, None).await {
                     Ok(decision) => decision,
+                    // The turn was stopped. A hot switch drops this future instead, so the card of a call that moves
+                    // to the next process stays open.
                     Err(_) => {
-                        return ToolExecResult {
-                            images: Vec::new(),
-                            output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
-                            is_error: true,
-                            applied_file_changes: 0,
-                            squash_requested: false,
-                            tracked_op_succeeded: false,
-                            preflight_status: None,
-                            slump_signal: None,
-                            slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(),
-                            hot_files: Vec::new(),
-                        };
+                        let msg = "CANCELLED: tool call cancelled while awaiting permission";
+                        return cancelled_call(&dispatcher, &tool_event_session, &call_id, &name, msg);
                     }
                 };
 
@@ -1500,7 +1482,7 @@ impl SessionToolRunner {
             let detached = running_job.as_ref().is_some_and(|job| self_subagent.jobs.is_bridge_background(&job.id));
             let _shell = if detached {
                 Some(tokio::select! { biased;
-                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    _ = cancel.cancelled() => return cancelled_call(&dispatcher, &tool_event_session, &call_id, &name, CANCELLED_IN_QUEUE),
                     guard = self_subagent.background_shell.clone().lock_owned() => guard,
                 })
             } else {
@@ -1511,7 +1493,7 @@ impl SessionToolRunner {
             } else if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
                 let owner = lane_owner(running_job.as_ref(), &call_id);
                 tokio::select! { biased;
-                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    _ = cancel.cancelled() => return cancelled_call(&dispatcher, &tool_event_session, &call_id, &name, CANCELLED_IN_QUEUE),
                     slot = self_subagent.execution_slot.lock(&owner, None) => Some(slot),
                 }
             } else {
@@ -3026,6 +3008,9 @@ fn run_code_micro_hint_spec(summary: &run_code_host::HSummary) -> Option<(&'stat
     }
     None
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod readonly_intent_tests {
