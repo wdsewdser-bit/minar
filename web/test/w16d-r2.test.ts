@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AuthGeneration, requireCookie } from "../src/interactionCore.ts";
+import { AuthGeneration, requireCookie } from "../src/features/auth/authGeneration.ts";
 import { explainError } from "../src/lib/errors.ts";
-import { pairConsume } from "../src/rpcCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
+import { pairConsume } from "../src/rpc/client.ts";
+import { createInitialState, reduceState } from "../src/state/reducer.ts";
 
 const event = (n: number, type: string, data: Record<string, unknown>) => ({
   event_id: "r2-e" + n,

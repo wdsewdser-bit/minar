@@ -15,8 +15,9 @@ use harness_runtime::{
     TurnRequest,
 };
 use harness_types::{
-    features::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, PreparedRequest,
-    ProviderError, ProviderId, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
+    tool_schema::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
+    PreparedRequest, ProviderError, ProviderId, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
+    TierBindingTarget,
 };
 use serde_json::Value;
 use std::sync::Mutex;
@@ -79,7 +80,9 @@ fn matrix_01_first_hit_warns_second_hit_soft_rejects_no_side_effect() {
         PreExecDecision::BehaviorSoftReject(rej) => {
             assert_eq!(rej.code, BEHAVIOR_SOFT_REJECT_CODE);
             assert_eq!(rej.rule_id, RuleId::NoStateChangeRepeat);
-            // 软拒绝前工具未执行，副作用计数不变
+            // The model reads this text: it has to say that the same call works now, and for how long.
+            assert!(rej.retry_hint.contains("send it again"), "{}", rej.retry_hint);
+            assert!(rej.retry_hint.contains(" 30 minutes"), "{}", rej.retry_hint);
         }
         other => panic!("expected BehaviorSoftReject, got {other:?}"),
     }

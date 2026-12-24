@@ -1,7 +1,7 @@
 import { render } from "solid-js/web";
 import { ReplayTimeline } from "./ReplayTimeline.tsx";
 import { type ReplayFixture, replaySession } from "./replay.ts";
-import "../../src/styles.css";
+import "../../src/styles/base.css";
 
 const name = new URLSearchParams(location.search).get("fixture") ?? "";
 const root = document.getElementById("root")!;

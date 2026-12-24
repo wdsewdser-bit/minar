@@ -1,4 +1,4 @@
-//! Content-addressed BlobRef, message/block model, persistent events, and ephemeral notifications.
+//! The events stored in the log of a session.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,178 +10,14 @@ use crate::ids::{
 };
 use crate::tiers::{OverrideDuration, ThinkingLevel, Tier};
 
-/// Unified BLAKE3 content-addressed blob reference.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BlobRef {
-    /// 64-char hex BLAKE3 digest.
-    pub blake3: String,
-    /// Strictly blake3[0..8].
-    pub rev_short: String,
-    /// Original byte length.
-    pub bytes: u64,
-    /// MIME media type.
-    pub media_type: String,
-}
+// Messages and live blocks used to be defined here; other crates still take them from this path.
+pub use crate::live::{EphemeralNotification, LiveBlock, LiveBlockDelta, LiveFieldChange, LIVE_BLOCK_DELTA_V1};
+pub use crate::message::{
+    format_harness_note, BlobRef, Block, Message, NativeItem, NoteTag, PrefetchedSlice, Provenance, Role,
+};
 
-impl BlobRef {
-    /// Compute a BLAKE3 BlobRef from raw bytes.
-    pub fn from_bytes(bytes: &[u8], media_type: impl Into<String>) -> Self {
-        Self::from_hash(blake3::hash(bytes), bytes.len() as u64, media_type)
-    }
-
-    /// The reference for content that was hashed while it was written, without a copy of it in memory.
-    pub fn from_hash(hash: blake3::Hash, bytes: u64, media_type: impl Into<String>) -> Self {
-        let blake3 = hash.to_hex().to_string();
-        let rev_short = blake3[..8].to_owned();
-        Self { blake3, rev_short, bytes, media_type: media_type.into() }
-    }
-}
-
-/// Extracted inline <note> record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoteTag {
-    /// "decision" | "progress" | "constraint" | "reasoning"
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_key: Option<String>,
-    /// "todo" | "active" | "done" | "blocked" | "revoked"
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_seq: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_status: Option<String>,
-    pub content: String,
-}
-
-/// Verbatim source slice prefetched before turn.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrefetchedSlice {
-    pub path: String,
-    pub start_line: u32,
-    pub end_line: u32,
-    pub rev_short: String,
-    pub verbatim_lines: String,
-    pub reason: String,
-}
-
-/// Conversation message role.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    Tool,
-}
-
-/// Structured message content block.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Block {
-    Text {
-        text: String,
-    },
-    Reasoning {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
-    },
-    ToolUse {
-        call_id: CallId,
-        name: String,
-        input: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rationale: Option<String>,
-    },
-    ToolResult {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        images: Vec<crate::ToolImage>,
-        call_id: CallId,
-        content: String,
-        is_error: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        artifact_ref: Option<BlobRef>,
-    },
-    Image {
-        blob: BlobRef,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        alt_text: Option<String>,
-    },
-    PrefetchedContext {
-        slices: Vec<PrefetchedSlice>,
-    },
-    SystemSquash {
-        summary: String,
-        squashed_through_seq: u64,
-    },
-    HarnessNote {
-        source: String,
-        text: String,
-    },
-}
-
-/// Format a Harness runtime note block for model consumption without mixing into tool outputs.
-pub fn format_harness_note(source: &str, text: &str) -> String {
-    format!("<harness_note source=\"{source}\">\n{text}\n</harness_note>")
-}
-
-/// Message provenance metadata.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Provenance {
-    User { device_id: DeviceId },
-    Model { provider_id: ProviderId, model_id: String, tier: Tier },
-    CoreSynthetic,
-    Subagent { job_id: JobId },
-}
-
-/// Opaque backend-native item.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NativeItem {
-    pub backend: String,
-    pub kind: String,
-    pub payload: Value,
-}
-
-/// Full persistent message record (SPEC 3.1).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Message {
-    pub id: MessageId,
-    pub seq: u64,
-    pub role: Role,
-    pub blocks: Vec<Block>,
-    pub extracted_notes: Vec<NoteTag>,
-    pub skeletal_summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canonical_bytes_ref: Option<BlobRef>,
-    pub source: Provenance,
-    pub is_pinned: bool,
-    pub complete: bool,
-    pub native_items: Vec<NativeItem>,
-}
-
-impl Message {
-    /// Tool results and synthetic additions to a request do not start a user turn.
-    pub fn is_real_user_input(&self) -> bool {
-        self.role == Role::User
-            && matches!(self.source, Provenance::User { .. })
-            && self.blocks.iter().any(|block| !matches!(block, Block::ToolResult { .. } | Block::HarnessNote { .. }))
-    }
-
-    /// A step injection is a real user message, but not a new cache/turn anchor.
-    pub fn starts_user_turn(&self) -> bool {
-        self.is_real_user_input()
-            && !self.native_items.iter().any(|item| item.backend == "harness" && item.kind == "step_input")
-    }
-
-    /// Start of the active user turn; preserve all thinking if no user input is visible.
-    pub fn active_user_turn_start(messages: &[Self]) -> usize {
-        messages.iter().rposition(Self::starts_user_turn).unwrap_or(0)
-    }
-}
-
-/// All 36 persistent event type names from SPEC 1.4.
+/// The names of all `PersistentEvent` variants, in their order. Kinds that only the server or the store writes as plain
+/// JSON (`message.part`, `session.listed`, `subagent.*`, ...) are not among them.
 pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
     "provider.warning",
     "session.created",
@@ -226,6 +62,13 @@ pub enum ContextActivationReason {
     Revert,
     ProviderSwitch,
     FeatureChange,
+}
+
+impl ContextActivationReason {
+    /// The window was replaced: messages, usage and an open transaction from before it are not valid any more.
+    pub fn resets_window(self) -> bool {
+        matches!(self, Self::SkeletalHandoff | Self::Revert | Self::RewindSquash)
+    }
 }
 
 /// Prefetch completion action.
@@ -727,98 +570,6 @@ pub enum PersistentEvent {
         call_id: Option<String>,
         reason: String,
     },
-}
-
-/// RPC initialize feature for revision-based live block updates.
-pub const LIVE_BLOCK_DELTA_V1: &str = "live_block_delta_v1";
-
-/// Live projection carried by RPC stream.snapshot and subscription.snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveBlock {
-    pub session_id: String,
-    pub message_id: String,
-    pub rev: String,
-    pub text: String,
-    #[serde(default)]
-    pub reasoning: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at_ms: Option<i64>,
-}
-
-/// RPC stream.delta params for live_block_delta_v1, distinct from the
-/// original channel-based EphemeralNotification::StreamDelta envelope.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveBlockDelta {
-    pub session_id: String,
-    pub message_id: String,
-    pub base_rev: String,
-    pub rev: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<LiveFieldChange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<LiveFieldChange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at_ms: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LiveFieldChange {
-    Append(String),
-    Replace(String),
-}
-
-impl LiveFieldChange {
-    fn apply(self, field: &mut String) {
-        match self {
-            Self::Append(suffix) => field.push_str(&suffix),
-            Self::Replace(value) => *field = value,
-        }
-    }
-}
-
-fn advances_rev(base: &str, next: &str) -> bool {
-    matches!((base.parse::<u64>(), next.parse::<u64>()), (Ok(a), Ok(b)) if a < b)
-}
-
-impl LiveBlock {
-    /// Do not guess when the baseline is missing or a delta is duplicated.
-    pub fn apply_delta(&mut self, delta: LiveBlockDelta) -> bool {
-        if self.session_id != delta.session_id
-            || self.message_id != delta.message_id
-            || self.rev != delta.base_rev
-            || !advances_rev(&self.rev, &delta.rev)
-        {
-            return false;
-        }
-        if let Some(change) = delta.text {
-            change.apply(&mut self.text);
-        }
-        if let Some(change) = delta.reasoning {
-            change.apply(&mut self.reasoning);
-        }
-        if let Some(tokens) = delta.thinking_tokens {
-            self.thinking_tokens = (tokens > 0).then_some(tokens);
-        }
-        if let Some(at) = delta.updated_at_ms {
-            self.updated_at_ms = (at > 0).then_some(at);
-        }
-        self.rev = delta.rev;
-        true
-    }
-}
-
-/// Non-persistent ephemeral notifications (SPEC 1.5).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data")]
-#[non_exhaustive]
-pub enum EphemeralNotification {
-    #[serde(rename = "server.warning")]
-    ServerWarning { code: String, message: String },
 }
 
 /// Background job completion notification payload (tolerant of legacy missing fields).

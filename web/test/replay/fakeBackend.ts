@@ -1,25 +1,36 @@
-import type { DurableEvent, SessionDirectoryItem } from "../../src/types.ts";
+import type { DurableEvent, ProviderStatus, SessionDirectoryItem } from "../../src/types.ts";
 
 /** Every method has its own parameters. */
 type Params = Record<string, any>;
 
-const DEVICE = { id: "device", scopes: ["read", "send", "write", "approve", "manage"] };
+const DEVICE = { id: "device", scopes: ["read", "send", "approve", "manage", "exec"] };
 
 /** A server inside the page. It answers the login requests and the RPC socket, so a test can run the real App. */
 export class FakeBackend {
   online = true;
   readonly calls: { method: string; params: Params }[] = [];
   readonly sessions: SessionDirectoryItem[] = [];
+  /** What the provider offers. The first model is the one of every tier. */
+  models = ["demo-1"];
   /** Answers by method. A promise keeps the page waiting, and an error becomes an RPC error. */
   readonly replies: Record<string, (params: Params) => unknown> = {
     "features.get": () => ({ features: {} }),
-    "provider.list": () => ({ items: [{ provider_id: "demo", available: true, checked_at_ms: 1 }] }),
+    "provider.list": () => ({ items: [this.provider()] }),
     "tier.list": () => ({
       tiers: ["low", "med", "high", "xhigh"].map((tier) => ({
         tier,
-        primary: { provider_id: "demo", model_id: "demo-1", default_thinking: "medium" },
+        primary: { provider_id: "demo", model_id: this.models[0], default_thinking: "medium" },
       })),
-      available_models: [],
+      available_models: this.models.map((model_id) => ({
+        provider_id: "demo",
+        model_id,
+        alias: model_id,
+        enabled: true,
+        default_thinking: "medium",
+        supports_vision: false,
+        context_window: 200_000,
+        max_output_tokens: 8_000,
+      })),
     }),
     "session.list": () => ({ items: this.sessions, directory_gseq: String(this.gseq) }),
     "session.events": ({ session_id, after_seq = "0", before_seq, limit = 500 }) => {
@@ -33,6 +44,21 @@ export class FakeBackend {
   private readonly timelines = new Map<string, DurableEvent[]>();
   private readonly sockets = new Set<BackendSocket>();
   private gseq = 0;
+
+  /** A provider as the server describes it. */
+  provider(fields: Partial<ProviderStatus> = {}): ProviderStatus {
+    return {
+      provider_id: "demo",
+      kind: "openai",
+      base_url: "http://localhost",
+      api_key_env: "",
+      available: true,
+      reason: "",
+      checked_at_ms: 1,
+      models: this.models,
+      ...fields,
+    };
+  }
 
   addSession(session_id: string, title: string, fields: Partial<SessionDirectoryItem> = {}) {
     this.sessions.unshift({ session_id, title, seq: "0", ...fields });
@@ -61,6 +87,11 @@ export class FakeBackend {
     if (row) Object.assign(row, { seq, last_event_gseq: gseq });
     for (const socket of this.sockets) socket.notify("event", event);
     return event;
+  }
+
+  /** Tells every page how far the server is, as it does after events that a page does not get. */
+  watermark() {
+    for (const socket of this.sockets) socket.notify("subscription.watermark", { gseq: String(this.gseq) });
   }
 
   /** Closes every connection the way a lost network does. */

@@ -63,14 +63,18 @@ Install the packages once with `npm ci` in `web`. These commands run in the same
 | `npm run typecheck` | Checks the types |
 | `npm run build` | Builds the page into `web/dist` |
 | `npm test` | Runs all tests |
+| `npm run test:offline` | Runs the tests that need neither a browser nor a server |
+| `npm run test:browser` | Runs the tests in a real browser |
+| `npm run test:server` | Runs the tests against a real server |
 
 Two groups of tests need more than Node.js:
 
-- `*.browser.test.ts` open Chrome, Edge or Chromium. They are skipped if none is installed. `HARNESS_REPLAY_BROWSER` names the program to use.
-- `e2e.serve.test.ts` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server
+- `test:browser` opens Chrome, Edge or Chromium and runs the modules in `test/browser` there. It is skipped if no browser is installed.
+  `HARNESS_REPLAY_BROWSER` names the program to use. One module alone: `node --test test/browser/name.ts`.
+- `test:server` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server
   program these tests fail.
 
-To run a single file: `node --test test/name.test.ts`.
+The other folders of `test` have the names of the folders in `src`. To run a single file: `node --test test/state/recovery.test.ts`.
 
 ## Node.js programs and scripts
 

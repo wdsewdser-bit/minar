@@ -11,7 +11,10 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "node --test --test-timeout=120000 --import ./test/watchdog.ts test/*.test.ts"
+    "test": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts \"test/**/*.test.ts\"",
+    "test:offline": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts \"test/*.test.ts\" \"test/!(browser|e2e)/**/*.test.ts\"",
+    "test:browser": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts test/browser/index.test.ts",
+    "test:server": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts test/e2e/serve.test.ts"
   },
   "dependencies": {
     "solid-js": "^1.9.5"

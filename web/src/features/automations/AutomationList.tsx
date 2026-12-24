@@ -3,11 +3,11 @@ import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
 import { SettingsCard } from "../../components/SettingsCard.tsx";
+import { Icon, Toggle } from "../../components/ui.tsx";
 import { formatTime } from "../../lib/format/time.ts";
-import { Icon, Toggle } from "../../ui.tsx";
-import { displayAutomationName } from "../../workbenchRpc.ts";
-import type { AutomationRecord } from "../../workbenchTypes.ts";
+import type { AutomationRecord } from "../../rpc/wire.ts";
 import { AutomationEditor, type ModelSource } from "./AutomationEditor.tsx";
+import { displayAutomationName } from "./automationName.ts";
 import type { Automations } from "./createAutomations.ts";
 import "./automations.css";
 
@@ -82,7 +82,7 @@ function AutomationList(
 ) {
   createEffect(
     on(props.tasks.available, (available) => {
-      if (available) void props.tasks.refresh();
+      if (available) props.tasks.load();
     }),
   );
   // A form that was saved must not close the one that was opened meanwhile.

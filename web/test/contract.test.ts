@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { undoableRevert } from "../src/interactionCore.ts";
+import { undoableRevert } from "../src/features/revert/revertFlow.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { turnFlow } from "../src/features/timeline/turnFlow.ts";
+import { randomUuid } from "../src/lib/uuid.ts";
 import {
   BaselineAssembler,
   HarnessRpcClient,
@@ -8,12 +11,10 @@ import {
   probeAuthSession,
   RPC_SUBPROTOCOL,
   RpcError,
-} from "../src/rpcCore.ts";
-import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/settingsCore.ts";
-import { backendNotices, backgroundJobsFromEvents, createInitialState, reduceState } from "../src/stateCore.ts";
-import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
+} from "../src/rpc/client.ts";
+import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/state/features.ts";
+import { backendNotices, backgroundJobsFromEvents, createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
-import { randomUuid } from "../src/uuid.ts";
 
 test("stop retries a lost HTTP reply with the same run-bound command, without a socket", async () => {
   const attempts: RequestInit[] = [];
@@ -547,8 +548,8 @@ import {
   readToolContent,
   refreshProviderCatalog,
   sendComposerDraft,
-} from "../src/rpcCore.ts";
-import { isMethodUnsupported } from "../src/stateCore.ts";
+} from "../src/rpc/client.ts";
+import { isMethodUnsupported } from "../src/state/reducer.ts";
 
 async function connectMockClient(
   initOverrides: Partial<InitializeResult> = {},
@@ -2058,7 +2059,7 @@ test("23. handshake failure probes /auth/session and stops after 401 but retries
 });
 
 test("W16d expired pair/local hashchange keeps exactly one initialized socket", async () => {
-  const { watchLoginFragments } = await import("../src/pairingCore.ts");
+  const { watchLoginFragments } = await import("../src/features/auth/pairing.ts");
   for (const hash of ["#p=01234567", "#local=" + "a".repeat(64)]) {
     const { client, ws } = await connectedClient();
     const before = MockWebSocket.instances.length;

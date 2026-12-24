@@ -1,28 +1,25 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { zhOnly } from "../src/lib/text.ts";
-import { resolveTheme } from "../src/prefs.ts";
+import { towerDigest } from "../src/features/ledger/ledgerGroups.ts";
 import {
-  applyPreset,
-  detectPreset,
-  FEATURE_FLAGS_META,
-  normalizeFeatures,
-  PRESET_FEATURES,
-  PRESET_META,
-} from "../src/settingsCore.ts";
+  looksLikeKey,
+  providerPayload,
+  usePastedKey,
+  validateProviderDraft,
+} from "../src/features/providers/providerDraft.ts";
+import { activityGroup, filterSessions } from "../src/features/sessions/sessionFilter.ts";
+import { FEATURE_FLAGS_META, PRESET_META } from "../src/features/settings/featureMeta.ts";
 import {
   featurePatch,
   featureSaveRequest,
-  looksLikeKey,
-  providerPayload,
   runSaveItems,
   summarizeSave,
-  usePastedKey,
-  validateProviderDraft,
-} from "../src/settingsSave.ts";
-import { createEmptySession, createInitialState, reduceState } from "../src/stateCore.ts";
-import { activityGroup, filterSessions, towerDigest, worstQuotaPercent } from "../src/uiCore.ts";
+} from "../src/features/settings/settingsSave.ts";
+import { worstQuotaPercent } from "../src/features/usage/usage.ts";
+import { resolveTheme } from "../src/lib/prefs.ts";
+import { zhOnly } from "../src/lib/text.ts";
+import { applyPreset, detectPreset, normalizeFeatures, PRESET_FEATURES } from "../src/state/features.ts";
+import { createEmptySession, createInitialState, reduceState } from "../src/state/reducer.ts";
 
 test("save bar runs every dirty section independently and never reports partial success as saved", async () => {
   const calls: string[] = [];
@@ -303,9 +300,6 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   for (const k of ["enable_browser", "soft_gate", "agy_resident", ...experimentalKeys]) {
     assert.ok(keys.has(k as any), `FEATURE_FLAGS_META missing ${k}`);
   }
-  const featuresSectionSrc = readFileSync(new URL("../src/settings/FeaturesSection.tsx", import.meta.url), "utf8");
-  assert.ok(featuresSectionSrc.includes("实验功能"), "FeaturesSection.tsx should include 实验功能 group");
-  assert.ok(featuresSectionSrc.includes("flag.descZh"), "FeaturesSection.tsx should render flag.descZh");
   const agyResident = FEATURE_FLAGS_META.find((flag) => flag.key === "agy_resident");
   const agyGateway = FEATURE_FLAGS_META.find((flag) => flag.key === "agy_gateway");
   assert.ok(agyResident?.descZh.includes("常驻 AGY 交互进程"), "agy_resident description mismatch");

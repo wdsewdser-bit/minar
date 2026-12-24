@@ -32,10 +32,18 @@ thread_local! {
 
 /// The configuration of an actor whose session exists in a store of its own.
 pub fn stored_config(session: SessionId, features: HarnessFeatures, router: TierRouterConfig) -> SessionActorConfig {
-    let dir = TempDir::new().expect("temporary store directory");
-    let store = open_store_with_session(dir.path(), dir.path(), &session, &WorkspaceId::new("workspace"));
-    STORES.with_borrow_mut(|stores| stores.push(TempStore { store: Arc::clone(&store), _dir: dir }));
+    let workspace = WorkspaceId::new("workspace");
+    let store = temp_store(&workspace);
+    add_session(&store, &session, &workspace);
     SessionActorConfig::new(session, features, router).with_store(store)
+}
+
+/// A store with one workspace and no session. It closes when the test ends.
+pub fn temp_store(workspace_id: &WorkspaceId) -> Arc<Store> {
+    let dir = TempDir::new().expect("temporary store directory");
+    let store = open_store(dir.path(), dir.path(), workspace_id);
+    STORES.with_borrow_mut(|stores| stores.push(TempStore { store: Arc::clone(&store), _dir: dir }));
+    store
 }
 
 /// Opens a store below `root` that holds one session of the workspace at `workspace_path`.
@@ -45,6 +53,12 @@ pub fn open_store_with_session(
     session_id: &SessionId,
     workspace_id: &WorkspaceId,
 ) -> Arc<Store> {
+    let store = open_store(root, workspace_path, workspace_id);
+    add_session(&store, session_id, workspace_id);
+    store
+}
+
+fn open_store(root: &Path, workspace_path: &Path, workspace_id: &WorkspaceId) -> Arc<Store> {
     let store = Arc::new(Store::open(StoreConfig::new(root.join("store"))).expect("open store"));
     let ws_id = workspace_id.clone();
     let ws_canon = workspace_path.to_string_lossy().to_string();
@@ -59,6 +73,11 @@ pub fn open_store_with_session(
         })
         .expect("insert workspace");
     store
+}
+
+/// Adds a session to a workspace of the store.
+pub fn add_session(store: &Store, session_id: &SessionId, workspace_id: &WorkspaceId) {
+    store
         .create_session(CreateSessionRequest {
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -70,9 +89,8 @@ pub fn open_store_with_session(
             policy_json: json!({}),
             settings_json: json!({}),
             created_at_ms: 1_700_000_000_100,
-            event_id: EventId("ev-session-created".to_string()),
+            event_id: EventId(format!("ev-created-{}", session_id.as_str())),
             command: None,
         })
         .expect("create session");
-    store
 }

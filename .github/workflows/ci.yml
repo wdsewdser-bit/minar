@@ -24,23 +24,18 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - name: All offline web tests (the serve suite needs a built harness)
+      - name: All web tests that need no server (test:server needs a built harness)
+        run: npm run test:offline
+      - name: Tests in a real browser
         shell: bash
         run: |
-          shopt -s nullglob
-          tests=()
-          for file in test/*.test.ts; do
-            [[ "$file" == test/e2e.serve.test.ts || "$file" == *.browser.test.ts ]] || tests+=("$file")
-          done
-          (( ${#tests[@]} > 0 ))
-          node --test "${tests[@]}"
-          # Keep the real browser away from concurrent Vite cache rebuilds.
+          # On their own, so that the pages get the whole machine.
           # The runner also ships Edge. Use Chrome explicitly rather than
           # whichever browser the developer-workstation discovery finds first.
           export HARNESS_REPLAY_BROWSER="$(command -v google-chrome)"
           test -x "$HARNESS_REPLAY_BROWSER"
           "$HARNESS_REPLAY_BROWSER" --version
-          node --test --test-concurrency=1 test/*.browser.test.ts
+          npm run test:browser
 
   rust:
     runs-on: windows-latest

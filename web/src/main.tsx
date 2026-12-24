@@ -1,7 +1,7 @@
 import { ErrorBoundary } from "solid-js";
 import { render } from "solid-js/web";
-import { App } from "./App.tsx";
-import "./styles.css";
+import { App } from "./app/App.tsx";
+import "./styles/base.css";
 import "./styles/studio-v2.css";
 import "./styles/settings-v2.css";
 

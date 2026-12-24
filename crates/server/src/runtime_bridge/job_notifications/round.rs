@@ -42,6 +42,62 @@ fn admission_skip_reason(store: &Store, sid: &str, row: &JobNotificationRecord) 
     diag().unwrap_or_else(|e| format!("unknown({e})"))
 }
 
+fn is_resume_cue(kind: &str) -> bool {
+    matches!(kind, "quota.resume" | "deploy.continue")
+}
+
+/// A finished command or daemon. All of them that wait share one notice and one turn.
+fn is_finished_command(kind: &str) -> bool {
+    kind != "job.subagent" && delivers_at_tool_boundary(kind)
+}
+
+/// The first notice of every turn this round should start, in order. The rest of a batch is read when its turn comes.
+fn leads(rows: Vec<JobNotificationRecord>) -> Vec<JobNotificationRecord> {
+    let mut leads: Vec<JobNotificationRecord> = Vec::new();
+    let mut command = None;
+    for row in rows {
+        match row.kind.as_str() {
+            // Child results also share one turn, at the position of the first one.
+            "job.subagent" if leads.iter().any(|lead| lead.kind == row.kind) => {}
+            kind if is_finished_command(kind) => command = command.or(Some(row)),
+            kind if is_resume_cue(kind) => leads.insert(0, row),
+            _ => leads.push(row),
+        }
+    }
+    leads.extend(command);
+    leads
+}
+
+/// How one turn of a round ended.
+enum Delivery {
+    /// Delivered, settled without a turn, or no longer due.
+    Done,
+    /// A resume cue whose session is not ready yet.
+    Retry,
+    /// The session takes no more notices for now.
+    Stop,
+}
+
+/// What the checks under the admission gate decided.
+enum Admission {
+    Turn(Box<AdmittedTurn>),
+    NoTurn(Delivery),
+}
+
+/// A turn whose card is stored. Its notices stay in flight for as long as this lives.
+struct AdmittedTurn {
+    request: TurnRequest,
+    kind: String,
+    notices: CarriedNotices,
+    pending: turns::PendingSubmission,
+}
+
+/// Whether the quota rules let a notice start a turn now, and on which route.
+enum RouteCheck {
+    Open(Option<JobRoute>),
+    Held,
+}
+
 impl Drain {
     pub(super) fn new(
         svc: &RuntimeService,
@@ -63,9 +119,66 @@ impl Drain {
             jobs,
             features,
             inflight: Default::default(),
+            running: Default::default(),
             retry_armed: Default::default(),
             retry_attempt: AtomicU32::new(0),
         }
+    }
+
+    /// Run database work off the async workers: a busy writer can hold it for seconds.
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let drain = Arc::clone(self);
+        let running = Arc::clone(&self.running).read_owned().await;
+        crate::blocking(move || {
+            let result = work(&drain);
+            drop(drain);
+            drop(running);
+            result
+        })
+        .await
+    }
+
+    pub(super) async fn round(self: &Arc<Self>, scope: Scope) -> Result<()> {
+        let Some(mut rows) = self.blocking(move |drain| drain.due(scope)).await? else { return Ok(()) };
+        // Coalesce bursts and give an active wait first use of its child report.
+        if rows.iter().any(|row| row.kind == "job.bridge" || (scope == Scope::Running && row.kind == "job.subagent")) {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            rows = self.blocking(move |drain| drain.pending(scope)).await?;
+        }
+        // A hot-deploy or quota resume cue can be woken before its actor is idle or its source terminal is durable.
+        // Nothing else is guaranteed to wake the worker again, so retry such a cue for a bounded time.
+        let mut retry = false;
+        for lead in leads(rows) {
+            match self.deliver(scope, lead).await? {
+                Delivery::Done => {}
+                Delivery::Retry => retry = true,
+                Delivery::Stop => break,
+            }
+        }
+        if retry {
+            self.arm_retry();
+        } else if scope == Scope::All {
+            // The other scopes never see a cue, so they cannot tell that none waits.
+            self.retry_attempt.store(0, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn paused(&self) -> Result<bool> {
+        let paused =
+            |conn: &rusqlite::Connection| harness_store::job_notifications::job_wakes_paused_for_quota(conn, &self.sid);
+        Ok(self.store.read_with(paused)?)
+    }
+
+    /// What a round starts with, or None while the session is paused.
+    fn due(&self, scope: Scope) -> Result<Option<Vec<JobNotificationRecord>>> {
+        if self.paused()? {
+            return Ok(None);
+        }
+        self.pending(scope).map(Some)
     }
 
     /// The undelivered notices this scope may admit, oldest first.
@@ -78,45 +191,35 @@ impl Drain {
             rows.retain(|row| row.kind != "daemon" || !waiting(&row.id));
             Ok::<_, harness_store::StoreError>(rows)
         })?;
-        // 模型已经用 job wait 或 status 读到结果、又没有文件改动要做检查点的通知：直接结清，不为它开回合。
-        // A result the model already read with job wait or status, with no file changes to checkpoint, is settled without a turn.
-        // A notice that does not state its file changes (a job lost to a restart) is still delivered.
-        let seen: Vec<String> = {
-            let inflight = self.inflight.lock().unwrap();
-            rows.iter()
-                .filter(|row| {
-                    matches!(row.kind.as_str(), "job.bridge" | "daemon")
-                        && !inflight.contains(&row.id)
-                        && serde_json::from_str::<Value>(&row.payload).is_ok_and(|payload| {
-                            payload["result_read"] == true
-                                && (row.kind == "daemon" || payload["applied_file_changes"].as_u64() == Some(0))
-                        })
-                })
-                .map(|row| row.id.clone())
-                .collect()
-        };
-        if !seen.is_empty() {
-            let (ids, now) = (seen.clone(), auth::now_ms());
-            store.write_with(move |tx, _| {
-                for id in &ids {
-                    harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?;
-                }
-                Ok(())
-            })?;
-            rows.retain(|row| !seen.contains(&row.id));
-        }
-        rows.retain(|row| match scope {
-            Scope::All => true,
-            Scope::Urgent => notification_policy(&row.kind).is_some(),
-            Scope::Running => delivers_at_tool_boundary(&row.kind),
-        });
+        let inflight = self.inflight.lock().unwrap().clone();
+        let mut read = Vec::new();
         rows.retain(|row| {
-            let payload = serde_json::from_str::<Value>(&row.payload).unwrap_or(Value::Null);
-            // A result the running turn already read does not cut that turn short.
-            !(scope == Scope::Running && payload["result_read"] == true) && payload["deferred_until_user"] != true
+            let payload: Value = serde_json::from_str(&row.payload).unwrap_or_default();
+            let result_read = payload["result_read"] == true;
+            // A result the model already read with job wait or status, with no file changes to checkpoint, is settled
+            // without a turn. A notice that does not state its file changes (a job lost to a restart) is delivered.
+            let no_changes = row.kind == "daemon" || payload["applied_file_changes"].as_u64() == Some(0);
+            if matches!(row.kind.as_str(), "job.bridge" | "daemon")
+                && result_read
+                && no_changes
+                && !inflight.contains(&row.id)
+            {
+                read.push(row.id.clone());
+                return false;
+            }
+            let in_scope = match scope {
+                Scope::All => true,
+                Scope::Urgent => notification_policy(&row.kind).is_some(),
+                // A result the running turn already read does not cut that turn short.
+                Scope::Running => delivers_at_tool_boundary(&row.kind) && !result_read,
+            };
+            in_scope && payload["deferred_until_user"] != true
         });
+        if !read.is_empty() {
+            self.settle_ids(read)?;
+        }
         // A quota-owned pause lets only quota.* cues wake (or ride along); job/daemon notices stay held.
-        if self.store.read_with(|conn| harness_store::job_notifications::job_wake_pause_quota_owned(conn, &self.sid))? {
+        if store.read_with(|conn| harness_store::job_notifications::job_wake_pause_quota_owned(conn, sid))? {
             rows.retain(|row| row.kind.starts_with("quota."));
         }
         // Last: a held notice is still delivered with the next user turn, which reads less of it.
@@ -130,248 +233,226 @@ impl Drain {
         Ok(rows)
     }
 
-    pub(super) async fn round(&self, scope: Scope) -> Result<()> {
+    /// End notices that need no turn.
+    fn settle_ids(&self, ids: Vec<String>) -> Result<()> {
+        self.store.write_with(move |tx, _| {
+            let now = auth::now_ms();
+            for id in &ids {
+                harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn log_skipped(&self, lead: &JobNotificationRecord, reason: &str) {
+        if is_resume_cue(&lead.kind) {
+            eprintln!(
+                "job wake skipped: session={} notification={} kind={} reason={reason}",
+                self.sid, lead.id, lead.kind
+            );
+        }
+    }
+
+    /// Only a resume cue is tried again, and only for a while.
+    fn not_yet(&self, lead: &JobNotificationRecord, reason: &str) -> Delivery {
+        self.log_skipped(lead, reason);
+        if is_resume_cue(&lead.kind) && auth::now_ms() - lead.created_at < RETRY_WINDOW_MS {
+            Delivery::Retry
+        } else {
+            Delivery::Done
+        }
+    }
+
+    /// Start the turn of `lead` and stay with it until its end is stored.
+    async fn deliver(self: &Arc<Self>, scope: Scope, lead: JobNotificationRecord) -> Result<Delivery> {
+        let gate = Arc::clone(&self.update_gate).lock_owned().await;
+        let hot_drain = self.hot_drain.load(Ordering::Acquire);
+        if hot_drain || self.rewinding.lock().unwrap().contains(&self.sid) {
+            self.log_skipped(&lead, if hot_drain { "hot_drain" } else { "rewinding" });
+            return Ok(Delivery::Stop);
+        }
+        if is_resume_cue(&lead.kind) && !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? {
+            return Ok(self.not_yet(&lead, "not_ready"));
+        }
+        // The gate goes along: a round that is aborted here must not store a card after the gate is free again.
+        let (gate, admission) = self.blocking(move |drain| Ok((gate, drain.admit(scope, &lead)?))).await?;
+        let turn = match admission {
+            Admission::Turn(turn) => *turn,
+            Admission::NoTurn(end) => return Ok(end),
+        };
+        let AdmittedTurn { request, kind, notices, pending } = turn;
+        let continuation = request.input_id.clone().filter(|_| kind == AUTO_WAKE_KIND);
+        match submit_notification(&self.handle, request, &kind, gate).await? {
+            SubmitOutcome::Turn(outcome) => self.finish(outcome, pending, continuation).await?,
+            SubmitOutcome::Deferred if kind == "job.subagent" => {
+                let ids = notices.ids.clone();
+                self.blocking(move |drain| {
+                    dismiss_read_subagent_notification(&drain.dispatcher, &drain.sid, &ids[0], &ids, auth::now_ms())
+                })
+                .await?;
+            }
+            SubmitOutcome::Settled | SubmitOutcome::Deferred => {}
+        }
+        drop(notices);
+        Ok(if self.blocking(|drain| drain.paused()).await? { Delivery::Stop } else { Delivery::Done })
+    }
+
+    /// The checks and the durable admission of one turn. The caller holds the admission gate.
+    fn admit(&self, scope: Scope, lead: &JobNotificationRecord) -> Result<Admission> {
         let (store, sid) = (&self.store, &self.sid);
-        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? {
-            return Ok(());
-        }
-        // Coalesce bursts and give an active wait first use of its child report.
-        let mut rows = self.pending(scope)?;
-        if rows.iter().any(|row| row.kind == "job.bridge" || (scope == Scope::Running && row.kind == "job.subagent")) {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            rows = self.pending(scope)?;
-        }
-        let mut groups = Vec::new();
-        let mut finished = Vec::new();
-        let mut saw_subagent = false;
-        for row in rows {
-            match row.kind.as_str() {
-                // 结束的命令和守护进程合成一条通知、一个回合；逐条送会让积压的每一条各开一轮。
-                // Finished commands and daemons share one notice and one turn; one turn each turns a backlog into as many turns.
-                kind if kind != "job.subagent" && delivers_at_tool_boundary(kind) => finished.push(row),
-                // Keep the position of the first subagent result, but rescan all
-                // subagent results when that batch is ready to be admitted.
-                "job.subagent" if saw_subagent => {}
-                "job.subagent" => {
-                    saw_subagent = true;
-                    groups.push(vec![row]);
-                }
-                "quota.resume" | "deploy.continue" => groups.insert(0, vec![row]),
-                _ => groups.push(vec![row]),
+        if lead.kind == "deploy.continue" {
+            let payload: Value = serde_json::from_str(&lead.payload)?;
+            if self.registry.chatgpt.current_account_key().as_deref() != payload["account"].as_str() {
+                self.settle_ids(vec![lead.id.clone()])?;
+                self.log_skipped(lead, "account_mismatch");
+                return Ok(Admission::NoTurn(Delivery::Done));
             }
         }
-        if !finished.is_empty() {
-            groups.push(finished);
+        let rows = self.batch(scope, lead)?;
+        let Some(first) = rows.first() else {
+            self.log_skipped(lead, "inflight_or_gone");
+            return Ok(Admission::NoTurn(Delivery::Done));
+        };
+        let RouteCheck::Open(route) = self.route(first)? else {
+            return Ok(Admission::NoTurn(Delivery::Done));
+        };
+        let available = store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",
+                [sid],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })?;
+        if !available {
+            return Ok(Admission::NoTurn(Delivery::Stop));
         }
-        // A hot-deploy or quota resume cue can be woken before its actor is idle or its source terminal is durable.
-        // Nothing else is guaranteed to wake the worker again, so retry such a cue for a bounded time.
-        let mut retry = false;
-        for rows in groups {
-            let cue = matches!(rows[0].kind.as_str(), "quota.resume" | "deploy.continue");
-            let resumable = cue && auth::now_ms() - rows[0].created_at < RETRY_WINDOW_MS;
-            let (cue_id, cue_kind) = (rows[0].id.clone(), rows[0].kind.clone());
-            let skipped = |reason: &str| {
-                if cue {
-                    eprintln!("job wake skipped: session={sid} notification={cue_id} kind={cue_kind} reason={reason}");
-                }
-            };
-            let gate = self.update_gate.lock().await;
-            if self.hot_drain.load(Ordering::Acquire) || self.rewinding.lock().unwrap().contains(sid) {
-                skipped(if self.hot_drain.load(Ordering::Acquire) { "hot_drain" } else { "rewinding" });
-                break;
-            }
-            let rows: Vec<_> = if rows[0].kind == "quota.resume" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? {
-                    skipped("not_ready");
-                    retry |= resumable;
-                    continue;
-                }
+        let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
+        let Some(request) = accept_notifications(store, &self.dispatcher, &rows, route)? else {
+            let reason =
+                if is_resume_cue(&lead.kind) { admission_skip_reason(store, sid, first) } else { String::new() };
+            return Ok(Admission::NoTurn(self.not_yet(lead, &reason)));
+        };
+        let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+        let notices = CarriedNotices::hold(&self.inflight, ids);
+        Ok(Admission::Turn(Box::new(AdmittedTurn { request, kind: first.kind.clone(), notices, pending })))
+    }
+
+    /// The notices that go out with `lead` now. They are read again because the turns before this one took time: one may
+    /// be delivered or read by now, which would refuse the whole batch, and new ones join.
+    fn batch(&self, scope: Scope, lead: &JobNotificationRecord) -> Result<Vec<JobNotificationRecord>> {
+        let (store, sid) = (&self.store, &self.sid);
+        // Before the read: a notice leaves this set only after it is marked as delivered.
+        let inflight = self.inflight.lock().unwrap().clone();
+        let mut rows = match lead.kind.as_str() {
+            "deploy.continue" => vec![lead.clone()],
+            "job.subagent" => store.pending_subagent_notifications(sid, auth::now_ms())?,
+            "quota.resume" => {
                 let children: BTreeSet<_> = store
                     .pending_subagent_notifications(sid, auth::now_ms())?
                     .into_iter()
                     .map(|child| child.id)
                     .collect();
-                let inflight = self.inflight.lock().unwrap().clone();
-                let pending = self.pending(Scope::All)?;
-                let Some(resume) =
-                    pending.iter().find(|row| row.id == rows[0].id && !inflight.contains(&row.id)).cloned()
-                else {
-                    skipped("inflight_or_gone");
-                    continue;
-                };
-                std::iter::once(resume)
-                    .chain(pending.into_iter().filter(|row| {
-                        !inflight.contains(&row.id)
-                            && ((row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind))
-                                || children.contains(&row.id))
-                    }))
-                    .collect()
-            } else if rows[0].kind == "deploy.continue" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? {
-                    skipped("not_ready");
-                    retry |= resumable;
-                    continue;
-                }
-                let payload: Value = serde_json::from_str(&rows[0].payload)?;
-                if self.registry.chatgpt.current_account_key().as_deref() != payload["account"].as_str() {
-                    let id = rows[0].id.clone();
-                    store.write_with(move |tx, _| {
-                        harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms()).map(|_| ())
-                    })?;
-                    skipped("account_mismatch");
-                    continue;
-                }
-                if self.inflight.lock().unwrap().contains(&rows[0].id) {
-                    skipped("inflight");
-                    continue;
+                let mut rows = self.pending(Scope::All)?;
+                rows.retain(|row| row.id == lead.id || is_finished_command(&row.kind) || children.contains(&row.id));
+                // The cue leads the batch. Without it, the others wait for their own turn.
+                match rows.iter().position(|row| row.id == lead.id) {
+                    Some(at) if !inflight.contains(&lead.id) => rows[..=at].rotate_right(1),
+                    _ => rows.clear(),
                 }
                 rows
-            } else if rows[0].kind == "job.subagent" {
-                let children = store.pending_subagent_notifications(sid, auth::now_ms())?;
-                let inflight = self.inflight.lock().unwrap();
-                children.into_iter().filter(|row| !inflight.contains(&row.id)).collect()
-            } else if delivers_at_tool_boundary(&rows[0].kind) {
-                // Take the batch now: notices that arrived while earlier groups were delivered join it.
-                let inflight = self.inflight.lock().unwrap().clone();
-                self.pending(scope)?
-                    .into_iter()
-                    .filter(|row| {
-                        row.kind != "job.subagent"
-                            && delivers_at_tool_boundary(&row.kind)
-                            && !inflight.contains(&row.id)
-                    })
-                    .collect()
-            } else {
-                let pending_ids: BTreeSet<_> =
-                    store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
-                let inflight = self.inflight.lock().unwrap();
-                rows.into_iter().filter(|row| pending_ids.contains(&row.id) && !inflight.contains(&row.id)).collect()
-            };
-            if rows.is_empty() {
-                continue;
             }
-            let route = if rows[0].kind.starts_with("quota.") {
-                let payload: Value = serde_json::from_str(&rows[0].payload)?;
-                if quota_automation::stale_chatgpt_wrap(&self.registry, &payload) {
-                    dismiss_rotated_quota_wrap(&self.dispatcher, sid, &rows[0].id, auth::now_ms())?;
-                    continue;
-                }
-                if !quota_automation::route_matches(&self.registry, &payload) {
-                    continue;
-                }
-                let text = |key: &str| payload[key].as_str().map(str::to_owned);
-                if rows[0].kind == "quota.resume" {
-                    // Keep the depleted account for trigger validation, but guard
-                    // admission on the receiving actor's own configured route.
-                    quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)| {
-                        quota_automation::current_account(&self.registry, &provider, &model)
-                            .map(|account| (account, provider, model))
-                    })
-                } else {
-                    text("quota_account").map(|account| {
-                        (account, text("provider_id").unwrap_or_default(), text("model_id").unwrap_or_default())
-                    })
-                }
-            } else {
-                let route = quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)| {
-                    quota_automation::current_account(&self.registry, &provider, &model)
-                        .map(|account| (account, provider, model))
-                });
-                if let Some((account, provider, model)) = &route {
-                    if delivers_at_tool_boundary(&rows[0].kind)
-                        && quota_automation::hold_shared_job_wake(store, sid, account, provider, model)?
-                    {
-                        continue;
-                    }
-                }
-                route
-            };
-            let available = store.read_with(|c| {
-                Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",
-                    [sid],
-                    |r| r.get::<_, bool>(0),
-                )?)
-            })?;
-            if !available {
-                break;
+            kind if is_finished_command(kind) => {
+                let mut rows = self.pending(scope)?;
+                rows.retain(|row| is_finished_command(&row.kind));
+                rows
             }
-            let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
-            let accepted = {
-                let (store, dispatcher, rows) = (store.clone(), self.dispatcher.clone(), rows.clone());
-                crate::blocking(move || accept_notifications(&store, &dispatcher, &rows, route)).await?
-            };
-            let Some(request) = accepted else {
-                if cue {
-                    skipped(&admission_skip_reason(store, sid, &rows[0]));
+            _ => store.get_job_notification(&lead.id)?.filter(|row| row.delivered_at.is_none()).into_iter().collect(),
+        };
+        rows.retain(|row| !inflight.contains(&row.id));
+        Ok(rows)
+    }
+
+    /// The account, provider and model of the session's own next turn.
+    fn session_route(&self) -> Result<Option<JobRoute>> {
+        let route = quota_automation::notification_session_route(&self.store, &self.sid)?;
+        Ok(route.and_then(|(provider, model)| {
+            quota_automation::current_account(&self.registry, &provider, &model)
+                .map(|account| (account, provider, model))
+        }))
+    }
+
+    fn route(&self, lead: &JobNotificationRecord) -> Result<RouteCheck> {
+        if !lead.kind.starts_with("quota.") {
+            let route = self.session_route()?;
+            if let Some((account, provider, model)) = &route {
+                if delivers_at_tool_boundary(&lead.kind)
+                    && quota_automation::hold_shared_job_wake(&self.store, &self.sid, account, provider, model)?
+                {
+                    return Ok(RouteCheck::Held);
                 }
-                retry |= resumable;
-                continue;
-            };
-            let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
-            self.inflight.lock().unwrap().extend(ids.iter().cloned());
-            let kind = rows[0].kind.clone();
-            let lead_id = rows[0].id.clone();
-            let continuation = request.input_id.clone().filter(|_| kind == AUTO_WAKE_KIND);
-            let submitted = submit_notification(&self.handle, request, &kind, gate).await;
-            let settled = async {
-                let mut outcome = match submitted? {
-                    SubmitOutcome::Turn(outcome) => outcome,
-                    SubmitOutcome::Settled => return Ok(()),
-                    SubmitOutcome::Deferred => {
-                        if kind == "job.subagent" {
-                            dismiss_read_subagent_notification(&self.dispatcher, sid, &lead_id, &ids, auth::now_ms())?;
-                        }
-                        return Ok(());
-                    }
-                };
-                let run_id = outcome.run_id.as_str().to_owned();
-                let features = self.features.lock().expect("features").clone();
+            }
+            return Ok(RouteCheck::Open(route));
+        }
+        let payload: Value = serde_json::from_str(&lead.payload)?;
+        if quota_automation::stale_chatgpt_wrap(&self.registry, &payload) {
+            dismiss_rotated_quota_wrap(&self.dispatcher, &self.sid, &lead.id, auth::now_ms())?;
+            return Ok(RouteCheck::Held);
+        }
+        if !quota_automation::route_matches(&self.registry, &payload) {
+            return Ok(RouteCheck::Held);
+        }
+        if lead.kind == "quota.resume" {
+            // The payload names the depleted account, for the check above. The turn runs on the session's own route.
+            return Ok(RouteCheck::Open(self.session_route()?));
+        }
+        let text = |key: &str| payload[key].as_str().map(str::to_owned);
+        Ok(RouteCheck::Open(
+            text("quota_account").map(|account| {
+                (account, text("provider_id").unwrap_or_default(), text("model_id").unwrap_or_default())
+            }),
+        ))
+    }
+
+    /// Store how the turn ended, and let a finished continuation plan the next one.
+    async fn finish(
+        self: &Arc<Self>,
+        mut outcome: harness_runtime::TurnOutcome,
+        pending: turns::PendingSubmission,
+        continuation: Option<String>,
+    ) -> Result<()> {
+        let features = self.features.lock().expect("features").clone();
+        let outcome = self
+            .blocking(move |drain| {
+                let run_id = outcome.run_id.clone();
                 turns::finalize_turn_outcome(
-                    &self.dispatcher,
-                    store,
-                    &self.registry,
-                    sid,
-                    &run_id,
+                    &drain.dispatcher,
+                    &drain.store,
+                    &drain.registry,
+                    &drain.sid,
+                    run_id.as_str(),
                     &features,
                     &mut outcome,
                     pending,
                     true,
                     None,
                 )?;
-                if let Some(input) = continuation {
-                    turns::consider_auto_handoff(
-                        &self.registry,
-                        store,
-                        &self.dispatcher,
-                        &self.update_gate,
-                        &self.rewinding,
-                        sid,
-                        &run_id,
-                        &input,
-                        &outcome,
-                    )
-                    .await;
-                }
-                Ok::<_, Error>(())
-            }
+                Ok(outcome)
+            })
+            .await?;
+        if let Some(input) = continuation {
+            turns::consider_auto_handoff(
+                &self.registry,
+                &self.store,
+                &self.dispatcher,
+                &self.update_gate,
+                &self.rewinding,
+                &self.sid,
+                outcome.run_id.as_str(),
+                &input,
+                &outcome,
+            )
             .await;
-            {
-                let mut inflight = self.inflight.lock().unwrap();
-                for id in &ids {
-                    inflight.remove(id);
-                }
-            }
-            settled?;
-            if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? {
-                break;
-            }
-        }
-        if retry {
-            self.arm_retry();
-        } else if scope == Scope::All {
-            // The other scopes never see a cue, so they cannot tell that none waits.
-            self.retry_attempt.store(0, Ordering::Release);
         }
         Ok(())
     }

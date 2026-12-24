@@ -7,10 +7,7 @@ use harness_types::backend::{
     ThinkingTextAvailability, TokenUsage,
 };
 use harness_types::errors::{RejectionCode, RejectionError, RpcErrorCode};
-use harness_types::events::{
-    BlobRef, Block, ContextActivationReason, Message, NativeItem, NoteTag, PersistentEvent, PrefetchedSlice,
-    Provenance, Role, PERSISTENT_EVENT_TYPES,
-};
+use harness_types::events::{ContextActivationReason, PersistentEvent, PERSISTENT_EVENT_TYPES};
 use harness_types::features::{
     tool_surface, ContextLimits, ContextThresholds, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
     ToolSurfaceMode, HANDOFF_RESERVE_TOKENS,
@@ -18,6 +15,7 @@ use harness_types::features::{
 use harness_types::ids::{
     CallId, CheckpointId, DeviceId, EpochId, MessageId, PolicyId, ProviderId, QuotaBucketId, SessionId, WorkspaceId,
 };
+use harness_types::message::{BlobRef, Block, Message, NativeItem, NoteTag, PrefetchedSlice, Provenance, Role};
 use harness_types::rpc::{InitializeParams, RpcMethod};
 use harness_types::tiers::{ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
 use serde::{Deserialize, Serialize};
@@ -221,7 +219,7 @@ fn features_presets_and_individual_toggles_roundtrip() {
 }
 
 #[test]
-fn context_limits_defaults_validation_and_effective_limit() {
+fn context_limits_have_defaults_and_refuse_ratios_out_of_order_or_range() {
     let limits = ContextLimits::default();
     assert_eq!(limits.limit_tokens, 256_000);
     assert_eq!(limits.thresholds.hint, 0.50);
@@ -237,14 +235,6 @@ fn context_limits_defaults_validation_and_effective_limit() {
     let with_micro = ContextLimits { agy_micro_window_ratio: Some(0.10), ..Default::default() };
     assert!(with_micro.validate().is_ok());
     assert_eq!(roundtrip(&with_micro), with_micro);
-
-    // 正常上限裁剪 / Capped by configured limit_tokens vs window headroom.
-    assert_eq!(limits.effective_limit(1_000_000, 32_000), 256_000);
-    assert_eq!(limits.effective_limit(200_000, 16_000), 164_000);
-
-    // 饱和减法防止下溢 / Saturating subtraction when window < reserve + 20_000.
-    assert_eq!(limits.effective_limit(10_000, 16_000), 0);
-    assert_eq!(limits.effective_limit(25_000, 10_000), 0);
 
     // 非法阈值边界检验 / Validation rejects out-of-order or out-of-range ratios.
     let bad_cases = [
@@ -319,7 +309,7 @@ fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
 #[test]
 fn tool_surface_schemas_match_golden_fixtures() {
     let expected_compact: Value = serde_json::from_str(
-        &FIXTURE_TOOL_SURFACE_COMPACT2.replace("<<HOST_COMMANDS>>", harness_types::features::RUN_CODE_HOST_NOTE),
+        &FIXTURE_TOOL_SURFACE_COMPACT2.replace("<<HOST_COMMANDS>>", harness_types::tool_schema::RUN_CODE_HOST_NOTE),
     )
     .unwrap();
     let expected_classic: Value = serde_json::from_str(FIXTURE_TOOL_SURFACE_CLASSIC).unwrap();

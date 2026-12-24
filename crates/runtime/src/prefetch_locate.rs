@@ -8,7 +8,7 @@
 //! 3. 单文件合计不超过 MAX_FILE_LINES，全部文件合计不超过 MAX_TOTAL_LINES，切片数不超过 MAX_LOCATE_SLICES。
 //! 4. 完全没命中时才回退到文件开头：小文件取全文，大文件只取开头 FALLBACK_HEAD_LINES 行。
 
-use crate::prefetch::SliceCoordinate;
+use crate::prefetch::{SliceCoordinate, MAX_FILE_BYTES};
 use std::path::Path;
 
 /// 命中行前后各取的窗口半径 / Window radius around each matched line.
@@ -26,7 +26,6 @@ pub const FALLBACK_HEAD_LINES: usize = 80;
 /// 提取词条上限 / Maximum extracted search terms.
 pub const MAX_TERMS: usize = 24;
 const MAX_TERM_CHARS: usize = 64;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// 预算不足该行数时不再截断出新窗口 / Stop when the remaining budget is smaller than this.
 const MIN_TRUNCATED_WINDOW: usize = 12;
 const MAX_REASON_CHARS: usize = 120;

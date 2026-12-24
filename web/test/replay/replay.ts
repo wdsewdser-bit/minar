@@ -1,4 +1,4 @@
-import { createInitialState, reduceState } from "../../src/stateCore.ts";
+import { createInitialState, reduceState } from "../../src/state/reducer.ts";
 import type { DurableEvent, SessionView } from "../../src/types.ts";
 
 type StoredEvent = Omit<DurableEvent, "operation_id" | "run_id"> & {
