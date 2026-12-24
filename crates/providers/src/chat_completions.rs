@@ -614,6 +614,7 @@ fn convert_chat_messages(
 
 #[derive(Clone, Debug, Default)]
 struct ActiveChatToolCall {
+    index: Option<u64>,
     id: String,
     name: String,
     arguments: String,
@@ -622,7 +623,7 @@ struct ActiveChatToolCall {
 /// Chat Completions SSE 流解码器 / Stateful decoder for OpenAI/DeepSeek Chat Completions SSE streams.
 pub struct ChatCompletionsStreamDecoder {
     quota_bucket_id: QuotaBucketId,
-    tool_calls: BTreeMap<usize, ActiveChatToolCall>,
+    tool_calls: Vec<ActiveChatToolCall>,
     saw_done: bool,
     finish_reason: Option<String>,
     refusal: BTreeMap<usize, String>,
@@ -635,7 +636,7 @@ impl ChatCompletionsStreamDecoder {
     pub fn new(quota_bucket_id: QuotaBucketId) -> Self {
         Self {
             quota_bucket_id,
-            tool_calls: BTreeMap::new(),
+            tool_calls: Vec::new(),
             saw_done: false,
             finish_reason: None,
             refusal: BTreeMap::new(),
@@ -671,13 +672,41 @@ impl ChatCompletionsStreamDecoder {
         }
     }
 
-    fn flush_tool_calls(&mut self, out: &mut Vec<ModelEvent>) -> Result<(), ProviderError> {
-        let calls = std::mem::take(&mut self.tool_calls);
-        for (_, tc) in calls {
-            let input = harness_types::decode_tool_arguments(&tc.arguments);
-            out.push(ModelEvent::ToolCall { call_id: CallId::new(tc.id), name: tc.name, input });
+    fn flush_tool_calls(&mut self, out: &mut Vec<ModelEvent>) {
+        for call in std::mem::take(&mut self.tool_calls) {
+            let input = harness_types::decode_tool_arguments(&call.arguments);
+            out.push(ModelEvent::ToolCall { call_id: CallId::new(call.id), name: call.name, input });
         }
-        Ok(())
+    }
+
+    /// Adds one fragment to the call it belongs to.
+    ///
+    /// The protocol numbers the calls and sends id and name once. Compatible servers deviate: they leave the number
+    /// out or give every call the same one, repeat the name, send an empty id later, or make up an id per fragment.
+    fn add_tool_call_fragment(&mut self, fragment: &Value) {
+        let index = fragment["index"].as_u64();
+        let id = fragment["id"].as_str().unwrap_or("");
+        let name = fragment["function"]["name"].as_str().unwrap_or("");
+        let position = match index {
+            Some(_) => self.tool_calls.iter().rposition(|call| call.index == index),
+            None => self.tool_calls.len().checked_sub(1),
+        };
+        // Without a number a new id is the only sign of the next call; with one, the name has to come along.
+        let belongs = |call: &ActiveChatToolCall| {
+            id.is_empty() || call.id.is_empty() || call.id == id || (index.is_some() && name.is_empty())
+        };
+        let position = position.filter(|&at| belongs(&self.tool_calls[at])).unwrap_or_else(|| {
+            self.tool_calls.push(ActiveChatToolCall { index, ..Default::default() });
+            self.tool_calls.len() - 1
+        });
+        let call = &mut self.tool_calls[position];
+        if call.id.is_empty() {
+            id.clone_into(&mut call.id);
+        }
+        if call.name != name {
+            call.name.push_str(name);
+        }
+        call.arguments.push_str(fragment["function"]["arguments"].as_str().unwrap_or(""));
     }
 }
 
@@ -702,7 +731,7 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
             self.saw_done = true;
             let mut out = Vec::new();
             if self.finish_reason.is_some() {
-                self.flush_tool_calls(&mut out)?;
+                self.flush_tool_calls(&mut out);
                 if !self.emitted_usage {
                     if let Some(usage) = self.latest_usage.take() {
                         self.emitted_usage = true;
@@ -766,22 +795,8 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
                     if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         out.push(ModelEvent::TextDelta { text: text.to_owned() });
                     }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                        for tc in tcs {
-                            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            let entry = self.tool_calls.entry(index).or_default();
-                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                                entry.id = id.to_owned();
-                            }
-                            if let Some(func) = tc.get("function") {
-                                if let Some(name) = func.get("name").and_then(Value::as_str) {
-                                    entry.name.push_str(name);
-                                }
-                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                                    entry.arguments.push_str(args);
-                                }
-                            }
-                        }
+                    for fragment in delta["tool_calls"].as_array().into_iter().flatten() {
+                        self.add_tool_call_fragment(fragment);
                     }
                 }
                 if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {

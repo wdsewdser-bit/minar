@@ -890,6 +890,29 @@ impl AnthropicStreamDecoder {
             quota_bucket_id: Some(self.quota_bucket_id.clone()),
         }
     }
+
+    /// Emits what a block has collected, once it is complete.
+    fn close_block(block: ActiveAnthropicBlock, out: &mut Vec<ModelEvent>) {
+        let mut capture = |kind: &str, payload: Value| {
+            let item = NativeItem { backend: "anthropic".to_owned(), kind: kind.to_owned(), payload };
+            out.push(ModelEvent::NativeItemCaptured { item });
+        };
+        match block {
+            ActiveAnthropicBlock::Text => {}
+            ActiveAnthropicBlock::Thinking { text, signature } => {
+                if let Some(signature) = signature.filter(|s| !s.is_empty()) {
+                    capture("thinking", json!({ "type": "thinking", "thinking": text, "signature": signature }));
+                }
+            }
+            ActiveAnthropicBlock::RedactedThinking { data } => {
+                capture("redacted_thinking", json!({ "type": "redacted_thinking", "data": data }));
+            }
+            ActiveAnthropicBlock::ToolUse { call_id, name, partial_json } => {
+                let input = harness_types::decode_tool_arguments(&partial_json);
+                out.push(ModelEvent::ToolCall { call_id, name, input });
+            }
+        }
+    }
 }
 
 fn map_anthropic_stop_reason(native: Option<&str>) -> String {
@@ -1018,40 +1041,7 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             "content_block_stop" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(block) = self.blocks.remove(&index) {
-                    match block {
-                        ActiveAnthropicBlock::Text => {}
-                        ActiveAnthropicBlock::Thinking { text, signature } => {
-                            if let Some(sig) = signature.filter(|s| !s.is_empty()) {
-                                out.push(ModelEvent::NativeItemCaptured {
-                                    item: NativeItem {
-                                        backend: "anthropic".to_owned(),
-                                        kind: "thinking".to_owned(),
-                                        payload: json!({
-                                            "type": "thinking",
-                                            "thinking": text,
-                                            "signature": sig,
-                                        }),
-                                    },
-                                });
-                            }
-                        }
-                        ActiveAnthropicBlock::RedactedThinking { data } => {
-                            out.push(ModelEvent::NativeItemCaptured {
-                                item: NativeItem {
-                                    backend: "anthropic".to_owned(),
-                                    kind: "redacted_thinking".to_owned(),
-                                    payload: json!({
-                                        "type": "redacted_thinking",
-                                        "data": data,
-                                    }),
-                                },
-                            });
-                        }
-                        ActiveAnthropicBlock::ToolUse { call_id, name, partial_json } => {
-                            let input = harness_types::decode_tool_arguments(&partial_json);
-                            out.push(ModelEvent::ToolCall { call_id, name, input });
-                        }
-                    }
+                    Self::close_block(block, &mut out);
                 }
             }
             "message_delta" => {
@@ -1064,6 +1054,10 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             }
             "message_stop" => {
                 self.saw_message_stop = true;
+                // Some compatible servers leave out content_block_stop; a tool call must not disappear with it.
+                for block in std::mem::take(&mut self.blocks).into_values() {
+                    Self::close_block(block, &mut out);
+                }
                 if let Some(id) = self.observed_id.as_deref() {
                     let [input, output, read, write] = self.counters_seen;
                     out.push(crate::response_observation::direct(
