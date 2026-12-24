@@ -6,8 +6,7 @@ use serde_json::{json, Value};
 const TIERS: [&str; 4] = ["low", "med", "high", "xhigh"];
 
 /// Applies the steps that `config` has not seen yet and returns the version it had,
-/// or nothing when it is current. A step gives the same result for ever: it must not
-/// follow later changes of the names it writes.
+/// or nothing when it is current.
 pub(super) fn to_current(config: &mut Value) -> serde_json::Result<Option<u64>> {
     let version = config["schema_version"].as_u64().unwrap_or(0);
     if version >= AppConfig::CURRENT_SCHEMA_VERSION {
@@ -44,6 +43,7 @@ fn add_missing_defaults(config: &mut Value) -> serde_json::Result<()> {
     Ok(())
 }
 
+/// A step that has shipped stays as it is: it does not follow later changes of these names.
 fn name_claude_models_in_full(config: &mut Value) {
     let full_name = |name: &str| match name.strip_prefix("claude/").unwrap_or(name) {
         "haiku" => Some("claude-haiku-5-5"),
