@@ -5,7 +5,7 @@ fn fresh_prefix_has_optional_rationale_and_legacy_prefix_is_preserved_until_new_
     let features = HarnessFeatures::ultra_saver();
     let caps = RequestCapabilities::native_api(300);
     let mut engine = TowerEngine::new(ContextAssemblyConfig::default());
-    let fresh = engine.assemble_request(&features, &caps, &[], &[], &[], true);
+    let fresh = engine.assemble_request(&features, &caps, &[], &[], true);
     fn descriptions(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::Object(m) => {
@@ -54,16 +54,16 @@ fn fresh_prefix_has_optional_rationale_and_legacy_prefix_is_preserved_until_new_
     old_params["required"].as_array_mut().unwrap().push(serde_json::json!("rationale"));
     old_params["properties"]["rationale"]["minLength"] = serde_json::json!(15);
     engine.retain_legacy_prompt_from_canonical(&serde_json::to_vec(&old).unwrap());
-    let held = engine.assemble_request(&features, &caps, &[], &[], &[], false);
+    let held = engine.assemble_request(&features, &caps, &[], &[], false);
     let old_layers: Vec<String> = serde_json::from_value(old["system_layers"].clone()).unwrap();
     assert_eq!(held.system_layers, old_layers);
     assert_eq!(serde_json::to_vec(&held.tools_schema).unwrap(), serde_json::to_vec(&old["tools_schema"]).unwrap());
     let saved = serde_json::to_vec(engine.state()).unwrap();
     let state = serde_json::from_slice(&saved).unwrap();
     let mut restarted = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), state);
-    assert_eq!(restarted.assemble_request(&features, &caps, &[], &[], &[], false).prefix_blob, held.prefix_blob);
+    assert_eq!(restarted.assemble_request(&features, &caps, &[], &[], false).prefix_blob, held.prefix_blob);
     restarted.state_mut().epoch_no += 1;
-    let next = restarted.assemble_request(&features, &caps, &[], &[], &[], false);
+    let next = restarted.assemble_request(&features, &caps, &[], &[], false);
     assert!(!next.system_layers[0].contains("已排除死胡同"));
     assert!(!next.system_layers[0].contains("[RATIONALE_SPEC]"));
     assert_optional(&next.tools_schema);

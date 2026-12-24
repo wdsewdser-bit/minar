@@ -158,9 +158,7 @@ async fn consult_fixture(backend: Arc<ConsultBackend>, store: Option<Arc<harness
         test_router_config(Tier::Med),
     )
     .with_context_config(
-        harness_runtime::ContextAssemblyConfig::new("main system prefix")
-            .with_model_window(200_000)
-            .with_auto_handoff_on_force(false),
+        ContextAssemblyConfig::new("main system prefix").with_model_window(200_000).with_auto_handoff_on_force(false),
     )
     .with_estimated_window_tokens(12_000);
     if let Some(store) = store {
@@ -3282,7 +3280,7 @@ async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
     backend.push_script(FakeStepScript::text("finished"));
     let cfg =
         SessionActorConfig::new(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low))
-            .with_context_config(harness_runtime::ContextAssemblyConfig::default());
+            .with_context_config(ContextAssemblyConfig::default());
     let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("ok")));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let first_started = started.notified();

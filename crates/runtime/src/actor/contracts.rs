@@ -381,6 +381,7 @@ pub struct WindowBoundary {
     pub forced: bool,
     /// No room to wait for another step.
     pub hard: bool,
+    /// Always false: a running turn takes no new input. The server still reads it.
     pub has_steer: bool,
     /// Why a voluntary switch cannot be taken now.
     pub blocked: Option<String>,
@@ -764,8 +765,6 @@ pub struct TurnRequest {
     #[serde(default)]
     pub prefetched_slices: Vec<PrefetchedSlice>,
     #[serde(default)]
-    pub user_steer_notes: Vec<String>,
-    #[serde(default)]
     pub harness_notes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_notification_meta: Option<Value>,
@@ -792,7 +791,6 @@ impl TurnRequest {
             system_layers: Vec::new(),
             max_output_tokens: 4096,
             prefetched_slices: Vec::new(),
-            user_steer_notes: Vec::new(),
             harness_notes: Vec::new(),
             job_notification_meta: None,
             job_notification_ids: Vec::new(),
@@ -815,18 +813,6 @@ impl TurnRequest {
     /// 显式声明在回合结束时折叠 / Request explicit `squash_transaction: true`.
     pub fn with_explicit_squash(mut self, squash: bool) -> Self {
         self.explicit_squash_requested = squash;
-        self
-    }
-
-    /// 附带本轮预取源码切片 / Attach prefetched source slices for Layer 4.
-    pub fn with_prefetched_slices(mut self, slices: Vec<PrefetchedSlice>) -> Self {
-        self.prefetched_slices = slices;
-        self
-    }
-
-    /// 附带本轮用户实时 Steer 插话 / Attach real-time [USER STEER] notes for Layer 4.
-    pub fn with_user_steer_notes(mut self, notes: Vec<String>) -> Self {
-        self.user_steer_notes = notes;
         self
     }
 

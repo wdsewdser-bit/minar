@@ -1321,7 +1321,6 @@ where
                     &caps,
                     combined_window,
                     &turn.request.prefetched_slices,
-                    &turn.request.user_steer_notes,
                     self.completed_turns == 0,
                     &mcp_tools,
                     &mcp_skills,
@@ -2187,7 +2186,7 @@ where
                     input_tokens: input,
                     forced,
                     hard,
-                    has_steer: !turn.request.user_steer_notes.is_empty(),
+                    has_steer: false,
                     blocked: spent
                         .then(|| "the rollover budget is used up or recent windows recorded no progress".into()),
                 };

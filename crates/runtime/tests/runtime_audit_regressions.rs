@@ -413,11 +413,11 @@ async fn epoch_prefix_invalidates_on_update_features_pin_and_layer3_rebuild() {
     let caps = RequestCapabilities::native_api(300);
     let mut no_handoff = features.clone();
     no_handoff.enable_skeletal_handoff = false;
-    let p1 = pin_engine.assemble_request(&no_handoff, &caps, &[], &[], &[], true);
+    let p1 = pin_engine.assemble_request(&no_handoff, &caps, &[], &[], true);
     assert_eq!(p1.system_layers.len(), 2);
     let mut dummy_msgs = Vec::new();
     assert!(pin_engine.toggle_pin(&features, &mut dummy_msgs, PinTargetKind::FileSlice, "src/lib.rs", true));
-    let p2 = pin_engine.assemble_request(&features, &caps, &[], &[], &[], false);
+    let p2 = pin_engine.assemble_request(&features, &caps, &[], &[], false);
     assert!(
         p2.system_layers.len() >= 3 && p2.system_layers[2].contains("src/lib.rs"),
         "toggle_pin must invalidate cached epoch_prefix when Layer 3 is built: {:?}",
@@ -434,7 +434,7 @@ async fn epoch_prefix_invalidates_on_update_features_pin_and_layer3_rebuild() {
     // (c) Direct TowerEngine::rebuild_sealed_layer3 invalidates epoch_prefix.
     let mut direct = TowerEngine::new(ContextAssemblyConfig::default());
     let caps = RequestCapabilities::native_api(300);
-    let d1 = direct.assemble_request(&features, &caps, &[], &[], &[], true);
+    let d1 = direct.assemble_request(&features, &caps, &[], &[], true);
     direct.upsert_note(LedgerNoteEntry {
         id: "n-1".into(),
         kind: "decision".into(),
@@ -445,7 +445,7 @@ async fn epoch_prefix_invalidates_on_update_features_pin_and_layer3_rebuild() {
         is_pinned: true,
     });
     direct.rebuild_sealed_layer3(&features, &[]);
-    let d2 = direct.assemble_request(&features, &caps, &[], &[], &[], false);
+    let d2 = direct.assemble_request(&features, &caps, &[], &[], false);
     assert!(
         d2.system_layers.get(2).is_some_and(|l3| l3.contains("DIRECT_REBUILD_MARKER")),
         "rebuild_sealed_layer3 must invalidate cached epoch_prefix"

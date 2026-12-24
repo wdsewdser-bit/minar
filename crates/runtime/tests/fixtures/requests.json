@@ -357,25 +357,6 @@
               "device_id": "local-device",
               "kind": "user"
             }
-          },
-          {
-            "blocks": [
-              {
-                "text": "[USER STEER] Mind the tests.",
-                "type": "text"
-              }
-            ],
-            "complete": false,
-            "extracted_notes": [],
-            "id": "message-7",
-            "is_pinned": false,
-            "native_items": [],
-            "role": "user",
-            "seq": 10,
-            "skeletal_summary": "",
-            "source": {
-              "kind": "core_synthetic"
-            }
           }
         ],
         "step": "pinned-run-2-step-1",
@@ -404,7 +385,7 @@
             ],
             "complete": true,
             "extracted_notes": [],
-            "id": "message-8",
+            "id": "message-7",
             "is_pinned": false,
             "native_items": [],
             "role": "user",
@@ -794,25 +775,6 @@
               "device_id": "local-device",
               "kind": "user"
             }
-          },
-          {
-            "blocks": [
-              {
-                "text": "[USER STEER] Mind the tests.",
-                "type": "text"
-              }
-            ],
-            "complete": false,
-            "extracted_notes": [],
-            "id": "message-7",
-            "is_pinned": false,
-            "native_items": [],
-            "role": "user",
-            "seq": 10,
-            "skeletal_summary": "",
-            "source": {
-              "kind": "core_synthetic"
-            }
           }
         ],
         "step": "pinned-run-2-step-1",
@@ -841,7 +803,7 @@
             ],
             "complete": true,
             "extracted_notes": [],
-            "id": "message-8",
+            "id": "message-7",
             "is_pinned": false,
             "native_items": [],
             "role": "user",

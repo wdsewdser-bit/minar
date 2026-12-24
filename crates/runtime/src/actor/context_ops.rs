@@ -98,7 +98,7 @@ where
         let mut preview = engine.clone();
         let handoff = preview.execute_handoff(&self.features, &self.window_messages, HandoffReason::UrgeThreshold);
         Ok(serde_json::json!({"epoch_id": engine.state().epoch_id, "tower": handoff.tower.rendered_text,
-            "user_request": turn.request.user_input, "has_steer": !turn.request.user_steer_notes.is_empty()}))
+            "user_request": turn.request.user_input}))
     }
 
     pub(super) fn is_lead_member_wake(&self, request: &TurnRequest) -> bool {

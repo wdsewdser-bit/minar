@@ -400,15 +400,15 @@ fn tower_prefix_and_catalog_are_locked_until_next_epoch() {
     let mut engine = TowerEngine::new(Default::default());
     let features = HarnessFeatures::default();
     let caps = RequestCapabilities::native_api(300);
-    let first = engine.assemble_request(&features, &caps, &[], &[], &[], true);
+    let first = engine.assemble_request(&features, &caps, &[], &[], true);
     let tools = [json!({"name":"new_tool","input_schema":{"type":"object"}})];
     let skills = ["new_skill".to_owned()];
-    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], false, &tools, &skills);
     // Standing layers are locked within an epoch; the live tool catalog is not.
     assert_eq!(first.system_layers, second.system_layers);
     assert_ne!(first.tools_schema, second.tools_schema);
     engine.state_mut().epoch_no += 1;
-    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], false, &tools, &skills);
     assert_ne!(first.prefix_blob, next.prefix_blob);
 }
 
