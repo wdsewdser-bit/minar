@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solidPlugin from "vite-plugin-solid";
 import { turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { isFoldOpen, setFoldOpen } from "../src/uiCore.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
   ({
@@ -20,21 +19,9 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
     data,
   }) as unknown as DurableEvent;
 
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
+const { load } = await ssrServer();
 
-test.after(async () => {
-  await vite.close();
-});
-
-const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
 
 function makeSession(events: DurableEvent[]): SessionView {
   return {

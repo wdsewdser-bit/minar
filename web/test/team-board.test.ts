@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { boardChanged, SubagentRefreshGate } from "../src/subagentCore.ts";
 import type { TeamBoard } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { SubagentList, TeamCards } = await vite.ssrLoadModule("/src/SubagentPanel.tsx");
+const { load } = await ssrServer();
+const { SubagentList, TeamCards } = await load("/src/SubagentPanel.tsx");
 const renderTeam = (board?: TeamBoard) => renderToString(() => TeamCards({ sessionId: "root", board }));
 const renderAgents = (board?: TeamBoard) =>
   renderToString(() =>

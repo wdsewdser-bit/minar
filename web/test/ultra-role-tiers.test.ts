@@ -1,21 +1,13 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { PRESET_FEATURES, setUltraRoleTier, TIER_ORDER } from "../src/settingsCore.ts";
 import { buildCreateSessionParams } from "../src/stateCore.ts";
 import type { Tier, TierBindingInfo, UltraDefaultTiers } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { Settings } = await vite.ssrLoadModule("/src/Settings.tsx");
+const { load } = await ssrServer();
+const { Settings } = await load("/src/Settings.tsx");
 const defaults: UltraDefaultTiers = { main: "high", lead: "med", one_shot: "low", resident: "med", review: "high" };
 const tiers: TierBindingInfo[] = TIER_ORDER.map((tier, n) => ({
   tier,

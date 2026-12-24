@@ -2,28 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
-import solidPlugin from "vite-plugin-solid";
+import * as runStatusCore from "../src/runStatusCore.ts";
+import * as stateCore from "../src/stateCore.ts";
+import * as subagentCore from "../src/subagentCore.ts";
+import * as turnCore from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
-
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
-
-test.after(async () => {
-  await vite.close();
-});
-
-const turnCore = (await vite.ssrLoadModule("/src/turnCore.ts")) as typeof import("../src/turnCore.ts");
-const stateCore = (await vite.ssrLoadModule("/src/stateCore.ts")) as typeof import("../src/stateCore.ts");
-const subagentCore = (await vite.ssrLoadModule("/src/subagentCore.ts")) as typeof import("../src/subagentCore.ts");
-const runStatusCore = (await vite.ssrLoadModule("/src/runStatusCore.ts")) as typeof import("../src/runStatusCore.ts");
 
 test("middle tool-content replacement refreshes the turn index and a replacement plus append invalidates the shared cache", () => {
   const event = (seq: string, type: string, data: DurableEvent["data"]): DurableEvent =>

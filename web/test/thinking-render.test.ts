@@ -1,19 +1,11 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { Thinking } = await vite.ssrLoadModule("/src/Thinking.tsx");
+const { load } = await ssrServer();
+const { Thinking } = await load("/src/Thinking.tsx");
 test("real Thinking component renders public summaries safely; live and finalized both collapse to one line", () => {
   // 改版后思考默认折叠成一行，流式时摘要显示“进行中”和最新一行 / Thinking collapses by default; live shows progress in the summary.
   const html = renderToString(() => Thinking({ reasoning: "public <script> summary", live: true }));

@@ -1,29 +1,21 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/settingsCore.ts";
 import { featurePatch } from "../src/settingsSave.ts";
 import { formatBytes, normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { resolvePromptCacheState } from "../src/usageCore.ts";
 import { displayAutomationName, fallbackAutomationsFromMakefun } from "../src/workbenchRpc.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
+const { load } = await ssrServer();
 
-const { QuotaIndicator, QuotaDetails } = await vite.ssrLoadModule("/src/TopBar.tsx");
-const { WorkbenchInspector } = await vite.ssrLoadModule("/src/WorkbenchInspector.tsx");
-const { Settings } = await vite.ssrLoadModule("/src/Settings.tsx");
+const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
+const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { Settings } = await load("/src/Settings.tsx");
 
 const strip = (html: string) => html.replace(/<!--.*?-->/gs, "");
 

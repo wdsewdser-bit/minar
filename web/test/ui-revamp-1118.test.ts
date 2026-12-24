@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import {
   contextRingInfo,
   getSessionTimelineProjection,
@@ -10,7 +9,7 @@ import {
   selectContextUsage,
   turnFlow,
 } from "../src/turnCore.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 test("replay associates injected input without duplicating the owning turn", () => {
   const event = (seq: number, type: string, data: Record<string, unknown>) => ({
@@ -71,17 +70,10 @@ import { quotaWindowLabel } from "../src/usageCore.ts";
 
 const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
-const { QuotaIndicator, QuotaDetails } = await vite.ssrLoadModule("/src/TopBar.tsx");
-const { Thinking } = await vite.ssrLoadModule("/src/Thinking.tsx");
+const { load } = await ssrServer();
+const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
+const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
+const { Thinking } = await load("/src/Thinking.tsx");
 const visible = (html: string) =>
   html
     .replace(/<!--.*?-->/g, "")

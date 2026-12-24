@@ -1,27 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solidPlugin from "vite-plugin-solid";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
+const { load } = await ssrServer();
 
-test.after(async () => {
-  await vite.close();
-});
-
-const { Composer } = (await vite.ssrLoadModule("/src/Composer.tsx")) as typeof import("../src/Composer.tsx");
-const { HarnessRpcClient, sendComposerDraft } = (await vite.ssrLoadModule(
-  "/src/rpcCore.ts",
-)) as typeof import("../src/rpcCore.ts");
+const { Composer } = (await load("/src/Composer.tsx")) as typeof import("../src/Composer.tsx");
+const { HarnessRpcClient, sendComposerDraft } = (await load("/src/rpcCore.ts")) as typeof import("../src/rpcCore.ts");
 
 test("slow receipts only confirm the submitted draft version and attachment keys", async () => {
   const { ComposerDrafts } = await import("../src/composerDraftCore.ts");

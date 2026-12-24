@@ -1,21 +1,13 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { Markdown, createBlockParser, reuseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
+const { load } = await ssrServer();
+const { Markdown, createBlockParser, reuseBlocks } = await load("/src/Markdown.tsx");
 /** A fresh parser has nothing to reuse, so this is the full parse. */
 const parseBlocks = (text: string) => createBlockParser()(text);
-const { stripNotes } = await vite.ssrLoadModule("/src/turnCore.ts");
+const { stripNotes } = await load("/src/turnCore.ts");
 test("real Markdown rendering supports bold, lists, code blocks and safe links", () => {
   const html = renderToString(() =>
     Markdown({

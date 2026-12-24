@@ -1,36 +1,14 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import type { Plugin } from "vite";
-import solid from "vite-plugin-solid";
 import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
 import { type ReplayFixture, replaySession } from "./replay/replay.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-// Opt-in negative control, scoped to this Vite module graph. Deliberately bypass
-// formatting at the actual card call site without editing a production file.
-const rawReadMutation: Plugin = {
-  name: "replay-raw-read-negative-control",
-  enforce: "pre",
-  transform(source, id) {
-    if (!id.replaceAll("\\", "/").endsWith("/src/ToolActivity.tsx")) return;
-    const call =
-      'formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))';
-    assert.ok(source.includes(call), "Update the negative control for the current tool card call site");
-    return source.replace(call, '(tool().name === "read" ? String(tool().output) : (' + call + "))");
-  },
-};
-const vite = await createServer({
-  configFile: false,
-  plugins: [...(process.env.HARNESS_REPLAY_RAW_READ === "1" ? [rawReadMutation] : []), solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
-const { ToolCard } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+const { load } = await ssrServer();
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
+const { ToolCard } = await load("/src/ToolActivity.tsx");
 
 test("MCP card renders the text of tool.state display and legacy output", () => {
   const name = "mcp__anode_seat_status";
@@ -289,7 +267,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
 });
 
 test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {
-  const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const { MessageList } = await load("/src/Messages.tsx");
   const base = get("job-notification").session;
   for (const variant of ["failed", "uncertain", "partial", "attachment", "busy", "deferred"]) {
     const message = {

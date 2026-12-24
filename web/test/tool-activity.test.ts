@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 /** 去掉标签后的可见文本，断言不依赖具体 DOM 结构 / Visible text without tags. */
 const text = (html: string) =>
@@ -12,15 +11,8 @@ const text = (html: string) =>
     .replace(/<!--.*?-->/g, "")
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+const { load } = await ssrServer();
+const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
 test("native bridge tool lifecycle produces one safe card with output, also on replay", () => {
   const events = [
     { type: "tool.state", data: { call_id: "native-1", name: "bash", state: "running", rationale: "中文命令" } },
