@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
 import type { createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
 import { type CacheKeepaliveConfig, formatDurationInput } from "./cacheKeepaliveCore.ts";
 import { CommitInput } from "./components/CommitInput.tsx";
+import { KeyedFor } from "./components/KeyedFor.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import {
   editOverride,
@@ -217,10 +218,10 @@ export function ModelPoolDropdown(props: {
     setError(edited.ok ? "" : `${target.model ?? target.provider}：${edited.error}`);
     if (edited.ok && edited.config !== config) props.keepalive.editOverrides(edited.config);
   };
-  const keepaliveInputs = (target: KeepaliveTarget) => (
+  const Keepalive = (row: { target: KeepaliveTarget }) => (
     <Show when={props.keepalive.canSave() && keepalive()}>
       {(config) => (
-        <KeepaliveInputs config={config()} target={target} disabled={props.saving} onCommit={editKeepalive} />
+        <KeepaliveInputs config={config()} target={row.target} disabled={props.saving} onCommit={editKeepalive} />
       )}
     </Show>
   );
@@ -278,138 +279,152 @@ export function ModelPoolDropdown(props: {
               <LoadError message={"读取失败：" + loadError()} onRetry={() => void reload()} />
             </Show>
             <div class="pool-list">
-              <For
+              <KeyedFor
                 each={groups()}
+                by={([provider]) => provider}
                 fallback={
                   <Show when={items() || !loadError()}>
                     <p class="empty-hint">{items() ? "没有匹配的模型" : "正在读取…"}</p>
                   </Show>
                 }
               >
-                {([provider, list]) => (
-                  <>
-                    <div class="select-group">
-                      <span>{provider}</span>
-                      <span class="muted">
-                        {list.filter(isEnabled).length}/{list.length}
-                      </span>
-                      <span class="spacer" />
-                      <Show when={props.setProviderContextWindow}>
-                        <CommitInput
-                          class="ctx-win-input"
-                          label={`${provider} 通用上下文上限`}
-                          title="供应商通用上下文上限（支持 k 后缀，留空继承全局）"
-                          placeholder={`继承 ${formatTokens(globalWindow())}`}
-                          value={tokenInput(providerWindow(provider))}
+                {(group) => {
+                  const [provider] = group();
+                  const list = () => group()[1];
+                  return (
+                    <>
+                      <div class="select-group">
+                        <span>{provider}</span>
+                        <span class="muted">
+                          {list().filter(isEnabled).length}/{list().length}
+                        </span>
+                        <span class="spacer" />
+                        <Show when={props.setProviderContextWindow}>
+                          <CommitInput
+                            class="ctx-win-input"
+                            label={`${provider} 通用上下文上限`}
+                            title="供应商通用上下文上限（支持 k 后缀，留空继承全局）"
+                            placeholder={`继承 ${formatTokens(globalWindow())}`}
+                            value={tokenInput(providerWindow(provider))}
+                            disabled={props.saving}
+                            onCommit={(text) =>
+                              editLimit(
+                                provider,
+                                {
+                                  key: "provider:" + provider,
+                                  name: "通用上下文上限",
+                                  saved: providerWindows()[provider]?.context_window,
+                                },
+                                parseContextWindowInput(text),
+                                (tokens) => props.setProviderContextWindow!(provider, tokens),
+                              )
+                            }
+                          />
+                        </Show>
+                        <Keepalive target={{ provider, defaultTtl: defaultTtl(provider, list()) }} />
+                        <button
+                          type="button"
+                          class="btn-link"
                           disabled={props.saving}
-                          onCommit={(text) =>
-                            editLimit(
-                              provider,
-                              {
-                                key: "provider:" + provider,
-                                name: "通用上下文上限",
-                                saved: providerWindows()[provider]?.context_window,
-                              },
-                              parseContextWindowInput(text),
-                              (tokens) => props.setProviderContextWindow!(provider, tokens),
-                            )
-                          }
-                        />
-                      </Show>
-                      {keepaliveInputs({ provider, defaultTtl: defaultTtl(provider, list) })}
-                      <button
-                        type="button"
-                        class="btn-link"
-                        disabled={props.saving}
-                        onClick={() => setGroup(provider, true)}
-                      >
-                        全开
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-link"
-                        disabled={props.saving}
-                        onClick={() => setGroup(provider, false)}
-                      >
-                        全关
-                      </button>
-                    </div>
-                    <For each={list}>
-                      {(m) => {
-                        const key = `${m.provider_id}/${m.model_id}`;
-                        const pEff = providerWindows()[provider]?.effective_window ?? globalWindow();
-                        return (
-                          <div class={`pool-item${!isEnabled(m) ? " off" : ""}`}>
-                            <span class="pool-name">
-                              <span class="truncate">{m.display_name || modelLabel(m.model_id)}</span>
-                              <Show when={props.bound.has(key)}>
-                                <span class="tag">档位使用中</span>
-                              </Show>
-                              <Show when={m.supports_vision}>
-                                <span class="tag">图片</span>
-                              </Show>
-                            </span>
-                            <Show when={props.setModelContextWindow}>
-                              <CommitInput
-                                class="ctx-win-input"
-                                label={`${m.model_id} 上下文上限`}
-                                title="模型单独上下文上限（支持 k 后缀，留空继承供应商/全局）"
-                                placeholder={`继承 ${formatTokens(pEff)}`}
-                                value={tokenInput(modelWindow(m))}
-                                disabled={props.saving}
-                                onCommit={(text) =>
-                                  editLimit(
-                                    m.model_id,
-                                    {
-                                      key: "window:" + modelKey(m),
-                                      name: "上下文上限",
-                                      saved: m.context_window_override,
-                                    },
-                                    parseContextWindowInput(text),
-                                    (tokens) => props.setModelContextWindow!(m.provider_id, m.model_id, tokens),
-                                  )
-                                }
-                              />
-                            </Show>
-                            <Show when={props.setModelMaxOutput}>
-                              <CommitInput
-                                class="ctx-win-input"
-                                label={`${m.model_id} 输出上限`}
-                                title={`模型单独输出上限（支持 k 后缀，留空使用${m.max_output_override == null ? "当前来源" : "已知能力/全局默认"}）。当前生效 ${formatTokens(m.max_output_tokens)}，来源：${outputSourceLabel(m.max_output_source)}`}
-                                placeholder={`输出 ${formatTokens(m.max_output_tokens)}`}
-                                value={tokenInput(modelOutput(m))}
-                                disabled={props.saving}
-                                onCommit={(text) =>
-                                  editLimit(
-                                    m.model_id,
-                                    { key: "output:" + modelKey(m), name: "输出上限", saved: m.max_output_override },
-                                    parseOutputLimitInput(text),
-                                    (tokens) => props.setModelMaxOutput!(m.provider_id, m.model_id, tokens),
-                                  )
-                                }
-                              />
-                              <span class="tag" data-testid="output-source">
-                                输出 {formatTokens(m.max_output_tokens)} · {outputSourceLabel(m.max_output_source)}
+                          onClick={() => setGroup(provider, true)}
+                        >
+                          全开
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-link"
+                          disabled={props.saving}
+                          onClick={() => setGroup(provider, false)}
+                        >
+                          全关
+                        </button>
+                      </div>
+                      <KeyedFor each={list()} by={(m) => m.model_id}>
+                        {(m) => {
+                          // A draft is saved later, when a search may have taken the row away.
+                          const { model_id } = m();
+                          const key = `${provider}/${model_id}`;
+                          const inheritedWindow = () => providerWindows()[provider]?.effective_window ?? globalWindow();
+                          return (
+                            <div class={`pool-item${!isEnabled(m()) ? " off" : ""}`}>
+                              <span class="pool-name">
+                                <span class="truncate">{m().display_name || modelLabel(model_id)}</span>
+                                <Show when={props.bound.has(key)}>
+                                  <span class="tag">档位使用中</span>
+                                </Show>
+                                <Show when={m().supports_vision}>
+                                  <span class="tag">图片</span>
+                                </Show>
                               </span>
-                            </Show>
-                            {keepaliveInputs({
-                              provider: m.provider_id,
-                              model: m.model_id,
-                              defaultTtl: m.default_cache_ttl_secs ?? defaultTtl(m.provider_id, list),
-                            })}
-                            <Toggle
-                              label={`启用 ${m.model_id}`}
-                              checked={isEnabled(m)}
-                              disabled={props.saving || (isEnabled(m) && props.bound.has(key))}
-                              onChange={(v) => void toggle(m, v)}
-                            />
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </>
-                )}
-              </For>
+                              <Show when={props.setModelContextWindow}>
+                                <CommitInput
+                                  class="ctx-win-input"
+                                  label={`${model_id} 上下文上限`}
+                                  title="模型单独上下文上限（支持 k 后缀，留空继承供应商/全局）"
+                                  placeholder={`继承 ${formatTokens(inheritedWindow())}`}
+                                  value={tokenInput(modelWindow(m()))}
+                                  disabled={props.saving}
+                                  onCommit={(text) =>
+                                    editLimit(
+                                      model_id,
+                                      {
+                                        key: "window:" + modelKey(m()),
+                                        name: "上下文上限",
+                                        saved: m().context_window_override,
+                                      },
+                                      parseContextWindowInput(text),
+                                      (tokens) => props.setModelContextWindow!(provider, model_id, tokens),
+                                    )
+                                  }
+                                />
+                              </Show>
+                              <Show when={props.setModelMaxOutput}>
+                                <CommitInput
+                                  class="ctx-win-input"
+                                  label={`${model_id} 输出上限`}
+                                  title={`模型单独输出上限（支持 k 后缀，留空使用${m().max_output_override == null ? "当前来源" : "已知能力/全局默认"}）。当前生效 ${formatTokens(m().max_output_tokens)}，来源：${outputSourceLabel(m().max_output_source)}`}
+                                  placeholder={`输出 ${formatTokens(m().max_output_tokens)}`}
+                                  value={tokenInput(modelOutput(m()))}
+                                  disabled={props.saving}
+                                  onCommit={(text) =>
+                                    editLimit(
+                                      model_id,
+                                      {
+                                        key: "output:" + modelKey(m()),
+                                        name: "输出上限",
+                                        saved: m().max_output_override,
+                                      },
+                                      parseOutputLimitInput(text),
+                                      (tokens) => props.setModelMaxOutput!(provider, model_id, tokens),
+                                    )
+                                  }
+                                />
+                                <span class="tag" data-testid="output-source">
+                                  输出 {formatTokens(m().max_output_tokens)} ·{" "}
+                                  {outputSourceLabel(m().max_output_source)}
+                                </span>
+                              </Show>
+                              <Keepalive
+                                target={{
+                                  provider,
+                                  model: model_id,
+                                  defaultTtl: m().default_cache_ttl_secs ?? defaultTtl(provider, list()),
+                                }}
+                              />
+                              <Toggle
+                                label={`启用 ${model_id}`}
+                                checked={isEnabled(m())}
+                                disabled={props.saving || (isEnabled(m()) && props.bound.has(key))}
+                                onChange={(v) => void toggle(m(), v)}
+                              />
+                            </div>
+                          );
+                        }}
+                      </KeyedFor>
+                    </>
+                  );
+                }}
+              </KeyedFor>
             </div>
             <p class="pool-foot muted">
               被档位绑定的模型不能关闭，先在下方改绑定。缓存时间支持 5m / 1h / 秒数（0=关闭），留空=继承；保活间隔需
