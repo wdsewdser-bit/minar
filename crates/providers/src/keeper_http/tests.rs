@@ -10,6 +10,7 @@ use crate::stream::{
     HttpTransportError, RetryNotice, RetryPolicy,
 };
 use crate::{BoxFuture, ModelStream, RequestBody};
+use base64::Engine as _;
 use bytes::Bytes;
 use futures_core::Stream;
 use harness_types::ProviderError;
@@ -110,4 +111,24 @@ fn scripted_bodies(bodies: Vec<Vec<String>>) -> (Arc<AtomicU64>, Arc<dyn HttpTra
         }),
     });
     (attempts, transport)
+}
+
+/// Answers the only request with the chunks that arrive on `chunks`.
+fn answering_from(chunks: mpsc::Receiver<Result<Bytes, ProviderError>>) -> Arc<dyn HttpTransport> {
+    let chunks = Arc::new(Mutex::new(Some(chunks)));
+    Arc::new(ScriptedTransport {
+        on_post: Arc::new(move |_req, _cancel| {
+            let stream: ByteChunkStream = Box::pin(ChannelBytes(chunks.lock().unwrap().take().expect("single post")));
+            Box::pin(async move { Ok(HttpSseResponse { status: 200, stream }) })
+        }),
+    })
+}
+
+/// The keeper side alone, with one open request.
+fn hub_with_request(transport: Arc<dyn HttpTransport>, headers: Vec<(String, String)>) -> (HttpStreamHub, String) {
+    let hub = HttpStreamHub::with_transport(transport);
+    let spec = HttpRequestSpec { url: "https://upstream.test/v1".into(), headers, body: RequestBody::new(&json!({})) };
+    let request = NativeRequest::new(spec, NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() });
+    let id = hub.open_stream(KeeperHttpOpen::new(&request, None));
+    (hub, id)
 }

@@ -5,11 +5,7 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn a_finished_stream_is_freed_as_soon_as_it_was_read() {
     let (_, transport) = scripted_bodies(vec![vec!["data: {}\n\n".into()]]);
-    let hub = HttpStreamHub::with_transport(transport);
-    let spec =
-        HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: RequestBody::new(&json!({})) };
-    let request = NativeRequest::new(spec, NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() });
-    let id = hub.open_stream(KeeperHttpOpen::new(&request, None));
+    let (hub, id) = hub_with_request(transport, vec![]);
     let stream = Arc::downgrade(&hub.streams.lock().unwrap()[&id]);
 
     let started = tokio::time::Instant::now();
@@ -19,6 +15,51 @@ async fn a_finished_stream_is_freed_as_soon_as_it_was_read() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert!(started.elapsed() < FINISHED_STREAM_TTL / 2, "{:?}", started.elapsed());
+}
+
+/// After a hot switch only the keeper still knows the credentials of the request.
+#[tokio::test]
+async fn an_answer_that_repeats_the_key_of_its_request_stops_in_the_keeper() {
+    let chunks = ["data: {\"text\":\"hello sk-test-", "0123456789\"}\n\n", "data: {\"text\":\"later\"}\n\n"];
+    let (_, transport) = scripted_bodies(vec![chunks.map(String::from).to_vec()]);
+    let headers = vec![("authorization".to_owned(), "Bearer sk-test-0123456789".to_owned())];
+    let (hub, id) = hub_with_request(transport, headers);
+
+    let mut frames = hub.attach_stream(&id, 0).unwrap();
+    let mut sent = Vec::new();
+    let error = loop {
+        match frames.recv().await.expect("the last frame says why the answer ends") {
+            KeeperHttpFrame::Head { .. } => {}
+            KeeperHttpFrame::Chunk { data_b64, .. } => {
+                sent.extend(base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap());
+            }
+            KeeperHttpFrame::Error { message, retryable: false, .. } => break message,
+            frame => panic!("{frame:?}"),
+        }
+    };
+    assert_eq!(String::from_utf8(sent).unwrap(), chunks[0]);
+    assert_eq!(error, "Upstream echoed a credential; response suppressed");
+    assert!(frames.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn a_cut_tells_how_much_was_sent_and_the_next_reader_goes_on_there() {
+    let (chunks, chunk_rx) = mpsc::channel(4);
+    let (hub, id) = hub_with_request(answering_from(chunk_rx), vec![]);
+    let mut old = hub.attach_stream(&id, 0).unwrap();
+    chunks.send(Ok(Bytes::from_static(b"first"))).await.unwrap();
+    assert!(matches!(old.recv().await, Some(KeeperHttpFrame::Head { status: 200, .. })));
+    assert!(matches!(old.recv().await, Some(KeeperHttpFrame::Chunk { offset: 0, .. })));
+
+    assert!(hub.fence_stream(&id, 7).unwrap());
+    let cut = old.recv().await;
+    assert!(matches!(cut, Some(KeeperHttpFrame::Fence { deploy_id: 7, offset: 5, head_received: true })), "{cut:?}");
+    // Held back until somebody reads on, and the cut is not told again.
+    chunks.send(Ok(Bytes::from_static(b"second"))).await.unwrap();
+    let mut new = hub.attach_stream(&id, 5).unwrap();
+    assert!(old.recv().await.is_none(), "one reader at a time");
+    assert!(matches!(new.recv().await, Some(KeeperHttpFrame::Head { .. })));
+    assert!(matches!(new.recv().await, Some(KeeperHttpFrame::Chunk { offset: 5, .. })));
 }
 
 #[tokio::test]

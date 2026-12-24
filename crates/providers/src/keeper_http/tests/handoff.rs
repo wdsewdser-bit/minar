@@ -5,16 +5,7 @@ use super::*;
 #[tokio::test]
 async fn mid_stream_fence_replays_straddling_sse_chunk_without_loss_or_duplication() {
     let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, ProviderError>>(16);
-    let chunk_rx = Arc::new(Mutex::new(Some(chunk_rx)));
-    let transport: Arc<dyn HttpTransport> = Arc::new(ScriptedTransport {
-        on_post: Arc::new(move |_req, _cancel| {
-            let rx = chunk_rx.lock().unwrap().take().expect("single post");
-            Box::pin(async move {
-                let body: ByteChunkStream = Box::pin(ChannelBytes(rx));
-                Ok(HttpSseResponse { status: 200, stream: body })
-            })
-        }),
-    });
+    let transport = answering_from(chunk_rx);
 
     let hub = Arc::new(HttpStreamHub::with_transport(transport));
     let tracker = Arc::new(NativeStreamTracker::new());
