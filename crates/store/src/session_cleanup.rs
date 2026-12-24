@@ -65,6 +65,43 @@ impl Store {
     }
 }
 
+/// Keys of `meta` rows that belong to one session have the form `<prefix>:<session id>`.
+/// Whoever adds such a key adds its prefix here: deleting a session must leave nothing of it behind.
+const SESSION_META_PREFIXES: [&str; 23] = [
+    "agy_route",
+    "auto_selection",
+    "auto_slump_protection",
+    "cache_activity",
+    "cache_keepalive_baseline_v1",
+    "claude_native_model",
+    "claude_window",
+    "context_ack:agy",
+    "context_ack:agy-bridge",
+    "context_ack:claude",
+    "context_ack:claude-bridge",
+    "evidence_read_meter",
+    "job_stop_fence",
+    "job_wake_paused",
+    "ledger_nudge",
+    "pending_slump",
+    "persistent_quota_rejection",
+    "provider_resume:agy",
+    "provider_resume:agy-bridge",
+    "provider_resume:claude",
+    "provider_resume:claude-bridge",
+    "subagent_done_when",
+    "subagent_paused",
+];
+
+/// Exact keys, not LIKE: a session id may contain `_`, `%` or `:`.
+fn delete_session_meta(tx: &Transaction<'_>, session_id: &str) -> Result<(), StoreError> {
+    let mut delete = tx.prepare_cached("DELETE FROM meta WHERE key = ?1 || ':' || ?2")?;
+    for prefix in SESSION_META_PREFIXES {
+        delete.execute([prefix, session_id])?;
+    }
+    Ok(())
+}
+
 fn collect_hashes(
     tx: &Transaction<'_>,
     sql: &str,
@@ -367,6 +404,8 @@ pub fn delete_session_in_tx(
             SELECT 'backend_anchor:'||?1||':'||id FROM run WHERE session_id=?1
             UNION SELECT 'backend_anchor:'||?1||':'||run_id FROM event
                WHERE stream_id=?1 AND run_id IS NOT NULL
+            UNION SELECT 'team_exact_check:'||id FROM job WHERE session_id=?1
+               OR parent_run_id IN (SELECT id FROM run WHERE session_id=?1)
          )",
         [session_id],
     )?;
@@ -456,14 +495,9 @@ pub fn delete_session_in_tx(
         [session_id],
     )?;
 
-    tx.execute(
-        "DELETE FROM meta WHERE key IN ('auto_selection:'||?1, 'auto_slump_protection:'||?1,
-                                        'pending_slump:'||?1, 'cache_activity:'||?1,
-                                        'cache_keepalive_baseline_v1:'||?1,
-                                        'provider_resume:agy:'||?1, 'provider_resume:claude-bridge:'||?1,
-                                        'job_wake_paused:'||?1,'job_stop_fence:'||?1)",
-        [session_id],
-    )?;
+    delete_session_meta(tx, session_id)?;
+    // Not tied to the session by a foreign key either.
+    tx.execute("DELETE FROM permission_always_rule WHERE session_id = ?1", [session_id])?;
     tx.execute("DELETE FROM session WHERE id = ?1", [session_id])?;
     tx.execute("DELETE FROM event WHERE stream_id = ?1", [session_id])?;
     tx.execute(

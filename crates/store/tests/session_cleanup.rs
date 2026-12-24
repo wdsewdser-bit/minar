@@ -350,6 +350,64 @@ fn cannot_delete_session_with_active_run() {
     store.shutdown().unwrap();
 }
 
+/// Every per-session row that carries text or state of the session, under the key its writer uses.
+#[test]
+fn deleting_a_session_removes_all_of_its_meta_rows_and_permission_rules() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+    store.create_workspace(WorkspaceId::new("w"), "w", "w", 0).unwrap();
+    let left: Vec<String> = store
+        .write_with(|tx, root| {
+            for sid in ["gone", "kept"] {
+                tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES (?1,'session',0)", [sid])?;
+                tx.execute(
+                    "INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                     VALUES (?1,'w','A','mock','m','{}','{}','{}','idle',0,0)",
+                    [sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO job(id,session_id,kind,state,spec_json,created_at_ms,updated_at_ms) VALUES ('job-'||?1,?1,'subagent','succeeded','{}',0,0)",
+                    [sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO permission_always_rule(session_id,action,directory,command_prefix,created_at_ms) VALUES (?1,'bash','w','cargo',0)",
+                    [sid],
+                )?;
+                for key in [
+                    "agy_route",
+                    "auto_selection",
+                    "claude_native_model",
+                    "claude_window",
+                    "context_ack:agy",
+                    "context_ack:claude-bridge",
+                    "evidence_read_meter",
+                    "ledger_nudge",
+                    "persistent_quota_rejection",
+                    "provider_resume:claude",
+                    "subagent_done_when",
+                    "subagent_paused",
+                ] {
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES (?1||':'||?2,'{}')", [key, sid])?;
+                }
+                tx.execute("INSERT INTO meta(key,value_json) VALUES ('team_exact_check:job-'||?1,'{}')", [sid])?;
+            }
+            delete_session_in_tx(tx, root, "gone", Some(0))?;
+            let mut rows = tx.prepare(
+                "SELECT key FROM meta WHERE key GLOB '*gone*' UNION ALL SELECT command_prefix FROM permission_always_rule WHERE session_id='gone'",
+            )?;
+            let left = rows.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let kept: i64 = tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM meta WHERE key GLOB '*kept') + (SELECT COUNT(*) FROM permission_always_rule)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(kept, 14, "rows of another session must stay");
+            Ok(left)
+        })
+        .unwrap();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}
+
 #[test]
 fn hard_delete_removes_only_owned_cache_records_and_backend_anchors() {
     let dir = TempDir::new().unwrap();
