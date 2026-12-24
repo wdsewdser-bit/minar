@@ -280,15 +280,6 @@ fn canonical_blobs(
     )
 }
 
-/// Preserve a previously sent prefix verbatim while rebuilding only the active tail.
-pub fn retain_epoch_prefix(assembled: &mut AssembledContext, system_layers: Vec<String>, tools_schema: Value) {
-    assembled.budget.refresh_prefix(&system_layers, &tools_schema);
-    assembled.system_layers = system_layers;
-    assembled.tools_schema = tools_schema;
-    (assembled.canonical_blob, assembled.prefix_blob) =
-        canonical_blobs(assembled.epoch_no, &assembled.system_layers, &assembled.tools_schema, &assembled.messages);
-}
-
 fn split_mcp_sort_key(name: &str) -> (&str, &str) {
     if let Some(rest) = name.strip_prefix("mcp__") {
         if let Some((srv, tool)) = rest.split_once("__") {

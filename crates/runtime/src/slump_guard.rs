@@ -107,15 +107,6 @@ impl SlumpGuard {
         matches!(tool_name, "h.edit" | "h.bash" | "edit" | "bash")
     }
 
-    /// 工具调用成功时调用：仅当 `tool_name` 为被计数操作（`h.edit` / `h.bash`）时清零连续失败计数；
-    /// `h.read` / `h.grep` 等只读调用成功不清零。
-    /// Record a tool success: resets streak only for tracked ops (`h.edit`, `h.bash`), not readonly tools.
-    pub fn record_tool_success(&mut self, tool_name: &str) {
-        if Self::is_tracked_tool(tool_name) {
-            self.consecutive_failures = 0;
-        }
-    }
-
     /// 当工具内部（如 `Compact2` 下的 `run_code`）确认执行了成功的 `h.edit`/`h.bash` 操作时清零连续失败计数。
     /// Reset streak when a composite tool (e.g. `run_code` in `Compact2`) executed a successful tracked op.
     pub fn record_tracked_success(&mut self) {

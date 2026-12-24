@@ -94,11 +94,6 @@ impl ContextAssemblyConfig {
         self
     }
 
-    pub fn with_project_instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.project_instructions = instructions.into();
-        self
-    }
-
     pub fn with_directory_tree(mut self, tree: impl Into<String>) -> Self {
         self.directory_tree = tree.into();
         self
@@ -106,11 +101,6 @@ impl ContextAssemblyConfig {
 
     pub fn with_mcp_skills_index(mut self, entries: Vec<String>) -> Self {
         self.mcp_skills_index = entries;
-        self
-    }
-
-    pub fn with_available_tier_models(mut self, models: BTreeMap<Tier, Vec<String>>) -> Self {
-        self.available_tier_models = models;
         self
     }
 

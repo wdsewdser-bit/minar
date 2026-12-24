@@ -574,15 +574,18 @@ fn test_context_config(model_window: u64, limits: ContextLimits) -> ContextAssem
     let mut tier_models = BTreeMap::new();
     tier_models.insert(Tier::Med, vec!["work".to_string()]);
     tier_models.insert(Tier::High, vec!["high".to_string()]);
-    ContextAssemblyConfig::new("LAYER1: Follow strict workspace safety & minimal diffs.")
+    let config = ContextAssemblyConfig::new("LAYER1: Follow strict workspace safety & minimal diffs.")
         .with_model_window(model_window)
         .with_max_output_reserve(2_000)
         .with_limits(limits)
-        .with_project_instructions("AGENTS.md: Rust monorepo using harness-store & harness-runtime.")
         .with_directory_tree("crates/\n  context/\n  runtime/\n  store/")
         .with_mcp_skills_index(vec!["fs.read".to_string(), "fs.edit".to_string()])
-        .with_available_tier_models(tier_models)
-        .with_auto_handoff_on_force(false)
+        .with_auto_handoff_on_force(false);
+    ContextAssemblyConfig {
+        project_instructions: "AGENTS.md: Rust monorepo using harness-store & harness-runtime.".into(),
+        available_tier_models: tier_models,
+        ..config
+    }
 }
 
 #[derive(Clone)]

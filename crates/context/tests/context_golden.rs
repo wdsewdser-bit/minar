@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use harness_context::{
-    assemble_rewind_squash, assemble_sandwich, build_skeletal_tower, dehydrate_long_code_blocks,
-    effective_context_limit, evaluate_handoff, extract_notes_with_seqs, fold_expired_images, should_mark_tx_start,
-    strip_historical_thinking, AssembledContext, ChapterCard, HandoffAction, HandoffReason, HotFileEntry,
-    LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput, SandwichInput, SkeletalTowerInput,
-    SquashOutcome, SquashedFileDiff, TowerBudget, DEFAULT_IMAGE_TTL_TURNS, SQUASH_EXCERPT_SIDE_CHARS,
-    SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
+    assemble_rewind_squash, assemble_sandwich, assemble_sandwich_with_prefix_and_patch, build_skeletal_tower,
+    dehydrate_long_code_blocks, effective_context_limit, evaluate_handoff, extract_notes_with_seqs,
+    fold_expired_images, should_mark_tx_start, strip_historical_thinking, AssembledContext, ChapterCard, HandoffAction,
+    HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput, SandwichInput,
+    SkeletalTowerInput, SquashOutcome, SquashedFileDiff, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
+    SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 use harness_types::backend::{BackendCommand, RequestCapabilities};
 use harness_types::events::{BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role};
@@ -560,15 +560,18 @@ fn an_assembled_request_can_move_between_this_release_and_older_ones() {
 
 #[test]
 fn retained_prefix_refreshes_the_budget_for_final_system_and_selected_tools() {
-    use harness_context::sandwich::{estimate_tool_schema_tokens, retain_epoch_prefix};
+    use harness_context::sandwich::estimate_tool_schema_tokens;
     let mut caps = RequestCapabilities::claude_subscription();
     caps.min_cacheable_prefix_tokens = Some(1024);
-    let mut assembled = assemble_sandwich(&small_input(caps));
-    let layer4 = assembled.budget.layer4_tokens;
+    let layer4 = assemble_sandwich(&small_input(caps.clone())).budget.layer4_tokens;
+    let assemble_with = |layers: &[String], schema: &Value| {
+        let input = small_input(caps.clone());
+        assemble_sandwich_with_prefix_and_patch(input, Some(layers.to_vec()), Some(schema.clone()), |_| {})
+    };
     let layers = vec!["字".repeat(9_000), "rules".into(), "tower".into(), "extra".into()];
     let schema = json!({"mode":"retained","tools":[{"name":"lookup","description":"工".repeat(1100)}]});
     let system: u64 = layers.iter().map(|s| harness_context::estimate_tokens(s)).sum();
-    retain_epoch_prefix(&mut assembled, layers.clone(), schema.clone());
+    let assembled = assemble_with(&layers, &schema);
     let overhead = assembled.budget.bridge_overhead.counted_overhead_tokens;
     assert_eq!(assembled.budget.layer1_tokens, 9_000 + overhead);
     assert_eq!(assembled.budget.additional_system_tokens, 2);
@@ -580,7 +583,7 @@ fn retained_prefix_refreshes_the_budget_for_final_system_and_selected_tools() {
     assert_eq!(assembled.tools_schema, schema);
     assert_blobs_hash_the_request(&assembled);
 
-    retain_epoch_prefix(&mut assembled, vec!["OK".into()], json!({"tools":[]}));
+    let assembled = assemble_with(&["OK".into()], &json!({"tools":[]}));
     assert!(!assembled.budget.bridge_overhead.meets_min_cacheable_prefix);
     assert!(assembled.budget.layer1_within_cap);
     assert_eq!(assembled.budget.tool_schema_tokens, 0);

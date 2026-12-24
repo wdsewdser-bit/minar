@@ -449,7 +449,7 @@ impl TierRouter {
             && effective_lossless;
         if armed_lossless_in_place {
             let is_temporary = selector.duration != OverrideDuration::Pinned;
-            self.cache_guard.arm_in_place_thinking_switch_with_kind(
+            self.cache_guard.arm_in_place_thinking_switch(
                 &target.provider_id,
                 &target.model_id,
                 effective_lossless,
@@ -622,7 +622,7 @@ impl TierRouter {
             && from.thinking != to.thinking
             && self.cache_guard.effective_lossless_thinking_switch(&to.provider_id, &to.model_id, true)
         {
-            self.cache_guard.arm_in_place_thinking_switch_with_kind(&to.provider_id, &to.model_id, true, false);
+            self.cache_guard.arm_in_place_thinking_switch(&to.provider_id, &to.model_id, true, false);
         }
 
         let event = PersistentEvent::EffortChanged {

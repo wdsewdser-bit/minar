@@ -1019,7 +1019,8 @@ fn slump_guard_single_failure_and_intermediate_success_do_not_escalate() {
     assert_eq!(guard.consecutive_failures(), 1);
 
     // 中间被计数操作成功清零 / Tracked tool success resets streak to zero.
-    guard.record_tool_success("h.edit");
+    assert!(SlumpGuard::is_tracked_tool("h.edit"));
+    guard.record_tracked_success();
     assert_eq!(guard.consecutive_failures(), 0);
 
     // 再来 1 次报错仍不提档 / Another single failure does not escalate.
@@ -1987,7 +1988,7 @@ fn cache_guard_invalidates_and_prunes_on_capability_table_version_change() {
         Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
     );
     g_v1.observe_usage(&claude, "opus", 10_000);
-    g_v1.arm_in_place_thinking_switch(&claude, "opus", true);
+    g_v1.arm_in_place_thinking_switch(&claude, "opus", true, true);
     assert!(g_v1.observe_usage(&claude, "opus", 3_000).is_some());
 
     // 能力表升级至 v2 后重新加载：v1 降级自动失效（视为不存在）。
@@ -2000,7 +2001,7 @@ fn cache_guard_invalidates_and_prunes_on_capability_table_version_change() {
 
     // v2 下触发一次新的写入（例如 haiku 降级），应顺带从磁盘清除旧的 v1 条目。
     g_v2.observe_usage(&claude, "haiku", 8_000);
-    g_v2.arm_in_place_thinking_switch(&claude, "haiku", true);
+    g_v2.arm_in_place_thinking_switch(&claude, "haiku", true, true);
     assert!(g_v2.observe_usage(&claude, "haiku", 2_000).is_some());
 
     let raw = store.read_raw_entries().expect("read raw");
@@ -2023,7 +2024,7 @@ fn cache_guard_expires_after_7_days_and_prunes_on_next_write() {
         Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
     );
     g1.observe_usage(&claude, "opus", 10_000);
-    g1.arm_in_place_thinking_switch(&claude, "opus", true);
+    g1.arm_in_place_thinking_switch(&claude, "opus", true, true);
     assert!(g1.observe_usage(&claude, "opus", 4_000).is_some());
 
     // 第 6 天仍有效。
@@ -2047,7 +2048,7 @@ fn cache_guard_expires_after_7_days_and_prunes_on_next_write() {
 
     // 下次写入 haiku 时，已过期的 opus 条目应从磁盘文件中清除。
     g_day7.observe_usage(&claude, "haiku", 10_000);
-    g_day7.arm_in_place_thinking_switch(&claude, "haiku", true);
+    g_day7.arm_in_place_thinking_switch(&claude, "haiku", true, true);
     assert!(g_day7.observe_usage(&claude, "haiku", 2_000).is_some());
 
     let raw = store.read_raw_entries().expect("read raw");
@@ -2842,7 +2843,7 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
         ToolExecResult::ok_readonly("run_code readonly ok"),
         fail_sig(),
         fail_sig(),
-        ToolExecResult::ok_readonly("run_code edited ok").with_tracked_op_succeeded(true),
+        ToolExecResult { tracked_op_succeeded: true, ..ToolExecResult::ok_readonly("run_code edited ok") },
         fail_sig(),
     ]);
 

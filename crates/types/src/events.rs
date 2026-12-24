@@ -773,14 +773,6 @@ pub enum LiveFieldChange {
 }
 
 impl LiveFieldChange {
-    fn between(old: &str, new: &str) -> Option<Self> {
-        match new.strip_prefix(old) {
-            Some("") => None,
-            Some(suffix) => Some(Self::Append(suffix.to_owned())),
-            None => Some(Self::Replace(new.to_owned())),
-        }
-    }
-
     fn apply(self, field: &mut String) {
         match self {
             Self::Append(suffix) => field.push_str(&suffix),
@@ -794,25 +786,6 @@ fn advances_rev(base: &str, next: &str) -> bool {
 }
 
 impl LiveBlock {
-    pub fn delta_from(&self, base: &Self) -> Option<LiveBlockDelta> {
-        if self.session_id != base.session_id
-            || self.message_id != base.message_id
-            || !advances_rev(&base.rev, &self.rev)
-        {
-            return None;
-        }
-        Some(LiveBlockDelta {
-            session_id: self.session_id.clone(),
-            message_id: self.message_id.clone(),
-            base_rev: base.rev.clone(),
-            rev: self.rev.clone(),
-            text: LiveFieldChange::between(&base.text, &self.text),
-            reasoning: LiveFieldChange::between(&base.reasoning, &self.reasoning),
-            thinking_tokens: (self.thinking_tokens != base.thinking_tokens).then(|| self.thinking_tokens.unwrap_or(0)),
-            updated_at_ms: (self.updated_at_ms != base.updated_at_ms).then(|| self.updated_at_ms.unwrap_or(0)),
-        })
-    }
-
     /// Do not guess when the baseline is missing or a delta is duplicated.
     pub fn apply_delta(&mut self, delta: LiveBlockDelta) -> bool {
         if self.session_id != delta.session_id

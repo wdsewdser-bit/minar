@@ -336,13 +336,6 @@ impl ToolExecResult {
         self.harness_notes.iter().any(|(src, _)| src == "behavior_gate_soft_reject")
     }
 
-    /// 标记本次调用（例如 `Compact2` 下的 `run_code`）内部执行了成功的 `h.edit`/`h.bash` 操作。
-    /// Mark that this tool call executed a successful tracked op (`h.edit`/`h.bash`).
-    pub fn with_tracked_op_succeeded(mut self, succeeded: bool) -> Self {
-        self.tracked_op_succeeded = succeeded;
-        self
-    }
-
     /// 附加本次工具调用产生的热文件工作集条目 / Attach hot-file workset entries from this tool call.
     pub fn with_hot_files(mut self, hot_files: Vec<HotFileEntry>) -> Self {
         self.hot_files = hot_files;
