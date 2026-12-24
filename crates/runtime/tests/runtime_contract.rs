@@ -19,7 +19,8 @@ use harness_runtime::{
     CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED,
     SLUMP_HEADER,
 };
-use harness_types::events::{EphemeralNotification, PersistentEvent, PreflightCompileStatus, RunStatus};
+use harness_types::events::{PersistentEvent, PreflightCompileStatus, RunStatus};
+use harness_types::live::EphemeralNotification;
 use harness_types::rpc::CompactMode;
 use harness_types::{
     CallId, HarnessFeatures, ModelPoolItem, ModelSelector, OverrideDuration, ProviderError, ProviderId, RejectionCode,

@@ -17,8 +17,9 @@ use harness_runtime::{
 use harness_store::{
     CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreConfig, StoreError,
 };
-use harness_types::events::{Block, PinTargetKind, PreflightCompileStatus, RunStatus};
+use harness_types::events::{PinTargetKind, PreflightCompileStatus, RunStatus};
 use harness_types::features::ContextLimits;
+use harness_types::message::Block;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
     CallId, ChangeId, EventId, HarnessFeatures, ModelEvent, ModelPoolItem, PreparedRequest, ProviderError, ProviderId,
@@ -376,7 +377,8 @@ async fn automatic_squash_after_native_handoff_without_fresh_anchor_keeps_histor
 
 #[test]
 fn tower_chapter_keeps_opening_and_final_conclusion() {
-    use harness_types::{events::Provenance, Block, Message, MessageId, Role};
+    use harness_types::message::Provenance;
+    use harness_types::{Block, Message, MessageId, Role};
     let seqs = (1..=8).collect::<Vec<u64>>();
     let messages = seqs
         .iter()
@@ -3471,7 +3473,7 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
     assert!(!ws_root.join("d.txt").exists());
 }
 
-fn assert_tool_calls_paired(messages: &[harness_types::events::Message], label: &str) {
+fn assert_tool_calls_paired(messages: &[harness_types::message::Message], label: &str) {
     let results: Vec<&CallId> = messages
         .iter()
         .flat_map(|m| m.blocks.iter())

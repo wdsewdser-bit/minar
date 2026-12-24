@@ -7,10 +7,7 @@ use harness_types::backend::{
     ThinkingTextAvailability, TokenUsage,
 };
 use harness_types::errors::{RejectionCode, RejectionError, RpcErrorCode};
-use harness_types::events::{
-    BlobRef, Block, ContextActivationReason, Message, NativeItem, NoteTag, PersistentEvent, PrefetchedSlice,
-    Provenance, Role, PERSISTENT_EVENT_TYPES,
-};
+use harness_types::events::{ContextActivationReason, PersistentEvent, PERSISTENT_EVENT_TYPES};
 use harness_types::features::{
     tool_surface, ContextLimits, ContextThresholds, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
     ToolSurfaceMode, HANDOFF_RESERVE_TOKENS,
@@ -18,6 +15,7 @@ use harness_types::features::{
 use harness_types::ids::{
     CallId, CheckpointId, DeviceId, EpochId, MessageId, PolicyId, ProviderId, QuotaBucketId, SessionId, WorkspaceId,
 };
+use harness_types::message::{BlobRef, Block, Message, NativeItem, NoteTag, PrefetchedSlice, Provenance, Role};
 use harness_types::rpc::{InitializeParams, RpcMethod};
 use harness_types::tiers::{ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
 use serde::{Deserialize, Serialize};

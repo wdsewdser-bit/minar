@@ -1,6 +1,6 @@
 //! Tier 2: one short card per old chapter.
 
-use harness_types::events::{Block, Message, Role};
+use harness_types::message::{Block, Message, Role};
 
 use super::tier3::dehydrate_long_code_blocks;
 use super::types::ChapterCard;

@@ -18,7 +18,7 @@ pub mod sandwich;
 pub mod skeletal_tower;
 mod tool_images;
 
-use harness_types::events::{Block, Message};
+use harness_types::message::{Block, Message};
 
 pub use handoff_policy::{
     compute_handoff_input_usage, effective_context_limit, evaluate_handoff, evaluate_handoff_at_limit, HandoffAction,

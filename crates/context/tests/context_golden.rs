@@ -12,9 +12,9 @@ use harness_context::{
     SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 use harness_types::backend::{BackendCommand, RequestCapabilities};
-use harness_types::events::{BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role};
 use harness_types::features::{ContextLimits, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch};
 use harness_types::ids::{CallId, CheckpointId, DeviceId, MessageId};
+use harness_types::message::{BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role};
 use harness_types::tiers::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

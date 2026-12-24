@@ -1,6 +1,6 @@
 //! Tier 3: the recent conversation, reduced to what was said.
 
-use harness_types::events::{Block, Message, Role};
+use harness_types::message::{Block, Message, Role};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::tier1::format_extracted_note;

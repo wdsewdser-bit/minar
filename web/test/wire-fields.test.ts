@@ -10,7 +10,7 @@ function keys(name: string) {
   assert.ok(decl, name);
   return decl.members.map((m) => m.name!.getText(types)).sort();
 }
-const events = source("../../crates/types/src/events.rs");
+const live = source("../../crates/types/src/live.rs");
 const replay = source("../../crates/server-export/src/replay.rs");
 function fields(file: string, name: string) {
   const body = file.split("pub struct " + name + " {")[1]?.split(/^}/m)[0];
@@ -28,10 +28,10 @@ test("events and live blocks have the keys that the server sends", () => {
   const event = replay.match(/json_object\(('event_id',.*?)\) END/)?.[1];
   assert.ok(event, "the event of the replay query");
   assert.deepEqual(keys("DurableEvent"), Array.from(event.matchAll(/'(\w+)',/g), (m) => m[1]).sort());
-  assert.deepEqual(keys("LiveBlockDelta"), fields(events, "LiveBlockDelta").sort());
+  assert.deepEqual(keys("LiveBlockDelta"), fields(live, "LiveBlockDelta").sort());
   // role is a legacy display hint, not part of the v1 live block.
   assert.deepEqual(
     keys("LiveBlock").filter((k) => k !== "role"),
-    fields(events, "LiveBlock").sort(),
+    fields(live, "LiveBlock").sort(),
   );
 });

@@ -18,9 +18,9 @@ use harness_tools::files::{atomic_remove_file, atomic_write_bytes_cas, file_writ
 use harness_tools::ToolsError;
 use harness_types::clock;
 use harness_types::events::{
-    Block, ContextActivationReason, FileChangePhase, NoteSource, PersistentEvent, PinTargetKind,
-    PreflightCompileStatus, Provenance, Role,
+    ContextActivationReason, FileChangePhase, NoteSource, PersistentEvent, PinTargetKind, PreflightCompileStatus,
 };
+use harness_types::message::{Block, Provenance, Role};
 use harness_types::rpc::RevertMode;
 use harness_types::{
     BlobRef, CallId, ChangeId, ChapterId, CheckpointId, EpochId, HarnessFeatures, Message, MessageId, NoteId,

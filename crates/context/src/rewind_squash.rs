@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 
 use harness_types::backend::{BackendCommand, RequestCapabilities, SquashStrategy};
 use harness_types::errors::{RejectionCode, RejectionError};
-use harness_types::events::{Block, Message, NoteTag, PreflightCompileStatus, Provenance, Role};
+use harness_types::events::PreflightCompileStatus;
 use harness_types::features::HarnessFeatures;
 use harness_types::ids::{CheckpointId, MessageId};
+use harness_types::message::{Block, Message, NoteTag, Provenance, Role};
 use serde::{Deserialize, Serialize};
 
 use crate::skeletal_tower::fold_expired_images;

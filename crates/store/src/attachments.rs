@@ -1,6 +1,6 @@
 //! Session-owned uploads. No caller-controlled filesystem paths; blob identity is authoritative.
 use crate::{session_cleanup::delete_unreferenced_blob_in_tx, Store, StoreError};
-use harness_types::events::BlobRef;
+use harness_types::message::BlobRef;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

@@ -1,6 +1,6 @@
 //! Replaces images that are too old to stay in the window by their description.
 
-use harness_types::events::{Block, Message, Role};
+use harness_types::message::{Block, Message, Role};
 
 use crate::normalize_message;
 

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::io::BufWriter;
 
 use harness_types::backend::{RequestCapabilities, SquashStrategy};
-use harness_types::events::{BlobRef, Block, Message, PrefetchedSlice, Provenance, Role};
 use harness_types::features::{ContextLimits, HarnessFeatures};
 use harness_types::ids::MessageId;
+use harness_types::message::{BlobRef, Block, Message, PrefetchedSlice, Provenance, Role};
 use harness_types::tiers::Tier;
 use harness_types::tool_schema::tool_surface_for_features;
 use serde::{Deserialize, Serialize};

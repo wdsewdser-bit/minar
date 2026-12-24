@@ -11,10 +11,11 @@ use harness_runtime::{
     ActorCompactRequest, IdleSquashContext, RoutingMode, SessionActorConfig, SessionActorHandle, SquashDecision,
     SquashSkipReason, TurnRequest,
 };
+use harness_types::events::{PersistentEvent, PreflightCompileStatus, RunStatus};
+use harness_types::features::ContextLimits;
+use harness_types::message::Block;
+use harness_types::rpc::CompactMode;
 use harness_types::{
-    events::{Block, PersistentEvent, PreflightCompileStatus, RunStatus},
-    features::ContextLimits,
-    rpc::CompactMode,
     EphemeralNotification, HarnessFeatures, ModelEvent, ModelSelector, OverrideDuration, RequestCapabilities,
     SessionId, ThinkingLevel, TokenUsage, WorkspaceId,
 };

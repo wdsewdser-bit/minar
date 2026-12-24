@@ -9,7 +9,8 @@ use harness_context::{
     ChapterCard, HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
     SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
-use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
+use harness_types::events::PinTargetKind;
+use harness_types::message::{Block, PrefetchedSlice};
 use harness_types::{
     BlobRef, EpochId, HarnessFeatures, Message, MessageId, Provenance, RequestCapabilities, Role, Tier,
 };

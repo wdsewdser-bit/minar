@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use harness_types::events::{Block, Message, NoteTag};
+use harness_types::message::{Block, Message, NoteTag};
 use harness_types::MessageId;
 
 use super::types::{HotFileEntry, LedgerNoteEntry, SkeletalTowerInput};

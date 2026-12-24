@@ -22,7 +22,8 @@ use harness_context::{
 use harness_store::{Store, StoreError};
 use harness_tools::ToolsError;
 use harness_types::backend::StableDeveloperPrefix;
-use harness_types::events::{PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus};
+use harness_types::events::{PinTargetKind, PreflightCompileStatus, RunStatus};
+use harness_types::message::PrefetchedSlice;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::tool_schema::tool_surface_for_features;
 use harness_types::{

@@ -1,6 +1,6 @@
 //! What the tower is built from, and what comes out.
 
-use harness_types::events::Message;
+use harness_types::message::Message;
 use serde::{Deserialize, Serialize};
 
 use super::image_fold::DEFAULT_IMAGE_TTL_TURNS;

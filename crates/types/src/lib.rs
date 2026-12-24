@@ -12,6 +12,8 @@ pub mod events;
 pub mod features;
 pub mod handoff_prompt;
 pub mod ids;
+pub mod live;
+pub mod message;
 pub mod rpc;
 pub mod text;
 pub mod tiers;
@@ -25,8 +27,7 @@ pub use backend::{
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode};
 pub use events::{
-    format_harness_note, BlobRef, Block, EphemeralNotification, HandoffTrigger, JobNotificationPayload, Message,
-    NativeItem, NoteTag, PersistentEvent, PrefetchedSlice, Provenance, Role, ToolResultDisplay, TurnUsageSummary,
+    HandoffTrigger, JobNotificationPayload, PersistentEvent, ToolResultDisplay, TurnUsageSummary,
     PERSISTENT_EVENT_TYPES,
 };
 pub use features::{
@@ -37,6 +38,10 @@ pub use ids::{
     CallId, ChangeId, ChapterId, CheckpointId, ClientInstanceId, CommandId, DaemonId, DeviceId, EpochId, EventId,
     InputId, JobId, MessageId, NoteId, OperationId, PermissionId, PolicyId, ProviderId, QuotaBucketId, RuleId, RunId,
     SessionId, StepId, StreamId, UsageId, WorkspaceId,
+};
+pub use live::EphemeralNotification;
+pub use message::{
+    format_harness_note, BlobRef, Block, Message, NativeItem, NoteTag, PrefetchedSlice, Provenance, Role,
 };
 pub use rpc::{ClientInfo, CompactMode, DeviceScope, InitializeParams, ProtocolVersionRange, RevertMode, RpcMethod};
 pub use tiers::{

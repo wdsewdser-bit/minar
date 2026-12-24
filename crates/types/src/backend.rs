@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::events::{Message, NativeItem};
 use crate::ids::{CallId, CheckpointId, ProviderId, QuotaBucketId, RunId, SessionId, StepId};
+use crate::message::{Message, NativeItem};
 use crate::tiers::{ThinkingLevel, Tier};
 
 /// Whether a provider kind runs through the Claude bridge. Old config files say "claude".
