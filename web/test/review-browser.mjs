@@ -26,6 +26,7 @@ async function until(fn) {
   }
   throw new Error("Condition timed out: " + fn);
 }
+// biome-ignore lint/suspicious/noConfusingLabels: leaves the checks early while finally still cleans up
 browserChecks: try {
   await vite.listen();
   chrome = spawn(

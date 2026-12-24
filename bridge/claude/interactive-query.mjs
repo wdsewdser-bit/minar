@@ -549,6 +549,7 @@ export function createInteractiveQuery({
           if (!(await Promise.race([exited.then(() => true), delay(killMs, false, { ref: false })]))) {
             const error = ptyError("PTY_EXIT_UNCONFIRMED", "Could not confirm termination of the Claude PTY host");
             done(error);
+            // biome-ignore lint/correctness/noUnsafeFinally: a child that may still run outranks the original error
             throw error;
           }
         }

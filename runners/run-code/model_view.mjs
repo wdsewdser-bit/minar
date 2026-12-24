@@ -108,7 +108,7 @@ export function blake3Hex(input) {
   let chunkCounter = 0;
   let chunkCv = new Uint32Array(IV);
   let blocksCompressed = 0;
-  let block = new Uint8Array(BLOCK_LEN);
+  const block = new Uint8Array(BLOCK_LEN);
   let blockLen = 0;
 
   function pushStack(cv) {

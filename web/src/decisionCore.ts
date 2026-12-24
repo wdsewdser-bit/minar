@@ -81,7 +81,7 @@ export function decisionNotice(settings: DecisionSettings): string | null {
 }
 export function prefetchAutoOffNotice(settings: DecisionSettings): string | null {
   const ao = settings.prefetch_auto_off;
-  if (!ao || !ao.active) return null;
+  if (!ao?.active) return null;
   return ao.reason || `近 ${ao.samples} 轮预取净收益为负（净收益 ${ao.net}），已自动将决策 API 分流降级为关闭`;
 }
 export function decisionPatch(s: DecisionSettings) {

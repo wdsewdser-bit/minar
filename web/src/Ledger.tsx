@@ -220,7 +220,7 @@ function NoteActionButtons(props: { record: LedgerRecord; actions?: NoteActions 
 
 function formatLooseText(record: LedgerRecord): string {
   const raw = record.text || record.content;
-  if (!raw || !raw.trim().startsWith("{")) return raw;
+  if (!raw?.trim().startsWith("{")) return raw;
   try {
     const obj = JSON.parse(raw);
     if (obj && typeof obj === "object" && !Array.isArray(obj)) {
@@ -462,70 +462,68 @@ export function LedgerTasks(props: {
     </Show>
   );
   return (
-    <>
-      <Show
-        when={openIds().length || closedIds().length || props.model.loose.length}
-        fallback={<p class="empty-hint">{props.emptyText}</p>}
-      >
-        <Show when={openIds().length || closedIds().length}>
-          <section class="lg-sec">
-            <div class="sec-head">
-              <h4>任务</h4>
-              <span class="count">{openIds().length} 个未结束</span>
-            </div>
-            <For each={openIds()} fallback={<p class="empty-hint">没有进行中的任务</p>}>
-              {(id) => <Card id={id} />}
-            </For>
-            <Show when={closedIds().length}>
-              <details
-                class="lg-closed"
-                open={isFoldOpen(closedKey())}
-                onToggle={(event) => setFoldOpen(closedKey(), event.currentTarget.open)}
-              >
-                <summary>
-                  <span class="chev" aria-hidden="true" />
-                  已结束 {closedIds().length} 个任务
-                </summary>
-                <Show when={isFoldOpen(closedKey())}>
-                  <For each={closedIds()}>{(id) => <Card id={id} />}</For>
-                </Show>
-              </details>
-            </Show>
-          </section>
-        </Show>
-        <Show when={props.model.loose.length}>
-          <section class="lg-sec">
-            <div class="sec-head">
-              <h4>其他笔记</h4>
-              <span class="count">{props.model.loose.length}</span>
-            </div>
-            <ul class="lg-loose">
-              <For each={props.model.loose}>
-                {(record) => (
-                  <li class="lg-note">
-                    <div class="lg-meta">
-                      <Show when={record.kind}>
-                        <span class="tag">{NOTE_KINDS[record.kind!] ?? record.kind}</span>
-                      </Show>
-                      <StatusChip status={record.status} />
-                      <Flags record={record} />
-                      <Evidence record={record} />
-                      <span class="spacer" />
-                      <PinButton record={record} pin={props.pin} />
-                      <NoteActionButtons record={record} actions={props.noteActions} />
-                    </div>
-                    <LongText
-                      text={formatLooseText(record)}
-                      foldId={props.foldPrefix + ":note:" + (record.noteId ?? record.seq)}
-                    />
-                  </li>
-                )}
-              </For>
-            </ul>
-          </section>
-        </Show>
+    <Show
+      when={openIds().length || closedIds().length || props.model.loose.length}
+      fallback={<p class="empty-hint">{props.emptyText}</p>}
+    >
+      <Show when={openIds().length || closedIds().length}>
+        <section class="lg-sec">
+          <div class="sec-head">
+            <h4>任务</h4>
+            <span class="count">{openIds().length} 个未结束</span>
+          </div>
+          <For each={openIds()} fallback={<p class="empty-hint">没有进行中的任务</p>}>
+            {(id) => <Card id={id} />}
+          </For>
+          <Show when={closedIds().length}>
+            <details
+              class="lg-closed"
+              open={isFoldOpen(closedKey())}
+              onToggle={(event) => setFoldOpen(closedKey(), event.currentTarget.open)}
+            >
+              <summary>
+                <span class="chev" aria-hidden="true" />
+                已结束 {closedIds().length} 个任务
+              </summary>
+              <Show when={isFoldOpen(closedKey())}>
+                <For each={closedIds()}>{(id) => <Card id={id} />}</For>
+              </Show>
+            </details>
+          </Show>
+        </section>
       </Show>
-    </>
+      <Show when={props.model.loose.length}>
+        <section class="lg-sec">
+          <div class="sec-head">
+            <h4>其他笔记</h4>
+            <span class="count">{props.model.loose.length}</span>
+          </div>
+          <ul class="lg-loose">
+            <For each={props.model.loose}>
+              {(record) => (
+                <li class="lg-note">
+                  <div class="lg-meta">
+                    <Show when={record.kind}>
+                      <span class="tag">{NOTE_KINDS[record.kind!] ?? record.kind}</span>
+                    </Show>
+                    <StatusChip status={record.status} />
+                    <Flags record={record} />
+                    <Evidence record={record} />
+                    <span class="spacer" />
+                    <PinButton record={record} pin={props.pin} />
+                    <NoteActionButtons record={record} actions={props.noteActions} />
+                  </div>
+                  <LongText
+                    text={formatLooseText(record)}
+                    foldId={props.foldPrefix + ":note:" + (record.noteId ?? record.seq)}
+                  />
+                </li>
+              )}
+            </For>
+          </ul>
+        </section>
+      </Show>
+    </Show>
   );
 }
 

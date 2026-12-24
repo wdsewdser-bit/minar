@@ -949,7 +949,7 @@ function handleExec(msg) {
 }
 
 function handleRpcResult(msg) {
-  if (!activeCall || !activeCall.active) return;
+  if (!activeCall?.active) return;
   if (msg.call_id && msg.call_id !== activeCall.callId) return;
   const reqId = String(msg.req_id ?? "");
   const pending = activeCall.pendingRpc.get(reqId);
@@ -1017,7 +1017,7 @@ function handleRpcResult(msg) {
     }
   }
 
-  if (activeCall && activeCall.draining && activeCall.pendingRpc.size === 0 && !activeCall.settled) {
+  if (activeCall?.draining && activeCall.pendingRpc.size === 0 && !activeCall.settled) {
     activeCall.completeDrain?.();
   }
 }

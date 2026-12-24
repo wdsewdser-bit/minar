@@ -862,6 +862,7 @@ details.raw pre {
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
   height: 100vh;
+  /* biome-ignore lint/suspicious/noDuplicateProperties: 100vh is the fallback for browsers without dvh */
   height: 100dvh;
   overflow: hidden;
   overflow: clip;

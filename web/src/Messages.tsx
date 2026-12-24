@@ -604,7 +604,10 @@ export function MessageList(props: MessageListProps) {
     return undefined;
   });
   // 窗口化渲染：每个会话一份高度表 / Windowed rendering keeps one height table per session.
-  const slotWindow = createMemo(() => (props.session?.session_id, new SlotWindow()));
+  const slotWindow = createMemo(() => {
+    void props.session?.session_id;
+    return new SlotWindow();
+  });
   const activeTurnId = () => (props.session?.activeRunId ? (turns().runningAnchor ?? lastInput()) : undefined);
   /** 会话里最后一次结束是否被截断；只挂在最后一个回合下 / Truncation of the session's last finished run, shown under the last turn only. */
   const lastTruncation = createMemo(() => turnTruncation(events()));
@@ -820,7 +823,7 @@ export function MessageList(props: MessageListProps) {
                         notices={turnTailNoticesFor(id)}
                         truncation={
                           lastTurnInput() === id &&
-                          !!lastTruncation() &&
+                          lastTruncation() &&
                           inputRunIds().get(id) === lastTruncation()?.runId
                             ? lastTruncation()
                             : null

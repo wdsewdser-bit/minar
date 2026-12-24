@@ -208,7 +208,7 @@ function parseRunCodeAppliedChanges(d: Record<string, unknown>): Record<string, 
   const display = d.display && typeof d.display === "object" ? (d.display as Record<string, unknown>) : null;
   const candidates = [typeof out === "string" ? out : "", typeof display?.body === "string" ? display.body : ""];
   for (const raw of candidates) {
-    if (!raw || !raw.includes("applied_changes")) continue;
+    if (!raw?.includes("applied_changes")) continue;
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (Array.isArray(parsed?.applied_changes)) {

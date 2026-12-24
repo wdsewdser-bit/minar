@@ -171,7 +171,7 @@ class Builder {
   }
 
   drawFormatBits(mask: number): void {
-    let data = (ECC_M_BITS << 3) | mask;
+    const data = (ECC_M_BITS << 3) | mask;
     let rem = data;
     for (let i = 0; i < 10; i++) {
       rem = (rem << 1) ^ ((rem >>> 9) * 0x537);

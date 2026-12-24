@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, type JSX, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { CreateSessionDialog, DeleteSessionDialog, RenameSessionDialog } from "./AppDialogs.tsx";
 import { ApprovalInbox } from "./ApprovalInbox.tsx";
 import { AttachmentPicker } from "./AttachmentPicker.tsx";
@@ -826,7 +826,7 @@ export function App() {
     if (activeSessionId() !== sessionId || hit.archived) return false;
     const root = timelineContent();
     const node = root ? revealMessage(root, hit.message_id) : null;
-    if (!node || !node.getClientRects().length) return false;
+    if (!node?.getClientRects().length) return false;
     setHistorySearchSession(null);
     requestAnimationFrame(() => {
       if (activeSessionId() !== sessionId || !node.isConnected) return;
@@ -1184,7 +1184,7 @@ export function App() {
     });
   };
 
-  const titleDetails = createMemo((): Array<[string, any]> => {
+  const titleDetails = createMemo((): Array<[string, JSX.Element]> => {
     const s = activeSession();
     if (!s) return [];
     const t = sessionCrud.currentTarget();

@@ -164,7 +164,7 @@ test("queued SDK input stops only at the completed batch and resumes after resul
 });
 
 test("an unconfirmed stopped batch is reported explicitly instead of resuming silently", async () => {
-  const endpoint = http.createServer((req, res) => {
+  const endpoint = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ waiting: true }));
   });
@@ -258,7 +258,7 @@ for (const quota_run_id of [undefined, "quota-run"])
       const dir = mkdtempSync(join(tmpdir(), "cut-batch-"));
       const transcript_path = join(dir, "native.jsonl");
       writeFileSync(transcript_path, toolResultLine("only"));
-      const endpoint = http.createServer((req, res) => {
+      const endpoint = http.createServer((_req, res) => {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ waiting: true }));
       });
@@ -1026,7 +1026,7 @@ test("commit keeps optional metrics at 2 MiB and drops only metrics one byte ove
   });
   const bytes = (body) => Buffer.byteLength(JSON.stringify(body), "utf8");
   // Multi-byte and escaping characters make JS string length differ from wire bytes.
-  const prefix = '中💡\"\n';
+  const prefix = '中💡"\n';
   const atLimit = prefix + "x".repeat(cap - bytes(wire(prefix)));
   for (const over of [0, 1]) {
     const systemPrompt = atLimit + "x".repeat(over);

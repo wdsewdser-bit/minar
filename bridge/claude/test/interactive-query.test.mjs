@@ -236,7 +236,7 @@ test("spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
     12,
   );
   assert.deepEqual(f.inputs, [{ type: "input", text: "hello", paste: true }, { type: "kill" }]);
-  const { args, env, settings, mcp } = f.calls[0];
+  const { args, env, mcp } = f.calls[0];
   // The startup sweep finds a crashed bridge's token directory by this pid.
   assert.match(
     path.basename(path.dirname(args[args.indexOf("--mcp-config") + 1])),

@@ -7,6 +7,7 @@ const joined = (tokens: Token[]) => tokens.map((t) => t.text).join("");
 
 test("片段拼回去等于原文，不认识的语言和没有语言都原样返回", () => {
   const samples: [string, string][] = [
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the sample is source text
     ["ts", "const a = `tpl ${x}`; // c\n/* b */ let s = 'it\\'s';"],
     ["py", "def f(x):\n    '''doc'''\n    return x # c\n"],
     ["rust", "fn f<'a>(x: &'a str) -> char { 'x' }"],

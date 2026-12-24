@@ -7,13 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  HarnessRpcClient,
-  RPC_SUBPROTOCOL,
-  type RpcNotification,
-  type WsConstructor,
-  type WsLike,
-} from "../src/rpcCore.ts";
+import { HarnessRpcClient, RPC_SUBPROTOCOL, type RpcNotification, type WsConstructor } from "../src/rpcCore.ts";
 import type { DurableEvent, LiveBlock } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

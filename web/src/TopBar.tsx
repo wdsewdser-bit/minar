@@ -210,7 +210,7 @@ export function QuotaDetails(props: QuotaProps) {
 export function QuotaIndicator(props: QuotaProps) {
   const ids = () => currentBucketIds(props);
   const worst = () => worstQuotaPercent((ids() ?? props.order).map((id) => props.buckets[id]));
-  const showQuota = () => !props.current || !props.current.cache_only;
+  const showQuota = () => !props.current?.cache_only;
   const label = () => {
     const cur = props.current;
     if (!cur) return "额度";

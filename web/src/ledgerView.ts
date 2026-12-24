@@ -95,7 +95,7 @@ export interface TextBlock {
 }
 
 const PARAGRAPH_TARGET = 56;
-const SENTENCE_BREAK = /(?<=[。！？；])(?![”’）」』\)\]。！？；])|(?<=[.!?])\s+(?=[A-Z一-鿿])/;
+const SENTENCE_BREAK = /(?<=[。！？；])(?![”’）」』)\]。！？；])|(?<=[.!?])\s+(?=[A-Z一-鿿])/;
 // 时间（06:55）、地址端口（127.0.0.1:8787、localhost:5173）和盘符、网址都不是小标题 / Times, ports, drive letters and URLs are not labels.
 const LABEL =
   /^(?![\d.]+\s*[:：])([^\s:：，。,;；()（）]{1,12}(?:[(（][^()（）]{0,12}[)）])?\s*[:：])(?![\\/]|(?<=:)\d)\s*/;

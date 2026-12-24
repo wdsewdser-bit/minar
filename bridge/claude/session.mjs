@@ -843,8 +843,7 @@ export class ClaudeBridgeSession {
     if (!Number.isSafeInteger(deploy_id) || deploy_id <= 0)
       throw new BridgeError("INVALID_ARGUMENT", "Expected deploy_id");
     if (
-      !turn ||
-      turn.transport !== "sdk" ||
+      turn?.transport !== "sdk" ||
       this.channel === INTERACTIVE ||
       turn.interrupted ||
       (turn_id != null && turn.turnId !== turn_id) ||
@@ -1014,7 +1013,7 @@ export class ClaudeBridgeSession {
   transition(to, reason = "") {
     const from = this.state;
     const allowed = ALLOWED_TRANSITIONS[from];
-    if (!allowed || !allowed.includes(to)) {
+    if (!allowed?.includes(to)) {
       const err = new InvalidStateTransitionError(from, to, reason);
       this.emit("error", {
         code: err.code,
@@ -1655,7 +1654,8 @@ export class ClaudeBridgeSession {
         this.transition(SessionState.IDLE, "turn_completed");
       }
       return summary;
-    } catch (err) {
+    } catch (cause) {
+      let err = cause;
       if (this.#turnGeneration !== turnGen) {
         return null;
       }
@@ -2266,7 +2266,7 @@ export class ClaudeBridgeSession {
             await confirm();
             if (this.#turnGeneration !== turnGen) break;
           }
-          const recording = team && team.frame(msg);
+          const recording = team?.frame(msg);
           if (recording) {
             await recording;
             if (this.#turnGeneration !== turnGen) break;

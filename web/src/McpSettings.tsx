@@ -565,7 +565,7 @@ export function McpSettings(props: {
             />
           </label>
           <div class="row">
-            <Show when={!draft().servers["anode"]}>
+            <Show when={!draft().servers.anode}>
               <button
                 type="button"
                 class="btn-secondary btn-sm"

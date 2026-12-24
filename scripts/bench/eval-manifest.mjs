@@ -24,7 +24,7 @@ const CONTROLS = [
   "features",
   "usd_per_million",
 ];
-const tagRE = /^[A-Za-z0-9][A-Za-z0-9_.\/-]{0,127}$/;
+const tagRE = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$/;
 const shaRE = /^[a-f0-9]{64}$/;
 // HarnessFeatures omits these fields when false; do not confuse absence in
 // its serialized snapshot with an unobserved setting for these known fields.

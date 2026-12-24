@@ -162,7 +162,6 @@ test("failed tools mark group header and interactive tools stay visible outside 
   assert.match(html, /class="flow-group-alerts"[\s\S]*?等待用户确认修改/);
 });
 
-import { createSignal } from "solid-js";
 import { resolveGroupFoldKey } from "../src/turnCore.ts";
 
 test("resolveGroupFoldKey preserves group key when earlier tool is prepended during resync", () => {

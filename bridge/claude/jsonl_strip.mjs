@@ -35,7 +35,7 @@ export class StripConcurrentWriteError extends Error {
 }
 
 export function isRealUserEntry(entry) {
-  if (!entry || entry.type !== "user" || entry.isMeta === true || entry.toolUseResult !== undefined || !entry.message) {
+  if (entry?.type !== "user" || entry.isMeta === true || entry.toolUseResult !== undefined || !entry.message) {
     return false;
   }
   const content = entry.message.content;
@@ -224,7 +224,7 @@ export function verifyStrippedTranscript({
   for (const e of afterEntries) {
     if (e.uuid) parentByUuid.set(e.uuid, e.parentUuid ?? null);
     if (e.parentUuid) {
-      if (droppedUuids && droppedUuids.has(e.parentUuid)) {
+      if (droppedUuids?.has(e.parentUuid)) {
         throw new Error(`Dangling parentUuid pointing to dropped entry: ${e.parentUuid}`);
       }
       if (beforeUuidSet.has(e.parentUuid) && !afterUuidSet.has(e.parentUuid)) {

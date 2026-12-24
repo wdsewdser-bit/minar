@@ -67,7 +67,9 @@ export interface WsLike {
   binaryType?: string;
   send(data: string): void;
   close(code?: number, reason?: string): void;
+  // biome-ignore lint/suspicious/noExplicitAny: browser and test sockets share no event type
   addEventListener(type: string, listener: (ev: any) => void): void;
+  // biome-ignore lint/suspicious/noExplicitAny: browser and test sockets share no event type
   removeEventListener?(type: string, listener: (ev: any) => void): void;
 }
 
@@ -409,7 +411,7 @@ export class HarnessRpcClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer || this.manualClose) return;
-    const delay = Math.min(this.baseReconnectMs * Math.pow(2, this.reconnectAttempts), this.maxReconnectMs);
+    const delay = Math.min(this.baseReconnectMs * 2 ** this.reconnectAttempts, this.maxReconnectMs);
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -600,7 +602,7 @@ export class HarnessRpcClient {
     return this.call<import("./types.ts").UsageResult>("usage.get", { session_id: sessionId });
   }
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    if (!this.ws || this.ws.readyState !== 1) {
+    if (this.ws?.readyState !== 1) {
       return Promise.reject(new Error("WebSocket is not open"));
     }
     const id = `req-${++this.reqSeq}`;
@@ -696,6 +698,7 @@ export class HarnessRpcClient {
   }
 
   handleRawMessage(raw: string): void {
+    // biome-ignore lint/suspicious/noExplicitAny: a JSON-RPC frame before validation
     let msg: any;
     try {
       msg = JSON.parse(raw);
@@ -806,6 +809,7 @@ export class HarnessRpcClient {
     this.timelineSync?.resolve();
   }
 
+  // biome-ignore lint/suspicious/noExplicitAny: each notification method has its own params
   private handleNotification(method: string, params: any): void {
     const logEpoch = this.initResult?.log_epoch ?? this.appliedCursor?.log_epoch ?? "";
     switch (method) {

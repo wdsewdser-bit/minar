@@ -203,7 +203,7 @@ export function useRpcBootstrap(opts: {
       const { scrollHeight, scrollTop } = container;
       opts.dispatch({ type: "session.history_prepended", sessionId: id, before, ...result.value });
       const alignToAnchor = () => {
-        if (anchor && anchor.el.isConnected) {
+        if (anchor?.el.isConnected) {
           const currentOffset = anchor.el.getBoundingClientRect().top - container.getBoundingClientRect().top;
           const delta = currentOffset - anchor.offset;
           adjustTimelineScroll(container, Math.max(0, container.scrollTop + delta), { unfollow: true });

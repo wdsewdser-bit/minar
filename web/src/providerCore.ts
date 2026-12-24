@@ -58,7 +58,7 @@ function withMax(levels: ThinkingLevel[]): ThinkingLevel[] {
 export const family = (model: string) => model.replace(/-(off|low|medium|high|xhigh|max)$/, "");
 function splitVariant(model: string): [string, ThinkingLevel] | null {
   const m = model.match(/^(.*)-(off|low|medium|high|xhigh|max)$/);
-  return m && m[1] ? [m[1], m[2] as ThinkingLevel] : null;
+  return m?.[1] ? [m[1], m[2] as ThinkingLevel] : null;
 }
 function shouldFoldGroup(kind: string | undefined, variants: Set<ThinkingLevel>): boolean {
   if (variants.size === 0) return false;

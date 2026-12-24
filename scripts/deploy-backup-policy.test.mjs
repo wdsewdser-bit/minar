@@ -127,7 +127,6 @@ test("PlanPreStopBackup: backs up only for pending/unknown migrations; -SkipBack
     mkdirSync(join(home, "data"), { recursive: true });
     const rel = join(root, "rel");
     const dir = join(rel, "crates", "store", "migrations");
-    const mk = (v) => migrationsDir(join(root, "tmpm"), v);
     const place = (v) => {
       rmSync(join(rel, "crates"), { recursive: true, force: true });
       mkdirSync(dirname(dir), { recursive: true });

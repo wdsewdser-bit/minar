@@ -5,3 +5,5 @@
 8f97fb2708a197acec081ef39df80af7fa57a521
 # style: format all Rust code with rustfmt
 165b07f228139356066137545f0da47f7c2c851e
+# style: format all JavaScript, TypeScript and CSS with Biome
+4929b34eff93992768fd17daee7dc55fea2cec14

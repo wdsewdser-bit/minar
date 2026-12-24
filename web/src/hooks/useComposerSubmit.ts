@@ -2,7 +2,7 @@ import { batch, createEffect, createMemo, createSignal } from "solid-js";
 import { createAttachmentDrafts } from "../AttachmentPicker.tsx";
 import type { SafeRpc } from "../appRpc.ts";
 import { visionNotice } from "../attachmentsCore.ts";
-import { ComposerDrafts, type SubmittedDraft } from "../composerDraftCore.ts";
+import type { ComposerDrafts, SubmittedDraft } from "../composerDraftCore.ts";
 import type { FirstSession } from "../firstSessionCore.ts";
 import {
   acquireSendSlot,

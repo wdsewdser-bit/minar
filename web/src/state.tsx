@@ -98,6 +98,8 @@ export function createAppStore(initial?: AppState) {
     } else {
       setStore("sessions", sid, "events", next.events);
     }
+    // The typed overloads cannot express a path of computed keys.
+    const setPath = setStore as (...path: unknown[]) => void;
     for (const key of SESSION_KEYS) {
       const before = prev[key],
         after = next[key];
@@ -105,10 +107,9 @@ export function createAppStore(initial?: AppState) {
       // setStore 对对象只合并、不删旧键，先清掉新值里没有的键。去重表有上万个键，多留无害，不逐个比对。
       // setStore merges objects and never drops keys, so remove the ones the new value lost. The dedupe tables are huge and safe to over-keep.
       if (key !== "seenGseqs" && key !== "seenEventIds" && isKeyed(before) && isKeyed(after)) {
-        for (const old of Object.keys(before))
-          if (!(old in after)) setStore("sessions", sid, key as any, old as any, undefined as any);
+        for (const old of Object.keys(before)) if (!(old in after)) setPath("sessions", sid, key, old, undefined);
       }
-      setStore("sessions", sid, key as any, after as any);
+      setPath("sessions", sid, key, after);
     }
   };
 

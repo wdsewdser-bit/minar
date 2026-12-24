@@ -827,7 +827,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           delete nextSessions[evt.data.session_id];
         }
       }
-      let nextQuotaBuckets = { ...state.quotaBuckets };
+      const nextQuotaBuckets = { ...state.quotaBuckets };
       let nextCacheTtlRemainingMs = state.cacheTtlRemainingMs;
       let nextCacheTtlObservedAtMs = state.cacheTtlObservedAtMs;
 

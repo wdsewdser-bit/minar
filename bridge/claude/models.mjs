@@ -10,6 +10,7 @@ export async function supportedModels(channel = claudeChannel()) {
   const gate = new Promise((r) => {
     release = r;
   });
+  // biome-ignore lint/correctness/useYield: the input stays open and never sends a message
   const input = (async function* () {
     await gate;
   })();

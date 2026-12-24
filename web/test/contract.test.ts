@@ -947,14 +947,14 @@ test("10. late stream.delta, stream.snapshot, message.started after finalized do
     type: "stream.delta",
     delta: { session_id: "sess-1", message_id: "m1", rev: "3", text: "Stale text" },
   });
-  assert.equal(state.sessions["sess-1"].liveBlocks["m1"].text, "Final text");
+  assert.equal(state.sessions["sess-1"].liveBlocks.m1.text, "Final text");
 
   // Finalize
   state = reduceState(state, {
     type: "event.received",
     event: makeEvent("2", "2", "message.finalized", { message_id: "m1", role: "assistant" }),
   });
-  assert.equal(state.sessions["sess-1"].liveBlocks["m1"], undefined);
+  assert.equal(state.sessions["sess-1"].liveBlocks.m1, undefined);
 
   // Late delta, snapshot, and message.started must NOT resurrect
   state = reduceState(state, {
@@ -969,7 +969,7 @@ test("10. late stream.delta, stream.snapshot, message.started after finalized do
     type: "event.received",
     event: makeEvent("3", "3", "message.started", { message_id: "m1", role: "assistant" }),
   });
-  assert.equal(state.sessions["sess-1"].liveBlocks["m1"], undefined);
+  assert.equal(state.sessions["sess-1"].liveBlocks.m1, undefined);
   assert.equal(state.sessions["sess-1"].messages[0].text, "Final text");
 });
 
@@ -2018,7 +2018,7 @@ test("21. 4401 revocation never reconnects and surfaces SESSION_REVOKED", async 
 
 test("22. plain-http LAN without crypto.randomUUID still constructs, sends and approves", async () => {
   const cryptoObj = globalThis.crypto as any;
-  const hadOwn = Object.prototype.hasOwnProperty.call(cryptoObj, "randomUUID");
+  const hadOwn = Object.hasOwn(cryptoObj, "randomUUID");
   const previous = cryptoObj.randomUUID;
   Object.defineProperty(cryptoObj, "randomUUID", { value: undefined, configurable: true, writable: true });
   try {

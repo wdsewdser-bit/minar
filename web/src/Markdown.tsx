@@ -32,7 +32,7 @@ function inline(text: string, depth = 0): JSX.Element {
   const pattern = /\x60+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:[^\s()]|\([^\s()]*\))+\)/g;
   let at = 0;
   const closes = text.includes("\x60") ? codeClosers(text) : undefined;
-  for (let match; (match = pattern.exec(text)); ) {
+  for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
     const n = match.index,
       token = match[0];
     if (token.startsWith("\x60")) {
@@ -422,7 +422,7 @@ export function Markdown(props: { text: string; streaming?: boolean }) {
     <div class="markdown-body">
       <Index each={list()}>
         {(block, idx) => (
-          <Show when={block().kind === "code"} fallback={<>{render(block())}</>}>
+          <Show when={block().kind === "code"} fallback={render(block())}>
             <CodeBlock block={block()} streaming={props.streaming && idx === list().length - 1} />
           </Show>
         )}

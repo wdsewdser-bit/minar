@@ -3,8 +3,8 @@ const normalizeLines = (text: string) => text.replace(/\r\n/g, "\n");
 function unescapeExcerpt(text: string): string {
   // Decode a single JSON escaping layer; a literal backslash before “n” stays literal.
   return normalizeLines(
-    text.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (_, hex, escape) =>
-      hex ? String.fromCharCode(parseInt(hex, 16)) : JSON.parse('"\\' + escape + '"'),
+    text.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (_, hex, char) =>
+      hex ? String.fromCharCode(parseInt(hex, 16)) : JSON.parse('"\\' + char + '"'),
     ),
   );
 }

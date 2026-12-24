@@ -1114,7 +1114,7 @@ export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.
 export const CACHE_INVALIDATION_WRITE_THRESHOLD = 1024;
 
 export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnUsageSummary | null {
-  if (!data || !data.usage || typeof data.usage !== "object" || Array.isArray(data.usage)) return null;
+  if (!data?.usage || typeof data.usage !== "object" || Array.isArray(data.usage)) return null;
   const u = data.usage as Record<string, unknown>;
   if (
     typeof u.input_tokens !== "number" ||

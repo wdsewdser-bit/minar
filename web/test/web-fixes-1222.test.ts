@@ -902,14 +902,14 @@ test("B17. the arrow keys keep the chosen command in view", () => {
   const dialog = findAll(root, (node) => node.props.role === "dialog")[0];
   const options = findAll(root, (node) => node.props.role === "option");
   const shown: number[] = [];
-  options.forEach((node, i) =>
+  options.forEach((node, i) => {
     Object.assign(node, {
       scrollIntoView: (how: { block: string }) => {
         assert.equal(how.block, "nearest");
         shown.push(i);
       },
-    }),
-  );
+    });
+  });
   for (const key of ["ArrowDown", "ArrowDown", "ArrowUp", "ArrowUp", "ArrowUp"])
     dialog.props.onKeyDown({ key, preventDefault: () => {} });
   assert.deepEqual(shown, [1, 2, 1, 0, 29]);

@@ -336,12 +336,12 @@ render(
         </div>
       </Show>
       <Show when={mode() === "modal"}>
-        <button id="background" onClick={() => setSheet(true)}>
+        <button type="button" id="background" onClick={() => setSheet(true)}>
           会话列表
         </button>
         <Show when={sheet()}>
           <Sheet title="会话" onClose={() => setSheet(false)}>
-            <button id="logout" onClick={() => setDialog(true)}>
+            <button type="button" id="logout" onClick={() => setDialog(true)}>
               注销
             </button>
           </Sheet>
@@ -350,9 +350,15 @@ render(
           <Dialog
             title="确认注销"
             onClose={() => setDialog(false)}
-            footer={<button onClick={() => setDialog(false)}>取消</button>}
+            footer={
+              <button type="button" onClick={() => setDialog(false)}>
+                取消
+              </button>
+            }
           >
-            <button id="confirm">确认</button>
+            <button type="button" id="confirm">
+              确认
+            </button>
           </Dialog>
         </Show>
       </Show>

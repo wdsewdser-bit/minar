@@ -263,7 +263,7 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
     type: "event.received",
     event: makeEvt(5, "global", "session.deleted", 5000, { session_id: "s2" }),
   });
-  assert.equal(state.sessions["s2"], undefined);
+  assert.equal(state.sessions.s2, undefined);
   assert.equal(state.activeSessionId, "s1");
 
   assert.match(explainError("SESSION_BUSY"), /先停止/);
