@@ -1,6 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { confirmDialog } from "../components/ConfirmDialog.tsx";
 import { LoadError } from "../components/LoadError.tsx";
+import { SettingsCard } from "../components/SettingsCard.tsx";
 import { formatTime } from "../lib/format/time.ts";
 import { ModelChoice } from "../ModelChoice.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
@@ -185,12 +186,10 @@ export function AutomationsSection(props: AutomationsSectionProps) {
   };
 
   return (
-    <section class="sv2-card">
-      <div class="sv2-card-head">
-        <div>
-          <h3 class="sv2-card-title">定时自动化任务</h3>
-          <p class="sv2-card-sub">按定时计划或手动触发自动创建会话执行任务，支持独立工作目录、并发上限与模型覆盖。</p>
-        </div>
+    <SettingsCard
+      title="定时自动化任务"
+      sub="按定时计划或手动触发自动创建会话执行任务，支持独立工作目录、并发上限与模型覆盖。"
+      aside={
         <div class="sv2-head-actions">
           <button type="button" class="btn-secondary btn-sm" disabled={props.loading} onClick={props.onRefresh}>
             {props.loading ? "刷新中…" : "刷新"}
@@ -202,8 +201,8 @@ export function AutomationsSection(props: AutomationsSectionProps) {
             </button>
           </Show>
         </div>
-      </div>
-
+      }
+    >
       <Show when={!props.canSave}>
         <p class="inline-alert">当前连接暂不支持在线保存定时自动化任务。</p>
       </Show>
@@ -483,6 +482,6 @@ export function AutomationsSection(props: AutomationsSectionProps) {
           </For>
         </Show>
       </div>
-    </section>
+    </SettingsCard>
   );
 }

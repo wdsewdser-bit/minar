@@ -1,6 +1,7 @@
 import { For, Show } from "solid-js";
 import type { createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
 import { LoadError } from "../components/LoadError.tsx";
+import { SettingsCard, SettingsRow } from "../components/SettingsCard.tsx";
 import { ModelChoice, thinkingLabel } from "../ModelChoice.tsx";
 import { ModelPoolDropdown } from "../ModelPool.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
@@ -50,13 +51,10 @@ export function ModelsSection(props: ModelsSectionProps) {
   return (
     <div class="settings-v2-stack">
       <Show when={props.listModels && props.setModelEnabled}>
-        <section class="sv2-card">
-          <div class="sv2-card-head">
-            <div>
-              <h3 class="sv2-card-title">共享模型池</h3>
-              <p class="sv2-card-sub">启用或停用可用模型，并按供应商或单模型微调上下文窗口、最大输出与保活 TTL。</p>
-            </div>
-          </div>
+        <SettingsCard
+          title="共享模型池"
+          sub="启用或停用可用模型，并按供应商或单模型微调上下文窗口、最大输出与保活 TTL。"
+        >
           <div class="sv2-card-body">
             <div class="row">
               <ModelPoolDropdown
@@ -79,15 +77,13 @@ export function ModelsSection(props: ModelsSectionProps) {
               />
             </div>
           </div>
-        </section>
+        </SettingsCard>
       </Show>
 
-      <section class="sv2-card">
-        <div class="sv2-card-head">
-          <div>
-            <h3 class="sv2-card-title">四档位模型绑定</h3>
-            <p class="sv2-card-sub">每个档位绑定一个主模型与可选备选模型，可按本机全局或当前项目单独保存。</p>
-          </div>
+      <SettingsCard
+        title="四档位模型绑定"
+        sub="每个档位绑定一个主模型与可选备选模型，可按本机全局或当前项目单独保存。"
+        aside={
           <Select
             ariaLabel="作用范围"
             placement="bottom-end"
@@ -103,8 +99,8 @@ export function ModelsSection(props: ModelsSectionProps) {
               },
             ]}
           />
-        </div>
-
+        }
+      >
         <Show when={props.tierRpcUnavailable}>
           <p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p>
         </Show>
@@ -194,34 +190,28 @@ export function ModelsSection(props: ModelsSectionProps) {
             )}
           </For>
         </div>
-      </section>
+      </SettingsCard>
 
       <Show when={props.ultraTiers}>
         {(tiers) => (
-          <section class="sv2-card" aria-label="Ultra 角色默认档位">
-            <div class="sv2-card-head">
-              <div>
-                <h3 class="sv2-card-title">Ultra 协作角色默认档位</h3>
-                <p class="sv2-card-sub">
-                  默认档位保存在本机，按上方选定范围预览生效模型。新建 Ultra
-                  主会话或新成员未显式指定档位时使用此处配置。
-                </p>
-              </div>
-            </div>
+          <SettingsCard
+            title="Ultra 协作角色默认档位"
+            sub="默认档位保存在本机，按上方选定范围预览生效模型。新建 Ultra 主会话或新成员未显式指定档位时使用此处配置。"
+            aria-label="Ultra 角色默认档位"
+          >
             <div class="sv2-card-body">
               <For each={ULTRA_ROLES}>
                 {([role, label]) => {
                   const target = () => props.binding(tiers()[role]).primary;
                   return (
-                    <div class="row" data-ultra-role={role}>
-                      <div class="row-l">
-                        <div>{label}</div>
-                        <div class="row-d">
-                          {target().model_id
-                            ? `${target().provider_id}/${target().model_id} · 默认思考：${thinkingLabel(target().default_thinking)}`
-                            : "该档位未绑定模型"}
-                        </div>
-                      </div>
+                    <SettingsRow
+                      title={label}
+                      desc={
+                        target().model_id
+                          ? `${target().provider_id}/${target().model_id} · 默认思考：${thinkingLabel(target().default_thinking)}`
+                          : "该档位未绑定模型"
+                      }
+                    >
                       <Select
                         ariaLabel={`${label}默认档位`}
                         value={tiers()[role]}
@@ -229,12 +219,12 @@ export function ModelsSection(props: ModelsSectionProps) {
                         disabled={props.saving || props.featuresUnavailable || !props.hasSaveUltra}
                         onChange={(t) => props.onEditUltra(setUltraRoleTier(tiers(), role, t as Tier))}
                       />
-                    </div>
+                    </SettingsRow>
                   );
                 }}
               </For>
             </div>
-          </section>
+          </SettingsCard>
         )}
       </Show>
     </div>

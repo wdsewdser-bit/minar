@@ -7,16 +7,24 @@ export function createSettingsDraft<T extends object>(options: {
   key: string;
   label: string;
   load: () => Promise<T> | undefined;
-  persist: (draft: T) => Promise<T>;
+  /** The baseline is what the draft started from: only the difference belongs to the user. */
+  persist: (draft: T, baseline: T) => Promise<T>;
   canSave: () => boolean;
+  /** The single settings inside the draft, to name what is not saved yet. */
+  fields?: ReadonlyArray<readonly [label: string, value: (draft: T) => unknown]>;
 }) {
   const [baseline, setBaseline] = createSignal<T>();
   const [draft, setDraft] = createSignal<T>();
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
-  const [saved, setSaved] = createSignal(false);
   let loading = false;
   const dirty = () => JSON.stringify(draft()) !== JSON.stringify(baseline());
+  const dirtyLabels = () => {
+    const [now, before] = [draft(), baseline()];
+    if (!now || !before || !dirty()) return [];
+    const changed = (options.fields ?? []).filter(([, value]) => value(now) !== value(before)).map(([label]) => label);
+    return changed.length ? changed : [options.label];
+  };
   const sync = (value: T) => {
     setBaseline(() => value);
     setDraft(() => value);
@@ -36,27 +44,24 @@ export function createSettingsDraft<T extends object>(options: {
   };
   const edit = (patch: Partial<T>) => {
     setDraft((current) => current && { ...current, ...patch });
-    setSaved(false);
   };
   const discard = () => {
     setDraft(() => baseline());
     setError("");
-    setSaved(false);
   };
   const saveItem = (): SaveItem | undefined => {
-    const submitted = draft();
-    if (!submitted || !dirty() || busy() || !options.canSave()) return;
+    const [submitted, before] = [draft(), baseline()];
+    if (!submitted || !before || !dirty() || busy() || !options.canSave()) return;
     return {
       key: options.key,
-      label: options.label,
+      label: dirtyLabels().join("、"),
       run: async () => {
         setBusy(true);
         setError("");
         try {
-          const value = await options.persist(submitted);
+          const value = await options.persist(submitted, before);
           setBaseline(() => value);
           setDraft((current) => (current === submitted ? value : current));
-          setSaved(!dirty());
         } catch (e) {
           setError(errorText(e));
           throw e;
@@ -66,7 +71,7 @@ export function createSettingsDraft<T extends object>(options: {
       },
     };
   };
-  return { draft, dirty, busy, error, saved, load, edit, discard, saveItem, canSave: options.canSave };
+  return { baseline, draft, dirty, dirtyLabels, busy, error, load, edit, discard, saveItem, canSave: options.canSave };
 }
 
 /** Independently writable fields (model overrides, subscription preferences).

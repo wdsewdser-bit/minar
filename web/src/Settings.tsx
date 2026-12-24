@@ -15,6 +15,7 @@ import type { ChatGptAction } from "./ChatGptLogin.tsx";
 import { type ClaudeChannel, createChannelDraft } from "./ClaudeChannelSettings.tsx";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { SettingsCard, SettingsRow } from "./components/SettingsCard.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import type { DevicesProps } from "./Devices.tsx";
 import { type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
@@ -520,7 +521,7 @@ export function Settings(props: SettingsProps) {
     ...featureLabels(),
     ...(globalWindowDirty() ? ["全局默认上下文上限"] : []),
     ...(globalMaxOutputDirty() ? ["全局默认最大输出上限"] : []),
-    ...(channel.dirty() ? ["Claude 通道"] : []),
+    ...channel.dirtyLabels(),
     ...(mcp.dirty() ? ["MCP 服务器"] : []),
     ...(providersDirty() ? ["供应商编辑表单"] : []),
     ...(Object.keys(experiment()).length ? ["当前会话覆盖"] : []),
@@ -743,12 +744,10 @@ export function Settings(props: SettingsProps) {
     }
 
     items.push(...fields.items());
-    const channelItem = channel.saveItem();
-    if (channelItem) items.push(channelItem);
     if (mcp.dirty()) items.push(mcp.saveItem());
-    for (const state of [keepalive, quota]) {
+    for (const state of [channel, keepalive, quota]) {
       const item = state.saveItem();
-      if (item) items.push({ ...item, label: state.dirtyLabels().join("、") || item.label });
+      if (item) items.push(item);
     }
 
     if (items.length === 0) return;
@@ -936,7 +935,6 @@ export function Settings(props: SettingsProps) {
                 onRetrySessionFlags={() => void refreshSessionFlags()}
                 keepalive={keepalive}
                 hasCacheKeepalive={Boolean(props.loadCacheKeepalive)}
-                onSave={() => void save()}
               />
             </Show>
 
@@ -995,17 +993,15 @@ export function Settings(props: SettingsProps) {
 
                 <Show when={props.loadQuotaAutomation}>
                   <section class="sv2-card sv2-card-embed">
-                    <QuotaAutomationSettings onSave={() => void save()} state={quota} saving={saving()} />
+                    <QuotaAutomationSettings state={quota} saving={saving()} />
                   </section>
                 </Show>
 
-                <section class="sv2-card sv2-card-embed">
-                  <div class="sv2-card-head">
-                    <div>
-                      <h3 class="sv2-card-title">智能选档、自动续跑与预取决策</h3>
-                      <p class="sv2-card-sub">按请求自动调整思考强度或模型档位，并在提前停止时按阈值自动续跑。</p>
-                    </div>
-                  </div>
+                <SettingsCard
+                  title="智能选档、自动续跑与预取决策"
+                  sub="按请求自动调整思考强度或模型档位，并在提前停止时按阈值自动续跑。"
+                  embed
+                >
                   <Show when={props.loadDecision} fallback={<p class="muted">当前连接不提供智能决策设置。</p>}>
                     <DecisionSection
                       settings={decisionDraft()}
@@ -1037,7 +1033,7 @@ export function Settings(props: SettingsProps) {
                       }
                     />
                   </Show>
-                </section>
+                </SettingsCard>
               </div>
             </Show>
 
@@ -1061,12 +1057,7 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "mcp"}>
-              <McpSettingsSection
-                canManage={props.devices?.canManage ?? false}
-                model={mcp}
-                load={props.loadMcp}
-                onSave={() => void save()}
-              />
+              <McpSettingsSection canManage={props.devices?.canManage ?? false} model={mcp} load={props.loadMcp} />
             </Show>
 
             <Show when={props.section === "devices" && props.devices}>
@@ -1074,13 +1065,9 @@ export function Settings(props: SettingsProps) {
                 devices={props.devices!}
                 logoutSlot={
                   <Show when={props.logout}>
-                    <div class="row">
-                      <div class="row-l">
-                        <div>注销</div>
-                        <div class="row-d">撤销这台设备的登录凭据并断开连接，再次使用需要重新登录或配对。</div>
-                      </div>
+                    <SettingsRow title="注销" desc="撤销这台设备的登录凭据并断开连接，再次使用需要重新登录或配对。">
                       {props.logout}
-                    </div>
+                    </SettingsRow>
                   </Show>
                 }
               />

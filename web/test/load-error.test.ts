@@ -56,7 +56,7 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
         runtime: { servers: [], tools: [], catalog_fingerprint: "0123456789abcdef0123" },
       });
       const model = owned(() => createMcpDraft({ saving: false, load: read, canManage: true }));
-      return mountWith(nodes, McpSettings, { model, load: read, canManage: true, onSave() {} });
+      return mountWith(nodes, McpSettings, { model, load: read, canManage: true });
     },
   },
   "cache keepalive": {
@@ -70,7 +70,7 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
           () => async (config: object) => config,
         ),
       );
-      return mountWith(nodes, CacheKeepaliveSettings, { state, saving: false, onSave() {} });
+      return mountWith(nodes, CacheKeepaliveSettings, { state, saving: false });
     },
   },
   "quota automation": {
@@ -84,7 +84,7 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
           () => async (config: object) => config,
         ),
       );
-      return mountWith(nodes, QuotaAutomationSettings, { state, saving: false, onSave() {} });
+      return mountWith(nodes, QuotaAutomationSettings, { state, saving: false });
     },
   },
 };
