@@ -34,7 +34,7 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
 const { load } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
 const { SessionPanel } = await load("/src/Sidebar.tsx");
-const { SETTINGS_SECTIONS, isAdvancedSection } = await load("/src/settings/SettingsNav.tsx");
+const { SETTINGS_SECTIONS } = await load("/src/features/settings/settingsIndex.ts");
 
 const session = (
   events: DurableEvent[],
@@ -547,12 +547,12 @@ test("subagent display state: finished-but-undelivered gets its own state; failu
 
 // ---- 设置分层与小项 / Settings tiers and small fixes
 test("settings: the basic tier is exactly presets, models, providers, devices and appearance", () => {
-  const basic = SETTINGS_SECTIONS.filter(([id]: [string]) => !isAdvancedSection(id)).map(([id]: [string]) => id);
-  assert.deepEqual(basic, ["features", "tiers", "providers", "devices", "appearance"]);
-  assert.deepEqual(
-    SETTINGS_SECTIONS.filter(([id]: [string]) => isAdvancedSection(id)).map(([id]: [string]) => id),
-    ["advanced", "decision", "mcp"],
-  );
+  const ids = (advanced: boolean) =>
+    SETTINGS_SECTIONS.filter((section: { advanced?: true }) => !!section.advanced === advanced).map(
+      (section: { id: string }) => section.id,
+    );
+  assert.deepEqual(ids(false), ["features", "tiers", "providers", "devices", "appearance"]);
+  assert.deepEqual(ids(true), ["advanced", "decision", "mcp"]);
 });
 
 test("secondary text reaches 4.5:1 on every surface in both themes; composer text is 16px", () => {

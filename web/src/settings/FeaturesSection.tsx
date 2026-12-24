@@ -3,6 +3,7 @@ import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../CacheKeepa
 import { LoadError } from "../components/LoadError.tsx";
 import { NumberField } from "../components/NumberField.tsx";
 import { SettingsCard, SettingsRow } from "../components/SettingsCard.tsx";
+import { showsFlag, showsRow } from "../features/settings/settingsIndex.ts";
 import { parseContextWindowInput, parseOutputLimitInput } from "../lib/format/tokens.ts";
 import {
   detectPreset,
@@ -47,12 +48,6 @@ export interface FeaturesSectionProps {
   hasCacheKeepalive: boolean;
 }
 
-function matchesQuery(q: string, ...fields: Array<string | undefined>): boolean {
-  if (!q) return true;
-  const hay = fields.filter(Boolean).join(" ").toLowerCase();
-  return hay.includes(q);
-}
-
 function parseOptionalPercent(raw: string): number | null {
   const s = raw.trim();
   if (!s) return null;
@@ -61,32 +56,24 @@ function parseOptionalPercent(raw: string): number | null {
 }
 
 export function FeaturesSection(props: FeaturesSectionProps) {
-  const q = () => props.query.trim().toLowerCase();
-
   const flagsByCategory = (cat: FeatureCategory): FeatureFlagMeta[] =>
-    FEATURE_FLAGS_META.filter((f) => f.category === cat && matchesQuery(q(), f.zh, f.en, f.descZh, f.key));
+    FEATURE_FLAGS_META.filter((flag) => flag.category === cat && showsFlag(props.query, flag));
 
   const handoffError = createMemo(() =>
     validateHandoffThresholds(props.features.handoff_soft_remind_percent, props.features.handoff_force_percent),
   );
 
-  const showGlobalWindow = () => matchesQuery(q(), "全局默认上下文上限", "context_window", "256k", "上下文上限");
-  const showGlobalOutput = () =>
-    props.hasGlobalMaxOutput &&
-    matchesQuery(q(), "全局默认最大输出上限", "default_max_output_tokens", "max_output", "输出上限");
-  const showHandoffThresholds = () =>
-    matchesQuery(q(), "换窗阈值", "软提醒", "自动换窗", "handoff_soft_remind_percent", "handoff_force_percent");
-  const showImageTtl = () => matchesQuery(q(), "图片跨窗留存轮数", "image_ttl_turns", "图片", "TTL");
-  const showToolSurface = () =>
-    matchesQuery(q(), "工具面模式", "tool_surface_mode", "compact_2", "classic_tools", "run_code");
-  const showAntiSlumpMode = () =>
-    matchesQuery(q(), "防滑坡接手方式", "防滑坡模式", "anti_slump_mode", "subagent", "borrow");
-  const showSessionOverrides = () => matchesQuery(q(), "当前会话", "允许子代理", "enable_subagents");
-  const showKeepalive = () =>
-    props.hasCacheKeepalive && matchesQuery(q(), "提示缓存保活", "cache", "keepalive", "TTL", "空闲保活");
+  const showGlobalWindow = () => showsRow(props.query, "global_context_window");
+  const showGlobalOutput = () => props.hasGlobalMaxOutput && showsRow(props.query, "default_max_output_tokens");
+  const showHandoffThresholds = () => showsRow(props.query, "handoff_percent");
+  const showImageTtl = () => showsRow(props.query, "image_ttl_turns");
+  const showToolSurface = () => showsRow(props.query, "tool_surface_mode");
+  const showAntiSlumpMode = () => showsRow(props.query, "anti_slump_mode");
+  const showSessionOverrides = () => showsRow(props.query, "session_subagents");
+  const showKeepalive = () => props.hasCacheKeepalive && showsRow(props.query, "cache_keepalive");
 
   const anyMatched = createMemo(() => {
-    if (!q()) return true;
+    if (!props.query.trim()) return true;
     return (
       FEATURE_CATEGORIES.some((c) => flagsByCategory(c.id).length > 0) ||
       showGlobalWindow() ||

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  changedDecisionLabels,
   DECISION_WARM_INTERVAL_MS,
   type DecisionSettings,
   decisionNotice,
@@ -120,4 +121,13 @@ test("prefetch auto-off exposes status notice and persists window setting", () =
   };
   assert.match(prefetchAutoOffNotice(autoOffBase)!, /净收益为负/);
   assert.equal(decisionPatch(autoOffBase).prefetch_auto_off_window, 25);
+});
+
+test("the unsaved changes are named after the settings that differ, not after defaults that the server left out", () => {
+  const saved = { ...base, early_stop: undefined, prefetch_cost_gate: undefined };
+  assert.deepEqual(changedDecisionLabels({ ...saved, early_stop: false, prefetch_cost_gate: true }, saved), []);
+  assert.deepEqual(changedDecisionLabels({ ...saved, early_stop: true, max_files: 9, timeout_ms: 1 }, saved), [
+    "提前停止时自动续跑一次",
+    "自动化",
+  ]);
 });

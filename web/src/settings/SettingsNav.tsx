@@ -1,28 +1,5 @@
 import { createEffect, For, Show } from "solid-js";
-
-export type SettingsSection =
-  "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
-
-/**
- * 两层：基础层放预设、模型、供应商、设备和外观；其余进“高级”。分区 id 保持稳定以兼容所有深链 /
- * Two tiers: basic holds presets, models, providers, devices and appearance; advanced holds features, automations and MCP.
- */
-export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
-  ["features", "预设"],
-  ["tiers", "模型与档位"],
-  ["providers", "供应商与账户"],
-  ["devices", "设备与配对"],
-  ["appearance", "外观与通用"],
-  ["advanced", "功能与上下文"],
-  ["decision", "自动化"],
-  ["mcp", "MCP 服务器"],
-];
-export const ADVANCED_SECTIONS: ReadonlySet<SettingsSection> = new Set<SettingsSection>([
-  "advanced",
-  "decision",
-  "mcp",
-]);
-export const isAdvancedSection = (section: SettingsSection) => ADVANCED_SECTIONS.has(section);
+import { SETTINGS_SECTIONS, type SettingsSection } from "../features/settings/settingsIndex.ts";
 
 export function SettingsNav(props: {
   section: SettingsSection;
@@ -46,7 +23,7 @@ export function SettingsNav(props: {
       }}
     >
       <For each={SETTINGS_SECTIONS}>
-        {([id, label]) => (
+        {({ id, title, advanced }) => (
           <>
             <Show when={id === "advanced"}>
               <span class="nav-group-label" role="presentation">
@@ -56,12 +33,12 @@ export function SettingsNav(props: {
             <button
               type="button"
               data-section={id}
-              data-nav-tier={isAdvancedSection(id) ? "advanced" : "basic"}
+              data-nav-tier={advanced ? "advanced" : "basic"}
               class={props.section === id ? "nav-item on" : "nav-item"}
               aria-current={props.section === id ? "page" : undefined}
               onClick={() => props.onSection(id)}
             >
-              {label}
+              {title}
             </button>
           </>
         )}

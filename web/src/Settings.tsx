@@ -17,9 +17,10 @@ import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { SettingsCard, SettingsRow } from "./components/SettingsCard.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import type { DevicesProps } from "./Devices.tsx";
-import { type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
+import { changedDecisionLabels, type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
 import { AutomationsCard } from "./features/automations/AutomationList.tsx";
 import type { Automations } from "./features/automations/createAutomations.ts";
+import { SETTINGS_SECTIONS, type SettingsSection, searchSettings } from "./features/settings/settingsIndex.ts";
 import { errorText } from "./lib/errors.ts";
 import { parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
 import { createMcpDraft } from "./McpSettings.tsx";
@@ -44,7 +45,7 @@ import { McpSettingsSection } from "./settings/McpSettingsSection.tsx";
 import { ModelsSection } from "./settings/ModelsSection.tsx";
 import { PresetsSection } from "./settings/PresetsSection.tsx";
 import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection.tsx";
-import { isAdvancedSection, SETTINGS_SECTIONS, SettingsNav, type SettingsSection } from "./settings/SettingsNav.tsx";
+import { SettingsNav } from "./settings/SettingsNav.tsx";
 import {
   buildTierSetParams,
   detectPreset,
@@ -85,74 +86,6 @@ import type {
   UltraDefaultTiers,
 } from "./types.ts";
 import { Icon } from "./ui.tsx";
-
-const SECTION_DESC: Record<SettingsSection, string> = {
-  features: "一键选择工作模式预设，并实时查看磁盘、数据库与热更新健康状态。",
-  advanced: "按类别微调上下文上限、换窗阈值、图片留存、安全预检、防滑坡、子代理、缓存保活与实验开关。",
-  tiers: "管理共享模型池、四档位主备模型绑定与 Ultra 协作角色默认档位。",
-  decision: "统一管理定时自动化任务、订阅额度收尾唤醒、自动选档与提前停止续跑。",
-  providers: "连接模型供应商、管理订阅登录与本机凭据。",
-  mcp: "连接外部 MCP 服务器并管理可用工具集。",
-  devices: "查看本设备授权状态、生成手机配对码或撤销已配对设备。",
-  appearance: "实时预览曜石暗 / 暖炭暗 / 纸白亮三套主题、强调色与本机消息偏好。",
-};
-
-const QUICK_SEARCH_INDEX: ReadonlyArray<{ section: SettingsSection; label: string; keywords: string }> = [
-  {
-    section: "features",
-    label: "工作模式预设（节省上下文 / 均衡 / 原生经典）",
-    keywords: "preset ultra_saver balanced vanilla 预设 磁盘 健康",
-  },
-  {
-    section: "tiers",
-    label: "共享模型池与四档位绑定（low / med / high / xhigh）",
-    keywords: "model pool tier ultra 模型 档位 输出上限",
-  },
-  {
-    section: "providers",
-    label: "供应商连接、ChatGPT 登录与 Claude 通道",
-    keywords: "provider api key chatgpt claude 供应商 密钥 账户",
-  },
-  { section: "devices", label: "设备配对二维码、授权范围与注销", keywords: "device pair qr logout 设备 配对 注销" },
-  {
-    section: "appearance",
-    label: "三套主题（曜石暗 / 暖炭暗 / 纸白亮）、强调色与通知",
-    keywords: "theme accent dark light charcoal notify draft 主题 外观 通知 草稿",
-  },
-  {
-    section: "advanced",
-    label: "上下文上限、换窗阈值、图片留存与提示缓存保活",
-    keywords: "context window handoff image_ttl_turns cache keepalive 上下文 换窗 缓存 保活 预检",
-  },
-  {
-    section: "decision",
-    label: "定时自动化任务、额度收尾唤醒与自动选档",
-    keywords: "automation schedule cron interval quota decision 定时 自动化 额度 续跑 选档",
-  },
-  { section: "mcp", label: "外部 MCP 服务器与重连", keywords: "mcp server tools 服务器 工具" },
-];
-
-const DECISION_LABELS: Partial<Record<keyof ReturnType<typeof decisionPatch>, string>> = {
-  auto_tier: "自动决策",
-  auto_tier_mode: "自动模式",
-  auto_tier_shadow: "影子模式",
-  tier_upgrade_threshold: "升档置信门槛",
-  tier_downgrade_threshold: "降档置信门槛",
-  tier_slump_protection_turns: "防滑坡保护轮数",
-  tier_downgrade_confirmations: "降档保守策略",
-  api_key_env: "环境变量名",
-  prefetch_backend: "预取分流后端",
-  prefetch_mode: "预取方式",
-  prefetch_subagent_timeout_ms: "子代理超时",
-  prefetch_threshold: "预取阈值",
-  relevance_threshold: "文件相关性阈值",
-  prefetch_auto_off_window: "净收益自动关统计窗口",
-  early_stop: "提前停止时自动续跑一次",
-  early_stop_threshold: "续跑阈值",
-  early_stop_timeout_ms: "回合末决策超时",
-  prefetch_next: "省钱预取第二阶段（开发）",
-  prefetch_cost_gate: "净成本门槛（开发）",
-};
 
 export interface SettingsProps {
   sessionExperiment?: { id: string; title: string; editable: boolean };
@@ -368,13 +301,6 @@ export function Settings(props: SettingsProps) {
   const featureReq = createMemo(() =>
     featureDraft() ? featureSaveRequest(normalizeFeatures(props.features), featureDraft()!, presetDraft()) : null,
   );
-  const decisionDirty = createMemo(() => {
-    const d = decisionDraft();
-    const s = decisionSaved();
-    if (!d || !s) return false;
-    return JSON.stringify(decisionPatch(d)) !== JSON.stringify(decisionPatch(s)) || decisionKey().trim().length > 0;
-  });
-
   const savedGlobalWindowText = () => tokenInput(props.globalContextWindow ?? 256_000);
   const globalWindowParsed = createMemo(() => {
     const raw = globalWindowInput();
@@ -435,17 +361,12 @@ export function Settings(props: SettingsProps) {
   const automationBusy = () => keepalive.busy() || quota.busy() || (mcp.dirty() && mcp.pending());
 
   const decisionLabels = createMemo(() => {
-    const d = decisionDraft(),
-      s = decisionSaved();
-    if (!d || !s) return [];
-    const draft = decisionPatch(d),
-      saved = decisionPatch(s);
-    const names = (Object.keys({ ...saved, ...draft }) as Array<keyof typeof draft>)
-      .filter((key) => JSON.stringify(draft[key]) !== JSON.stringify(saved[key]))
-      .map((key) => DECISION_LABELS[key] ?? "自动化");
-    if (decisionKey().trim()) names.push("决策 API 密钥");
-    return [...new Set(names)];
+    const draft = decisionDraft();
+    const saved = decisionSaved();
+    if (!draft || !saved) return [];
+    return [...changedDecisionLabels(draft, saved), ...(decisionKey().trim() ? ["决策 API 密钥"] : [])];
   });
+  const decisionDirty = () => decisionLabels().length > 0;
 
   const featureLabels = createMemo(() => {
     const req = featureReq();
@@ -770,28 +691,8 @@ export function Settings(props: SettingsProps) {
   const currentPreset = () =>
     presetDraft() ??
     (featureDraft() ? detectPreset(featureDraft()!) : (props.activePreset ?? detectPreset(props.features)));
-  const sectionTitle = () => SETTINGS_SECTIONS.find(([id]) => id === props.section)?.[1] ?? "";
-
-  const quickSearchHits = createMemo(() => {
-    const q = searchQuery().trim().toLowerCase();
-    if (!q) return [];
-    const hits: Array<{ section: SettingsSection; label: string; sub: string }> = [];
-    for (const item of QUICK_SEARCH_INDEX) {
-      if (`${item.label} ${item.keywords}`.toLowerCase().includes(q)) {
-        hits.push({
-          section: item.section,
-          label: item.label,
-          sub: SETTINGS_SECTIONS.find(([id]) => id === item.section)?.[1] ?? item.section,
-        });
-      }
-    }
-    for (const flag of FEATURE_FLAGS_META) {
-      if (`${flag.zh} ${flag.en} ${flag.descZh} ${flag.key}`.toLowerCase().includes(q)) {
-        hits.push({ section: "advanced", label: flag.zh, sub: "功能与上下文" });
-      }
-    }
-    return hits.slice(0, 8);
-  });
+  const section = () => SETTINGS_SECTIONS.find((item) => item.id === props.section)!;
+  const quickSearchHits = createMemo(() => searchSettings(searchQuery()));
 
   return (
     <div class="settings settings-v2">
@@ -809,12 +710,12 @@ export function Settings(props: SettingsProps) {
             <header class="settings-heading sv2-heading">
               <div class="sv2-heading-main">
                 <div class="sv2-heading-title-row">
-                  <h2>{sectionTitle()}</h2>
-                  <Show when={isAdvancedSection(props.section)}>
+                  <h2>{section().title}</h2>
+                  <Show when={section().advanced}>
                     <span class="micro-badge">高级</span>
                   </Show>
                 </div>
-                <p class="lead">{SECTION_DESC[props.section]}</p>
+                <p class="lead">{section().lead}</p>
               </div>
               <label class="sv2-search" aria-label="筛选设置项">
                 <Icon name="search" size={14} />

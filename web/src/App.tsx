@@ -28,6 +28,7 @@ import { ComposerDrafts } from "./composerDraftCore.ts";
 import { makeDecisionWarmer } from "./decisionCore.ts";
 import { AutomationsTab } from "./features/automations/AutomationList.tsx";
 import { createAutomations } from "./features/automations/createAutomations.ts";
+import type { SettingsSection } from "./features/settings/settingsIndex.ts";
 import { FirstSession } from "./firstSessionCore.ts";
 import { followTimeline, resetTimelineFollow } from "./followScroll.ts";
 import { HistorySearchDialog } from "./HistorySearch.tsx";
@@ -81,7 +82,7 @@ import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { type ListMemory, SubagentDetail, SubagentList, TeamCards } from "./SubagentPanel.tsx";
 import { constraintPatch } from "./sessionConstraintCore.ts";
-import { SettingsNav, type SettingsSection } from "./settings/SettingsNav.tsx";
+import { SettingsNav } from "./settings/SettingsNav.tsx";
 import { buildTierSetParams, effectiveHandoffPercent } from "./settingsCore.ts";
 import { shortcut } from "./shortcut.ts";
 import {

@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
+import type { SettingsSection } from "../../src/features/settings/settingsIndex.ts";
 import { Settings } from "../../src/Settings.tsx";
-import type { SettingsSection } from "../../src/settings/SettingsNav.tsx";
 import { buildTierSetParams, normalizeFeatures } from "../../src/settingsCore.ts";
 import "../../src/styles.css";
 

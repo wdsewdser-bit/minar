@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
+import { PRESET_FEATURES } from "../src/settingsCore.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const types = ts.createSourceFile("types.ts", source("../src/types.ts"), ts.ScriptTarget.Latest);
@@ -11,6 +12,7 @@ function keys(name: string) {
   return decl.members.map((m) => m.name!.getText(types)).sort();
 }
 const events = source("../../crates/types/src/events.rs");
+const features = source("../../crates/types/src/features.rs");
 const replay = source("../../crates/server-export/src/replay.rs");
 function fields(file: string, name: string) {
   const body = file.split("pub struct " + name + " {")[1]?.split(/^}/m)[0];
@@ -19,9 +21,29 @@ function fields(file: string, name: string) {
 }
 
 test("Rust and TypeScript feature flags have the same keys", () => {
-  const features = source("../../crates/types/src/features.rs");
   assert.deepEqual(keys("HarnessFeatures"), fields(features, "HarnessFeatures").sort());
 });
+
+/** The value of a field in a Rust preset, written as the JSON that the server sends. */
+function jsonValue(rust: string): unknown {
+  if (rust === "true" || rust === "false") return rust === "true";
+  if (rust === "None") return null;
+  const constant = features.match(new RegExp(`const ${rust}: \\w+ = (\\d+);`));
+  if (constant) return Number(constant[1]);
+  // An enum: AntiSlumpMode::Subagent is "subagent", ToolSurfaceMode::Compact2 is "compact_2".
+  const variant = rust.match(/^\w+::(\w+)$/)?.[1];
+  assert.ok(variant, rust);
+  return variant.replace(/(?<=[a-z])(?=[A-Z0-9])/g, "_").toLowerCase();
+}
+
+for (const [name, preset] of Object.entries(PRESET_FEATURES)) {
+  test(`the page and the server mean the same settings by the preset ${name}`, () => {
+    const body = features.split(`pub fn ${name}() -> Self {`)[1]?.split(/^ {4}}/m)[0];
+    assert.ok(body, name);
+    const values = Array.from(body.matchAll(/^ +(\w+): ([\w:]+),$/gm), (m) => [m[1], jsonValue(m[2])]);
+    assert.deepEqual(preset, Object.fromEntries(values));
+  });
+}
 
 test("events and live blocks have the keys that the server sends", () => {
   // The replay query builds every event a client receives.
