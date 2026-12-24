@@ -1,9 +1,11 @@
 //! Subagent dispatch. API and Claude delegations own durable sessions.
 #[path = "subagent_api.rs"]
 pub(super) mod api;
+mod child_guard;
 mod partial;
 mod prompt;
 use super::*;
+use child_guard::{ChildGuard, LiveChild};
 use harness_store::team::TeamKind;
 use harness_types::features::{tool_surface_for_features, AntiSlumpMode};
 use harness_types::TokenUsage;
@@ -275,69 +277,6 @@ struct Terminal {
     usage_request_key: String,
     dispatched_child: Option<String>,
     done_when: Option<String>,
-}
-
-struct ChildGuard {
-    registry: Arc<ProviderRegistry>,
-    id: String,
-    cancel: CancellationToken,
-    parent_id: String,
-    done: CancellationToken,
-    approvals: Option<Arc<PermissionManager>>,
-    keep_cache: bool,
-    resident: bool,
-}
-
-impl ChildGuard {
-    fn handed_off(&self) -> bool {
-        self.registry
-            .subagent_runs
-            .lock()
-            .expect("subagent runs")
-            .get(&self.id)
-            .and_then(|r| r.hot.as_ref())
-            .is_some_and(|h| h.detached.load(Ordering::Acquire))
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.handed_off() {
-            return;
-        }
-        self.cancel.cancel();
-        if let Some(permissions) = &self.approvals {
-            permissions.cancel_background_child(&self.id);
-        }
-        if let Some(n) = self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id) {
-            *n = n.saturating_sub(1);
-        }
-        // Team cards never go back to ordinary idle protection. Only a resident
-        // with an unfinished quota wait can keep its reusable baseline.
-        let team_kind = self
-            .registry
-            .store()
-            .and_then(|store| store.read_with(|db| harness_store::team::kind_for_card(db, &self.id)).ok().flatten());
-        let quota_held = self.registry.child_quota_held(&self.id);
-        let keep = match team_kind {
-            Some(TeamKind::Resident) => quota_held && self.registry.child_has_reusable_cache(&self.id),
-            Some(TeamKind::OneShot | TeamKind::Review) => false,
-            Some(TeamKind::Lead) | None => !self.resident && (self.keep_cache || quota_held),
-        };
-        if !keep || !self.registry.finish_child_cache(&self.id) {
-            self.registry.clear_child_cache(&self.id);
-            self.registry.agy_mcp().unregister_session(&self.id);
-            if let Some(b) = self.registry.claude_bridge() {
-                b.close_session(&self.id);
-            }
-            if let Some(b) = self.registry.agy_bridge() {
-                b.close_session(&self.id);
-            }
-        }
-        self.registry.cache_keepalive.active_subagents.lock().expect("active_subagents").remove(&self.id);
-        self.registry.subagent_runs.lock().expect("subagent runs").remove(&self.id);
-        self.done.cancel();
-    }
 }
 
 fn parse_optional_tier(input: &Value) -> std::result::Result<Tier, String> {
@@ -1585,7 +1524,7 @@ impl SessionToolRunner {
                         });
                         approvals = Some(Arc::new(self.permissions.for_background_child(&self.session_id, &child_id)));
                     }
-                    live_guard = Some(ChildGuard {
+                    live_guard = Some(ChildGuard::new(LiveChild {
                         parent_id: self.session_id.clone(),
                         registry: registry.clone(),
                         id: child_id.clone(),
@@ -1594,7 +1533,7 @@ impl SessionToolRunner {
                         approvals: approvals.clone(),
                         keep_cache: background.is_none(),
                         resident: team_kind.or(resumed_kind) == Some(TeamKind::Resident),
-                    });
+                    }));
                     dispatched_child = Some(child_id.clone());
                     let legacy_events = resumed_meta.as_ref().map(|m| m.legacy_events.clone()).unwrap_or_default();
                     let api_child = registry.get_provider(&provider_id).is_some_and(|entry| {
@@ -2054,7 +1993,7 @@ impl SessionToolRunner {
         &self,
         terminal: Terminal,
         report: api::Report,
-        mut live_guard: Option<ChildGuard>,
+        live_guard: Option<ChildGuard>,
         bg_job: Option<&subagent_background::Job>,
         duration_ms: u64,
     ) -> (ToolExecResult, SubagentRunMeta) {
@@ -2244,7 +2183,7 @@ impl SessionToolRunner {
                     == Some(TeamKind::Lead)
         });
         if let (Some(job), Some(guard)) = (stopped_lead, &live_guard) {
-            guard.registry.stop_residents(&self.store, &job.id).await;
+            guard.child.registry.stop_residents(&self.store, &job.id).await;
         }
         let wake = bg_job.is_some_and(|job| {
             // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
@@ -2267,7 +2206,7 @@ impl SessionToolRunner {
                 false
             })
         });
-        if wake && live_guard.as_ref().is_some_and(|guard| guard.resident) {
+        if wake && live_guard.as_ref().is_some_and(|guard| guard.child.resident) {
             self.resident_board_changed();
         }
         if bg_job.is_none() || wake {
@@ -2281,20 +2220,15 @@ impl SessionToolRunner {
                 finished_at,
             );
         }
-        if wake && status == "succeeded" {
-            if let Some(guard) = &mut live_guard {
-                guard.keep_cache = true;
+        if let Some(mut guard) = live_guard {
+            let child = &mut guard.child;
+            if let Err(error) = quota_automation::team::settle(&self.store, &child.id, status) {
+                eprintln!("team quota settlement for {}: {error}", child.id);
             }
-        }
-        if let Some(guard) = &live_guard {
-            if let Err(error) = quota_automation::team::settle(&self.store, &guard.id, status) {
-                eprintln!("team quota settlement for {}: {error}", guard.id);
-            }
-        }
-        let registry = live_guard.as_ref().map(|guard| guard.registry.clone());
-        drop(live_guard);
-        if wake {
-            if let Some(registry) = registry {
+            child.keep_cache |= wake && status == "succeeded";
+            let registry = child.registry.clone();
+            guard.close().await;
+            if wake {
                 registry.agy_mcp().wake_jobs(&self.session_id);
             }
         }

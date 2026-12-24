@@ -1383,7 +1383,7 @@ impl RuntimeService {
         let id = saved.child_id.clone();
         let _parent_pending =
             saved.job.is_none().then(|| turns::PendingSubmission::new(counts, saved.parent_id.clone()));
-        let guard = ChildGuard {
+        let guard = ChildGuard::new(LiveChild {
             registry: registry.clone(),
             id: id.clone(),
             parent_id: saved.parent_id.clone(),
@@ -1392,7 +1392,7 @@ impl RuntimeService {
             approvals: saved.job.as_ref().map(|_| state.runner.permissions.clone()),
             keep_cache: saved.job.is_none(),
             resident: saved.resident,
-        };
+        });
         tokio::spawn(async move {
             let _slot = slot;
             let _parent_pending = _parent_pending;
