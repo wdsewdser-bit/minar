@@ -7,9 +7,9 @@ pub(crate) fn compiled_commit() -> &'static str {
     include_str!(concat!(env!("OUT_DIR"), "/build_commit.txt"))
 }
 
-pub(crate) fn report(arg: Option<String>) -> super::CliResult {
-    if arg.is_some() {
-        return Err("Usage: harness build-commit".into());
+pub(crate) fn report(args: &[String]) -> super::CliResult {
+    if !args.is_empty() {
+        return Err(super::Usage("Usage: harness build-commit".into()).into());
     }
     println!("{}", harness_server::backend_build_commit());
     Ok(())
