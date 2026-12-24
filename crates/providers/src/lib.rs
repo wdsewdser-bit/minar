@@ -82,7 +82,7 @@ pub use gemini_native::{
 pub use native::{NativeProvider, NativeRequest};
 pub use quota_bucket::resolve_quota_bucket;
 pub(crate) use quota_bucket::PreparedBucketStore;
-pub use quota_reset::{parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
+pub use quota_reset::{parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use request_body::RequestBody;
 pub use request_parts::{
     build_request_key, compute_wire_hash, encode_base64, extract_tool_definitions, ToolDefinition,

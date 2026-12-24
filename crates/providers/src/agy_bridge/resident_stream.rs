@@ -17,6 +17,7 @@ use super::{
     build_turn_argv, encode_stdin_user_message, resolve_agy_bin, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv,
     AgySessionState, AgyStreamParser,
 };
+use crate::quota_reset::is_rate_limit_text;
 
 pub trait ResidentStdin: Send + Sync {
     fn write_line(&self, line: &str) -> std::io::Result<()>;
@@ -456,7 +457,7 @@ pub(super) async fn run_resident_turn_attempt(
             if body["status"] != "SUCCESS" {
                 let detail = body["error"].as_str().unwrap_or("AGY resident returned an error").to_owned();
                 retire();
-                if super::is_rate_limit_text(&detail) {
+                if is_rate_limit_text(&detail) {
                     return RateLimited {
                         message: detail,
                         conv_id: launch.conversation,

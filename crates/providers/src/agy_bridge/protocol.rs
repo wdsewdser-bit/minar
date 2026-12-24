@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use super::config::{bucket_for_model, HARNESS_MCP_SERVER_NAME, SCHEMA_DRIFT_SAMPLE_MAX_BYTES};
 use super::resident::IncrementalTranscriptReader;
+use crate::quota_reset::is_rate_limit_text;
 
 fn collect_thinking(
     reader: &mut IncrementalTranscriptReader,
@@ -52,15 +53,6 @@ pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) 
 /// AGY 在 `-p` 模式下没登录时的提示，之后它会等人登录 / What a signed-out AGY prints in `-p` mode before it waits for a sign-in.
 pub(super) fn is_signed_out(stderr: &str) -> bool {
     stderr.contains("Authentication required. Please visit the URL")
-}
-
-pub(super) fn is_rate_limit_text(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.contains("resource_exhausted")
-        || lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("quota exceeded")
 }
 
 /// The end of a text in at most `max_bytes`.

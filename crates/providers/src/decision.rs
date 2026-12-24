@@ -395,13 +395,7 @@ fn quota_fields(value: &Value, daily: &mut bool, delay_ms: &mut i64) {
                     *daily = true;
                 }
                 if key == "retryDelay" {
-                    if let Some(ms) = v
-                        .as_str()
-                        .and_then(|s| s.strip_suffix('s'))
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .filter(|s| s.is_finite() && *s >= 0.0)
-                        .map(|s| (s * 1000.0).ceil() as i64)
-                    {
+                    if let Some(ms) = v.as_str().and_then(crate::quota_reset::parse_duration_ms) {
                         *delay_ms = ms;
                     }
                 }

@@ -13,7 +13,6 @@ use bridge::AgySessionState;
 pub use bridge::*;
 pub use config::*;
 pub use process::*;
-use protocol::is_rate_limit_text;
 pub use protocol::*;
 pub use resident::*;
 pub use resident_stream::{ResidentStdin, SpawnedAgyResident};

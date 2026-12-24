@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::config::*;
+use crate::quota_reset::is_rate_limit_text;
+
 /// Claude stdio 桥接与 `stream-json` 逐行解析器（可离线注入夹具测试）。
 /// Line-by-line parser for both Node bridge event envelopes and raw Claude `stream-json` fixtures.
 #[derive(Clone, Serialize, Deserialize)]
