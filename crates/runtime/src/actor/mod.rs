@@ -60,14 +60,23 @@ mod contracts;
 mod handle;
 #[macro_use]
 mod turn_state;
+mod commands;
+mod consult;
 mod context_ops;
+mod effort;
 mod hot;
 mod keepalive;
+mod notes;
+mod run_loop;
 mod step_input;
+mod step_launch;
+mod step_result;
 mod stream_runner;
+mod tool_batch;
 mod tool_images;
 mod turn_finish;
-mod turn_lifecycle;
+mod turn_start;
+mod window;
 
 /// What the transcript carries to the model for a finished tool call.
 fn model_tool_text(name: &str, output: String) -> String {
@@ -101,7 +110,9 @@ use turn_state::{
     TOOL_LOOP_NUDGE,
 };
 
-use turn_lifecycle::{consult_prefix, parse_effort_selector, prune_read_reports};
+use self::consult::consult_prefix;
+use self::effort::parse_effort_selector;
+use self::tool_batch::prune_read_reports;
 
 use turn_finish::{
     compute_exploration_tokens, estimate_local_window_tokens, estimate_serialized_window_bytes, is_safety_block,
