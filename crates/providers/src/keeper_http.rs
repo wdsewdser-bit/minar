@@ -30,10 +30,10 @@ use crate::chat_completions::ChatCompletionsStreamDecoder;
 use crate::gemini_native::GeminiNativeStreamDecoder;
 use crate::responses::ResponsesStreamDecoder;
 use crate::stream::{
-    classify_http_failure, commits_output, compact_retry_reason, event_contains, is_idle_timeout, is_retryable,
-    notify_retry, HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
-    ReqwestTransport, RetryNotice, RetryObserver, RetryPolicy, SseDecoding, SseEventDecoder, SseParser,
-    DEFAULT_ERROR_BODY_TIMEOUT, DEFAULT_RESPONSE_HEADER_TIMEOUT,
+    classify_http_failure, commits_output, event_contains, is_idle_timeout, is_retryable, notify_retry,
+    HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport,
+    RetryBudget, RetryObserver, RetryPolicy, SseDecoding, SseEventDecoder, SseParser, DEFAULT_ERROR_BODY_TIMEOUT,
+    DEFAULT_RESPONSE_HEADER_TIMEOUT,
 };
 use crate::{BoxFuture, ModelStream};
 
@@ -199,33 +199,26 @@ impl KeeperHttpFrame {
         }
     }
 
-    fn into_retry_parts(self, is_gemini: bool) -> (ProviderError, bool, Option<u64>, bool) {
+    fn into_retry_parts(self, is_gemini: bool) -> (ProviderError, bool, Option<u64>) {
         match self {
             Self::Error { status: Some(status), retry_after_ms, body, .. } => {
                 let failure = HttpStatusFailure { status, body: body.unwrap_or_default(), retry_after_ms };
-                let lower_body = failure.body.to_ascii_lowercase();
-                let is_agy_header_timeout = matches!(status, 502 | 504)
-                    && (lower_body.contains("timeout awaiting response headers")
-                        || lower_body.contains("agy_timeout")
-                        || lower_body.contains("timed out waiting for gemini"));
-                let (mapped, retryable, after) = if is_gemini {
+                if is_gemini {
                     crate::gemini_native::classify_gemini_http_failure(failure)
                 } else {
-                    HttpTransportError::Status(failure).into_retry_parts()
-                };
-                (mapped, retryable, after, is_agy_header_timeout)
+                    classify_http_failure(failure)
+                }
             }
             Self::Error { message, retryable, .. } => {
                 if message == "cancelled" {
-                    return (ProviderError::Cancelled, false, None, false);
+                    return (ProviderError::Cancelled, false, None);
                 }
-                let is_header_timeout = message.starts_with("no response headers after ");
                 if message == "Upstream echoed a credential; response suppressed" {
-                    return (ProviderError::Protocol { message }, false, None, false);
+                    return (ProviderError::Protocol { message }, false, None);
                 }
-                (ProviderError::Transport { message, retryable }, retryable, None, is_header_timeout)
+                (ProviderError::Transport { message, retryable }, retryable, None)
             }
-            _ => (ProviderError::Protocol { message: "unexpected keeper http frame".to_owned() }, false, None, false),
+            _ => (ProviderError::Protocol { message: "unexpected keeper http frame".to_owned() }, false, None),
         }
     }
 }
@@ -303,45 +296,6 @@ impl NativeDecoderSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NativeRetrySpec {
-    pub max_retries: u32,
-    pub initial_backoff_ms: u64,
-    pub max_backoff_ms: u64,
-    #[serde(default = "default_multiplier")]
-    pub multiplier: f64,
-    pub attempt: u32,
-    pub header_timeout_elapsed_ms: u64,
-    pub max_header_timeout_retry_total_ms: u64,
-}
-
-fn default_multiplier() -> f64 {
-    2.0
-}
-
-impl NativeRetrySpec {
-    pub fn from_policy(policy: &RetryPolicy, max_header_timeout_retry_total: Duration) -> Self {
-        Self {
-            max_retries: policy.max_retries,
-            initial_backoff_ms: policy.initial_backoff_ms,
-            max_backoff_ms: policy.max_backoff_ms,
-            multiplier: policy.multiplier,
-            attempt: 0,
-            header_timeout_elapsed_ms: 0,
-            max_header_timeout_retry_total_ms: max_header_timeout_retry_total.as_millis().min(u64::MAX as u128) as u64,
-        }
-    }
-
-    pub fn policy(&self) -> RetryPolicy {
-        RetryPolicy {
-            max_retries: self.max_retries,
-            initial_backoff_ms: self.initial_backoff_ms,
-            max_backoff_ms: self.max_backoff_ms,
-            multiplier: self.multiplier,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NativeStreamHandoff {
     pub stream_id: String,
     pub cut_offset: u64,
@@ -349,7 +303,7 @@ pub struct NativeStreamHandoff {
     pub idle_timeout_ms: u64,
     pub decoder: NativeDecoderSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_spec: Option<NativeRetrySpec>,
+    pub retry_spec: Option<RetryBudget>,
 }
 
 /// Tracks active keeper-hosted native streams per session so hot-deploy pre-drain can fence,
@@ -1062,7 +1016,7 @@ struct KeeperModelStream {
     cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
     idle_timeout_ms: u64,
     decoder_spec: NativeDecoderSpec,
-    retry_spec: NativeRetrySpec,
+    budget: RetryBudget,
     retry_observer: Option<RetryObserver>,
     agy_rotator: Option<AgyAccountRotator>,
     decoding: SseDecoding<Box<dyn SseEventDecoder>>,
@@ -1163,7 +1117,7 @@ impl KeeperModelStream {
             head_received,
             idle_timeout_ms: self.idle_timeout_ms,
             decoder: self.decoder_spec.clone(),
-            retry_spec: (!head_received).then(|| self.retry_spec.clone()),
+            retry_spec: Some(self.budget.clone()),
         };
         ModelEvent::NativeItemCaptured {
             item: NativeItem {
@@ -1192,14 +1146,13 @@ impl KeeperModelStream {
         err: ProviderError,
         retryable: bool,
         retry_after_ms: Option<u64>,
-        is_header_timeout: bool,
         attempt_started: Option<tokio::time::Instant>,
     ) {
         let used = self.committed || self.pending_events.iter().any(commits_output);
         let outcome = if used || is_idle_timeout(&err) {
             Err(err)
         } else {
-            self.handle_retryable_failure(err, retryable, retry_after_ms, is_header_timeout, attempt_started)
+            self.handle_retryable_failure(err, retryable, retry_after_ms, attempt_started)
         };
         if let Err(err) = outcome {
             self.phase = KeeperStreamPhase::Failed { err: Some(err) };
@@ -1208,7 +1161,7 @@ impl KeeperModelStream {
 
     fn handle_decode_failure(&mut self, err: ProviderError) {
         let retryable = is_retryable(&err);
-        self.handle_stream_failure(err, retryable, None, false, None);
+        self.handle_stream_failure(err, retryable, None, None);
     }
 
     fn handle_head_error(
@@ -1216,9 +1169,8 @@ impl KeeperModelStream {
         frame: KeeperHttpFrame,
         attempt_started: tokio::time::Instant,
     ) -> Result<(), ProviderError> {
-        let (mapped, retryable, retry_after_ms, is_header_timeout) =
-            frame.into_retry_parts(self.decoder_spec.is_gemini());
-        self.handle_retryable_failure(mapped, retryable, retry_after_ms, is_header_timeout, Some(attempt_started))
+        let (mapped, retryable, retry_after_ms) = frame.into_retry_parts(self.decoder_spec.is_gemini());
+        self.handle_retryable_failure(mapped, retryable, retry_after_ms, Some(attempt_started))
     }
 
     fn handle_retryable_failure(
@@ -1226,7 +1178,6 @@ impl KeeperModelStream {
         mapped: ProviderError,
         retryable: bool,
         retry_after_ms: Option<u64>,
-        is_header_timeout: bool,
         attempt_started: Option<tokio::time::Instant>,
     ) -> Result<(), ProviderError> {
         if let Some(rotator) = &mut self.agy_rotator {
@@ -1248,8 +1199,7 @@ impl KeeperModelStream {
                 Some(AgyRotateOutcome::Rotated(next)) if rotator.attempted.insert(next.key.clone()) => {
                     rotator.current_key = next.key;
                     let request = StreamRequest::Open(open_as_account(&rotator.base_open, &next.slot));
-                    self.retry_spec.attempt = 0;
-                    self.retry_spec.header_timeout_elapsed_ms = 0;
+                    self.budget.reset();
                     self.pending_events.clear();
                     self.phase = KeeperStreamPhase::Reopening { fut: self.replace_stream(request) };
                     return Ok(());
@@ -1259,29 +1209,8 @@ impl KeeperModelStream {
                 None => {}
             }
         }
-        if is_header_timeout {
-            if let Some(started) = attempt_started {
-                let elapsed_ms =
-                    started.elapsed().max(Duration::from_millis(1)).as_millis().min(u64::MAX as u128) as u64;
-                self.retry_spec.header_timeout_elapsed_ms =
-                    self.retry_spec.header_timeout_elapsed_ms.saturating_add(elapsed_ms);
-            }
-            if self.retry_spec.header_timeout_elapsed_ms >= self.retry_spec.max_header_timeout_retry_total_ms {
-                return Err(mapped);
-            }
-        }
-        if !retryable || self.retry_spec.attempt >= self.retry_spec.max_retries {
-            return Err(mapped);
-        }
-        let policy = self.retry_spec.policy();
-        let delay = policy.delay_for_attempt(self.retry_spec.attempt, retry_after_ms);
-        self.retry_spec.attempt += 1;
-        let notice = RetryNotice {
-            attempt: self.retry_spec.attempt,
-            max_retries: self.retry_spec.max_retries,
-            delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
-            reason: compact_retry_reason(&mapped),
-        };
+        let waited = attempt_started.map(|started| started.elapsed());
+        let (notice, delay) = self.budget.next(mapped, retryable, retry_after_ms, waited)?;
         if let Some(obs) = &self.retry_observer {
             obs(notice);
         } else {
@@ -1351,7 +1280,7 @@ impl Stream for KeeperModelStream {
                                 message: "keeper http attachment closed before response headers".to_owned(),
                                 retryable: true,
                             };
-                            this.handle_stream_failure(err, true, None, false, Some(started));
+                            this.handle_stream_failure(err, true, None, Some(started));
                         }
                         Poll::Ready(Some(KeeperHttpFrame::Head { status, headers })) => {
                             if (200..300).contains(&status) {
@@ -1463,7 +1392,7 @@ impl Stream for KeeperModelStream {
                             };
                         }
                         Poll::Ready(Some(err_frame @ KeeperHttpFrame::Error { .. })) => {
-                            let (mapped, _, _, _) = err_frame.into_retry_parts(this.decoder_spec.is_gemini());
+                            let (mapped, _, _) = err_frame.into_retry_parts(this.decoder_spec.is_gemini());
                             this.phase = KeeperStreamPhase::Done;
                             return Poll::Ready(Some(Err(mapped)));
                         }
@@ -1478,7 +1407,7 @@ impl Stream for KeeperModelStream {
                                 message: "keeper http attachment closed unexpectedly".to_owned(),
                                 retryable: true,
                             };
-                            this.handle_stream_failure(err, true, None, false, None);
+                            this.handle_stream_failure(err, true, None, None);
                         }
                         Poll::Ready(Some(KeeperHttpFrame::Head { .. })) => {}
                         Poll::Ready(Some(KeeperHttpFrame::Chunk { offset, data_b64 })) => {
@@ -1509,9 +1438,9 @@ impl Stream for KeeperModelStream {
                             }
                         }
                         Poll::Ready(Some(err_frame @ KeeperHttpFrame::Error { .. })) => {
-                            let (mapped, retryable, retry_after_ms, is_header_timeout) =
+                            let (mapped, retryable, retry_after_ms) =
                                 err_frame.into_retry_parts(this.decoder_spec.is_gemini());
-                            this.handle_stream_failure(mapped, retryable, retry_after_ms, is_header_timeout, None);
+                            this.handle_stream_failure(mapped, retryable, retry_after_ms, None);
                         }
                     }
                 }
@@ -1606,7 +1535,7 @@ pub async fn open_keeper_model_stream_with_agy_accounts(
         cancel_fut,
         idle_timeout_ms: idle_timeout.as_millis().min(u64::MAX as u128) as u64,
         decoder_spec,
-        retry_spec: NativeRetrySpec::from_policy(&policy, max_header_timeout_retry_total),
+        budget: RetryBudget::new(policy, max_header_timeout_retry_total),
         retry_observer,
         agy_rotator,
         decoding,
@@ -1641,11 +1570,15 @@ pub async fn resume_keeper_model_stream(
     } else {
         KeeperStreamPhase::Replaying { target_offset: handoff.cut_offset, replayed_offset: 0 }
     };
-    let default_header_budget =
-        if handoff.decoder.is_gemini() { Duration::from_secs(420) } else { Duration::from_secs(200) };
-    let retry_spec = handoff
-        .retry_spec
-        .unwrap_or_else(|| NativeRetrySpec::from_policy(&RetryPolicy::default(), default_header_budget));
+    // An older server sent none once the headers were there.
+    let budget = handoff.retry_spec.unwrap_or_else(|| {
+        let header_timeouts = if handoff.decoder.is_gemini() {
+            crate::gemini_native::MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL
+        } else {
+            crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL
+        };
+        RetryBudget::new(RetryPolicy::default(), header_timeouts)
+    });
     let cancel_fut = Box::pin(cancel.clone().cancelled_owned());
     Ok(Box::pin(KeeperModelStream {
         client: ctx.client,
@@ -1662,7 +1595,7 @@ pub async fn resume_keeper_model_stream(
         cancel_fut,
         idle_timeout_ms: handoff.idle_timeout_ms,
         decoder_spec: handoff.decoder,
-        retry_spec,
+        budget,
         retry_observer,
         agy_rotator: None,
         decoding,
@@ -1675,7 +1608,7 @@ pub async fn resume_keeper_model_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::{ByteChunkStream, HttpSseResponse};
+    use crate::stream::{ByteChunkStream, HttpSseResponse, RetryNotice};
     use std::future::poll_fn;
 
     struct ScriptedTransport {
@@ -1770,6 +1703,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
             other => panic!("expected fence event, got {other:?}"),
         };
         assert!(handoff.head_received);
+        assert!(handoff.retry_spec.is_some(), "without output the answer can still start over, within the same budget");
         assert_eq!(handoff.cut_offset, part1.len() as u64);
 
         // Upstream keeps streaming during brain switch!
@@ -2333,7 +2267,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
             let (attempts, transport) = scripted_bodies(vec![vec![metadata, overload]]);
             let (events, notices) = collect_with_retries(transport, decoder, 2).await;
             assert!(
-                matches!(events.last(), Some(Err(ProviderError::Transport { message, retryable: true })) if message.contains("busy")),
+                matches!(events.last(), Some(Err(ProviderError::Transport { message, retryable: true })) if message.contains("busy") && message.ends_with("(gave up after 2 retries)")),
                 "{events:?}"
             );
             assert_eq!(attempts.load(Ordering::SeqCst), 3);

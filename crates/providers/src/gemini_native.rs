@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{CapabilityTable, DEFAULT_NATIVE_CACHE_TTL_SECS};
 use crate::stream::{
-    HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport,
-    RetryPolicy, SseEvent, SseEventDecoder, DEFAULT_CONNECT_TIMEOUT,
+    post_within_budget, HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
+    ReqwestTransport, RetryBudget, RetryPolicy, SharedRetryBudget, SseEvent, SseEventDecoder, DEFAULT_CONNECT_TIMEOUT,
 };
 use crate::{
     build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
@@ -274,26 +274,17 @@ impl RequestProvider for GeminiNativeProvider {
                 )
                 .await;
             }
-            let opener_transport = Arc::clone(&transport);
-            let opener_policy = retry_policy.clone();
-            let opener_accounts = agy_accounts.clone();
-            let opener = Arc::new(move |cancel: CancellationToken| -> BoxFuture<Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError>> {
-                let transport = Arc::clone(&opener_transport);
-                let base_spec = base_spec.clone();
-                let policy = opener_policy.clone();
-                let accounts = opener_accounts.clone();
-                Box::pin(async move {
-                    if let Some(accounts) = accounts {
-                        post_gemini_sse_with_agy_accounts(&transport, base_spec, &policy, &accounts, cancel).await
-                    } else {
-                        let resp = post_gemini_sse_with_retry(&transport, base_spec.clone(), &policy, cancel).await?;
-                        Ok((resp, base_spec))
-                    }
-                })
+            let opener = Arc::new(move |budget: SharedRetryBudget, cancel: CancellationToken| -> BoxFuture<Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError>> {
+                let (transport, spec, accounts) = (Arc::clone(&transport), base_spec.clone(), agy_accounts.clone());
+                Box::pin(async move { post_gemini_sse(&transport, spec, &budget, accounts.as_ref(), cancel).await })
             });
-            crate::stream::open_model_stream_with_opener(opener, retry_policy, cancel, idle_timeout, move || {
-                GeminiNativeStreamDecoder::new(bucket.clone())
-            })
+            crate::stream::open_model_stream_with_opener(
+                opener,
+                gemini_retry_budget(retry_policy),
+                cancel,
+                idle_timeout,
+                move || GeminiNativeStreamDecoder::new(bucket.clone()),
+            )
             .await
         })
     }
@@ -1032,101 +1023,47 @@ fn classify_parsed_gemini_error(
     (ProviderError::Protocol { message: formatted }, false, None)
 }
 
-async fn post_gemini_sse_with_retry(
-    transport: &Arc<dyn HttpTransport>,
-    req: HttpRequestSpec,
-    policy: &RetryPolicy,
-    cancel: CancellationToken,
-) -> Result<crate::stream::HttpSseResponse, ProviderError> {
-    post_gemini_sse_with_retry_inner(transport, req, policy, cancel, true).await
-}
-
 /// 本地 AGY 网关上游响应头超时跨重试累计时间预算：单次网关超时为 300s，允许至多重试 1 次（总计至多 2 次尝试），避免连续 3 次 300s 空等 15 分钟。
 /// Cumulative retry budget for upstream response-header timeouts via local AGY gateway (300s per attempt => at most 1 retry / 2 attempts).
-const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(420);
+pub(crate) const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(420);
 
-fn is_upstream_header_timeout(err: &ProviderError) -> bool {
-    match err {
-        ProviderError::Transport { message, .. } => {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("timeout awaiting response headers")
-                || lower.contains("no response headers after ")
-                || lower.contains("agy_timeout")
-                || lower.contains("timed out waiting for gemini")
+fn gemini_retry_budget(policy: RetryPolicy) -> RetryBudget {
+    RetryBudget::new(policy, MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL)
+}
+
+fn classify_gemini_refusal(refusal: HttpTransportError) -> (ProviderError, bool, Option<u64>) {
+    match refusal {
+        HttpTransportError::Status(failure) => classify_gemini_http_failure(failure),
+        HttpTransportError::Transport { message, retryable } => {
+            let message = format!("Gemini gateway transport error: {message}");
+            (ProviderError::Transport { message, retryable }, retryable, None)
         }
-        _ => false,
+        HttpTransportError::Cancelled => (ProviderError::Cancelled, false, None),
     }
 }
 
-async fn post_gemini_sse_with_retry_inner(
-    transport: &Arc<dyn HttpTransport>,
-    req: HttpRequestSpec,
-    policy: &RetryPolicy,
-    cancel: CancellationToken,
-    retry_rate_limit: bool,
-) -> Result<crate::stream::HttpSseResponse, ProviderError> {
-    let mut attempt: u32 = 0;
-    let mut header_timeout_elapsed = Duration::ZERO;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        let attempt_started = tokio::time::Instant::now();
-        match transport.post_sse(req.clone(), cancel.clone()).await {
-            Ok(resp) => return Ok(resp),
-            Err(err) => {
-                let (mapped, mut retryable, retry_after_ms) = match err {
-                    HttpTransportError::Status(failure) => classify_gemini_http_failure(failure),
-                    HttpTransportError::Transport { message, retryable } => (
-                        ProviderError::Transport {
-                            message: format!("Gemini gateway transport error: {message}"),
-                            retryable,
-                        },
-                        retryable,
-                        None,
-                    ),
-                    HttpTransportError::Cancelled => (ProviderError::Cancelled, false, None),
-                };
-                if !retry_rate_limit
-                    && matches!(mapped, ProviderError::RateLimited { ref message, .. } if !message.contains("[BUSY]"))
-                {
-                    retryable = false;
-                }
-                if is_upstream_header_timeout(&mapped) {
-                    header_timeout_elapsed = header_timeout_elapsed.saturating_add(attempt_started.elapsed());
-                    if header_timeout_elapsed >= MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL {
-                        return Err(mapped);
-                    }
-                }
-                if !retryable || attempt >= policy.max_retries {
-                    return Err(mapped);
-                }
-                let delay = policy.delay_for_attempt(attempt, retry_after_ms);
-                attempt += 1;
-                crate::stream::notify_retry(crate::stream::RetryNotice {
-                    attempt,
-                    max_retries: policy.max_retries,
-                    delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
-                    reason: crate::stream::compact_retry_reason(&mapped),
-                });
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                    _ = tokio::time::sleep(delay) => {}
-                }
-            }
-        }
-    }
+/// An account without quota is not asked again, the next one takes over. The gateway being busy says nothing about the
+/// account.
+fn classify_account_refusal(refusal: HttpTransportError) -> (ProviderError, bool, Option<u64>) {
+    let (err, retryable, retry_after_ms) = classify_gemini_refusal(refusal);
+    let no_quota = matches!(&err, ProviderError::RateLimited { message, .. } if !message.contains("[BUSY]"));
+    (err, retryable && !no_quota, retry_after_ms)
 }
 
-async fn post_gemini_sse_with_agy_accounts(
+/// Sends the request, with one account of the pool after the other where there is a pool.
+async fn post_gemini_sse(
     transport: &Arc<dyn HttpTransport>,
     base_spec: HttpRequestSpec,
-    policy: &RetryPolicy,
-    accounts: &Arc<crate::agy_accounts::AgyAccountSession>,
+    budget: &Mutex<RetryBudget>,
+    accounts: Option<&Arc<crate::agy_accounts::AgyAccountSession>>,
     cancel: CancellationToken,
 ) -> Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError> {
-    let Some(mut account) = accounts.select_account()? else {
-        let resp = post_gemini_sse_with_retry(transport, base_spec.clone(), policy, cancel).await?;
+    let first = match accounts {
+        Some(accounts) => accounts.select_account()?.map(|account| (accounts, account)),
+        None => None,
+    };
+    let Some((accounts, mut account)) = first else {
+        let resp = post_within_budget(transport, &base_spec, budget, &cancel, classify_gemini_refusal).await?;
         return Ok((resp, base_spec));
     };
 
@@ -1140,7 +1077,8 @@ async fn post_gemini_sse_with_agy_accounts(
         spec.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
         spec.headers.push(("x-harness-agy-account".to_owned(), account.slot.clone()));
 
-        match post_gemini_sse_with_retry_inner(transport, spec.clone(), policy, cancel.clone(), false).await {
+        budget.lock().unwrap().reset();
+        match post_within_budget(transport, &spec, budget, &cancel, classify_account_refusal).await {
             Ok(resp) => {
                 accounts.record_success(&account.key);
                 return Ok((resp, spec));
@@ -2513,8 +2451,14 @@ mod tests {
         };
         let policy = RetryPolicy { max_retries: 0, ..RetryPolicy::default() };
 
-        let Err(err) =
-            post_gemini_sse_with_agy_accounts(&transport, spec, &policy, &accounts, CancellationToken::new()).await
+        let Err(err) = post_gemini_sse(
+            &transport,
+            spec,
+            &Mutex::new(gemini_retry_budget(policy)),
+            Some(&accounts),
+            CancellationToken::new(),
+        )
+        .await
         else {
             panic!("expected BUSY RateLimited error");
         };
@@ -2564,7 +2508,7 @@ mod tests {
         let policy = GeminiNativeConfig::agy_gateway().retry_policy;
         let res = crate::stream::with_retry_observer(
             Arc::new(move |n| notices_cb.lock().expect("notices").push(n)),
-            post_gemini_sse_with_retry(&transport, spec, &policy, CancellationToken::new()),
+            post_gemini_sse(&transport, spec, &Mutex::new(gemini_retry_budget(policy)), None, CancellationToken::new()),
         )
         .await;
         assert!(res.is_err());
@@ -2629,6 +2573,6 @@ mod tests {
             message: "Gemini gateway HTTP 504 [AGY_TIMEOUT]: Timed out waiting for Gemini".into(),
             retryable: true,
         };
-        assert!(is_upstream_header_timeout(&err));
+        assert!(crate::stream::is_header_timeout(&err));
     }
 }
