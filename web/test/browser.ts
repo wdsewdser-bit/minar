@@ -85,6 +85,8 @@ export interface Tab {
   reload(): Promise<void>;
   /** Sizes the page. Below 500 px it also behaves like a phone. */
   resize(width: number, height: number): Promise<void>;
+  /** Moves the mouse without a button pressed. */
+  hover(to: [x: number, y: number]): Promise<void>;
   /** Presses the mouse at one point and releases it at another. The same point twice is a click. */
   drag(from: [x: number, y: number], to: [x: number, y: number]): Promise<void>;
   /** A PNG of what the page shows now. */
@@ -306,6 +308,7 @@ export async function inBrowser(
         await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
         await page("Emulation.setTouchEmulationEnabled", { enabled: mobile });
       },
+      hover: ([x, y]) => page("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
       drag: async (from, to) => {
         const mouse = (type: string, [x, y]: [number, number], buttons: number) =>
           page("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: 1 });
@@ -319,4 +322,30 @@ export async function inBrowser(
   } finally {
     await command("Target.disposeBrowserContext", { browserContextId }).catch(() => undefined);
   }
+}
+
+/** The real App in a page of its own, on a server that a scenario prepares (replay/fakeBackend.ts). */
+export interface AppPage {
+  evaluate(expression: string): Promise<any>;
+  keyboard: Keyboard;
+  tab: Tab;
+  /** Waits until `expression` is true in the page. */
+  seen(expression: string, label: string): Promise<any>;
+  /** Runs `prepare` in an empty page, starts the App and waits for its first subscription, or for `ready`. */
+  start(prepare: string, ready?: string): Promise<void>;
+}
+
+export function inApp(t: Pick<TestContext, "skip">, run: (app: AppPage) => Promise<void>) {
+  return inBrowser(t, "test/replay/app.tsx", (evaluate, keyboard, tab) => {
+    const seen = (expression: string, label: string) => until(() => evaluate(expression), label);
+    const start = async (
+      prepare: string,
+      ready = "backend.calls.some((call) => call.method === 'event.subscribe')",
+    ) => {
+      await tab.reload();
+      await evaluate(`${prepare}; void startApp()`);
+      await seen(ready, "the App starts");
+    };
+    return run({ evaluate, keyboard, tab, seen, start });
+  });
 }

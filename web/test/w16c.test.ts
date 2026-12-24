@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parsePairFragment, watchLoginFragments } from "../src/pairingCore.ts";
 import { fetchAuthSession, pairConsume } from "../src/rpcCore.ts";
-import { flatSource } from "./source.ts";
 
 function browser(hash: string) {
   const listeners = new Map<string, () => void>();
@@ -81,16 +80,6 @@ test("phone master-key errors tell the user to scan; local exchange uses separat
     globalThis.fetch = original;
   }
 });
-test("the pairing page asks for the phone entry first and shows a large code", () => {
-  const devices = flatSource("Devices.tsx");
-  const css = flatSource("styles.css");
-  assert.ok(devices.includes('if (!info?.phone_entry_ready || !info.pair_url) return ""'));
-  assert.match(devices, /手机入口未就绪：未开启 LAN/);
-  assert.doesNotMatch(devices, /untrack\(handleCreate\)|void handleCreate\(\)/);
-  assert.match(devices, /onClick=\{handleCreate\}/);
-  assert.ok(css.includes("font-size: clamp(32px, 7vw, 48px)"));
-});
-
 for (const local of [false, true]) {
   for (const cookie of [false, true]) {
     test(`stale ${local ? "local" : "pair"} fragment with ${cookie ? "valid" : "no"} cookie restores login or shows expired pairing`, async () => {

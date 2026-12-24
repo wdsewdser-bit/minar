@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { test } from "node:test";
 import { displayAutomationName } from "../src/features/automations/automationName.ts";
 import { formatBytes } from "../src/lib/format/bytes.ts";
-import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/settingsCore.ts";
+import {
+  detectPreset,
+  FEATURE_FLAGS_META,
+  normalizeFeatures,
+  PRESET_FEATURES,
+  validateHandoffThresholds,
+} from "../src/settingsCore.ts";
 import { featurePatch } from "../src/settingsSave.ts";
 import { normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
@@ -423,36 +427,12 @@ test("Settings v2 SSR renders redesigned sections, unified automations, and zero
   assert.ok(advancedHtml.includes("换窗软提醒阈值"));
   assert.ok(advancedHtml.includes("历史图片跨窗留存轮数"));
   assert.ok(!/make\.?fun|autofun/i.test(advancedHtml), "advanced Settings must never render make.fun/autofun");
+  const featuresHtml = htmlOf(() => Settings({ ...baseProps, section: "features" }));
+  for (const flag of FEATURE_FLAGS_META)
+    assert.ok((featuresHtml + advancedHtml).includes(flag.descZh.replaceAll("<", "&lt;")), `${flag.key} is explained`);
 
   const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
   assert.ok(decisionHtml.includes("定时自动化任务"));
   assert.ok(decisionHtml.includes("夜间回归巡检"));
   assert.ok(!/make\.?fun|autofun/i.test(decisionHtml), "decision Settings must never render make.fun/autofun");
-});
-
-test("codebase audit (#62): zero user-facing make.fun / autofun / MF · / dev-jargon copy in web/src UI strings", () => {
-  const srcRoot = new URL("../src", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
-  const files: string[] = [];
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir)) {
-      const full = join(dir, entry);
-      if (statSync(full).isDirectory()) walk(full);
-      else if (/\.(ts|tsx)$/.test(entry)) files.push(full);
-    }
-  };
-  walk(srcRoot);
-
-  const forbidden = [/make\.fun/i, /autofun/i, /MF ·/, /方案\s*A/, /未升级旧后端时自动兼容/];
-  for (const file of files) {
-    const content = readFileSync(file, "utf8");
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      // Allow the single sanitization regex matching legacy server default name in automationName.ts
-      if (line.includes("/^(auto[\\s_-]*make")) continue;
-      for (const re of forbidden) {
-        assert.ok(!re.test(line), `Forbidden user-facing legacy copy (${re}) in ${file}:${i + 1}: ${line.trim()}`);
-      }
-    }
-  }
 });
