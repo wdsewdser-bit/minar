@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
+import { zhOnly, zhReason } from "../src/lib/text.ts";
 import {
   contextRingInfo,
   getSessionTimelineProjection,
@@ -63,7 +64,6 @@ test("restored usage wins over replay, but later settled readings can decrease",
   assert.equal(selectContextUsage(undefined, undefined, { usage: restored }), restored);
 });
 
-import { zhOnly, zhReason } from "../src/prefs.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { quotaWindowLabel } from "../src/usageCore.ts";
 

@@ -17,6 +17,7 @@ import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import type { DevicesProps } from "./Devices.tsx";
 import { type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
+import { errorText } from "./lib/errors.ts";
 import { parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
 import { createMcpDraft } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
@@ -57,7 +58,6 @@ import {
 import { createFieldDrafts } from "./settingsDraft.ts";
 import type { ProviderSave } from "./settingsSave.ts";
 import {
-  errorText,
   featureSaveRequest,
   runSaveItems,
   type SaveItem,
@@ -772,7 +772,7 @@ export function Settings(props: SettingsProps) {
     try {
       await props.onRecheck(id);
     } catch (err) {
-      setCheckError(err instanceof Error ? err.message : String(err));
+      setCheckError(errorText(err));
     } finally {
       setCheckBusy("");
     }

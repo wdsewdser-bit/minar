@@ -10,13 +10,13 @@ import {
   type ScopedHit,
   searchHistoryBatch,
 } from "./historySearchCore.ts";
+import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import { Dialog, Icon } from "./ui.tsx";
 import "./history-search.css";
 
 const roleLabel = (hit: HistorySearchHit) => (hit.role === "user" ? "你" : "助手");
-const errorLabel = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 function HitSnippet(props: { hit: HistorySearchHit }) {
   const parts = () => historyHitText(props.hit);
@@ -92,7 +92,7 @@ export function HistorySearchDialog(props: {
       setFailed((old) => [...old, ...page.failed]);
       setSkipped((old) => old + page.skipped);
     } catch (error) {
-      if (generation === queryGeneration) setErr(errorLabel(error));
+      if (generation === queryGeneration) setErr(errorText(error));
     } finally {
       if (generation === queryGeneration) setBusy(false);
     }
@@ -114,7 +114,7 @@ export function HistorySearchDialog(props: {
       if (generation !== bodyGeneration) return;
       setBody((old) => (nextOffset === undefined ? page : { ...page, text: (old?.text ?? "") + page.text }));
     } catch (error) {
-      if (generation === bodyGeneration) setBodyError(errorLabel(error));
+      if (generation === bodyGeneration) setBodyError(errorText(error));
     } finally {
       if (generation === bodyGeneration) setBodyBusy(false);
     }

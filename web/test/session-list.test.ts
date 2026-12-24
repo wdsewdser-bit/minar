@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explainError } from "../src/providerCore.ts";
+import { explainError } from "../src/lib/errors.ts";
 import { createInitialState, partitionSessions, reduceState, sortSessions } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 

@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
 import { type RevertReply, revertOutcome, undoableRevert } from "./interactionCore.ts";
-import { explainError } from "./providerCore.ts";
+import { explainError } from "./lib/errors.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
 import { type ReviewedRevert, readRevertPreview, revertReviewedParams } from "./revertPreviewCore.ts";
 import { type HarnessRpcClient, RpcError } from "./rpc.tsx";
@@ -99,8 +99,7 @@ export function createRevert({
       if (plan) setRevertReview({ sessionId: target.sessionId, messageId: target.messageId, plan });
       else setRevertProblem("回退预览不完整，请重新预览。");
     } catch (err) {
-      if (generation === revertPreviewGeneration)
-        setRevertProblem(explainError(err instanceof Error ? err.message : String(err)));
+      if (generation === revertPreviewGeneration) setRevertProblem(explainError(err));
     } finally {
       if (generation === revertPreviewGeneration) setReadingRevertPreview(false);
     }

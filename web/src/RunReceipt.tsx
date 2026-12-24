@@ -1,4 +1,5 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { RunDiagnostics } from "./RunDiagnostics.tsx";
 import type { HarnessRpcClient } from "./rpcCore.ts";
@@ -96,7 +97,7 @@ export function RunReceiptDialog(props: {
       const reply = await readRunReceipt(props.client, props.sessionId, props.runId);
       if (generation === request) setReceipt(reply);
     } catch (err) {
-      if (generation === request) setError(err instanceof Error ? err.message : String(err));
+      if (generation === request) setError(errorText(err));
     } finally {
       if (generation === request) setBusy(false);
     }

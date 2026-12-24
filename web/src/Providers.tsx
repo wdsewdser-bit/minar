@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
-import { zhOnly, zhReason } from "./prefs.ts";
+import { zhOnly, zhReason } from "./lib/text.ts";
 import { type ProviderStatus, providerAvailability, unavailableProviderLabel } from "./providerCore.ts";
 import {
   addCustomModel,
@@ -54,7 +55,7 @@ export const EMPTY_PROVIDER_DRAFT: ProviderDraft = {
 
 /** 删除接口的错误码转中文 / Chinese text for provider.delete errors. */
 export function providerDeleteError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
   if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号";
@@ -111,7 +112,7 @@ function ProviderForm(props: {
       setD((current) => (current === saved ? clean : current));
       setMsg({ ok: true, text });
     } catch (err) {
-      setMsg({ ok: false, text: "保存失败：" + (err instanceof Error ? err.message : String(err)) });
+      setMsg({ ok: false, text: "保存失败：" + errorText(err) });
     } finally {
       setBusy(false);
     }

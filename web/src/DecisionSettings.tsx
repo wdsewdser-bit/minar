@@ -2,6 +2,7 @@ import { createSignal, For, Show } from "solid-js";
 import { LoadError } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
 import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
+import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
@@ -34,7 +35,7 @@ export function DecisionSection(props: {
     try {
       await props.onDeleteKey(keyId);
     } catch (e) {
-      setKeyError("删除失败：" + (e instanceof Error ? e.message : String(e)));
+      setKeyError("删除失败：" + errorText(e));
     } finally {
       setKeyBusy("");
     }

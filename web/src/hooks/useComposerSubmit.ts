@@ -11,13 +11,8 @@ import {
   releaseSendSlot,
   type SessionRevisions,
 } from "../interactionCore.ts";
-import {
-  ARCHIVED_SEND_HINT,
-  explainError,
-  modelVisionSupport,
-  type ProviderStatus,
-  providerAvailability,
-} from "../providerCore.ts";
+import { ARCHIVED_SEND_HINT, explainError } from "../lib/errors.ts";
+import { modelVisionSupport, type ProviderStatus, providerAvailability } from "../providerCore.ts";
 import { omitKey } from "../record.ts";
 import {
   type ComposerSendParams,
@@ -427,7 +422,7 @@ export function useComposerSubmit(opts: {
     } catch (err) {
       if (sendOwner !== opts.getDraftOwner()) return;
       if (err instanceof RpcUnconfirmedError || isTransientDisconnectError(err)) keepUnconfirmed(sid, attempt);
-      else opts.setActionFeedback("“继续”未发出：" + explainError(err instanceof Error ? err.message : String(err)));
+      else opts.setActionFeedback("“继续”未发出：" + explainError(err));
     } finally {
       setSendingSessions((v) => releaseSendSlot(v, sid));
       setContinuing(false);

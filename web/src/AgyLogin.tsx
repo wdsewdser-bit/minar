@@ -1,9 +1,9 @@
 import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { type AgyAccount, agyAuthorizationUrl } from "./agyCore.ts";
 import { LoadError } from "./components/LoadError.tsx";
+import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
-import { errorText } from "./settingsSave.ts";
 
 export type AgyAction = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
@@ -89,7 +89,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
           apply(await props.action("agy.import", { json: text }));
           ok += 1;
         } catch (e) {
-          errors.push(`${file.name}: ${e instanceof Error ? e.message : String(e)}`);
+          errors.push(`${file.name}: ${errorText(e)}`);
         }
       }
       if (ok > 0 && errors.length === 0) {
@@ -162,7 +162,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
         apply(await props.action("agy.set_auto_rotate", { enabled: arg }));
       }
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : String(e));
+      setNotice(errorText(e));
       poll.resume();
     } finally {
       setBusy(false);

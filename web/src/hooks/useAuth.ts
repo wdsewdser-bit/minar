@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import { AuthGeneration, requireCookie } from "../interactionCore.ts";
+import { errorText } from "../lib/errors.ts";
 import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "../pairingCore.ts";
 import { createPoll } from "../poll.ts";
 import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpc.tsx";
@@ -92,7 +93,7 @@ export function useAuth(opts: {
       opts.setActionFeedback("配对成功，已连接");
       return true;
     } catch (err) {
-      setPairError(err instanceof Error ? err.message : String(err));
+      setPairError(errorText(err));
       opts.setActionFeedback("配对失败，请查看原因后重试");
       return false;
     } finally {

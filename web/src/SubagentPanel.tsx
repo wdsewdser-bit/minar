@@ -15,6 +15,7 @@ import { Tabs } from "./components/Choices.tsx";
 import { LoadError } from "./components/LoadError.tsx";
 import { LedgerTasks } from "./Ledger.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
+import { errorText } from "./lib/errors.ts";
 import { Markdown } from "./Markdown.tsx";
 import {
   buildChildSessionView,
@@ -572,7 +573,7 @@ export function SubagentDetail(props: {
       await props.readMessage(props.view.id, messageId);
       setReads((prev) => ({ ...prev, [messageId]: undefined }));
     } catch (e) {
-      setReads((prev) => ({ ...prev, [messageId]: e instanceof Error ? e.message : String(e) }));
+      setReads((prev) => ({ ...prev, [messageId]: errorText(e) }));
     }
   };
   const fullTextAction = (messageId: string) => (

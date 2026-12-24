@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { errorText } from "./lib/errors.ts";
 import { formatCountdown, formatTime } from "./lib/format/time.ts";
 import {
   absolutePairUrl,
@@ -13,7 +14,6 @@ import {
   ROOT_DEVICE_ID,
 } from "./pairingCore.ts";
 import { qrSvg } from "./qr.ts";
-import { errorText } from "./settingsSave.ts";
 import { visibleClock } from "./visibility.ts";
 
 export interface DevicesProps {

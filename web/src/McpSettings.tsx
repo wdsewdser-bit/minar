@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
 import { LoadError } from "./components/LoadError.tsx";
 import { NumberField } from "./components/NumberField.tsx";
+import { errorText } from "./lib/errors.ts";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
@@ -70,7 +71,7 @@ export function createMcpDraft(props: McpDraftOptions) {
     try {
       applyResponse(await props.load());
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -99,7 +100,7 @@ export function createMcpDraft(props: McpDraftOptions) {
         applyResponse(await props.save(validated.config));
         setNotice("已保存并应用 MCP 配置");
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(errorText(e));
         throw e;
       } finally {
         setBusy(false);
@@ -127,7 +128,7 @@ export function createMcpDraft(props: McpDraftOptions) {
       setState((prev) => (prev ? { ...prev, runtime: res.runtime } : res));
       setNotice(server ? "已请求重连 " + server : "已请求重连全部已启用 MCP 服务器");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -174,7 +175,7 @@ export function createMcpDraft(props: McpDraftOptions) {
       setNewAllow("");
       setNotice("MCP 草稿已修改，保存后生效");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     }
   };
 
@@ -398,7 +399,7 @@ export function McpSettings(props: {
                           patchServer(name, { args: parseArgsText(v) });
                           setError("");
                         } catch (err) {
-                          setError(err instanceof Error ? err.message : String(err));
+                          setError(errorText(err));
                         }
                       }}
                     />
@@ -419,7 +420,7 @@ export function McpSettings(props: {
                           patchServer(name, { env: parseEnvJson(v) });
                           setError("");
                         } catch (err) {
-                          setError(err instanceof Error ? err.message : String(err));
+                          setError(errorText(err));
                         }
                       }}
                     />

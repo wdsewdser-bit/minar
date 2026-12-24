@@ -1,8 +1,8 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
 import { extractDiffFilesFromEvents } from "./diffFiles.ts";
+import { explainError } from "./lib/errors.ts";
 import { createPoll } from "./poll.ts";
-import { explainError } from "./providerCore.ts";
 import { type HarnessRpcClient, RpcError } from "./rpcCore.ts";
 import type { AutoMakefunSettings, DurableEvent, SessionView } from "./types.ts";
 import {
@@ -22,10 +22,7 @@ import {
 import type { AutomationInput, AutomationRecord, DaemonRecord, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
 
 /** 读取失败的说明；服务端没有这个方法不算失败 / Why a read failed; a missing method is not a failure. */
-const readError = (err: unknown) =>
-  err instanceof RpcError && err.isCapabilityUnsupported
-    ? ""
-    : explainError(err instanceof Error ? err.message : String(err));
+const readError = (err: unknown) => (err instanceof RpcError && err.isCapabilityUnsupported ? "" : explainError(err));
 
 const JOBS_POLL_MS = 5000;
 

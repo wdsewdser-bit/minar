@@ -1,4 +1,4 @@
-import { RpcError } from "./rpc.tsx";
+import { RpcError, rpcErrorText } from "./rpc.tsx";
 import type { StateAction } from "./stateCore.ts";
 
 export function createSafeRpc(dispatch: (action: StateAction) => void) {
@@ -12,8 +12,7 @@ export function createSafeRpc(dispatch: (action: StateAction) => void) {
       }
       dispatch({
         type: "notice.push",
-        message:
-          err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err),
+        message: rpcErrorText(err),
       });
       return { ok: false };
     }

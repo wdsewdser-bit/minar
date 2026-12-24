@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
 import { Choices } from "./components/Choices.tsx";
-import { zhOnly } from "./prefs.ts";
+import { zhOnly } from "./lib/text.ts";
 import { workspaceOptionLabel } from "./state.tsx";
 import type { WorkspaceInfo } from "./types.ts";
 import { Dialog, Select } from "./ui.tsx";

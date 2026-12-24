@@ -39,7 +39,9 @@ import { canWithdrawInput, type InputWithdrawal, withdrawInput } from "./inputCa
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
+import { errorText, explainError } from "./lib/errors.ts";
 import { formatElapsed } from "./lib/format/time.ts";
+import { zhOnly, zhReason } from "./lib/text.ts";
 import { MessageList, revealMessage } from "./Messages.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
 import { hasActiveModal } from "./modalStack.ts";
@@ -55,10 +57,8 @@ import {
   setSidebarCollapsed,
   setThemePref,
   sidebarCollapsed,
-  zhOnly,
-  zhReason,
 } from "./prefs.ts";
-import { displayTarget, explainError, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
+import { displayTarget, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
 import { QuotaBanners } from "./QuotaBanner.tsx";
 import { quotaWarnings } from "./quotaWarning.ts";
 import { RunReceiptDialog } from "./RunReceipt.tsx";
@@ -533,7 +533,7 @@ export function App() {
         ...bootstrap.catalogTargets,
         applyDirectory,
         activeSession: () => state().activeSessionId,
-        onError: (err) => dispatch({ type: "notice.push", message: err instanceof Error ? err.message : String(err) }),
+        onError: (err) => dispatch({ type: "notice.push", message: errorText(err) }),
       });
       const features = firstBootstrap ? safeRpc(() => bootstrap.loadMachineFeatures(connection)) : undefined;
       await boot;
@@ -547,7 +547,7 @@ export function App() {
       await safeRpc(() => usage.fetchUsageOnce(connection));
     } catch (err) {
       if (client.isConnected) bootstrap.setTimelineFailed(true);
-      dispatch({ type: "notice.push", message: `连接失败：${err instanceof Error ? err.message : String(err)}` });
+      dispatch({ type: "notice.push", message: `连接失败：${errorText(err)}` });
     }
   }
 
@@ -1550,7 +1550,7 @@ export function App() {
           <div class="banner" role="alert">
             <Icon name="info" size={15} />
             <div class="banner-text">
-              {zhOnly(explainError(msg))}
+              {explainError(msg)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{msg}</pre>

@@ -8,6 +8,7 @@ import {
   thresholdSecs,
 } from "./cacheKeepaliveCore.ts";
 import { LoadError } from "./components/LoadError.tsx";
+import { errorText } from "./lib/errors.ts";
 import { formatTokens, parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
 import { DEFAULT_OUTPUT_TOKENS, outputSourceLabel } from "./outputLimitCore.ts";
 import { modelLabel } from "./providerCore.ts";
@@ -17,7 +18,7 @@ import { Icon, Popover, Toggle } from "./ui.tsx";
 
 /** 启用开关的错误码转成可操作的中文 / Actionable Chinese text for model.set_enabled errors. */
 export function modelToggleError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/MODEL_TIER_BOUND/.test(code) || /MODEL_TIER_BOUND/.test(raw))
     return "这个模型被档位绑定（主模型或备选），请先在下方改绑定再关闭";
@@ -67,7 +68,7 @@ export function ModelPoolDropdown(props: {
       }
       setLoadError("");
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e));
+      setLoadError(errorText(e));
     }
   };
   createEffect(

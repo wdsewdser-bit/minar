@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
+import { explainError } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
-import { explainError } from "./providerCore.ts";
 import {
   CONSTRAINT_MAX_BYTES,
   type ConstraintView,
@@ -46,7 +46,7 @@ export function SessionConstraintCard(props: {
       setDraft(view.constraint?.text ?? "");
       setRevoke(false);
     } catch (e) {
-      if (ticket === generation) setError(explainError(e instanceof Error ? e.message : String(e)));
+      if (ticket === generation) setError(explainError(e));
     } finally {
       if (ticket === generation) setLoading(false);
     }
@@ -84,7 +84,7 @@ export function SessionConstraintCard(props: {
       setFeedback(text === null ? "已停用" : "已保存");
       await load(ticket);
     } catch (e) {
-      if (ticket === generation) setError(explainError(e instanceof Error ? e.message : String(e)));
+      if (ticket === generation) setError(explainError(e));
     } finally {
       if (ticket === generation) setSaving(false);
     }

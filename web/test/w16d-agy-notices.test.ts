@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explainError } from "../src/providerCore.ts";
+import { explainError } from "../src/lib/errors.ts";
 import { backendNotices, runPhaseLabel } from "../src/stateCore.ts";
 
 const ev = (seq: string, type: string, data: Record<string, unknown>, run_id = "run-2") =>

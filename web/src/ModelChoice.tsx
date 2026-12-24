@@ -1,6 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { Choices } from "./components/Choices.tsx";
-import { zhReason as zhOnly } from "./prefs.ts";
+import { zhReason } from "./lib/text.ts";
 import {
   autoThinkingReason,
   displayTarget,
@@ -111,7 +111,7 @@ export function ModelChoice(props: {
           label: modelOptionLabel(m, p, props.pool),
           disabled: !p.available,
           group,
-          hint: p.available ? undefined : zhOnly(p.reason),
+          hint: p.available ? undefined : zhReason(p.reason),
         });
       return list;
     });
@@ -167,7 +167,7 @@ export function ModelChoice(props: {
             inherited()
               ? props.inherit?.label
               : selected()
-                ? `${selected()!.provider_id}：${zhOnly(selected()!.reason)}`
+                ? `${selected()!.provider_id}：${zhReason(selected()!.reason)}`
                 : "供应商未配置"
           }
         />
@@ -194,7 +194,7 @@ export function ModelChoice(props: {
               class="icon-btn mc-recheck"
               disabled={props.disabled}
               aria-label={`重新检测 ${p().provider_id}`}
-              title={`重新检测 ${p().provider_id}（当前：${zhOnly(p().reason)}）`}
+              title={`重新检测 ${p().provider_id}（当前：${zhReason(p().reason)}）`}
               onClick={() => void props.onRecheck(p().provider_id)}
             >
               <Icon name="refresh" size={14} />
@@ -214,7 +214,7 @@ export function ModelChoice(props: {
       >
         <span class="mc-warn">
           <Show when={!selected()?.available}>
-            <span class="warn-text">{zhOnly(selected()?.reason ?? "供应商未配置")}</span>
+            <span class="warn-text">{zhReason(selected()?.reason ?? "供应商未配置")}</span>
             <button type="button" class="btn-link" onClick={props.onConfigure}>
               供应商与账户
             </button>
@@ -375,7 +375,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                 <div class="select-group">
                   <span>{g.p.provider_id}</span>
                   <Show when={!g.p.available}>
-                    <span class="warn-text" title={zhOnly(g.p.reason)}>
+                    <span class="warn-text" title={zhReason(g.p.reason)}>
                       {unavailableProviderLabel(g.p)}
                     </span>
                   </Show>
@@ -383,7 +383,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                     type="button"
                     class="icon-btn mt-recheck"
                     aria-label={`重新检测 ${g.p.provider_id}`}
-                    title={`重新检测（当前：${zhOnly(g.p.reason)}）`}
+                    title={`重新检测（当前：${zhReason(g.p.reason)}）`}
                     onClick={() => void props.onRecheck(g.p.provider_id)}
                   >
                     <Icon name="refresh" size={12} />

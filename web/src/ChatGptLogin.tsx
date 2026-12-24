@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { type ChatGptAccount, chatGptAuthorizationUrl, chatGptWindowLabel } from "./chatgptCore.ts";
+import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { createPoll } from "./poll.ts";
 import type { FieldDrafts } from "./settingsDraft.ts";
@@ -51,7 +52,7 @@ export function ChatGptLogin(props: {
     return value.logged_in ? ACCOUNTS_POLL_MS : null;
   };
   const fail = (error: unknown) => {
-    if (!disposed) setMessage(error instanceof Error ? error.message : "ChatGPT 操作失败");
+    if (!disposed) setMessage(errorText(error));
   };
   const poll = createPoll({
     load: () => props.action("chatgpt.status", undefined, !!url()),

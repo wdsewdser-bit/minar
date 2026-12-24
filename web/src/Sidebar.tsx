@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import { Choices } from "./components/Choices.tsx";
+import { errorText } from "./lib/errors.ts";
 import { formatExactTime, relativeTime } from "./lib/format/time.ts";
 import { sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
 import { shortcut } from "./shortcut.ts";
@@ -335,7 +336,7 @@ export function LogoutButton(props: { ready: boolean; onLogout: () => Promise<vo
       await props.onLogout();
       setConfirmLogout(false);
     } catch (err) {
-      setLogoutError(err instanceof Error ? err.message : "注销失败，请重试");
+      setLogoutError(errorText(err));
     } finally {
       setLoggingOut(false);
     }

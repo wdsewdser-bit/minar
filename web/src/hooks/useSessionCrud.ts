@@ -8,9 +8,9 @@ import {
   type SessionChoiceOverride,
   type SessionRevisions,
 } from "../interactionCore.ts";
-import { explainError } from "../providerCore.ts";
+import { explainError } from "../lib/errors.ts";
 import { omitKey } from "../record.ts";
-import { type HarnessRpcClient, RpcError, RpcUnconfirmedError } from "../rpc.tsx";
+import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../rpc.tsx";
 import { buildCreateSessionParams, type StateAction } from "../state.tsx";
 import type { AppState, PermissionDecision, PermissionRule, SessionView, Tier, TierBindingTarget } from "../types.ts";
 import { randomUuid } from "../uuid.ts";
@@ -128,7 +128,7 @@ export function useSessionCrud(opts: {
       opts.setActionFeedback(
         err instanceof RpcUnconfirmedError
           ? "新建会话未确认，消息未发出；连接恢复后点发送可确认原请求。"
-          : "新建失败：" + explainError(err instanceof Error ? err.message : String(err)),
+          : "新建失败：" + explainError(err),
       );
     } finally {
       setCreating(false);
@@ -202,8 +202,7 @@ export function useSessionCrud(opts: {
       opts.setActionFeedback("已创建并进入新会话");
     } catch (err) {
       if (err instanceof RpcError) pendingCreate = undefined;
-      const raw =
-        err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err);
+      const raw = rpcErrorText(err);
       setCreateError(explainError(raw));
     } finally {
       setCreating(false);

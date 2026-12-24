@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { explainError } from "../src/lib/errors.ts";
 import { createInitialState, NOTICE_LIMIT, reduceState } from "../src/stateCore.ts";
 
 test("all transient notice paths deduplicate and retain only the latest distinct banners", () => {
@@ -15,7 +16,6 @@ test("all transient notice paths deduplicate and retain only the latest distinct
 });
 
 import { FirstSession } from "../src/firstSessionCore.ts";
-import { explainError } from "../src/providerCore.ts";
 import { type HarnessRpcClient, RpcUnconfirmedError } from "../src/rpcCore.ts";
 
 test("losing the first create ACK retries only the same device, workspace, command and original body", async () => {

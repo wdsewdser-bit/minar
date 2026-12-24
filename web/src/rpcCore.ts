@@ -1,4 +1,5 @@
 import { retryWhileDraining } from "./hotRetry.ts";
+import { errorText } from "./lib/errors.ts";
 import { type AuthProbeResult, probeAuthSession } from "./rpc/auth.ts";
 import { type AssembledBaseline, BaselineAssembler, IncompleteBaselineError } from "./rpc/baseline.ts";
 import {
@@ -30,6 +31,7 @@ export {
   RPC_SUBPROTOCOL,
   RpcError,
   RpcUnconfirmedError,
+  rpcErrorText,
   supportsGzipDecompression,
 } from "./rpc/codec.ts";
 export {
@@ -246,7 +248,7 @@ export class HarnessRpcClient {
               }
               return;
             }
-            this.opts.onStatusChange?.("error", err instanceof Error ? err.message : String(err));
+            this.opts.onStatusChange?.("error", errorText(err));
             if (!settled) {
               settled = true;
               reject(err);
@@ -713,7 +715,7 @@ export class HarnessRpcClient {
       this.compactBaseline = false;
     }
     this.replayFailures++;
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = errorText(err);
     this.opts.onStatusChange?.("error", detail);
     try {
       ws.close(4002, "frame decode error");

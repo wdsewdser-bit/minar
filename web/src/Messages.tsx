@@ -18,7 +18,9 @@ import { copyText } from "./clipboard.ts";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.ts";
 import { copyMessageText } from "./interactionCore.ts";
+import { explainError } from "./lib/errors.ts";
 import { formatDuration, formatElapsed, formatExactTime, formatTime } from "./lib/format/time.ts";
+import { zhOnly } from "./lib/text.ts";
 import { Markdown } from "./Markdown.tsx";
 import { SLOT_MARGIN_PX, SlotWindow, slotInitiallyMounted, slotPinned } from "./renderWindow.ts";
 import { formatThinkingTokensHint } from "./runStatusCore.ts";
@@ -258,8 +260,8 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
   );
 }
 
-import { showTimePref, zhOnly } from "./prefs.ts";
-import { explainError, modelMismatch } from "./providerCore.ts";
+import { showTimePref } from "./prefs.ts";
+import { modelMismatch } from "./providerCore.ts";
 import { squashInfo, squashLabel } from "./squashCore.ts";
 import { blockerSummary, createTurnAuxScanner, SAFETY_RETRY_CODES, safetyBlockReason } from "./stateCore.ts";
 import {
@@ -868,7 +870,7 @@ export function MessageList(props: MessageListProps) {
           <div class="inline-alert" role="alert">
             <Icon name="alert" size={15} />
             <div>
-              {zhOnly(explainError(message))}
+              {explainError(message)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{message}</pre>
@@ -1365,7 +1367,7 @@ function TurnBody(props: {
           <div class="inline-alert" role="alert">
             <Icon name="alert" size={15} />
             <div>
-              {zhOnly(explainError(message))}
+              {explainError(message)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{message}</pre>
@@ -1485,7 +1487,7 @@ function TurnBody(props: {
           <div class="inline-alert" role="alert">
             <Icon name="alert" size={15} />
             <div>
-              {zhOnly(explainError(message))}
+              {explainError(message)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{message}</pre>
@@ -1620,7 +1622,7 @@ function MessageItem(props: {
           <Icon name="alert" size={15} />
           <div>
             {m().status === "uncertain" ? "执行结果未确认，请先核对记录，勿重复发送。" : "本轮失败："}
-            {zhOnly(explainError(m().failureReason ?? ""))}
+            {explainError(m().failureReason ?? "")}
             <Show when={m().failureReason}>
               <details class="raw">
                 <summary>原因</summary>
@@ -1649,7 +1651,7 @@ function MessageItem(props: {
         <div class="inline-alert" role="alert">
           <Icon name="alert" size={15} />
           <div>
-            已收到回复，但后续步骤失败：{zhOnly(explainError(m().failureReason ?? ""))}
+            已收到回复，但后续步骤失败：{explainError(m().failureReason ?? "")}
             <details class="raw">
               <summary>原因</summary>
               <pre>{m().failureReason}</pre>
