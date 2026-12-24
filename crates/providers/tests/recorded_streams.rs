@@ -8,14 +8,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_core::Stream;
-use harness_providers::anthropic::{count_cache_breakpoints, ANTHROPIC_CONTEXT_MANAGEMENT_BETA};
+use harness_providers::anthropic::ANTHROPIC_CONTEXT_MANAGEMENT_BETA;
 use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
     sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder, BoxFuture,
-    CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
-    HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver,
-    ModelStream, NormalizedUsage, RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy,
-    SseEventDecoder, SseParser,
+    CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse,
+    HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver, ModelStream, RequestBody,
+    RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -383,8 +382,8 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
 
     let seen = transport.seen_requests.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    let before = &seen[0].body;
-    let after = &seen[1].body;
+    let before = seen[0].body.json();
+    let after = seen[1].body.json();
     assert_eq!(before["system"], after["system"]);
     assert_eq!(before["tools"], after["tools"]);
     let description = before["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "run_code").unwrap()
@@ -409,9 +408,9 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
             })
             .collect()
     };
-    assert!(wire_results(before).is_empty());
+    assert!(wire_results(&before).is_empty());
     assert_eq!(
-        wire_results(after),
+        wire_results(&after),
         cases
             .iter()
             .map(|case| (
@@ -708,35 +707,37 @@ fn anthropic_a3_redacted_thinking_replay_and_no_unsigned_forgery() {
     assert!(!m2_blocks.iter().any(|b| b["type"] == "thinking"), "unsigned thinking must never be forged");
 }
 
-#[test]
-fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
+/// The beta header that goes over the wire with a request.
+async fn sent_beta_header(config: AnthropicConfig, request: &PreparedRequest) -> Option<String> {
+    let transport = MockTransport::single_stream(fixture_bytes("anthropic_stream.sse"), 64);
+    let provider = AnthropicProvider::with_transport(config, transport.clone());
+    let wire = provider.prepare(request.clone()).unwrap();
+    let _stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+    let sent = transport.seen_requests.lock().unwrap();
+    sent[0].headers.iter().find(|(name, _)| name == "anthropic-beta").map(|(_, value)| value.clone())
+}
+
+#[tokio::test]
+async fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
     let mut cfg = anthropic_test_config();
     cfg.strip_historical_thinking = true;
     cfg.beta_headers = vec![
         "interleaved-thinking-2025-05-14".to_owned(),
         format!("  {} , interleaved-thinking-2025-05-14 ", ANTHROPIC_CONTEXT_MANAGEMENT_BETA),
     ];
-    let provider = AnthropicProvider::new(cfg);
     let req = base_prepared_request("anthropic", "claude-opus-5-5");
-    let payload = provider.build_payload(&req).unwrap();
+    let payload = AnthropicProvider::new(cfg.clone()).build_payload(&req).unwrap();
     assert!(payload.get("context_management").is_some());
-    let headers = provider.build_headers(&payload).unwrap();
-    let beta_val = headers
-        .iter()
-        .find(|(k, _)| k == "anthropic-beta")
-        .map(|(_, v)| v.as_str())
-        .expect("anthropic-beta header present");
+    let beta_val = sent_beta_header(cfg, &req).await.expect("anthropic-beta header present");
     let parts: Vec<&str> = beta_val.split(',').collect();
     assert_eq!(parts, vec!["interleaved-thinking-2025-05-14", ANTHROPIC_CONTEXT_MANAGEMENT_BETA]);
 
     // 无 context_management 且未配置 beta_headers 时不应多余注入 beta 头
     let mut cfg_off = anthropic_test_config();
     cfg_off.emit_clear_thinking_edit = false;
-    let prov_off = AnthropicProvider::new(cfg_off);
-    let payload_off = prov_off.build_payload(&req).unwrap();
+    let payload_off = AnthropicProvider::new(cfg_off.clone()).build_payload(&req).unwrap();
     assert!(payload_off.get("context_management").is_none());
-    let headers_off = prov_off.build_headers(&payload_off).unwrap();
-    assert!(!headers_off.iter().any(|(k, _)| k == "anthropic-beta"));
+    assert_eq!(sent_beta_header(cfg_off, &req).await, None);
 }
 
 #[test]
@@ -1027,8 +1028,9 @@ async fn responses_answers_although_the_endpoint_cannot_read_the_reasoning() {
         let events = collect_model_events(stream.unwrap()).await;
         assert_eq!(events.first(), Some(&Ok(ModelEvent::TextDelta { text: "answer".into() })), "{through_keeper}");
         assert!(events.iter().all(Result::is_ok), "{through_keeper}: {events:?}");
-        let requests = transport.seen_requests.lock().unwrap();
-        let sent: Vec<_> = requests.iter().map(|request| reasoning_and_calls(&request.body)).collect();
+        let bodies: Vec<_> =
+            transport.seen_requests.lock().unwrap().iter().map(|request| request.body.json()).collect();
+        let sent: Vec<_> = bodies.iter().map(reasoning_and_calls).collect();
         assert_eq!(sent, [vec!["rs_2", "call-2", "call-2"], vec!["call-2", "call-2"]], "{through_keeper}");
         let next = provider.prepare(req.clone()).unwrap();
         assert_eq!(reasoning_and_calls(&next.payload), ["call-2", "call-2"], "{through_keeper}: remembered");
@@ -1066,7 +1068,8 @@ async fn chat_answers_although_the_model_takes_no_pictures() {
         let messages = body["messages"].as_array().unwrap().iter();
         messages.map(|message| message["role"].as_str().unwrap().to_owned()).collect()
     };
-    let sent: Vec<_> = transport.seen_requests.lock().unwrap().iter().map(|request| roles(&request.body)).collect();
+    let sent: Vec<_> =
+        transport.seen_requests.lock().unwrap().iter().map(|request| roles(&request.body.json())).collect();
     let text_only = vec!["system", "user", "assistant", "tool"];
     assert_eq!(sent, [[text_only.clone(), vec!["user"]].concat(), text_only.clone()]);
     assert_eq!(roles(&provider.prepare(req.clone()).unwrap().payload), text_only, "remembered for this model");
@@ -1176,10 +1179,6 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     assert_eq!(usage.cache_read_tokens, 2000);
     assert!(!usage.cache_write_known);
     assert_eq!(usage.quota_bucket_id, Some(QuotaBucketId::new("openai:api")));
-    let norm = NormalizedUsage::from_token_usage(QuotaBucketId::new("openai:api"), usage);
-    assert_eq!(norm.known_cache_write_tokens(), None);
-    assert_eq!(norm.to_recorded_value()["cache_write"], Value::Null);
-
     // 显式关闭摘除才重放 native_items；仅含 Block::Reasoning 绝不伪造 reasoning item。
     let mut replay_req = req.clone();
     let mut asst_with_native =
@@ -1647,7 +1646,7 @@ fn sec1_debug_redacts_api_keys_and_auth_headers() {
             ("x-api-key".to_owned(), secret.to_owned()),
             ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
         ],
-        body: json!({}),
+        body: RequestBody::new(&json!({})),
     };
     let spec_dbg = format!("{spec:?}");
     assert!(!spec_dbg.contains(secret));
@@ -1864,13 +1863,27 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
     let _ = SystemTime::now();
 }
 
+/// How many `cache_control` breakpoints an Anthropic request has.
+fn count_cache_breakpoints(payload: &Value) -> usize {
+    let mut count = 0usize;
+    for key in ["tools", "system"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            count += arr.iter().filter(|v| v.get("cache_control").is_some()).count();
+        }
+    }
+    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                count += blocks.iter().filter(|b| b.get("cache_control").is_some()).count();
+            }
+        }
+    }
+    count
+}
+
 #[test]
 fn capability_table_models_and_channel_cache_ttl() {
-    let mut table = CapabilityTable::new(ChannelTtlConfig {
-        anthropic_cache_ttl_secs: 300,
-        openai_cache_ttl_secs: 300,
-        deepseek_cache_ttl_secs: 600,
-    });
+    let table = CapabilityTable::default();
 
     for model_id in ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"] {
         let entry = table.get("anthropic", model_id).unwrap();
@@ -1883,10 +1896,7 @@ fn capability_table_models_and_channel_cache_ttl() {
     assert!(!table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.lossless_thinking_switch);
     assert!(!table.get("anthropic", "claude-sonnet-5-6").unwrap().capabilities.lossless_thinking_switch);
 
-    let updated = table.set_channel_cache_ttl("anthropic", 3600);
-    assert_eq!(updated, 4);
-    assert_eq!(table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.cache_ttl_secs, 3600);
-    assert_eq!(table.get("deepseek", "ds4.1f").unwrap().capabilities.cache_ttl_secs, 600);
+    assert_eq!(table.get("deepseek", "ds4.1f").unwrap().capabilities.cache_ttl_secs, 300);
 }
 
 #[tokio::test]
@@ -2335,7 +2345,11 @@ async fn p1_transport_gives_up_on_missing_headers_and_on_a_stalled_error_body() 
     });
     let transport =
         ReqwestTransport::new().with_response_timeouts(Duration::from_millis(200), Duration::from_millis(200));
-    let spec = || HttpRequestSpec { url: format!("http://{addr}/v1/messages"), headers: Vec::new(), body: json!({}) };
+    let spec = || HttpRequestSpec {
+        url: format!("http://{addr}/v1/messages"),
+        headers: Vec::new(),
+        body: RequestBody::new(&json!({})),
+    };
     let started = std::time::Instant::now();
 
     let silent = transport.post_sse(spec(), CancellationToken::new()).await;
@@ -2370,7 +2384,7 @@ fn p5_long_line_in_small_pieces_parses_like_one_push() {
             pieces.extend(parser.push_bytes(chunk).unwrap());
         }
         assert_eq!(pieces, whole, "chunk size {size}");
-        assert!(!parser.has_pending_data());
+        assert_eq!(parser.push_bytes(b"data: next\n\n").unwrap()[0].data, "next", "nothing was left over");
     }
 }
 
@@ -2455,15 +2469,16 @@ async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
     let expected_prefix = r#"{"content":[{"text":"保留原文\r\n\n\nCheck evidence.","type":"input_text"}],"role":"developer","type":"message"}"#;
     for (captured, wire) in captured.iter().zip([&first, &second]) {
         assert_eq!(captured.url, "https://api.openai.com/v1/responses");
-        assert_eq!(captured.body, wire.payload);
-        assert_eq!(serde_json::to_vec(&captured.body["input"][0]).unwrap(), expected_prefix.as_bytes());
-        assert!(captured.body.get("prompt_cache_options").is_none());
-        let key = captured.body["prompt_cache_key"].as_str().unwrap();
+        let body = captured.body.json();
+        assert_eq!(body, wire.payload);
+        assert_eq!(serde_json::to_vec(&body["input"][0]).unwrap(), expected_prefix.as_bytes());
+        assert!(body.get("prompt_cache_options").is_none());
+        let key = body["prompt_cache_key"].as_str().unwrap();
         assert!(key.starts_with("minar-") && key.len() == 38);
-        assert_eq!(captured.body["prompt_cache_key"], first.payload["prompt_cache_key"]);
-        assert_eq!(captured.body["reasoning"]["effort"], "max");
-        assert_eq!(captured.body["reasoning"], legacy.payload["reasoning"]);
-        assert_eq!(captured.body["tools"], legacy.payload["tools"]);
+        assert_eq!(body["prompt_cache_key"], first.payload["prompt_cache_key"]);
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["reasoning"], legacy.payload["reasoning"]);
+        assert_eq!(body["tools"], legacy.payload["tools"]);
     }
     assert_eq!(&first.payload["input"].as_array().unwrap()[1..], legacy.payload["input"].as_array().unwrap(),);
     assert_eq!(second.payload["input"].as_array().unwrap().last().unwrap()["role"], "user");

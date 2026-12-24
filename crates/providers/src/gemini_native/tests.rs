@@ -6,6 +6,7 @@ use super::history::HistoryConversionStats;
 use super::*;
 use crate::stream::sse_bytes_to_model_stream_with_idle_timeout;
 use crate::stream::{HttpStatusFailure, HttpTransportError};
+use crate::RequestProvider;
 use bytes::Bytes;
 use harness_types::{Block, CallId, Message, ModelEvent, NativeItem, Role};
 use harness_types::{DeviceId, MessageId, Provenance, ProviderId, RunId, SessionId, StepId, Tier};

@@ -11,12 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_core::Stream;
+use harness_types::text::clip_chars;
 use harness_types::{ModelEvent, ProviderError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::{BoxFuture, ModelStream};
+use crate::{BoxFuture, ModelStream, RequestBody};
 
 /// 默认连接超时（秒）/ Default HTTP TCP+TLS connect timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,11 +64,6 @@ impl SseParser {
     /// 创建新的 SSE 解析器 / Create a new SSE parser.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// 是否仍有未闭合的事件或未换行字节 / Whether unclosed event data or partial line bytes remain.
-    pub fn has_pending_data(&self) -> bool {
-        !self.byte_buf.is_empty() || !self.state.data_lines.is_empty() || self.state.event_type.is_some()
     }
 
     /// 喂入一段原始字节切片，返回所有已完整闭合的 SSE 事件。
@@ -335,7 +331,7 @@ pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError
 pub struct HttpRequestSpec {
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Value,
+    pub body: RequestBody,
 }
 
 impl HttpRequestSpec {
@@ -438,7 +434,7 @@ pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
 /// 将 HTTP 非 2xx 状态码映射为 `(ProviderError, retryable, retry_after_ms)`。
 /// Classify a non-2xx HTTP status into `(ProviderError, retryable, retry_after_ms)`.
 pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
-    let summary = truncate_error_body(&failure.body, 400);
+    let summary = clip_chars(failure.body.trim(), 400, "...");
     match failure.status {
         403 if serde_json::from_str::<Value>(&failure.body).is_ok_and(|body| {
             body["error"]["code"] == "insufficient_user_quota" || body["code"] == "insufficient_user_quota"
@@ -689,16 +685,6 @@ fn is_structured_overloaded_error(body: &str) -> bool {
     })
 }
 
-fn truncate_error_body(body: &str, max_chars: usize) -> String {
-    let trimmed = body.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let prefix: String = trimmed.chars().take(max_chars).collect();
-        format!("{prefix}...")
-    }
-}
-
 /// 可替换的异步 HTTP 传输抽象 / Pluggable async HTTP transport abstraction.
 pub trait HttpTransport: Send + Sync + 'static {
     fn post_sse(
@@ -730,7 +716,7 @@ impl HttpTransportError {
 
 /// How the HTTP client behaves; clients with equal options are interchangeable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ClientOptions {
+pub struct ClientOptions {
     pub connect_timeout: Duration,
     /// A service on this machine: never through the system proxy.
     pub loopback: bool,
@@ -835,11 +821,7 @@ impl HttpTransport for ReqwestTransport {
                 return Err(HttpTransportError::Cancelled);
             }
 
-            let body_bytes = serde_json::to_vec(&req.body).map_err(|err| HttpTransportError::Transport {
-                message: format!("failed to serialize request JSON: {err}"),
-                retryable: false,
-            })?;
-            let mut builder = client.post(&req.url).body(body_bytes);
+            let mut builder = client.post(&req.url).body(req.body.bytes());
             for (k, v) in &req.headers {
                 builder = builder.header(k.as_str(), v.as_str());
             }
@@ -1285,6 +1267,9 @@ const QUOTED_BODY_CHARS: usize = 200;
 /// How much of it is kept until the first event. More than the quote, so that a credential is redacted as a whole.
 const KEPT_BODY_BYTES: usize = 4096;
 
+/// Shown instead of an answer that repeats a credential of its request. The keeper sends this text too.
+pub(crate) const CREDENTIAL_ECHOED: &str = "Upstream echoed a credential; response suppressed";
+
 /// From response bytes to model events. The direct stream and the keeper-hosted stream share it, so both judge a
 /// body in the same way: one that holds no SSE event is an error, not an empty answer.
 pub(crate) struct SseDecoding<D> {
@@ -1335,9 +1320,7 @@ impl<D: SseEventDecoder> SseDecoding<D> {
             // Whole events, not network chunks: an echoed key can straddle reads. Data that holds a credential
             // must never become a model event, a diagnostic or a tool call.
             if self.secrets.iter().flatten().any(|key| event_contains(&event, key)) {
-                return Err(ProviderError::Protocol {
-                    message: "Upstream echoed a credential; response suppressed".into(),
-                });
+                return Err(ProviderError::Protocol { message: CREDENTIAL_ECHOED.into() });
             }
             out.extend(self.decoder.on_sse_event(event)?);
         }
@@ -1351,7 +1334,7 @@ impl<D: SseEventDecoder> SseDecoding<D> {
             for secret in secrets {
                 body = body.replace(secret.as_str(), "[REDACTED]");
             }
-            let quote = truncate_error_body(&body, QUOTED_BODY_CHARS);
+            let quote = clip_chars(body.trim(), QUOTED_BODY_CHARS, "...");
             if !quote.is_empty() {
                 message = format!("{message}: {quote}");
             }
@@ -1598,7 +1581,11 @@ mod stream_hardening_tests {
         }
         let hits = Arc::new(AtomicUsize::new(0));
         let transport: Arc<dyn HttpTransport> = Arc::new(HangingHeaderTransport(Arc::clone(&hits)));
-        let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+        let spec = HttpRequestSpec {
+            url: "http://127.0.0.1/sse".into(),
+            headers: vec![],
+            body: RequestBody::new(&Value::Null),
+        };
         let budget = Mutex::new(RetryBudget::new(RetryPolicy::default(), MAX_HEADER_TIMEOUT_RETRY_TOTAL));
         let classify = HttpTransportError::into_retry_parts;
         let res = post_within_budget(&transport, &spec, &budget, &CancellationToken::new(), classify).await;
@@ -1664,7 +1651,10 @@ mod stream_hardening_tests {
         });
         let post = |port: u16| {
             let url = format!("http://127.0.0.1:{port}/v1/messages?key=secret-in-query");
-            transport.post_sse(HttpRequestSpec { url, headers: vec![], body: json!({}) }, CancellationToken::new())
+            transport.post_sse(
+                HttpRequestSpec { url, headers: vec![], body: RequestBody::new(&json!({})) },
+                CancellationToken::new(),
+            )
         };
 
         let Err(HttpTransportError::Transport { message, retryable: true }) = post(refused).await else {
@@ -1726,7 +1716,11 @@ mod stream_hardening_tests {
             let notices = Arc::new(Mutex::new(Vec::new()));
             let observed = Arc::clone(&notices);
             let observer: RetryObserver = Arc::new(move |notice| observed.lock().unwrap().push(notice.attempt));
-            let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+            let spec = HttpRequestSpec {
+                url: "http://127.0.0.1/sse".into(),
+                headers: vec![],
+                body: RequestBody::new(&Value::Null),
+            };
             let opened = with_retry_observer(
                 observer,
                 open_model_stream(
@@ -1821,7 +1815,11 @@ mod stream_hardening_tests {
         // Standard API / ChatGPT policy retries pre-output body decode errors transparently.
         let hits = Arc::new(AtomicUsize::new(0));
         let transport: Arc<dyn HttpTransport> = Arc::new(DecodeErrorThenOkTransport { hits: Arc::clone(&hits) });
-        let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+        let spec = HttpRequestSpec {
+            url: "http://127.0.0.1/sse".into(),
+            headers: vec![],
+            body: RequestBody::new(&Value::Null),
+        };
         let mut stream = open_model_stream(
             Arc::clone(&transport),
             spec.clone(),

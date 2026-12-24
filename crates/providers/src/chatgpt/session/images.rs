@@ -2,10 +2,23 @@
 //!
 //! Images are metered separately from chat, so running out here never cools an account down for
 //! chat and never moves the active account under a running conversation.
-use super::*;
-use crate::{HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError};
-use base64::{engine::general_purpose::STANDARD, Engine};
+
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use harness_types::ProviderError;
+use serde_json::{json, Value};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use super::accounts::quota_now_ms;
+use super::{Account, Accounts, ChatGptSession};
+use crate::chatgpt::{adapter, native, AuthError};
+use crate::{HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError, RequestBody};
 
 const MODEL: &str = "gpt-image-2";
 /// One image takes about a minute, and nothing arrives before it is finished.
@@ -65,7 +78,7 @@ impl ChatGptSession {
         }
         let url =
             format!("{}/{}", native::IMAGES_URL, if request.references.is_empty() { "generations" } else { "edits" });
-        let body = request.body();
+        let body = RequestBody::new(&request.body());
         let mut failed = HashMap::new();
         let mut tried = Vec::new();
         while let Some(account) = self.next_image_account(&tried) {
@@ -160,43 +173,31 @@ impl ChatGptSession {
         &self,
         account: &Account,
         url: &str,
-        body: &Value,
+        body: &RequestBody,
         cancel: &CancellationToken,
     ) -> Result<(Vec<u8>, Option<String>), Failure> {
         let auth = &account.auth;
         let login = |e: AuthError| Failure::Account(e.to_string());
         let transport = self.image_transport().map_err(login)?;
-        let mut credential = auth.access_credential(auth::unix_now()).await.map_err(login)?;
-        let mut refreshed = false;
-        let response = loop {
-            let spec = HttpRequestSpec {
-                url: url.into(),
-                headers: vec![
-                    ("content-type".into(), "application/json".into()),
-                    ("accept".into(), "application/json".into()),
-                    ("chatgpt-account-id".into(), auth.account_id().into()),
-                    ("originator".into(), "harness".into()),
-                    ("authorization".into(), format!("Bearer {}", credential.token)),
-                ],
-                body: body.clone(),
-            };
-            match transport.post_sse(spec, cancel.clone()).await {
-                Ok(response) => break response,
-                Err(HttpTransportError::Status(failure)) if failure.status == 401 && !refreshed => {
-                    refreshed = true;
-                    credential = auth
-                        .refresh_rejected(credential.generation, credential.authorization_epoch, auth::unix_now())
-                        .await
-                        .map_err(login)?
-                        .ok_or_else(|| login(AuthError::LoginRequired))?;
-                }
-                Err(HttpTransportError::Status(failure)) => return Err(status_failure(failure, quota_now_ms())),
-                Err(HttpTransportError::Transport { message, retryable }) => {
-                    return Err(Failure::Request(ProviderError::Transport { message, retryable }))
-                }
-                Err(HttpTransportError::Cancelled) => return Err(Failure::Request(ProviderError::Cancelled)),
-            }
+        let send = |token: String| {
+            let headers = vec![
+                ("content-type".into(), "application/json".into()),
+                ("accept".into(), "application/json".into()),
+                ("chatgpt-account-id".into(), auth.account_id().into()),
+                ("originator".into(), "harness".into()),
+                ("authorization".into(), format!("Bearer {token}")),
+            ];
+            transport.post_sse(HttpRequestSpec { url: url.into(), headers, body: body.clone() }, cancel.clone())
         };
+        let refused = |answer: &Result<_, HttpTransportError>| matches!(answer, Err(HttpTransportError::Status(failure)) if failure.status == 401);
+        let answer = auth.with_token(send, refused).await.map_err(login)?;
+        let response = answer.map_err(|error| match error {
+            HttpTransportError::Status(failure) => status_failure(failure, quota_now_ms()),
+            HttpTransportError::Transport { message, retryable } => {
+                Failure::Request(ProviderError::Transport { message, retryable })
+            }
+            HttpTransportError::Cancelled => Failure::Request(ProviderError::Cancelled),
+        })?;
         read_image(response).await.map_err(Failure::Request)
     }
 

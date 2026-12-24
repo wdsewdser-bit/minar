@@ -316,10 +316,10 @@ async fn coalesces_adjacent_same_kind_parts_and_protects_echoed_api_key() {
             &self,
             _req: HttpRequestSpec,
             _cancel: CancellationToken,
-        ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let body = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"leaked super-secret-gemini-key\"}]}}]}\n\n";
             Box::pin(async move {
-                Ok(crate::stream::HttpSseResponse {
+                Ok(HttpSseResponse {
                     status: 200,
                     stream: Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(body))]))),
                 })
@@ -482,7 +482,7 @@ fn a_larger_window_keeps_more_of_what_another_backend_did() {
     for (window, expected) in
         [(64_000, [600, 591, 2_000]), (256_000, [1_536, 1_527, 5_120]), (1_000_000, [6_000, 5_991, 20_000])]
     {
-        let mut table = CapabilityTable::default();
+        let mut table = crate::CapabilityTable::default();
         table.apply_wire_context_window("agy", "gemini-4-hydrogen-low", window);
         let payload = provider.prepare_with_capability_table(request.clone(), &table).unwrap().payload;
         let kept: Vec<usize> = payload["contents"]

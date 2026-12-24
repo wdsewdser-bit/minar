@@ -3,35 +3,10 @@
 use harness_types::ProviderError;
 use serde::{Deserialize, Serialize};
 
+use crate::quota_reset::Cooldown;
+
 fn default_true() -> bool {
     true
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgyCooldown {
-    pub until: i64,
-    pub estimated: bool,
-    pub attempts: u8,
-}
-
-impl AgyCooldown {
-    pub fn from_reset(now: i64, reset: Option<i64>, previous: Option<&Self>) -> Self {
-        // Requests that were already running when the account hit its limit report it once more.
-        // That is still the same round: keep the cooldown, or the reset time, that it started with.
-        if let (None, Some(current)) = (reset, previous.filter(|c| c.until > now)) {
-            return current.clone();
-        }
-        let attempts = if reset.is_some() {
-            0
-        } else {
-            previous.filter(|c| c.estimated).map_or(1, |c| c.attempts.saturating_add(1))
-        };
-        Self {
-            until: reset.unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(attempts))),
-            estimated: reset.is_none(),
-            attempts,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +21,7 @@ pub struct AgyAccountRecord {
     #[serde(default)]
     pub needs_login: bool,
     #[serde(default)]
-    pub cooldown: Option<AgyCooldown>,
+    pub cooldown: Option<Cooldown>,
     #[serde(default)]
     pub last_error: Option<String>,
 }
@@ -56,7 +31,7 @@ impl AgyAccountRecord {
         SelectedAgyAccount { key: self.key.clone(), slot: self.slot.clone(), email: self.email.clone() }
     }
 
-    pub fn active_cooldown(&self, now: i64) -> Option<&AgyCooldown> {
+    pub fn active_cooldown(&self, now: i64) -> Option<&Cooldown> {
         self.cooldown.as_ref().filter(|c| c.until > now)
     }
 
@@ -163,16 +138,7 @@ fn single_account_unavailable_error(acc: &AgyAccountRecord, now: i64) -> Provide
         return ProviderError::AuthRequired { message: format!("AGY account {who} requires re-login") };
     }
     if let Some(cd) = acc.active_cooldown(now) {
-        let at = chrono::DateTime::from_timestamp_millis(cd.until)
-            .map(|t| t.to_rfc3339())
-            .unwrap_or_else(|| cd.until.to_string());
-        return ProviderError::RateLimited {
-            message: format!(
-                "AGY account {who} is cooling down until {at}{}",
-                if cd.estimated { " (local estimate)" } else { "" }
-            ),
-            retry_after_ms: Some((cd.until - now).max(0) as u64),
-        };
+        return cd.error(&format!("AGY account {who} is cooling down until"), now);
     }
     ProviderError::AuthRequired { message: format!("AGY account {who} is unavailable") }
 }
@@ -181,16 +147,7 @@ pub(super) fn all_accounts_unavailable_error(accounts: &[AgyAccountRecord], now:
     let earliest =
         accounts.iter().filter(|a| !a.needs_login).filter_map(|a| a.active_cooldown(now)).min_by_key(|c| c.until);
     if let Some(recovery) = earliest {
-        let at = chrono::DateTime::from_timestamp_millis(recovery.until)
-            .map(|t| t.to_rfc3339())
-            .unwrap_or_else(|| recovery.until.to_string());
-        ProviderError::RateLimited {
-            message: format!(
-                "All AGY accounts are cooling down; earliest recovery {at}{}",
-                if recovery.estimated { " (local estimate)" } else { "" }
-            ),
-            retry_after_ms: Some((recovery.until - now).max(0) as u64),
-        }
+        recovery.error("All AGY accounts are cooling down; earliest recovery", now)
     } else {
         ProviderError::AuthRequired { message: "All AGY accounts require re-login".to_owned() }
     }

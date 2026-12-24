@@ -1,14 +1,12 @@
 //! 账号绑定、密钥库提交与刷新单飞；永久失败绝不切换身份。
 //! Account binding, keyring commit and single-flight refresh; permanent failures never switch identity.
-use super::{
-    keyring::TokenKeyring,
-    oauth::{AuthorizationAttempt, CodeExchange},
-};
+use super::{keyring::TokenKeyring, oauth::CodeExchange};
 use crate::BoxFuture;
 use harness_types::ProviderError;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
+    future::Future,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -55,6 +53,8 @@ pub enum AuthError {
     RefreshUncertain,
     #[error("OAuth returned invalid or expired credentials")]
     InvalidTokens,
+    #[error("HTTP 401 for superseded credentials; current authorization unchanged")]
+    Superseded,
 }
 /// A passing problem must not become `AuthRequired`: that marks the account as signed out.
 impl From<AuthError> for ProviderError {
@@ -63,6 +63,7 @@ impl From<AuthError> for ProviderError {
             AuthError::Temporary | AuthError::KeyringUnavailable => {
                 Self::Transport { message: error.to_string(), retryable: error == AuthError::Temporary }
             }
+            AuthError::Superseded => Self::AuthRequired { message: error.to_string() },
             _ => Self::AuthRequired { message: format!("{error}; sign in again or explicitly select CPA / API key") },
         }
     }
@@ -114,10 +115,10 @@ struct State {
 }
 /// 请求持有的凭据版本；不派生 Debug，避免泄漏令牌。
 /// Credential version leased to a request; no Debug implementation to expose tokens.
-pub(super) struct AccessCredential {
-    pub token: String,
-    pub generation: u64,
-    pub authorization_epoch: u64,
+struct AccessCredential {
+    token: String,
+    generation: u64,
+    authorization_epoch: u64,
 }
 #[derive(Clone)]
 pub struct AuthManager {
@@ -141,29 +142,6 @@ impl AuthManager {
         }
         Ok(Self { enabled, issuer, account, keyring, transport, state: Arc::new(Mutex::new(State::default())) })
     }
-    /// 只在用户显式完成授权后安装凭据；不会隐式重新登录。
-    /// Install credentials only after an explicit authorization; never silently re-login.
-    pub async fn complete_authorization(&self, attempt: AuthorizationAttempt, callback: &str) -> Result<(), AuthError> {
-        if !self.enabled {
-            return Err(AuthError::Disabled);
-        }
-        let request = attempt.finish(callback)?;
-        let mut state = self.state.clone().lock_owned().await;
-        let tokens = tokio::time::timeout(Duration::from_secs(30), self.transport.exchange(request))
-            .await
-            .map_err(|_| AuthError::Temporary)??;
-        self.validate(&tokens, unix_now())?;
-        self.keyring_store(&tokens).await?;
-        state.unsaved = false;
-        // 显式授权划分独立纪元；普通 token 刷新只推进 generation。
-        // Explicit authorization starts a new epoch; ordinary token refresh advances only generation.
-        state.authorization_epoch += 1;
-        state.generation += 1;
-        state.cached = Some(tokens);
-        state.terminal = None;
-        state.transient = None;
-        Ok(())
-    }
     pub fn account_id(&self) -> &str {
         &self.account
     }
@@ -177,7 +155,7 @@ impl AuthManager {
     pub async fn access_token(&self, now_secs: u64) -> Result<String, AuthError> {
         self.access_credential(now_secs).await.map(|c| c.token)
     }
-    pub(super) async fn access_credential(&self, now_secs: u64) -> Result<AccessCredential, AuthError> {
+    async fn access_credential(&self, now_secs: u64) -> Result<AccessCredential, AuthError> {
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
@@ -212,17 +190,33 @@ impl AuthManager {
         }
         self.refresh_locked(state, tokens, now_secs).await
     }
-    /// 同授权内复用已刷新的凭据；显式重新授权后不重放旧请求。
-    /// Reuse refreshed credentials within the same authorization; never replay across explicit reauthorization.
-    pub(super) async fn refresh_rejected(
+    /// Sends a request with the current token, and once more with a new one if the endpoint `refused` the token.
+    /// The answer is the one to the last request, whatever it says.
+    pub(super) async fn with_token<A, F: Future<Output = A>>(
+        &self,
+        send: impl Fn(String) -> F,
+        refused: impl Fn(&A) -> bool,
+    ) -> Result<A, AuthError> {
+        let AccessCredential { token, generation, authorization_epoch } = self.access_credential(unix_now()).await?;
+        let answer = send(token).await;
+        if !refused(&answer) {
+            return Ok(answer);
+        }
+        let renewed = self.refresh_rejected(generation, authorization_epoch, unix_now()).await?;
+        Ok(send(renewed.token).await)
+    }
+
+    /// A token to replace one that was refused: the newer one another request already got, else a new one. A request
+    /// from before a new sign-in is not repeated.
+    async fn refresh_rejected(
         &self,
         generation: u64,
         authorization_epoch: u64,
         now_secs: u64,
-    ) -> Result<Option<AccessCredential>, AuthError> {
+    ) -> Result<AccessCredential, AuthError> {
         let state = self.state.clone().lock_owned().await;
         if state.authorization_epoch != authorization_epoch {
-            return Ok(None);
+            return Err(AuthError::Superseded);
         }
         if let Some(e) = &state.terminal {
             return Err(e.clone());
@@ -233,13 +227,13 @@ impl AuthManager {
         let tokens = state.cached.clone().ok_or(AuthError::LoginRequired)?;
         if state.generation != generation && tokens.expires_at_secs > now_secs.saturating_add(30) {
             self.validate(&tokens, now_secs)?;
-            return Ok(Some(AccessCredential {
+            return Ok(AccessCredential {
                 token: tokens.access_token,
                 generation: state.generation,
                 authorization_epoch: state.authorization_epoch,
-            }));
+            });
         }
-        self.refresh_locked(state, tokens, now_secs).await.map(Some)
+        self.refresh_locked(state, tokens, now_secs).await
     }
     async fn refresh_locked(
         &self,

@@ -4,6 +4,8 @@
 //! Windows 凭据单条上限 2560 字节，令牌 JSON 分段存储。HCHUNK2 的头指向已完整写入的世代。
 //! The Windows credential head points to a fully written generation of token chunks.
 use super::auth::{AuthError, TokenSet};
+use crate::quota_reset::Cooldown;
+
 pub trait TokenKeyring: Send + Sync + 'static {
     fn load(&self) -> Result<Option<TokenSet>, AuthError>;
     fn store(&self, tokens: &TokenSet) -> Result<(), AuthError>;
@@ -157,14 +159,6 @@ pub(super) struct AccountRecord {
     pub workspace_id: Option<String>,
     #[serde(default)]
     pub workspace_name: Option<String>,
-}
-
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(super) struct Cooldown {
-    pub until: i64,
-    pub estimated: bool,
-    #[serde(default)]
-    pub attempts: u8,
 }
 
 pub(super) fn rotation_default() -> bool {

@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use harness_providers::agy_bridge::{
-    read_transcript_steps, transcript_file_path, AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyStreamParser,
-    AgyTurnOptions, ResidentStdin, SpawnedAgyResident, SpawnedAgyTurn,
+    transcript_file_path, AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyTurnOptions, ResidentStdin,
+    SpawnedAgyResident, SpawnedAgyTurn,
 };
-use harness_types::{BackendEvent, CallId, ModelEvent, ProviderError, QuotaBucketId};
+use harness_types::{BackendEvent, ModelEvent, ProviderError};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -42,10 +42,6 @@ impl Drop for TempDir {
     }
 }
 
-fn fixture_path(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/agy/fixtures").join(rel)
-}
-
 async fn collect_stream(mut stream: harness_providers::BackendStream) -> Vec<Result<BackendEvent, ProviderError>> {
     struct Next<'a, S: ?Sized>(&'a mut S);
     impl<S: Stream + Unpin + ?Sized> std::future::Future for Next<'_, S> {
@@ -61,109 +57,18 @@ async fn collect_stream(mut stream: harness_providers::BackendStream) -> Vec<Res
     out
 }
 
+/// The steps that are in the transcript of a conversation.
+fn read_transcript_steps(brain_dir: &Path, conv_id: &str) -> Vec<Value> {
+    let lines = std::fs::read_to_string(transcript_file_path(brain_dir, conv_id)).unwrap_or_default();
+    lines.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+}
+
 fn append_transcript_line(brain_dir: &Path, conv_id: &str, line: &Value) {
     use std::io::Write;
     let file = transcript_file_path(brain_dir, conv_id);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file).unwrap();
     writeln!(f, "{}", serde_json::to_string(line).unwrap()).unwrap();
-}
-
-#[test]
-fn transcript_fixture_converts_to_provider_events_via_shared_parser() {
-    let raw = std::fs::read_to_string(fixture_path("sanitized/resident-interactive-turn.jsonl")).expect("read fixture");
-    let steps: Vec<Value> =
-        raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
-
-    let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.15", None);
-    let mut events = Vec::new();
-    let conv_id = "conv-fixture-01";
-    for step in &steps[1..] {
-        events.extend(parser.feed_transcript_step(Some(conv_id), step));
-    }
-    events.extend(parser.finish_transcript_turn(Some(conv_id), Some("OK: 42")));
-
-    let ok_events: Vec<BackendEvent> = events.into_iter().map(|r| r.expect("ok event")).collect();
-
-    assert!(ok_events.contains(&BackendEvent::CheckpointCaptured { backend_checkpoint_ref: conv_id.to_owned() }));
-    assert_eq!(
-        ok_events.iter().filter(|e| matches!(e, BackendEvent::CheckpointCaptured { .. })).count(),
-        1,
-        "CheckpointCaptured must be emitted exactly once"
-    );
-
-    let reasonings: Vec<&str> = ok_events
-        .iter()
-        .filter_map(|e| match e {
-            BackendEvent::Model(ModelEvent::ReasoningDelta { text }) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(reasonings, vec!["First inspect src/lib.rs via run_code.", "Tool returned 42, now answer."]);
-
-    let tool_calls: Vec<(&CallId, &str, &Value)> = ok_events
-        .iter()
-        .filter_map(|e| match e {
-            BackendEvent::Model(ModelEvent::ToolCall { call_id, name, input }) => Some((call_id, name.as_str(), input)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(tool_calls.len(), 1);
-    assert_eq!(tool_calls[0].0.as_str(), "conv-fixture-01:1");
-    assert_eq!(tool_calls[0].1, "run_code");
-    assert_eq!(tool_calls[0].2["code"], "return 42;");
-    assert!(parser.had_tool_step);
-    assert_eq!(parser.last_active_tool.as_deref(), Some("run_code"));
-
-    let texts: String = ok_events
-        .iter()
-        .filter_map(|e| match e {
-            BackendEvent::Model(ModelEvent::TextDelta { text }) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(texts, "OK: 42");
-
-    let snapshots: Vec<u64> = ok_events
-        .iter()
-        .filter_map(|e| match e {
-            BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens }) => Some(*input_tokens),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(snapshots, vec![800, 1400], "each step emits single-request ContextSnapshot");
-
-    let partials: Vec<_> = ok_events
-        .iter()
-        .filter_map(|e| match e {
-            BackendEvent::Model(ModelEvent::PartialUsage { usage }) => Some(usage.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(partials.len(), 2, "2 cumulative PartialUsage checkpoints");
-
-    let usages: Vec<_> = ok_events
-        .iter()
-        .filter_map(|e| match e {
-            BackendEvent::Model(ModelEvent::Usage { usage }) => Some(usage.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(usages.len(), 1, "1 final turn summary Usage");
-    let summary = usages.last().unwrap();
-    assert_eq!(summary.input_tokens, 1500);
-    assert_eq!(summary.cache_read_tokens, 700);
-    assert_eq!(summary.output_tokens, 57);
-    assert_eq!(summary.reasoning_tokens, Some(20));
-    assert_eq!(summary.quota_bucket_id, Some(QuotaBucketId::new("agy:gemini")));
-
-    assert!(matches!(
-        ok_events.last(),
-        Some(BackendEvent::Model(ModelEvent::Finished {
-            finish_reason,
-            native_finish_reason: Some(native),
-        })) if finish_reason == "stop" && native == "SUCCESS"
-    ));
 }
 
 #[derive(Clone, Copy, PartialEq)]

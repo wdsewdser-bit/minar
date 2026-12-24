@@ -336,20 +336,6 @@ pub fn restore_mcp_tool_name(raw_name: &str) -> String {
     harness_tools::mcp::restore_legacy_anode_tool_name(raw_name.strip_prefix("mcp__harness__").unwrap_or(raw_name))
 }
 
-pub(super) fn is_rate_limit_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("too many requests")
-        || lower.contains("usage limit")
-        || lower.contains("usage_limit")
-        || lower.contains("out of usage credits")
-        || lower.contains("insufficient_quota")
-        || lower.contains("insufficient quota")
-        || (lower.contains("hit your") && lower.contains("hour limit"))
-}
-
 pub(super) fn is_auth_error_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("unauthorized")

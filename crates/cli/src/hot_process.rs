@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+use crate::hot;
+
 const LOG_LIMIT: usize = 8 * 1024 * 1024;
 const READ_LIMIT: usize = 64 * 1024;
 
@@ -541,12 +543,9 @@ impl ProcessClient {
         let endpoint = self.0.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         rt.spawn(async move {
-            let response = async {
-                let msg = serde_json::to_value(request)?;
-                super::hot::request(&endpoint, &msg).await
-            }
-            .await;
-            let _ = tx.send(response);
+            let creates = matches!(request, CommandMessage::ProcessSpawn { .. });
+            let limit = if creates { hot::SPAWN_LIMIT } else { hot::ANSWER_LIMIT };
+            let _ = tx.send(hot::request_within(limit, &endpoint, &request).await);
         });
         let mut response = rx.recv().map_err(io::Error::other)??;
         Ok(serde_json::from_value(response["value"].take())?)
@@ -835,7 +834,7 @@ fn hot_process_dense_concurrent_commands_all_keep_their_results() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
             ready.send(()).unwrap();
-            super::hot::serve(listener, Default::default(), Default::default(), async {
+            hot::serve(listener, Default::default(), Default::default(), async {
                 let _ = stopped.await;
             })
             .await
@@ -895,7 +894,7 @@ fn hot_process_windows_chromium_retains_tab_and_pid_over_named_pipe() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
             ready.send(()).unwrap();
-            super::hot::serve(listener, Default::default(), Default::default(), async {
+            hot::serve(listener, Default::default(), Default::default(), async {
                 let _ = stopped.await;
             })
             .await

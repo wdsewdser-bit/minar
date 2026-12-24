@@ -60,7 +60,7 @@
         }
       ],
       "model": "gpt-6-astra",
-      "prompt_cache_key": "minar-711e0d1ec838c7858202f413df66ba6a",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -101,7 +101,7 @@
         }
       ]
     },
-    "body_blake3": "91644377680f3abc3fd2c52abb75171ca9c77930c427024d87844f2c2631dfa2",
+    "body_blake3": "4229a34763725406c836f36795c556eebc5b7bf8d309f3bf9209809d27aae621",
     "bytes": 1426,
     "headers": [
       "content-type: application/json",
@@ -163,7 +163,7 @@
         }
       ],
       "model": "gpt-6-astra",
-      "prompt_cache_key": "minar-711e0d1ec838c7858202f413df66ba6a",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -204,7 +204,7 @@
         }
       ]
     },
-    "body_blake3": "25370c83e6317784de779fee4467d73507c49ac5c83cd52451664dcf96b5039f",
+    "body_blake3": "d731da92f680ee60cd9068959d9652265411c3c3e3c434a1132cd8012f6e6b4b",
     "bytes": 1176,
     "headers": [
       "content-type: application/json",
@@ -237,7 +237,7 @@
         }
       ],
       "model": "gpt-6-astra",
-      "prompt_cache_key": "minar-711e0d1ec838c7858202f413df66ba6a",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -278,7 +278,7 @@
         }
       ]
     },
-    "body_blake3": "3af9e16f2168676c49463b689cc1bb422c58797d84b1c36c332460a7524f84bc",
+    "body_blake3": "590487d91b354c427bedb9f03ba38879b6b71e281c4d040a3db10cd41c0d71dd",
     "bytes": 742,
     "headers": [
       "content-type: application/json",
@@ -340,7 +340,7 @@
         }
       ],
       "model": "gpt-6-astra",
-      "prompt_cache_key": "minar-711e0d1ec838c7858202f413df66ba6a",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -381,7 +381,7 @@
         }
       ]
     },
-    "body_blake3": "22442bdf72568c13ffee0273014106670641a6f546afbda905b58720f8c255d6",
+    "body_blake3": "78da52dc6b7e74ff966190cd5a1cc61f85804726510a739bd454794f18ce8ac2",
     "bytes": 1164,
     "headers": [
       "content-type: application/json",
@@ -407,7 +407,7 @@
         }
       ],
       "model": "gpt-6-astra",
-      "prompt_cache_key": "minar-711e0d1ec838c7858202f413df66ba6a",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
       "reasoning_effort": "high",
       "stream": true,
       "stream_options": {
@@ -448,7 +448,7 @@
         }
       ]
     },
-    "body_blake3": "88841a7639b96159039f69da3d624ffbf1cef32f8b11cf5676e20e0b7883043f",
+    "body_blake3": "976e466880e2b88fa45eed530ecdbfefe429d5aaabdd27f804837636a35b361f",
     "bytes": 831,
     "headers": [
       "content-type: application/json",

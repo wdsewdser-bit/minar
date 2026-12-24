@@ -6,6 +6,7 @@ use crate::{
 use harness_cli::config::AppConfig;
 use harness_providers::{ClaudeBridgeRunner, SpawnedClaudeBridge};
 use harness_types::ProviderError;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -208,22 +209,26 @@ pub(crate) async fn queue_deploy(endpoint: &str, release: &Path, session: Option
     request(endpoint, &json!({"op":"keeper_deploy","release":release,"session":session})).await
 }
 
-/// How long the keeper has for its answer. Creating a process takes long on a busy machine, and only the answer tells
-/// whether there is one.
-fn response_deadline(msg: &Value) -> Duration {
-    let creates = msg["op"].as_str().is_some_and(|op| op.ends_with("_spawn"));
-    Duration::from_secs(if creates { 120 } else { 20 })
+/// How long the keeper has for its answer.
+pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+/// The same when it starts a process: that takes long on a busy machine, and only the answer tells whether there is one.
+pub(crate) const SPAWN_LIMIT: Duration = Duration::from_secs(120);
+
+pub(crate) async fn request(endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
+    request_within(ANSWER_LIMIT, endpoint, msg).await
 }
 
-pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
-    tokio::time::timeout(response_deadline(msg), request_inner(endpoint, msg))
+pub(crate) async fn request_within(limit: Duration, endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
+    tokio::time::timeout(limit, request_inner(endpoint, msg))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
 
-pub(crate) async fn request_inner(endpoint: &str, msg: &Value) -> io::Result<Value> {
+async fn request_inner(endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
     let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-    link.get_mut().write_all(format!("{msg}\n").as_bytes()).await?;
+    let mut command = serde_json::to_vec(msg)?;
+    command.push(b'\n');
+    link.get_mut().write_all(&command).await?;
     let mut line = String::new();
     link.read_line(&mut line).await?;
     checked_response(&line)
@@ -251,7 +256,8 @@ impl KeeperClaudeRunner {
 }
 
 async fn open_link(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
-    tokio::time::timeout(response_deadline(command), open_link_inner(endpoint, command))
+    let limit = if command["op"] == "bridge_spawn" { SPAWN_LIMIT } else { ANSWER_LIMIT };
+    tokio::time::timeout(limit, open_link_inner(endpoint, command))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
