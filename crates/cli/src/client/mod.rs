@@ -484,9 +484,12 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
 /// The server appends `context.bridge_auto_handoff_planned` (wake in ~5s),
 /// `..._skipped` or `..._cancelled` under the finished run; a run that never wrote
 /// a ledger entry cannot be continued, so it exits at once as before.
+/// A run that ends at a batch boundary with background-job notices still queued is
+/// followed too: the server opens the next run for them by itself.
 #[derive(Default)]
 struct WakeWatch {
     ledger_seen: bool,
+    notices: Vec<String>,
     deadline: Option<tokio::time::Instant>,
 }
 impl WakeWatch {
@@ -496,12 +499,24 @@ impl WakeWatch {
     fn note(&mut self, kind: &str) { if kind == "context.bridge_ledger" { self.ledger_seen = true; } }
     /// True when the CLI must keep listening for a continuation after a clean finish.
     fn finished(&mut self, clean: bool, now: tokio::time::Instant) -> bool {
-        self.deadline = (clean && self.ledger_seen).then(|| now + Self::DECISION);
+        let wait = if self.notices.is_empty() { self.ledger_seen.then_some(Self::DECISION) } else { Some(Self::WAKE) };
+        self.deadline = wait.filter(|_| clean).map(|wait| now + wait);
         self.deadline.is_some()
+    }
+    /// Job notices the finished run left for the run the server starts next.
+    fn note_finish(&mut self, data: &Value) {
+        if data["reason"] != "batch_boundary" { return; }
+        self.notices = data["pending_input_ids"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .filter(|id| id.starts_with("jinp_notif-")).map(str::to_owned).collect();
+    }
+    /// True when a run started with these inputs continues the finished one.
+    fn continues(&self, input_ids: &Value) -> bool {
+        self.deadline.is_some() && input_ids.as_array().into_iter().flatten().filter_map(Value::as_str)
+            .any(|id| id.starts_with("jinp_context-wake-") || self.notices.iter().any(|n| n == id))
     }
     /// True when waiting is over without a continuation.
     fn settled(&mut self, kind: &str, now: tokio::time::Instant) -> bool {
-        if self.deadline.is_none() { return false; }
+        if self.deadline.is_none() || !self.notices.is_empty() { return false; }
         match kind {
             "context.bridge_auto_handoff_planned" => { self.deadline = Some(now + Self::WAKE); false }
             "context.bridge_auto_handoff_skipped" | "context.bridge_auto_handoff_cancelled" => true,
@@ -833,8 +848,7 @@ async fn turn(
                     if kind == "input.rejected" && data["input_id"] == input_id { return Err(Error::client(format!("Input rejected: {}", one_line(&string(data,"reason"))))); }
                     if kind == "input.cancelled" && data["input_id"] == input_id { return Ok(130); }
                     if kind == "input.uncertain" && data["input_id"] == input_id { return Err(Error::client("Input delivery was not confirmed; it was not retried")); }
-                    if output.wake.deadline.is_some() && kind == "run.started" && output.run.as_deref() != data["run_id"].as_str()
-                        && data["input_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id.as_str().is_some_and(|id| id.starts_with("jinp_context-wake-")))) {
+                    if kind == "run.started" && output.run.as_deref() != data["run_id"].as_str() && output.wake.continues(&data["input_ids"]) {
                         // The server's automatic continuation: follow it as the same task.
                         output.run = Some(string(data,"run_id"));
                         output.wake.resumed();
@@ -871,6 +885,7 @@ async fn turn(
                             } else if data["status"] != "succeeded" {
                                 eprintln!("Run {}: {}", one_line(&string(data,"status")), one_line(&string(data,"reason")));
                             }
+                            output.wake.note_finish(data);
                             if !output.wake.finished(code == 0, tokio::time::Instant::now()) { break; }
                         }
                         "error" if data["terminal"] == true => return Err(Error::client("Terminal server error")),
@@ -934,6 +949,30 @@ fn wake_watch_waits_only_for_a_planned_continuation() {
     // The continuation run starts fresh.
     w.resumed();
     assert!(w.deadline.is_none() && !w.ledger_seen);
+}
+
+#[test]
+fn wake_watch_follows_queued_job_notices() {
+    let now = tokio::time::Instant::now();
+    let boundary = json!({"status":"succeeded","reason":"batch_boundary","pending_input_ids":["jinp_notif-job-1"]});
+    let mut w = WakeWatch::default();
+    w.note_finish(&boundary);
+    assert!(w.finished(true, now));
+    // A handoff decision must not end the wait for a queued notice.
+    assert!(!w.settled("context.bridge_auto_handoff_skipped", now));
+    assert!(!w.continues(&json!(["jinp_someone-else"])));
+    assert!(w.continues(&json!(["jinp_notif-job-1"])));
+    w.resumed();
+    assert!(!w.continues(&json!(["jinp_notif-job-1"])) && !w.finished(true, now));
+    // Stopped or failed runs, other inputs and other reasons still exit at once.
+    let mut w = WakeWatch::default();
+    w.note_finish(&boundary);
+    assert!(!w.finished(false, now));
+    for data in [json!({"reason":"batch_boundary","pending_input_ids":["jinp_user"]}), json!({"reason":"succeeded","pending_input_ids":["jinp_notif-job-1"]})] {
+        let mut w = WakeWatch::default();
+        w.note_finish(&data);
+        assert!(!w.finished(true, now));
+    }
 }
 
 #[test]
