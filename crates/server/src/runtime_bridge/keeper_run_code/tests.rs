@@ -297,7 +297,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     // Cancellation cannot make the second transport ineligible for release.
     cancel.cancel();
     until(|| bridge.is_turn_cancelling("cancelling")).await;
-    assert_eq!(runner.keeper_programs(true), [job.clone()]);
+    assert_eq!(runner.keeper_programs(true), std::slice::from_ref(&job));
     // Inject a second failure in the first abort step, before bridge release.
     *old.hot_detached_tools.lock().unwrap() = old.detach_keeper_tools().unwrap();
     let keeper = old.registry.keeper_tools.lock().unwrap().take();

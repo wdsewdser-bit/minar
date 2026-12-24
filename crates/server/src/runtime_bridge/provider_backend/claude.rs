@@ -221,7 +221,6 @@ impl TurnTools {
                 agy_mcp.bind_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, scope.clone());
                 agy_mcp.set_bridge_window(&sid, window.clone());
             })),
-            ..Default::default()
         };
         Ok((env, input_boundary))
     }
