@@ -2,6 +2,7 @@ import { createContext, createEffect, createMemo, createSignal, For, onCleanup, 
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs, chatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Fold } from "./components/Fold.tsx";
+import { KeyedFor } from "./components/KeyedFor.tsx";
 import { isFoldOpen } from "./lib/foldState.ts";
 import { formatDuration, formatElapsed } from "./lib/format/time.ts";
 import { stateLabel } from "./lib/labels.ts";
@@ -65,8 +66,9 @@ function mergePrefetch(calls: Map<string, Rec>, e: DurableEvent) {
   calls.set(key, cur);
 }
 
-export function toolActivity(events: DurableEvent[]) {
-  const calls = new Map<string, Record<string, unknown>>();
+/** The state of every tool call, prefetch and model choice in these events, under an id that never changes. */
+function toolCalls(events: DurableEvent[]): Map<string, Rec> {
+  const calls = new Map<string, Rec>();
   for (const e of events) {
     if (e.type === "tier.decision" && e.data.reason !== "explicit_selection") {
       calls.set(`tier-${String(e.data.input_id ?? e.gseq)}`, { name: "tier", ...e.data });
@@ -109,8 +111,9 @@ export function toolActivity(events: DurableEvent[]) {
       });
     }
   }
-  return [...calls.values()];
+  return calls;
 }
+export const toolActivity = (events: DurableEvent[]) => [...toolCalls(events).values()];
 
 /** A tool that did not report a state yet is at work. */
 const toolStateLabel = (state: unknown) => {
@@ -406,7 +409,14 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   // 折叠时不渲染正文 / Render the body only once opened.
   const tool = () => props.tool;
   const readContent = useContext(ToolContentReader);
-  const contentRef = () => tool().replayContent as { sessionId: string; seq: string } | undefined;
+  // Every event of the turn brings an equal copy; only another output is worth a read.
+  const contentRef = createMemo(
+    () => tool().replayContent as { sessionId: string; seq: string } | undefined,
+    undefined,
+    {
+      equals: (a, b) => a?.sessionId === b?.sessionId && a?.seq === b?.seq,
+    },
+  );
   const [contentError, setContentError] = createSignal<string>();
   const [contentLoading, setContentLoading] = createSignal<string>();
   const loadContent = async (ref: { sessionId: string; seq: string }) => {
@@ -701,20 +711,19 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   );
 }
 
-/** 一组工具卡（旧历史与预取区）/ A group of tool cards (legacy turns and the prefetch area). */
+/** A group of tool cards (legacy turns and the prefetch area). */
 export function ToolActivity(props: {
   events: DurableEvent[];
   onSkipPrefetch?: (callId: string) => Promise<unknown>;
+  /** Lets the caller mark a tool as interrupted when its run is over but it never finished. */
   settle?: (tool: Rec) => Rec;
 }) {
-  // settle：调用方把所在回合已结束却仍停在进行中的工具改成已中断 / settle lets the caller mark a tool interrupted when its run is over but it never finished.
-  const list = createMemo(() => {
-    const tools = toolActivity(props.events);
-    return props.settle ? tools.map(props.settle) : tools;
-  });
+  const rows = createMemo(() =>
+    [...toolCalls(props.events)].map(([id, tool]) => ({ id, tool: props.settle?.(tool) ?? tool })),
+  );
   const [now, setNow] = createSignal(Date.now());
-  // 只有仍在进行的工具需要走表 / Only unfinished tools need the clock.
-  const ticking = createMemo(() => list().some((tool) => (tool.state ?? "running") === "running" && !tool.final));
+  // Only unfinished tools need the clock.
+  const ticking = createMemo(() => rows().some(({ tool }) => (tool.state ?? "running") === "running" && !tool.final));
   createEffect(() => {
     if (!ticking()) return;
     setNow(Date.now());
@@ -723,15 +732,16 @@ export function ToolActivity(props: {
   });
   return (
     <section class="tool-activity" aria-label="工具调用">
-      <For each={list()}>
-        {(tool) =>
-          tool.name === "report" ? (
-            <ReportLine text={reportToolText(tool)} images={reportToolImages(tool)} />
-          ) : (
-            <ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch} />
-          )
-        }
-      </For>
+      <KeyedFor each={rows()} by={(row) => row.id}>
+        {(row) => (
+          <Show
+            when={row().tool.name === "report"}
+            fallback={<ToolCard tool={row().tool} now={now()} onSkipPrefetch={props.onSkipPrefetch} />}
+          >
+            <ReportLine text={reportToolText(row().tool)} images={reportToolImages(row().tool)} />
+          </Show>
+        )}
+      </KeyedFor>
     </section>
   );
 }

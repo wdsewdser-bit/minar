@@ -15,6 +15,7 @@ import {
 } from "solid-js";
 import { MessageAttachments } from "./AttachmentPicker.tsx";
 import { copyText } from "./clipboard.ts";
+import { KeyedFor } from "./components/KeyedFor.tsx";
 import { adjustTimelineScroll, isTimelineFollowing, TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.ts";
 import { copyMessageText } from "./interactionCore.ts";
@@ -1034,7 +1035,7 @@ function WindowSwitchCard(props: { detail: string }) {
 /** Offsets of the step lists that were scrolled up, kept across remounts. All others follow their end. */
 const flowGroupScroll = new Map<string, number>();
 
-function ToolGroup(props: {
+export function ToolGroup(props: {
   foldId: string;
   items: GroupChildSegment[];
   callData: Map<string, DurableEvent[]>;
@@ -1178,13 +1179,13 @@ function ToolGroup(props: {
       </Fold>
       <Show when={!open() && interactiveTools().length > 0}>
         <div class="flow-group-alerts">
-          <For each={interactiveTools()}>
+          <KeyedFor each={interactiveTools()} by={(t) => String(t.call_id)}>
             {(t) => (
               <div class="flow-tool">
-                <ToolCard tool={t} now={props.now} />
+                <ToolCard tool={t()} now={props.now} />
               </div>
             )}
-          </For>
+          </KeyedFor>
         </div>
       </Show>
     </div>
