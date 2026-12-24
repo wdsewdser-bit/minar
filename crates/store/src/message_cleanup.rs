@@ -6,31 +6,6 @@ const MARKER: &str = "w16d_r2_duplicate_user_cleanup";
 
 // Only create a plaintext recovery copy when a destructive repair is
 // actually needed. Restrict the *empty* file before SQLite writes any data.
-#[cfg(windows)]
-fn protect_backup(path: &Path) -> std::io::Result<()> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{
-            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SetFileSecurityW,
-            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        },
-    };
-    // OW is the file owner's SID (OWNER RIGHTS); do not inherit directory grants.
-    let acl: Vec<u16> = "D:P(A;;FA;;;OW)".encode_utf16().chain(Some(0)).collect();
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut sd = ptr::null_mut();
-    unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.as_ptr(), 1, &mut sd, ptr::null_mut()) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let ok = SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        let result = if ok != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
-        LocalFree(sd);
-        result
-    }
-}
-
 fn snapshot(conn: &Connection, root: &Path) -> Result<(), StoreError> {
     let backup = root.join("before-w16d-r2-message-cleanup.sqlite");
     // VACUUM runs outside the write transaction, so another cold opener can
@@ -38,17 +13,9 @@ fn snapshot(conn: &Connection, root: &Path) -> Result<(), StoreError> {
     // publish or unlink a file we created exclusively for this invocation.
     let nonce: String = conn.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
     let staging = backup.with_extension(format!("{nonce}.sqlite.partial"));
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    drop(options.open(&staging)?);
+    drop(std::fs::File::create_new(&staging)?);
     let result = (|| -> Result<(), StoreError> {
-        #[cfg(windows)]
-        protect_backup(&staging)?;
+        harness_process::restrict_to_user(&staging, harness_process::Access::Full)?;
         let path =
             staging.to_str().ok_or_else(|| StoreError::InvalidArgument("non-UTF8 cleanup staging path".into()))?;
         conn.execute("VACUUM INTO ?1", [path])?;

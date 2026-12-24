@@ -794,6 +794,7 @@ name = "harness-store"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "harness-process",
  "harness-types",
  "libc",
  "rusqlite",
@@ -801,7 +802,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
