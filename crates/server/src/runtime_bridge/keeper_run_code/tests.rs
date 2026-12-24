@@ -2,8 +2,9 @@
 //! The CLI hot_deploy_e2e suite covers real clocks, Node and OS process trees.
 use super::*;
 use crate::runtime_bridge::w11_review_tests::Fixture;
-use harness_process::keeper::{OutputChunk, ProcessStatus};
-use harness_tools::JobState;
+use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
+use harness_tools::{exec::keeper::Silence, JobState};
+use harness_types::JobId;
 use std::io;
 
 #[derive(Default)]

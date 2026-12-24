@@ -1,7 +1,10 @@
 //! Long host waits have their own continuation: preserve the original approval
 //! and child selection, never resend a permission request or consume a result twice.
 use super::*;
+use harness_tools::exec::keeper::KeeperBash;
+use harness_types::JobId;
 use permissions::{PendingPermission, PermissionState};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Approval {
