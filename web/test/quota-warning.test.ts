@@ -25,6 +25,19 @@ const high = (seq: number, fields: Record<string, unknown> = {}) =>
     reset_at_ms: HOUR,
     ...fields,
   });
+const child = (seq: number, id: string, state: string, fields: Record<string, unknown> = {}) =>
+  event(seq, "provider.warning", {
+    code: "QUOTA_CHILD_NOTICE",
+    state,
+    provider_id: "claude-bridge",
+    message: "子代理的状态",
+    child_id: id,
+    child_name: `agent ${id}`,
+    window: "five_hour",
+    used_percent: 91.5,
+    reset_at_ms: HOUR + 2000,
+    ...fields,
+  });
 const claude = (reading?: { used_percent: number; observed_at_ms: number }): Record<string, QuotaBucketStatus> => ({
   "claude:weekly": {
     quota_bucket_id: "claude:weekly",
@@ -98,13 +111,23 @@ test("a warning finds the reading of a provider with its own name", () => {
   assert.deepEqual(currentQuotaWarning(warning, { ...now, current: null }), { label: "my-claude", usedPercent: 90.1 });
 });
 
-test("a warning names the subagents when the server reports them", () => {
-  const [plain, named] = [
-    high(2),
-    high(2, { told: ["docs", { id: "c2", name: "web" }], not_reached: [{ id: "c3" }] }),
-  ].map((e) => quotaWarnings([e])[0]);
-  assert.deepEqual([plain.told, plain.notReached], [[], []]);
-  assert.deepEqual([named.told, named.notReached], [["docs", "web"], ["c3"]]);
+const withChildren = (events: DurableEvent[]) =>
+  quotaWarnings(events).map((w) => [w.id, w.usedPercent, w.children.map((c) => `${c.name}: ${c.state}`)]);
+
+test("a warning lists its subagents with the latest state of their notice", () => {
+  // The first subagent is reported before the session itself.
+  const events = [run(1, "claude-bridge"), child(2, "a", "not_reached"), high(3), child(4, "b", "told")];
+  assert.deepEqual(withChildren(events), [["e3", 90.1, ["agent a: not_reached", "agent b: told"]]]);
+  events.push(child(5, "a", "told"), child(6, "b", "overdue"));
+  assert.deepEqual(withChildren(events), [["e3", 90.1, ["agent a: told", "agent b: overdue"]]]);
+  events.push(high(3700, { reset_at_ms: 2 * HOUR }));
+  assert.deepEqual(withChildren(events), [["e3700", 90.1, []]], "the next window starts without them");
+});
+
+test("a subagent on a quota the session does not use brings the warning with it", () => {
+  const events = [run(1, "agy"), child(2, "a", "told"), child(3, "b", "told")];
+  assert.deepEqual(withChildren(events), [["e2", 91.5, ["agent a: told", "agent b: told"]]]);
+  assert.equal(quotaWarnings(events)[0].message, "");
 });
 
 test("the plan leaves out the reading but keeps everything else", () => {

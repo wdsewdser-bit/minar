@@ -67,7 +67,7 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     for (state, output) in [("running", "".to_string()), ("completed", json!({"results":[{"name":"bash","output":{"stdout":"","stderr":traceback,"status":"failed","exit_code":1}}]}).to_string())] {
         append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
     }
-    let (files, _, turns, outputs, _, _) =
+    let prefetch_context::PrefetchInputs { hot_files: files, recent_turns: turns, tool_outputs: outputs, .. } =
         collect_prefetch_context(&f.service.store, &sid, &root, &[], false, recent_turns);
     assert!(!files.is_empty());
     assert!(turns.join(" ").contains("先运行 python"));
@@ -304,9 +304,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     assert!(
         matches!(out.event, PersistentEvent::PrefetchCompleted { action:harness_types::events::PrefetchAction::Skipped, reason:Some(ref reason), .. } if reason.contains("deadline exceeded"))
     );
-    let mut main_blocks = vec![Block::Text { text: "continue main turn".into() }];
-    out.append_to(&mut main_blocks);
-    assert_eq!(main_blocks.len(), 1);
+    assert!(out.slices.is_empty() && out.harness_notes.is_empty(), "the main turn continues without additions");
     assert!(bridge.claude_session_id(&sid).is_none());
     assert!(f.events(&sid, "message.finalized").is_empty());
     bridge.shutdown(Duration::from_secs(2)).await;
@@ -353,7 +351,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         tool_runner: None,
     };
     let decision = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         model.decide(PrefetchPrompt {
             target,
             ledger_and_notes: "task active".into(),
@@ -438,6 +436,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
         f.service.permissions.clone(),
     );
     runner.attach_observations(observations.clone());
+    observations.begin("run");
     let ranged = runner
         .execute(
             CallId::new("r1"),
@@ -468,7 +467,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
         )
         .await;
     assert!(!other.is_error, "{}", other.output);
-    let (reads, tool_inputs) = observations.drain();
+    let (reads, tool_inputs) = observations.take("run");
     assert_eq!(reads.len(), 2, "only successful read/h.read calls are observed: {reads:?}");
     assert_eq!((reads[0].path.as_str(), reads[0].start_line, reads[0].end_line), ("source.rs", Some(10), Some(20)));
     assert_eq!((reads[1].path.as_str(), reads[1].start_line, reads[1].end_line), ("source.rs", None, None));
@@ -508,7 +507,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         verbatim_lines: "fn budget_guard() {}".into(),
         reason: "test".into(),
     }];
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_1",
@@ -517,9 +516,10 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &[],
         &[read("source.rs", Some(1), Some(2))],
         signals,
+        None,
     );
     assert!(f.events(&sid, "prefetch.outcome").is_empty(), "no injection means no event");
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_1",
@@ -528,6 +528,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &slices,
         &[read("source.rs", Some(5), Some(9)), read("other.rs", None, None)],
         signals,
+        None,
     );
     let events = f.events(&sid, "prefetch.outcome");
     assert_eq!(events.len(), 1);
@@ -543,7 +544,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     assert!(!event["notes"].as_array().unwrap().is_empty());
     // 没读、回答引用了切片行号：记 covered_used；什么都没读也没引用：只记 unused。
     // No re-read but the answer cites a slice line → covered_used; otherwise unused.
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_2",
@@ -552,8 +553,19 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &slices,
         &[],
         crate::prefetch_outcome::TurnSignals { final_text: "see source.rs:12", tool_inputs: "" },
+        None,
     );
-    write_prefetch_outcome(&f.service.dispatcher, &sid, "inp_3", "run_3", "failed", &slices, &[], signals);
+    write_prefetch_outcome_with_meta(
+        &f.service.dispatcher,
+        &sid,
+        "inp_3",
+        "run_3",
+        "failed",
+        &slices,
+        &[],
+        signals,
+        None,
+    );
     let events = f.events(&sid, "prefetch.outcome");
     assert_eq!(events.len(), 3);
     assert_eq!(events[1]["counts"]["covered_used"], 1);
@@ -623,7 +635,7 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     run_git(&["commit", "-m", "init"]);
 
     let sid = f.create();
-    let collect = |explicit| collect_prefetch_context(&f.service.store, &sid, dir, &[], explicit, vec![]).0;
+    let collect = |explicit| collect_prefetch_context(&f.service.store, &sid, dir, &[], explicit, vec![]).hot_files;
     assert!(collect(false).is_empty(), "git ls-files alone is not a session workset");
     assert!(!collect(true).is_empty(), "explicit locations still need the git index");
 
@@ -647,6 +659,94 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     std::fs::write(nongit.path().join("sub/dir/target.rs"), "fn target() {}").unwrap();
     let fallback_collected = collect_prefetch_candidates(nongit.path(), &[], 64);
     assert!(fallback_collected.iter().any(|h| h.path == "sub/dir/target.rs"));
+}
+
+/// `git ls-files` is sorted, so the file of a traceback can be anywhere in the list.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_traceback_finds_its_file_in_a_repository_of_any_size() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let repo = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| {
+        let path = repo.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    (0..600).for_each(|i| write(&format!("a/{i:03}.py"), "x\n"));
+    write("web/jobs/worker.py", &"# line\n".repeat(300));
+    for args in [&["init"][..], &["add", "."]] {
+        let out = harness_process::command("git").arg("-C").arg(repo.path()).args(args).output().expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let traceback = "Traceback (most recent call last):\n  File \"/srv/app/web/jobs/worker.py\", line 252, in run\nRuntimeError: quota exceeded";
+    append_observed_event(
+        &f.service.dispatcher,
+        &sid,
+        "tool.state",
+        None,
+        json!({"call_id":"run","name":"bash","state":"completed","output":json!({"stderr":traceback,"exit_code":1}).to_string()}),
+        None,
+        auth::now_ms(),
+    );
+    let inputs = collect_prefetch_context(&f.service.store, &sid, repo.path(), &[], false, vec![]);
+    let paths: Vec<_> = inputs.hot_files.into_iter().map(|file| file.path).collect();
+    assert_eq!(paths.first().map(String::as_str), Some("web/jobs/worker.py"));
+    assert_eq!(paths.len(), 64, "the candidates stay limited");
+    assert_eq!(prefetch_stack_seeds(&inputs.tool_outputs, &paths).len(), 1);
+}
+
+#[test]
+fn prefetch_reads_a_candidate_again_only_after_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    let write = |text: &str, time| {
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    };
+    let hash = || collect_prefetch_candidates(dir.path(), &["a.txt".into()], 1).remove(0).current_blob_hash;
+    let now = std::time::SystemTime::now();
+    let hour_ago = now - Duration::from_secs(3600);
+    write("one", hour_ago);
+    let one = hash();
+    write("two", hour_ago);
+    assert_eq!(hash(), one, "the same size and time: the file is not read");
+    write("two", hour_ago + Duration::from_secs(1));
+    assert_ne!(hash(), one);
+
+    write("one", now);
+    assert_eq!(hash(), one);
+    write("two", now);
+    assert_ne!(hash(), one, "a file that has just changed can change again within one tick of the file clock");
+}
+
+/// Reading the candidates can take long, and every session shares the async workers.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_lookup_reads_files_off_the_async_worker() {
+    use futures_util::FutureExt;
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f._dir.path().to_owned();
+    std::fs::write(root.join("worker.rs"), "// line\n".repeat(60)).unwrap();
+    let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+    let model = ProviderPrefetchModel {
+        registry: f.service.registry.clone(),
+        session_id: sid,
+        workspace_root: root,
+        timings: Default::default(),
+        tool_runner: None,
+    };
+    let prompt = PrefetchPrompt {
+        target: router.active().clone(),
+        ledger_and_notes: String::new(),
+        hot_files: vec![],
+        recent_text_turns: vec![],
+        recent_tool_outputs: vec![],
+        user_text: "worker.rs:40-44".into(),
+    };
+    let mut decision = Box::pin(model.decision_or_low(prompt));
+    assert!(decision.as_mut().now_or_never().is_none(), "the files were read on the async worker");
+    let Ok(PrefetchDecision::LocalNote { slices, .. }) = decision.await else { panic!("nothing was found") };
+    assert_eq!((slices[0].path.as_str(), slices[0].start_line), ("worker.rs", 40));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

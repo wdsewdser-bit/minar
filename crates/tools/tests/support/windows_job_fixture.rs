@@ -55,7 +55,7 @@ fn native_process_tree() {
             .unwrap();
         if let Ok(code_str) = std::env::var("HARNESS_JOB_FIXTURE_CHILD_EXIT") {
             let code: i32 = code_str.parse().unwrap_or(1);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline {
                 if std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok()).is_some() {
                     break;

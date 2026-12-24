@@ -1,7 +1,11 @@
 //! 模型容量与字节上限交接 / Model capacity and byte-limit handoff.
+mod support;
+
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
+
+use support::stored_config;
 #[test]
 fn agy_handoff_uses_model_capacity_and_leaves_headroom() {
     let mut engine = TowerEngine::new(ContextAssemblyConfig::default());
@@ -53,7 +57,7 @@ async fn actor_refreshes_context_from_the_routed_model() {
     use harness_runtime::actor::{BoxFuture, ModelStream};
     use harness_runtime::{
         fake::{FakeBackend, FakeStepScript, FakeToolRunner},
-        RuntimeBackend, SessionActorConfig, SessionActorHandle, TierRouterConfig, TurnRequest,
+        RuntimeBackend, SessionActorHandle, TierRouterConfig, TurnRequest,
     };
     use harness_types::{
         ModelEvent, PreparedRequest, ProviderError, ProviderId, SessionId, ThinkingLevel, Tier, TierBindingInfo,
@@ -102,7 +106,7 @@ async fn actor_refreshes_context_from_the_routed_model() {
         fake.push_scripts([script]);
         let mut context = ContextAssemblyConfig::default();
         context.auto_handoff_on_force = false;
-        let cfg = SessionActorConfig::new(sid, HarnessFeatures::default(), router).with_context_config(context);
+        let cfg = stored_config(sid, HarnessFeatures::default(), router).with_context_config(context);
         let actor = SessionActorHandle::spawn(cfg, Arc::new(Backend(fake)), Arc::new(FakeToolRunner::new())).unwrap();
         let outcome = actor.submit_turn(TurnRequest::new("short input")).await.unwrap();
         let decision = outcome.handoff_decision.unwrap();

@@ -333,6 +333,13 @@ test("the App in a browser", { timeout: 110_000 }, async (t) => {
         await seen(`${visible}.length === 1`, "the end of the window that was reset");
         assert.match((await evaluate(visible))[0], /5 小时/);
 
+        await evaluate(`backend.emit("one", "provider.warning", {
+          code: "QUOTA_CHILD_NOTICE", state: "told", provider_id: "claude-bridge", child_id: "c1", child_name: "docs",
+          window: "five_hour", used_percent: 90.4, reset_at_ms: Date.now() + 3_600_000, message: "told",
+        }); undefined`);
+        await seen(`${visible}.join().includes("已通知子代理：docs")`, "the subagent that was told");
+        assert.equal((await evaluate(visible)).length, 1, "the notice joins the warning of its window");
+
         await evaluate(`document.querySelector(".banner [aria-label='关闭此提示']").click()`);
         assert.deepEqual(await evaluate(visible), [], "closed by the user");
       });

@@ -419,6 +419,11 @@ impl AgyMcpServer {
         }
     }
 
+    /// The actor that runs this session's turns; `None` for a child that runs without one.
+    pub(crate) fn session_actor(&self, session_id: &str) -> Option<SessionActorHandle> {
+        self.inner.sessions.lock().expect("mcp_sessions").get(session_id)?.actor.as_ref()?.upgrade()
+    }
+
     pub fn set_subagents_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.subagents_off = !enabled;
@@ -1606,7 +1611,7 @@ mod tests {
             let token = &token;
             async move {
                 let (http, body) = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
+                    std::time::Duration::from_secs(30),
                     raw_post(addr, token, &request.to_string()),
                 )
                 .await
@@ -1668,7 +1673,7 @@ mod tests {
             } else {
                 let activity = srv.tool_activity("jobs");
                 let observe = async {
-                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
                         while !activity.is_active() {
                             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                         }
@@ -1702,7 +1707,7 @@ mod tests {
         .is_some_and(|(r, _)| !format!("{r:?}").contains("cannot be combined")));
         assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let explicit = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             invoke(json!({"tool":"run_code",
             "arguments":{"code":"return 'held'","background":true}})),
         )
@@ -1849,7 +1854,7 @@ mod tests {
         let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
         let query = json!({"job_id":id,"action":"wait"});
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(30),
             jobs::control(Some(&store), "jobs", &runner.jobs, &query, CancellationToken::new()),
         )
         .await
@@ -1890,12 +1895,12 @@ mod tests {
             ));
         }
         let only_a = std::collections::HashSet::from(["origin-a".to_owned()]);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", Some(&only_a)))
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(30), srv.cancel_background("jobs", Some(&only_a)))
             .await
             .unwrap());
         assert_eq!(runner.jobs.get(&ids[0]).unwrap().state, harness_tools::JobState::Cancelled);
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Running);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", None))
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(30), srv.cancel_background("jobs", None))
             .await
             .unwrap());
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Cancelled);

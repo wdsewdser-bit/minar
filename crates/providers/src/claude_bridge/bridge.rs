@@ -30,6 +30,7 @@ pub struct ClaudeBridge {
     pub(super) capabilities: Arc<Mutex<RequestCapabilities>>,
     pub(super) sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
     pub(super) active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
+    pub(super) kills: RunningKills,
     pub(super) closing: Mutex<tokio::task::JoinSet<()>>,
     /// Per-session close tasks still stopping a keeper-owned bridge. The keeper
     /// names it session:<id>, so a fresh spawn must wait for the old one to go.
@@ -58,6 +59,7 @@ impl ClaudeBridge {
             capabilities: Arc::new(Mutex::new(caps)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            kills: RunningKills::default(),
             closing: Mutex::new(tokio::task::JoinSet::new()),
             closing_by_session: Arc::default(),
         }
@@ -245,6 +247,7 @@ impl ClaudeBridge {
         let selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let caps_arc = Arc::clone(&self.capabilities);
         let quota = Arc::clone(self.channel_quota(channel));
+        let kills = self.kills.clone();
 
         Box::pin(async move {
             let node_bin = resolve_node_bin(config.node_bin.as_deref());
@@ -257,7 +260,7 @@ impl ClaudeBridge {
             let report = match spawn_res {
                 Err(e) => ClaudeSelfCheckReport::degraded(e.to_string()),
                 Ok(sp) => {
-                    let client = BridgeProcessClient::start(sp, quota.clone());
+                    let client = BridgeProcessClient::start(sp, quota.clone(), kills);
                     let mut init_params = json!({
                         "cwd": harness_process::path_for_node(&cwd).to_string_lossy(),
                         "enable_thinking_tail_strip": config.enable_thinking_tail_strip,
@@ -272,7 +275,7 @@ impl ClaudeBridge {
                     let _ = client
                         .call_rpc("shutdown", json!({ "reason": "selfcheck_probe" }), config.shutdown_timeout)
                         .await;
-                    client.kill();
+                    client.kill().await;
                     rep
                 }
             };
@@ -450,28 +453,23 @@ impl ClaudeBridge {
         };
         let count = entries.len();
         let rpc_timeout = self.config.shutdown_timeout;
-        let graceful = async move {
-            let mut clients = Vec::new();
+        let mut clients = Vec::new();
+        let graceful = async {
             for entry in &entries {
                 let mut g = entry.state.lock().await;
                 if let Some(p) = g.process.take() {
                     clients.push(p);
                 }
-                g.cleanup_process_and_files();
+                g.cleanup_process_and_files().await;
             }
             for client in &clients {
                 let _ = client.call_rpc("shutdown", json!({ "reason": "service_shutdown" }), rpc_timeout).await;
             }
-            clients
         };
-        match tokio::time::timeout_at(deadline, graceful).await {
-            Ok(clients) => {
-                for client in &clients {
-                    client.kill();
-                }
-            }
-            // 超时：entries 在超时的 future 内被丢弃，Drop 会强杀进程并清理临时文件。
-            Err(_) => {}
+        let _ = tokio::time::timeout_at(deadline, graceful).await;
+        // Killed in either case, and awaited: the service exits right after this.
+        for client in &clients {
+            client.kill().await;
         }
         // A prior close_session may have removed a still-running child from sessions.
         if tokio::time::timeout_at(deadline, async { while closing.join_next().await.is_some() {} }).await.is_err() {
@@ -485,10 +483,12 @@ impl ClaudeBridge {
                 .filter_map(|turn| turn.process.clone())
                 .collect();
             for client in clients {
-                client.kill();
+                client.kill().await;
             }
             closing.shutdown().await;
         }
+        // Dropped turns and sessions, and the tasks aborted above, leave their kills to other threads.
+        self.kills.finished().await;
         count
     }
 
@@ -520,12 +520,12 @@ impl ClaudeBridge {
                                 .call_rpc("shutdown", json!({ "reason": "session_closed" }), shutdown_timeout)
                                 .await;
                         }
-                        g.cleanup_process_and_files();
+                        g.cleanup_process_and_files().await;
                     },
                     &rt,
                 );
-            } else if let Ok(mut g) = entry.state.try_lock() {
-                g.cleanup_process_and_files();
+            } else if let Some(cleanup) = entry.state.try_lock().ok().and_then(|mut g| g.take_cleanup()) {
+                cleanup();
             }
         }
     }
@@ -633,6 +633,7 @@ impl ClaudeBridge {
         let capabilities_arc = Arc::clone(&self.capabilities);
         let quota = Arc::clone(self.channel_quota(channel));
         let closing_by_session = Arc::clone(&self.closing_by_session);
+        let kills = self.kills.clone();
 
         Box::pin(async move {
             let publish_check = |report: &ClaudeSelfCheckReport| {
@@ -662,8 +663,13 @@ impl ClaudeBridge {
                 let spawned = prepared.transport;
                 let (tx, rx) = mpsc::unbounded_channel();
                 let owner = batch.next_rpc;
-                let client =
-                    BridgeProcessClient::start_with_channel(spawned, quota.clone(), Some((owner, tx)), owner + 1);
+                let client = BridgeProcessClient::start_with_channel(
+                    spawned,
+                    quota.clone(),
+                    kills,
+                    Some((owner, tx)),
+                    owner + 1,
+                );
                 let mut guard = session_entry.state.lock().await;
                 guard.thinking = batch.thinking;
                 guard.process_channel = batch.channel;
@@ -697,7 +703,7 @@ impl ClaudeBridge {
                             // Do not switch channels while the old query can still emit events.
                             prev.tool_cancel.cancel();
                             if let Some(process) = &prev.process {
-                                process.kill();
+                                process.kill().await;
                             }
                             let _ = prev.cancel_tx.send(());
                             tokio::time::timeout(
@@ -826,7 +832,7 @@ impl ClaudeBridge {
                     let anchors = refresh_adopted.then(|| {
                         (std::mem::take(&mut guard.safe_rewind_anchors), guard.last_safe_rewind_anchor.take())
                     });
-                    guard.cleanup_process_and_files();
+                    guard.cleanup_process_and_files().await;
                     if let Some((observed, last)) = anchors {
                         guard.safe_rewind_anchors = observed;
                         guard.last_safe_rewind_anchor = last;
@@ -886,11 +892,11 @@ impl ClaudeBridge {
                             return Err(e);
                         }
                     };
-                    let client = BridgeProcessClient::start(spawned, quota.clone());
+                    let client = BridgeProcessClient::start(spawned, quota.clone(), kills);
                     let init_res = match client.call_rpc("initialize", init_params, config.init_timeout).await {
                         Ok(res) => res,
                         Err(e) => {
-                            client.kill();
+                            client.kill().await;
                             let degraded =
                                 ClaudeSelfCheckReport::degraded(format!("claude-bridge initialize failed: {e}"));
                             publish_check(&degraded);
@@ -908,7 +914,7 @@ impl ClaudeBridge {
                             .get(&session_id)
                             .is_some_and(|current| Arc::ptr_eq(current, &session_entry))
                     {
-                        client.kill();
+                        client.kill().await;
                         return Err(ProviderError::Cancelled);
                     }
                     guard.pending_warnings = report.warnings.clone();
@@ -917,7 +923,7 @@ impl ClaudeBridge {
                     if !report.available {
                         let msg =
                             report.error.clone().unwrap_or_else(|| "Claude bridge transport unavailable".to_owned());
-                        client.kill();
+                        client.kill().await;
                         return Err(ProviderError::CapabilityUnsupported {
                             capability: format!("claude_bridge: {msg}"),
                         });
@@ -1065,7 +1071,7 @@ impl ClaudeBridge {
                 guard = session_entry.state.lock().await;
                 if let Err(e) = ack {
                     client.clear_turn_channel(channel_owner);
-                    guard.cleanup_process_and_files();
+                    guard.cleanup_process_and_files().await;
                     return Err(e);
                 }
 
@@ -1142,7 +1148,7 @@ impl ClaudeBridge {
                             cancel_started_flag.store(true, Ordering::Release);
                             cancel_count += 1;
                             turn_deadline = turn_deadline.min(tokio::time::Instant::now() + config.shutdown_timeout + Duration::from_secs(2));
-                            let _ = client.call_rpc("interrupt", json!({ "reason": "cancellation_token" }), config.rpc_timeout).await;
+                            client.interrupt("cancellation_token", config.rpc_timeout);
                             continue;
                         }
                         Some(_) = cancel_rx.recv() => {
@@ -1151,12 +1157,12 @@ impl ClaudeBridge {
                             cancel_count += 1;
                             if cancel_count >= 2 {
                                 turn_tool_cancel.cancel();
-                                client.kill();
+                                client.kill().await;
                                 let _ = ev_tx.send(Err(ProviderError::Cancelled));
                                 break;
                             } else {
                                 turn_deadline = turn_deadline.min(tokio::time::Instant::now() + config.shutdown_timeout + Duration::from_secs(2));
-                                let _ = client.call_rpc("interrupt", json!({ "reason": "signal_cancel" }), config.rpc_timeout).await;
+                                client.interrupt("signal_cancel", config.rpc_timeout);
                                 continue;
                             }
                         }
@@ -1168,7 +1174,7 @@ impl ClaudeBridge {
                             }
                         } => {
                             turn_tool_cancel.cancel();
-                            client.kill();
+                            client.kill().await;
                             let error = if was_cancelled {
                                 ProviderError::Cancelled
                             } else {
@@ -1445,10 +1451,10 @@ impl ClaudeBridge {
 
                 turn_tool_cancel.cancel();
                 if !reached_idle || client.is_closed() {
-                    client.kill();
+                    client.kill().await;
                     let mut g = session_entry_bg.state.lock().await;
                     if g.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, &client)) {
-                        g.cleanup_process_and_files();
+                        g.cleanup_process_and_files().await;
                     }
                 }
                 client.clear_turn_channel(channel_owner);

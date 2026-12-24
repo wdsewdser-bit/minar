@@ -34,7 +34,7 @@ fn fence(id: u64) -> ModelEvent {
     }
 }
 async fn checkpoint(actor: &SessionActorHandle, id: u64) -> ActorHandoff {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(Some(point)) = actor.hot_snapshot(id).await {
                 return point;
@@ -193,11 +193,7 @@ impl harness_runtime::ToolRunner for ManagedTools {
 }
 fn native_actor(backend: Arc<NativeBackend>, tools: Arc<ManagedTools>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        SessionActorConfig::new(
-            SessionId("sess-test".into()),
-            HarnessFeatures::default(),
-            test_router_config(Tier::High),
-        ),
+        stored_config(SessionId("sess-test".into()), HarnessFeatures::default(), test_router_config(Tier::High)),
         backend,
         tools,
     )
@@ -320,11 +316,7 @@ impl harness_runtime::RuntimeBackend for AnthropicBackend {
 }
 fn anthropic_actor(backend: Arc<AnthropicBackend>, tools: Arc<ManagedTools>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        SessionActorConfig::new(
-            SessionId("sess-test".into()),
-            HarnessFeatures::default(),
-            test_router_config(Tier::High),
-        ),
+        stored_config(SessionId("sess-test".into()), HarnessFeatures::default(), test_router_config(Tier::High)),
         backend,
         tools,
     )

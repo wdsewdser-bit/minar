@@ -1,41 +1,43 @@
-//! 内容寻址 BlobRef、消息/块模型、持久事件信封与瞬时通知（SPEC 1.4, 1.5, 3.1）。
 //! Content-addressed BlobRef, message/block model, persistent events, and ephemeral notifications.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::backend::ControlLevel;
 use crate::features::HarnessFeatures;
 use crate::ids::{
-    ArtifactId, CallId, ChangeId, ChapterId, CheckpointId, DaemonId, DeviceId, EpochId, EventId, GateId, InputId,
-    JobId, MessageId, NoteId, OperationId, PermissionId, PolicyId, ProviderId, QuotaBucketId, RuleId, RunId,
-    ServerInstanceId, SessionId, StepId, StreamId, UsageId, WorkspaceId,
+    CallId, ChangeId, ChapterId, CheckpointId, DaemonId, DeviceId, EpochId, InputId, JobId, MessageId, NoteId,
+    PermissionId, PolicyId, ProviderId, QuotaBucketId, RuleId, RunId, SessionId, StepId, UsageId, WorkspaceId,
 };
 use crate::tiers::{OverrideDuration, ThinkingLevel, Tier};
 
-/// 全局统一 BLAKE3 内容寻址引用（SPEC 3.1）/ Unified BLAKE3 content-addressed blob reference.
+/// Unified BLAKE3 content-addressed blob reference.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlobRef {
-    /// 64 位小写 BLAKE3 十六进制全哈希（对应 blobs/<blake3>）/ 64-char hex BLAKE3 digest.
+    /// 64-char hex BLAKE3 digest.
     pub blake3: String,
-    /// 严格等于 blake3[0..8]，用于 h.read / h.edit expected_rev / Strictly blake3[0..8].
+    /// Strictly blake3[0..8].
     pub rev_short: String,
-    /// 原始字节长度 / Original byte length.
+    /// Original byte length.
     pub bytes: u64,
-    /// 媒体类型 / MIME media type.
+    /// MIME media type.
     pub media_type: String,
 }
 
 impl BlobRef {
-    /// 从原始字节与媒体类型计算 BLAKE3 BlobRef / Compute a BLAKE3 BlobRef from raw bytes.
+    /// Compute a BLAKE3 BlobRef from raw bytes.
     pub fn from_bytes(bytes: &[u8], media_type: impl Into<String>) -> Self {
-        let hash = blake3::hash(bytes).to_hex().to_string();
-        let rev_short = hash[..8].to_owned();
-        Self { blake3: hash, rev_short, bytes: bytes.len() as u64, media_type: media_type.into() }
+        Self::from_hash(blake3::hash(bytes), bytes.len() as u64, media_type)
+    }
+
+    /// The reference for content that was hashed while it was written, without a copy of it in memory.
+    pub fn from_hash(hash: blake3::Hash, bytes: u64, media_type: impl Into<String>) -> Self {
+        let blake3 = hash.to_hex().to_string();
+        let rev_short = blake3[..8].to_owned();
+        Self { blake3, rev_short, bytes, media_type: media_type.into() }
     }
 }
 
-/// 正文内联 <note> 提取结构（SPEC 3.1）/ Extracted inline <note> record.
+/// Extracted inline <note> record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteTag {
     /// "decision" | "progress" | "constraint" | "reasoning"
@@ -52,7 +54,7 @@ pub struct NoteTag {
     pub content: String,
 }
 
-/// 前置预取器读取的源码切片（SPEC 3.1）/ Verbatim source slice prefetched before turn.
+/// Verbatim source slice prefetched before turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefetchedSlice {
     pub path: String,
@@ -63,7 +65,7 @@ pub struct PrefetchedSlice {
     pub reason: String,
 }
 
-/// 消息角色 / Conversation message role.
+/// Conversation message role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -73,7 +75,7 @@ pub enum Role {
     Tool,
 }
 
-/// 结构化消息内容块 / Structured message content block.
+/// Structured message content block.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
@@ -124,7 +126,7 @@ pub fn format_harness_note(source: &str, text: &str) -> String {
     format!("<harness_note source=\"{source}\">\n{text}\n</harness_note>")
 }
 
-/// 消息来源溯源 / Message provenance metadata.
+/// Message provenance metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Provenance {
@@ -134,7 +136,7 @@ pub enum Provenance {
     Subagent { job_id: JobId },
 }
 
-/// 后端原生不透明记录项（用于订阅桥接断点恢复）/ Opaque backend-native item.
+/// Opaque backend-native item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeItem {
     pub backend: String,
@@ -142,7 +144,7 @@ pub struct NativeItem {
     pub payload: Value,
 }
 
-/// 完整消息实体（SPEC 3.1）/ Full persistent message record (SPEC 3.1).
+/// Full persistent message record (SPEC 3.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub id: MessageId,
@@ -179,42 +181,23 @@ impl Message {
     }
 }
 
-/// 持久事件公共信封（SPEC 1.4）/ Persistent event notification envelope (SPEC 1.4).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EventEnvelope {
-    pub event_id: EventId,
-    pub stream_id: StreamId,
-    /// 流内单调递增序号（十进制字符串）/ Per-stream sequence as decimal string.
-    pub seq: String,
-    /// 全局单调递增序号（十进制字符串）/ Global sequence as decimal string.
-    pub gseq: String,
-    pub event_version: u32,
-    pub at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<RunId>,
-    #[serde(flatten)]
-    pub event: PersistentEvent,
-}
-
-/// 全部 36 种持久事件类型名 / All 36 persistent event type names from SPEC 1.4.
+/// All 36 persistent event type names from SPEC 1.4.
 pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
+    "provider.warning",
     "session.created",
     "session.changed",
     "effort.changed",
+    "context.handoff_advised",
     "context.activated",
     "input.enqueued",
     "prefetch.completed",
+    "input.dispatching",
+    "input.uncertain",
     "input.delivered",
     "input.cancelled",
     "run.started",
     "run.finished",
-    "step.started",
-    "step.finished",
-    "message.started",
     "message.finalized",
-    "message.checkpoint",
     "note.recorded",
     "pin.changed",
     "chapter.sealed",
@@ -226,20 +209,14 @@ pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
     "permission.resolved",
     "file.change",
     "checkpoint.sealed",
-    "artifact.updated",
-    "request.prepared",
     "usage.recorded",
-    "quota.updated",
-    "config.changed",
     "device.changed",
-    "catalog.changed",
-    "server.recovered",
     "error.recorded",
     "backend.capability_downgraded",
     "file.change.aborted",
 ];
 
-/// 上下文纪元激活原因 / Reason for activating a new context epoch.
+/// Reason for activating a new context epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextActivationReason {
@@ -251,7 +228,7 @@ pub enum ContextActivationReason {
     FeatureChange,
 }
 
-/// 预取执行结果动作 / Prefetch completion action.
+/// Prefetch completion action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefetchAction {
@@ -262,7 +239,7 @@ pub enum PrefetchAction {
     Disabled,
 }
 
-/// 输入投递方式 / Input delivery mode.
+/// Input delivery mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDeliveryMode {
@@ -270,7 +247,7 @@ pub enum InputDeliveryMode {
     Steer,
 }
 
-/// 输入生效时机 / When delivered input takes effect.
+/// When delivered input takes effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectiveAt {
@@ -278,7 +255,7 @@ pub enum EffectiveAt {
     NextTurn,
 }
 
-/// 运行结束状态 / Run terminal status.
+/// Run terminal status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
@@ -288,7 +265,7 @@ pub enum RunStatus {
     Uncertain,
 }
 
-/// 笔记来源 / Source of a recorded ledger note.
+/// Source of a recorded ledger note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteSource {
@@ -296,7 +273,7 @@ pub enum NoteSource {
     UserRpc,
 }
 
-/// Pin 目标类型 / Target kind for Pin toggling.
+/// Target kind for Pin toggling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PinTargetKind {
@@ -305,7 +282,7 @@ pub enum PinTargetKind {
     Note,
 }
 
-/// Tier 2 编译预检状态 / Tier-2 compiler/typecheck preflight status.
+/// Result of the compiler or type check that runs after an edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreflightCompileStatus {
@@ -314,7 +291,7 @@ pub enum PreflightCompileStatus {
     Skipped,
 }
 
-/// 守护进程状态 / Managed daemon state.
+/// Managed daemon state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonState {
@@ -323,7 +300,7 @@ pub enum DaemonState {
     Failed,
 }
 
-/// 文件变更阶段 / File journal phase.
+/// File journal phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileChangePhase {
@@ -333,15 +310,7 @@ pub enum FileChangePhase {
     Restored,
 }
 
-/// 请求可见性 / Request visibility level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestVisibility {
-    Wire,
-    Logical,
-}
-
-/// 设备变更动作 / Device lifecycle action.
+/// Device lifecycle action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceAction {
@@ -362,7 +331,7 @@ pub struct PrefetchStages {
     pub subagent_cost_reason: Option<String>,
 }
 
-/// 预取切片引用（用于 prefetch.completed 事件）/ Slice reference in prefetch.completed.
+/// Slice reference in prefetch.completed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefetchSliceRef {
     pub path: String,
@@ -371,49 +340,37 @@ pub struct PrefetchSliceRef {
     pub rev_short: String,
 }
 
-/// 配额窗口观察值 / Observed quota window entry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct QuotaWindow {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub used_percent: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_at_ms: Option<i64>,
-    pub source: String,
-    pub observed_at_ms: i64,
-}
-
-/// 工具结果展示载荷（服务端预格式化，前端优先直接渲染）/ Server-formatted tool result display payload.
+/// Server-formatted tool result display payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResultDisplay {
-    /// 一行摘要（如 "src/a.rs · 第 1–30 行"、"退出码 0"、"命中 3 处"）/ One-line summary.
+    /// One-line summary.
     pub summary: String,
-    /// 可读正文（保留行号，去掉哈希与 JSON 转义）/ Readable body without hashes or JSON escapes.
+    /// Readable body without hashes or JSON escapes.
     pub body: String,
-    /// 语言或内容类型（如 "rust"、"bash"、"grep"、"json"、"text"）/ Language or output kind.
+    /// Language or output kind.
     pub kind: String,
 }
 
 /// Token totals of the main requests in one turn or one session, without keepalive and subagent rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsageSummary {
-    /// 本轮输入 Token 总量（未缓存输入 + 缓存读 + 已知缓存写）/ Total input tokens.
+    /// Total input tokens.
     pub input_tokens: u64,
-    /// 本轮未缓存输入 Token / Uncached input tokens.
+    /// Uncached input tokens.
     pub uncached_input_tokens: u64,
-    /// 本轮输出 Token 总量 / Total output tokens.
+    /// Total output tokens.
     pub output_tokens: u64,
-    /// 本轮缓存读取 Token / Cache read tokens.
+    /// Cache read tokens.
     pub cache_read_tokens: u64,
-    /// 本轮缓存写入 Token（供应商未明确报告时为 None）/ Cache write tokens when known.
+    /// Cache write tokens when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
-    /// 缓存命中率（0.0..=1.0；input_tokens > 0 时为 cache_read_tokens / input_tokens）/ Cache hit rate.
+    /// Cache hit rate.
     pub cache_hit_rate: f64,
 }
 
 impl TurnUsageSummary {
-    /// 按现有口径聚合单轮用量与缓存命中率 / Construct from main-request token totals.
+    /// Construct from main-request token totals.
     pub fn from_parts(
         uncached_input_tokens: u64,
         output_tokens: u64,
@@ -439,7 +396,17 @@ impl TurnUsageSummary {
     }
 }
 
-/// 持久事件载荷（对应 SPEC 1.4 表全部 36 种事件）/ Persistent event payload variants.
+impl PersistentEvent {
+    /// Decodes a stored event from its type column and its payload.
+    pub fn decode(event_type: &str, payload: Value) -> serde_json::Result<Self> {
+        let mut tagged = serde_json::Map::with_capacity(2);
+        tagged.insert("type".to_owned(), Value::String(event_type.to_owned()));
+        tagged.insert("data".to_owned(), payload);
+        serde_json::from_value(Value::Object(tagged))
+    }
+}
+
+/// Persistent event payload variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum PersistentEvent {
@@ -471,7 +438,7 @@ pub enum PersistentEvent {
         reason: String,
         auto_reverted: bool,
     },
-    /// 每个窗口每级只发一次的交接建议 / Once-per-level, per-window handoff advice.
+    /// Once-per-level, per-window handoff advice.
     #[serde(rename = "context.handoff_advised")]
     ContextHandoffAdvised {
         epoch_id: EpochId,
@@ -560,26 +527,6 @@ pub enum PersistentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         truncation: Option<String>,
     },
-    #[serde(rename = "step.started")]
-    StepStarted { run_id: RunId, step_id: StepId, settings: Value, control_level: ControlLevel },
-    #[serde(rename = "step.finished")]
-    StepFinished {
-        run_id: RunId,
-        step_id: StepId,
-        finish_reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        native_finish_reason: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gate_id: Option<GateId>,
-    },
-    #[serde(rename = "message.started")]
-    MessageStarted {
-        message_id: MessageId,
-        run_id: RunId,
-        role: Role,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        step_id: Option<StepId>,
-    },
     #[serde(rename = "message.finalized")]
     MessageFinalized {
         message_id: MessageId,
@@ -589,8 +536,6 @@ pub enum PersistentEvent {
         finish: String,
         complete: bool,
     },
-    #[serde(rename = "message.checkpoint")]
-    MessageCheckpoint { message_id: MessageId, rev: u64, unfinished_ref: BlobRef },
     #[serde(rename = "note.recorded")]
     NoteRecorded {
         note_id: NoteId,
@@ -728,28 +673,6 @@ pub enum PersistentEvent {
         file_change_cut: String,
         is_tx_start: bool,
     },
-    #[serde(rename = "artifact.updated")]
-    ArtifactUpdated {
-        artifact_id: ArtifactId,
-        kind: String,
-        version: u64,
-        body_ref: BlobRef,
-        hash: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        basis_checkpoint_id: Option<CheckpointId>,
-    },
-    #[serde(rename = "request.prepared")]
-    RequestPrepared {
-        run_id: RunId,
-        step_id: StepId,
-        artifact_ref: BlobRef,
-        logical_context_hash: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wire_hash: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prefix_change: Option<String>,
-        visibility: RequestVisibility,
-    },
     #[serde(rename = "usage.recorded")]
     UsageRecorded {
         usage_id: UsageId,
@@ -761,38 +684,12 @@ pub enum PersistentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         estimate_policy_id: Option<PolicyId>,
     },
-    #[serde(rename = "quota.updated")]
-    QuotaUpdated {
-        quota_bucket_id: QuotaBucketId,
-        provider_id: ProviderId,
-        label: String,
-        windows: Vec<QuotaWindow>,
-        unknown_fields: Value,
-    },
-    #[serde(rename = "config.changed")]
-    ConfigChanged {
-        scope: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        revision: u64,
-        changed_keys: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        template_hashes: Option<Value>,
-    },
     #[serde(rename = "device.changed")]
     DeviceChanged {
         device_id: DeviceId,
         action: DeviceAction,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scopes: Option<Vec<String>>,
-    },
-    #[serde(rename = "catalog.changed")]
-    CatalogChanged { session_id: SessionId, summary_patch: Value },
-    #[serde(rename = "server.recovered")]
-    ServerRecovered {
-        server_instance_id: ServerInstanceId,
-        interrupted_run_ids: Vec<RunId>,
-        uncertain_job_ids: Vec<JobId>,
     },
     #[serde(rename = "error.recorded")]
     ErrorRecorded {
@@ -816,7 +713,7 @@ pub enum PersistentEvent {
         actual_cache_read: u64,
         capability_table_version: String,
     },
-    /// prepared 阶段文件变更中止（STALE_REVISION 等）的配对终止事件 / Paired terminal event for an aborted prepared file change.
+    /// Paired terminal event for an aborted prepared file change.
     #[serde(rename = "file.change.aborted")]
     FileChangeAborted {
         change_id: String,
@@ -876,14 +773,6 @@ pub enum LiveFieldChange {
 }
 
 impl LiveFieldChange {
-    fn between(old: &str, new: &str) -> Option<Self> {
-        match new.strip_prefix(old) {
-            Some("") => None,
-            Some(suffix) => Some(Self::Append(suffix.to_owned())),
-            None => Some(Self::Replace(new.to_owned())),
-        }
-    }
-
     fn apply(self, field: &mut String) {
         match self {
             Self::Append(suffix) => field.push_str(&suffix),
@@ -897,25 +786,6 @@ fn advances_rev(base: &str, next: &str) -> bool {
 }
 
 impl LiveBlock {
-    pub fn delta_from(&self, base: &Self) -> Option<LiveBlockDelta> {
-        if self.session_id != base.session_id
-            || self.message_id != base.message_id
-            || !advances_rev(&base.rev, &self.rev)
-        {
-            return None;
-        }
-        Some(LiveBlockDelta {
-            session_id: self.session_id.clone(),
-            message_id: self.message_id.clone(),
-            base_rev: base.rev.clone(),
-            rev: self.rev.clone(),
-            text: LiveFieldChange::between(&base.text, &self.text),
-            reasoning: LiveFieldChange::between(&base.reasoning, &self.reasoning),
-            thinking_tokens: (self.thinking_tokens != base.thinking_tokens).then(|| self.thinking_tokens.unwrap_or(0)),
-            updated_at_ms: (self.updated_at_ms != base.updated_at_ms).then(|| self.updated_at_ms.unwrap_or(0)),
-        })
-    }
-
     /// Do not guess when the baseline is missing or a delta is duplicated.
     pub fn apply_delta(&mut self, delta: LiveBlockDelta) -> bool {
         if self.session_id != delta.session_id
@@ -942,34 +812,16 @@ impl LiveBlock {
     }
 }
 
-/// 非持久瞬时通知（SPEC 1.5）/ Non-persistent ephemeral notifications (SPEC 1.5).
+/// Non-persistent ephemeral notifications (SPEC 1.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
+#[non_exhaustive]
 pub enum EphemeralNotification {
-    #[serde(rename = "stream.delta")]
-    StreamDelta {
-        session_id: SessionId,
-        run_id: RunId,
-        message_id: MessageId,
-        rev: u64,
-        channel: String,
-        delta: String,
-    },
-    #[serde(rename = "stream.snapshot")]
-    StreamSnapshot { session_id: SessionId, message_id: MessageId, rev: u64, blocks: Vec<Block> },
-    #[serde(rename = "job.progress")]
-    JobProgress { job_id: JobId, percent: Option<u8>, tail: String },
-    #[serde(rename = "subscription.snapshot")]
-    SubscriptionSnapshot { subscription_key: String, cut_gseq: String, sessions: Vec<Value> },
-    #[serde(rename = "subscription.synced")]
-    SubscriptionSynced { subscription_key: String, cut_gseq: String },
-    #[serde(rename = "subscription.watermark")]
-    SubscriptionWatermark { subscription_key: String, gseq: String },
     #[serde(rename = "server.warning")]
     ServerWarning { code: String, message: String },
 }
 
-/// 后台作业完成通知载荷（兼容缺省旧字段）/ Background job completion notification payload (tolerant of legacy missing fields).
+/// Background job completion notification payload (tolerant of legacy missing fields).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobNotificationPayload {
     #[serde(default)]

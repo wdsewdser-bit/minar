@@ -8,6 +8,7 @@ use crate::{
     hot_process::ProcessBroker,
     hot_switch::{self, Brain, DeployStatus, Health, Participants, StatusBook},
 };
+use harness_server::runtime_bridge::HotDetachError;
 use serde_json::{json, Value};
 use std::{
     io,
@@ -780,9 +781,18 @@ impl Participants for Deployment {
         // manifest is safe on timeout. The ack and actual exit share one budget.
         self.old_known_serving = false;
         let deadline = Instant::now() + self.manager.cutover_timeouts.detach;
-        timeout_at(deadline, old.request(json!({"op":"detach","deploy_id":self.id,"manifest":m})))
-            .await
-            .map_err(|_| "old detach acknowledgement deadline")??;
+        let answer = timeout_at(deadline, async {
+            old.send(json!({"op":"detach","deploy_id":self.id,"manifest":m})).await?;
+            old.read().await
+        })
+        .await
+        .map_err(|_| "old detach acknowledgement deadline")??;
+        if answer["ok"] != true && answer["unchanged"] == true {
+            // It checked its turns and gave none of them up, so it is still the serving brain.
+            self.old_known_serving = true;
+            self.manager.serving.write().unwrap().pid = old.process.id();
+        }
+        Peer::check_ack(answer)?;
         let status = timeout_at(deadline, old.process.wait())
             .await
             .map_err(|_| "old exit after detach deadline")?
@@ -1023,7 +1033,15 @@ pub(crate) async fn serve_brain(
             }
             Some("detach") => {
                 let bytes = cmd["manifest"].as_str().ok_or("missing handoff manifest")?.as_bytes();
-                runtime.hot_commit_detach(id, bytes).await?;
+                match runtime.hot_commit_detach(id, bytes).await {
+                    Ok(()) => (),
+                    // A keeper that does not know the marker restarts this release, as after any failure.
+                    Err(HotDetachError::Refused(reason)) => {
+                        frame(json!({"ok":false,"unchanged":true,"error":reason}))?;
+                        continue;
+                    }
+                    Err(HotDetachError::Failed(reason)) => return Err(reason.into()),
+                }
                 // Never run cold teardown here: the continuing SDK query belongs
                 // to the keeper. Close the writer before acknowledging, then exit
                 // (which also closes HTTP, WS and all other process-owned handles).

@@ -11,6 +11,7 @@ pub mod files;
 mod image_reads;
 pub mod output_limit;
 mod text_codec;
+pub use apply_patch::patch_paths;
 pub use background::{reap_background, BackgroundOnSessionEnd, BackgroundOwner};
 pub mod gateway;
 pub mod jobs;
@@ -49,7 +50,7 @@ pub use files::{
     EditHunk, GlobOptions, GlobResult, GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry, ReadOptions,
     ReadResult, WorkspacePath, WriteOptions,
 };
-pub use gateway::{BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway};
+pub use gateway::{BashCall, BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway};
 pub use harness_store::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
     DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES,

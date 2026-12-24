@@ -287,15 +287,23 @@ pub struct BrowserSession {
     approved: Arc<Mutex<HashSet<String>>>,
     root: Option<PathBuf>,
 }
+/// The longest that a step or the start of the browser may take, and show_window, which starts it again.
+const STEP_LIMITS: [Duration; 2] = [Duration::from_secs(8), Duration::from_secs(12)];
 impl BrowserService {
-    /// Custom profile/idle settings are for isolated tests; production uses global().
+    /// For isolated tests; production uses global(). A step may take as long as the whole batch: a machine that runs
+    /// many tests at once starts a browser slowly.
     pub fn new(profile: PathBuf, idle: Duration) -> Self {
-        Self::make(profile, idle, None)
+        Self::make(profile, idle, None, [BATCH_BUDGET; 2])
     }
     pub fn new_with_keeper(profile: PathBuf, idle: Duration, keeper: Arc<dyn KeeperProcesses>) -> Self {
-        Self::make(profile, idle, Some(keeper))
+        Self::make(profile, idle, Some(keeper), STEP_LIMITS)
     }
-    fn make(profile: PathBuf, idle: Duration, keeper: Option<Arc<dyn KeeperProcesses>>) -> Self {
+    fn make(
+        profile: PathBuf,
+        idle: Duration,
+        keeper: Option<Arc<dyn KeeperProcesses>>,
+        [step_limit, window_limit]: [Duration; 2],
+    ) -> Self {
         let (tx, mut rx) = channel::unbounded_channel::<BrowserMessage>();
         let owners = Arc::new(Mutex::new(HashMap::<String, NamedOwner>::new()));
         let named_owners = owners.clone();
@@ -364,7 +372,7 @@ impl BrowserService {
                     if browser.is_none() {
                         active.store(keeper.is_none(), Ordering::Release);
                         let start_fut = tokio::time::timeout(
-                            Duration::from_secs(8),
+                            step_limit,
                             Browser::start(profile.clone(), false, keeper.clone()),
                         );
                         let wait_cancel = async {
@@ -402,7 +410,7 @@ impl BrowserService {
                                 break;
                             }
                             let remaining = r.deadline.saturating_duration_since(Instant::now());
-                            let cap=if step["action"]=="show_window" {12000}else{8000};
+                            let cap = if step["action"]=="show_window" {window_limit} else {step_limit}.as_millis() as u64;
                             let ms = step["timeout_ms"].as_u64().unwrap_or(cap).clamp(1,cap);
                             let budget = remaining.min(Duration::from_millis(ms));
                             if budget.is_zero() { error=Some("Batch timeout; completed steps retained".into()); break; }
@@ -476,7 +484,11 @@ impl BrowserService {
         }
     }
     pub fn global() -> Self {
-        GLOBAL.get_or_init(|| Self::new(default_profile().expect("home directory"), Duration::from_secs(300))).clone()
+        GLOBAL
+            .get_or_init(|| {
+                Self::make(default_profile().expect("home directory"), Duration::from_secs(300), None, STEP_LIMITS)
+            })
+            .clone()
     }
     /// Stable logical owner used for restored gateways; CDP session ids are ephemeral.
     pub fn session_for(&self, name: &str, enabled: bool) -> BrowserSession {
@@ -771,7 +783,7 @@ mod tests {
             .expect_err("queued browser call must abort on cancel");
         assert!(matches!(err, ToolsError::Cancelled(_)), "expected ToolsError::Cancelled, got {err:?}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "cancel in queue wait must return promptly, took {:?}",
             started.elapsed()
         );

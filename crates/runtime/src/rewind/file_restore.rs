@@ -190,7 +190,6 @@ pub(super) fn prepare_file_restores(
             path_display: last.path_display.clone(),
             path_key,
             abs_path: wp.abs,
-            before_exists: first.before_exists,
             before_bytes,
             before_blake3: first.before_blake3.clone(),
             sampled_disk_blake3,
@@ -334,13 +333,10 @@ pub(super) fn apply_prepared_file_restores(
             path_display: item.path_display.clone(),
             path_key: item.path_key.clone(),
             abs_path: item.abs_path.clone(),
-            before_exists: item.before_exists,
-            before_bytes: None,
             before_blake3: item.before_blake3.clone(),
             last_after_blake3: item.sampled_disk_blake3.clone(),
             pre_revert_disk_bytes: item.sampled_disk_bytes.clone(),
             restored_disk_blake3,
-            last_change_id: item.last_change_id.clone(),
         });
     }
 

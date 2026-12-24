@@ -1,6 +1,8 @@
 //! Targeted regression tests for runtime & context audit fixes, repaired features,
 //! and performance/concurrency optimizations.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -16,7 +18,7 @@ use harness_context::{
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::behavior_gate::ActionSignature;
 use harness_runtime::cache_keepalive::{Policy, Probe, SavedKeeper, Settings};
-use harness_runtime::prefetch_locate::{locate_file, LocateTerm};
+use harness_runtime::prefetch_locate::locate_in_workspace;
 use harness_runtime::{
     ActorRevertRequest, CapabilityDowngradeStore, ContextAssemblyConfig, ContextRevertMode, DowngradeRecord,
     FakeBackend, FakeStepScript, FakeToolRunner, FileCapabilityDowngradeStore, InputDisposition, InputPolicy,
@@ -34,6 +36,8 @@ use harness_types::*;
 use serde_json::{json, Value};
 use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 
 fn init_test_store(root: &std::path::Path, ws: &std::path::Path, sid: &SessionId, wid: &WorkspaceId) -> Arc<Store> {
     let store = Arc::new(Store::open(StoreConfig::new(root.join("store"))).unwrap());
@@ -290,7 +294,7 @@ async fn handoff_retains_active_job_notification_and_closes_parallel_tool_pairs_
     tools.push_result(ToolExecResult::ok_readonly("contents of a.rs"));
     tools.push_result(ToolExecResult::ok_readonly("contents of b.rs"));
 
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId::new("sess-handoff-job"),
         HarnessFeatures::default(),
         router_config("sess-handoff-job", Tier::Med),
@@ -373,7 +377,7 @@ fn handoff_strips_orphan_tool_results_and_never_starts_with_assistant_in_delegat
 // =============================================================================
 
 #[tokio::test]
-async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_and_squash() {
+async fn epoch_prefix_invalidates_on_update_features_pin_and_layer3_rebuild() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
@@ -385,23 +389,27 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
     features.enable_inline_notes = true;
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(300)));
     backend.push_scripts([FakeStepScript::text("step 1"), FakeStepScript::text("step 2")]);
-    let cfg = SessionActorConfig::new(sid.clone(), features.clone(), router_config("sess-prefix-inv", Tier::Med))
+    let cfg = SessionActorConfig::new(sid, features.clone(), router_config("sess-prefix-inv", Tier::Med))
         .with_store(store.clone())
         .with_workspace(wid, ws)
         .with_context_config(ContextAssemblyConfig::default().with_auto_handoff_on_force(false));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
 
-    // First assembly populates epoch_prefix with [INLINE_NOTES_SPEC].
-    let a1 = actor.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert!(a1.system_layers[0].contains("[INLINE_NOTES_SPEC]"));
+    // The first request fills epoch_prefix with [INLINE_NOTES_SPEC].
+    let before = actor.submit_turn(TurnRequest::new("hello store")).await.unwrap();
+    assert!(backend.recorded_requests()[0].system_layers[0].contains("[INLINE_NOTES_SPEC]"));
 
     // (a) UpdateFeatures toggles enable_inline_notes -> epoch_prefix MUST invalidate immediately!
     let mut updated = features.clone();
     updated.enable_inline_notes = false;
     actor.update_features(updated.clone()).await.unwrap();
-    let a2 = actor.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert!(!a2.system_layers[0].contains("[INLINE_NOTES_SPEC]"), "UpdateFeatures must invalidate cached epoch_prefix");
-    assert_ne!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
+    let after = actor.submit_turn(TurnRequest::new("hello again")).await.unwrap();
+    assert!(
+        !backend.recorded_requests()[1].system_layers[0].contains("[INLINE_NOTES_SPEC]"),
+        "UpdateFeatures must invalidate cached epoch_prefix"
+    );
+    assert!(before.prefix_blake3.is_some());
+    assert_ne!(before.prefix_blake3, after.prefix_blake3);
 
     // (b) toggle_pin when Layer 3 was not yet sealed (even if epoch_prefix was already cached)
     //     invalidates epoch_prefix and surfaces the newly pinned FileSlice in Layer 3!
@@ -409,11 +417,11 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
     let caps = RequestCapabilities::native_api(300);
     let mut no_handoff = features.clone();
     no_handoff.enable_skeletal_handoff = false;
-    let p1 = pin_engine.assemble_request(&no_handoff, &caps, &[], &[], &[], true);
+    let p1 = pin_engine.assemble_request(&no_handoff, &caps, &[], &[], true);
     assert_eq!(p1.system_layers.len(), 2);
     let mut dummy_msgs = Vec::new();
     assert!(pin_engine.toggle_pin(&features, &mut dummy_msgs, PinTargetKind::FileSlice, "src/lib.rs", true));
-    let p2 = pin_engine.assemble_request(&features, &caps, &[], &[], &[], false);
+    let p2 = pin_engine.assemble_request(&features, &caps, &[], &[], false);
     assert!(
         p2.system_layers.len() >= 3 && p2.system_layers[2].contains("src/lib.rs"),
         "toggle_pin must invalidate cached epoch_prefix when Layer 3 is built: {:?}",
@@ -430,7 +438,7 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
     // (c) Direct TowerEngine::rebuild_sealed_layer3 invalidates epoch_prefix.
     let mut direct = TowerEngine::new(ContextAssemblyConfig::default());
     let caps = RequestCapabilities::native_api(300);
-    let d1 = direct.assemble_request(&features, &caps, &[], &[], &[], true);
+    let d1 = direct.assemble_request(&features, &caps, &[], &[], true);
     direct.upsert_note(LedgerNoteEntry {
         id: "n-1".into(),
         kind: "decision".into(),
@@ -441,19 +449,12 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
         is_pinned: true,
     });
     direct.rebuild_sealed_layer3(&features, &[]);
-    let d2 = direct.assemble_request(&features, &caps, &[], &[], &[], false);
+    let d2 = direct.assemble_request(&features, &caps, &[], &[], false);
     assert!(
         d2.system_layers.get(2).is_some_and(|l3| l3.contains("DIRECT_REBUILD_MARKER")),
         "rebuild_sealed_layer3 must invalidate cached epoch_prefix"
     );
     assert_ne!(d1.prefix_blob.blake3, d2.prefix_blob.blake3);
-
-    // (d) RestoreFromStoreEvents clears stale in-memory epoch_prefix.
-    actor.submit_turn(TurnRequest::new("hello store")).await.unwrap();
-    let snap = actor.restore_from_store_events().await.unwrap();
-    assert_eq!(snap.epoch_no, 1);
-    let a4 = actor.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert!(!a4.system_layers[0].contains("[INLINE_NOTES_SPEC]"));
 
     actor.shutdown().await.unwrap();
 }
@@ -532,7 +533,7 @@ async fn idle_cache_deadline_does_not_spin_after_terminal_reasons() {
         let backend = Arc::new(KeepaliveMock::new(max_idle, enabled, min_prefix));
         backend.fake.push_scripts([FakeStepScript::text_with_cache_read("ok", cache_read)]);
         let actor = SessionActorHandle::spawn(
-            SessionActorConfig::new(
+            stored_config(
                 SessionId::new(format!("spin-{label}")),
                 HarnessFeatures::ultra_saver(),
                 router_config(&format!("spin-{label}"), Tier::Low),
@@ -575,7 +576,7 @@ async fn failed_provider_step_preserves_existing_live_cache_baseline() {
         })]),
     ]);
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(
+        stored_config(
             SessionId::new("preserve-429"),
             HarnessFeatures::ultra_saver(),
             router_config("preserve-429", Tier::Low),
@@ -658,7 +659,7 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
             FakeStepScript::text("second run handled queued input"),
         ]);
         let tools = Arc::new(SeqBarrierTools { started: started.clone(), release: release.clone() });
-        let cfg = SessionActorConfig::new(
+        let cfg = stored_config(
             SessionId::new(format!("join-{case_name}")),
             HarnessFeatures::default(),
             router_config(&format!("join-{case_name}"), Tier::Low),
@@ -905,7 +906,7 @@ async fn parallel_readonly_tool_batch_runs_concurrently_preserves_order_and_resp
         write_finished: Arc::new(AtomicBool::new(false)),
         post_write_saw_write_done: Arc::new(AtomicBool::new(false)),
     });
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId::new("parallel-ro"),
         HarnessFeatures::default(),
         router_config("parallel-ro", Tier::Low),
@@ -1115,11 +1116,7 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
         fail.slump_signal = Some(SlumpSignal::BashNonZeroExit { exit_code: 1 });
         tools.push_result(fail);
     }
-    let cfg = SessionActorConfig::new(
-        SessionId::new("slump-subagent"),
-        sub_features,
-        router_config("slump-subagent", Tier::Low),
-    );
+    let cfg = stored_config(SessionId::new("slump-subagent"), sub_features, router_config("slump-subagent", Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
     let outcome = actor.submit_turn(TurnRequest::new("run tests")).await.unwrap();
     assert_eq!(outcome.slump_escalations.len(), 1);
@@ -1153,12 +1150,8 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
         fail.slump_signal = Some(SlumpSignal::BashNonZeroExit { exit_code: 1 });
         tools2.push_result(fail);
     }
-    let cfg2 = SessionActorConfig::new(
-        SessionId::new("slump-shadow"),
-        borrow_features,
-        router_config("slump-shadow", Tier::Low),
-    )
-    .with_estimated_window_tokens(50_000);
+    let cfg2 = stored_config(SessionId::new("slump-shadow"), borrow_features, router_config("slump-shadow", Tier::Low))
+        .with_estimated_window_tokens(50_000);
     let actor2 = SessionActorHandle::spawn(cfg2, backend2.clone(), tools2).unwrap();
     actor2.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
     let t2 = actor2.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
@@ -1175,17 +1168,18 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
 }
 
 #[test]
-fn prefetch_locate_matches_utf8_lines_case_insensitively_and_behavior_gate_checks_separators() {
-    // Chinese/UTF-8 line with mixed-case ASCII symbol must match case-insensitively!
+fn prefetch_locate_matches_lines_with_non_ascii_text_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
     let content = "// 中文注释: 初始化 SessionActor 配置\nfn init_sessionactor() {}\n";
-    let terms = vec![LocateTerm { text: "sessionactor".into(), anchor: false }];
-    let slices = locate_file("src/cn.rs", content, &terms);
-    assert!(
-        !slices.is_empty() && slices[0].start_line == 1 && slices[0].reason.contains("sessionactor"),
-        "UTF-8 line containing SessionActor must match 'sessionactor' case-insensitively: {slices:?}"
-    );
+    std::fs::write(dir.path().join("cn.rs"), content).unwrap();
+    let (slices, _) = locate_in_workspace(dir.path(), &["cn.rs".to_owned()], "sessionactor", "");
+    assert_eq!(slices.len(), 1, "{slices:?}");
+    assert_eq!(slices[0].start_line, 1);
+    assert_eq!(slices[0].reason, "local match: sessionactor");
+}
 
-    // BehaviorGate ActionSignature separator boundary checks.
+#[test]
+fn behavior_gate_matches_an_action_key_only_at_a_separator() {
     assert!(
         ActionSignature::new("bash_exec", "cargo test").matches(&ActionSignature::new("bash_exec", "cargo test --lib"))
     );
@@ -1364,14 +1358,14 @@ async fn revert_emits_file_change_restored_for_every_change_id() {
 }
 
 #[tokio::test]
-async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
+async fn a_context_revert_stops_the_cache_keeper_and_shows_it_at_once() {
     let clock = Arc::new(ManualClock::new(100_000));
     let backend = Arc::new(KeepaliveMock::new(3, true, 1000));
     backend.fake.push_scripts([
         FakeStepScript::text_with_cache_read("r1", 8000),
         FakeStepScript::text_with_cache_read("r2", 8000),
     ]);
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId::new("mem-revert-cache"),
         HarnessFeatures::ultra_saver(),
         router_config("mem-revert-cache", Tier::Low),
@@ -1384,10 +1378,10 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
     actor.submit_turn(TurnRequest::new("second")).await.unwrap();
     assert!(backend.persisted.lock().unwrap().is_some());
 
-    // In-memory revert must invalidate cache_keeper and persisted cache!
+    let after_first_turn = actor.context_snapshot().await.unwrap().checkpoints[0].checkpoint_id.clone();
     actor
         .revert(ActorRevertRequest {
-            target: RevertTarget::Turn(1),
+            target: RevertTarget::Checkpoint(after_first_turn),
             mode: RevertMode::ContextOnly,
             context_revert_mode: ContextRevertMode::Truncate,
             expected_seq: None,
@@ -1395,11 +1389,11 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
         })
         .await
         .unwrap();
-    assert!(backend.persisted.lock().unwrap().is_none(), "in-memory revert must invalidate persisted cache");
+    assert!(backend.persisted.lock().unwrap().is_none(), "a revert must drop the stored cache baseline");
     assert_eq!(
         backend.status.lock().unwrap()["reason"],
         "context_changed",
-        "in-memory revert must pause cache_keeper with context_changed"
+        "the published status must change with the revert, not with the next turn"
     );
     actor.shutdown().await.unwrap();
 }
@@ -1412,6 +1406,10 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
 struct ImageProducingTools {
     tool_entered: Arc<Notify>,
     tool_release: Arc<Notify>,
+}
+
+fn touched(path: &str, rev: &str) -> HotFileEntry {
+    HotFileEntry { path_display: path.into(), rev_short: rev.into(), last_touched_seq: 0, is_pinned: false }
 }
 
 impl ToolRunner for ImageProducingTools {
@@ -1427,11 +1425,13 @@ impl ToolRunner for ImageProducingTools {
                     width: 1024,
                     height: 768,
                 }];
-                return res;
+                return res.with_hot_files(vec![touched("src/app.rs", "r1")]);
             }
             if name == "slow_check" {
                 entered.notify_one();
                 release.notified().await;
+                return ToolExecResult::ok_readonly("ok:slow_check")
+                    .with_hot_files(vec![touched("src/cache.rs", "r2")]);
             }
             ToolExecResult::ok_readonly(format!("ok:{name}"))
         })
@@ -1457,18 +1457,15 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
         FakeStepScript::text("turn 3 done after midrun input"),
         // Turn 4: pushes user_turns well past image_ttl_turns = 2
         FakeStepScript::text("turn 4 done"),
+        FakeStepScript::text("first turn of the next window"),
     ]);
 
     let mut features = HarnessFeatures::ultra_saver();
     features.image_ttl_turns = 2;
     let mut ctx_cfg = ContextAssemblyConfig::default().with_auto_handoff_on_force(false);
     ctx_cfg.image_ttl_turns = 2;
-    let cfg = SessionActorConfig::new(
-        SessionId::new("kv-prefix-immut"),
-        features,
-        router_config("kv-prefix-immut", Tier::Med),
-    )
-    .with_context_config(ctx_cfg);
+    let cfg = stored_config(SessionId::new("kv-prefix-immut"), features, router_config("kv-prefix-immut", Tier::Med))
+        .with_context_config(ctx_cfg);
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
 
     // Turn 1 includes a historical user image attachment.
@@ -1482,20 +1479,12 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     ];
     actor.submit_turn(turn1).await.unwrap();
 
-    // Record hot file and ledger note mid-epoch — MUST NOT mutate frozen Layer 1-3 prefix!
-    actor
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/app.rs".into(),
-            rev_short: "r1".into(),
-            last_touched_seq: 1,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
+    // The tool of turn 1 touched a hot file. That and a ledger note mid-epoch MUST NOT mutate the
+    // frozen Layer 1-3 prefix!
     actor
         .record_note(LedgerNoteEntry {
             id: "note-1".into(),
-            kind: "fact".into(),
+            kind: "decision".into(),
             task_key: None,
             status: None,
             content: "mid-epoch ledger note".into(),
@@ -1508,8 +1497,8 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     // Turn 2
     actor.submit_turn(TurnRequest::new("second turn")).await.unwrap();
 
-    // Turn 3 starts slow_check; while running, inject a mid-run user message with StepDispatch
-    // AND upsert another hot file.
+    // Turn 3 starts slow_check, which touches another hot file; while it runs, inject a mid-run user
+    // message with StepDispatch.
     let run3 = actor.submit_turn_channel(TurnRequest::new("third turn starts tool")).await.unwrap();
     tool_entered.notified().await;
 
@@ -1518,16 +1507,6 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
             TurnRequest::new("mid-run queued user message that bumps user_turns").with_input_id("midrun-q1"),
             InputPolicy::Queue,
         )
-        .await
-        .unwrap();
-
-    actor
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/cache.rs".into(),
-            rev_short: "r2".into(),
-            last_touched_seq: 3,
-            is_pinned: false,
-        })
         .await
         .unwrap();
     tool_release.notify_one();
@@ -1540,6 +1519,7 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
 
     // Turn 4 pushes turn age well beyond image_ttl_turns = 2.
     actor.submit_turn(TurnRequest::new("fourth turn")).await.unwrap();
+    assert_eq!(actor.context_snapshot().await.unwrap().tower_state.hot_files.len(), 2);
 
     let reqs = backend.recorded_requests();
     assert_eq!(reqs.len(), 6, "expected 6 model steps across 4 turns");
@@ -1570,9 +1550,11 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
             prev.len()
         );
         for idx in 0..prev.len() {
+            // The store numbers a message when its turn is committed; no adapter sends that number.
+            let sent = |message: &Message| serde_json::to_vec(&Message { seq: 0, ..message.clone() }).unwrap();
             assert_eq!(
-                serde_json::to_vec(&curr[idx]).unwrap(),
-                serde_json::to_vec(&prev[idx]).unwrap(),
+                sent(&curr[idx]),
+                sent(&prev[idx]),
                 "step {step} mutated earlier active-window message[{idx}] (KV-cache prefix bust!)"
             );
         }
@@ -1601,7 +1583,8 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
         .await
         .unwrap();
     assert_eq!(compact.epoch_no, 2);
-    let after_handoff = actor.assemble_current_context(vec![], vec![]).await.unwrap();
+    actor.submit_turn(TurnRequest::new("fifth turn")).await.unwrap();
+    let after_handoff = backend.recorded_requests().pop().unwrap();
     assert!(
         !after_handoff.messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
         "expired unpinned user image must fold at SkeletalHandoff window transition"
@@ -1668,7 +1651,7 @@ async fn configurable_handoff_thresholds_override_model_context_and_reset_withou
     let backend = Arc::new(FakeBackend::default());
     backend.push_scripts([FakeStepScript::text("t1"), FakeStepScript::text("t2")]);
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(
+        stored_config(
             SessionId::new("cfg-thresholds-prefix"),
             HarnessFeatures::ultra_saver(),
             router_config("cfg-thresholds-prefix", Tier::Med),
@@ -1679,21 +1662,20 @@ async fn configurable_handoff_thresholds_override_model_context_and_reset_withou
     )
     .unwrap();
 
-    actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
-    let prefix_before = actor.assemble_current_context(vec![], vec![]).await.unwrap().prefix_blob;
+    let before = actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
     let mut updated = HarnessFeatures::ultra_saver();
     updated.handoff_soft_remind_percent = Some(70);
     updated.handoff_force_percent = Some(85);
     updated.image_ttl_turns = 5;
     updated.enable_tier2_preflight = true;
     actor.update_features(updated).await.unwrap();
-    let prefix_after = actor.assemble_current_context(vec![], vec![]).await.unwrap().prefix_blob;
-    actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
+    let after = actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
 
     let reqs = backend.recorded_requests();
     assert_eq!(reqs.len(), 2);
+    assert!(before.prefix_blake3.is_some());
     assert_eq!(
-        prefix_before, prefix_after,
+        before.prefix_blake3, after.prefix_blake3,
         "tuning handoff thresholds, image_ttl_turns, or enable_tier2_preflight must not bust prefix_blake3"
     );
     assert_eq!(

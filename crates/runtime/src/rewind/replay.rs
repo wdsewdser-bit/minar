@@ -95,8 +95,8 @@ pub(super) fn apply_spec_into_tower_state(
     spec.active_messages
 }
 
-/// 纯粹从 Store 的事件流与内容寻址 Blob 重建完整会话上下文状态（窗口消息、抽骨塔、Pin、章节卡、检查点与文件变更）。
-/// Reconstruct complete session context state purely by replaying Store events & content-addressed blobs.
+/// Rebuilds the context of a session (window messages, tower, pins, chapter cards and checkpoints) from its
+/// events and content-addressed blobs alone.
 pub fn reconstruct_session_context_from_events(
     store: &Store,
     session_id: &SessionId,
@@ -137,33 +137,25 @@ pub fn reconstruct_session_context_up_to(
     for (idx, rec) in events.iter().enumerate().rev() {
         if rec.event_type == "checkpoint.sealed" {
             if let Ok(PersistentEvent::CheckpointSealed { context_hash, .. }) =
-                serde_json::from_value::<PersistentEvent>(json!({
-                    "type": rec.event_type,
-                    "data": rec.payload_json,
-                }))
+                PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
             {
-                if let Some(bytes) = store.get_blob(&context_hash)? {
-                    if let Ok(spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                        if !spec.active_messages.is_empty()
-                            || !events[..idx].iter().any(|e| {
-                                matches!(
-                                    e.event_type.as_str(),
-                                    "message.finalized" | "checkpoint.sealed" | "context.activated"
-                                )
-                            })
-                        {
-                            baseline = Some((idx, spec, false));
-                            break;
-                        }
+                if let Some(spec) = load_spec(store, &context_hash)? {
+                    if !spec.active_messages.is_empty()
+                        || !events[..idx].iter().any(|e| {
+                            matches!(
+                                e.event_type.as_str(),
+                                "message.finalized" | "checkpoint.sealed" | "context.activated"
+                            )
+                        })
+                    {
+                        baseline = Some((idx, spec, false));
+                        break;
                     }
                 }
             }
         } else if rec.event_type == "context.activated" {
             if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
-                serde_json::from_value::<PersistentEvent>(json!({
-                    "type": rec.event_type,
-                    "data": rec.payload_json,
-                }))
+                PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
             {
                 if matches!(
                     reason,
@@ -171,11 +163,9 @@ pub fn reconstruct_session_context_up_to(
                         | ContextActivationReason::Revert
                         | ContextActivationReason::RewindSquash
                 ) {
-                    if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
-                        if let Ok(spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                            baseline = Some((idx, spec, true));
-                            break;
-                        }
+                    if let Some(spec) = load_spec(store, &context_spec_ref.blake3)? {
+                        baseline = Some((idx, spec, true));
+                        break;
                     }
                 }
             }
@@ -194,7 +184,6 @@ pub fn reconstruct_session_context_up_to(
     let mut last_cache_activity_ms: Option<i64> = None;
     let mut last_canonical_input_usage: Option<HandoffInputUsage> = None;
     let mut pending_preflight_status: Option<PreflightCompileStatus> = None;
-    let mut file_changes_map: BTreeMap<String, FileChangeReplayState> = BTreeMap::new();
     let mut current_features = HarnessFeatures::default();
 
     // If the baseline CheckpointSealed omitted optional carry-over fields (last_cache_activity_ms,
@@ -211,10 +200,7 @@ pub fn reconstruct_session_context_up_to(
                 }
                 if rec.event_type == "checkpoint.sealed" {
                     if let Ok(PersistentEvent::CheckpointSealed { context_hash, .. }) =
-                        serde_json::from_value::<PersistentEvent>(json!({
-                            "type": rec.event_type,
-                            "data": rec.payload_json,
-                        }))
+                        PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
                     {
                         if let Some(bytes) = store.get_blob(&context_hash)? {
                             if let Ok(prev_spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
@@ -235,10 +221,7 @@ pub fn reconstruct_session_context_up_to(
                     }
                 } else if rec.event_type == "context.activated" {
                     if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
-                        serde_json::from_value::<PersistentEvent>(json!({
-                            "type": rec.event_type,
-                            "data": rec.payload_json,
-                        }))
+                        PersistentEvent::decode(&rec.event_type, rec.payload_json.clone())
                     {
                         if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
                             if let Ok(prev_spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
@@ -286,10 +269,7 @@ pub fn reconstruct_session_context_up_to(
         {
             continue;
         }
-        let Ok(ev) = serde_json::from_value::<PersistentEvent>(json!({
-            "type": rec.event_type,
-            "data": rec.payload_json,
-        })) else {
+        let Ok(ev) = PersistentEvent::decode(&rec.event_type, rec.payload_json) else {
             continue;
         };
 
@@ -326,15 +306,8 @@ pub fn reconstruct_session_context_up_to(
                 tier2_compile_status,
                 ..
             } => {
-                pending_preflight_status = Some(
-                    if tier1_syntax_failed
-                        || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
-                    {
-                        PreflightCompileStatus::Failed
-                    } else {
-                        tier2_compile_status
-                    },
-                );
+                pending_preflight_status =
+                    Some(checked_preflight_status(tier1_syntax_passed, tier1_syntax_failed, tier2_compile_status));
             }
             PersistentEvent::MessageFinalized { message_id, role, content_ref, complete, .. } => {
                 let msg = decode_message_from_blob(store, &message_id, role, rec.seq, &content_ref, complete)?;
@@ -393,10 +366,8 @@ pub fn reconstruct_session_context_up_to(
                 } else {
                     let spec_opt = if at_baseline {
                         baseline_spec.take().map(|(s, _)| s)
-                    } else if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
-                        serde_json::from_slice::<ContextSpecPayload>(&bytes).ok()
                     } else {
-                        None
+                        load_spec(store, &context_spec_ref.blake3)?
                     };
                     if let Some(spec) = spec_opt {
                         if matches!(
@@ -443,10 +414,8 @@ pub fn reconstruct_session_context_up_to(
                 if !before_baseline {
                     let spec_opt = if at_baseline {
                         baseline_spec.take().map(|(s, _)| s)
-                    } else if let Some(bytes) = store.get_blob(&context_hash)? {
-                        serde_json::from_slice::<ContextSpecPayload>(&bytes).ok()
                     } else {
-                        None
+                        load_spec(store, &context_hash)?
                     };
                     if let Some(spec) = spec_opt {
                         if let Some(ts) = spec.last_cache_activity_ms {
@@ -484,28 +453,6 @@ pub fn reconstruct_session_context_up_to(
                 };
                 apply_checkpoint_sealed(&mut checkpoints, &mut active_checkpoint, &mut tx_start_checkpoint, entry);
             }
-            PersistentEvent::FileChange {
-                change_id,
-                workspace_id,
-                path_key,
-                phase,
-                before_blake3,
-                after_blake3,
-                ..
-            } => {
-                file_changes_map.insert(
-                    change_id.0.clone(),
-                    FileChangeReplayState {
-                        change_id,
-                        workspace_id,
-                        path_key,
-                        phase,
-                        before_blake3,
-                        after_blake3,
-                        last_seq: rec.seq,
-                    },
-                );
-            }
             _ => {}
         }
     }
@@ -536,6 +483,5 @@ pub fn reconstruct_session_context_up_to(
         tx_start_checkpoint_id: tx_start_checkpoint.map(|c| c.checkpoint_id),
         last_cache_activity_ms,
         last_canonical_input_usage,
-        file_changes: file_changes_map.into_values().collect(),
     })
 }

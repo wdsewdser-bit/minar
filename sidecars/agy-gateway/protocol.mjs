@@ -10,6 +10,22 @@ export class GatewayError extends Error {
     Object.assign(this, { code, status });
   }
 }
+/**
+ * Refuses requests made by web pages. Any page can send requests to a loopback port: a browser then names the
+ * page in Origin, and a page that lets its own domain resolve to 127.0.0.1 still sends that domain as Host.
+ * The port in Host is not compared, a port forward may change it.
+ */
+export function requireLocalProgram(headers) {
+  const host = (headers.host ?? "").replace(/:\d*$/, "").toLowerCase();
+  if (headers.origin !== undefined || (host !== "127.0.0.1" && host !== "localhost"))
+    throw new GatewayError("FORBIDDEN_CLIENT", 403, "Only programs on this computer can use the gateway");
+}
+/** The path of a request target; the target may also be an absolute URL (sent through a proxy). */
+export function requestPath(target) {
+  const url = URL.parse(target, "http://gateway.local");
+  if (!url) throw new GatewayError("INVALID_REQUEST", 400, "Malformed request URL");
+  return url.pathname;
+}
 export const clean = (x) =>
   Array.isArray(x)
     ? x.map(clean)

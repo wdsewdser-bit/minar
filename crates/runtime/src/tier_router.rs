@@ -11,9 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
-use std::sync::Arc;
-
-use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, PersistDowngradeTask};
+use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, PersistDowngradeTask};
 
 /// 大上下文窗口下触发「影子会诊注入」的 Token 阈值（SPEC 0.6）。
 /// Context window token threshold above which cross-model or non-lossless turn overrides
@@ -237,36 +235,6 @@ impl TierRouter {
         self.cache_guard.observe_usage(provider_id, model_id, cache_read_tokens)
     }
 
-    /// 仅在内存清除指定「模型 + 通道」降级状态并返回持久化清理凭据。
-    pub fn clear_capability_downgrade_in_memory(
-        &mut self,
-        provider_id: &ProviderId,
-        model_id: &str,
-    ) -> Option<(Arc<dyn CapabilityDowngradeStore>, String, i64)> {
-        self.cache_guard.clear_channel_in_memory(provider_id, model_id)
-    }
-
-    /// 仅在内存清空全部降级状态并返回持久化存储句柄。
-    pub fn clear_all_capability_downgrades_in_memory(&mut self) -> Option<Arc<dyn CapabilityDowngradeStore>> {
-        self.cache_guard.clear_all_in_memory()
-    }
-
-    /// 手动清除指定「模型 + 通道」的能力降级记录 / Manually clear downgrade for a model+channel.
-    pub fn clear_capability_downgrade(&mut self, provider_id: &ProviderId, model_id: &str) -> std::io::Result<()> {
-        self.cache_guard.clear_channel(provider_id, model_id)
-    }
-
-    /// 手动清除全部能力降级记录 / Manually clear all persisted capability downgrades.
-    pub fn clear_all_capability_downgrades(&mut self) -> std::io::Result<()> {
-        self.cache_guard.clear_all()
-    }
-
-    /// 通知缓存守卫发生上下文压缩（`Rewind-Squash` / `Skeletal Handoff`），重置基线以防误判。
-    /// Notify cache guard that context compaction occurred so smaller prefix is not misclassified.
-    pub fn notify_context_compacted(&mut self, provider_id: &ProviderId, model_id: &str) {
-        self.cache_guard.on_context_compacted(provider_id, model_id);
-    }
-
     /// 通知缓存守卫整个会话发生上下文压缩 / Reset all model cache baselines after session compaction.
     pub fn notify_all_context_compacted(&mut self) {
         self.cache_guard.on_all_context_compacted();
@@ -481,7 +449,7 @@ impl TierRouter {
             && effective_lossless;
         if armed_lossless_in_place {
             let is_temporary = selector.duration != OverrideDuration::Pinned;
-            self.cache_guard.arm_in_place_thinking_switch_with_kind(
+            self.cache_guard.arm_in_place_thinking_switch(
                 &target.provider_id,
                 &target.model_id,
                 effective_lossless,
@@ -654,7 +622,7 @@ impl TierRouter {
             && from.thinking != to.thinking
             && self.cache_guard.effective_lossless_thinking_switch(&to.provider_id, &to.model_id, true)
         {
-            self.cache_guard.arm_in_place_thinking_switch_with_kind(&to.provider_id, &to.model_id, true, false);
+            self.cache_guard.arm_in_place_thinking_switch(&to.provider_id, &to.model_id, true, false);
         }
 
         let event = PersistentEvent::EffortChanged {

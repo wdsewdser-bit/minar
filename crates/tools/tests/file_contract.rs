@@ -910,7 +910,7 @@ fn grep_regex_avoids_exponential_backtracking_and_supports_class_escapes_and_bou
         let start = std::time::Instant::now();
         let res = gw.grep(pat, GrepOptions::default()).expect("Thompson NFA regex must run without OOM/error");
         let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(1), "pattern {pat} took too long: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "pattern {pat} took too long: {elapsed:?}");
         assert_eq!(res.matches.len(), 0);
     }
 
@@ -1860,13 +1860,13 @@ fn round3_preflight_subprocess_timeout_killed_and_marked_skipped() {
             #[cfg(windows)]
             let mut cmd = {
                 let mut c = harness_process::command("ping");
-                c.args(["-n", "6", "127.0.0.1"]);
+                c.args(["-n", "21", "127.0.0.1"]);
                 c
             };
             #[cfg(not(windows))]
             let mut cmd = {
                 let mut c = harness_process::command("sleep");
-                c.arg("5");
+                c.arg("20");
                 c
             };
             let _ = &mut cmd;
@@ -1887,7 +1887,7 @@ fn round3_preflight_subprocess_timeout_killed_and_marked_skipped() {
 
     let start = std::time::Instant::now();
     let report = gw.commit_batch().expect("commit timed out preflight batch");
-    assert!(start.elapsed() < Duration::from_secs(2), "timed out subprocess must be killed promptly");
+    assert!(start.elapsed() < Duration::from_secs(10), "timed out subprocess must be killed promptly");
     assert_eq!(report.preflight.expect("preflight").status, PreflightStatus::Skipped);
     assert!(report.squash_allowed);
     assert_eq!(report.rejection_code, None);

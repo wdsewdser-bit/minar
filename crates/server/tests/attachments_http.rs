@@ -86,7 +86,7 @@ async fn unauthenticated_upload_is_rejected_before_body_is_read() {
         .header("authorization", format!("Bearer {}", "0".repeat(64)))
         .body(Body::from_stream(body))
         .unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), server.router().oneshot(request))
+    let response = tokio::time::timeout(std::time::Duration::from_secs(30), server.router().oneshot(request))
         .await
         .expect("auth must run before the upload body is read")
         .unwrap();

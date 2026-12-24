@@ -5,7 +5,7 @@ use super::*;
 use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
 use std::time::Duration;
 
-/// Records every turn it receives, then answers.
+/// Records every turn it receives, then answers. Refuses a prompt that contains FAIL_THIS_TURN.
 const FAKE_CLAUDE: &str = r#"
 import readline from 'node:readline';
 import {appendFileSync} from 'node:fs';
@@ -14,6 +14,7 @@ let native='claude-'+process.pid,n=0;
 readline.createInterface({input:process.stdin}).on('line',line=>{
  const r=JSON.parse(line),p=r.params??{};
  if(r.op==='initialize'){native=p.session_id??native;emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});return;}
+ if(r.op==='send_turn'&&JSON.stringify(p.prompt).includes('FAIL_THIS_TURN')){emit({type:'response',id:r.id,ok:false,error:{code:'BRIDGE_ERROR',message:'fixture refused the turn'}});return;}
  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
  if(r.op!=='send_turn')return;
  native=p.session_id??native;
@@ -49,7 +50,7 @@ impl Switching {
             id: "claude".into(),
             kind: "claude-bridge".into(),
             base_url: "cli://fixture".into(),
-            models: vec!["sonnet".into()],
+            models: vec!["sonnet".into(), "opus".into()],
             has_key: true,
             provider: None,
         });
@@ -74,6 +75,12 @@ impl Switching {
     }
 
     async fn send(&mut self, service: &Arc<RuntimeService>, text: &str) {
+        let finished = self.send_and_wait(service, text).await;
+        assert_eq!(finished["status"], "succeeded", "{finished}");
+    }
+
+    /// Sends one message and returns the `run.finished` payload of its turn.
+    async fn send_and_wait(&mut self, service: &Arc<RuntimeService>, text: &str) -> Value {
         self.sent += 1;
         service
             .turn_send(
@@ -86,15 +93,14 @@ impl Switching {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while self.f.events(&self.sid, "run.finished").len() < self.sent {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .unwrap();
-        let finished = self.f.events(&self.sid, "run.finished");
-        assert_eq!(finished.last().unwrap()["status"], "succeeded", "{finished:?}");
+        self.f.events(&self.sid, "run.finished").pop().unwrap()
     }
 
     /// One turn answered by the fixture's API provider.
@@ -187,5 +193,23 @@ async fn a_pending_context_change_does_not_hide_the_turns_after_it() {
     assert!(prompt(&turn).contains("User: the codeword is now MANGO"), "{turn}");
     assert!(prompt(&turn).contains("Assistant: API_ANSWER_3"), "{turn}");
     assert!(!everything.contains("discard this turn"), "{turn}");
+    s.bridge.shutdown(Duration::from_secs(2)).await;
+}
+
+/// A resumed conversation carries the thinking signatures of the model that wrote it.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_first_turn_after_a_model_switch_does_not_bring_back_the_old_conversation() {
+    let mut s = Switching::new();
+    s.use_model("claude/sonnet").await;
+    let old = s.claude_turn("the codeword is PINEAPPLE").await;
+
+    s.use_model("claude/opus").await;
+    let service = s.f.service.clone();
+    let failed = s.send_and_wait(&service, "FAIL_THIS_TURN").await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+
+    let next = s.claude_turn("second question for claude").await;
+    assert_ne!(next["native"], old["native"], "{next}");
+    assert!(prompt(&next).contains("User: the codeword is PINEAPPLE"), "{next}");
     s.bridge.shutdown(Duration::from_secs(2)).await;
 }

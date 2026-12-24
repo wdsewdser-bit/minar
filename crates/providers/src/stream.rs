@@ -343,34 +343,8 @@ impl HttpRequestSpec {
             .filter(|value| !value.is_empty())
     }
 
-    pub(crate) fn protected<D>(&self, inner: D) -> ProtectedDecoder<D> {
-        ProtectedDecoder { inner, secrets: self.credentials().map(str::to_owned).collect() }
-    }
-}
-
-// Inspect complete frames, not network chunks: an echoed key can straddle reads.
-// Never let credential-bearing data become a model event, diagnostic or tool call.
-pub(crate) struct ProtectedDecoder<D> {
-    inner: D,
-    secrets: Vec<String>,
-}
-
-impl<D: SseEventDecoder> SseEventDecoder for ProtectedDecoder<D> {
-    fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
-        if self.secrets.iter().any(|key| {
-            event.data.contains(key)
-                || event.event.as_ref().is_some_and(|s| s.contains(key))
-                || event.id.as_ref().is_some_and(|s| s.contains(key))
-        }) {
-            return Err(ProviderError::Protocol {
-                message: "Upstream echoed a credential; response suppressed".into(),
-            });
-        }
-        self.inner.on_sse_event(event)
-    }
-
-    fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        self.inner.on_eof()
+    pub(crate) fn secrets(&self) -> Vec<String> {
+        self.credentials().map(str::to_owned).collect()
     }
 }
 
@@ -590,6 +564,66 @@ fn native_overload_and_billing_errors_are_not_generic_429s() {
     assert!(
         matches!(error, ProviderError::RateLimited { message, retry_after_ms: None } if message.contains("insufficient_quota"))
     );
+}
+
+/// Names for an account that has nothing left. They count as rate limits, but no backoff outlasts them.
+const EXHAUSTED_QUOTA: [&str; 3] = ["insufficient_quota", "insufficient_user_quota", "usage_limit_reached"];
+
+/// Classify an error event inside a 200 stream the way `classify_http_failure` classifies a status code.
+/// `error` is the object with the upstream's `type` and `code`; either may be missing, and some gateways send a
+/// status code as a number.
+pub(crate) fn classify_inband_error(error: &Value, message: String) -> ProviderError {
+    let labels: Vec<String> = ["type", "code"]
+        .iter()
+        .filter_map(|field| match &error[*field] {
+            Value::String(text) => Some(text.to_ascii_lowercase()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+        .collect();
+    let named = |names: &[&str]| labels.iter().any(|label| names.contains(&label.as_str()));
+    if named(&["authentication_error", "permission_error", "invalid_api_key", "401", "403"]) {
+        ProviderError::AuthRequired { message }
+    } else if named(&EXHAUSTED_QUOTA) || named(&["rate_limit_error", "rate_limit_exceeded", "429"]) {
+        ProviderError::RateLimited { message, retry_after_ms: None }
+    } else if named(&[
+        "overloaded_error",
+        "overloaded",
+        "server_is_overloaded",
+        "slow_down",
+        "api_error",
+        "server_error",
+        "internal_server_error",
+        "service_unavailable",
+        "timeout",
+        "timeout_error",
+        "500",
+        "502",
+        "503",
+        "504",
+        "529",
+    ]) {
+        ProviderError::Transport { message, retryable: true }
+    } else {
+        ProviderError::Protocol { message }
+    }
+}
+
+/// Upstream text plus the machine-readable name of the error, unless the text already has it.
+pub(crate) fn labelled_error_message(message: &str, label: Option<&str>) -> String {
+    match label.filter(|label| !label.is_empty() && !message.contains(label)) {
+        Some(label) => format!("{message} ({label})"),
+        None => message.to_owned(),
+    }
+}
+
+/// Whether sending the same request again can help. Only ask while nothing of the answer was used.
+pub(crate) fn is_retryable(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Transport { retryable, .. } => *retryable,
+        ProviderError::RateLimited { message, .. } => !EXHAUSTED_QUOTA.iter().any(|name| message.contains(name)),
+        _ => false,
+    }
 }
 
 fn is_structured_overloaded_error(body: &str) -> bool {
@@ -946,18 +980,6 @@ pub async fn post_sse_with_retry(
     }
 }
 
-/// Only a structured in-band rejection can authorize replay, never a lost connection.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RetrySignal(Arc<std::sync::atomic::AtomicBool>);
-impl RetrySignal {
-    pub(crate) fn reject(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-    }
-    pub(crate) fn take(&self) -> bool {
-        self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
-    }
-}
-
 /// 上下文快照和服务档位只是元数据，之后仍可重放 / The context snapshot and service tier are metadata; a replay is still safe after them.
 pub(crate) fn commits_output(event: &ModelEvent) -> bool {
     match event {
@@ -969,7 +991,6 @@ pub(crate) fn commits_output(event: &ModelEvent) -> bool {
 
 struct OpeningStream {
     inner: ModelStream,
-    signal: RetrySignal,
     policy: RetryPolicy,
     attempt: u32,
     committed: bool,
@@ -992,30 +1013,14 @@ impl Stream for OpeningStream {
             }
             let item = std::task::ready!(self.inner.as_mut().poll_next(cx));
             match &item {
-                Some(Err(err @ ProviderError::Protocol { .. }))
-                    if !self.committed && self.attempt < self.policy.max_retries && self.signal.take() =>
-                {
-                    let delay = self.policy.delay_for_attempt(self.attempt, None);
-                    self.attempt += 1;
-                    if let Some(obs) = &self.observer {
-                        obs(RetryNotice {
-                            attempt: self.attempt,
-                            max_retries: self.policy.max_retries,
-                            delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
-                            reason: compact_retry_reason(err),
-                        });
-                    }
-                    self.pending = Some((self.reopen)(delay));
-                    continue;
-                }
-                // HTTP 200 headers arrived, then the body stream broke (e.g. HTTP/2 reset /
-                // "error decoding response body") before any model output was committed.
+                // The upstream answered 200 and then refused, or the body broke off, before any model output.
                 // Persistent sets max_retries=0 so it is never replayed here; idle timeouts
                 // are excluded so long stalls do not multiply by max_retries.
-                Some(Err(err @ ProviderError::Transport { retryable: true, ref message }))
+                Some(Err(err))
                     if !self.committed
                         && self.attempt < self.policy.max_retries
-                        && !message.starts_with("SSE stream read idle timeout after ") =>
+                        && is_retryable(err)
+                        && !is_idle_timeout(err) =>
                 {
                     let delay = self.policy.delay_for_attempt(self.attempt, None);
                     self.attempt += 1;
@@ -1038,12 +1043,19 @@ impl Stream for OpeningStream {
     }
 }
 
+/// A stall is reported and never replayed here: the next attempt would wait just as long.
+pub(crate) fn is_idle_timeout(err: &ProviderError) -> bool {
+    // The second text is what a keeper sends, which may be older than this server.
+    const TEXTS: [&str; 2] = ["SSE stream read idle timeout after ", "SSE stream idle timeout after "];
+    matches!(err, ProviderError::Transport { message, .. } if TEXTS.iter().any(|text| message.starts_with(text)))
+}
+
 pub(crate) async fn open_model_stream_with_opener<D, F>(
     opener: Arc<F>,
     policy: RetryPolicy,
     cancel: CancellationToken,
     idle: Duration,
-    decoder: impl Fn(RetrySignal) -> D + Send + Sync + 'static,
+    decoder: impl Fn() -> D + Send + Sync + 'static,
 ) -> Result<ModelStream, ProviderError>
 where
     D: SseEventDecoder + Unpin,
@@ -1052,22 +1064,14 @@ where
         + Sync
         + 'static,
 {
-    let signal = RetrySignal::default();
     let observer = current_retry_observer();
     let (response, spec) = opener(cancel.clone()).await?;
-    let inner = sse_bytes_to_model_stream_with_idle_timeout(
-        response.stream,
-        spec.protected(decoder(signal.clone())),
-        cancel.clone(),
-        idle,
-    );
-    let retry_signal = signal.clone();
+    let inner = decode_response(response, &spec, decoder(), cancel.clone(), idle);
     let decoder = Arc::new(decoder);
     let reopen_observer = observer.clone();
     let reopen = Box::new(move |delay| -> BoxFuture<Result<ModelStream, ProviderError>> {
         let opener = Arc::clone(&opener);
         let cancel = cancel.clone();
-        let retry_signal = retry_signal.clone();
         let decoder = Arc::clone(&decoder);
         let reopen_observer = reopen_observer.clone();
         Box::pin(async move {
@@ -1080,11 +1084,10 @@ where
             } else {
                 opener(cancel.clone()).await?
             };
-            let protected = spec.protected(decoder(retry_signal));
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(response.stream, protected, cancel, idle))
+            Ok(decode_response(response, &spec, decoder(), cancel, idle))
         })
     });
-    Ok(Box::pin(OpeningStream { inner, signal, policy, attempt: 0, committed: false, observer, reopen, pending: None }))
+    Ok(Box::pin(OpeningStream { inner, policy, attempt: 0, committed: false, observer, reopen, pending: None }))
 }
 
 pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
@@ -1093,7 +1096,7 @@ pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
     policy: RetryPolicy,
     cancel: CancellationToken,
     idle: Duration,
-    decoder: impl Fn(RetrySignal) -> D + Send + Sync + 'static,
+    decoder: impl Fn() -> D + Send + Sync + 'static,
 ) -> Result<ModelStream, ProviderError> {
     let opener_policy = policy.clone();
     let opener = Arc::new(
@@ -1122,7 +1125,102 @@ pub trait SseEventDecoder: Send + 'static {
     }
 }
 
-/// 使用默认空闲读超时（60s）将原始字节流与 `SseEventDecoder` 组合为 `ModelStream`。
+impl SseEventDecoder for Box<dyn SseEventDecoder> {
+    fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
+        (**self).on_sse_event(event)
+    }
+
+    fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
+        (**self).on_eof()
+    }
+}
+
+/// How much of a body without any SSE event the error quotes.
+const QUOTED_BODY_CHARS: usize = 200;
+/// How much of it is kept until the first event. More than the quote, so that a credential is redacted as a whole.
+const KEPT_BODY_BYTES: usize = 4096;
+
+/// From response bytes to model events. The direct stream and the keeper-hosted stream share it, so both judge a
+/// body in the same way: one that holds no SSE event is an error, not an empty answer.
+pub(crate) struct SseDecoding<D> {
+    parser: SseParser,
+    decoder: D,
+    /// Start of the body, kept until the first event shows that it is an SSE stream.
+    head: Option<Vec<u8>>,
+    /// Credentials of the request. `None` after a hot deploy, when only the keeper still knows them.
+    secrets: Option<Vec<String>>,
+}
+
+impl<D: SseEventDecoder> SseDecoding<D> {
+    pub(crate) fn new(decoder: D, secrets: Option<Vec<String>>) -> Self {
+        Self { parser: SseParser::new(), decoder, head: Some(Vec::new()), secrets }
+    }
+
+    /// Start over for a new response to the same request.
+    pub(crate) fn restart(&mut self, decoder: D) {
+        *self = Self::new(decoder, self.secrets.take());
+    }
+
+    /// Decode one chunk. Events decoded before an error are in `out`.
+    pub(crate) fn push(&mut self, bytes: &[u8], out: &mut VecDeque<ModelEvent>) -> Result<(), ProviderError> {
+        if let Some(head) = &mut self.head {
+            let room = KEPT_BODY_BYTES.saturating_sub(head.len());
+            head.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        }
+        let events = self.parser.push_bytes(bytes)?;
+        self.decode(events, out)
+    }
+
+    /// The body ended: decode what is left and check that the answer is complete.
+    pub(crate) fn finish(&mut self, out: &mut VecDeque<ModelEvent>) -> Result<(), ProviderError> {
+        let events = self.parser.finish()?;
+        self.decode(events, out)?;
+        if let Some(head) = self.head.take() {
+            return Err(self.no_event_error(&head));
+        }
+        out.extend(self.decoder.on_eof()?);
+        Ok(())
+    }
+
+    fn decode(&mut self, events: Vec<SseEvent>, out: &mut VecDeque<ModelEvent>) -> Result<(), ProviderError> {
+        if !events.is_empty() {
+            self.head = None;
+        }
+        for event in events {
+            // Whole events, not network chunks: an echoed key can straddle reads. Data that holds a credential
+            // must never become a model event, a diagnostic or a tool call.
+            if self.secrets.iter().flatten().any(|key| event_contains(&event, key)) {
+                return Err(ProviderError::Protocol {
+                    message: "Upstream echoed a credential; response suppressed".into(),
+                });
+            }
+            out.extend(self.decoder.on_sse_event(event)?);
+        }
+        Ok(())
+    }
+
+    fn no_event_error(&self, head: &[u8]) -> ProviderError {
+        let mut message = "the upstream answered with a success status but without any SSE event".to_owned();
+        if let Some(secrets) = &self.secrets {
+            let mut body = String::from_utf8_lossy(head).into_owned();
+            for secret in secrets {
+                body = body.replace(secret.as_str(), "[REDACTED]");
+            }
+            let quote = truncate_error_body(&body, QUOTED_BODY_CHARS);
+            if !quote.is_empty() {
+                message = format!("{message}: {quote}");
+            }
+        }
+        ProviderError::Transport { message, retryable: true }
+    }
+}
+
+pub(crate) fn event_contains(event: &SseEvent, text: &str) -> bool {
+    event.data.contains(text)
+        || event.event.as_ref().is_some_and(|name| name.contains(text))
+        || event.id.as_ref().is_some_and(|id| id.contains(text))
+}
+
 /// Combine raw byte chunks and `SseEventDecoder` into a `ModelStream` with default idle timeout.
 pub fn sse_bytes_to_model_stream<D: SseEventDecoder + Unpin>(
     chunks: ByteChunkStream,
@@ -1132,7 +1230,6 @@ pub fn sse_bytes_to_model_stream<D: SseEventDecoder + Unpin>(
     sse_bytes_to_model_stream_with_idle_timeout(chunks, decoder, cancel, DEFAULT_STREAM_IDLE_TIMEOUT)
 }
 
-/// 使用可配置空闲读超时将原始字节流与 `SseEventDecoder` 组合为 `ModelStream`（S1/SEC2）。
 /// Combine raw byte chunks and `SseEventDecoder` into a `ModelStream` with configurable idle timeout (S1/SEC2).
 pub fn sse_bytes_to_model_stream_with_idle_timeout<D: SseEventDecoder + Unpin>(
     chunks: ByteChunkStream,
@@ -1140,17 +1237,37 @@ pub fn sse_bytes_to_model_stream_with_idle_timeout<D: SseEventDecoder + Unpin>(
     cancel: CancellationToken,
     idle_timeout: Duration,
 ) -> ModelStream {
+    model_stream(chunks, SseDecoding::new(decoder, Some(Vec::new())), cancel, idle_timeout)
+}
+
+/// Decode the response to `spec`, whose credentials must not show up in anything the model said.
+pub(crate) fn decode_response<D: SseEventDecoder + Unpin>(
+    response: HttpSseResponse,
+    spec: &HttpRequestSpec,
+    decoder: D,
+    cancel: CancellationToken,
+    idle_timeout: Duration,
+) -> ModelStream {
+    model_stream(response.stream, SseDecoding::new(decoder, Some(spec.secrets())), cancel, idle_timeout)
+}
+
+fn model_stream<D: SseEventDecoder + Unpin>(
+    chunks: ByteChunkStream,
+    decoding: SseDecoding<D>,
+    cancel: CancellationToken,
+    idle_timeout: Duration,
+) -> ModelStream {
     let cancel_fut = Box::pin(cancel.clone().cancelled_owned());
     let idle_sleep = Box::pin(tokio::time::sleep(idle_timeout));
     Box::pin(SseModelStream {
         chunks,
-        parser: SseParser::new(),
-        decoder,
+        decoding,
         cancel,
         cancel_fut,
         idle_timeout,
         idle_sleep,
         pending: VecDeque::new(),
+        error: None,
         finished: false,
     })
 }
@@ -1167,14 +1284,24 @@ impl Stream for EmptyChunkStream {
 
 struct SseModelStream<D> {
     chunks: ByteChunkStream,
-    parser: SseParser,
-    decoder: D,
+    decoding: SseDecoding<D>,
     cancel: CancellationToken,
     cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
     idle_timeout: Duration,
     idle_sleep: Pin<Box<tokio::time::Sleep>>,
-    pending: VecDeque<Result<ModelEvent, ProviderError>>,
+    pending: VecDeque<ModelEvent>,
+    /// Reported once the events decoded before it are handed out.
+    error: Option<ProviderError>,
     finished: bool,
+}
+
+impl<D> SseModelStream<D> {
+    fn fail(&mut self, err: ProviderError) -> Poll<Option<Result<ModelEvent, ProviderError>>> {
+        self.finished = true;
+        self.pending.clear();
+        self.chunks = Box::pin(EmptyChunkStream);
+        Poll::Ready(Some(Err(err)))
+    }
 }
 
 impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
@@ -1184,96 +1311,40 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
         let this = self.get_mut();
 
         loop {
-            if this.finished && this.pending.is_empty() {
-                return Poll::Ready(None);
-            }
-
-            // 优先轮询 cancel future 以注册 waker，确保静默 Pending 连接在取消时立即唤醒（S1）。
-            // Poll cancel future first to register waker so idle pending streams wake immediately (S1).
+            // Poll the cancel future first to register the waker, so that an idle stream wakes immediately (S1).
             if !this.finished && (this.cancel.is_cancelled() || this.cancel_fut.as_mut().poll(cx).is_ready()) {
-                this.finished = true;
-                this.pending.clear();
-                this.chunks = Box::pin(EmptyChunkStream);
-                return Poll::Ready(Some(Err(ProviderError::Cancelled)));
+                return this.fail(ProviderError::Cancelled);
             }
 
-            if let Some(item) = this.pending.pop_front() {
-                if item.is_err() {
-                    this.finished = true;
-                }
-                return Poll::Ready(Some(item));
+            if let Some(event) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(event)));
             }
-
+            if let Some(err) = this.error.take() {
+                return this.fail(err);
+            }
             if this.finished {
                 return Poll::Ready(None);
             }
 
-            match this.chunks.as_mut().poll_next(cx) {
+            let decoded = match this.chunks.as_mut().poll_next(cx) {
                 Poll::Pending => {
                     if this.idle_sleep.as_mut().poll(cx).is_ready() {
-                        this.finished = true;
-                        this.pending.clear();
-                        this.chunks = Box::pin(EmptyChunkStream);
-                        return Poll::Ready(Some(Err(ProviderError::Transport {
-                            message: format!("SSE stream read idle timeout after {}ms", this.idle_timeout.as_millis()),
-                            retryable: true,
-                        })));
+                        let message = format!("SSE stream read idle timeout after {}ms", this.idle_timeout.as_millis());
+                        return this.fail(ProviderError::Transport { message, retryable: true });
                     }
                     return Poll::Pending;
                 }
                 Poll::Ready(None) => {
                     this.finished = true;
-                    match this.parser.finish() {
-                        Ok(events) => {
-                            for ev in events {
-                                match this.decoder.on_sse_event(ev) {
-                                    Ok(items) => {
-                                        this.pending.extend(items.into_iter().map(Ok));
-                                    }
-                                    Err(err) => {
-                                        this.pending.push_back(Err(err));
-                                        break;
-                                    }
-                                }
-                            }
-                            if !this.pending.iter().any(|r| r.is_err()) {
-                                match this.decoder.on_eof() {
-                                    Ok(items) => this.pending.extend(items.into_iter().map(Ok)),
-                                    Err(err) => this.pending.push_back(Err(err)),
-                                }
-                            }
-                        }
-                        Err(err) => this.pending.push_back(Err(err)),
-                    }
-                    if this.pending.is_empty() {
-                        return Poll::Ready(None);
-                    }
+                    this.decoding.finish(&mut this.pending)
                 }
-                Poll::Ready(Some(Err(err))) => {
-                    this.finished = true;
-                    return Poll::Ready(Some(Err(err)));
-                }
+                Poll::Ready(Some(Err(err))) => return this.fail(err),
                 Poll::Ready(Some(Ok(bytes))) => {
-                    // 收到数据即重置流空闲计时器 / Reset idle timer whenever bytes arrive.
                     this.idle_sleep.as_mut().reset(tokio::time::Instant::now() + this.idle_timeout);
-                    match this.parser.push_bytes(&bytes) {
-                        Ok(events) => {
-                            for ev in events {
-                                match this.decoder.on_sse_event(ev) {
-                                    Ok(items) => this.pending.extend(items.into_iter().map(Ok)),
-                                    Err(err) => {
-                                        this.pending.push_back(Err(err));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            this.pending.push_back(Err(err));
-                        }
-                    }
+                    this.decoding.push(&bytes, &mut this.pending)
                 }
-            }
+            };
+            this.error = decoded.err();
         }
     }
 }
@@ -1281,6 +1352,7 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
 #[cfg(test)]
 mod stream_hardening_tests {
     use super::*;
+    use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
@@ -1387,6 +1459,35 @@ mod stream_hardening_tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "600s header timeout must not multiply by max_retries");
     }
 
+    #[test]
+    fn errors_inside_a_stream_are_classified_like_status_codes() {
+        let class = |error: Value| classify_inband_error(&error, "text".into());
+        for error in [
+            json!({"type": "overloaded_error"}),
+            json!({"type": "api_error"}),
+            json!({"code": "server_error"}),
+            json!({"code": "server_is_overloaded"}),
+            json!({"code": 502}),
+            json!({"type": "error", "code": "503"}),
+        ] {
+            assert_eq!(class(error), ProviderError::Transport { message: "text".into(), retryable: true });
+        }
+        for error in [json!({"type": "rate_limit_error"}), json!({"code": "rate_limit_exceeded"}), json!({"code": 429})]
+        {
+            assert_eq!(class(error), ProviderError::RateLimited { message: "text".into(), retry_after_ms: None });
+        }
+        assert!(matches!(class(json!({"type": "authentication_error"})), ProviderError::AuthRequired { .. }));
+        assert!(matches!(class(json!({"code": "invalid_prompt"})), ProviderError::Protocol { .. }));
+        assert!(matches!(class(json!("bare text")), ProviderError::Protocol { .. }));
+
+        let quota = classify_inband_error(
+            &json!({"code": "insufficient_quota"}),
+            labelled_error_message("You have no credit left", Some("insufficient_quota")),
+        );
+        assert!(matches!(quota, ProviderError::RateLimited { .. }));
+        assert!(!is_retryable(&quota), "no backoff outlasts an exhausted quota");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn opening_stream_retries_pre_output_transport_decode_error_unless_max_retries_zero() {
         struct VecStream(VecDeque<Result<Bytes, ProviderError>>);
@@ -1440,7 +1541,7 @@ mod stream_hardening_tests {
             RetryPolicy { max_retries: 2, initial_backoff_ms: 10, max_backoff_ms: 50, multiplier: 2.0 },
             CancellationToken::new(),
             Duration::from_secs(5),
-            |_| OkDecoder,
+            || OkDecoder,
         )
         .await
         .unwrap();
@@ -1458,7 +1559,7 @@ mod stream_hardening_tests {
             RetryPolicy { max_retries: 0, initial_backoff_ms: 10, max_backoff_ms: 50, multiplier: 2.0 },
             CancellationToken::new(),
             Duration::from_secs(5),
-            |_| OkDecoder,
+            || OkDecoder,
         )
         .await
         .unwrap();

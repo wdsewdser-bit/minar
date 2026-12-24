@@ -1,5 +1,6 @@
 //! Shared constructor for child processes, including those started by a windowless parent.
 
+pub mod browser;
 pub mod keeper;
 use std::{borrow::Cow, ffi::OsStr, path::Path, process::Command};
 

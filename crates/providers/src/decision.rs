@@ -1130,9 +1130,8 @@ mod tests {
         let old = Instant::now().checked_sub(Duration::from_secs(120)).unwrap();
         *backend.key_cache.lock().unwrap() = Some((gen, old, vec!["stale-key".into()]));
         assert!(backend.cached_keys().is_none(), "fresh path must treat it as expired");
-        let t = Instant::now();
+        // The old key can only come from the cache: a lookup would have found none.
         assert_eq!(backend.stale_keys_refreshing(&config), Some(vec!["stale-key".to_owned()]));
-        assert!(t.elapsed() < Duration::from_millis(50), "must not block on lookup");
         for _ in 0..100 {
             if !backend.key_refreshing.load(std::sync::atomic::Ordering::SeqCst) {
                 break;

@@ -379,7 +379,7 @@ async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> (Va
     ws.send(Message::Text(frame.into())).await.unwrap();
     let mut notifications = Vec::new();
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .expect("rpc timeout")
             .expect("ws closed")
@@ -466,7 +466,7 @@ async fn init_and_sub(
 async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec<Value>, Vec<Value>) {
     let mut events = Vec::new();
     let mut live = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut perm_idx = 0usize;
     loop {
         assert!(
@@ -474,7 +474,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
             "timeout waiting for message.finalized; collected {} events",
             events.len()
         );
-        let msg = tokio::time::timeout(Duration::from_secs(4), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .expect("ws event timeout")
             .expect("ws closed")

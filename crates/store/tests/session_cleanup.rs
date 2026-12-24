@@ -1,22 +1,15 @@
 use harness_store::{delete_session_in_tx, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD};
-use harness_types::{DeviceScope, WorkspaceId};
+use harness_types::WorkspaceId;
+use support::insert_device;
 use tempfile::TempDir;
+
+mod support;
 
 #[test]
 fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_shared() {
     let dir = TempDir::new().unwrap();
     let store = Store::open(StoreConfig::new(dir.path().to_path_buf())).unwrap();
-    let dev = harness_types::DeviceId::new("dev-1");
-    store
-        .register_device(
-            dev.clone(),
-            "desktop",
-            "web",
-            "hash-1",
-            &[DeviceScope::Read, DeviceScope::Send, DeviceScope::Manage],
-            1000,
-        )
-        .unwrap();
+    insert_device(&store, "dev-1");
     store.create_workspace(WorkspaceId::new("ws-1"), "/tmp/ws", "/tmp/ws", 1000).unwrap();
 
     // Put 3 blobs:
@@ -28,7 +21,9 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
     let exclusive_file = store.put_blob(&exclusive_file_bytes, "text/plain").unwrap();
     let shared_file_bytes = vec![b'S'; INLINE_BLOB_THRESHOLD + 256];
     let shared_file = store.put_blob(&shared_file_bytes, "text/plain").unwrap();
-    // 4) 只被 sess-a 证据句柄引用的外部 blob；5) 两个会话的证据句柄共用；6) sess-a 的证据句柄与 sess-b 的工作集共用
+    // 4) external blob only an evidence handle of sess-a refers to
+    // 5) shared by evidence handles of both sessions
+    // 6) shared by an evidence handle of sess-a and the workset of sess-b
     let evidence_only_bytes = vec![b'E'; INLINE_BLOB_THRESHOLD + 64];
     let evidence_only = store.put_blob(&evidence_only_bytes, "text/plain").unwrap();
     let evidence_shared = store.put_blob(b"evidence-shared-ab", "text/plain").unwrap();
@@ -101,14 +96,14 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 [&ei_hash],
             )?;
             tx.execute(
-                "INSERT INTO artifact(id,version,session_id,kind,body_hash,source_event_id,created_at_ms)
-                 VALUES ('art-a',1,'sess-a','summary',?1,'ev-a1',1000)",
-                [&ef_hash],
-            )?;
-            tx.execute(
                 "INSERT INTO message(id,session_id,run_id,role,finalized_seq,body_hash,canonical_bytes_hash,skeletal_summary,complete,source_event_id)
                  VALUES ('msg-a1','sess-a','run-a1','user',3,?1,?2,'hi',1,'ev-a3')",
                 (&ei_hash, &sf_hash),
+            )?;
+            // Older versions filled the search table by trigger; its rows hold message text.
+            tx.execute(
+                "INSERT INTO message_search(message_id,session_id,seq,skeletal_text) VALUES ('msg-a1','sess-a',3,'hi')",
+                [],
             )?;
             tx.execute(
                 "INSERT INTO message_alias(duplicate_id,canonical_id,session_id) VALUES ('dup-a','msg-a1','sess-a')",
@@ -134,17 +129,8 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 [],
             )?;
             tx.execute(
-                "INSERT INTO checkpoint_message(checkpoint_id,ordinal,message_id) VALUES ('cp-a1',0,'msg-a1')",
-                [],
-            )?;
-            tx.execute(
                 "INSERT INTO checkpoint_blob(checkpoint_id,blob_hash) VALUES ('cp-a1',?1)",
                 [&ef_hash],
-            )?;
-            tx.execute(
-                "INSERT INTO backend_checkpoint(checkpoint_id,backend_id,scope_hash,native_session_id,native_boundary_id,binding_hash,executable_version,adapter_version)
-                 VALUES ('cp-a1','mock','sh','ns','nb',?1,'1','1')",
-                [&ei_hash],
             )?;
             tx.execute(
                 "INSERT INTO ledger_note(id,session_id,kind,status,content,is_pinned,source_event_id,created_at_ms,updated_at_ms)
@@ -167,28 +153,13 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 [],
             )?;
             tx.execute(
-                "INSERT INTO inbox(id,session_id,enqueued_seq,content_hash,device_id,requested_delivery,state,delivered_run_id,created_at_ms)
-                 VALUES ('inb-a1','sess-a',2,?1,'dev-1','queue','delivered','run-a1',1010)",
-                [&ei_hash],
-            )?;
-            tx.execute(
-                "INSERT INTO tool_call(id,run_id,name,version,state,effect_class,args_hash,result_hash)
-                 VALUES ('tc-a1','run-a1','exec','1','completed','mutate',?1,?2)",
-                (&ei_hash, &ef_hash),
-            )?;
-            tx.execute(
-                "INSERT INTO job(id,session_id,parent_run_id,call_id,kind,state,spec_json,created_at_ms,updated_at_ms)
-                 VALUES ('job-a1','sess-a','run-a1','tc-a1','exec','succeeded','{}',1010,1020)",
+                "INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
+                 VALUES ('job-a1','sess-a','run-a1','exec','succeeded','{}',1010,1020)",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO permission(id,session_id,call_id,request_json,state,expires_at_ms)
-                 VALUES ('perm-a1','sess-a','tc-a1','{}','resolved',9999)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO file_change(id,workspace_id,call_id,source_checkpoint_id,path_display,path_key,operation,before_exists,before_blob_hash,before_blake3,after_exists,after_blob_hash,after_blake3,metadata_json,phase,prepared_gseq,completed_gseq)
-                 VALUES ('fc-a1','ws-1','tc-a1','cp-a1','a.txt','a.txt','replace',1,?1,?1,1,?2,?2,'{}','applied',?3,?4)",
+                "INSERT INTO file_change(id,workspace_id,source_checkpoint_id,path_display,path_key,operation,before_exists,before_blob_hash,before_blake3,after_exists,after_blob_hash,after_blake3,metadata_json,phase,prepared_gseq,completed_gseq)
+                 VALUES ('fc-a1','ws-1','cp-a1','a.txt','a.txt','replace',1,?1,?1,1,?2,?2,'{}','applied',?3,?4)",
                 (&ei_hash, &ef_hash, gseq_a2, gseq_a3),
             )?;
             tx.execute(
@@ -200,11 +171,6 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 "INSERT INTO config_entry(scope,owner_id,revision,body_json,source_event_id)
                  VALUES ('session','sess-a',1,'{}','ev-a1')",
                 [],
-            )?;
-            tx.execute(
-                "INSERT INTO projection_checkpoint(stream_id,through_seq,reducer_version,state_hash)
-                 VALUES ('sess-a',3,1,?1)",
-                [&ei_hash],
             )?;
             for (handle, session, hash) in [("evh-a1", "sess-a", &eo_hash), ("evh-a2", "sess-a", &es_hash), ("evh-a3", "sess-a", &ws_hash), ("evh-b1", "sess-b", &es_hash)] {
                 tx.execute(
@@ -255,26 +221,19 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 ("event", "SELECT COUNT(*) FROM event WHERE stream_id='sess-a'"),
                 ("global session.listed", "SELECT COUNT(*) FROM event WHERE stream_id='global' AND type='session.listed' AND json_extract(payload_json,'$.session_id')='sess-a'"),
                 ("event_blob", "SELECT COUNT(*) FROM event_blob WHERE event_id LIKE 'ev-a%'"),
-                ("artifact", "SELECT COUNT(*) FROM artifact WHERE session_id='sess-a'"),
                 ("message", "SELECT COUNT(*) FROM message WHERE session_id='sess-a'"),
                 ("message_alias", "SELECT COUNT(*) FROM message_alias WHERE session_id='sess-a'"),
                 ("message_search", "SELECT COUNT(*) FROM message_search WHERE session_id='sess-a'"),
                 ("checkpoint", "SELECT COUNT(*) FROM checkpoint WHERE session_id='sess-a'"),
-                ("checkpoint_message", "SELECT COUNT(*) FROM checkpoint_message WHERE checkpoint_id LIKE 'cp-a%'"),
                 ("checkpoint_blob", "SELECT COUNT(*) FROM checkpoint_blob WHERE checkpoint_id LIKE 'cp-a%'"),
-                ("backend_checkpoint", "SELECT COUNT(*) FROM backend_checkpoint WHERE checkpoint_id LIKE 'cp-a%'"),
                 ("ledger_note", "SELECT COUNT(*) FROM ledger_note WHERE session_id='sess-a'"),
                 ("chapter_card", "SELECT COUNT(*) FROM chapter_card WHERE session_id='sess-a'"),
                 ("file_workset", "SELECT COUNT(*) FROM file_workset WHERE session_id='sess-a'"),
                 ("run", "SELECT COUNT(*) FROM run WHERE session_id='sess-a'"),
-                ("inbox", "SELECT COUNT(*) FROM inbox WHERE session_id='sess-a'"),
-                ("tool_call", "SELECT COUNT(*) FROM tool_call WHERE id='tc-a1'"),
                 ("job", "SELECT COUNT(*) FROM job WHERE session_id='sess-a'"),
-                ("permission", "SELECT COUNT(*) FROM permission WHERE session_id='sess-a'"),
                 ("file_change", "SELECT COUNT(*) FROM file_change WHERE id='fc-a1'"),
                 ("usage", "SELECT COUNT(*) FROM usage WHERE id='usg-a1'"),
                 ("config_entry", "SELECT COUNT(*) FROM config_entry WHERE owner_id='sess-a'"),
-                ("projection_checkpoint", "SELECT COUNT(*) FROM projection_checkpoint WHERE stream_id='sess-a'"),
                 ("evidence_handle", "SELECT COUNT(*) FROM evidence_handle WHERE session_id='sess-a'"),
                 ("evidence_read_log", "SELECT COUNT(*) FROM evidence_read_log WHERE session_id='sess-a'"),
             ];
@@ -294,7 +253,7 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 |r| r.get(0),
             )?;
             assert_eq!(shared_blobs, 1, "shared blob row must survive");
-            // 另一个会话的证据句柄或工作集仍引用的 blob 不能被删 / Blobs still referenced by another session's evidence handle or workset must survive.
+            // Blobs that the evidence or the workset of another session still refers to must survive.
             let still_referenced: i64 = c.query_row(
                 "SELECT COUNT(*) FROM blob WHERE hash IN (?1, ?2)",
                 (&evidence_shared.blake3, &workset_shared.blake3),
@@ -348,6 +307,64 @@ fn cannot_delete_session_with_active_run() {
     assert!(matches!(err2, StoreError::SessionBusy { .. }));
 
     store.shutdown().unwrap();
+}
+
+/// Every per-session row that carries text or state of the session, under the key its writer uses.
+#[test]
+fn deleting_a_session_removes_all_of_its_meta_rows_and_permission_rules() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+    store.create_workspace(WorkspaceId::new("w"), "w", "w", 0).unwrap();
+    let left: Vec<String> = store
+        .write_with(|tx, root| {
+            for sid in ["gone", "kept"] {
+                tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES (?1,'session',0)", [sid])?;
+                tx.execute(
+                    "INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                     VALUES (?1,'w','A','mock','m','{}','{}','{}','idle',0,0)",
+                    [sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO job(id,session_id,kind,state,spec_json,created_at_ms,updated_at_ms) VALUES ('job-'||?1,?1,'subagent','succeeded','{}',0,0)",
+                    [sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO permission_always_rule(session_id,action,directory,command_prefix,created_at_ms) VALUES (?1,'bash','w','cargo',0)",
+                    [sid],
+                )?;
+                for key in [
+                    "agy_route",
+                    "auto_selection",
+                    "claude_native_model",
+                    "claude_window",
+                    "context_ack:agy",
+                    "context_ack:claude-bridge",
+                    "evidence_read_meter",
+                    "ledger_nudge",
+                    "persistent_quota_rejection",
+                    "provider_resume:claude",
+                    "subagent_done_when",
+                    "subagent_paused",
+                ] {
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES (?1||':'||?2,'{}')", [key, sid])?;
+                }
+                tx.execute("INSERT INTO meta(key,value_json) VALUES ('team_exact_check:job-'||?1,'{}')", [sid])?;
+            }
+            delete_session_in_tx(tx, root, "gone", Some(0))?;
+            let mut rows = tx.prepare(
+                "SELECT key FROM meta WHERE key GLOB '*gone*' UNION ALL SELECT command_prefix FROM permission_always_rule WHERE session_id='gone'",
+            )?;
+            let left = rows.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let kept: i64 = tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM meta WHERE key GLOB '*kept') + (SELECT COUNT(*) FROM permission_always_rule)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(kept, 14, "rows of another session must stay");
+            Ok(left)
+        })
+        .unwrap();
+    assert!(left.is_empty(), "left behind: {left:?}");
 }
 
 #[test]

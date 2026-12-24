@@ -2,7 +2,7 @@
 //! No live providers, personal transcripts, or production cost policy changes.
 
 use super::{
-    init_store_and_session, record_disk_and_store_write, test_context_config, test_router_config, RecordingBackend,
+    open_store_with_session, record_disk_and_store_write, test_context_config, test_router_config, RecordingBackend,
     ScriptedStep, ScriptedToolRunner,
 };
 use harness_context::SquashOutcome;
@@ -148,7 +148,7 @@ async fn a_persist_failure_preserves_writes_and_both_distinct_summaries_after_re
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("cache-squash-closure");
     let wid = WorkspaceId::new("cache-squash-workspace");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let mut caps = RequestCapabilities::claude_subscription();
     caps.rewind_available = true;
     let reply = |text: &str| ScriptedStep {
@@ -223,7 +223,7 @@ async fn a_persist_failure_preserves_writes_and_both_distinct_summaries_after_re
     store
         .write_with(|db, _| {
             db.execute_batch(
-                "CREATE TRIGGER fail_squash_fixture BEFORE INSERT ON event
+                "CREATE TEMP TRIGGER fail_squash_fixture BEFORE INSERT ON event
             WHEN new.type='context.activated'
                  AND json_extract(new.payload_json,'$.reason')='rewind_squash'
             BEGIN SELECT RAISE(ABORT,'synthetic squash persist failure'); END;",
@@ -293,7 +293,7 @@ async fn run_deferred_guard(result: FoldResult) {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("cache-squash-deferred");
     let wid = WorkspaceId::new("cache-squash-deferred-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     if result != FoldResult::NoNativeAnchor {
         let key = format!("backend_anchor:{sid}:{sid}-run-1");
         store
@@ -353,7 +353,7 @@ async fn run_deferred_guard(result: FoldResult) {
         store
             .write_with(|db, _| {
                 db.execute_batch(
-                    "CREATE TRIGGER fail_deferred_squash BEFORE INSERT ON event
+                    "CREATE TEMP TRIGGER fail_deferred_squash BEFORE INSERT ON event
                 WHEN new.type='context.activated'
                      AND json_extract(new.payload_json,'$.reason')='rewind_squash'
                 BEGIN SELECT RAISE(ABORT,'fixture refused automatic squash'); END;",

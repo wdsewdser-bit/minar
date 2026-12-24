@@ -1,7 +1,5 @@
-//! 后端与供应商纯数据契约（SPEC 3.2）。
-//! 注意：依赖异步 Stream / CancellationToken 的核心 trait
-//! （RequestProvider、SessionBackendFactory、BackendControl）定义在 harness-providers crate，
-//! 本包不引入 tokio/futures/tokio-util，仅冻结零生命周期 'a 的共享数据结构。
+//! Plain data shared by all backends and providers. The async traits that use it live in
+//! `harness-providers`, so this crate needs no async runtime.
 //!
 //! Pure data types for backend and provider boundaries (SPEC 3.2).
 //! Note: Async traits (RequestProvider, SessionBackendFactory, BackendControl) that depend on
@@ -30,56 +28,56 @@ pub fn is_agy_kind(kind: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SquashStrategy {
-    /// LoopBackend：API 直连直接回退消息数组 / Direct array rewind.
+    /// Direct array rewind.
     NativeArrayRewind,
-    /// claude-bridge：优先调用官方 SDK resumeSessionAt(uuid) 或 CLI --resume-session-at / SDK resumeSessionAt rewind.
+    /// SDK resumeSessionAt rewind.
     ResumeSessionAt,
-    /// agy-bridge：仅换窗重建（不做窗口内 Rewind-Squash；微窗口默认关闭，仅在显式配置时启用）/ Handoff-only rebuild (micro-window disabled by default).
+    /// Handoff-only rebuild (micro-window disabled by default).
     MicroWindowRebuild,
 }
 
-/// 思考文本输出可用性 / Availability of thinking text in backend output.
+/// Availability of thinking text in backend output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingTextAvailability {
-    /// 总是可用（原生 API 返回完整思考文本）/ Always returned in stream.
+    /// Always returned in stream.
     Always,
-    /// 尽力获取（如 AGY CLI stream-json 不直接给文本，仅在部分转写日志中偶现）/ Best-effort only.
+    /// Best-effort only.
     BestEffort,
-    /// 不可获取（如 Claude CLI 流中思考文本为空、仅含签名）/ Never available in stream.
+    /// Never available in stream.
     Never,
 }
 
-/// 后端请求能力声明（lossless_thinking_switch 默认为 false）/ Provider request capabilities.
+/// Provider request capabilities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestCapabilities {
-    /// 是否支持视觉输入 / Whether image/vision blocks are supported.
+    /// Whether image blocks are supported.
     pub supports_vision: bool,
-    /// 是否支持显式缓存断点标记 / Whether explicit cache breakpoints are supported.
+    /// Whether explicit cache breakpoints are supported.
     pub supports_explicit_cache_breakpoints: bool,
-    /// 同模型中途修改思考档位时是否保证不破坏前缀缓存（默认 false）/ Lossless thinking switch flag.
+    /// Lossless thinking switch flag.
     pub lossless_thinking_switch: bool,
-    /// 该后端对应的闪回策略 / Rewind-Squash strategy for this backend.
+    /// Rewind-Squash strategy for this backend.
     pub squash_strategy: SquashStrategy,
-    /// 窗口内是否支持回合后剥离历史 thinking（桥接 false，原生 API true）/ Whether historical thinking can be stripped in-window.
+    /// Whether historical thinking can be stripped in-window.
     pub can_strip_thinking_in_window: bool,
-    /// 是否也能剥离尚未结束用户回合的思考 / Whether in-window stripping may also remove active-turn thinking.
+    /// Whether in-window stripping may also remove active-turn thinking.
     #[serde(default)]
     pub can_strip_thinking_mid_tool_loop: bool,
-    /// 空闲边界是否支持尾部剥离同会话转写中的思考块（claude-bridge 为 true，agy-bridge 与原生 API 为 false）/ Whether Idle-boundary transcript tail-stripping of thinking is supported.
+    /// Whether Idle-boundary transcript tail-stripping of thinking is supported.
     pub can_tail_strip_thinking: bool,
-    /// 闪回能力在运行时是否可用（桥接启动自检结果；失败时退化为仅换窗瘦身并告警）/ Runtime self-check result for rewind availability.
+    /// Runtime self-check result for rewind availability.
     pub rewind_available: bool,
-    /// 通道缓存有效期（秒）；0 表示未指定，不能据此判定缓存过期。
+    /// Prompt cache lifetime in seconds. 0 means unknown, so it never marks a cache as expired.
     /// Per-channel cache TTL in seconds; zero means unspecified, not immediately expired.
     pub cache_ttl_secs: u64,
-    /// 思考文本流可用性 / Availability of thinking text in backend output.
+    /// Availability of thinking text in backend output.
     pub thinking_text_available: ThinkingTextAvailability,
-    /// 历史思考 token 是否计入后续请求输入 / Whether historical thinking tokens count in later input.
+    /// Whether historical thinking tokens count in later input.
     pub thinking_counts_in_later_input: bool,
-    /// 用量统计是否回报缓存写入 token（AGY 为 false，记为未知不估算）/ Whether cache write tokens are reported.
+    /// Whether cache write tokens are reported.
     pub reports_cache_write: bool,
-    /// 命中前缀缓存的最小前缀 token 门槛（如 AGY 约 1024）/ Minimum prefix tokens required for cache hit.
+    /// Minimum prefix tokens required for cache hit.
     pub min_cacheable_prefix_tokens: Option<u32>,
 }
 
@@ -104,7 +102,8 @@ impl Default for RequestCapabilities {
 }
 
 impl RequestCapabilities {
-    /// Claude 官方订阅桥接能力预设（TTL 3600s；窗口内不剥离 thinking；Opus/Fable 切思考待 W13 前探针，保守默认 false）。
+    /// Claude subscription bridge: 1 h cache, thinking stays in the window. Switching the thinking
+    /// level is not known to keep the cache, so it counts as lossy.
     /// Capability preset for Claude subscription bridge.
     pub fn claude_subscription() -> Self {
         Self {
@@ -124,7 +123,8 @@ impl RequestCapabilities {
         }
     }
 
-    /// 官方 agy CLI 桥接能力预设（不做 Rewind-Squash；不可剥离思考；不回报缓存写；最小缓存前缀约 1024）。
+    /// agy CLI bridge: no rewind, thinking cannot be removed, cache writes are not reported and the
+    /// smallest cacheable prefix is about 1024 tokens.
     /// Capability preset for official agy CLI bridge.
     pub fn agy_cli() -> Self {
         Self {
@@ -144,7 +144,8 @@ impl RequestCapabilities {
         }
     }
 
-    /// 原生 HTTP API 直连能力预设（支持回合后剥离 thinking 与显式缓存断点，TTL 按供应商配置）。
+    /// Direct HTTP APIs: thinking can be removed after a turn and the cache lifetime comes from the
+    /// provider configuration.
     /// Capability preset for native HTTP API providers.
     pub fn native_api(cache_ttl_secs: u64) -> Self {
         Self {
@@ -164,14 +165,6 @@ impl RequestCapabilities {
         }
     }
 }
-/// 步级控制粒度 / Step-level control granularity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ControlLevel {
-    Request,
-    Cooperative,
-    Turn,
-}
 
 /// Trust boundary for pricing, not a claim that a request was charged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +180,7 @@ pub enum UsageBillingProfile {
     ClaudeSubscription,
 }
 
-/// 规范化 Token 用量统计 / Normalized token usage report.
+/// Normalized token usage report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
@@ -196,15 +189,15 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
-    /// 缓存写入 Token 是否由供应商明确报告（false 表示未知，禁止与明确报告为 0 混淆）。
+    /// Whether the provider reported cache writes at all. False means unknown, not zero.
     /// Whether cache write tokens were explicitly reported by the provider (false => unknown, not zero).
     #[serde(default)]
     pub cache_write_known: bool,
-    /// 5 分钟 TTL 缓存写入 Token 分项（如 Anthropic ephemeral_5m_input_tokens）。
+    /// Part of the cache write with a 5 minute lifetime (Anthropic ephemeral_5m_input_tokens).
     /// 5-minute TTL cache write token breakdown (e.g. Anthropic ephemeral_5m_input_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_5m_tokens: Option<u64>,
-    /// 1 小时 TTL 缓存写入 Token 分项（如 Anthropic ephemeral_1h_input_tokens）。
+    /// Part of the cache write with a 1 hour lifetime (Anthropic ephemeral_1h_input_tokens).
     /// 1-hour TTL cache write token breakdown (e.g. Anthropic ephemeral_1h_input_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<u64>,
@@ -214,7 +207,7 @@ pub struct TokenUsage {
     /// OpenAI Responses 12-hour writes; distinct from Anthropic 5m/1h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_12h_tokens: Option<u64>,
-    /// 本次请求解析出的归属配额桶 ID / Resolved quota bucket ID for this request.
+    /// Resolved quota bucket ID for this request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_bucket_id: Option<QuotaBucketId>,
 }
@@ -230,7 +223,7 @@ impl TokenUsage {
     }
 }
 
-/// 逻辑层准备好的请求（尚未序列化为具体厂商 wire 格式）/ Logical prepared model request.
+/// Logical prepared model request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreparedRequest {
     pub session_id: SessionId,
@@ -278,7 +271,7 @@ impl StableDeveloperPrefix {
     }
 }
 
-/// 准备发往网络/子进程边界的线格式请求 / Wire-ready request payload.
+/// Wire-ready request payload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireRequest {
     pub request_key: String,
@@ -288,7 +281,7 @@ pub struct WireRequest {
     pub payload: Value,
 }
 
-/// 打开持久会话后端的规格 / Specification to open a persistent backend session.
+/// Specification to open a persistent backend session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenSession {
     pub session_id: SessionId,
@@ -302,7 +295,7 @@ pub struct OpenSession {
     pub resume_checkpoint_ref: Option<String>,
 }
 
-/// 已打开后端句柄描述（纯数据部分）/ Opened backend session metadata.
+/// Opened backend session metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenedBackend {
     pub session_id: SessionId,
@@ -312,7 +305,7 @@ pub struct OpenedBackend {
     pub backend_session_ref: Option<String>,
 }
 
-/// 发送给后端控制面的命令 / Control command sent to a running session backend.
+/// Control command sent to a running session backend.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackendCommand {
@@ -336,7 +329,7 @@ pub enum BackendCommand {
     Shutdown,
 }
 
-/// 后端控制命令确认 / Acknowledgment from a backend control command.
+/// Acknowledgment from a backend control command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendAck {
     pub accepted: bool,
@@ -367,7 +360,7 @@ pub fn invalid_tool_arguments(input: &Value) -> Option<&'static str> {
     Some("INVALID_ARGUMENT: the tool arguments were cut off or are not valid JSON, so nothing ran. Send the call again with complete arguments; split large content into several smaller calls.")
 }
 
-/// 无状态模型流事件 / Streaming event emitted by a RequestProvider.
+/// Streaming event emitted by a RequestProvider.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelEvent {
@@ -386,7 +379,8 @@ pub enum ModelEvent {
         name: String,
         input: Value,
     },
-    /// 原生可验证推理/签名块捕获（如 Anthropic thinking+signature / redacted_thinking 或 OpenAI Responses reasoning item）。
+    /// A signed reasoning block that has to go back unchanged: Anthropic thinking with its signature,
+    /// redacted thinking, or a reasoning item of the Responses API.
     /// Captured opaque native item for verbatim replay (e.g. Anthropic thinking+signature / Responses reasoning item).
     NativeItemCaptured {
         item: NativeItem,
@@ -414,7 +408,7 @@ pub enum ModelEvent {
     },
 }
 
-/// 会话级后端流事件 / Streaming event emitted by a SessionBackend.
+/// Streaming event emitted by a SessionBackend.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum BackendEvent {
@@ -436,7 +430,7 @@ pub enum BackendEvent {
     },
 }
 
-/// 后端/供应商错误 / Provider and backend boundary error.
+/// Provider and backend boundary error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderError {

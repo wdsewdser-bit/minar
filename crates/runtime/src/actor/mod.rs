@@ -11,7 +11,7 @@ use std::future::{poll_fn, Future};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_core::Stream;
 use harness_context::{
@@ -22,6 +22,7 @@ use harness_context::{
 use harness_store::{Store, StoreError};
 use harness_tools::ToolsError;
 use harness_types::backend::StableDeveloperPrefix;
+use harness_types::clock;
 use harness_types::events::{PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus};
 use harness_types::features::tool_surface_for_features;
 use harness_types::rpc::{CompactMode, RevertMode};
@@ -44,10 +45,9 @@ use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, Capability
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason};
 use crate::rewind::{
     apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note, execute_store_revert,
-    execute_store_rewind_squash, execute_store_skeletal_handoff, execute_store_upsert_hot_file,
-    execute_store_upsert_hot_files, next_uid, persist_turn_commit_with_notifications, query_tx_writes_and_preflight,
-    reconstruct_session_context_from_events, CheckpointEntry, ContextRevertMode, NotificationTurnCommit,
-    PinToggleOutcome, ReconstructedSessionContext, RevertOutcome, RevertRequest, RevertTarget,
+    execute_store_rewind_squash, execute_store_skeletal_handoff, execute_store_upsert_hot_files, next_uid,
+    persist_turn_commit_with_notifications, query_tx_writes_and_preflight, CheckpointEntry, ContextRevertMode,
+    NotificationTurnCommit, PinToggleOutcome, ReconstructedSessionContext, RevertOutcome, RevertRequest, RevertTarget,
     StoreRewindSquashRequest, StoreTurnCommitRequest,
 };
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
@@ -103,10 +103,9 @@ use turn_state::{
 
 use turn_lifecycle::{consult_prefix, parse_effort_selector, prune_read_reports};
 
-pub(crate) use turn_finish::now_unix_ms_actor;
 use turn_finish::{
     compute_exploration_tokens, estimate_local_window_tokens, estimate_serialized_window_bytes, is_safety_block,
-    is_safety_block_error, truncation_reason,
+    is_safety_block_error, stored_message_seqs, truncation_reason,
 };
 
 use stream_runner::{

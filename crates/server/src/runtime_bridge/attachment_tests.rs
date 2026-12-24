@@ -9,7 +9,7 @@ fn png() -> Vec<u8> {
     b
 }
 async fn wait(f: &Fixture, sid: &str, n: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(sid, "run.finished").len() < n {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

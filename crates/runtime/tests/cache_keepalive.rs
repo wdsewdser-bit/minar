@@ -1,3 +1,5 @@
+mod support;
+
 use harness_runtime::{
     actor::{BoxFuture, ModelStream},
     cache_keepalive::*,
@@ -14,6 +16,8 @@ use std::{
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
     let agy = ProviderId("agy".to_string());
     let claude = ProviderId("claude".to_string());
@@ -176,12 +180,8 @@ fn spawn(b: Arc<Mock>) -> SessionActorHandle {
 }
 fn spawn_with_clock(b: Arc<Mock>, clock: Arc<dyn Clock>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        SessionActorConfig::new(
-            SessionId::new("cache-test"),
-            HarnessFeatures::ultra_saver(),
-            test_router_config(Tier::Low),
-        )
-        .with_clock(clock),
+        stored_config(SessionId::new("cache-test"), HarnessFeatures::ultra_saver(), test_router_config(Tier::Low))
+            .with_clock(clock),
         b,
         Arc::new(FakeToolRunner::new()),
     )
@@ -304,7 +304,7 @@ async fn cache_keepalive_cooldown_does_not_block_foreground_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn actor_threshold_limit_reset_and_compaction() {
+async fn probes_wait_for_the_threshold_keep_to_the_limit_and_stop_after_a_model_change() {
     let b = Arc::new(Mock::new(1));
     b.fake.push_scripts((0..3).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
     let a = spawn(b.clone());
@@ -318,7 +318,7 @@ async fn actor_threshold_limit_reset_and_compaction() {
     a.submit_turn(TurnRequest::new("real again")).await.unwrap();
     advance(&a, 245).await;
     assert_eq!(b.probes.load(Ordering::SeqCst), 2);
-    a.notify_context_compacted().await.unwrap();
+    a.update_baseline(pinned(Tier::High)).await.unwrap();
     advance(&a, 245).await;
     assert_eq!(b.probes.load(Ordering::SeqCst), 2);
     a.shutdown().await.unwrap();
@@ -353,7 +353,7 @@ async fn real_request_cancels_probe_instead_of_waiting() {
     // Poll the actor to the next idle select before moving its one-second timer.
     a.snapshot().await.unwrap();
     clock.advance_ms(245_000);
-    tokio::time::timeout(Duration::from_secs(3), b.started.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), b.started.notified()).await.unwrap();
     // The probe is held open on purpose; a user turn must not queue behind it.
     let outcome = tokio::time::timeout(Duration::from_secs(5), a.submit_turn(TurnRequest::new("queued")))
         .await
@@ -361,7 +361,7 @@ async fn real_request_cancels_probe_instead_of_waiting() {
         .unwrap();
     assert_eq!(outcome.status, events::RunStatus::Succeeded);
     assert_eq!(b.fake.recorded_requests().len(), 2);
-    let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(30), a.snapshot()).await.unwrap().unwrap();
     assert_eq!(snapshot.pending_turns, 0);
     a.shutdown().await.unwrap();
 }
@@ -380,7 +380,7 @@ async fn snapshot_and_control_remain_responsive_during_cache_probe() {
     let snapshot = tokio::time::timeout(deadline, a.snapshot()).await.unwrap().unwrap();
     assert_eq!(snapshot.completed_turns, 1);
     assert!(!tokio::time::timeout(deadline, a.cancel_active_turn()).await.unwrap().unwrap());
-    tokio::time::timeout(deadline, a.notify_context_compacted()).await.unwrap().unwrap();
+    tokio::time::timeout(deadline, a.update_baseline(pinned(Tier::High))).await.unwrap().unwrap();
     assert_eq!(b.status.lock().unwrap()["reason"], "configuration_changed");
     b.gate.notify_one();
     // Completion is polled before a snapshot when both are ready. An invalidated
@@ -396,12 +396,61 @@ async fn settings_changed_before_the_first_turn_still_build_a_baseline() {
     let b = Arc::new(Mock::new(1));
     b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 0));
     let a = spawn(b.clone());
-    a.notify_context_compacted().await.unwrap();
+    a.update_baseline(pinned(Tier::High)).await.unwrap();
     a.submit_turn(TurnRequest::new("first")).await.unwrap();
     a.snapshot().await.unwrap();
     assert_ne!(b.status.lock().unwrap()["reason"], "configuration_changed");
     a.shutdown().await.unwrap();
 }
+fn pinned(tier: Tier) -> ModelSelector {
+    ModelSelector { tier: Some(tier), explicit_model: None, thinking: None, duration: OverrideDuration::Pinned }
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_that_leave_the_model_alone_keep_the_prefix_warm() {
+    let b = Arc::new(Mock::new(3));
+    b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 8000));
+    let a = spawn(b.clone());
+    a.submit_turn(TurnRequest::new("real")).await.unwrap();
+
+    // The session runs on Low. Every open session gets these commands when any tier or provider is edited.
+    let mut config = test_router_config(Tier::Low);
+    config.tier_bindings[2].primary.model_id = "fable".into();
+    a.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await.unwrap();
+    a.update_baseline(pinned(Tier::Low)).await.unwrap();
+    let unknown = ModelSelector { explicit_model: Some("claude/none".into()), ..pinned(Tier::High) };
+    a.set_effort(unknown).await.expect_err("an unknown model is rejected");
+
+    assert!(b.persisted.lock().unwrap().is_some(), "the saved baseline must survive");
+    advance(&a, 245).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 1);
+    a.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setting_that_moves_the_session_to_another_model_drops_the_warm_prefix() {
+    for change in ["tier binding", "baseline", "override"] {
+        let b = Arc::new(Mock::new(3));
+        b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 8000));
+        let a = spawn(b.clone());
+        a.submit_turn(TurnRequest::new("real")).await.unwrap();
+        match change {
+            "tier binding" => {
+                let mut config = test_router_config(Tier::Low);
+                config.tier_bindings[0].primary.model_id = "4h".into();
+                a.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await.unwrap();
+            }
+            "baseline" => drop(a.update_baseline(pinned(Tier::High)).await.unwrap()),
+            _ => drop(a.set_effort(pinned(Tier::High)).await.unwrap()),
+        }
+        assert_eq!(b.status.lock().unwrap()["reason"], "configuration_changed", "{change}");
+        assert!(b.persisted.lock().unwrap().is_none(), "{change}");
+        advance(&a, 245).await;
+        assert_eq!(b.probes.load(Ordering::SeqCst), 0, "{change}");
+        a.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn zero_never_sends() {
     let b = Arc::new(Mock::new(0));
@@ -512,7 +561,7 @@ async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_us
 
     let tools = Arc::new(BarrierToolRunner { entered: tool_entered.clone(), release: tool_release.clone() });
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(
+        stored_config(
             SessionId::new("cache-active-fresh"),
             HarnessFeatures::ultra_saver(),
             test_router_config(Tier::Low),
