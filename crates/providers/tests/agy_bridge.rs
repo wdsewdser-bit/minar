@@ -571,9 +571,8 @@ impl AgyCommandRunner for MockRunner {
     }
 }
 
-/// 没登录的 AGY 会自己打开浏览器，靠的是 PATH 里的 rundll32；回合里它先找到的必须是一个空的。这里只用 where 查，绝不运行它。
-/// Signed out, AGY opens a browser by itself through the rundll32 on PATH; in a turn the first one it finds must be empty. This only asks `where`, it never runs it.
-#[cfg(windows)]
+/// 没登录的 AGY 会自己打开浏览器；回合里它在 PATH 里先找到的必须什么都不做。这里只查找，绝不运行它。
+/// Signed out, AGY opens a browser by itself; in a turn the first opener it finds on PATH must do nothing. This only looks for it and never runs it.
 #[tokio::test]
 async fn a_turn_gives_agy_no_way_to_open_a_browser() {
     let tmp = TempDir::new("no-browser");
@@ -618,19 +617,48 @@ async fn a_turn_gives_agy_no_way_to_open_a_browser() {
         .into_iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
         .map_or_else(|| std::env::var("PATH").unwrap(), |(_, value)| value);
-    let found = harness_process::command("where").arg("rundll32").env("PATH", path).output().unwrap();
-    let found = String::from_utf8_lossy(&found.stdout).into_owned();
-    assert_eq!(std::fs::read(found.lines().next().unwrap()).unwrap().len(), 0, "{found}");
+    let mut find = if cfg!(windows) {
+        let mut find = harness_process::command("where");
+        find.arg("rundll32");
+        find
+    } else {
+        let mut find = harness_process::command("sh");
+        find.args(["-c", if cfg!(target_os = "macos") { "command -v open" } else { "command -v xdg-open" }]);
+        find
+    };
+    let found = String::from_utf8(find.env("PATH", path).output().unwrap().stdout).unwrap();
+    let opener = std::fs::read_to_string(found.lines().next().unwrap()).unwrap();
+    assert!(matches!(opener.as_str(), "" | "#!/bin/sh\n"), "{found}: {opener}");
+}
+
+/// An AGY without a login: it asks for one and waits a minute.
+fn signed_out_agy(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let (agy, script) = (dir.join("agy.cmd"), "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.6.2& exit /b 0)\r\necho Authentication required. Please visit the URL to log in:>&2\r\nping -n 60 127.0.0.1 >nul\r\n");
+    #[cfg(unix)]
+    let (agy, script) = (dir.join("agy"), "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.6.2 && exit 0\necho 'Authentication required. Please visit the URL to log in:' >&2\nsleep 60\n");
+    std::fs::write(&agy, script).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&agy, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    agy
+}
+
+/// The process kept between turns says so too, before its start times out.
+#[tokio::test]
+async fn a_signed_out_agy_does_not_keep_the_next_turn_waiting() {
+    let tmp = TempDir::new("signed-out-resident");
+    let agy = signed_out_agy(&tmp.path);
+    let mut resident = SystemAgyCommandRunner.spawn_resident(&agy, &[], &tmp.path, &[]).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(20), resident.stdout.recv()).await;
+    assert_eq!(ended, Ok(None), "still waiting for a sign-in");
 }
 
 /// 浏览器不弹了，没登录就要马上说清楚，不能干等 AGY 的 60 秒。
 /// With no browser opening, being signed out must be reported at once, not after the 60 seconds AGY waits.
-#[cfg(windows)]
 #[tokio::test]
 async fn a_signed_out_agy_fails_the_turn_at_once() {
     let tmp = TempDir::new("signed-out");
-    let agy = tmp.path.join("agy.cmd");
-    std::fs::write(&agy, "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.6.2& exit /b 0)\r\necho Authentication required. Please visit the URL to log in:>&2\r\nping -n 60 127.0.0.1 >nul\r\n").unwrap();
+    let agy = signed_out_agy(&tmp.path);
     let bridge = AgyBridge::new(AgyBridgeConfig {
         agy_bin: Some(agy),
         agents_dir: Some(tmp.path.join("agents")),

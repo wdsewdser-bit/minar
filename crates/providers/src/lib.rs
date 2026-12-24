@@ -11,6 +11,7 @@ pub mod capabilities;
 pub mod catalog;
 pub mod chat_completions;
 pub mod chatgpt;
+mod child_output;
 pub mod claude_bridge;
 pub mod decision;
 pub mod extra_body;

@@ -666,14 +666,10 @@ impl BridgeProcessClient {
 
         let stdout = spawned.stdout;
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
             let mut eof_detail: Option<String> = None;
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
+            for line in crate::child_output::lines(stdout) {
+                match line {
+                    Ok(line) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
