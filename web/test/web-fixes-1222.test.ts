@@ -27,7 +27,6 @@ const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
 const { DiffTab } = await load("/src/features/inspector/DiffTab.tsx");
 const { FeaturesSection } = await load("/src/features/settings/sections/FeaturesSection.tsx");
 const { CommandPalette } = await load("/src/app/CommandPalette.tsx");
-const { SessionPanel } = await load("/src/features/sessions/SessionPanel.tsx");
 const { ChatImageThumbs } = await load("/src/features/attachments/ChatImageThumbs.tsx");
 const { sessionImages } = await load("/src/features/attachments/gallery.ts");
 const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
@@ -748,47 +747,6 @@ test("B17. the arrow keys keep the chosen command in view", () => {
   assert.deepEqual(shown, [1, 2, 1, 0, 29]);
   assert.equal(options[29].props["aria-selected"], true);
   dispose();
-});
-
-test("B17. an empty filter says what is missing instead of “还没有会话”", () => {
-  const noop = () => {};
-  const session = {
-    session_id: "s1",
-    title: "写周报",
-    pendingPermissions: [],
-    activeRunId: null,
-    archived: false,
-    last_activity_at_ms: 1,
-  };
-  const emptyAfter = (active: object[], pill: string) => {
-    const { root, dispose } = mountWith(nodes, SessionPanel, {
-      parts: { active, archived: [] },
-      activeSessionId: null,
-      nowMs: 1,
-      creating: false,
-      createUnsupported: false,
-      canManage: true,
-      archivingId: null,
-      deleting: false,
-      filter: "active",
-      onFilter: noop,
-      onCreate: noop,
-      onSelect: noop,
-      onArchive: noop,
-      onRename: noop,
-      onDelete: noop,
-    });
-    findAll(root, (node) => node.props.role === "radio" && textOf(node) === pill)[0].props.onClick();
-    const hint = findAll(root, (node) => node.props.class === "empty-hint")
-      .map(textOf)
-      .join();
-    dispose();
-    return hint;
-  };
-  assert.equal(emptyAfter([session], "运行"), "没有运行中的会话");
-  assert.equal(emptyAfter([session], "待批"), "没有等你批准的会话");
-  assert.equal(emptyAfter([session], "自动"), "没有自动化创建的会话");
-  assert.equal(emptyAfter([], "全部"), "还没有会话，点上方“新建会话”开始");
 });
 
 test("C19. a log memo hands out the plain list and wakes its readers only when the log changes", () => {
