@@ -342,8 +342,6 @@ impl Preparation {
                 recent_text_turns: inputs.recent_turns,
                 recent_tool_outputs: inputs.tool_outputs,
                 user_text: self.text.clone(),
-                screenshots: vec![],
-                main_supports_vision: false,
             },
         );
         let outcome = if shares_budget {

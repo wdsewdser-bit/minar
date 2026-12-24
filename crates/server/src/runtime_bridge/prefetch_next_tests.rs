@@ -174,8 +174,6 @@ async fn run_and_commit(
                 recent_text_turns: prompt.recent_text_turns,
                 recent_tool_outputs: prompt.recent_tool_outputs,
                 hot_files: prompt.hot_files,
-                screenshots: vec![],
-                main_supports_vision: true,
             },
         )
         .await;

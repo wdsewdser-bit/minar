@@ -116,8 +116,6 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
                 recent_text_turns: vec![],
                 recent_tool_outputs: vec!["[seq 1 bash failed] panic at src/worker.rs:220".into()],
                 user_text: "为什么崩溃了？".into(),
-                screenshots: vec![],
-                main_supports_vision: true,
             },
         )
         .await;
@@ -283,8 +281,6 @@ async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_us
                 recent_text_turns: vec![],
                 recent_tool_outputs: vec![],
                 user_text: "排查 src/slow.rs".into(),
-                screenshots: vec![],
-                main_supports_vision: true,
             },
         )
         .await;
