@@ -15,10 +15,19 @@ use harness_types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// 热文件路径归一化键（反斜杠归一 + 小写），在线合并与事件重放共用同一口径。
-/// Normalized hot-file path key shared by the live merge and event replay.
-fn hot_file_path_key(path_display: &str) -> String {
-    path_display.replace('\\', "/").to_lowercase()
+/// Paths with equal keys are one hot file. The live merge, event replay and the `file_workset` rows share it.
+pub(crate) fn hot_file_path_key(path_display: &str) -> String {
+    path_key(path_display, cfg!(windows))
+}
+
+/// Elsewhere `Makefile` and `makefile` are two files.
+fn path_key(path: &str, ignore_case: bool) -> String {
+    let path = path.replace('\\', "/");
+    if ignore_case {
+        path.to_lowercase()
+    } else {
+        path
+    }
 }
 
 /// 会话级上下文拼装与抽骨塔静态配置 / Per-session configuration for sandwich & skeletal tower assembly.
@@ -1303,5 +1312,17 @@ impl TowerEngine {
             content,
             source_seq: Some(msg.seq),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_key;
+
+    #[test]
+    fn only_windows_treats_names_that_differ_in_case_as_one_file() {
+        assert_eq!(path_key("Src\\Makefile", true), path_key("src/makefile", true));
+        assert_ne!(path_key("Makefile", false), path_key("makefile", false));
+        assert_eq!(path_key("src\\Makefile", false), "src/Makefile");
     }
 }
