@@ -310,8 +310,6 @@ where
             }
             ActorCommand::SetEffort { selector, reply } => {
                 self.include_discovered_model(&selector);
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
                 let caps = self.switch_capabilities(&selector);
                 if self.active_turn.is_some() {
                     match selector.duration {
@@ -351,10 +349,12 @@ where
                     }
                 }
 
+                let target = self.tier_router.active().clone();
                 let res = self
                     .tier_router
                     .apply_override(selector, &caps, self.estimated_window_tokens)
                     .map_err(RuntimeError::Rejected);
+                self.invalidate_cache_after_retarget(&target);
                 if let Ok(ref outcome) = res {
                     self.next_step_routing_mode = outcome.routing_mode;
                     if let Some(turn) = self.active_turn.as_mut() {
@@ -370,9 +370,9 @@ where
             }
             ActorCommand::UpdateBaseline { selector, reply } => {
                 self.include_discovered_model(&selector);
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
+                let target = self.tier_router.active().clone();
                 let res = self.tier_router.update_baseline(selector).map_err(RuntimeError::Rejected);
+                self.invalidate_cache_after_retarget(&target);
                 if let Ok(ref outcome) = res {
                     if self.tier_router.active_override_duration().is_none() && outcome.previous != outcome.active {
                         self.next_step_routing_mode = RoutingMode::InPlace;
@@ -491,10 +491,10 @@ where
                 None
             }
             ActorCommand::RefreshTierBindings { tier_bindings, enabled_pool, reply } => {
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
+                let target = self.tier_router.active().clone();
                 let res =
                     self.tier_router.refresh_bindings(tier_bindings, enabled_pool).map_err(RuntimeError::RouterInit);
+                self.invalidate_cache_after_retarget(&target);
                 let _ = reply.send(res);
                 None
             }

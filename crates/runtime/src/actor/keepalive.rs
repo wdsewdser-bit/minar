@@ -20,6 +20,17 @@ where
         }
     }
 
+    /// Model settings are sent to every open session, and most of them change nothing for this one. The cached prefix
+    /// is lost only when the next request goes to another provider, model or thinking level than before.
+    pub(super) fn invalidate_cache_after_retarget(&mut self, before: &ResolvedModelTarget) {
+        let now = self.tier_router.active();
+        if now.provider_id == before.provider_id && now.model_id == before.model_id && now.thinking == before.thinking {
+            return;
+        }
+        self.invalidate_cache("configuration_changed");
+        self.publish_cache_status(self.active_turn.is_some());
+    }
+
     pub(super) fn commit_pending_cache_request(&mut self) {
         let Some((req, started, policy)) = self.pending_cache_request.take() else {
             return;

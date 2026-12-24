@@ -402,6 +402,55 @@ async fn settings_changed_before_the_first_turn_still_build_a_baseline() {
     assert_ne!(b.status.lock().unwrap()["reason"], "configuration_changed");
     a.shutdown().await.unwrap();
 }
+fn pinned(tier: Tier) -> ModelSelector {
+    ModelSelector { tier: Some(tier), explicit_model: None, thinking: None, duration: OverrideDuration::Pinned }
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_that_leave_the_model_alone_keep_the_prefix_warm() {
+    let b = Arc::new(Mock::new(3));
+    b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 8000));
+    let a = spawn(b.clone());
+    a.submit_turn(TurnRequest::new("real")).await.unwrap();
+
+    // The session runs on Low. Every open session gets these commands when any tier or provider is edited.
+    let mut config = test_router_config(Tier::Low);
+    config.tier_bindings[2].primary.model_id = "fable".into();
+    a.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await.unwrap();
+    a.update_baseline(pinned(Tier::Low)).await.unwrap();
+    let unknown = ModelSelector { explicit_model: Some("claude/none".into()), ..pinned(Tier::High) };
+    a.set_effort(unknown).await.expect_err("an unknown model is rejected");
+
+    assert!(b.persisted.lock().unwrap().is_some(), "the saved baseline must survive");
+    advance(&a, 245).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 1);
+    a.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setting_that_moves_the_session_to_another_model_drops_the_warm_prefix() {
+    for change in ["tier binding", "baseline", "override"] {
+        let b = Arc::new(Mock::new(3));
+        b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 8000));
+        let a = spawn(b.clone());
+        a.submit_turn(TurnRequest::new("real")).await.unwrap();
+        match change {
+            "tier binding" => {
+                let mut config = test_router_config(Tier::Low);
+                config.tier_bindings[0].primary.model_id = "4h".into();
+                a.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await.unwrap();
+            }
+            "baseline" => drop(a.update_baseline(pinned(Tier::High)).await.unwrap()),
+            _ => drop(a.set_effort(pinned(Tier::High)).await.unwrap()),
+        }
+        assert_eq!(b.status.lock().unwrap()["reason"], "configuration_changed", "{change}");
+        assert!(b.persisted.lock().unwrap().is_none(), "{change}");
+        advance(&a, 245).await;
+        assert_eq!(b.probes.load(Ordering::SeqCst), 0, "{change}");
+        a.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn zero_never_sends() {
     let b = Arc::new(Mock::new(0));
