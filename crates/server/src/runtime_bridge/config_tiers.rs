@@ -1,21 +1,18 @@
-//! 启动时把 config.json 里改过的机器档位同步进 DB。
-//! Sync machine tier edits made in config.json into the DB at startup.
+//! Brings tier edits made in config.json into the database at startup.
 //!
-//! DB 的 tier_binding 表只在首次启动时由 config 播种，之后 config.json 的改动会被 DB 缓存盖住
-//! （8787 实测：config med=haiku，DB 仍是 sonnet，防滑坡子代理用了 sonnet）。
-//! 规则：按档位比较“本次 config”与“上次已应用的 config”（没有记录时以内置默认值为基线，
-//! 出厂默认值换代不算改动），只有变了的档位才覆盖 DB；界面 tier.set 改过、config 没变的档位保留。即“最后一次修改生效”。
-//! The DB was only seeded once, so later config.json edits were masked. Per tier, compare the
-//! current config with the last applied config (builtin defaults when unknown; a newer builtin default is no edit) and overwrite only
-//! tiers that changed; tiers edited via tier.set with an unchanged config are kept.
+//! The database gets its tiers from config.json only on the first start, so a later edit of the file had no effect.
+//! Each tier of the file is compared with the one applied last. Without a record the built-in defaults stand in for it,
+//! and a newer built-in default is no edit. Only a tier that changed in the file replaces the stored one, so a tier
+//! chosen in the web UI stays as long as the file says the same: the last edit wins.
 
 use super::*;
+use harness_store::meta;
 
 const APPLIED_KEY: &str = "config_tiers_applied";
 const BACKUP_KEY: &str = "config_tiers_sync_backup";
 
 impl RuntimeService {
-    /// 返回被 config 覆盖的档位 / Returns tiers overwritten from config.
+    /// Returns the tiers taken over from the file.
     /// `shipped` lists every default ever shipped, older ones first.
     pub fn sync_config_tiers(&self, shipped: &[TierBindingInfo]) -> Result<Vec<Tier>> {
         let config = self.default_bindings.lock().expect("tiers").clone();
@@ -23,12 +20,8 @@ impl RuntimeService {
         let shipped = shipped.to_vec();
         let now = auth::now_ms();
         let changed = self.store.write_with(move |tx, _| {
-            let prev_json: String = tx.query_row(
-                "SELECT COALESCE((SELECT value_json FROM meta WHERE key=?1),'')",
-                [APPLIED_KEY],
-                |r| r.get(0),
-            )?;
-            let prev: Vec<TierBindingInfo> = serde_json::from_str(&prev_json).unwrap_or_default();
+            let prev: Vec<TierBindingInfo> =
+                meta::get_raw(tx, APPLIED_KEY)?.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
             let release = |b: &TierBindingInfo| shipped.iter().position(|s| s == b);
             let mut changed = Vec::new();
             let mut backups = Vec::new();
@@ -46,44 +39,14 @@ impl RuntimeService {
                     |r| r.get(0),
                 )?;
                 backups.push(old);
-                tx.execute(
-                    "INSERT INTO tier_binding (
-                        scope, owner_id, tier, primary_provider_id, primary_model_id,
-                        default_thinking, fallback_provider_id, fallback_model_id,
-                        fallback_thinking, updated_at_ms
-                     ) VALUES ('machine', 'default', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(scope, owner_id, tier) DO UPDATE SET
-                        primary_provider_id = excluded.primary_provider_id,
-                        primary_model_id = excluded.primary_model_id,
-                        default_thinking = excluded.default_thinking,
-                        fallback_provider_id = excluded.fallback_provider_id,
-                        fallback_model_id = excluded.fallback_model_id,
-                        fallback_thinking = excluded.fallback_thinking,
-                        updated_at_ms = excluded.updated_at_ms",
-                    (
-                        tier_to_str(b.tier),
-                        b.primary.provider_id.as_str(),
-                        &b.primary.model_id,
-                        thinking_to_str(b.primary.default_thinking),
-                        b.fallback.as_ref().map(|f| f.provider_id.as_str()),
-                        b.fallback.as_ref().map(|f| f.model_id.as_str()),
-                        b.fallback.as_ref().map(|f| thinking_to_str(f.default_thinking)),
-                        now,
-                    ),
-                )?;
+                session_settings::write_tier_in_tx(tx, "machine", "default", b, now)?;
                 changed.push(b.tier);
             }
             if !backups.is_empty() {
                 let backup = format!("[{}]", backups.join(","));
-                tx.execute(
-                    "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                    (BACKUP_KEY, backup),
-                )?;
+                meta::set_raw(tx, BACKUP_KEY, &backup)?;
             }
-            tx.execute(
-                "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                (APPLIED_KEY, config_json),
-            )?;
+            meta::set_raw(tx, APPLIED_KEY, &config_json)?;
             Ok(changed)
         })?;
         Ok(changed)

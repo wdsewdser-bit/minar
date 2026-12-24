@@ -13,7 +13,7 @@ async fn permission_modes_persist_and_apply_to_the_next_tool_call() {
             .await
             .unwrap();
         assert_eq!(f.service.session_get(json!({"session_id":sid})).unwrap()["summary"]["policy_id"], policy);
-        let runner = f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         let sid2 = sid.clone();
         let (name, args) = if policy == "auto_edits" {
             (

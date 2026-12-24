@@ -1,7 +1,9 @@
 //! Which model each tier stands for, on this machine and in a project.
 
 use super::*;
+use harness_store::StoreError;
 use harness_types::tiers::UltraDefaultTiers;
+use rusqlite::Transaction;
 
 pub(in crate::runtime_bridge) fn ultra_default_tiers(store: &Store) -> Result<UltraDefaultTiers> {
     let saved: Option<String> = store.read_with(|c| {
@@ -16,76 +18,15 @@ pub(in crate::runtime_bridge) fn ultra_default_tiers(store: &Store) -> Result<Ul
 }
 
 impl RuntimeService {
+    /// On the first start of an installation every tier gets its binding from the configuration.
     pub(in crate::runtime_bridge) fn seed_tiers_if_empty(&self) -> Result<()> {
-        let count: i64 = self.store.read_with(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM tier_binding WHERE scope='machine' AND owner_id='default'",
-                [],
-                |r| r.get(0),
-            )?)
-        })?;
-        let workbuddy_ready = self.registry.catalog_list()["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|p| p["provider_id"] == "workbuddy"));
-        if workbuddy_ready {
-            self.store.write_with(|tx,_| {
-                let done:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_workbuddy_low_v18')",[],|r|r.get(0))?;
-                if !done {
-                    let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('provider',primary_provider_id,'model',primary_model_id)),'[]') FROM tier_binding WHERE tier='low'",[],|r|r.get(0))?;
-                    tx.execute("INSERT INTO meta VALUES ('w16d_workbuddy_low_v18',?1)",[backup])?;
-                    tx.execute("UPDATE tier_binding SET primary_provider_id='workbuddy',primary_model_id='deepseek-v4.1-flash',default_thinking='off',fallback_provider_id=NULL,fallback_model_id=NULL,fallback_thinking=NULL WHERE scope='machine' AND owner_id='default' AND tier='low' AND primary_provider_id='command' AND primary_model_id='deepseek/deepseek-v4.1-flash' AND default_thinking='off' AND fallback_provider_id IS NULL AND fallback_model_id IS NULL AND fallback_thinking IS NULL",[])?;
-                }
-                Ok(())
-            })?;
-        }
-        let catalog_ready = self.registry.catalog_list()["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|p| p["provider_id"] == "command"));
-        let migrated: bool = self.store.read_with(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_machine_tiers' AND value_json='17')",
-                [],
-                |r| r.get(0),
-            )?)
-        })?;
-        let migrate = catalog_ready && !migrated;
-        if count > 0 && !migrate {
+        if !self.store.read_with(|c| Ok(tier_rows(c, "machine", "default")?.is_empty()))? {
             return Ok(());
         }
         let bindings = self.default_bindings.lock().expect("tiers").clone();
         let now = auth::now_ms();
         self.store.write_with(move |tx, _| {
-            if migrate {
-                // 保存旧档位快照再迁移，避免 DB 缓存盖住已迁移的 config.json / Back up bindings before migration so DB cache cannot mask migrated config.
-                let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('scope',scope,'owner_id',owner_id,'tier',tier,'primary_provider_id',primary_provider_id,'primary_model_id',primary_model_id,'default_thinking',default_thinking,'fallback_provider_id',fallback_provider_id,'fallback_model_id',fallback_model_id,'fallback_thinking',fallback_thinking)), '[]') FROM tier_binding WHERE scope='machine' AND owner_id='default'",[],|r|r.get(0))?;
-                tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers_backup',?1) ON CONFLICT(key) DO NOTHING",[backup])?;
-                // Preserve user bindings; fill only missing tiers below.
-                tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers','17') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[])?;
-            }
-            for binding in &bindings {
-                tx.execute(
-                    "INSERT OR IGNORE INTO tier_binding (
-                        scope, owner_id, tier, primary_provider_id, primary_model_id,
-                        default_thinking, fallback_provider_id, fallback_model_id,
-                        fallback_thinking, updated_at_ms
-                    ) VALUES ('machine', 'default', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    (
-                        tier_to_str(binding.tier),
-                        binding.primary.provider_id.as_str(),
-                        &binding.primary.model_id,
-                        thinking_to_str(binding.primary.default_thinking),
-                        binding.fallback.as_ref().map(|f| f.provider_id.as_str()),
-                        binding.fallback.as_ref().map(|f| f.model_id.as_str()),
-                        binding
-                            .fallback
-                            .as_ref()
-                            .map(|f| thinking_to_str(f.default_thinking)),
-                        now,
-                    ),
-                )?;
-                if migrate {tx.execute("UPDATE tier_binding SET primary_provider_id=?1,primary_model_id=?2,default_thinking=?3,fallback_provider_id=?4,fallback_model_id=?5,fallback_thinking=?6 WHERE scope='project' AND tier=?7 AND (primary_provider_id='workbuddy' OR fallback_provider_id='workbuddy')",(binding.primary.provider_id.as_str(),&binding.primary.model_id,thinking_to_str(binding.primary.default_thinking),binding.fallback.as_ref().map(|f|f.provider_id.as_str()),binding.fallback.as_ref().map(|f|f.model_id.as_str()),binding.fallback.as_ref().map(|f|thinking_to_str(f.default_thinking)),tier_to_str(binding.tier)))?;}
-            }
-            Ok(())
+            bindings.iter().try_for_each(|binding| write_tier_in_tx(tx, "machine", "default", binding, now))
         })?;
         Ok(())
     }
@@ -190,8 +131,7 @@ impl RuntimeService {
                 .ok_or_else(Error::invalid)?
                 .to_owned()
         };
-        let tier_s = params.get("tier").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
-        let _tier = parse_tier(&tier_s)?;
+        let tier = parse_tier(params.get("tier").and_then(Value::as_str).ok_or_else(Error::invalid)?)?;
         let primary: TierBindingTarget =
             serde_json::from_value(params.get("primary").cloned().ok_or_else(Error::invalid)?)?;
         let fallback: Option<TierBindingTarget> =
@@ -209,83 +149,87 @@ impl RuntimeService {
             }
         }
         let now = auth::now_ms();
-        let p_prov = primary.provider_id.as_str().to_owned();
-        let p_mod = primary.model_id.clone();
-        let p_th = thinking_to_str(primary.default_thinking).to_owned();
-        let f_prov = fallback.as_ref().map(|f| f.provider_id.as_str().to_owned());
-        let f_mod = fallback.as_ref().map(|f| f.model_id.clone());
-        let f_th = fallback.as_ref().map(|f| thinking_to_str(f.default_thinking).to_owned());
-
-        let acceptance = json!({ "revision": now.to_string() });
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-        let cmd_clone = cmd.clone();
-        let sc = scope.clone();
-        let oid = owner_id.clone();
-        let tier_col = tier_s.clone();
-
-        let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
-                return Ok(prev);
-            }
-            tx.execute(
-                "INSERT INTO tier_binding (
-                    scope, owner_id, tier, primary_provider_id, primary_model_id,
-                    default_thinking, fallback_provider_id, fallback_model_id,
-                    fallback_thinking, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(scope, owner_id, tier) DO UPDATE SET
-                    primary_provider_id = excluded.primary_provider_id,
-                    primary_model_id = excluded.primary_model_id,
-                    default_thinking = excluded.default_thinking,
-                    fallback_provider_id = excluded.fallback_provider_id,
-                    fallback_model_id = excluded.fallback_model_id,
-                    fallback_thinking = excluded.fallback_thinking,
-                    updated_at_ms = excluded.updated_at_ms",
-                (&sc, &oid, &tier_col, &p_prov, &p_mod, &p_th, &f_prov, &f_mod, &f_th, now),
-            )?;
-            let gseq: u64 =
-                tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
-                    r.get(0)
-                })?;
-            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
-            Ok(acceptance)
+        let binding = TierBindingInfo { tier, primary, fallback };
+        let owner = (scope.clone(), owner_id.clone());
+        let reply = self.store.write_with(move |tx, _| {
+            persistence::accept_in_tx(tx, &cmd, |tx| {
+                write_tier_in_tx(tx, &owner.0, &owner.1, &binding, now)?;
+                Ok(json!({ "revision": now.to_string() }))
+            })
         })?;
+        self.refresh_live_tiers((scope == "project").then_some(owner_id.as_str())).await;
+        Ok(reply)
+    }
 
-        // 按作用域与继承关系刷新受影响存活 Actor 的完整四档绑定表
-        // Refresh full 4-tier bindings for affected active SessionActors respecting scope inheritance.
-        let targets: Vec<(String, String, SessionActorHandle)> = {
-            let map = self.sessions.lock().expect("sessions");
-            map.iter()
-                .filter(|(_, st)| scope == "machine" || st.workspace_id == owner_id)
-                .map(|(sid, st)| (sid.clone(), st.workspace_id.clone(), st.handle.clone()))
+    /// Gives the running sessions the tier table again: those of one project, or all of them.
+    async fn refresh_live_tiers(&self, workspace_id: Option<&str>) {
+        let live: Vec<(String, String, SessionActorHandle)> = {
+            let sessions = self.sessions.lock().expect("sessions");
+            sessions
+                .iter()
+                .filter(|(_, state)| workspace_id.is_none_or(|id| state.workspace_id == id))
+                .map(|(sid, state)| (sid.clone(), state.workspace_id.clone(), state.handle.clone()))
                 .collect()
         };
-        for (sid, ws_id, handle) in targets {
-            if let Ok(snap) = handle.snapshot().await {
-                if let Ok(mut cfg) = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws_id)) {
-                    // 刷新绑定后按会话持久选择（explicit_model/thinking）重新解析，避免被档位默认值覆盖。
-                    // Re-apply the session's persisted selector after refreshing bindings so explicit
-                    // model/thinking survive an unrelated tier rebinding.
-                    let applied = match self.session_selector(&sid, snap.baseline.tier) {
-                        Ok(selector) => {
-                            self.keep_selected_model(&selector, &mut cfg.enabled_pool);
-                            match handle.refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool).await {
-                                Ok(()) => handle.update_baseline(selector).await.map_err(|e| e.to_string()),
-                                Err(e) => Err(e.to_string()),
-                            }
-                        }
-                        Err(e) => Err(e.to_string()),
-                    };
-                    if let Err(e) = applied {
-                        record_runtime_error(&self.dispatcher, &sid, None, "tier.set.apply", &e);
-                        self.stop_actor(&sid).await;
+        for (sid, workspace_id, actor) in live {
+            let Ok(snapshot) = actor.snapshot().await else { continue };
+            let tier = snapshot.baseline.tier;
+            let Ok(mut config) = self.load_tier_config(&sid, tier, Some(&workspace_id)) else { continue };
+            // The stored choice of the session goes on top again: a new binding does not undo an explicit model.
+            let applied = match self.session_selector(&sid, tier) {
+                Ok(selector) => {
+                    self.keep_selected_model(&selector, &mut config.enabled_pool);
+                    match actor.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await {
+                        Ok(()) => actor.update_baseline(selector).await.map(|_| ()).map_err(|e| e.to_string()),
+                        Err(error) => Err(error.to_string()),
                     }
                 }
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = applied {
+                record_runtime_error(&self.dispatcher, &sid, None, "tier.set.apply", &error);
+                self.stop_actor(&sid).await;
             }
         }
-
-        Ok(out)
     }
+}
+
+/// Sets what a tier stands for on this machine or in one project.
+pub(in crate::runtime_bridge) fn write_tier_in_tx(
+    tx: &Transaction<'_>,
+    scope: &str,
+    owner_id: &str,
+    binding: &TierBindingInfo,
+    now: i64,
+) -> std::result::Result<(), StoreError> {
+    let TierBindingInfo { tier, primary, fallback } = binding;
+    tx.execute(
+        "INSERT INTO tier_binding (
+            scope, owner_id, tier, primary_provider_id, primary_model_id, default_thinking,
+            fallback_provider_id, fallback_model_id, fallback_thinking, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(scope, owner_id, tier) DO UPDATE SET
+            primary_provider_id = excluded.primary_provider_id,
+            primary_model_id = excluded.primary_model_id,
+            default_thinking = excluded.default_thinking,
+            fallback_provider_id = excluded.fallback_provider_id,
+            fallback_model_id = excluded.fallback_model_id,
+            fallback_thinking = excluded.fallback_thinking,
+            updated_at_ms = excluded.updated_at_ms",
+        (
+            scope,
+            owner_id,
+            tier_to_str(*tier),
+            primary.provider_id.as_str(),
+            &primary.model_id,
+            thinking_to_str(primary.default_thinking),
+            fallback.as_ref().map(|f| f.provider_id.as_str()),
+            fallback.as_ref().map(|f| f.model_id.as_str()),
+            fallback.as_ref().map(|f| thinking_to_str(f.default_thinking)),
+            now,
+        ),
+    )?;
+    Ok(())
 }
 
 type TierRow = (String, String, String, String, Option<String>, Option<String>, Option<String>);
@@ -295,7 +239,7 @@ fn tier_rows(
     conn: &rusqlite::Connection,
     scope: &str,
     owner_id: &str,
-) -> std::result::Result<Vec<TierRow>, harness_store::StoreError> {
+) -> std::result::Result<Vec<TierRow>, StoreError> {
     let mut query = conn.prepare(
         "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
                 fallback_provider_id, fallback_model_id, fallback_thinking
