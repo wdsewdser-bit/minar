@@ -1026,7 +1026,7 @@ impl SessionToolRunner {
                 } else {
                     "已收集工具证据"
                 };
-                sections.push(format!("{label}：\n{}", bounded(&partial.tool_findings.join("\n\n"), 8000)));
+                sections.push(format!("{label}：\n{}", partial.recent_findings(8000)));
             }
             has_partial = !sections.is_empty();
             if has_partial {

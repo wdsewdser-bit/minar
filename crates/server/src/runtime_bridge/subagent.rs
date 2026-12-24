@@ -129,6 +129,27 @@ fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// The last `n` characters.
+fn bounded_tail(s: &str, n: usize) -> &str {
+    s.char_indices().rev().take(n).last().map_or("", |(start, _)| &s[start..])
+}
+
+/// The newest of `parts` that fit into `max` characters together, in their own order. The newest one is always there, cut at its end if it has to be.
+fn newest_within<'a>(parts: impl DoubleEndedIterator<Item = &'a str>, separator: &str, max: usize) -> String {
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for part in parts.rev() {
+        let size = part.chars().count() + if kept.is_empty() { 0 } else { separator.chars().count() };
+        if !kept.is_empty() && used + size > max {
+            break;
+        }
+        used += size;
+        kept.push(part);
+    }
+    kept.reverse();
+    bounded(&kept.join(separator), max)
+}
+
 async fn subagent_timeout(
     activity: &harness_providers::tool_activity::ToolActivity,
     timeout: Duration,

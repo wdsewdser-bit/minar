@@ -1,11 +1,17 @@
 //! What an unfinished child has produced so far: its text, tool evidence and usage.
 use super::*;
+use std::collections::VecDeque;
+
+/// How much of the running step's text is kept: twice this at most, always its end.
+const STEP_TEXT_BYTES: usize = 24_000;
+/// How many finished step texts and tool results are kept, always the latest.
+const KEPT_PARTS: usize = 16;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct SubagentPartialState {
     pub(super) current_text: String,
-    pub(super) completed_texts: Vec<String>,
-    pub(super) tool_findings: Vec<String>,
+    pub(super) completed_texts: VecDeque<String>,
+    pub(super) tool_findings: VecDeque<String>,
     pub(super) usage: Option<TokenUsage>,
     pub(super) actual_model: Option<String>,
     pub(super) usage_is_partial: bool,
@@ -14,29 +20,31 @@ pub(super) struct SubagentPartialState {
 
 impl SubagentPartialState {
     pub(super) fn push_delta(&mut self, delta: &str) {
-        if self.current_text.len() < 24_000 {
-            self.current_text.push_str(delta);
+        self.current_text.push_str(delta);
+        // Cut rarely: moving the text on every delta would cost more than the memory.
+        if self.current_text.len() > 2 * STEP_TEXT_BYTES {
+            let start = self.current_text.ceil_char_boundary(self.current_text.len() - STEP_TEXT_BYTES);
+            self.current_text.drain(..start);
         }
     }
 
     pub(super) fn finish_step_text(&mut self) {
         if !self.current_text.trim().is_empty() {
-            self.completed_texts.push(std::mem::take(&mut self.current_text));
+            push_bounded(&mut self.completed_texts, std::mem::take(&mut self.current_text));
         } else {
             self.current_text.clear();
         }
     }
 
     pub(super) fn push_tool_finding(&mut self, name: &str, input: &Value, output: &str) {
-        if self.tool_findings.len() >= 16 {
-            return;
-        }
         let args = bounded(&input.to_string(), 240);
         let excerpt = bounded(output, 1600);
-        self.tool_findings.push(format!(
-            "[{name}({args})]
-{excerpt}"
-        ));
+        push_bounded(&mut self.tool_findings, format!("[{name}({args})]\n{excerpt}"));
+    }
+
+    /// The latest tool results that fit into `max` characters.
+    pub(super) fn recent_findings(&self, max: usize) -> String {
+        newest_within(self.tool_findings.iter().map(String::as_str), "\n\n", max)
     }
 
     pub(super) fn add_usage(&mut self, u: TokenUsage) {
@@ -116,51 +124,67 @@ impl SubagentPartialState {
     }
 
     pub(super) fn render_partial(&self) -> Option<String> {
+        let texts = self.completed_texts.iter().chain(std::iter::once(&self.current_text));
+        let text = texts.filter(|text| !text.trim().is_empty()).map(String::as_str).collect::<Vec<_>>().join("\n");
         let mut sections = Vec::new();
-        let mut text_parts = self.completed_texts.clone();
-        if !self.current_text.trim().is_empty() {
-            text_parts.push(self.current_text.clone());
-        }
-        if !text_parts.is_empty() {
-            sections.push(format!(
-                "已输出部分判断：
-{}",
-                bounded(
-                    &text_parts.join(
-                        "
-"
-                    ),
-                    8000
-                )
-            ));
+        if !text.is_empty() {
+            sections.push(format!("已输出部分判断：\n{}", bounded_tail(&text, 8000)));
         }
         if !self.tool_findings.is_empty() {
-            sections.push(format!(
-                "已收集只读工具证据：
-{}",
-                bounded(
-                    &self.tool_findings.join(
-                        "
-
-"
-                    ),
-                    12000
-                )
-            ));
+            sections.push(format!("已收集只读工具证据：\n{}", self.recent_findings(12_000)));
         }
-        if sections.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "[未完成：子代理达到时间上限，以下为已获取的部分调查结果]
+        (!sections.is_empty())
+            .then(|| format!("[未完成：子代理达到时间上限，以下为已获取的部分调查结果]\n\n{}", sections.join("\n\n")))
+    }
+}
 
-{}",
-                sections.join(
-                    "
+fn push_bounded(parts: &mut VecDeque<String>, part: String) {
+    // A state from an older server can hold more.
+    while parts.len() >= KEPT_PARTS {
+        parts.pop_front();
+    }
+    parts.push_back(part);
+}
 
-"
-                )
-            ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unfinished_report_shows_the_latest_text_and_tool_results() {
+        let mut state = SubagentPartialState::default();
+        for step in 0..30 {
+            state.push_delta(&format!("text {step}. {}", "x".repeat(600)));
+            state.push_tool_finding("read", &json!({ "step": step }), &format!("result {step}."));
+            state.finish_step_text();
         }
+        state.push_delta("conclusion");
+
+        let report = state.render_partial().unwrap();
+
+        for latest in ["conclusion", "text 29.", "result 29.", "result 14."] {
+            assert!(report.contains(latest), "{latest} is missing: {report}");
+        }
+        for oldest in ["text 0.", "result 0.", "result 13."] {
+            assert!(!report.contains(oldest), "{oldest} should have made room: {report}");
+        }
+        assert!(report.find("result 14.") < report.find("result 29."));
+    }
+
+    #[test]
+    fn a_long_child_keeps_the_end_of_its_text_in_bounded_memory() {
+        let mut state = SubagentPartialState::default();
+        for _ in 0..40_000 {
+            state.push_delta("验证");
+        }
+        state.push_delta("conclusion");
+        assert!(state.current_text.ends_with("conclusion"));
+        assert!(state.current_text.len() <= 48_000);
+
+        for step in 0..1_000 {
+            state.finish_step_text();
+            state.push_delta(&format!("step {step}"));
+        }
+        assert_eq!(state.completed_texts.len(), 16);
     }
 }
