@@ -138,30 +138,11 @@ impl RuntimeService {
     }
 
     pub fn session_create(&self, device: &Device, params: Value) -> Result<Value> {
-        self.create_with_origin(device, params, None)
+        self.create_session(device, params, None)
     }
 
-    pub(super) fn create_with_origin(
-        &self,
-        device: &Device,
-        params: Value,
-        makefun: Option<&auto_makefun::Settings>,
-    ) -> Result<Value> {
-        let automation =
-            makefun.map(|cfg| automation::WorkflowAutomation::from_makefun_settings(cfg, Some(device.id.clone())));
-        self.create_with_automation_opt(device, params, automation.as_ref())
-    }
-
-    pub(super) fn create_with_automation(
-        &self,
-        device: &Device,
-        params: Value,
-        automation: &automation::WorkflowAutomation,
-    ) -> Result<Value> {
-        self.create_with_automation_opt(device, params, Some(automation))
-    }
-
-    fn create_with_automation_opt(
+    /// Creates a session, for an automation with its routes, its markers and its slots for subagents.
+    pub(super) fn create_session(
         &self,
         device: &Device,
         mut params: Value,

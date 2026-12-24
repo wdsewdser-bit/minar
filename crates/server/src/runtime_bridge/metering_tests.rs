@@ -41,13 +41,7 @@ async fn metering_every_round_has_usage_and_terminal_run() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < i + 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, i + 1).await;
     }
     f.service.store.read_with(|c| {
         assert_eq!(c.query_row("SELECT count(*) FROM run WHERE session_id=?1 AND state='succeeded' AND ended_at_ms IS NOT NULL",[&sid],|r|r.get::<_,i64>(0))?,3);
@@ -80,13 +74,7 @@ async fn failed_run_persists_partial_usage_without_a_context_sample() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     let (state, source, input, output, partial) = f.service.store.read_with(|c| Ok(c.query_row(
         "SELECT r.state,u.source,u.input_uncached,u.output_total,json_extract(u.native_json,'$.partial') FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1", [&sid],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, bool>(4)?)),
@@ -374,22 +362,13 @@ createInterface({input:process.stdin}).on('line', async line => {
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while cache_status()["reason"] != "awaiting_baseline" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("cold keeper before first model request");
+    f.until("the cold keeper before the first model request", || cache_status()["reason"] == "awaiting_baseline").await;
     clock.advance_ms(60_000);
     std::fs::write(f._dir.path().join("allow-start"), b"").unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while cache_status()["expires_at_ms"] != clock.now_ms() + TTL_MS {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the baseline of the first request, before any assistant text or final usage", || {
+        cache_status()["expires_at_ms"] == clock.now_ms() + TTL_MS
     })
-    .await
-    .expect("first request establishes baseline before assistant or final usage");
+    .await;
     assert!(f.events(&sid, "usage.recorded").is_empty());
     std::fs::write(f._dir.path().join("allow-assistant"), b"").unwrap();
 
@@ -667,13 +646,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let tool_ev = f
         .events(&sid, "tool.state")
@@ -815,13 +788,7 @@ async fn tool_state_meta_records_edit_success_and_stale_failure() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let events = f.events(&sid, "tool.state");
     let stale_ev = events

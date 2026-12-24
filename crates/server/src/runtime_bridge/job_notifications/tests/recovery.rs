@@ -170,13 +170,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
     script_reply(f);
     let job = jobs.register_job(JobKind::Exec, "lost receipt", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.requests.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("a request to the model", || !f.model.requests.lock().unwrap().is_empty()).await;
     f.service.turn_send(&f.admin, plain_message("queued-before-exit", &sid, "queued before the exit")).await.unwrap();
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(30), async {

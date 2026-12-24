@@ -1,22 +1,13 @@
 //! The prefetch outcome of a turn counts what that turn read, and nothing else.
 
 use super::*;
-use crate::runtime_bridge::test_support::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, until, Fixture};
 
 /// Pauses the next model step after its first event.
 fn hold_next_step(f: &Fixture) -> Arc<tokio::sync::Notify> {
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(Arc::clone(&gate));
     gate
-}
-
-async fn until(what: &str, done: impl Fn() -> bool) {
-    let waited = tokio::time::timeout(Duration::from_secs(20), async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    });
-    waited.await.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 async fn send(f: &Fixture, sid: &str, text: &str, skip_prefetch: bool) {

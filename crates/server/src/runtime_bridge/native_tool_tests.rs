@@ -455,13 +455,7 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&old_sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("legacy session must finish a new turn");
+    f.runs_finish(&old_sid, 1).await;
     assert_eq!(f.finalized(&old_sid).await["text"], "replayed-legacy");
     let replay = f.model.requests.lock().unwrap().last().unwrap().clone();
     let replay_wire = harness_providers::anthropic::build_anthropic_payload(&replay, &Default::default()).unwrap();
@@ -877,13 +871,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
     assert!(!f.events(&sid, "effort.changed").iter().any(|e| e["reason"] == "SLUMP_GUARD_ESCALATED"));
     assert!(f.events(&sid, "provider.warning").iter().any(|e| e["code"] == "SLUMP_GUARD_QUEUED"));
     f.service.turn_send(&f.admin,command("next",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Review the two intentional failures, no tools."}]}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let started = f.events(&sid, "run.started");
     assert_eq!(started[0]["tier"], "low");
     assert_eq!(started[1]["tier"], "med");
@@ -1270,13 +1258,7 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         let f = &f;
         let sid = &sid;
         async move {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while f.events(sid, "run.finished").len() < n {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            f.runs_finish(sid, n).await;
         }
     };
 

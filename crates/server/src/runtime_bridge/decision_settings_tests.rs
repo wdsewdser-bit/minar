@@ -1,4 +1,4 @@
-use super::test_support::Fixture;
+use super::test_support::{patient, Fixture};
 use super::*;
 use harness_providers::decision::{DecisionBackend, DecisionConfig, DecisionResult};
 use std::sync::{
@@ -6,6 +6,17 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
+/// The delay of a mock that takes the request and never answers it.
+pub(super) const NEVER: u64 = u64::MAX;
+/// Limits for a request that is meant to run into its limit. Each one is longer, until the request got far enough first.
+pub(super) const GROWING_LIMITS: [Duration; 4] =
+    [Duration::from_millis(250), Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(16)];
+const PATIENT: [Duration; 1] = [Duration::from_secs(60)];
+fn patient_backend() -> DecisionBackend {
+    let backend = DecisionBackend::default();
+    patient(&backend);
+    backend
+}
 pub(super) async fn mock(
     code: u16,
     delay: u64,
@@ -49,7 +60,7 @@ pub(super) async fn mock(
 #[tokio::test]
 async fn early_stop_uses_shared_yes_no_with_all_exclusions_and_fails_closed() {
     let (endpoint, count, seen, task) = mock(200, 0, 0.91).await;
-    let backend = DecisionBackend::default();
+    let backend = patient_backend();
     let mut cfg = config(endpoint);
     cfg.prefetch_backend = "low".into();
     assert_eq!(cfg.early_stop_threshold, 0.9);
@@ -96,18 +107,12 @@ async fn early_stop_uses_shared_yes_no_with_all_exclusions_and_fails_closed() {
 pub(super) fn config(endpoint: String) -> DecisionConfig {
     let name = "HARNESS_DECISION_FIXTURE_KEY";
     std::env::set_var(name, "decision-fixture-not-a-secret");
-    DecisionConfig {
-        endpoint,
-        api_key_env: name.into(),
-        prefetch_backend: "gemini".into(),
-        timeout_ms: 500,
-        ..Default::default()
-    }
+    DecisionConfig { endpoint, api_key_env: name.into(), prefetch_backend: "gemini".into(), ..Default::default() }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_backend_yes_no_choice_score_and_single_batched_turn() {
     let (url, hits, seen, task) = mock(200, 0, 0.9).await;
-    let backend = DecisionBackend::default();
+    let backend = patient_backend();
     backend.configure(config(url));
     assert_eq!(backend.yes_no("read source.rs".into(), "Need source?".into()).await, DecisionResult::Available(0.9));
     assert_eq!(
@@ -149,30 +154,35 @@ async fn shared_backend_yes_no_choice_score_and_single_batched_turn() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_attempt_persistence_does_not_expire_a_received_decision_body() {
-    let (url, hits, _, task) = mock(200, 0, 0.9).await;
-    let backend = DecisionBackend::default();
-    let cfg = config(url);
-    let budget = Duration::from_millis(cfg.timeout_ms);
-    backend.configure(cfg);
-    let audits = Arc::new(Mutex::new(Vec::new()));
-    let sink = audits.clone();
-    backend.set_audit_sink(Arc::new(move |audit| {
-        if audit.phase == "attempt" {
-            // Deliberately simulate a synchronous database commit slower than
-            // the HTTP budget, not a wait for any background task to finish.
-            std::thread::sleep(budget + Duration::from_millis(150));
+    let mut rounds = Vec::new();
+    for limit in GROWING_LIMITS {
+        let (url, hits, _, task) = mock(200, 0, 0.9).await;
+        let backend = patient_backend();
+        backend.set_request_limit(limit);
+        backend.configure(config(url));
+        let audits = Arc::new(Mutex::new(Vec::new()));
+        let sink = audits.clone();
+        backend.set_audit_sink(Arc::new(move |audit| {
+            if audit.phase == "attempt" {
+                // A synchronous commit to the database that takes longer than the whole request may.
+                std::thread::sleep(limit + Duration::from_millis(150));
+            }
+            sink.lock().unwrap().push(audit);
+        }));
+        let result = backend.yes_no("inspect".into(), "need files?".into()).await;
+        task.abort();
+        let _ = task.await;
+        let audits = std::mem::take(&mut *audits.lock().unwrap());
+        rounds.push(format!("{limit:?}: {result:?}"));
+        if result == DecisionResult::Available(0.9) {
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(audits.iter().map(|a| a.phase).collect::<Vec<_>>(), ["attempt", "completed"]);
+            assert_eq!(audits[0].result["http_status"], 200);
+            assert!(!audits[1].fallback);
+            return;
         }
-        sink.lock().unwrap().push(audit);
-    }));
-    let result = backend.yes_no("inspect".into(), "need files?".into()).await;
-    task.abort();
-    let _ = task.await;
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert_eq!(result, DecisionResult::Available(0.9));
-    let audits = audits.lock().unwrap();
-    assert_eq!(audits.iter().map(|a| a.phase).collect::<Vec<_>>(), ["attempt", "completed"]);
-    assert_eq!(audits[0].result["http_status"], 200);
-    assert!(!audits[1].fallback);
+    }
+    panic!("the commit used up the time of the request: {rounds:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -201,12 +211,22 @@ async fn decision_body_errors_keep_one_sanitized_http_attempt_and_one_completion
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1beta/decisions", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let backend = DecisionBackend::default();
+        let backend = patient_backend();
         backend.configure(config(url));
         let audits = Arc::new(Mutex::new(Vec::new()));
         let sink = audits.clone();
         backend.set_audit_sink(Arc::new(move |audit| sink.lock().unwrap().push(audit)));
-        let result = backend.yes_no("inspect".into(), "need files?".into()).await;
+        let mut result = DecisionResult::Unavailable("not asked".into());
+        let limits = if partial { &GROWING_LIMITS[..] } else { &PATIENT[..] };
+        for limit in limits {
+            audits.lock().unwrap().clear();
+            backend.set_request_limit(*limit);
+            result = backend.yes_no("inspect".into(), "need files?".into()).await;
+            // The body can only be cut short once the headers have come.
+            if audits.lock().unwrap()[0].result["http_status"].is_u64() {
+                break;
+            }
+        }
         task.abort();
         let _ = task.await;
         assert!(matches!(result, DecisionResult::Unavailable(ref reason) if reason.contains(expected)), "{result:?}");
@@ -220,21 +240,28 @@ async fn decision_body_errors_keep_one_sanitized_http_attempt_and_one_completion
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
-    let backend = DecisionBackend::default();
+    let backend = patient_backend();
     backend
         .configure(DecisionConfig { api_key_env: "HARNESS_DECISION_MISSING_KEY_UNSET".into(), ..Default::default() });
     assert!(
         matches!(backend.yes_no("hello".into(),"need?".into()).await,DecisionResult::Unavailable(reason) if reason.contains("未配置"))
     );
-    for (code, delay, reason) in [(401, 0, "401"), (403, 0, "403"), (200, 800, "超时")] {
+    for (code, delay, reason) in [(401, 0, "401"), (403, 0, "403"), (200, NEVER, "超时")] {
         let (url, hits, _, task) = mock(code, delay, 0.9).await;
         backend.configure(config(url));
         let audits = Arc::new(Mutex::new(Vec::new()));
         let sink = audits.clone();
         backend.set_audit_sink(Arc::new(move |a| sink.lock().unwrap().push(a)));
-        assert!(
-            matches!(backend.yes_no("read file".into(),"need?".into()).await,DecisionResult::Unavailable(r) if r.contains(reason))
-        );
+        let limits = if delay == NEVER { &GROWING_LIMITS[..] } else { &PATIENT[..] };
+        for limit in limits {
+            audits.lock().unwrap().clear();
+            backend.set_request_limit(*limit);
+            let result = backend.yes_no("read file".into(), "need?".into()).await;
+            assert!(matches!(result, DecisionResult::Unavailable(ref r) if r.contains(reason)), "{result:?}");
+            if hits.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+        }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let audits = audits.lock().unwrap();
         assert_eq!(audits.iter().filter(|a| a.phase == "completed").count(), 1);

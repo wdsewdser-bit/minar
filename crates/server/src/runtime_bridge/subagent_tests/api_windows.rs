@@ -179,13 +179,7 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let requests = provider.take_requests();
     let resumed = requests.iter().find(|r| r.session_id.as_str() == child).expect("resumed child request");
     let last = format!("{:?}", resumed.messages.last().unwrap().blocks);
@@ -209,13 +203,7 @@ async fn background_child_interruption_is_reported_and_listed_as_paused() {
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "woke".into() }]);
     f.service.turn_send(&f.admin, command("bg-pause", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate in background"}]}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the interruption wakes the parent");
+    f.runs_finish(&sid, 2).await;
     let ended = f.events(&sid, "subagent.failed");
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert_eq!(

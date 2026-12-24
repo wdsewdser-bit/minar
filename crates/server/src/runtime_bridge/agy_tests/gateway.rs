@@ -117,13 +117,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   .turn_send(&f.admin, command("turn-gw-off", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "hello native"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded");
     assert_eq!(captured_reqs.lock().unwrap().len(), 0);
     let native_calls_before = mock.calls.lock().unwrap().len();
@@ -141,13 +135,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   .turn_send(&f.admin, command("turn-gw-on", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "compute 40+2"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[1]["status"], "succeeded", "{:?}", f.events(&sid, "run.finished"));
     assert_eq!(
         mock.calls.lock().unwrap().len(),
@@ -199,13 +187,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
   .turn_send(&f.admin, command("turn-gw-err", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "trigger error"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
     let third_finish = &f.events(&sid, "run.finished")[2];
     assert_eq!(third_finish["status"], "failed", "{third_finish:?}");
     assert!(third_finish["reason"].as_str().unwrap_or("").contains("AGY_NO_REQUEST"), "{third_finish:?}");
@@ -258,13 +240,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
   .turn_send(&f.admin, command("sw-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "first question on native"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-pre-switch"));
 
     // Flip agy_gateway: off -> on
@@ -347,13 +323,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
   .turn_send(&f.admin, command("sw-t2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "multiply 7 and 6 on gateway"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[1]["status"], "succeeded");
     assert_eq!(
         mock.calls.lock().unwrap().len(),
@@ -388,13 +358,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
   .turn_send(&f.admin, command("sw-t3", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "continue on native cli"}]})))
   .await
   .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
     assert_eq!(f.events(&sid, "run.finished")[2]["status"], "succeeded");
 
     let t3_argv = mock.last_argv();
@@ -478,13 +442,7 @@ async fn agy_native_gets_the_turns_another_backend_answered() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() <= n {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, n + 1).await;
         assert_eq!(f.events(&sid, "run.finished")[n]["status"], "succeeded");
         if native {
             let raw = mock.stdin.lock().unwrap().last().cloned().unwrap_or_default();
@@ -750,13 +708,7 @@ async fn agy_gateway_context_new_opens_a_window_like_other_native_apis() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded", "{:?}", f.events(&sid, "run.finished"));
     assert_eq!(f.events(&sid, "context.activated").iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 1);
     {

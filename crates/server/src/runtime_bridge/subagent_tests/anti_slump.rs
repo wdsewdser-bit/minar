@@ -69,13 +69,7 @@ anchor line 2
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
 
     let reqs = provider.take_requests();
     let main_reqs: Vec<_> = reqs.iter().filter(|r| !r.run_id.as_str().contains("subagent")).collect();

@@ -1,11 +1,5 @@
-//! 运行时与供应商桥接层（W11）/ Runtime & provider bridge for harness-server (W11).
-//!
-//! 负责将 P1a 业务 RPC 连接到 SessionActorHandle、TierRouter、SmartSlicePrefetcher、
-//! ToolGateway、crates/context 笔记/rationale 校验与 RequestProvider，
-//! 并将流式活块与持久事件写入 harness-store 并经 Dispatcher 下发。
-//! Bridges P1a business RPCs to SessionActorHandle, TierRouter, SmartSlicePrefetcher,
-//! ToolGateway, crates/context extractors, and RequestProvider, persisting events and
-//! streaming live/finalized updates via Dispatcher.
+//! The sessions behind the RPC: it connects the business methods to the session actors, the providers, the tools and the
+//! context, stores what a turn does and sends it to the clients through the dispatcher.
 
 #[path = "tool_images.rs"]
 pub(crate) mod tool_images;
@@ -615,6 +609,8 @@ mod chatgpt_tests;
 pub(crate) mod tool_display;
 
 #[cfg(test)]
+mod behavior_gate_tests;
+#[cfg(test)]
 mod claude_channel_tests;
 #[cfg(test)]
 mod claude_rewind_tests;
@@ -622,8 +618,6 @@ mod claude_rewind_tests;
 mod claude_window_tests;
 #[cfg(test)]
 mod context_advice_tests;
-#[cfg(test)]
-mod d4_behavior_gate_tests;
 #[cfg(test)]
 mod decision_settings_tests;
 #[cfg(test)]

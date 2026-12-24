@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::test_support::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, until, Fixture};
 
 pub(super) const PROVIDER: &str = "claude-fixture";
 pub(super) const MODEL: &str = "claude-haiku-5-5";
@@ -286,13 +286,7 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
     finished(&f, &sid, 1).await;
     rt.quota_tick(auth::now_ms()).unwrap();
     // No turn runs behind this entry, so the parent learns that the child could not be told.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while child_notices(&f, &sid).is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the parent hears about the child");
+    until("the parent hears about the child", || !child_notices(&f, &sid).is_empty()).await;
     assert_eq!(child_notices(&f, &sid)[0]["state"], "not_reached");
     finished(&f, &sid, 3).await;
     rt.quota_tick(auth::now_ms()).unwrap();
@@ -962,13 +956,7 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.started_requests.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    until("a request to the model", || !f.model.started_requests.lock().unwrap().is_empty()).await;
     let payload = json!({"job_id":"quota.wrap:t","job_kind":"quota.wrap","status":"ready","summary":"QUOTA wrap up",
         "quota_account":"claude:sdk","provider_id":PROVIDER,"model_id":MODEL,"reset_at_ms":reset})
     .to_string();
@@ -1543,13 +1531,7 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         .extend(["saved-pause", "continuation"].map(|s| vec![ModelEvent::TextDelta { text: s.to_owned() }]));
     let account = gpt_account(&rt.registry).unwrap();
     rt.quota_tick_with_switch(now, Some(&account)).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while notices(&f, &sid, "quota.wrap").is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the quota notice", || !notices(&f, &sid, "quota.wrap").is_empty()).await;
     gate.notify_one();
     let runs = finished(&f, &sid, 2).await;
     // The paused original and the wrap turn can record run.finished in either order.
@@ -1807,4 +1789,20 @@ async fn persistent_run_on_credits_stays_until_subscription_recovers() {
     let (rows, wait) = credits_persistent_tick(true, true, true, true).await;
     assert_eq!(rows, 1);
     assert!(wait.is_some());
+}
+
+#[test]
+fn the_resume_text_names_the_subagents_when_only_they_were_paused() {
+    let names = vec!["art12".to_owned()];
+    let child_only = resume_summary(false, &names);
+    assert!(
+        child_only.starts_with("子代理 art12")
+            && child_only.contains("本会话自身没有暂停")
+            && child_only.contains("resume"),
+        "{child_only}"
+    );
+    assert!(!child_only.contains("请读账本继续"));
+    let own = resume_summary(true, &names);
+    assert!(own.starts_with(RESUME) && own.contains("以下子代理因额度收尾暂停：art12"));
+    assert_eq!(resume_summary(false, &[]), RESUME);
 }

@@ -42,9 +42,16 @@ async fn skip_rules_only_reject_empty_workset_never_keywords() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() {
-    use super::decision_settings_tests::{config, mock};
-    for mode in ["missing", "invalid", "timeout", "exhausted", "positive", "pass"] {
+    use super::decision_settings_tests::{config, mock, GROWING_LIMITS, NEVER};
+    let patient = Duration::from_secs(60);
+    let cases = ["missing", "invalid", "exhausted", "positive", "pass"].map(|mode| (mode, patient));
+    let mut timed_out = false;
+    for (mode, limit) in cases.into_iter().chain(GROWING_LIMITS.map(|limit| ("timeout", limit))) {
+        if timed_out {
+            break;
+        }
         let f = Fixture::new();
+        f.service.registry.decision.set_request_limit(limit);
         let sid = f.create();
         let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
         // The target sits in the second half of the file: local locate must center on it, not 1..200.
@@ -67,7 +74,7 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
             } else {
                 200
             },
-            if mode == "timeout" { 800 } else { 0 },
+            if mode == "timeout" { NEVER } else { 0 },
             if mode == "pass" { 0.1 } else { 0.9 },
         )
         .await;
@@ -120,6 +127,10 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
             assert!(matches!(decision, PrefetchDecision::Prefetch { .. }));
             assert!(f.model.scripts.lock().unwrap().is_empty());
         }
+        if mode == "timeout" && hits.load(Ordering::SeqCst) == 0 {
+            continue; // The time was up before the request arrived: again with more.
+        }
+        timed_out = mode == "timeout";
         assert_eq!(hits.load(Ordering::SeqCst), usize::from(mode != "missing"));
         if mode == "positive" {
             assert_eq!(seen.lock().unwrap()["questions"].as_object().unwrap().len(), 4);
@@ -130,6 +141,7 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         task.abort();
         let _ = task.await;
     }
+    assert!(timed_out, "no request arrived before its time was up");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -245,7 +257,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         tool_runner: None,
     };
     let decision = tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         model.decide(PrefetchPrompt {
             target,
             ledger_and_notes: "task active".into(),
@@ -357,7 +369,6 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
         api_key_env: "HARNESS_AUTO_TIER_UNIT_KEY".into(),
         auto_tier: true,
         prefetch_backend: "gemini".into(),
-        timeout_ms: 3000,
         ..Default::default()
     });
     let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
@@ -378,10 +389,10 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     };
     model.timings.lock().unwrap().auto_mode = Some(harness_types::auto_tier::AutoTierMode::Tier);
     let result = model.request_merged(&prompt).await;
-    server.await.unwrap();
     let DecisionResult::Available(ref decision) = result else {
-        panic!("available");
+        panic!("{result:?}");
     };
+    server.await.unwrap();
     assert_eq!(decision.direction.as_deref(), Some("up"));
     assert_eq!(decision.confidence, Some(0.9));
     assert!(

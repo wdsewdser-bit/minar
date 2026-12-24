@@ -134,7 +134,7 @@ async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_
 }
 
 #[harness_fixture_test::test]
-async fn p3_server_targeted_verify_toggle_byte_stability_and_evidence_slice_recovery() {
+async fn targeted_verify_keeps_the_prompt_bytes_and_evidence_slices_recover_the_rest() {
     use harness_types::features::{tool_surface_for_features, HarnessFeatures};
 
     let f = Fixture::new();
@@ -203,7 +203,7 @@ node mock_pytest.js %*
 
     let res_off = runner
         .execute(
-            CallId::new("p3-srv-off"),
+            CallId::new("srv-off"),
             "verify_targets".into(),
             json!({ "targets": ["tests/pkg/test_tv.py::test_fixed"] }),
             CancellationToken::new(),
@@ -219,7 +219,7 @@ node mock_pytest.js %*
     feat.lock().unwrap().targeted_verify = true;
     let res_on = runner
         .execute(
-            CallId::new("p3-srv-on"),
+            CallId::new("srv-on"),
             "run_code".into(),
             json!({
                 "code": r#"
@@ -251,7 +251,7 @@ node mock_pytest.js %*
 }
 
 #[harness_fixture_test::test]
-async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
+async fn traces_are_bundled_and_a_patch_carries_its_proof() {
     use harness_types::features::HarnessFeatures;
 
     let f = Fixture::new();
@@ -262,21 +262,21 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
     std::fs::write(root.join("src/calc.py"), "def div_zero():\n    x = 1\n    return x / 0\n").unwrap();
     std::fs::write(root.join("tests/test_calc.py"), "def test_ok(): pass\n").unwrap();
     std::fs::write(
-        root.join("mock_pytest_w11.js"),
+        root.join("mock_pytest.js"),
         "console.log('============================= test session starts =============================');\nconsole.log('collected 1 item');\nconsole.log('tests/test_calc.py::test_ok PASSED                                        [100%]');\nconsole.log('============================== 1 passed in 0.01s ==============================');\nprocess.exit(0);\n",
     )
     .unwrap();
     let bin = if cfg!(windows) {
-        std::fs::write(root.join("pytest_w11.cmd"), "@echo off\r\nnode mock_pytest_w11.js %*\r\n").unwrap();
-        ".\\pytest_w11.cmd"
+        std::fs::write(root.join("pytest_mock.cmd"), "@echo off\r\nnode mock_pytest.js %*\r\n").unwrap();
+        ".\\pytest_mock.cmd"
     } else {
-        std::fs::write(root.join("pytest_w11.sh"), "#!/bin/sh\nexec node mock_pytest_w11.js \"$@\"\n").unwrap();
+        std::fs::write(root.join("pytest_mock.sh"), "#!/bin/sh\nexec node mock_pytest.js \"$@\"\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(root.join("pytest_w11.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(root.join("pytest_mock.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        "./pytest_w11.sh"
+        "./pytest_mock.sh"
     };
 
     // 1. Flags off: patch_proof rejected, bash failure has no trace_bundle
@@ -301,7 +301,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
 
     let denied = runner
         .execute(
-            CallId::new("p3-pp-off"),
+            CallId::new("pp-off"),
             "patch_proof".into(),
             json!({ "action": "create", "paths": ["src/calc.py"] }),
             CancellationToken::new(),
@@ -316,7 +316,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
         "echo '  File \"src/calc.py\", line 3, in div_zero' >&2; exit 1"
     };
     let bash_off = runner
-        .execute(CallId::new("p3-tb-off"), "bash".into(), json!({ "cmd": fail_cmd }), CancellationToken::new())
+        .execute(CallId::new("tb-off"), "bash".into(), json!({ "cmd": fail_cmd }), CancellationToken::new())
         .await;
     let bash_off_json: Value = serde_json::from_str(&bash_off.output).unwrap();
     assert!(bash_off_json.get("trace_bundle").is_none());
@@ -329,9 +329,8 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
         guard.trace_bundling = true;
         guard.proof_carrying_patch = true;
     }
-    let bash_on = runner
-        .execute(CallId::new("p3-tb-on"), "bash".into(), json!({ "cmd": fail_cmd }), CancellationToken::new())
-        .await;
+    let bash_on =
+        runner.execute(CallId::new("tb-on"), "bash".into(), json!({ "cmd": fail_cmd }), CancellationToken::new()).await;
     let bash_on_json: Value = serde_json::from_str(&bash_on.output).unwrap();
     let tb = &bash_on_json["trace_bundle"];
     assert_eq!(tb["frames"][0]["path"], "src/calc.py");
@@ -340,7 +339,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
 
     let rc = runner
         .execute(
-            CallId::new("p3-pp-on"),
+            CallId::new("pp-on"),
             "run_code".into(),
             json!({
                 "code": r#"
@@ -367,7 +366,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
     let patch_id = rc_json["value"]["p"]["patch_id"].as_str().unwrap();
     let c2 = runner
         .execute(
-            CallId::new("p3-pp-stale"),
+            CallId::new("pp-stale"),
             "patch_proof".into(),
             json!({ "action": "verify", "patch_id": patch_id }),
             CancellationToken::new(),
@@ -383,7 +382,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn p1a_evidence_slice_classic_ptc_quota_metering_and_raw_failed_bash() {
+async fn evidence_slices_count_against_the_quota_and_show_the_raw_output_of_a_failed_command() {
     use harness_types::features::{tool_surface_for_features, HarnessFeatures};
 
     let f = Fixture::new();
@@ -421,12 +420,7 @@ process.exit(1);
 
     // Failed bash keeps stdout/stderr and attaches an evidence handle.
     let fail_off = runner
-        .execute(
-            CallId::new("p1a-fail-off"),
-            "bash".into(),
-            json!({ "cmd": "node fail_big.js" }),
-            CancellationToken::new(),
-        )
+        .execute(CallId::new("fail-off"), "bash".into(), json!({ "cmd": "node fail_big.js" }), CancellationToken::new())
         .await;
     let val_off: Value = serde_json::from_str(&fail_off.output).unwrap();
     assert_eq!(val_off["status"], "failed");
@@ -439,7 +433,7 @@ process.exit(1);
     // In PTC (run_code), h.evidence_slice remains reachable.
     let ptc_fail_off = runner
         .execute(
-            CallId::new("p1a-ptc-fail-off"),
+            CallId::new("ptc-fail-off"),
             "run_code".into(),
             json!({
                 "code": r#"return await h.bash("node fail_big.js");"#,
@@ -459,7 +453,7 @@ process.exit(1);
     // 2. Classic evidence_slice tail read + verify result is NOT re-archived into a new handle
     let classic_tail = runner
         .execute(
-            CallId::new("p1a-classic-tail"),
+            CallId::new("classic-tail"),
             "evidence_slice".into(),
             json!({ "handle": handle, "anchor": "tail", "limit": 256 }),
             CancellationToken::new(),
@@ -477,7 +471,7 @@ process.exit(1);
     // 3. PTC h.evidence_slice shares the same session ledger, quota, and metering (even with ref + handle)
     let ptc_head = runner
         .execute(
-            CallId::new("p1a-ptc-head"),
+            CallId::new("ptc-head"),
             "run_code".into(),
             json!({
                 "code": format!(r#"return await h.evidence_slice({{ handle: "{handle}", anchor: "head", offset: 0, limit: 512 }});"#),
@@ -502,7 +496,7 @@ process.exit(1);
     for i in 0..4 {
         let r = runner
             .execute(
-                CallId::new(format!("p1a-drain-{i}")),
+                CallId::new(format!("drain-{i}")),
                 "evidence_slice".into(),
                 json!({ "handle": handle, "anchor": "head", "offset": 0, "limit": 8192 }),
                 CancellationToken::new(),
@@ -512,7 +506,7 @@ process.exit(1);
     }
     let over_quota = runner
         .execute(
-            CallId::new("p1a-over-quota"),
+            CallId::new("over-quota"),
             "run_code".into(),
             json!({
                 "code": format!(r#"
@@ -539,7 +533,7 @@ process.exit(1);
 }
 
 #[tokio::test]
-async fn p1b_receipt_facts_default_off_and_cache_prefix_stable() {
+async fn receipt_facts_are_off_by_default_and_keep_the_cache_prefix() {
     use harness_types::features::tool_surface_for_features;
     use harness_types::{FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, ToolSurfaceMode};
 

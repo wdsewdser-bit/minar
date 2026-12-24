@@ -46,7 +46,7 @@ async fn both_unavailable_pair_entry_is_explicitly_not_ready() {
 }
 
 #[tokio::test]
-async fn r2_loopback_browser_login_requires_listener_origin_host_and_post() {
+async fn loopback_browser_login_requires_the_origin_and_host_of_the_listener_and_a_post() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let (_dir, mut server) = fixture();
@@ -81,7 +81,7 @@ async fn r2_loopback_browser_login_requires_listener_origin_host_and_post() {
 }
 
 #[tokio::test]
-async fn r2_browser_cookie_names_isolate_two_ports_even_in_same_store() {
+async fn browser_cookie_names_isolate_two_ports_even_in_the_same_store() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let (_dir, server) = fixture();

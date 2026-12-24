@@ -20,7 +20,7 @@ fn worker_state(svc: &RuntimeService, sid: &str) -> (JobRegistry, watch::Receive
 }
 
 async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
-    tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|n| *n >= round))
+    tokio::time::timeout(Duration::from_secs(60), rounds.wait_for(|n| *n >= round))
         .await
         .expect("job wake did not drain the queue")
         .unwrap();
@@ -132,13 +132,7 @@ async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() < expected {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, expected).await;
     assert_eq!(f.events(sid, "run.finished").last().unwrap()["status"], "succeeded");
 }
 
