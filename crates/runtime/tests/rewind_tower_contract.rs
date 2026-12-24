@@ -28,6 +28,8 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[path = "cases/request_bytes.rs"]
+mod request_bytes;
 #[path = "cases/rewind_squash_cost.rs"]
 mod rewind_squash_cost;
 
