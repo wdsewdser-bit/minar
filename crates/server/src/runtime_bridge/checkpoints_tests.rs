@@ -1,7 +1,11 @@
 //! The stored state of a native conversation.
 
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::{
+    backend_streams::tests::poll_with_a_busy_writer,
+    revert_target_tests::send,
+    w11_review_tests::{command, Fixture},
+};
 
 /// Make every read of a table fail the way a broken database does.
 fn hide_table(store: &Store, table: &str) {
@@ -38,4 +42,20 @@ async fn session_logs_report_a_failed_read_instead_of_no_logs() {
     hide_table(&f.service.store, "event");
 
     assert!(logs().is_err());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revert_and_compact_never_hold_the_worker_for_the_database() {
+    let f = Fixture::new();
+    let sid = f.create();
+    send(&f, &sid, "first").await;
+    send(&f, &sid, "second").await;
+    let change = |method, params| f.service.session_context_mutate(&f.admin, method, params);
+    for (method, mode) in [("session.compact", "skeletal_handoff"), ("session.revert", "both")] {
+        let params = command(method, json!({"session_id": sid, "expected_seq": f.seq(&sid), "mode": mode}));
+        let answer = poll_with_a_busy_writer(&f, change(method, params.clone()), || ()).await.unwrap();
+        assert_eq!(answer["seq"], f.seq(&sid), "{method}");
+        assert_eq!(change(method, params).await.unwrap(), answer, "{method}: a repeated request gets the same answer");
+    }
+    f.shutdown().await;
 }

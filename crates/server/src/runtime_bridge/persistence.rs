@@ -211,6 +211,15 @@ impl PreparedEvent {
     }
 }
 
+/// A read that may wait for a connection or the disk, off the worker thread.
+pub(super) async fn read_off_worker<T: Send + 'static>(
+    store: &Store,
+    read: impl FnOnce(&rusqlite::Connection) -> std::result::Result<T, harness_store::StoreError> + Send + 'static,
+) -> Result<T> {
+    let store = store.clone();
+    crate::blocking(move || Ok(store.read_with(read)?)).await
+}
+
 /// Queue an event of a running turn without waiting for its commit. It keeps its place among the other writes of
 /// the turn, whatever happens to the stream it came from. `done` runs on the writer thread and must not use the store.
 pub(super) fn queue_event(
