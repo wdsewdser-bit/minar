@@ -11,11 +11,11 @@ use futures_core::Stream;
 use harness_providers::anthropic::{count_cache_breakpoints, ANTHROPIC_CONTEXT_MANAGEMENT_BETA};
 use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
-    sse_bytes_to_model_stream_with_idle_timeout, validate_anthropic_effort, AnthropicConfig, AnthropicMaxEffort,
-    AnthropicProvider, AnthropicStreamDecoder, BoxFuture, CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig,
-    ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport,
-    HttpTransportError, ImageResolver, ModelStream, NormalizedUsage, RequestProvider, ReqwestTransport,
-    ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
+    sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder, BoxFuture,
+    CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
+    HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver,
+    ModelStream, NormalizedUsage, RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy,
+    SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -534,67 +534,37 @@ async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() 
     ));
 }
 
+/// `thinking` and `output_config` of a request to a Claude model at a level.
+fn claude_thinking(model: &str, level: ThinkingLevel) -> (Value, Value) {
+    let mut req = base_prepared_request("anthropic", model);
+    req.thinking = level;
+    let payload = AnthropicProvider::new(anthropic_test_config()).build_payload(&req).unwrap();
+    (payload["thinking"].clone(), payload["output_config"].clone())
+}
+
 #[test]
-fn anthropic_a1_model_thinking_mapping_and_unsupported_errors() {
-    let provider = AnthropicProvider::new(anthropic_test_config());
+fn a_claude_model_thinks_at_the_closest_level_it_has_and_shows_a_summary() {
+    use ThinkingLevel::{High, Low, Max, Medium, Off, Persistent, XHigh};
+    let at = |effort: &str| (json!({"type": "adaptive", "display": "summarized"}), json!({"effort": effort}));
 
-    // claude-opus-5-5: thinking 不能关 (Off -> CapabilityUnsupported); adaptive + low/medium/high/xhigh/max 均支持
-    let mut req_opus = base_prepared_request("anthropic", "claude-opus-5-5");
-    req_opus.thinking = ThinkingLevel::High;
-    let p_high = provider.build_payload(&req_opus).unwrap();
-    assert_eq!(p_high["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_high["output_config"], json!({"effort": "high"}));
+    for (level, effort) in [(Low, "low"), (Medium, "medium"), (High, "high"), (XHigh, "xhigh"), (Max, "max")] {
+        assert_eq!(claude_thinking("claude-opus-5-5", level), at(effort));
+    }
+    // Only ChatGPT has a level above Max.
+    assert_eq!(claude_thinking("claude-opus-5-5", Persistent), at("max"));
+    // This one has max but not xhigh.
+    assert_eq!(claude_thinking("claude-opus-4-6", XHigh), at("max"));
+    for model in ["claude-sonnet-5-5", "claude-haiku-5-5"] {
+        for level in [High, XHigh, Max] {
+            assert_eq!(claude_thinking(model, level), at("high"), "{model}");
+        }
+    }
 
-    req_opus.thinking = ThinkingLevel::XHigh;
-    let p_xhigh = provider.build_payload(&req_opus).unwrap();
-    assert_eq!(p_xhigh["output_config"], json!({"effort": "xhigh"}));
-    req_opus.thinking = ThinkingLevel::Max;
-    let p_max = provider.build_payload(&req_opus).unwrap();
-    assert_eq!(p_max["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_max["output_config"], json!({"effort": "max"}));
-
-    req_opus.thinking = ThinkingLevel::Off;
-    let err_opus_off = provider.build_payload(&req_opus).unwrap_err();
-    assert!(matches!(err_opus_off, ProviderError::CapabilityUnsupported { .. }));
-
-    // claude-sonnet-5-5: Off -> {"type":"between_tools"}（不带任何其它字段）；XHigh 支持且 effort <= high
-    let mut req_sonnet = base_prepared_request("anthropic", "claude-sonnet-5-5");
-    req_sonnet.thinking = ThinkingLevel::Off;
-    let p_sonnet_off = provider.build_payload(&req_sonnet).unwrap();
-    assert_eq!(p_sonnet_off["thinking"], json!({"type": "between_tools"}));
-    assert_eq!(p_sonnet_off["thinking"].as_object().unwrap().len(), 1);
-    assert!(p_sonnet_off.get("output_config").is_none());
-
-    req_sonnet.thinking = ThinkingLevel::Max;
-    let p_sonnet_xhigh = provider.build_payload(&req_sonnet).unwrap();
-    assert_eq!(p_sonnet_xhigh["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_sonnet_xhigh["output_config"], json!({"effort": "high"}));
-    assert!(matches!(
-        validate_anthropic_effort("claude-sonnet-5-5", AnthropicMaxEffort::High, "max"),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
-
-    // claude-haiku-5-5: Off -> {"type":"disabled"}；XHigh 支持且 effort <= high
-    let mut req_haiku = base_prepared_request("anthropic", "claude-haiku-5-5");
-    req_haiku.thinking = ThinkingLevel::Off;
-    let p_haiku_off = provider.build_payload(&req_haiku).unwrap();
-    assert_eq!(p_haiku_off["thinking"], json!({"type": "disabled"}));
-    assert!(p_haiku_off.get("output_config").is_none());
-
-    req_haiku.thinking = ThinkingLevel::XHigh;
-    let p_haiku_xhigh = provider.build_payload(&req_haiku).unwrap();
-    assert_eq!(p_haiku_xhigh["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(p_haiku_xhigh["output_config"], json!({"effort": "high"}));
-    assert!(matches!(
-        validate_anthropic_effort("claude-haiku-5-5", AnthropicMaxEffort::High, "xhigh"),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
-
-    // claude-fable-5-2: Off -> CapabilityUnsupported（绝不发 disabled）
-    let mut req_fable = base_prepared_request("anthropic", "claude-fable-5-2");
-    req_fable.thinking = ThinkingLevel::Off;
-    let err_fable = provider.build_payload(&req_fable).unwrap_err();
-    assert!(matches!(err_fable, ProviderError::CapabilityUnsupported { .. }));
+    // How a model stops thinking, and what the ones do that cannot.
+    assert_eq!(claude_thinking("claude-sonnet-5-5", Off), (json!({"type": "between_tools"}), Value::Null));
+    assert_eq!(claude_thinking("claude-haiku-5-5", Off), (json!({"type": "disabled"}), Value::Null));
+    assert_eq!(claude_thinking("claude-opus-5-5", Off), at("low"));
+    assert_eq!(claude_thinking("claude-fable-5-2", Off), at("low"));
 }
 
 #[test]
