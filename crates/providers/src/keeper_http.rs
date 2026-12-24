@@ -30,10 +30,10 @@ use crate::chat_completions::ChatCompletionsStreamDecoder;
 use crate::gemini_native::GeminiNativeStreamDecoder;
 use crate::responses::ResponsesStreamDecoder;
 use crate::stream::{
-    classify_http_failure, commits_output, compact_retry_reason, event_contains, is_idle_timeout, is_retryable,
-    notify_retry, HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
-    ReqwestTransport, RetryNotice, RetryObserver, RetryPolicy, SseDecoding, SseEventDecoder, SseParser,
-    DEFAULT_ERROR_BODY_TIMEOUT, DEFAULT_RESPONSE_HEADER_TIMEOUT,
+    classify_http_failure, commits_output, event_contains, is_idle_timeout, is_retryable, notify_retry, ClientOptions,
+    HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport,
+    RetryBudget, RetryObserver, RetryPolicy, SseDecoding, SseEventDecoder, SseParser, DEFAULT_ERROR_BODY_TIMEOUT,
+    DEFAULT_RESPONSE_HEADER_TIMEOUT, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
 };
 use crate::{BoxFuture, ModelStream};
 
@@ -44,6 +44,8 @@ const ATTACH_CHANNEL_CAPACITY: usize = 32;
 /// backoff retries can always call `http_reopen` without racing against active-stream eviction.
 const REOPEN_SPEC_TTL: Duration = Duration::from_secs(300);
 const MAX_REOPEN_SPECS: usize = 512;
+/// How long a finished stream waits for its reader.
+const FINISHED_STREAM_TTL: Duration = Duration::from_secs(120);
 pub const NATIVE_KEEPER_BACKEND: &str = "native-keeper";
 pub const KEEPER_FENCE_KIND: &str = "keeper_fence";
 
@@ -72,23 +74,28 @@ pub struct KeeperHttpOpen {
     pub idle_timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_gen_id: Option<String>,
+    /// A redirect is an error: the request must not reach another host. A keeper of an older build ignores this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_redirects: bool,
 }
 
 impl KeeperHttpOpen {
-    pub fn from_spec(
-        spec: &HttpRequestSpec,
-        timeouts: HttpTimeoutConfig,
-        idle_timeout: Duration,
-        agy_gen_id: Option<String>,
-    ) -> Self {
+    fn new(request: &KeeperModelRequest, agy_gen_id: Option<String>) -> Self {
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let idle_timeout = request.timeouts.stream_idle_timeout;
+        // The AGY gateway on this machine gives up by itself (Go 300 s < Node 315 s < Rust 330 s), so a gateway that
+        // stays silent for longer hangs.
+        let local_gateway = request.decoder.is_gemini() && is_loopback_url(&request.spec.url);
+        let header_timeout = if local_gateway { idle_timeout } else { DEFAULT_RESPONSE_HEADER_TIMEOUT };
         Self {
-            url: spec.url.clone(),
-            headers: spec.headers.clone(),
-            body: spec.body.clone(),
-            connect_timeout_ms: timeouts.connect_timeout.as_millis().min(u64::MAX as u128) as u64,
-            header_timeout_ms: DEFAULT_RESPONSE_HEADER_TIMEOUT.as_millis().min(u64::MAX as u128) as u64,
-            idle_timeout_ms: idle_timeout.as_millis().min(u64::MAX as u128) as u64,
+            url: request.spec.url.clone(),
+            headers: request.spec.headers.clone(),
+            body: request.spec.body.clone(),
+            connect_timeout_ms: millis(request.timeouts.connect_timeout),
+            header_timeout_ms: millis(header_timeout),
+            idle_timeout_ms: millis(idle_timeout),
             agy_gen_id,
+            no_redirects: !request.follow_redirects,
         }
     }
 
@@ -105,6 +112,14 @@ impl KeeperHttpOpen {
 
     pub fn header_timeout(&self) -> Duration {
         Duration::from_millis(self.header_timeout_ms.max(1_000))
+    }
+
+    fn client_options(&self) -> ClientOptions {
+        ClientOptions {
+            connect_timeout: self.timeouts().connect_timeout,
+            loopback: is_loopback_url(&self.url),
+            follow_redirects: !self.no_redirects,
+        }
     }
 }
 
@@ -199,33 +214,26 @@ impl KeeperHttpFrame {
         }
     }
 
-    fn into_retry_parts(self, is_gemini: bool) -> (ProviderError, bool, Option<u64>, bool) {
+    fn into_retry_parts(self, is_gemini: bool) -> (ProviderError, bool, Option<u64>) {
         match self {
             Self::Error { status: Some(status), retry_after_ms, body, .. } => {
                 let failure = HttpStatusFailure { status, body: body.unwrap_or_default(), retry_after_ms };
-                let lower_body = failure.body.to_ascii_lowercase();
-                let is_agy_header_timeout = matches!(status, 502 | 504)
-                    && (lower_body.contains("timeout awaiting response headers")
-                        || lower_body.contains("agy_timeout")
-                        || lower_body.contains("timed out waiting for gemini"));
-                let (mapped, retryable, after) = if is_gemini {
+                if is_gemini {
                     crate::gemini_native::classify_gemini_http_failure(failure)
                 } else {
-                    HttpTransportError::Status(failure).into_retry_parts()
-                };
-                (mapped, retryable, after, is_agy_header_timeout)
+                    classify_http_failure(failure)
+                }
             }
             Self::Error { message, retryable, .. } => {
                 if message == "cancelled" {
-                    return (ProviderError::Cancelled, false, None, false);
+                    return (ProviderError::Cancelled, false, None);
                 }
-                let is_header_timeout = message.starts_with("no response headers after ");
                 if message == "Upstream echoed a credential; response suppressed" {
-                    return (ProviderError::Protocol { message }, false, None, false);
+                    return (ProviderError::Protocol { message }, false, None);
                 }
-                (ProviderError::Transport { message, retryable }, retryable, None, is_header_timeout)
+                (ProviderError::Transport { message, retryable }, retryable, None)
             }
-            _ => (ProviderError::Protocol { message: "unexpected keeper http frame".to_owned() }, false, None, false),
+            _ => (ProviderError::Protocol { message: "unexpected keeper http frame".to_owned() }, false, None),
         }
     }
 }
@@ -303,45 +311,6 @@ impl NativeDecoderSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NativeRetrySpec {
-    pub max_retries: u32,
-    pub initial_backoff_ms: u64,
-    pub max_backoff_ms: u64,
-    #[serde(default = "default_multiplier")]
-    pub multiplier: f64,
-    pub attempt: u32,
-    pub header_timeout_elapsed_ms: u64,
-    pub max_header_timeout_retry_total_ms: u64,
-}
-
-fn default_multiplier() -> f64 {
-    2.0
-}
-
-impl NativeRetrySpec {
-    pub fn from_policy(policy: &RetryPolicy, max_header_timeout_retry_total: Duration) -> Self {
-        Self {
-            max_retries: policy.max_retries,
-            initial_backoff_ms: policy.initial_backoff_ms,
-            max_backoff_ms: policy.max_backoff_ms,
-            multiplier: policy.multiplier,
-            attempt: 0,
-            header_timeout_elapsed_ms: 0,
-            max_header_timeout_retry_total_ms: max_header_timeout_retry_total.as_millis().min(u64::MAX as u128) as u64,
-        }
-    }
-
-    pub fn policy(&self) -> RetryPolicy {
-        RetryPolicy {
-            max_retries: self.max_retries,
-            initial_backoff_ms: self.initial_backoff_ms,
-            max_backoff_ms: self.max_backoff_ms,
-            multiplier: self.multiplier,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NativeStreamHandoff {
     pub stream_id: String,
     pub cut_offset: u64,
@@ -349,7 +318,7 @@ pub struct NativeStreamHandoff {
     pub idle_timeout_ms: u64,
     pub decoder: NativeDecoderSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_spec: Option<NativeRetrySpec>,
+    pub retry_spec: Option<RetryBudget>,
 }
 
 /// Tracks active keeper-hosted native streams per session so hot-deploy pre-drain can fence,
@@ -501,7 +470,6 @@ struct StreamBufferState {
     body_error: Option<KeeperHttpFrame>,
     attachment_gen: u64,
     fenced_deploy: Option<u64>,
-    finished_and_drained: bool,
 }
 
 struct ManagedHttpStream {
@@ -509,12 +477,22 @@ struct ManagedHttpStream {
     state: Mutex<StreamBufferState>,
     notify: Notify,
     cancel: CancellationToken,
+    /// Set when the reader has everything or nobody will read any more: the buffer can go.
+    drained: CancellationToken,
     agy_gen_id: Option<String>,
     gen_hooks: Option<GenRefHooks>,
     released_gen: AtomicBool,
 }
 
 impl ManagedHttpStream {
+    /// Stops the upstream request; nobody reads the rest.
+    fn give_up(&self) {
+        self.cancel.cancel();
+        self.drained.cancel();
+        self.notify.notify_waiters();
+        self.release_gen_once();
+    }
+
     fn release_gen_once(&self) {
         if !self.released_gen.swap(true, Ordering::AcqRel) {
             if let (Some(gen_id), Some(hooks)) = (&self.agy_gen_id, &self.gen_hooks) {
@@ -536,7 +514,7 @@ pub struct HttpStreamHub {
     streams: Arc<Mutex<HashMap<String, Arc<ManagedHttpStream>>>>,
     reopen_specs: Arc<Mutex<HashMap<String, (KeeperHttpOpen, tokio::time::Instant)>>>,
     seq: Arc<AtomicU64>,
-    transport_factory: Arc<dyn Fn(&str, HttpTimeoutConfig, Duration) -> Arc<dyn HttpTransport> + Send + Sync>,
+    transport_factory: Arc<dyn Fn(&KeeperHttpOpen) -> Arc<dyn HttpTransport> + Send + Sync>,
     gen_hooks: Option<GenRefHooks>,
 }
 
@@ -564,33 +542,17 @@ fn retain_reopen_spec(
 
 impl HttpStreamHub {
     pub fn new(gen_hooks: Option<GenRefHooks>) -> Self {
-        let client_pool: Arc<Mutex<HashMap<(u64, bool), reqwest::Client>>> = Arc::new(Mutex::new(HashMap::new()));
+        let clients: Mutex<HashMap<ClientOptions, reqwest::Client>> = Mutex::new(HashMap::new());
         Self {
             streams: Arc::new(Mutex::new(HashMap::new())),
             reopen_specs: Arc::new(Mutex::new(HashMap::new())),
             seq: Arc::new(AtomicU64::new(1)),
-            transport_factory: Arc::new(move |url, timeouts, header_timeout| {
-                let loopback = is_loopback_url(url);
-                let connect_ms = timeouts.connect_timeout.as_millis().min(u64::MAX as u128) as u64;
-                let client = {
-                    let mut pool = client_pool.lock().unwrap();
-                    pool.entry((connect_ms, loopback))
-                        .or_insert_with(|| {
-                            let mut builder = reqwest::Client::builder()
-                                .connect_timeout(timeouts.connect_timeout)
-                                .pool_max_idle_per_host(if loopback { 16 } else { 8 })
-                                .pool_idle_timeout(Duration::from_secs(30))
-                                .tcp_keepalive(Some(Duration::from_secs(30)));
-                            if loopback {
-                                builder = builder.no_proxy();
-                            }
-                            builder.build().expect("keeper pooled reqwest client builder should succeed")
-                        })
-                        .clone()
-                };
+            transport_factory: Arc::new(move |req| {
+                let options = req.client_options();
+                let client = clients.lock().unwrap().entry(options).or_insert_with(|| options.build()).clone();
                 Arc::new(
                     ReqwestTransport::with_client(client)
-                        .with_response_timeouts(header_timeout, DEFAULT_ERROR_BODY_TIMEOUT),
+                        .with_response_timeouts(req.header_timeout(), DEFAULT_ERROR_BODY_TIMEOUT),
                 )
             }),
             gen_hooks,
@@ -602,7 +564,7 @@ impl HttpStreamHub {
             streams: Arc::new(Mutex::new(HashMap::new())),
             reopen_specs: Arc::new(Mutex::new(HashMap::new())),
             seq: Arc::new(AtomicU64::new(1)),
-            transport_factory: Arc::new(move |_, _, _| Arc::clone(&transport)),
+            transport_factory: Arc::new(move |_| Arc::clone(&transport)),
             gen_hooks: None,
         }
     }
@@ -630,15 +592,15 @@ impl HttpStreamHub {
                 body_error: None,
                 attachment_gen: 0,
                 fenced_deploy: None,
-                finished_and_drained: false,
             }),
             notify: Notify::new(),
             cancel: cancel.clone(),
+            drained: CancellationToken::new(),
             released_gen: AtomicBool::new(false),
         });
         self.streams.lock().unwrap().insert(id.clone(), Arc::clone(&entry));
 
-        let transport = (self.transport_factory)(&req.url, req.timeouts(), req.header_timeout());
+        let transport = (self.transport_factory)(&req);
         let idle_timeout = Duration::from_millis(req.idle_timeout_ms.max(1_000));
         let spec = req.to_spec();
         let secrets = spec.secrets();
@@ -745,21 +707,8 @@ impl HttpStreamHub {
             // Release AGY generation refcount as soon as the upstream HTTP connection finishes.
             entry.release_gen_once();
 
-            // Retain completed stream briefly for late handoff attach, then reap automatically.
-            let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-            loop {
-                {
-                    let st = entry.state.lock().unwrap();
-                    if st.finished_and_drained {
-                        break;
-                    }
-                }
-                let now = tokio::time::Instant::now();
-                if now >= reap_deadline {
-                    break;
-                }
-                let _ = tokio::time::timeout(reap_deadline - now, entry.notify.notified()).await;
-            }
+            // Keep the finished stream for a while: after a hot switch the new server still reads it.
+            let _ = tokio::time::timeout(FINISHED_STREAM_TTL, entry.drained.cancelled()).await;
             streams_map.lock().unwrap().remove(&stream_id);
         });
 
@@ -817,7 +766,7 @@ impl HttpStreamHub {
             loop {
                 let notified = entry.notify.notified();
                 let next_frame: Option<(KeeperHttpFrame, bool)> = {
-                    let mut st = entry.state.lock().unwrap();
+                    let st = entry.state.lock().unwrap();
                     if st.attachment_gen != my_gen {
                         break;
                     }
@@ -828,9 +777,8 @@ impl HttpStreamHub {
                                 Some((KeeperHttpFrame::Head { status: *status, headers: headers.clone() }, false))
                             }
                             StreamHeadState::Failed(err) => {
-                                let cloned = err.clone();
-                                st.finished_and_drained = true;
-                                Some((cloned, true))
+                                entry.drained.cancel();
+                                Some((err.clone(), true))
                             }
                             StreamHeadState::Pending => {
                                 if let Some(deploy_id) = st.fenced_deploy {
@@ -875,10 +823,10 @@ impl HttpStreamHub {
                         if found.is_some() {
                             found
                         } else if st.eof {
-                            st.finished_and_drained = true;
+                            entry.drained.cancel();
                             Some((KeeperHttpFrame::Eof { total_bytes: st.total_bytes }, true))
                         } else if let Some(err) = st.body_error.clone() {
-                            st.finished_and_drained = true;
+                            entry.drained.cancel();
                             Some((err, true))
                         } else {
                             None
@@ -917,7 +865,7 @@ impl HttpStreamHub {
         };
         let fenced = {
             let mut st = entry.state.lock().unwrap();
-            if !st.replayable || st.finished_and_drained {
+            if !st.replayable || entry.drained.is_cancelled() {
                 false
             } else {
                 st.fenced_deploy = Some(deploy_id);
@@ -943,14 +891,9 @@ impl HttpStreamHub {
 
     pub fn cancel_stream(&self, stream_id: &str) {
         self.reopen_specs.lock().unwrap().remove(stream_id);
-        if let Some(entry) = self.streams.lock().unwrap().remove(stream_id) {
-            entry.cancel.cancel();
-            {
-                let mut st = entry.state.lock().unwrap();
-                st.finished_and_drained = true;
-            }
-            entry.notify.notify_waiters();
-            entry.release_gen_once();
+        let entry = self.streams.lock().unwrap().remove(stream_id);
+        if let Some(entry) = entry {
+            entry.give_up();
         }
     }
 
@@ -959,13 +902,7 @@ impl HttpStreamHub {
         let entries: Vec<Arc<ManagedHttpStream>> =
             self.streams.lock().unwrap().drain().map(|(_, entry)| entry).collect();
         for entry in entries {
-            entry.cancel.cancel();
-            {
-                let mut st = entry.state.lock().unwrap();
-                st.finished_and_drained = true;
-            }
-            entry.notify.notify_waiters();
-            entry.release_gen_once();
+            entry.give_up();
         }
     }
 }
@@ -1062,7 +999,7 @@ struct KeeperModelStream {
     cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
     idle_timeout_ms: u64,
     decoder_spec: NativeDecoderSpec,
-    retry_spec: NativeRetrySpec,
+    budget: RetryBudget,
     retry_observer: Option<RetryObserver>,
     agy_rotator: Option<AgyAccountRotator>,
     decoding: SseDecoding<Box<dyn SseEventDecoder>>,
@@ -1163,7 +1100,7 @@ impl KeeperModelStream {
             head_received,
             idle_timeout_ms: self.idle_timeout_ms,
             decoder: self.decoder_spec.clone(),
-            retry_spec: (!head_received).then(|| self.retry_spec.clone()),
+            retry_spec: Some(self.budget.clone()),
         };
         ModelEvent::NativeItemCaptured {
             item: NativeItem {
@@ -1192,14 +1129,13 @@ impl KeeperModelStream {
         err: ProviderError,
         retryable: bool,
         retry_after_ms: Option<u64>,
-        is_header_timeout: bool,
         attempt_started: Option<tokio::time::Instant>,
     ) {
         let used = self.committed || self.pending_events.iter().any(commits_output);
         let outcome = if used || is_idle_timeout(&err) {
             Err(err)
         } else {
-            self.handle_retryable_failure(err, retryable, retry_after_ms, is_header_timeout, attempt_started)
+            self.handle_retryable_failure(err, retryable, retry_after_ms, attempt_started)
         };
         if let Err(err) = outcome {
             self.phase = KeeperStreamPhase::Failed { err: Some(err) };
@@ -1208,7 +1144,7 @@ impl KeeperModelStream {
 
     fn handle_decode_failure(&mut self, err: ProviderError) {
         let retryable = is_retryable(&err);
-        self.handle_stream_failure(err, retryable, None, false, None);
+        self.handle_stream_failure(err, retryable, None, None);
     }
 
     fn handle_head_error(
@@ -1216,9 +1152,8 @@ impl KeeperModelStream {
         frame: KeeperHttpFrame,
         attempt_started: tokio::time::Instant,
     ) -> Result<(), ProviderError> {
-        let (mapped, retryable, retry_after_ms, is_header_timeout) =
-            frame.into_retry_parts(self.decoder_spec.is_gemini());
-        self.handle_retryable_failure(mapped, retryable, retry_after_ms, is_header_timeout, Some(attempt_started))
+        let (mapped, retryable, retry_after_ms) = frame.into_retry_parts(self.decoder_spec.is_gemini());
+        self.handle_retryable_failure(mapped, retryable, retry_after_ms, Some(attempt_started))
     }
 
     fn handle_retryable_failure(
@@ -1226,7 +1161,6 @@ impl KeeperModelStream {
         mapped: ProviderError,
         retryable: bool,
         retry_after_ms: Option<u64>,
-        is_header_timeout: bool,
         attempt_started: Option<tokio::time::Instant>,
     ) -> Result<(), ProviderError> {
         if let Some(rotator) = &mut self.agy_rotator {
@@ -1248,8 +1182,7 @@ impl KeeperModelStream {
                 Some(AgyRotateOutcome::Rotated(next)) if rotator.attempted.insert(next.key.clone()) => {
                     rotator.current_key = next.key;
                     let request = StreamRequest::Open(open_as_account(&rotator.base_open, &next.slot));
-                    self.retry_spec.attempt = 0;
-                    self.retry_spec.header_timeout_elapsed_ms = 0;
+                    self.budget.reset();
                     self.pending_events.clear();
                     self.phase = KeeperStreamPhase::Reopening { fut: self.replace_stream(request) };
                     return Ok(());
@@ -1259,29 +1192,8 @@ impl KeeperModelStream {
                 None => {}
             }
         }
-        if is_header_timeout {
-            if let Some(started) = attempt_started {
-                let elapsed_ms =
-                    started.elapsed().max(Duration::from_millis(1)).as_millis().min(u64::MAX as u128) as u64;
-                self.retry_spec.header_timeout_elapsed_ms =
-                    self.retry_spec.header_timeout_elapsed_ms.saturating_add(elapsed_ms);
-            }
-            if self.retry_spec.header_timeout_elapsed_ms >= self.retry_spec.max_header_timeout_retry_total_ms {
-                return Err(mapped);
-            }
-        }
-        if !retryable || self.retry_spec.attempt >= self.retry_spec.max_retries {
-            return Err(mapped);
-        }
-        let policy = self.retry_spec.policy();
-        let delay = policy.delay_for_attempt(self.retry_spec.attempt, retry_after_ms);
-        self.retry_spec.attempt += 1;
-        let notice = RetryNotice {
-            attempt: self.retry_spec.attempt,
-            max_retries: self.retry_spec.max_retries,
-            delay_ms: delay.as_millis().min(u64::MAX as u128) as u64,
-            reason: compact_retry_reason(&mapped),
-        };
+        let waited = attempt_started.map(|started| started.elapsed());
+        let (notice, delay) = self.budget.next(mapped, retryable, retry_after_ms, waited)?;
         if let Some(obs) = &self.retry_observer {
             obs(notice);
         } else {
@@ -1351,7 +1263,7 @@ impl Stream for KeeperModelStream {
                                 message: "keeper http attachment closed before response headers".to_owned(),
                                 retryable: true,
                             };
-                            this.handle_stream_failure(err, true, None, false, Some(started));
+                            this.handle_stream_failure(err, true, None, Some(started));
                         }
                         Poll::Ready(Some(KeeperHttpFrame::Head { status, headers })) => {
                             if (200..300).contains(&status) {
@@ -1463,7 +1375,7 @@ impl Stream for KeeperModelStream {
                             };
                         }
                         Poll::Ready(Some(err_frame @ KeeperHttpFrame::Error { .. })) => {
-                            let (mapped, _, _, _) = err_frame.into_retry_parts(this.decoder_spec.is_gemini());
+                            let (mapped, _, _) = err_frame.into_retry_parts(this.decoder_spec.is_gemini());
                             this.phase = KeeperStreamPhase::Done;
                             return Poll::Ready(Some(Err(mapped)));
                         }
@@ -1478,7 +1390,7 @@ impl Stream for KeeperModelStream {
                                 message: "keeper http attachment closed unexpectedly".to_owned(),
                                 retryable: true,
                             };
-                            this.handle_stream_failure(err, true, None, false, None);
+                            this.handle_stream_failure(err, true, None, None);
                         }
                         Poll::Ready(Some(KeeperHttpFrame::Head { .. })) => {}
                         Poll::Ready(Some(KeeperHttpFrame::Chunk { offset, data_b64 })) => {
@@ -1509,9 +1421,9 @@ impl Stream for KeeperModelStream {
                             }
                         }
                         Poll::Ready(Some(err_frame @ KeeperHttpFrame::Error { .. })) => {
-                            let (mapped, retryable, retry_after_ms, is_header_timeout) =
+                            let (mapped, retryable, retry_after_ms) =
                                 err_frame.into_retry_parts(this.decoder_spec.is_gemini());
-                            this.handle_stream_failure(mapped, retryable, retry_after_ms, is_header_timeout, None);
+                            this.handle_stream_failure(mapped, retryable, retry_after_ms, None);
                         }
                     }
                 }
@@ -1520,54 +1432,55 @@ impl Stream for KeeperModelStream {
     }
 }
 
+/// One model request for the keeper: what to send and how to read, wait for and retry the answer.
+pub struct KeeperModelRequest {
+    pub spec: HttpRequestSpec,
+    pub decoder: NativeDecoderSpec,
+    pub timeouts: HttpTimeoutConfig,
+    pub retry_policy: RetryPolicy,
+    /// The longest wait for response headers over all attempts.
+    pub max_header_wait: Duration,
+    /// Off: a redirect is an error, so that the request cannot reach another host.
+    pub follow_redirects: bool,
+    /// Another AGY account takes over when this one is used up.
+    pub agy_accounts: Option<Arc<crate::agy_accounts::AgyAccountSession>>,
+    pub retry_observer: Option<RetryObserver>,
+}
+
+impl KeeperModelRequest {
+    pub fn new(spec: HttpRequestSpec, decoder: NativeDecoderSpec) -> Self {
+        Self {
+            spec,
+            decoder,
+            timeouts: HttpTimeoutConfig::default(),
+            retry_policy: RetryPolicy::default(),
+            max_header_wait: MAX_HEADER_TIMEOUT_RETRY_TOTAL,
+            follow_redirects: true,
+            agy_accounts: None,
+            retry_observer: None,
+        }
+    }
+}
+
 /// Open a new keeper-hosted native model stream (non-blocking: returns immediately before
 /// upstream response headers arrive, so the turn is fenceable even during long TTFT waits).
 pub async fn open_keeper_model_stream(
     ctx: NativeStreamContext,
-    spec: HttpRequestSpec,
-    timeouts: HttpTimeoutConfig,
-    idle_timeout: Duration,
-    policy: RetryPolicy,
-    max_header_timeout_retry_total: Duration,
-    decoder_spec: NativeDecoderSpec,
-    retry_observer: Option<RetryObserver>,
+    request: KeeperModelRequest,
     cancel: CancellationToken,
 ) -> Result<ModelStream, ProviderError> {
-    open_keeper_model_stream_with_agy_accounts(
-        ctx,
+    let base_open = KeeperHttpOpen::new(&request, ctx.agy_gen_id.clone());
+    let KeeperModelRequest {
         spec,
+        decoder: decoder_spec,
         timeouts,
-        idle_timeout,
-        policy,
-        max_header_timeout_retry_total,
-        decoder_spec,
-        None,
+        retry_policy,
+        max_header_wait,
+        agy_accounts,
         retry_observer,
-        cancel,
-    )
-    .await
-}
-
-/// Open a new keeper-hosted native model stream with optional AGY multi-account rotation.
-pub async fn open_keeper_model_stream_with_agy_accounts(
-    ctx: NativeStreamContext,
-    spec: HttpRequestSpec,
-    timeouts: HttpTimeoutConfig,
-    idle_timeout: Duration,
-    policy: RetryPolicy,
-    max_header_timeout_retry_total: Duration,
-    decoder_spec: NativeDecoderSpec,
-    agy_accounts: Option<Arc<crate::agy_accounts::AgyAccountSession>>,
-    retry_observer: Option<RetryObserver>,
-    cancel: CancellationToken,
-) -> Result<ModelStream, ProviderError> {
+        ..
+    } = request;
     let decoding = SseDecoding::new(decoder_spec.build(), Some(spec.secrets()));
-    let mut base_open = KeeperHttpOpen::from_spec(&spec, timeouts, idle_timeout, ctx.agy_gen_id.clone());
-    // For local AGY gateway endpoints, bound response-header wait by the gateway's 330s ladder
-    // (Go 300s < Node 315s < Rust 330s) instead of waiting 600s if the sidecar ever stalls.
-    if decoder_spec.is_gemini() && is_loopback_url(&spec.url) {
-        base_open.header_timeout_ms = idle_timeout.as_millis().min(u64::MAX as u128) as u64;
-    }
     let (open, agy_rotator) = if let Some(accounts) = agy_accounts {
         if let Some(account) = accounts.select_account()? {
             let open = open_as_account(&base_open, &account.slot);
@@ -1604,9 +1517,9 @@ pub async fn open_keeper_model_stream_with_agy_accounts(
         rx,
         cancel,
         cancel_fut,
-        idle_timeout_ms: idle_timeout.as_millis().min(u64::MAX as u128) as u64,
+        idle_timeout_ms: timeouts.stream_idle_timeout.as_millis().min(u64::MAX as u128) as u64,
         decoder_spec,
-        retry_spec: NativeRetrySpec::from_policy(&policy, max_header_timeout_retry_total),
+        budget: RetryBudget::new(retry_policy, max_header_wait),
         retry_observer,
         agy_rotator,
         decoding,
@@ -1641,11 +1554,15 @@ pub async fn resume_keeper_model_stream(
     } else {
         KeeperStreamPhase::Replaying { target_offset: handoff.cut_offset, replayed_offset: 0 }
     };
-    let default_header_budget =
-        if handoff.decoder.is_gemini() { Duration::from_secs(420) } else { Duration::from_secs(200) };
-    let retry_spec = handoff
-        .retry_spec
-        .unwrap_or_else(|| NativeRetrySpec::from_policy(&RetryPolicy::default(), default_header_budget));
+    // An older server sent none once the headers were there.
+    let budget = handoff.retry_spec.unwrap_or_else(|| {
+        let header_timeouts = if handoff.decoder.is_gemini() {
+            crate::gemini_native::MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL
+        } else {
+            MAX_HEADER_TIMEOUT_RETRY_TOTAL
+        };
+        RetryBudget::new(RetryPolicy::default(), header_timeouts)
+    });
     let cancel_fut = Box::pin(cancel.clone().cancelled_owned());
     Ok(Box::pin(KeeperModelStream {
         client: ctx.client,
@@ -1662,7 +1579,7 @@ pub async fn resume_keeper_model_stream(
         cancel_fut,
         idle_timeout_ms: handoff.idle_timeout_ms,
         decoder_spec: handoff.decoder,
-        retry_spec,
+        budget,
         retry_observer,
         agy_rotator: None,
         decoding,
@@ -1675,7 +1592,7 @@ pub async fn resume_keeper_model_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::{ByteChunkStream, HttpSseResponse};
+    use crate::stream::{ByteChunkStream, HttpSseResponse, RetryNotice};
     use std::future::poll_fn;
 
     struct ScriptedTransport {
@@ -1708,6 +1625,84 @@ mod tests {
         poll_fn(|cx| stream.as_mut().poll_next(cx)).await
     }
 
+    fn idle_after(secs: u64) -> HttpTimeoutConfig {
+        HttpTimeoutConfig { stream_idle_timeout: Duration::from_secs(secs), ..HttpTimeoutConfig::default() }
+    }
+
+    fn stream_context(client: Arc<dyn KeeperHttpClient>) -> NativeStreamContext {
+        NativeStreamContext {
+            session_id: "ses".into(),
+            run_id: "run".into(),
+            client,
+            tracker: Arc::new(NativeStreamTracker::new()),
+            agy_gen_id: None,
+        }
+    }
+
+    /// Answers every request with `head` and counts them.
+    async fn answering_server(head: String) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let mut buffer = [0; 1024];
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                socket.write_all(format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        (url, hits)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_stream_is_freed_as_soon_as_it_was_read() {
+        let (_, transport) = scripted_bodies(vec![vec!["data: {}\n\n".into()]]);
+        let hub = HttpStreamHub::with_transport(transport);
+        let spec = HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) };
+        let request = KeeperModelRequest::new(spec, NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() });
+        let id = hub.open_stream(KeeperHttpOpen::new(&request, None));
+        let stream = Arc::downgrade(&hub.streams.lock().unwrap()[&id]);
+
+        let started = tokio::time::Instant::now();
+        let mut frames = hub.attach_stream(&id, 0).unwrap();
+        while frames.recv().await.is_some() {}
+        while stream.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(started.elapsed() < FINISHED_STREAM_TTL / 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_must_stay_with_its_host_does_not_follow_a_redirect() {
+        for follow_redirects in [true, false] {
+            let (elsewhere, moved_requests) = answering_server("400 Bad Request".into()).await;
+            let (url, _) = answering_server(format!("307 Temporary Redirect\r\nlocation: {elsewhere}")).await;
+            let request = KeeperModelRequest {
+                follow_redirects,
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url, headers: vec![], body: json!({"input": "private"}) },
+                    NativeDecoderSpec::Responses { quota_bucket_id: "test".into(), read_openai_cache_writes: false },
+                )
+            };
+            let hub = Arc::new(HttpStreamHub::new(None));
+            let mut stream =
+                open_keeper_model_stream(stream_context(hub), request, CancellationToken::new()).await.unwrap();
+
+            let error = next_ev(&mut stream).await.unwrap().unwrap_err().to_string();
+            let (status, forwarded) = if follow_redirects { ("400", 1) } else { ("307", 0) };
+            assert!(error.contains(status), "{error}");
+            assert_eq!(moved_requests.load(Ordering::SeqCst), forwarded);
+        }
+    }
+
     #[tokio::test]
     async fn mid_stream_fence_replays_straddling_sse_chunk_without_loss_or_duplication() {
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, ProviderError>>(16);
@@ -1733,13 +1728,13 @@ mod tests {
         };
         let mut old_stream = open_keeper_model_stream(
             ctx.clone(),
-            HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy::default(),
-            Duration::from_secs(200),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
-            None,
+            KeeperModelRequest {
+                timeouts: idle_after(30),
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
+                    NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
+                )
+            },
             CancellationToken::new(),
         )
         .await
@@ -1770,6 +1765,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
             other => panic!("expected fence event, got {other:?}"),
         };
         assert!(handoff.head_received);
+        assert!(handoff.retry_spec.is_some(), "without output the answer can still start over, within the same budget");
         assert_eq!(handoff.cut_offset, part1.len() as u64);
 
         // Upstream keeps streaming during brain switch!
@@ -1843,13 +1839,13 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 tracker: tracker.clone(),
                 agy_gen_id: None,
             },
-            HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy::default(),
-            Duration::from_secs(200),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
-            None,
+            KeeperModelRequest {
+                timeouts: idle_after(30),
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
+                    NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
+                )
+            },
             CancellationToken::new(),
         )
         .await
@@ -1915,13 +1911,13 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 tracker: tracker.clone(),
                 agy_gen_id: None,
             },
-            HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy::default(),
-            Duration::from_secs(200),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
-            None,
+            KeeperModelRequest {
+                timeouts: idle_after(30),
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url: "http://example.invalid/stream".into(), headers: vec![], body: json!({}) },
+                    NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
+                )
+            },
             CancellationToken::new(),
         )
         .await
@@ -2012,17 +2008,24 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 tracker,
                 agy_gen_id: None,
             },
-            HttpRequestSpec {
-                url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".into(),
-                headers: vec![],
-                body: json!({}),
+            KeeperModelRequest {
+                timeouts: idle_after(330),
+                retry_policy: RetryPolicy {
+                    max_retries: 5,
+                    initial_backoff_ms: 5,
+                    max_backoff_ms: 10,
+                    ..RetryPolicy::default()
+                },
+                retry_observer: Some(Arc::new(move |n| notices_cb.lock().unwrap().push(n))),
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec {
+                        url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".into(),
+                        headers: vec![],
+                        body: json!({}),
+                    },
+                    NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
+                )
             },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(330),
-            RetryPolicy { max_retries: 5, initial_backoff_ms: 5, max_backoff_ms: 10, ..RetryPolicy::default() },
-            Duration::from_secs(420),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
-            Some(Arc::new(move |n| notices_cb.lock().unwrap().push(n))),
             CancellationToken::new(),
         )
         .await
@@ -2092,13 +2095,19 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 tracker: Arc::new(NativeStreamTracker::new()),
                 agy_gen_id: None,
             },
-            HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy { max_retries: 4, initial_backoff_ms: 5, max_backoff_ms: 10, ..RetryPolicy::default() },
-            Duration::from_secs(420),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
-            None,
+            KeeperModelRequest {
+                timeouts: idle_after(30),
+                retry_policy: RetryPolicy {
+                    max_retries: 4,
+                    initial_backoff_ms: 5,
+                    max_backoff_ms: 10,
+                    ..RetryPolicy::default()
+                },
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
+                    NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
+                )
+            },
             CancellationToken::new(),
         )
         .await
@@ -2151,13 +2160,19 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 tracker: Arc::new(NativeStreamTracker::new()),
                 agy_gen_id: None,
             },
-            HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy { max_retries: 4, initial_backoff_ms: 5, max_backoff_ms: 10, ..RetryPolicy::default() },
-            Duration::from_secs(420),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
-            None,
+            KeeperModelRequest {
+                timeouts: idle_after(30),
+                retry_policy: RetryPolicy {
+                    max_retries: 4,
+                    initial_backoff_ms: 5,
+                    max_backoff_ms: 10,
+                    ..RetryPolicy::default()
+                },
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
+                    NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
+                )
+            },
             CancellationToken::new(),
         )
         .await
@@ -2208,13 +2223,20 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 tracker: Arc::new(NativeStreamTracker::new()),
                 agy_gen_id: None,
             },
-            HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy { max_retries, initial_backoff_ms: 5, max_backoff_ms: 10, ..RetryPolicy::default() },
-            Duration::from_secs(420),
-            decoder,
-            Some(Arc::new(move |notice| seen.lock().unwrap().push(notice))),
+            KeeperModelRequest {
+                timeouts: idle_after(30),
+                retry_policy: RetryPolicy {
+                    max_retries,
+                    initial_backoff_ms: 5,
+                    max_backoff_ms: 10,
+                    ..RetryPolicy::default()
+                },
+                retry_observer: Some(Arc::new(move |notice| seen.lock().unwrap().push(notice))),
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) },
+                    decoder,
+                )
+            },
             CancellationToken::new(),
         )
         .await
@@ -2333,7 +2355,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
             let (attempts, transport) = scripted_bodies(vec![vec![metadata, overload]]);
             let (events, notices) = collect_with_retries(transport, decoder, 2).await;
             assert!(
-                matches!(events.last(), Some(Err(ProviderError::Transport { message, retryable: true })) if message.contains("busy")),
+                matches!(events.last(), Some(Err(ProviderError::Transport { message, retryable: true })) if message.contains("busy") && message.ends_with("(gave up after 2 retries)")),
                 "{events:?}"
             );
             assert_eq!(attempts.load(Ordering::SeqCst), 3);
@@ -2392,13 +2414,13 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                     tracker: Arc::new(NativeStreamTracker::new()),
                     agy_gen_id: None,
                 },
-                HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) },
-                HttpTimeoutConfig::default(),
-                Duration::from_secs(30),
-                RetryPolicy::default(),
-                Duration::from_secs(420),
-                NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() },
-                None,
+                KeeperModelRequest {
+                    timeouts: idle_after(30),
+                    ..KeeperModelRequest::new(
+                        HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) },
+                        NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() },
+                    )
+                },
                 CancellationToken::new(),
             );
             if attach_fails {
@@ -2461,18 +2483,19 @@ data: {"candidates":[{"content":{"parts":[{"text":"wor"#;
                 tracker: Arc::new(NativeStreamTracker::new()),
                 agy_gen_id: None,
             },
-            HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy {
-                max_retries: 3,
-                initial_backoff_ms: 30_000,
-                max_backoff_ms: 30_000,
-                ..RetryPolicy::default()
+            KeeperModelRequest {
+                timeouts: idle_after(30),
+                retry_policy: RetryPolicy {
+                    max_retries: 3,
+                    initial_backoff_ms: 30_000,
+                    max_backoff_ms: 30_000,
+                    ..RetryPolicy::default()
+                },
+                ..KeeperModelRequest::new(
+                    HttpRequestSpec { url: "http://127.0.0.1:8790/stream".into(), headers: vec![], body: json!({}) },
+                    NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
+                )
             },
-            Duration::from_secs(420),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "agy:test".into() },
-            None,
             cancel.clone(),
         )
         .await

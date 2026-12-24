@@ -22,6 +22,9 @@ use crate::capabilities::{
     resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode, OpenAiReasoningMode,
     ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
+use crate::keeper_http::{
+    current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
+};
 use crate::stream::{
     classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
     HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
@@ -243,19 +246,15 @@ impl RequestProvider for ChatCompletionsProvider {
                 ],
                 body,
             };
-            if let Some(ctx) = crate::keeper_http::current_native_stream_context() {
-                return crate::keeper_http::open_keeper_model_stream(
-                    ctx,
-                    spec,
-                    http_timeouts,
-                    idle_timeout,
+            if let Some(ctx) = current_native_stream_context() {
+                let decoder = NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 };
+                let request = KeeperModelRequest {
+                    timeouts: http_timeouts,
                     retry_policy,
-                    crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL,
-                    crate::keeper_http::NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 },
-                    crate::stream::current_retry_observer(),
-                    cancel,
-                )
-                .await;
+                    retry_observer: crate::stream::current_retry_observer(),
+                    ..KeeperModelRequest::new(spec, decoder)
+                };
+                return open_keeper_model_stream(ctx, request, cancel).await;
             }
             open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
                 ChatCompletionsStreamDecoder::new(bucket.clone())

@@ -291,10 +291,10 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use harness_providers::keeper_http::{
-        open_keeper_model_stream, resume_keeper_model_stream, NativeDecoderSpec, NativeStreamContext,
-        NativeStreamHandoff, NativeStreamTracker,
+        open_keeper_model_stream, resume_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
+        NativeStreamContext, NativeStreamHandoff, NativeStreamTracker,
     };
-    use harness_providers::stream::{HttpRequestSpec, HttpTimeoutConfig, RetryPolicy};
+    use harness_providers::stream::HttpRequestSpec;
     use harness_types::ModelEvent;
     use tokio::io::AsyncReadExt;
     use tokio_util::sync::CancellationToken;
@@ -370,17 +370,14 @@ mod tests {
                 tracker: Arc::clone(&old_tracker),
                 agy_gen_id: None,
             },
-            HttpRequestSpec {
-                url: format!("http://{addr}/v1beta/models/gemini:streamGenerateContent?alt=sse"),
-                headers: vec![],
-                body: b"{}".as_slice().into(),
-            },
-            HttpTimeoutConfig::default(),
-            Duration::from_secs(30),
-            RetryPolicy::default(),
-            Duration::from_secs(200),
-            NativeDecoderSpec::GeminiNative { quota_bucket_id: "gemini".into() },
-            None,
+            KeeperModelRequest::new(
+                HttpRequestSpec {
+                    url: format!("http://{addr}/v1beta/models/gemini:streamGenerateContent?alt=sse"),
+                    headers: vec![],
+                    body: b"{}".as_slice().into(),
+                },
+                NativeDecoderSpec::GeminiNative { quota_bucket_id: "gemini".into() },
+            ),
             CancellationToken::new(),
         )
         .await

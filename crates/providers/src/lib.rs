@@ -80,7 +80,7 @@ mod quota_reset;
 pub use quota_reset::{parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
 pub use stream::{
-    classify_http_failure, parse_retry_after_ms, post_sse_with_retry, sse_bytes_to_model_stream,
+    classify_http_failure, parse_retry_after_ms, sse_bytes_to_model_stream,
     sse_bytes_to_model_stream_with_idle_timeout, ByteChunkStream, HttpRequestSpec, HttpSseResponse, HttpStatusFailure,
     HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
     SseParser,
