@@ -63,7 +63,7 @@ use crate::{
 };
 
 mod backend_streams;
-use backend_streams::{AgyModelStreamAdapter, LiveBridgeStream, StepIdentity, StepIds, StepWindow, TurnLiveState};
+use backend_streams::{BackendStreamAdapter, LiveBridgeStream, StepIdentity, StepIds, StepWindow, TurnLiveState};
 mod checkpoints;
 mod ready_deltas;
 use checkpoints::checkpoint_native_ref;

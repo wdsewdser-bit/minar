@@ -1132,7 +1132,7 @@ impl RuntimeService {
         let inner = match bridge.attach_running_batch(batch, transport, opts, turn.cancel.clone()).await {
             Ok(stream) => {
                 let (bridge, resumed) = (bridge.clone(), sid.clone());
-                AgyModelStreamAdapter {
+                BackendStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: self.dispatcher.clone(),
                     session_id: sid.clone(),

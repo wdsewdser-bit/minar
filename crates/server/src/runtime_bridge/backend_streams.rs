@@ -135,7 +135,7 @@ pub(super) struct LiveBridgeStream {
 }
 
 /// Turns the events of a native CLI backend (Claude, AGY) into model events and saves its conversation reference.
-pub(super) struct AgyModelStreamAdapter {
+pub(super) struct BackendStreamAdapter {
     pub inner: BackendStream,
     pub dispatcher: Dispatcher,
     pub session_id: String,
@@ -400,7 +400,7 @@ impl Drop for LiveBridgeStream {
     }
 }
 
-impl AgyModelStreamAdapter {
+impl BackendStreamAdapter {
     pub(super) fn into_stream(self) -> ModelStream {
         let events =
             futures_util::stream::unfold(self, |mut this| async move { Some((this.next_event().await?, this)) });

@@ -50,7 +50,7 @@ pub(in crate::runtime_bridge) fn live_stream(f: &Fixture, sid: &str, run: &str, 
 
 /// The adapter of a native CLI turn that answers with `events` and ends with the native reference "tail".
 fn backend_stream(f: &Fixture, sid: &str, ack: Option<u64>, events: Vec<BackendEvent>) -> ModelStream {
-    AgyModelStreamAdapter {
+    BackendStreamAdapter {
         inner: Box::pin(futures_util::stream::iter(events.into_iter().map(Ok))),
         dispatcher: f.service.dispatcher.clone(),
         session_id: sid.into(),

@@ -1495,7 +1495,7 @@ impl ProviderRegistry {
                     session_id: session_id.clone(),
                     backend_kind: entry.kind.clone(),
                 });
-                let inner: ModelStream = AgyModelStreamAdapter {
+                let inner: ModelStream = BackendStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
@@ -1868,7 +1868,7 @@ impl ProviderRegistry {
                     session_id: session_id.clone(),
                     backend_kind: entry.kind.clone(),
                 });
-                let inner: ModelStream = AgyModelStreamAdapter {
+                let inner: ModelStream = BackendStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
