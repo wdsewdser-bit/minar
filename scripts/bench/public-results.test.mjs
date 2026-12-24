@@ -99,7 +99,7 @@ function validateOpus56(raw) {
   return rows;
 }
 
-const kilnGroups = { "cc": "Claude Code 2.1.357", "minar": "Minar" };
+const kilnGroups = { "cc": "Claude Code 2.1.357", "minar": "Minar 旧版", "minar-new": "Minar 新版" };
 const kilnParts = { feature: 0.3, bugfix: 0.3, noreg: 0.15, memory: 0.25 };
 const kilnScores = ["score", "score_adjusted", ...Object.keys(kilnParts), ...Object.keys(kilnParts).map(p => p + "_adjusted")];
 const kilnFields = [...opus56Fields.slice(0, 4), ...kilnScores, ...opus56Fields.slice(5)];
@@ -130,7 +130,7 @@ test("public benchmark directory has only the index and four exact result matric
   assert.equal(validate(read("short-results.json"), false).length, 270);
   assert.equal(validate(read("long-results.json"), true).length, 7);
   assert.equal(validateOpus56(read("long-results-opus56.json")).length, 12);
-  assert.equal(validateKiln(read("kiln-results-opus56.json")).length, 6);
+  assert.equal(validateKiln(read("kiln-results-opus56.json")).length, 9);
 });
 
 test("reject extra fields, paths, hidden duplicate keys, invalid scores and accidental duplicate trials", () => {
@@ -202,8 +202,9 @@ test("the Opus 5.6 tables reconcile against the published trials", () => {
 test("the second long-task tables reconcile against the published trials", () => {
   const lines = read("README.md").split("\n");
   const rows = validateKiln(read("kiln-results-opus56.json"));
-  const group = id => rows.filter(r => r.variant.startsWith(id + "-"));
+  const group = id => rows.filter(r => r.variant.replace(/-r\d$/, "") === id);
   const mean = (id, field) => group(id).reduce((n, r) => n + r[field], 0) / 3;
+  const ids = Object.keys(kilnGroups);
   const has = (cells, what) => assert.ok(lines.includes("| " + cells.join(" | ") + " |"), what + " out of date");
   for (const [id, name] of Object.entries(kilnGroups)) {
     has([name, ...["score", "score_adjusted"].flatMap(f => [group(id).map(r => r[f].toFixed(3)).join(" / "), "**" + mean(id, f).toFixed(3) + "**"]),
@@ -212,11 +213,12 @@ test("the second long-task tables reconcile against the published trials", () =>
   }
   const parts = { bugfix: "修 bug（含事故）", feature: "功能", noreg: "改需求后不破坏旧功能", memory: "记住长期约定" };
   for (const [field, label] of Object.entries(parts)) {
-    has([label, kilnParts[field].toFixed(2), ...["", "_adjusted"].flatMap(s => ["cc", "minar"].map(id => mean(id, field + s).toFixed(3)))], field);
+    has([label, kilnParts[field].toFixed(2), ...["", "_adjusted"].flatMap(s => ids.map(id => mean(id, field + s).toFixed(3)))], field);
   }
   const labels = { cache_read_tokens: "缓存读取", output_tokens: "输出", uncached_input_tokens: "未缓存输入", cache_write_tokens: "缓存写入" };
   for (const [field, label] of Object.entries(labels)) {
-    const [cc, minar] = ["cc", "minar"].map(id => mean(id, field) * opus56Prices[field] / 1e6);
-    has([label, cc.toFixed(2), minar.toFixed(2), (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2)], field);
+    const costs = ids.map(id => mean(id, field) * opus56Prices[field] / 1e6);
+    const delta = costs[2] - costs[0];
+    has([label, ...costs.map(c => c.toFixed(2)), (delta < 0 ? "−" : "+") + Math.abs(delta).toFixed(2)], field);
   }
 });
