@@ -68,12 +68,14 @@ function start(t: { after: (fn: () => void) => void }, options: { methods?: stri
   const feedback: string[] = [];
   let sessionsRead = 0;
   const [ready, setReady] = createSignal(true);
+  const [inspectorOpen, setInspectorOpen] = createSignal(false);
   const tasks = createRoot((dispose: () => void) => {
     t.after(dispose);
     return createAutomations({
       client: { call, mutate: call },
       safeRpc: createSafeRpc((action: { message: string }) => notices.push(action.message)),
       ready,
+      inspectorOpen,
       can: (method: string) => methods.includes(method.replace("automation.", "")),
       feedback: (message: string) => feedback.push(message),
       onRun: () => sessionsRead++,
@@ -94,7 +96,7 @@ function start(t: { after: (fn: () => void) => void }, options: { methods?: stri
     await settle();
     return root;
   };
-  return { server, tasks, mount, notices, feedback, setReady, sessionsRead: () => sessionsRead };
+  return { server, tasks, mount, notices, feedback, setReady, setInspectorOpen, sessionsRead: () => sessionsRead };
 }
 
 const alerts = (root: MountedNode) =>
@@ -136,6 +138,27 @@ test("a failed read is reported above the rows that are still there, and a retry
   await settle();
   assert.match(textOf(root), /夜间巡检/);
   assert.match(alerts(root).join("|"), /^自动化任务读取失败/);
+});
+
+test("the number of the tasks is there when the inspector opens, before anybody opens their tab", async (t) => {
+  const { server, tasks, mount, setInspectorOpen, setReady } = start(t);
+  server.tasks = [nightly, weekly, { ...nightly, id: "a3" }];
+  await settle();
+  assert.equal(server.lists, 0, "a closed inspector shows no number");
+  setInspectorOpen(true);
+  await settle();
+  assert.deepEqual([server.lists, tasks.enabledCount()], [1, 2]);
+
+  server.tasks = [nightly];
+  setReady(false);
+  setReady(true);
+  await settle();
+  assert.deepEqual([server.lists, tasks.enabledCount()], [2, 1], "a new connection brings the current number");
+
+  setInspectorOpen(false);
+  setInspectorOpen(true);
+  await mount(AutomationsTab);
+  assert.equal(server.lists, 3, "an inspector that opens on this tab asks once");
 });
 
 test("a slower answer to an earlier question does not bring old rows back", async (t) => {

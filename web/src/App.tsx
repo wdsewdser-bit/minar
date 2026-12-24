@@ -1268,6 +1268,7 @@ export function App() {
     client,
     safeRpc,
     ready,
+    inspectorOpen: inspectorOpenPref,
     can,
     feedback: setActionFeedback,
     onRun: () => void refreshSessionDirectory(false),
