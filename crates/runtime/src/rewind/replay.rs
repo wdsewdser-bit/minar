@@ -95,8 +95,8 @@ pub(super) fn apply_spec_into_tower_state(
     spec.active_messages
 }
 
-/// 纯粹从 Store 的事件流与内容寻址 Blob 重建完整会话上下文状态（窗口消息、抽骨塔、Pin、章节卡、检查点与文件变更）。
-/// Reconstruct complete session context state purely by replaying Store events & content-addressed blobs.
+/// Rebuilds the context of a session (window messages, tower, pins, chapter cards and checkpoints) from its
+/// events and content-addressed blobs alone.
 pub fn reconstruct_session_context_from_events(
     store: &Store,
     session_id: &SessionId,
@@ -184,7 +184,6 @@ pub fn reconstruct_session_context_up_to(
     let mut last_cache_activity_ms: Option<i64> = None;
     let mut last_canonical_input_usage: Option<HandoffInputUsage> = None;
     let mut pending_preflight_status: Option<PreflightCompileStatus> = None;
-    let mut file_changes_map: BTreeMap<String, FileChangeReplayState> = BTreeMap::new();
     let mut current_features = HarnessFeatures::default();
 
     // If the baseline CheckpointSealed omitted optional carry-over fields (last_cache_activity_ms,
@@ -461,28 +460,6 @@ pub fn reconstruct_session_context_up_to(
                 };
                 apply_checkpoint_sealed(&mut checkpoints, &mut active_checkpoint, &mut tx_start_checkpoint, entry);
             }
-            PersistentEvent::FileChange {
-                change_id,
-                workspace_id,
-                path_key,
-                phase,
-                before_blake3,
-                after_blake3,
-                ..
-            } => {
-                file_changes_map.insert(
-                    change_id.0.clone(),
-                    FileChangeReplayState {
-                        change_id,
-                        workspace_id,
-                        path_key,
-                        phase,
-                        before_blake3,
-                        after_blake3,
-                        last_seq: rec.seq,
-                    },
-                );
-            }
             _ => {}
         }
     }
@@ -513,6 +490,5 @@ pub fn reconstruct_session_context_up_to(
         tx_start_checkpoint_id: tx_start_checkpoint.map(|c| c.checkpoint_id),
         last_cache_activity_ms,
         last_canonical_input_usage,
-        file_changes: file_changes_map.into_values().collect(),
     })
 }

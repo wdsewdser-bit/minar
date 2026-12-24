@@ -57,9 +57,9 @@ pub use rewind::{
     execute_store_revert_with_hook, execute_store_skeletal_handoff, execute_store_skeletal_handoff_with_trigger,
     execute_store_upsert_hot_files, persist_turn_commit, query_tx_writes_and_preflight,
     reconstruct_session_context_from_events, reconstruct_session_context_up_to, CheckpointEntry, ContextRevertMode,
-    ContextSpecPayload, FileChangeReplayState, FileRestoreConflict, FileRestoreReport, PinToggleOutcome,
-    ReconstructedSessionContext, RestoreApplyHook, RevertOutcome, RevertRequest, RevertTarget, StoreHandoffOutcome,
-    StoreTurnCommitRequest, TurnCommitOutcome, TxAuditStatus,
+    ContextSpecPayload, FileRestoreConflict, FileRestoreReport, PinToggleOutcome, ReconstructedSessionContext,
+    RestoreApplyHook, RevertOutcome, RevertRequest, RevertTarget, StoreHandoffOutcome, StoreTurnCommitRequest,
+    TurnCommitOutcome, TxAuditStatus,
 };
 pub use slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_THRESHOLD, SLUMP_HEADER};
 pub use tier_router::{

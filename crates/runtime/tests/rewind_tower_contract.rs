@@ -650,6 +650,20 @@ impl ToolRunner for ScriptedToolRunner {
     }
 }
 
+/// The phase of each path in its newest file.change event.
+fn recorded_file_phases(store: &Store, session: &SessionId) -> BTreeMap<String, String> {
+    store
+        .read_with(|c| {
+            let mut query = c.prepare(
+                "SELECT json_extract(payload_json,'$.path_key'), json_extract(payload_json,'$.phase')
+                 FROM event WHERE stream_id=?1 AND type='file.change' ORDER BY seq",
+            )?;
+            let rows = query.query_map([session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
 #[test]
 fn rebuild_preserves_failed_preflight_on_sealed_checkpoint() {
     use harness_runtime::rewind::{persist_turn_commit, StoreTurnCommitRequest};
@@ -1826,11 +1840,8 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
     assert_eq!(fs::read(ws_root.join("b.txt")).unwrap(), b"b.txt-v2");
     assert_eq!(fs::read(ws_root.join("c.txt")).unwrap(), b"c.txt-v2");
 
-    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    let phase_of = |key: &str| reconstructed.file_changes.iter().find(|c| c.path_key == key).unwrap().phase;
-    assert_eq!(phase_of("a.txt"), harness_types::events::FileChangePhase::Restored);
-    assert_eq!(phase_of("b.txt"), harness_types::events::FileChangePhase::Applied);
-    assert_eq!(phase_of("c.txt"), harness_types::events::FileChangePhase::Applied);
+    let phases = recorded_file_phases(&store, &session_id);
+    assert_eq!((&*phases["a.txt"], &*phases["b.txt"], &*phases["c.txt"]), ("restored", "applied", "applied"));
 }
 
 #[test]
@@ -3329,7 +3340,8 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     // 4. 断言数据库未发生回退
     let post_fail_ctx = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(post_fail_ctx.window_messages.len(), pre_revert_snap.window_messages.len());
-    assert!(post_fail_ctx.file_changes.iter().all(|fc| fc.phase == harness_types::events::FileChangePhase::Applied));
+    let phases = recorded_file_phases(&store, &session_id);
+    assert!(!phases.is_empty() && phases.values().all(|phase| phase == "applied"), "{phases:?}");
 
     // 5. 若某文件补偿失败，错误消息必须明确包含失败路径与失败原因
     let fail_comp_hook = Arc::new(FailOnCommitHook {
