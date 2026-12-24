@@ -97,40 +97,47 @@ where
         escalation_record
     }
 
-    pub(super) fn apply_effort_tool_call(&mut self, turn: &mut ActiveTurn, input: &Value) -> (String, bool) {
-        match parse_effort_selector(input) {
-            Ok(selector) => {
-                self.include_discovered_model(&selector);
-                let caps = self.switch_capabilities(&selector);
-                match self.tier_router.apply_override(selector, &caps, self.estimated_window_tokens) {
-                    Ok(outcome) => {
-                        self.next_step_routing_mode = outcome.routing_mode;
-                        if outcome.previous != outcome.active {
-                            turn.events.push(outcome.event.clone());
-                            self.tools.on_turn_context(turn.request.user_input.clone(), outcome.active.tier);
-                        }
-                        let msg = json!({
-                            "ok": true,
-                            "active_tier": outcome.active.tier,
-                            "active_model": outcome.active.alias.as_deref().unwrap_or(&outcome.active.model_id),
-                            "active_thinking": outcome.active.thinking,
-                            "duration": outcome.duration,
-                            "routing_mode": outcome.routing_mode,
-                        })
-                        .to_string();
-                        turn.shadowed_target = None;
-                        turn.override_outcomes.push(outcome);
-                        (msg, false)
-                    }
-                    Err(rej) => {
-                        turn.rejections.push(rej.clone());
-                        (serde_json::to_string(&rej).unwrap_or_else(|_| rej.to_string()), true)
-                    }
+    pub(super) fn apply_effort_tool_call(&mut self, turn: &mut ActiveTurn, input: &Value) -> ToolExecResult {
+        let selector = match parse_effort_selector(input) {
+            Ok(selector) => selector,
+            Err(message) => return ToolExecResult::failed(message),
+        };
+        self.include_discovered_model(&selector);
+        let caps = self.switch_capabilities(&selector);
+        match self.tier_router.apply_override(selector, &caps, self.estimated_window_tokens) {
+            Ok(outcome) => {
+                self.next_step_routing_mode = outcome.routing_mode;
+                if outcome.previous != outcome.active {
+                    turn.events.push(outcome.event.clone());
+                    self.tools.on_turn_context(turn.request.user_input.clone(), outcome.active.tier);
                 }
+                turn.shadowed_target = None;
+                let result = effort_result(&outcome);
+                turn.override_outcomes.push(outcome);
+                result
             }
-            Err(err_msg) => (err_msg, true),
+            Err(rejection) => {
+                let text = serde_json::to_string(&rejection).unwrap_or_else(|_| rejection.to_string());
+                turn.rejections.push(rejection);
+                ToolExecResult::failed(text)
+            }
         }
     }
+}
+
+/// What the `effort` tool answers after a switch.
+pub(super) fn effort_result(outcome: &OverrideOutcome) -> ToolExecResult {
+    ToolExecResult::ok_readonly(
+        json!({
+            "ok": true,
+            "active_tier": outcome.active.tier,
+            "active_model": outcome.active.alias.as_deref().unwrap_or(&outcome.active.model_id),
+            "active_thinking": outcome.active.thinking,
+            "duration": outcome.duration,
+            "routing_mode": outcome.routing_mode,
+        })
+        .to_string(),
+    )
 }
 
 pub(super) fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {

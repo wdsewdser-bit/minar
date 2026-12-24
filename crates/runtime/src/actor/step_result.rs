@@ -1,6 +1,6 @@
 //! Handles what a step of a turn returned.
 
-use super::tool_batch::{book_tool_effects, record_tool_result};
+use super::tool_batch::{book_tool_effects, record_tool_result, unanswered_call, BatchEnd, CallOutcome};
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -229,17 +229,15 @@ where
                 self.close_open_tool_calls(&mut turn, Vec::new(), "tool task panicked");
                 self.finish_turn(turn, RunStatus::Failed, Some(msg)).await;
             }
-            InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason, diagnose }) => {
+            InFlightDone::Tools(ToolBatch { executed, skipped, streak, end }) => {
                 turn.tool_failure_streak = streak;
                 if turn.cancel.is_cancelled() {
                     // Calls that ran keep their results; close_open_tool_calls answers the others, so that the stored
                     // history has no tool_use without a result.
                     let mut results = Vec::with_capacity(executed.len());
                     let mut step_hot_files = Vec::new();
-                    for (tc, mut res) in executed {
-                        if res.output == "__DEFER_EFFORT_TO_ACTOR__" {
-                            continue;
-                        }
+                    for (tc, outcome) in executed {
+                        let CallOutcome::Ran(mut res) = outcome else { continue };
                         book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
                         results.push(record_tool_result(&mut turn, tc, res, None));
                     }
@@ -265,29 +263,15 @@ where
                 let mut tool_result_blocks = Vec::with_capacity(executed.len());
                 let mut harness_note_blocks = Vec::new();
                 let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
-                for (tc, mut res) in executed {
-                    if tc.name == "effort"
-                        && res.output == "__DEFER_EFFORT_TO_ACTOR__"
-                        && self.in_turn_rollover_limit.is_none()
-                    {
-                        let (out_text, is_err) = self.apply_effort_tool_call(&mut turn, &tc.input);
-                        turn.tool_outputs.push(ToolOutputRecord {
-                            call_id: tc.call_id.clone(),
-                            name: tc.name.clone(),
-                            output: out_text.clone(),
-                            is_error: is_err,
-                            slump_escalation: None,
-                        });
-                        tool_result_blocks.push(Block::ToolResult {
-                            call_id: tc.call_id,
-                            content: out_text,
-                            is_error: is_err,
-                            images: Vec::new(),
-                            artifact_ref: None,
-                        });
-                        continue;
-                    }
-
+                for (tc, outcome) in executed {
+                    let mut res = match outcome {
+                        CallOutcome::Ran(res) => res,
+                        CallOutcome::Effort => {
+                            let res = self.apply_effort_tool_call(&mut turn, &tc.input);
+                            tool_result_blocks.push(record_tool_result(&mut turn, tc, res, None));
+                            continue;
+                        }
+                    };
                     book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
                     if !res.is_error
                         && !res.is_behavior_soft_reject()
@@ -307,12 +291,8 @@ where
                 }
 
                 // Pair unexecuted calls with results in history, without recording tool executions.
-                tool_result_blocks.extend(skipped.into_iter().map(|call_id| Block::ToolResult {
-                    call_id,
-                    content: "NOT_STARTED: tool batch ended before this call".to_owned(),
-                    is_error: true,
-                    images: Vec::new(),
-                    artifact_ref: None,
+                tool_result_blocks.extend(skipped.into_iter().map(|call_id| {
+                    unanswered_call(call_id, "NOT_STARTED: tool batch ended before this call".to_owned())
                 }));
                 self.record_tool_hot_files(step_hot_files).await;
                 let tool_msg = self.make_message(Role::Tool, tool_result_blocks, Provenance::CoreSynthetic);
@@ -328,7 +308,8 @@ where
                     self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
                 }
-                if let Some(reason) = stop_reason {
+                let diagnose = matches!(end, Some(BatchEnd::Diagnose));
+                if let Some(BatchEnd::Stop(reason)) = end {
                     self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
                     return;
                 }

@@ -198,14 +198,6 @@ pub(super) fn parse_tool_loop_diagnosis(text: &str) -> (bool, String) {
     (is_loop, hint.chars().take(500).collect())
 }
 
-pub(super) struct ToolBatch {
-    pub(super) executed: Vec<(CollectedToolCall, ToolExecResult)>,
-    pub(super) skipped: Vec<CallId>,
-    pub(super) streak: Option<ToolFailureStreak>,
-    pub(super) stop_reason: Option<String>,
-    pub(super) diagnose: bool,
-}
-
 pub(super) struct CacheRequestObservation {
     pub(super) at: tokio::time::Instant,
     pub(super) read: u64,

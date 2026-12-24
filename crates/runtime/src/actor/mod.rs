@@ -48,14 +48,13 @@ use self::hot::{FenceSlot, HotCommand};
 use self::stream_runner::{
     collect_step, execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation,
 };
-use self::tool_batch::prune_read_reports;
+use self::tool_batch::{prune_read_reports, ToolBatch};
 use self::turn_finish::compute_exploration_tokens;
 use self::turn_state::{
     parse_tool_loop_diagnosis, partial_usage_gate_context, render_deferred_job, reply_closed_to_command, AbortOnDrop,
     ActiveProgress, ActiveTurn, CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase,
-    QueuedTurn, SessionActor, StepFailure, StepModelOutput, StreakAction, ToolBatch, ToolFailureStreak,
-    DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT,
-    TOOL_LOOP_NUDGE,
+    QueuedTurn, SessionActor, StepFailure, StepModelOutput, StreakAction, ToolFailureStreak, DEFERRED_JOB_BATCH_BYTES,
+    DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
 };
 use self::window_size::{estimate_local_window_tokens, estimate_serialized_window_bytes};
 use crate::cache_guard::{

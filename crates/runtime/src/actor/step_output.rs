@@ -1,6 +1,6 @@
 //! Goes on with a turn after the model answered: run its tools, ask again, or finish.
 
-use super::tool_batch::{book_tool_effects, run_tool_call};
+use super::tool_batch::{book_tool_effects, ToolBatchRunner};
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -244,198 +244,16 @@ where
             return;
         }
 
-        // 分离 effort 控制调用与普通工具调用；将整批交给工具执行任务。
         self.state = SessionActorState::WaitingGate;
-        let tools_runner = Arc::clone(&self.tools);
-        let cancel = turn.cancel.child_token();
-        let calls = output.tool_calls;
-        let is_delegation = self.in_turn_rollover_limit.is_some();
-        let run_id = turn.run_id.clone();
-        let control = turn.input_control.clone();
-        let mut streak = turn.tool_failure_streak.take();
-        let handle = tokio::spawn(async move {
-            let mut executed = Vec::with_capacity(calls.len());
-            let mut idx = 0usize;
-            while idx < calls.len() {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let is_effort = calls[idx].name == "effort" && !is_delegation;
-                if !is_effort && tools_runner.is_read_only_tool(&calls[idx].name, &calls[idx].input) {
-                    // Find maximal consecutive run of read-only tool calls to execute in parallel
-                    // while strictly preserving deterministic result ordering and mutating barriers.
-                    let mut run_end = idx + 1;
-                    while run_end < calls.len()
-                        && !(calls[run_end].name == "effort" && !is_delegation)
-                        && tools_runner.is_read_only_tool(&calls[run_end].name, &calls[run_end].input)
-                    {
-                        run_end += 1;
-                    }
-                    if run_end - idx >= 2 {
-                        let batch = calls[idx..run_end].to_vec();
-                        let mut handles = Vec::with_capacity(batch.len());
-                        for tc in batch {
-                            if control.admit(|| ()).is_none() {
-                                handles.push((tc, None));
-                                continue;
-                            }
-                            let inner = AbortOnDrop(tokio::spawn({
-                                let runner = Arc::clone(&tools_runner);
-                                let (run_id, call_id, name, input) =
-                                    (run_id.clone(), tc.call_id.clone(), tc.name.clone(), tc.input.clone());
-                                let (token, control) = (cancel.child_token(), control.clone());
-                                async move { run_tool_call(runner, &run_id, call_id, name, input, token, control).await }
-                            }));
-                            handles.push((tc, Some(inner)));
-                        }
-                        // Await all spawned read-only calls in original index order for deterministic results.
-                        let mut ordered_results = Vec::with_capacity(handles.len());
-                        for (tc, maybe_inner) in handles {
-                            let (res, panicked) = match maybe_inner {
-                                None => (
-                                    ToolExecResult {
-                                        is_error: true,
-                                        ..ToolExecResult::ok_readonly("NOT_STARTED: user steered before admission")
-                                    },
-                                    None,
-                                ),
-                                Some(mut inner) => match (&mut inner.0).await {
-                                    Ok(res) => (res, None),
-                                    Err(error) if error.is_panic() => {
-                                        let panic = error.into_panic();
-                                        let detail = panic
-                                            .downcast_ref::<&str>()
-                                            .map(|s| (*s).to_owned())
-                                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                                            .unwrap_or_else(|| "non-string panic payload".into());
-                                        let message = format!("tool {} panicked: {detail}", tc.name);
-                                        (
-                                            ToolExecResult {
-                                                is_error: true,
-                                                ..ToolExecResult::ok_readonly(format!("TOOL_PANICKED: {message}"))
-                                            },
-                                            Some(format!("tool task panicked: {message}")),
-                                        )
-                                    }
-                                    Err(error) => (
-                                        ToolExecResult {
-                                            is_error: true,
-                                            ..ToolExecResult::ok_readonly(format!("TOOL_ABORTED: {error}"))
-                                        },
-                                        None,
-                                    ),
-                                },
-                            };
-                            ordered_results.push((tc, res, panicked));
-                        }
-                        let mut batch_stop_reason = None;
-                        let mut batch_diagnose = false;
-                        for (tc, mut res, panicked) in ordered_results {
-                            if batch_stop_reason.is_none() && !batch_diagnose {
-                                let mut stop_reason =
-                                    panicked.or_else(|| res.reported_stop().map(|(_, _, reason)| reason));
-                                if stop_reason.is_none() {
-                                    match ToolFailureStreak::observe(&mut streak, &tc, &res) {
-                                        StreakAction::Continue => {}
-                                        StreakAction::Nudge => {
-                                            res.harness_notes.push(("tool_loop_nudge".into(), TOOL_LOOP_NUDGE.into()))
-                                        }
-                                        StreakAction::Diagnose => batch_diagnose = true,
-                                        StreakAction::Stop(reason) => stop_reason = Some(reason),
-                                    }
-                                }
-                                if stop_reason.is_some() {
-                                    batch_stop_reason = stop_reason;
-                                }
-                            }
-                            executed.push((tc, res));
-                        }
-                        idx = run_end;
-                        if batch_stop_reason.is_some() || batch_diagnose {
-                            return ToolBatch {
-                                executed,
-                                skipped: calls[idx..].iter().map(|tc| tc.call_id.clone()).collect(),
-                                streak,
-                                stop_reason: batch_stop_reason,
-                                diagnose: batch_diagnose,
-                            };
-                        }
-                        continue;
-                    }
-                }
-
-                let tc = calls[idx].clone();
-                idx += 1;
-                if control.admit(|| ()).is_none() {
-                    let result = ToolExecResult {
-                        is_error: true,
-                        ..ToolExecResult::ok_readonly("NOT_STARTED: user steered before admission")
-                    };
-                    executed.push((tc, result));
-                    continue;
-                }
-                if tc.name == "effort" && !is_delegation {
-                    // A routing command is applied by the actor, not by this tool loop.
-                    streak = None;
-                    executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
-                } else {
-                    // Each call runs in its own task so a panic is attributed to that call only.
-                    let mut inner = AbortOnDrop(tokio::spawn({
-                        let runner = Arc::clone(&tools_runner);
-                        let (run_id, call_id, name, input) =
-                            (run_id.clone(), tc.call_id.clone(), tc.name.clone(), tc.input.clone());
-                        let (token, control) = (cancel.child_token(), control.clone());
-                        async move { run_tool_call(runner, &run_id, call_id, name, input, token, control).await }
-                    }));
-                    let mut panicked = None;
-                    let mut res = match (&mut inner.0).await {
-                        Ok(res) => res,
-                        Err(error) if error.is_panic() => {
-                            let panic = error.into_panic();
-                            let detail = panic
-                                .downcast_ref::<&str>()
-                                .map(|s| (*s).to_owned())
-                                .or_else(|| panic.downcast_ref::<String>().cloned())
-                                .unwrap_or_else(|| "non-string panic payload".into());
-                            let message = format!("tool {} panicked: {detail}", tc.name);
-                            panicked = Some(format!("tool task panicked: {message}"));
-                            ToolExecResult {
-                                is_error: true,
-                                ..ToolExecResult::ok_readonly(format!("TOOL_PANICKED: {message}"))
-                            }
-                        }
-                        Err(error) => ToolExecResult {
-                            is_error: true,
-                            ..ToolExecResult::ok_readonly(format!("TOOL_ABORTED: {error}"))
-                        },
-                    };
-                    let mut stop_reason = panicked.or_else(|| res.reported_stop().map(|(_, _, reason)| reason));
-                    let mut diagnose = false;
-                    if stop_reason.is_none() {
-                        match ToolFailureStreak::observe(&mut streak, &tc, &res) {
-                            StreakAction::Continue => {}
-                            StreakAction::Nudge => {
-                                res.harness_notes.push(("tool_loop_nudge".into(), TOOL_LOOP_NUDGE.into()))
-                            }
-                            StreakAction::Diagnose => diagnose = true,
-                            StreakAction::Stop(reason) => stop_reason = Some(reason),
-                        }
-                    }
-                    executed.push((tc, res));
-                    if stop_reason.is_some() || diagnose {
-                        return ToolBatch {
-                            executed,
-                            skipped: calls[idx..].iter().map(|tc| tc.call_id.clone()).collect(),
-                            streak,
-                            stop_reason,
-                            diagnose,
-                        };
-                    }
-                }
-            }
-            ToolBatch { executed, skipped: Vec::new(), streak, stop_reason: None, diagnose: false }
-        });
-        turn.phase = InFlightPhase::RunningTools(handle);
+        let runner = ToolBatchRunner {
+            tools: Arc::clone(&self.tools),
+            run_id: turn.run_id.clone(),
+            cancel: turn.cancel.child_token(),
+            control: Arc::clone(&turn.input_control),
+            effort_is_a_tool: self.in_turn_rollover_limit.is_some(),
+        };
+        let streak = turn.tool_failure_streak.take();
+        turn.phase = InFlightPhase::RunningTools(tokio::spawn(runner.run(output.tool_calls, streak)));
         self.active_turn = Some(turn);
     }
 }

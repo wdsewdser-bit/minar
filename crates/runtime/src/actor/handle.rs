@@ -1,5 +1,6 @@
 //! The outside of a session actor: starting it and sending it commands.
 
+use super::effort::effort_result;
 use super::*;
 
 /// Sends commands to one session actor. Clones talk to the same actor, which ends with the last of them.
@@ -140,16 +141,8 @@ impl SessionActorHandle {
                     (Err(err), _) => Err(err),
                 };
                 match result {
-                    Ok(outcome) => ToolExecResult::ok_readonly(
-                        json!({
-                            "ok": true, "active_tier": outcome.active.tier,
-                            "active_model": outcome.active.alias.as_deref().unwrap_or(&outcome.active.model_id),
-                            "active_thinking": outcome.active.thinking, "duration": outcome.duration,
-                            "routing_mode": outcome.routing_mode,
-                        })
-                        .to_string(),
-                    ),
-                    Err(err) => ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(err) },
+                    Ok(outcome) => effort_result(&outcome),
+                    Err(err) => ToolExecResult::failed(err),
                 }
             })
         }

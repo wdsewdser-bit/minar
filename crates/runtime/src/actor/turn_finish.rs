@@ -1,3 +1,4 @@
+use super::tool_batch::unanswered_call;
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -767,13 +768,7 @@ where
                 _ => None,
             })
             .collect();
-        results.extend(open.into_iter().map(|call_id| Block::ToolResult {
-            call_id,
-            content: format!("CANCELLED: {reason}"),
-            is_error: true,
-            images: Vec::new(),
-            artifact_ref: None,
-        }));
+        results.extend(open.into_iter().map(|call_id| unanswered_call(call_id, format!("CANCELLED: {reason}"))));
         if results.is_empty() {
             return;
         }

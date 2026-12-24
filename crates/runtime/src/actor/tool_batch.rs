@@ -40,19 +40,159 @@ where
     }
 }
 
-pub(super) async fn run_tool_call<T: ToolRunner>(
-    runner: Arc<T>,
-    run_id: &RunId,
-    call_id: CallId,
-    name: String,
-    input: Value,
-    token: CancellationToken,
-    control: Arc<crate::TurnInputControl>,
-) -> ToolExecResult {
-    if let Some(error) = harness_types::invalid_tool_arguments(&input) {
-        return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error) };
+/// What a batch did.
+pub(super) struct ToolBatch {
+    pub(super) executed: Vec<(CollectedToolCall, CallOutcome)>,
+    /// The calls after the one that ended the batch.
+    pub(super) skipped: Vec<CallId>,
+    pub(super) streak: Option<ToolFailureStreak>,
+    pub(super) end: Option<BatchEnd>,
+}
+
+pub(super) enum CallOutcome {
+    Ran(ToolExecResult),
+    /// An `effort` call changes the routing of the actor, so the actor applies it once the batch is done.
+    Effort,
+}
+
+/// Why no further call of the batch may run.
+pub(super) enum BatchEnd {
+    /// The turn fails with this reason.
+    Stop(String),
+    /// The same failure keeps coming back, so a model looks at it before the turn goes on.
+    Diagnose,
+}
+
+/// Runs the calls of one step in a task of its own, so that the actor keeps answering commands.
+pub(super) struct ToolBatchRunner<T> {
+    pub(super) tools: Arc<T>,
+    pub(super) run_id: RunId,
+    pub(super) cancel: CancellationToken,
+    pub(super) control: Arc<crate::TurnInputControl>,
+    /// In a delegated window `effort` is a call like any other.
+    pub(super) effort_is_a_tool: bool,
+}
+
+enum StartedCall {
+    Refused,
+    Effort,
+    Running(AbortOnDrop<ToolExecResult>),
+}
+
+impl<T: ToolRunner> ToolBatchRunner<T> {
+    /// Neighbouring read-only calls run at the same time. Any other call starts after the calls before it have ended
+    /// and ends before the next one starts. The results keep the order of the calls.
+    pub(super) async fn run(self, calls: Vec<CollectedToolCall>, mut streak: Option<ToolFailureStreak>) -> ToolBatch {
+        let mut executed = Vec::with_capacity(calls.len());
+        let mut waiting = VecDeque::from(calls);
+        while !waiting.is_empty() && !self.cancel.is_cancelled() {
+            let group_len = self.group_len(&waiting);
+            let group: Vec<_> = waiting.drain(..group_len).map(|call| (self.start(&call), call)).collect();
+            let mut end = None;
+            for (started, call) in group {
+                let outcome = match started {
+                    StartedCall::Refused => {
+                        CallOutcome::Ran(ToolExecResult::failed("NOT_STARTED: user steered before admission"))
+                    }
+                    StartedCall::Effort => {
+                        streak = None;
+                        CallOutcome::Effort
+                    }
+                    StartedCall::Running(task) => {
+                        let (mut result, panic) = finish_call(task, &call.name).await;
+                        if end.is_none() {
+                            end = judge(&mut streak, &call, &mut result, panic);
+                        }
+                        CallOutcome::Ran(result)
+                    }
+                };
+                executed.push((call, outcome));
+            }
+            if end.is_some() {
+                let skipped = waiting.into_iter().map(|call| call.call_id).collect();
+                return ToolBatch { executed, skipped, streak, end };
+            }
+        }
+        ToolBatch { executed, skipped: Vec::new(), streak, end: None }
     }
-    runner.execute_in_turn_controlled(run_id, call_id, name, input, token, control).await
+
+    /// How many calls from the front run at the same time.
+    fn group_len(&self, waiting: &VecDeque<CollectedToolCall>) -> usize {
+        let parallel = |call: &&CollectedToolCall| {
+            !self.is_actor_effort(call) && self.tools.is_read_only_tool(&call.name, &call.input)
+        };
+        waiting.iter().take_while(parallel).count().max(1)
+    }
+
+    fn is_actor_effort(&self, call: &CollectedToolCall) -> bool {
+        call.name == "effort" && !self.effort_is_a_tool
+    }
+
+    fn start(&self, call: &CollectedToolCall) -> StartedCall {
+        if self.control.admit(|| ()).is_none() {
+            return StartedCall::Refused;
+        }
+        if self.is_actor_effort(call) {
+            return StartedCall::Effort;
+        }
+        let (tools, run_id, control) = (Arc::clone(&self.tools), self.run_id.clone(), Arc::clone(&self.control));
+        let (call_id, name, input) = (call.call_id.clone(), call.name.clone(), call.input.clone());
+        let token = self.cancel.child_token();
+        // Its own task, so that a panic ends this call only.
+        StartedCall::Running(AbortOnDrop(tokio::spawn(async move {
+            if let Some(error) = harness_types::invalid_tool_arguments(&input) {
+                return ToolExecResult::failed(error);
+            }
+            tools.execute_in_turn_controlled(&run_id, call_id, name, input, token, control).await
+        })))
+    }
+}
+
+/// The result of a call, and the reason to fail the turn if the tool panicked.
+async fn finish_call(mut task: AbortOnDrop<ToolExecResult>, tool: &str) -> (ToolExecResult, Option<String>) {
+    match (&mut task.0).await {
+        Ok(result) => (result, None),
+        Err(error) if error.is_panic() => {
+            let panic = error.into_panic();
+            let detail = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".into());
+            let message = format!("tool {tool} panicked: {detail}");
+            (
+                ToolExecResult::failed(format!("TOOL_PANICKED: {message}")),
+                Some(format!("tool task panicked: {message}")),
+            )
+        }
+        Err(error) => (ToolExecResult::failed(format!("TOOL_ABORTED: {error}")), None),
+    }
+}
+
+/// Whether the batch ends with this result.
+fn judge(
+    streak: &mut Option<ToolFailureStreak>,
+    call: &CollectedToolCall,
+    result: &mut ToolExecResult,
+    panic: Option<String>,
+) -> Option<BatchEnd> {
+    if let Some(reason) = panic.or_else(|| result.reported_stop().map(|(_, _, reason)| reason)) {
+        return Some(BatchEnd::Stop(reason));
+    }
+    match ToolFailureStreak::observe(streak, call, result) {
+        StreakAction::Continue => None,
+        StreakAction::Nudge => {
+            result.harness_notes.push(("tool_loop_nudge".into(), TOOL_LOOP_NUDGE.into()));
+            None
+        }
+        StreakAction::Diagnose => Some(BatchEnd::Diagnose),
+        StreakAction::Stop(reason) => Some(BatchEnd::Stop(reason)),
+    }
+}
+
+/// Answers a call that has no result: providers refuse a history that leaves one open.
+pub(super) fn unanswered_call(call_id: CallId, content: String) -> Block {
+    Block::ToolResult { call_id, content, is_error: true, images: Vec::new(), artifact_ref: None }
 }
 
 /// What a call did counts, however its batch or turn ended.
@@ -151,4 +291,38 @@ pub(super) fn prune_read_reports(store: &Store, sid: &str, request: &mut TurnReq
     request.user_content = vec![Block::Text { text: prompt.clone() }];
     request.user_input = prompt;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::turn_state::TOOL_LOOP_FAILURE_LIMIT;
+    use super::*;
+    use crate::fake::FakeToolRunner;
+
+    #[tokio::test]
+    async fn calls_refused_after_a_steer_do_not_count_as_repeated_failures() {
+        let control = Arc::new(crate::TurnInputControl::default());
+        control.enqueue(true);
+        let runner = ToolBatchRunner {
+            tools: Arc::new(FakeToolRunner::new()),
+            run_id: RunId("run".into()),
+            cancel: CancellationToken::new(),
+            control,
+            effort_is_a_tool: false,
+        };
+        let call = |n| CollectedToolCall {
+            call_id: CallId(format!("call-{n}")),
+            name: "read".into(),
+            input: json!({"path": "a.rs"}),
+        };
+
+        let batch = runner.run((0..TOOL_LOOP_FAILURE_LIMIT).map(call).collect(), None).await;
+
+        assert!(batch.end.is_none() && batch.streak.is_none());
+        assert_eq!(batch.executed.len(), TOOL_LOOP_FAILURE_LIMIT);
+        for (_, outcome) in batch.executed {
+            let CallOutcome::Ran(result) = outcome else { panic!("a refused call needs a result") };
+            assert!(result.is_error && result.harness_notes.is_empty());
+        }
+    }
 }
