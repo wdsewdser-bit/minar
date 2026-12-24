@@ -1,8 +1,8 @@
 // Claude 订阅桥接主进程：stdio 私有 JSON 行协议、唯一 stdin 读取器、非阻塞分发、stdout 排空后退出。
 // Claude bridge main process: stdio JSON-line protocol, single stdin reader, non-blocking dispatch, stdout drain before exit.
 import { readFileSync } from "node:fs";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMain } from "../is-main.mjs";
 import { ClaudeBridgeSession } from "./session.mjs";
 import { sweepTokenFiles } from "./temp-files.mjs";
 
@@ -329,8 +329,7 @@ export async function finishBridgeOnEof(server, { exit = (code) => process.exit(
   exit(exitCode);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isMain) {
+if (isMain(import.meta.url)) {
   // Read beside the loaded script, not from the workspace cwd or keeper's
   // release: the keeper itself can predate the code it is now spawning.
   const release = new URL("../../deploy-release.json", import.meta.url);
