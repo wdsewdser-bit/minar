@@ -433,9 +433,7 @@ fn function_response_turn_stays_isolated_from_user_notes_and_nests_tool_images()
     let queued = sample_message("u2", 6, Role::User, vec![Block::Text { text: "also check tests".into() }], vec![]);
 
     let req = sample_prepared("gemini-4-neon", ThinkingLevel::High, vec![u1, a1, t1, t2, note, queued], json!([]));
-    let payload =
-        build_gemini_native_payload_with_options(&req, &GeminiNativeConfig::agy_gateway(), Some(&StubImageResolver))
-            .unwrap();
+    let payload = build_payload(&req, &GeminiNativeConfig::agy_gateway(), Some(&StubImageResolver), None).unwrap();
     let contents = payload["contents"].as_array().unwrap();
     // [0] u1 (user), [1] a1 (model), [2] t1+t2 (pure functionResponse user), [3] note+queued (plain user)
     assert_eq!(contents.len(), 4, "contents: {contents:?}");
@@ -455,4 +453,45 @@ fn function_response_turn_stays_isolated_from_user_notes_and_nests_tool_images()
     assert_eq!(user_parts.len(), 2, "adjacent harness note + queued user text merge into separate user turn");
     assert!(user_parts[0]["text"].as_str().unwrap().contains("run_code [#68896]"));
     assert_eq!(user_parts[1]["text"], "also check tests");
+}
+
+#[test]
+fn a_larger_window_keeps_more_of_what_another_backend_did() {
+    let long = "x".repeat(50_000);
+    let call_id = CallId::new("foreign_call");
+    let call = Block::ToolUse {
+        call_id: call_id.clone(),
+        name: "read_file".into(),
+        input: json!({ "path": long }),
+        rationale: None,
+    };
+    let result =
+        Block::ToolResult { images: Vec::new(), call_id, content: long.clone(), is_error: false, artifact_ref: None };
+    let reasoning = Block::Reasoning { text: long, signature: None };
+    let request = sample_prepared(
+        "gemini-4-hydrogen-low",
+        ThinkingLevel::Low,
+        vec![
+            sample_message("a", 1, Role::Assistant, vec![reasoning, call], Vec::new()),
+            sample_message("t", 2, Role::Tool, vec![result], Vec::new()),
+        ],
+        json!([]),
+    );
+    let provider = GeminiNativeProvider::new(GeminiNativeConfig::agy_gateway());
+    // Characters of the reasoning, the arguments (nine of them are {"path":") and the result.
+    for (window, expected) in
+        [(64_000, [600, 591, 2_000]), (256_000, [1_536, 1_527, 5_120]), (1_000_000, [6_000, 5_991, 20_000])]
+    {
+        let mut table = CapabilityTable::default();
+        table.apply_wire_context_window("agy", "gemini-4-hydrogen-low", window);
+        let payload = provider.prepare_with_capability_table(request.clone(), &table).unwrap().payload;
+        let kept: Vec<usize> = payload["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|content| content["parts"].as_array().unwrap())
+            .map(|part| part["text"].as_str().unwrap().matches('x').count())
+            .collect();
+        assert_eq!(kept, expected, "window of {window} tokens");
+    }
 }

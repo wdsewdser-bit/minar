@@ -193,7 +193,12 @@ impl GeminiNativeProvider {
     }
 
     pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_gemini_native_payload_with_options(req, &self.config, self.image_resolver.as_deref())
+        self.payload_for(req, &self.capabilities_table)
+    }
+
+    fn payload_for(&self, req: &PreparedRequest, table: &CapabilityTable) -> Result<Value, ProviderError> {
+        let context_window = table.context_window_for(req.provider_id.as_str(), "agy", &req.model_id);
+        build_payload(req, &self.config, self.image_resolver.as_deref(), context_window)
     }
 }
 
@@ -224,9 +229,9 @@ impl RequestProvider for GeminiNativeProvider {
     fn prepare_with_capability_table(
         &self,
         request: PreparedRequest,
-        _table: &CapabilityTable,
+        table: &CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
-        let payload = build_gemini_native_payload_with_options(&request, &self.config, self.image_resolver.as_deref())?;
+        let payload = self.payload_for(&request, table)?;
         let url_model = normalize_gemini_model_id(&request.model_id);
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
@@ -336,13 +341,15 @@ pub fn resolve_gemini_generate_endpoint(base_url: &str, model_id: &str) -> Strin
 /// 构造 Gemini `GenerateContentRequest` JSON 负载（严禁注入 `maxOutputTokens` 等输出上限）。
 /// Build Gemini `GenerateContentRequest` payload without any output token cap.
 pub fn build_gemini_native_payload(req: &PreparedRequest, config: &GeminiNativeConfig) -> Result<Value, ProviderError> {
-    build_gemini_native_payload_with_options(req, config, None)
+    build_payload(req, config, None, None)
 }
 
-pub fn build_gemini_native_payload_with_options(
+/// `context_window` decides how much of what another backend produced is kept (tokens).
+fn build_payload(
     req: &PreparedRequest,
     config: &GeminiNativeConfig,
     image_resolver: Option<&dyn ImageResolver>,
+    context_window: Option<u64>,
 ) -> Result<Value, ProviderError> {
     let mut payload = Map::new();
 
@@ -350,7 +357,7 @@ pub fn build_gemini_native_payload_with_options(
         &req.system_layers,
         &req.messages,
         image_resolver,
-        ForeignItemLimits::for_window(None),
+        ForeignItemLimits::for_window(context_window),
     )?;
 
     if conv_stats.converted_legacy_messages > 0 || conv_stats.unmatched_tool_results > 0 {
