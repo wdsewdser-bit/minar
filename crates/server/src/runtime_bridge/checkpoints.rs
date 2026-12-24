@@ -2,23 +2,27 @@
 
 use super::*;
 
+type StoreResult<T> = std::result::Result<T, harness_store::StoreError>;
+
 /// 后端原生会话引用的持久化键：按后端种类与会话区分，重启后据此续接。
 /// Meta key for a backend-native resume ref, scoped by backend kind and session.
 fn backend_resume_key(backend_kind: &str, session_id: &str) -> String {
     format!("provider_resume:{backend_kind}:{session_id}")
 }
 
-/// 读取某会话持久化的后端原生会话引用 / Load the persisted native resume ref of a session.
-pub(super) fn load_backend_resume(store: &Store, backend_kind: &str, session_id: &str) -> Option<String> {
+/// A failed read or write of the native conversation state ends the step. Going on as if nothing were stored
+/// would open a new conversation, and the user would lose the cached one without a word.
+pub(super) fn store_error(error: harness_store::StoreError) -> ProviderError {
+    ProviderError::Protocol { message: error.to_string() }
+}
+
+/// The native conversation a later turn of this session can resume.
+pub(super) fn load_backend_resume(store: &Store, backend_kind: &str, session_id: &str) -> StoreResult<Option<String>> {
     let key = backend_resume_key(backend_kind, session_id);
-    let raw: Option<String> = store
-        .read_with(move |c| {
-            Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1", [&key], |r| r.get::<_, String>(0)).ok())
-        })
-        .ok()
-        .flatten();
-    let value: Value = serde_json::from_str(raw.as_deref()?).ok()?;
-    value.get("native_ref").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    let raw = store.read_with(|c| harness_store::meta::get_raw(c, &key))?;
+    let saved: Option<Value> = raw.and_then(|raw| serde_json::from_str(&raw).ok());
+    let native_ref = saved.as_ref().and_then(|saved| saved["native_ref"].as_str()).map(str::trim);
+    Ok(native_ref.filter(|s| !s.is_empty()).map(str::to_owned))
 }
 
 /// A handoff pins the SDK prefix to the native ref, not to the changing Harness assembly.
@@ -27,22 +31,19 @@ pub(super) fn load_claude_resume_system_prompt(
     kind: &str,
     sid: &str,
     native_ref: &str,
-) -> Option<String> {
+) -> StoreResult<Option<String>> {
     let key = backend_resume_key(kind, sid);
-    store
-        .read_with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT json_extract(value_json,'$.system_prompt') FROM meta
+    store.read_with(|c| {
+        let mut stmt = c.prepare(
+            "SELECT json_extract(value_json,'$.system_prompt') FROM meta
             WHERE key=?1 AND json_extract(value_json,'$.native_ref')=?2",
-            )?;
-            let mut rows = stmt.query((&key, native_ref))?;
-            match rows.next()? {
-                Some(row) => Ok(row.get(0)?),
-                None => Ok(None),
-            }
-        })
-        .ok()
-        .flatten()
+        )?;
+        let mut rows = stmt.query((&key, native_ref))?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(None),
+        }
+    })
 }
 
 /// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
@@ -92,9 +93,13 @@ pub(super) fn clear_backend_resume(store: &Store, backend_kind: &str, session_id
     }
 }
 
-/// Meta key of the model that wrote the native Claude conversation of a session.
-pub(super) fn native_model_key(session_id: &str) -> String {
+fn native_model_key(session_id: &str) -> String {
     format!("claude_native_model:{session_id}")
+}
+
+/// The model that wrote the native Claude conversation of a session.
+pub(super) fn native_model(store: &Store, session_id: &str) -> StoreResult<Option<String>> {
+    store.read_with(|c| harness_store::meta::get(c, &native_model_key(session_id)))
 }
 
 /// Record the model that is about to use the native conversation. A switch drops the stored resume ref in the
@@ -105,7 +110,7 @@ pub(super) fn claim_native_model(
     session_id: &str,
     model_id: &str,
     switched: bool,
-) -> std::result::Result<(), harness_store::StoreError> {
+) -> StoreResult<()> {
     let resume_key = backend_resume_key(backend_kind, session_id);
     let model_key = native_model_key(session_id);
     let model_id = model_id.to_owned();
@@ -170,7 +175,7 @@ pub(super) fn validate_claude_checkpoint_anchor(
     sid: &str,
     anchor: &str,
 ) -> std::result::Result<(), RuntimeError> {
-    let native = load_backend_resume(store, kind, sid)
+    let native = load_backend_resume(store, kind, sid)?
         .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no persisted native session".into()))?;
     if bridge.claude_session_id(sid).as_deref().is_some_and(|live| live != native) {
         return Err(RuntimeError::InvalidArgument(
@@ -616,3 +621,7 @@ impl RuntimeService {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoints_tests.rs"]
+mod tests;

@@ -858,7 +858,9 @@ impl SessionToolRunner {
                 } else {
                     None
                 };
-                let out_val = run_code_host::session_logs_result(&self_subagent.store, &session_id, &input);
+                let logs = run_code_host::session_logs_result(&self_subagent.store, &session_id, &input);
+                let is_error = logs.is_err();
+                let out_val = logs.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
                 let out_str = serde_json::to_string_pretty(&out_val).unwrap_or_else(|_| "{}".to_owned());
                 let display = tool_display::build_tool_display(&name, &out_val);
                 append_observed_event(
@@ -868,7 +870,7 @@ impl SessionToolRunner {
                     None,
                     json!({
                         "call_id": call_id.as_str(),
-                        "state": "completed",
+                        "state": if is_error { "failed" } else { "completed" },
                         "name": name,
                         "effect_class": effect_class,
                         "output": out_str.chars().take(16000).collect::<String>(),
@@ -886,7 +888,7 @@ impl SessionToolRunner {
                 return ToolExecResult {
                     images: Vec::new(),
                     output: model_output,
-                    is_error: false,
+                    is_error,
                     applied_file_changes: 0,
                     squash_requested: false,
                     tracked_op_succeeded: false,

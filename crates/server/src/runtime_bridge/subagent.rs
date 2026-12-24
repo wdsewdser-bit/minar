@@ -2598,7 +2598,9 @@ impl SessionToolRunner {
                 let has_live = agy.session_conversation_id(&child_id).is_some();
                 let restored = if has_live {
                     true
-                } else if let Some(persisted) = load_backend_resume(&self.store, &entry.kind, &child_id) {
+                } else if let Some(persisted) =
+                    load_backend_resume(&self.store, &entry.kind, &child_id).map_err(|e| e.to_string())?
+                {
                     agy.restore_conversation(&child_id, &persisted)
                 } else {
                     false

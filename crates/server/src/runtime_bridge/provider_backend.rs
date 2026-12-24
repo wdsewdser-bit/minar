@@ -1277,8 +1277,12 @@ impl ProviderRegistry {
                 };
                 let mut user_prompt = native_user_text(&request.messages);
                 // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
-                let resume_ref =
-                    resume_store.as_ref().and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                let resume_ref = resume_store
+                    .as_ref()
+                    .map(|store| load_backend_resume(store, &entry.kind, &session_id))
+                    .transpose()
+                    .map_err(checkpoints::store_error)?
+                    .flatten();
                 let transition = resume_store
                     .as_ref()
                     .map(|s| pending_backend_context(s, &session_id, &entry.kind))
@@ -1352,23 +1356,12 @@ impl ProviderRegistry {
                     }
                 }
                 // A native resume carries the previous model's thinking/signatures. Never reuse it across models.
-                let model_key = checkpoints::native_model_key(&session_id);
                 let previous_model = resume_store
                     .as_ref()
-                    .and_then(|store| {
-                        store
-                            .read_with(|c| {
-                                let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
-                                let mut rows = q.query([&model_key])?;
-                                Ok(if let Some(row) = rows.next()? {
-                                    serde_json::from_str::<String>(&row.get::<_, String>(0)?).ok()
-                                } else {
-                                    None
-                                })
-                            })
-                            .ok()
-                            .flatten()
-                    })
+                    .map(|store| checkpoints::native_model(store, &session_id))
+                    .transpose()
+                    .map_err(checkpoints::store_error)?
+                    .flatten()
                     .or_else(|| {
                         request.messages.iter().rev().find_map(|m| match &m.source {
                             Provenance::Model { provider_id, model_id, .. } if provider_id == &request.provider_id => {
@@ -1403,7 +1396,7 @@ impl ProviderRegistry {
                 }
                 if let Some(store) = &resume_store {
                     checkpoints::claim_native_model(store, &entry.kind, &session_id, &request.model_id, switched_model)
-                        .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
+                        .map_err(checkpoints::store_error)?;
                 }
                 if !reset {
                     if let (Some(store), Some(native_ref)) = (resume_store.as_ref(), resume_ref.as_deref()) {
@@ -1414,7 +1407,9 @@ impl ProviderRegistry {
                                 &entry.kind,
                                 &session_id,
                                 native_ref,
-                            ) {
+                            )
+                            .map_err(checkpoints::store_error)?
+                            {
                                 request.system_layers = vec![prefix];
                                 if !api_child {
                                     append_ultra_rules(&mut request, Some(store));
@@ -1567,7 +1562,8 @@ impl ProviderRegistry {
                 }
             }
             if entry.kind == "agy" && agy_gateway_enabled {
-                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
+                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages)
+                    .map_err(checkpoints::store_error)?;
                 let has_prior_assistant = request.messages.iter().any(|m| m.role == Role::Assistant);
                 if prev_route == Some("agy_native") || (prev_route.is_none() && has_prior_assistant) {
                     eprintln!(
@@ -1743,12 +1739,17 @@ impl ProviderRegistry {
                     })),
                 };
                 let mut user_prompt = native_user_text(&request.messages);
-                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
+                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages)
+                    .map_err(checkpoints::store_error)?;
                 let switched_from_gateway = prev_route == Some("agy_gateway");
                 // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态；
                 // 若刚从 agy_gateway 切回原生 AGY（开→关），必须丢弃旧 CLI conversation 并附带网关阶段摘要新开会话。
-                let mut resume_ref =
-                    resume_store.as_ref().and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                let mut resume_ref = resume_store
+                    .as_ref()
+                    .map(|store| load_backend_resume(store, &entry.kind, &session_id))
+                    .transpose()
+                    .map_err(checkpoints::store_error)?
+                    .flatten();
                 if switched_from_gateway {
                     agy.close_session(&session_id);
                     if let Some(store) = resume_store.as_ref() {
@@ -2308,26 +2309,25 @@ fn tool_line(block: &Block) -> Option<String> {
     }
 }
 
-fn load_agy_last_route(store: Option<&Store>, session_id: &str, messages: &[Message]) -> Option<&'static str> {
-    if let Some(s) = store {
-        let key = format!("agy_route:{session_id}");
-        if let Ok(Some(val)) = s.read_with(move |c| {
-            let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
-            let mut rows = q.query([&key])?;
-            Ok(if let Some(row) = rows.next()? {
-                serde_json::from_str::<String>(&row.get::<_, String>(0)?).ok()
-            } else {
-                None
-            })
-        }) {
-            match val.as_str() {
-                "agy_gateway" => return Some("agy_gateway"),
-                "agy_native" => return Some("agy_native"),
-                _ => {}
-            }
+fn agy_route_key(session_id: &str) -> String {
+    format!("agy_route:{session_id}")
+}
+
+/// The route that served the last AGY step: the recorded one, or what the last answer looks like.
+fn load_agy_last_route(
+    store: Option<&Store>,
+    session_id: &str,
+    messages: &[Message],
+) -> std::result::Result<Option<&'static str>, harness_store::StoreError> {
+    if let Some(store) = store {
+        let recorded: Option<String> = store.read_with(|c| harness_store::meta::get(c, &agy_route_key(session_id)))?;
+        match recorded.as_deref() {
+            Some("agy_gateway") => return Ok(Some("agy_gateway")),
+            Some("agy_native") => return Ok(Some("agy_native")),
+            _ => {}
         }
     }
-    messages.iter().rev().find(|m| m.role == Role::Assistant).and_then(|m| {
+    Ok(messages.iter().rev().find(|m| m.role == Role::Assistant).and_then(|m| {
         if m.native_items.iter().any(|i| {
             i.backend == harness_providers::gemini_native::GEMINI_NATIVE_BACKEND
                 || (i.kind == "request_backend"
@@ -2339,23 +2339,17 @@ fn load_agy_last_route(store: Option<&Store>, session_id: &str, messages: &[Mess
         } else {
             None
         }
-    })
+    }))
 }
 
-fn persist_agy_last_route(store: Option<&Store>, session_id: &str, route: &str) {
-    let Some(s) = store else {
+fn persist_agy_last_route(store: Option<&Store>, session_id: &str, route: &'static str) {
+    let Some(store) = store else {
         return;
     };
-    let key = format!("agy_route:{session_id}");
-    let val = json!(route).to_string();
-    let _ = s.write_with(move |tx, _| {
-        tx.execute(
-            "INSERT INTO meta(key,value_json) VALUES (?1,?2)
-             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-            (&key, &val),
-        )?;
-        Ok(())
-    });
+    let key = agy_route_key(session_id);
+    if let Err(error) = store.write_with(move |tx, _| harness_store::meta::set(tx, &key, route)) {
+        eprintln!("could not record the AGY route of session {session_id}: {error}");
+    }
 }
 
 fn clip_summary_snippet(s: &str, max_chars: usize) -> String {

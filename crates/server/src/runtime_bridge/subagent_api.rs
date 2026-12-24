@@ -297,7 +297,8 @@ impl SessionToolRunner {
         let has_native_resume = is_claude
             && registry.get_provider(&dispatch.provider_id).is_some_and(|entry| {
                 registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child_id)).is_some()
-                    || load_backend_resume(&self.store, &entry.kind, child_id).is_some()
+                    // A failed read is not a missing conversation: the step that resumes it reports the error.
+                    || !matches!(load_backend_resume(&self.store, &entry.kind, child_id), Ok(None))
             });
         if dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident) && is_claude && !has_native_resume {
             return Report::error("The resident's native Claude session is unavailable; dispatch a fresh resident instead of silently resetting it");
