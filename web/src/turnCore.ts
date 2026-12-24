@@ -1,13 +1,12 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
 import { formatTokens } from "./lib/format/tokens.ts";
 import { compareSeq } from "./lib/seq.ts";
+import { createFoldCache, foldEvents } from "./state/foldEvents.ts";
 import {
   blockerSummary,
   canApplyContextUsage,
-  createWeakAppendCache,
   eventNoticeMessage,
   NOTICE_LIMIT,
-  runWeakAppendCache,
   SAFETY_RETRY_CODES,
   safetyBlockReason,
 } from "./stateCore.ts";
@@ -65,13 +64,37 @@ const TURN_TYPES = (t: string) =>
   t.startsWith("prefetch.") ||
   t.startsWith("subagent.");
 
-function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEvent[] {
-  for (let i = 1; i < events.length; i++) {
-    if (compareSeq(events[i - 1].seq, events[i].seq) > 0) {
-      return [...events].sort((a, b) => compareSeq(a.seq, b.seq));
-    }
-  }
-  return events;
+/** Work before the reply: prefetching and the choice of the model tier. */
+export const isPreparation = (type: string) => type.startsWith("prefetch.") || type === "tier.decision";
+
+interface TurnParts {
+  /** A new list only when an event was added to it. */
+  preparation: DurableEvent[];
+  hasReply: boolean;
+  byCall: Map<string, DurableEvent[]>;
+  /** When the first event after the preparation came. */
+  startedAtMs: number | undefined;
+}
+
+const turnPartsCache = createFoldCache<TurnParts>();
+
+/** What the parts of a turn on the page need to know about its events. */
+export function turnParts(events: readonly DurableEvent[]): TurnParts {
+  const state = foldEvents(
+    turnPartsCache,
+    16,
+    events,
+    (): TurnParts => ({ preparation: [], hasReply: false, byCall: new Map(), startedAtMs: undefined }),
+    (st, e) => {
+      if (isPreparation(e.type)) st.preparation = [...st.preparation, e];
+      else st.startedAtMs ??= e.at_ms || undefined;
+      if (e.type === "message.part") st.hasReply = true;
+      const id = e.data?.call_id;
+      if (typeof id === "string" && (e.type === "tool.state" || e.type.startsWith("subagent.")))
+        st.byCall.set(id, [...(st.byCall.get(id) ?? []), e]);
+    },
+  );
+  return { ...state };
 }
 
 type InputDelivery = { label: string; runId?: string; cancelInputId?: string };
@@ -125,8 +148,6 @@ export interface SessionTimelineProjection {
 }
 
 interface ProjectionAcc extends SessionTimelineProjection {
-  lastSeq: string;
-  outOfOrder: boolean;
   inputs: Map<string, string>;
   calls: Map<string, { owner: string; anchor: string }>;
   latestCallById: Map<string, { owner: string; anchor: string }>;
@@ -136,13 +157,11 @@ interface ProjectionAcc extends SessionTimelineProjection {
   openRun: string | undefined;
   continuation: string | undefined;
   textPart: { messageId: unknown; anchor: string } | undefined;
-  runIdsInputs: Map<string, string>;
-  runIdsOwner: string;
-  deliveryByInput: Map<string, string>;
   pendingAutoHandoff: DurableEvent | undefined;
 }
 
-function createProjectionAcc(): ProjectionAcc {
+function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
+  const dismissed = events.map(dismissedQuotaMessage).filter((id) => id !== undefined);
   return {
     window: { number: 1, fromStart: false },
     byOwner: new Map(),
@@ -155,7 +174,7 @@ function createProjectionAcc(): ProjectionAcc {
     runIdsByUserTurn: new Map(),
     runStarts: new Map(),
     inputDelivery: new Map(),
-    dismissedQuotaMessages: new Set(),
+    dismissedQuotaMessages: new Set(dismissed),
     turnUsages: new Map(),
     quotaTerminal: new Map(),
     quotaStarts: new Map(),
@@ -167,8 +186,6 @@ function createProjectionAcc(): ProjectionAcc {
     tailNoticesByAnchor: new Map(),
     orphanNotices: [],
     pendingAutoHandoffNotice: null,
-    lastSeq: "0",
-    outOfOrder: false,
     inputs: new Map(),
     calls: new Map(),
     latestCallById: new Map(),
@@ -177,9 +194,6 @@ function createProjectionAcc(): ProjectionAcc {
     openRun: undefined,
     continuation: undefined,
     textPart: undefined,
-    runIdsInputs: new Map(),
-    runIdsOwner: "",
-    deliveryByInput: new Map(),
     pendingAutoHandoff: undefined,
   };
 }
@@ -212,15 +226,8 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   ) {
     st.window = { ...st.window, detail: handoffDetail(e) };
   }
-  const dismissed = dismissedQuotaMessage(e);
-  if (dismissed && !st.dismissedQuotaMessages.has(dismissed)) {
-    // A queued row may already anchor streaming pieces. Replay once without that
-    // input so hiding the obsolete card never hides the running reply or tools.
-    st.outOfOrder = true;
-    return;
-  }
   if (
-    dismissed ||
+    dismissedQuotaMessage(e) ||
     (e.type === "input.enqueued" &&
       d.role === "system_notification" &&
       st.dismissedQuotaMessages.has(String(d.message_id ?? "")))
@@ -233,18 +240,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     st.runStarts.set(e.run_id, e.seq);
   }
 
-  if (e.type === "input.enqueued") {
-    st.runIdsOwner = String(d.message_id ?? d.input_id ?? "");
-    if (typeof d.input_id === "string") st.runIdsInputs.set(d.input_id, st.runIdsOwner);
-  } else if (e.type === "run.started") {
-    const ids = Array.isArray(d.input_ids) ? (d.input_ids as unknown[]).map(String) : [];
-    const runOwner = ids.map((i) => st.runIdsInputs.get(i)).find(Boolean) ?? st.runIdsOwner;
-    const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : "");
-    if (runOwner && runId) {
-      st.runIdsByUserTurn.set(runOwner, runId);
-    }
-  }
-
   {
     const inputId = typeof d.input_id === "string" ? d.input_id : "";
     if (e.type === "input.enqueued" && inputId && d.role === "system_notification") {
@@ -253,12 +248,9 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       // A notification is a queued input too: while an earlier run is still going it sits at the
       // end of the timeline and has to say what it is waiting for. The server yields the run after
       // its current tool batch, not at its end. The run.started branch below clears the label.
-      const id = String(d.message_id ?? inputId);
-      st.deliveryByInput.set(inputId, id);
-      st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后处理" });
+      st.inputDelivery.set(String(d.message_id ?? inputId), { label: "已排队 · 当前工具结束后处理" });
     } else if (e.type === "input.enqueued" && inputId) {
       const id = String(d.message_id ?? inputId);
-      st.deliveryByInput.set(inputId, id);
       if (d.requested_delivery === "steer") {
         st.inputDelivery.set(id, { label: "插话 · 打断当前输出后送达，运行中的工具转入后台" });
       } else if (d.requested_delivery === "queue") {
@@ -269,18 +261,16 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       }
     } else if (e.type === "run.started" && Array.isArray(d.input_ids)) {
       for (const input of d.input_ids) {
-        const id = st.deliveryByInput.get(String(input));
-        if (id && st.inputDelivery.has(id)) {
-          st.inputDelivery.delete(id);
-        }
+        const id = st.inputs.get(String(input));
+        if (id) st.inputDelivery.delete(id);
       }
     } else if (e.type === "input.dispatching") {
-      const id = st.deliveryByInput.get(inputId);
+      const id = st.inputs.get(inputId);
       if (id && st.inputDelivery.get(id)?.cancelInputId) {
         st.inputDelivery.set(id, { label: "正在投递 · 不可撤回" });
       }
     } else if (e.type === "input.delivered" || e.type === "input.uncertain" || e.type === "input.cancelled") {
-      const id = st.deliveryByInput.get(inputId) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
+      const id = st.inputs.get(inputId) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
       if (id) {
         if (e.type === "input.cancelled") {
           st.inputDelivery.set(id, {
@@ -290,7 +280,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
           st.inputDelivery.set(id, { label: "投递未确认 · 不会自动重发", runId: e.run_id });
         } else if (d.effective_at === "next_step") {
           st.inputDelivery.set(id, { label: "已注入当前回合", runId: e.run_id });
-        } else if (st.inputDelivery.has(id)) {
+        } else {
           st.inputDelivery.delete(id);
         }
       }
@@ -329,6 +319,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     st.continuation = st.textPart = undefined;
     if (st.openRun && runOwner) {
       st.runOwners.set(st.openRun, runOwner);
+      st.runIdsByUserTurn.set(runOwner, st.openRun);
     }
     if (st.pendingAutoHandoff) {
       st.pendingAutoHandoff = undefined;
@@ -478,7 +469,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
 }
 
-const sessionProjectionCache = createWeakAppendCache<ProjectionAcc>();
+const sessionProjectionCache = createFoldCache<ProjectionAcc>();
 
 function projectionView(st: ProjectionAcc): SessionTimelineProjection {
   return {
@@ -508,39 +499,16 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
   };
 }
 
+/** A message that is taken back can have streamed parts under it already, which belong under the message before it. */
+function dismissesShownMessage(st: ProjectionAcc, e: DurableEvent): boolean {
+  const id = dismissedQuotaMessage(e);
+  return id !== undefined && !st.dismissedQuotaMessages.has(id);
+}
+
 export function getSessionTimelineProjection(events: readonly DurableEvent[]): SessionTimelineProjection {
-  if (events.length === 0) return createProjectionAcc();
-  let st = runWeakAppendCache(sessionProjectionCache, events, 4, createProjectionAcc, (acc, e) => {
-    if (acc.outOfOrder) return;
-    const seq = e.seq ?? "0";
-    if (compareSeq(seq, acc.lastSeq) < 0) {
-      acc.outOfOrder = true;
-      return;
-    }
-    acc.lastSeq = seq;
-    stepProjection(acc, e);
-  });
-  if (st.outOfOrder) {
-    const sorted = ensureSortedBySeq(events);
-    const rebuilt = createProjectionAcc();
-    for (const e of sorted) {
-      const id = dismissedQuotaMessage(e);
-      if (id) rebuilt.dismissedQuotaMessages.add(id);
-    }
-    for (const e of sorted) {
-      rebuilt.lastSeq = e.seq ?? "0";
-      stepProjection(rebuilt, e);
-    }
-    sessionProjectionCache.byArray.set(events, {
-      events,
-      len: events.length,
-      first: events[0],
-      last: events[events.length - 1],
-      state: rebuilt,
-    });
-    st = rebuilt;
-  }
-  return projectionView(st);
+  return projectionView(
+    foldEvents(sessionProjectionCache, 4, events, createProjectionAcc, stepProjection, dismissesShownMessage),
+  );
 }
 
 /**
@@ -675,8 +643,6 @@ export function resolveGroupFoldKey(callIds: readonly string[], liveGroupKeys: M
 }
 
 interface TurnFlowAcc {
-  lastSeq: string;
-  outOfOrder: boolean;
   seen: Set<string>;
   reports: Map<string, number>; // callId -> index in rawOut
   handoffsByEpoch: Map<string, DurableEvent>;
@@ -693,8 +659,6 @@ interface TurnFlowAcc {
 
 function createTurnFlowAcc(): TurnFlowAcc {
   return {
-    lastSeq: "0",
-    outOfOrder: false,
     seen: new Set(),
     reports: new Map(),
     handoffsByEpoch: new Map(),
@@ -846,7 +810,7 @@ function sameSegment(a: FlowSegment, b: FlowSegment): boolean {
   return false;
 }
 
-const turnFlowCache = createWeakAppendCache<TurnFlowAcc>();
+const turnFlowCache = createFoldCache<TurnFlowAcc>();
 
 function groupSegments(
   visible: readonly FlowSegment[],
@@ -905,31 +869,7 @@ function stripNotesCached(st: TurnFlowAcc, raw: string): string {
 
 export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): FlowSegment[] {
   if (events.length === 0) return [];
-  let st = runWeakAppendCache(turnFlowCache, events, 16, createTurnFlowAcc, (acc, e) => {
-    if (acc.outOfOrder) return;
-    const seq = e.seq ?? "0";
-    if (compareSeq(seq, acc.lastSeq) < 0) {
-      acc.outOfOrder = true;
-      return;
-    }
-    acc.lastSeq = seq;
-    stepTurnFlowAcc(acc, e);
-  });
-  if (st.outOfOrder) {
-    const sorted = ensureSortedBySeq(events);
-    st = createTurnFlowAcc();
-    for (const e of sorted) {
-      st.lastSeq = e.seq ?? "0";
-      stepTurnFlowAcc(st, e);
-    }
-    turnFlowCache.byArray.set(events, {
-      events,
-      len: events.length,
-      first: events[0],
-      last: events[events.length - 1],
-      state: st,
-    });
-  }
+  const st = foldEvents(turnFlowCache, 16, events, createTurnFlowAcc, stepTurnFlowAcc);
   if (st.dirtyCleaned) {
     const cleaned: FlowSegment[] = [];
     for (const seg of st.cleanedByRaw) {

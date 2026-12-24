@@ -3,8 +3,8 @@ import { ModelChoice } from "../../ModelChoice.tsx";
 import type { ProviderStatus } from "../../providerCore.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
 import { Select } from "../../ui.tsx";
-import { displayAutomationName } from "../../workbenchRpc.ts";
 import type { AutomationInput, AutomationRecord, AutomationSchedule } from "../../workbenchTypes.ts";
+import { displayAutomationName } from "./automationName.ts";
 import type { Automations } from "./createAutomations.ts";
 
 const SCHEDULE_OPTIONS = [

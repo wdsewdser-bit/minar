@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fenceLanguage, highlight, MAX_HIGHLIGHT_CHARS, type Token } from "../src/highlightCore.ts";
+import { createHighlighter, fenceLanguage, MAX_HIGHLIGHT_CHARS, type Token } from "../src/highlightCore.ts";
 
+const highlight = (code: string, lang: string) => createHighlighter()(code, lang);
 const kinds = (tokens: Token[], kind: string) => tokens.filter((t) => t.kind === kind).map((t) => t.text);
 const joined = (tokens: Token[]) => tokens.map((t) => t.text).join("");
+/** The colour of every character, however the text is cut into pieces. */
+const colours = (tokens: Token[]) => tokens.flatMap((t) => [...t.text].map((char) => [char, t.kind]));
 
 test("片段拼回去等于原文，不认识的语言和没有语言都原样返回", () => {
   const samples: [string, string][] = [
@@ -66,4 +69,31 @@ test("过长的代码不着色，围栏信息只取第一个词", () => {
   assert.equal(fenceLanguage("c++"), "c++");
   assert.equal(fenceLanguage("{.python}"), "");
   assert.equal(fenceLanguage(""), "");
+});
+
+test("a growing text gets the colours of the whole and keeps the pieces of its finished lines", () => {
+  const samples: [lang: string, code: string][] = [
+    ["ts", "/* a\n b */ const a = `x\n1`;\nlet b = 'c'; // d\nreturn 2;\n"],
+    ["py", "def f(x):\n  '''doc\n  1'''\n  return x # c\n\ny = 3\n"],
+    ["bash", "echo don't stop\nif true; then ls; fi\nexport A=1\n"],
+    ["json", '{\n  "a": 1,\n  "b": "x"\n}\n'],
+    ["html", '<a\n  href="x"\n>\nt "1"\n</a>\n<!-- c\n -->\n<b>\n'],
+    ["diff", "@@ -1 +1 @@\n-old\n+new\n same\n"],
+  ];
+  for (const [lang, code] of samples) {
+    const grow = createHighlighter();
+    for (let end = 1; end <= code.length; end++)
+      assert.deepEqual(
+        colours(grow(code.slice(0, end), lang)),
+        colours(highlight(code.slice(0, end), lang)),
+        `${lang} after ${end} characters`,
+      );
+  }
+  const grow = createHighlighter();
+  const lines = "let a = 1;\nlet b = 2;\n";
+  const before = grow(lines, "ts");
+  const after = grow(lines + "let c", "ts");
+  assert.ok(before.every((token, i) => token === after[i]));
+  assert.deepEqual(kinds(grow("const x", "ts"), "kw"), ["const"], "another text starts anew");
+  assert.deepEqual(kinds(grow("const x", "py"), "kw"), [], "another language too");
 });

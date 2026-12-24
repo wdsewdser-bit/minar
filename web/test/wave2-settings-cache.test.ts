@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { displayAutomationName } from "../src/features/automations/automationName.ts";
 import { formatBytes } from "../src/lib/format/bytes.ts";
 import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/settingsCore.ts";
 import { featurePatch } from "../src/settingsSave.ts";
 import { normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { resolvePromptCacheState } from "../src/usageCore.ts";
-import { displayAutomationName } from "../src/workbenchRpc.ts";
 import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
 
 const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
-const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
 const { Settings } = await load("/src/Settings.tsx");
 
 function makeEv(type: string, atMs: number, runId: string, data: Record<string, unknown> = {}): DurableEvent {
@@ -145,7 +145,7 @@ test("server Wave-2 usage.get & cache_keepalive fields and #68 zero-TTL / unknow
   assert.equal(expiredIdle.tone, "warn");
 });
 
-test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓存已过期 while turnRunning", () => {
+test("the quota pill, its details and the context tab never say 缓存已过期 while a turn runs", () => {
   const now = 1_766_002_000_000;
   const cacheState = resolvePromptCacheState({
     turnRunning: true,
@@ -215,13 +215,7 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
   });
 
   const inspectorHtml = htmlOf(() =>
-    WorkbenchInspector({
-      open: true,
-      docked: true,
-      tab: "context",
-      onTab: () => {},
-      onClose: () => {},
-      ready: true,
+    ContextTab({
       session: {
         session_id: "s1",
         title: "Live Turn",
@@ -239,7 +233,7 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
         pinnedItems: [],
         checkpoints: [],
       } as SessionView,
-      diffFiles: [],
+      changedFiles: 0,
       contextUsage: {
         context_tokens: 476_000,
         context_window: 1_000_000,
@@ -272,44 +266,21 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
       handoffUrgePercent: 70,
       handoffForcePercent: 88,
       systemHealth: health,
-      jobs: [],
-      daemons: [],
-      daemonLogs: null,
-      onCloseDaemonLogs: () => {},
-      jobsLoading: false,
-      onRefreshJobs: () => {},
-      canCancelJob: false,
-      onCancelJob: () => {},
-      canControlDaemon: false,
-      onControlDaemon: () => {},
-      subagentCount: 0,
-      runningSubagents: 0,
-      subagentView: null,
-      ledgerCount: 0,
-      canUpdateLedger: false,
-      onAddLedgerNote: async () => false,
-      ledgerView: null,
-      autoCount: 0,
-      automationsView: null,
-      busyAction: "",
     }),
   );
 
-  assert.ok(!inspectorHtml.includes("缓存已过期"), "Context Inspector must NEVER show 缓存已过期 during active turn");
-  assert.ok(inspectorHtml.includes("59:42 · 回合维持中"), "Context Inspector must show live countdown + 回合维持中");
+  assert.ok(!inspectorHtml.includes("缓存已过期"), "the context tab must NEVER show 缓存已过期 during active turn");
+  assert.ok(inspectorHtml.includes("59:42 · 回合维持中"), "the context tab must show live countdown + 回合维持中");
   assert.ok(
     inspectorHtml.includes("70% 软提醒 · 88% 自动换窗"),
-    "Context Inspector reflects configurable handoff thresholds",
+    "the context tab reflects configurable handoff thresholds",
   );
   assert.ok(
     inspectorHtml.includes("KV-Cache 命中率 80%（本会话累计）"),
     "the hit rate covers the whole session, not the running turn",
   );
   assert.ok(inspectorHtml.includes("缓存读 94%"), "the turn row keeps the running turn's own rate");
-  assert.ok(
-    inspectorHtml.includes("当前回合用量（实时）"),
-    "Context Inspector marks in-flight turn usage as real-time",
-  );
+  assert.ok(inspectorHtml.includes("当前回合用量（实时）"), "the context tab marks in-flight turn usage as real-time");
   assert.ok(inspectorHtml.includes("宿主运行与磁盘健康"));
   assert.ok(inspectorHtml.includes("v35"));
   assert.ok(inspectorHtml.includes("热更新就绪"));
@@ -477,7 +448,7 @@ test("codebase audit (#62): zero user-facing make.fun / autofun / MF · / dev-ja
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      // Allow the single sanitization regex matching legacy server default name in workbenchRpc.ts
+      // Allow the single sanitization regex matching legacy server default name in automationName.ts
       if (line.includes("/^(auto[\\s_-]*make")) continue;
       for (const re of forbidden) {
         assert.ok(!re.test(line), `Forbidden user-facing legacy copy (${re}) in ${file}:${i + 1}: ${line.trim()}`);

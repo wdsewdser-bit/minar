@@ -2,10 +2,11 @@ import { For, Show } from "solid-js";
 import type { createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
 import { LoadError } from "../components/LoadError.tsx";
 import { SettingsCard, SettingsRow } from "../components/SettingsCard.tsx";
+import { TIER_LABELS } from "../lib/labels.ts";
 import { ModelChoice, thinkingLabel } from "../ModelChoice.tsx";
 import { ModelPoolDropdown } from "../ModelPool.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
-import { setUltraRoleTier, TIER_LABELS, TIER_ORDER, ULTRA_ROLES } from "../settingsCore.ts";
+import { setUltraRoleTier, TIER_ORDER, ULTRA_ROLES } from "../settingsCore.ts";
 import type { createFieldDrafts } from "../settingsDraft.ts";
 import type {
   ModelListResponse,
@@ -39,7 +40,6 @@ export interface ModelsSectionProps {
   setProviderContextWindow?: (providerId: string, contextWindow: number | null) => Promise<void>;
   setModelContextWindow?: (providerId: string, modelId: string, contextWindow: number | null) => Promise<void>;
   setModelMaxOutput?: (providerId: string, modelId: string, tokens: number | null) => Promise<void>;
-  setGlobalMaxOutput?: (tokens: number | null) => Promise<void>;
   keepalive: ReturnType<typeof createKeepaliveDraft>;
   fields: ReturnType<typeof createFieldDrafts>;
   ultraTiers?: UltraDefaultTiers;
@@ -63,7 +63,6 @@ export function ModelsSection(props: ModelsSectionProps) {
                 setProviderContextWindow={props.setProviderContextWindow}
                 setModelContextWindow={props.setModelContextWindow}
                 setModelMaxOutput={props.setModelMaxOutput}
-                setGlobalMaxOutput={props.setGlobalMaxOutput}
                 keepalive={props.keepalive}
                 fields={props.fields}
                 saving={props.saving}
@@ -118,7 +117,7 @@ export function ModelsSection(props: ModelsSectionProps) {
             {(tier) => (
               <section class="tier-card sv2-tier-card" data-tier={tier}>
                 <div class="tier-head">
-                  <h4>{TIER_LABELS[tier].zh}</h4>
+                  <h4>{TIER_LABELS[tier]}</h4>
                 </div>
                 <div class="tier-row">
                   <span class="tier-k">主模型</span>
@@ -215,7 +214,7 @@ export function ModelsSection(props: ModelsSectionProps) {
                       <Select
                         ariaLabel={`${label}默认档位`}
                         value={tiers()[role]}
-                        options={TIER_ORDER.map((t) => ({ value: t, label: TIER_LABELS[t].zh }))}
+                        options={TIER_ORDER.map((t) => ({ value: t, label: TIER_LABELS[t] }))}
                         disabled={props.saving || props.featuresUnavailable || !props.hasSaveUltra}
                         onChange={(t) => props.onEditUltra(setUltraRoleTier(tiers(), role, t as Tier))}
                       />

@@ -1,7 +1,7 @@
 import type { JSX } from "solid-js";
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
 import { copyText } from "./clipboard.ts";
-import { fenceLanguage, highlight } from "./highlightCore.ts";
+import { createHighlighter, fenceLanguage } from "./highlightCore.ts";
 
 function safeLink(href: string): string | undefined {
   if (/[\u0000-\u0020\u007f]/.test(href)) return;
@@ -239,7 +239,6 @@ function Table(props: { block: Block }) {
   );
 }
 /**
- * 代码块：顶栏是语言名和复制按钮，正文按语言着色。着色片段只作为文本节点插入。
  * A code block: a bar with the language and a copy button, then the coloured source. Coloured
  * pieces are inserted as text nodes only.
  */
@@ -253,8 +252,7 @@ function CodeBlock(props: { block: Block; streaming?: boolean }) {
     clearTimeout(timer);
     timer = setTimeout(() => setCopied(""), 1600);
   };
-  // 流式输出时最多每 100ms 重新着色一次；新到的文字先按原色接在后面，已着色的部分不重建。
-  // While streaming, recolour at most every 100ms: new text follows uncoloured and the coloured part is not rebuilt.
+  // While streaming, colour at most every 100 ms; until then new text follows without a colour.
   const source = () => props.block.text ?? "";
   const lang = createMemo(() => props.block.lang);
   const [settled, setSettled] = createSignal(source());
@@ -274,7 +272,8 @@ function CodeBlock(props: { block: Block; streaming?: boolean }) {
     setSettled(text);
   });
   const coloured = createMemo(() => (source().startsWith(settled()) ? settled() : ""));
-  const tokens = createMemo(() => highlight(coloured(), lang()));
+  const colour = createHighlighter();
+  const tokens = createMemo(() => colour(coloured(), lang()));
   return (
     <div class="md-code">
       <div class="md-code-head">
@@ -285,7 +284,9 @@ function CodeBlock(props: { block: Block; streaming?: boolean }) {
       </div>
       <pre>
         <code>
-          {tokens().map((token) => (token.kind ? <span class={`tk-${token.kind}`}>{token.text}</span> : token.text))}
+          <For each={tokens()}>
+            {(token) => (token.kind ? <span class={`tk-${token.kind}`}>{token.text}</span> : token.text)}
+          </For>
           {source().slice(coloured().length)}
         </code>
       </pre>

@@ -12,7 +12,7 @@ import { explainError } from "../lib/errors.ts";
 import { omitKey } from "../record.ts";
 import type { Can } from "../rpc/can.ts";
 import type { NewSession } from "../rpc/methods.ts";
-import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../rpc.tsx";
+import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../rpcCore.ts";
 import { buildCreateSessionParams, type StateAction } from "../state.tsx";
 import type { AppState, PermissionDecision, PermissionRule, SessionView, Tier, TierBindingTarget } from "../types.ts";
 import { randomUuid } from "../uuid.ts";

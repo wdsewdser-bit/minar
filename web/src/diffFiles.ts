@@ -1,4 +1,4 @@
-import { createWeakAppendCache, runWeakAppendCache } from "./stateCore.ts";
+import { createFoldCache, foldEvents } from "./state/foldEvents.ts";
 import type { DurableEvent } from "./types.ts";
 import type { DiffFileSummary, DiffLine } from "./workbenchTypes.ts";
 
@@ -100,14 +100,14 @@ interface DiffScan {
   files: DiffFileSummary[] | null;
 }
 
-const diffScanCache = createWeakAppendCache<DiffScan>();
+const diffScanCache = createFoldCache<DiffScan>();
 
 /** The files a session changed, in order of their first change, with the diff of the last one. */
 export function extractDiffFilesFromEvents(events: readonly DurableEvent[]): DiffFileSummary[] {
-  const scan = runWeakAppendCache(
+  const scan = foldEvents(
     diffScanCache,
-    events,
     4,
+    events,
     () => ({ byPath: new Map(), changes: new Map(), files: null }),
     scanDiffEvent,
   );

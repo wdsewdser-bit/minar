@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { jobsFromEvents } from "../src/features/inspector/jobs.ts";
 import {
   HarnessRpcClient,
   interruptTurn,
@@ -10,7 +11,6 @@ import {
 import { FEATURE_FLAGS_META } from "../src/settingsCore.ts";
 import { orderMessagesByRun } from "../src/turnCore.ts";
 import type { DurableEvent, TimelineMessage } from "../src/types.ts";
-import { fallbackJobsFromEvents } from "../src/workbenchRpc.ts";
 import { reactiveServer } from "./viteServer.ts";
 
 class StubSocket implements WsLike {
@@ -338,7 +338,7 @@ test("orderMessagesByRun scales linearly and moves late-finalized messages befor
   assert.ok(dt < 500, `orderMessagesByRun on ${N * 2} messages should be linear & fast, took ${dt.toFixed(1)}ms`);
 });
 
-test("workbenchRpc local fallback projections work cleanly", () => {
+test("the events of a session tell its jobs when the server has no job list", () => {
   const events: DurableEvent[] = [
     makeEvent("3", "3", "job.changed", {
       background: true,
@@ -349,7 +349,7 @@ test("workbenchRpc local fallback projections work cleanly", () => {
     }),
   ];
 
-  const jobs = fallbackJobsFromEvents(events);
+  const jobs = jobsFromEvents(events);
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].job_id, "job-1");
   assert.equal(jobs[0].state, "running");

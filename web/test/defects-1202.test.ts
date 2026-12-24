@@ -10,14 +10,7 @@ import type { TierBindingTarget } from "../src/types.ts";
 
 // W1: 断线期间主区不禁用，Composer 仍可输入，按发送/Enter 走已断开提示且不发 RPC
 test("W1: disconnected main region keeps composer editable and blocks send/stop RPCs", () => {
-  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const composer = readFileSync(new URL("../src/Composer.tsx", import.meta.url), "utf8");
-
-  assert.ok(app.includes('<fieldset class="auth-controls" data-region="main">'));
-  assert.ok(!app.includes('<fieldset class="auth-controls" disabled={!ready()} data-region="main"'));
-  assert.ok(app.includes("disconnected={!ready()}"));
-  assert.ok(app.includes('sendUnsupported={!ready() || isUnsupported("turn.send")}'));
-  assert.ok(app.includes("onBlockedSend={(reason) => setActionFeedback(blockedSendMessage(reason))}"));
 
   assert.match(
     composer,
@@ -195,7 +188,4 @@ test("stale session.list reply does not replace the workspace list", () => {
     ["default", "new"],
   );
   assert.equal(applied, "12");
-
-  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /workspaces: current \? directory\?\.workspaces : undefined/);
 });

@@ -1,6 +1,6 @@
 import type { Setter } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
-import { type HarnessRpcClient, type MessageField, readMessageContent, readToolContent } from "./rpc.tsx";
+import { type HarnessRpcClient, type MessageField, readMessageContent, readToolContent } from "./rpcCore.ts";
 import type { StateAction } from "./stateCore.ts";
 import { applyChildMessageContent, applyChildToolContent, type ChildViewState } from "./subagentCore.ts";
 import type { AppState } from "./types.ts";

@@ -102,7 +102,7 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
         <Show when={!current().balanced}>
           <p class="warn-text">仅列已观测样本。回合未结束、明细截断或用量未对齐，不估算整轮费用。</p>
         </Show>
-        <div class="diag-timeline" aria-label="按时间排列的模型响应">
+        <div class="diag-timeline" role="group" aria-label="按时间排列的模型响应">
           <For each={current().cells}>
             {(cell) => (
               <>

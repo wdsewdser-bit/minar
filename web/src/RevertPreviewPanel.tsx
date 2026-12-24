@@ -3,7 +3,7 @@ import type { RevertPreview } from "./revertPreviewCore.ts";
 
 export function RevertPreviewPanel(props: { plan: RevertPreview; stale: boolean }) {
   return (
-    <div aria-label="回退预览">
+    <section aria-label="回退预览">
       <p>
         <strong>回退范围 · 序号 {props.plan.target_through_seq}</strong>
       </p>
@@ -53,6 +53,6 @@ export function RevertPreviewPanel(props: { plan: RevertPreview; stale: boolean 
         </Show>
       </Show>
       <p class="muted">预览不会修改文件或对话，也不会停止后台作业。确认后服务端会再次核对。</p>
-    </div>
+    </section>
   );
 }

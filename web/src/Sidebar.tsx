@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import { Choices } from "./components/Choices.tsx";
 import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { StatusDot } from "./components/StatusDot.tsx";
 import { errorText } from "./lib/errors.ts";
 import { formatExactTime, relativeTime } from "./lib/format/time.ts";
 import { sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
@@ -229,11 +230,7 @@ export function SessionPanel(props: SessionPanelProps) {
                         }
                         onClick={() => props.onSelect(sess())}
                       >
-                        <span
-                          class={dot(sess())[0]}
-                          role={dot(sess())[1] ? "img" : undefined}
-                          aria-label={dot(sess())[1] || undefined}
-                        />
+                        <StatusDot class={dot(sess())[0]} label={dot(sess())[1]} />
                         <span class="session-title">
                           <Show when={sess().origin === "auto_makefun" || sess().origin === "automation"}>
                             <small class="origin-tag" title="定时自动化会话">

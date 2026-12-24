@@ -5,7 +5,7 @@ import { explainError } from "./lib/errors.ts";
 import { compareSeq } from "./lib/seq.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
 import { type ReviewedRevert, readRevertPreview, revertReviewedParams } from "./revertPreviewCore.ts";
-import { type HarnessRpcClient, RpcError } from "./rpc.tsx";
+import { type HarnessRpcClient, RpcError } from "./rpcCore.ts";
 import type { StateAction } from "./stateCore.ts";
 import type { AppState, DurableEvent, RevertMode, SessionView } from "./types.ts";
 import { Dialog } from "./ui.tsx";

@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
+import type { SettingsSection } from "../../src/features/settings/settingsIndex.ts";
 import { Settings } from "../../src/Settings.tsx";
-import type { SettingsSection } from "../../src/settings/SettingsNav.tsx";
 import { buildTierSetParams, normalizeFeatures } from "../../src/settingsCore.ts";
 import "../../src/styles.css";
 
@@ -32,6 +32,7 @@ const probe = {
   release: undefined as (() => void) | undefined,
   tierWrites: [] as Record<string, unknown>[],
   keep: [] as number[],
+  lifetimes: [] as Record<string, Record<string, number>>[],
   quota: [] as number[],
 };
 const [workspaceId, setWorkspaceId] = createSignal<string>();
@@ -117,7 +118,12 @@ render(
               scopes: [],
               createPair: async () => {
                 probe.pairRequests++;
-                throw new Error("mock pairing");
+                return {
+                  code: "ABCD1234",
+                  pair_url: null,
+                  phone_entry_ready: false,
+                  expires_at_ms: Date.now() + 120_000,
+                };
               },
               listDevices: async () => {
                 probe.deviceReads++;
@@ -151,6 +157,7 @@ render(
             })}
             saveCacheKeepalive={async (config) => {
               probe.keep.push(config.max_idle_keepalives);
+              probe.lifetimes.push(config.models);
               return config;
             }}
             loadQuotaAutomation={async () => ({ enabled: true, threshold_percent: 90, credits_fallback: false })}

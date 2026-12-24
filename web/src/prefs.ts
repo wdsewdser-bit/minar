@@ -1,139 +1,58 @@
 import { createSignal } from "solid-js";
+import { storedSignal } from "./lib/stored.ts";
 
-/** 界面偏好，存在本机浏览器 / UI preferences persisted in localStorage. */
-export type ThemePref = "dark" | "light" | "charcoal" | "system";
+const THEMES = ["dark", "light", "charcoal", "system"] as const;
+export type ThemePref = (typeof THEMES)[number];
 
-const THEME_KEY = "harness.theme";
-const NOTIFY_KEY = "harness.notify";
-const TIME_KEY = "harness.messageTime";
-const ACCENT_KEY = "harness.accent";
-const SIDEBAR_KEY = "harness.sidebarCollapsed";
-const GROUP_KEY = "harness.sessionGroup";
-const INSPECTOR_OPEN_KEY = "harness.inspectorOpen";
-const INSPECTOR_TAB_KEY = "harness.inspectorTab";
-
-/** 强调色预设；青为默认 / Accent presets; teal is the default. */
-export type AccentPref = "teal" | "indigo" | "terra" | "graphite";
-export const ACCENTS: ReadonlyArray<readonly [AccentPref, string]> = [
+export const ACCENTS = [
   ["teal", "青"],
   ["indigo", "靛蓝"],
   ["terra", "陶土"],
   ["graphite", "石墨"],
-];
-/** 会话列表分组方式 / How the session list is grouped. */
-export type SessionGroupPref = "time" | "project";
+] as const;
+export type AccentPref = (typeof ACCENTS)[number][0];
 
-function readPref<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
-  try {
-    const value = globalThis.localStorage?.getItem(key) as T | null;
-    return value && allowed.includes(value) ? value : fallback;
-  } catch {
-    return fallback;
-  }
-}
+/** How the session list is grouped. */
+const SESSION_GROUPS = ["time", "project"] as const;
+export type SessionGroupPref = (typeof SESSION_GROUPS)[number];
 
-function readBoolPref(key: string, fallback: boolean): boolean {
-  try {
-    const value = globalThis.localStorage?.getItem(key);
-    if (value === "true" || value === "1") return true;
-    if (value === "false" || value === "0") return false;
-    return fallback;
-  } catch {
-    return fallback;
-  }
-}
+const INSPECTOR_TABS = ["diff", "context", "jobs", "agents", "ledger", "auto"] as const;
+export type InspectorTabId = (typeof INSPECTOR_TABS)[number];
 
-/** 宽屏并排停靠；窄一些是右侧抽屉，手机是整屏 / Docked beside the timeline when wide, a drawer or full screen below. */
+const ON_OFF = [true, false] as const;
+
+/** From this width on the inspector stands beside the timeline. Below it is a drawer, on a phone it fills the screen. */
 export const PANEL_DOCK_QUERY = "(min-width: 1180px)";
-// 抽屉和整屏会盖住对话，没存过选择时只在能停靠的宽度展开 / A drawer covers the chat, so only a dockable width starts open.
+// A drawer covers the chat, so without a saved choice the inspector starts open only where it stands beside it.
 const canDock = () => typeof matchMedia !== "function" || matchMedia(PANEL_DOCK_QUERY).matches;
 
-const [themePref, setThemeSignal] = createSignal<ThemePref>(
-  readPref(THEME_KEY, ["dark", "light", "charcoal", "system"] as const, "dark"),
-);
-const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
-const [showTimePref, setShowTimeSignal] = createSignal<boolean>(readBoolPref(TIME_KEY, true));
-const [accentPref, setAccentSignal] = createSignal<AccentPref>(
-  readPref(ACCENT_KEY, ["teal", "indigo", "terra", "graphite"] as const, "teal"),
-);
-const [sidebarCollapsed, setSidebarSignal] = createSignal<boolean>(readBoolPref(SIDEBAR_KEY, false));
-const [sessionGroupPref, setGroupSignal] = createSignal<SessionGroupPref>(
-  readPref(GROUP_KEY, ["time", "project"] as const, "time"),
-);
-const [inspectorOpenPref, setInspectorOpenSignal] = createSignal<boolean>(readBoolPref(INSPECTOR_OPEN_KEY, canDock()));
-export type InspectorTabId = "diff" | "context" | "jobs" | "agents" | "ledger" | "auto";
-const [inspectorTabPref, setInspectorTabSignal] = createSignal<InspectorTabId>(
-  readPref(INSPECTOR_TAB_KEY, ["diff", "context", "jobs", "agents", "ledger", "auto"] as const, "diff"),
+// The page changes before the settings script runs: public/theme-init.js reads these two names as well.
+const [themePref, saveTheme] = storedSignal<ThemePref>("theme", THEMES, "dark");
+const [accentPref, saveAccent] = storedSignal<AccentPref>(
+  "accent",
+  ACCENTS.map(([id]) => id),
+  "teal",
 );
 
-export {
-  accentPref,
-  inspectorOpenPref,
-  inspectorTabPref,
-  notifyPref,
-  sessionGroupPref,
-  showTimePref,
-  sidebarCollapsed,
-  themePref,
-};
+export { accentPref, themePref };
 
-export function setInspectorOpenPref(open: boolean): void {
-  setInspectorOpenSignal(open);
-  try {
-    globalThis.localStorage?.setItem(INSPECTOR_OPEN_KEY, open ? "true" : "false");
-  } catch {
-    /* ignore */
-  }
-}
+export const [notifyPref, setNotifyPref] = storedSignal<boolean>("notify", ON_OFF, false);
+/** Whether messages show their time. */
+export const [showTimePref, setShowTimePref] = storedSignal<boolean>("messageTime", ON_OFF, true);
+export const [sidebarCollapsed, setSidebarCollapsed] = storedSignal<boolean>("sidebarCollapsed", ON_OFF, false);
+export const [sessionGroupPref, setSessionGroupPref] = storedSignal<SessionGroupPref>(
+  "sessionGroup",
+  SESSION_GROUPS,
+  "time",
+);
+export const [inspectorOpenPref, setInspectorOpenPref] = storedSignal<boolean>("inspectorOpen", ON_OFF, canDock());
+export const [inspectorTabPref, setInspectorTabPref] = storedSignal<InspectorTabId>(
+  "inspectorTab",
+  INSPECTOR_TABS,
+  "diff",
+);
 
-export function setInspectorTabPref(tab: InspectorTabId): void {
-  setInspectorTabSignal(tab);
-  try {
-    globalThis.localStorage?.setItem(INSPECTOR_TAB_KEY, tab);
-  } catch {
-    /* ignore */
-  }
-}
-
-export function setAccentPref(accent: AccentPref): void {
-  setAccentSignal(accent);
-  try {
-    globalThis.localStorage?.setItem(ACCENT_KEY, accent);
-  } catch {
-    /* ignore */
-  }
-  applyTheme();
-}
-
-export function setSidebarCollapsed(collapsed: boolean): void {
-  setSidebarSignal(collapsed);
-  try {
-    globalThis.localStorage?.setItem(SIDEBAR_KEY, collapsed ? "true" : "false");
-  } catch {
-    /* ignore */
-  }
-}
-
-export function setSessionGroupPref(group: SessionGroupPref): void {
-  setGroupSignal(group);
-  try {
-    globalThis.localStorage?.setItem(GROUP_KEY, group);
-  } catch {
-    /* ignore */
-  }
-}
-
-/** 消息时间戳开关：默认开启，存在本机浏览器 / Message timestamps, on by default. */
-export function setShowTimePref(enabled: boolean): void {
-  setShowTimeSignal(enabled);
-  try {
-    globalThis.localStorage?.setItem(TIME_KEY, enabled ? "true" : "false");
-  } catch {
-    /* ignore */
-  }
-}
-
-/** 跟随系统时按 prefers-color-scheme 取值 / Resolve "system" to the OS colour scheme. */
+/** The theme that a preference means: "system" follows the operating system. */
 export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "light" | "charcoal" {
   if (pref === "system") return prefersLight ? "light" : "dark";
   return pref;
@@ -146,7 +65,7 @@ export const [shownTheme, setShownTheme] = createSignal(resolveTheme(themePref()
 
 let preview: { theme: ThemePref; accent: AccentPref } | undefined;
 
-/** Preview changes only the document, never the saved preferences. */
+/** Shows a theme and an accent on the page without saving them. Without a draft, the saved ones come back. */
 export function previewAppearance(draft?: { theme: ThemePref; accent: AccentPref }) {
   preview = draft;
   applyTheme();
@@ -159,21 +78,11 @@ export function applyTheme(pref: ThemePref = preview?.theme ?? themePref()): voi
 }
 
 export function setThemePref(pref: ThemePref): void {
-  setThemeSignal(pref);
-  try {
-    globalThis.localStorage?.setItem(THEME_KEY, pref);
-  } catch {
-    /* 隐私模式忽略 / ignore private mode */
-  }
+  saveTheme(pref);
   applyTheme();
 }
 
-/** 离开模式桌面通知开关：默认关闭，存在本机浏览器 / Desktop notification toggle persisted in localStorage. */
-export function setNotifyPref(enabled: boolean): void {
-  setNotifySignal(enabled);
-  try {
-    globalThis.localStorage?.setItem(NOTIFY_KEY, enabled ? "true" : "false");
-  } catch {
-    /* ignore */
-  }
+export function setAccentPref(accent: AccentPref): void {
+  saveAccent(accent);
+  applyTheme();
 }

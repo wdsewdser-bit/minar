@@ -3,7 +3,7 @@ import type { DurableEvent, SessionDirectoryItem } from "../../src/types.ts";
 /** Every method has its own parameters. */
 type Params = Record<string, any>;
 
-const DEVICE = { id: "device", scopes: ["read", "send", "write", "approve", "manage"] };
+const DEVICE = { id: "device", scopes: ["read", "send", "approve", "manage", "exec"] };
 
 /** A server inside the page. It answers the login requests and the RPC socket, so a test can run the real App. */
 export class FakeBackend {
@@ -61,6 +61,11 @@ export class FakeBackend {
     if (row) Object.assign(row, { seq, last_event_gseq: gseq });
     for (const socket of this.sockets) socket.notify("event", event);
     return event;
+  }
+
+  /** Tells every page how far the server is, as it does after events that a page does not get. */
+  watermark() {
+    for (const socket of this.sockets) socket.notify("subscription.watermark", { gseq: String(this.gseq) });
   }
 
   /** Closes every connection the way a lost network does. */

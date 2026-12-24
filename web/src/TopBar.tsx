@@ -1,5 +1,6 @@
 import { For, type JSX, Show } from "solid-js";
 import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepaliveCore.ts";
+import { StatusDot } from "./components/StatusDot.tsx";
 import { formatTime } from "./lib/format/time.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "./types.ts";
 import { Icon, Popover } from "./ui.tsx";
@@ -196,16 +197,22 @@ export function QuotaIndicator(props: QuotaProps) {
     const first = cur.quota_bucket_ids.map((id) => props.buckets[id]?.label).find(Boolean);
     return first ?? CLASS_LABELS[cur.provider_class] ?? "额度";
   };
+  const percent = () => (worst() === null ? "—" : `${Math.round(worst()!)}%`);
+  const inWords = () =>
+    [connectionLabel(props.connection), showQuota() && `${label()} ${percent()}`, `缓存 ${props.cacheState.shortLabel}`]
+      .filter(Boolean)
+      .join("，");
   return (
     <Popover
       ariaLabel="额度、缓存与连接详情"
+      value={inWords()}
       title="额度、缓存与连接"
       triggerClass="quota-pill"
       placement="top-start"
       width={320}
       label={
         <>
-          <span class={`status-dot status-${props.connection}`} aria-label={connectionLabel(props.connection)} />
+          <StatusDot class={`status-dot status-${props.connection}`} />
           <Show when={showQuota()}>
             <span>{label()}</span>
             <Show when={props.current?.provider_id === "chatgpt" && props.chatGptFast}>
@@ -214,7 +221,7 @@ export function QuotaIndicator(props: QuotaProps) {
             <span class="meter" aria-hidden="true">
               <i style={{ width: `${worst() ?? 0}%` }} />
             </span>
-            <span class="mono">{worst() === null ? "—" : `${Math.round(worst()!)}%`}</span>
+            <span class="mono">{percent()}</span>
             <span class="sep" aria-hidden="true" />
           </Show>
           <span>缓存</span>
@@ -233,6 +240,7 @@ export function TitleButton(props: { title: string; details?: Array<[string, JSX
     <Show when={props.details && props.details.length > 0} fallback={<span class="top-title">{props.title}</span>}>
       <Popover
         ariaLabel="会话详情"
+        value={props.title}
         title="会话详情"
         triggerClass="top-title as-button"
         placement="bottom-start"

@@ -1,4 +1,5 @@
 import { createEffect, createSignal, type JSX, onCleanup, Show } from "solid-js";
+import { Backdrop } from "./components/Backdrop.tsx";
 import { InspectorTabs, type InspectorTabsProps } from "./InspectorTabs.tsx";
 import { registerModal } from "./modalStack.ts";
 import { PANEL_DOCK_QUERY } from "./prefs.ts";
@@ -43,7 +44,7 @@ export function InspectorShell(
   return (
     <>
       <Show when={!props.docked}>
-        <div class="panel-scrim" aria-hidden="true" onClick={() => props.onClose()} />
+        <Backdrop class="panel-scrim" onClose={props.onClose} />
       </Show>
       <aside
         ref={panel}

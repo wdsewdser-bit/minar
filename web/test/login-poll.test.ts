@@ -138,18 +138,18 @@ test("the cookie login is restored as soon as the server answers again", async (
       },
     }),
   }));
-  void auth.restoreLogin();
+  void auth.refreshLogin();
   await settle();
   answer = () => ({ ok: false, status: 503 });
   await pass(5000);
   assert.deepEqual([asked, connections, auth.authSession()], [2, 0, null]);
 
   answer = () => ({ ok: true, status: 200, json: async () => ({ device_id: "phone", scopes: ["read"] }) });
-  auth.retryRestore();
+  auth.retryLogin();
   await settle();
   assert.deepEqual([asked, connections, auth.authSession()?.device_id], [3, 1, "phone"]);
 
-  auth.retryRestore();
+  auth.retryLogin();
   await pass(60_000);
   assert.equal(asked, 3, "nothing is asked once the server has answered");
   dispose();

@@ -1,13 +1,13 @@
 import { createSignal } from "solid-js";
+import type { SettingsSection } from "../features/settings/settingsIndex.ts";
 import { AuthGeneration, requireCookie } from "../interactionCore.ts";
 import { errorText } from "../lib/errors.ts";
 import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "../pairingCore.ts";
 import { createPoll } from "../poll.ts";
-import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpc.tsx";
-import type { SettingsSection } from "../settings/SettingsNav.tsx";
+import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpcCore.ts";
 import type { AuthSessionInfo } from "../types.ts";
 
-const RESTORE_RETRY_MS = 5000;
+const LOGIN_RETRY_MS = 5000;
 
 export function useAuth(opts: {
   client: HarnessRpcClient;
@@ -23,7 +23,8 @@ export function useAuth(opts: {
   const [pairBusy, setPairBusy] = createSignal(false);
   const authGeneration = new AuthGeneration();
 
-  const restoreCookie = async (): Promise<boolean> => {
+  /** Takes over the login of this browser. On this computer it needs no pairing, so a missing one is created. */
+  const readLogin = async (): Promise<boolean> => {
     const version = authGeneration.current();
     let session = await fetchAuthSession();
     if (!session && !isLanEntry(window.location.hostname)) {
@@ -31,34 +32,18 @@ export function useAuth(opts: {
       if (!response.ok) throw new Error("本机登录失败");
       session = await fetchAuthSession();
     }
+    // A pairing or a logout in the meantime decides.
     if (!authGeneration.isCurrent(version)) return !!authSession();
+    const isNew = !authSession();
     setAuthSession(session);
-    if (session && !opts.client.isConnected) await opts.connectAndBootstrap();
+    if (!session) opts.client.disconnect();
+    else if (isNew && !opts.client.isConnected) await opts.connectAndBootstrap();
     return !!session;
   };
 
-  const restore = createPoll({ load: restoreCookie, apply: () => null });
-  /** Restores the login from the cookie. While the server cannot be reached, asks again until it answers. */
-  const restoreLogin = () => restore.refresh(RESTORE_RETRY_MS);
-
-  const refreshAuth = async () => {
-    try {
-      const hadSession = !!authSession();
-      const version = authGeneration.current();
-      let session = await fetchAuthSession();
-      if (!session && !isLanEntry(window.location.hostname)) {
-        const response = await fetch("/auth/local/browser", { method: "POST", credentials: "same-origin" });
-        if (!response.ok) throw new Error("本机登录失败");
-        session = await fetchAuthSession();
-      }
-      if (!authGeneration.isCurrent(version)) return;
-      setAuthSession(session);
-      if (!session) opts.client.disconnect();
-      else if (!hadSession) await opts.connectAndBootstrap();
-    } catch {
-      /* 离线保留重连机会 / Keep reconnect possible while offline. */
-    }
-  };
+  const login = createPoll({ load: readLogin, apply: () => null });
+  /** Reads the login now. While the server cannot be reached, asks again until it answers. */
+  const refreshLogin = () => login.refresh(LOGIN_RETRY_MS);
 
   const pairWith = async (raw: string, local = false): Promise<boolean> => {
     if (pairBusy()) return false;
@@ -143,10 +128,9 @@ export function useAuth(opts: {
     pairError,
     setPairError,
     pairBusy,
-    restoreCookie,
-    restoreLogin,
-    retryRestore: restore.wake,
-    refreshAuth,
+    readLogin,
+    refreshLogin,
+    retryLogin: login.wake,
     pairWith,
     handlePair,
     createPair,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
@@ -8,7 +8,7 @@ import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
-import { cssRule, flatSource } from "./source.ts";
+import { cssRule } from "./source.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
 const { vite, load, nodes } = await mountServer();
@@ -22,7 +22,8 @@ const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/hooks/useC
 const { createInspectorData } = await load("/src/appInspectorData.ts");
 const { Markdown } = await load("/src/Markdown.tsx");
 const { ApprovalCards } = await load("/src/Composer.tsx");
-const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
+const { DiffTab } = await load("/src/features/inspector/DiffTab.tsx");
 const { FeaturesSection } = await load("/src/settings/FeaturesSection.tsx");
 const { CommandPalette } = await load("/src/CommandPalette.tsx");
 const { SessionPanel } = await load("/src/Sidebar.tsx");
@@ -336,12 +337,6 @@ const sessionCrud = (overrides: Record<string, unknown>, state = createInitialSt
 };
 
 test("A4. every way out of settings asks about unsaved edits", async () => {
-  const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
-  const leaves = (text: string) => text.match(/setView\("chat"\)/g)?.length ?? 0;
-  assert.equal(leaves(read("App.tsx")), 1, "only leaveSettings() may switch back to the chat");
-  for (const file of readdirSync(new URL("../src/hooks/", import.meta.url)))
-    assert.equal(leaves(read(`hooks/${file}`)), 0, file);
-
   await inRoot(async () => {
     let asked = 0;
     const crud = sessionCrud({
@@ -419,10 +414,6 @@ test("B14. text that a reload would lose is reported, text kept in local drafts 
   drafts.set(undefined, "");
   drafts.set("s1", "长".repeat(32_001));
   assert.equal(drafts.unsaved(), true, "over the local limit nothing is stored");
-  assert.match(
-    flatSource("App.tsx"),
-    /beforeUnload = .*settingsDirty\(\).*composerDrafts\.unsaved\(\).*attachmentDrafts\.hasDraft\(\)/,
-  );
 });
 
 test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async (t) => {
@@ -592,6 +583,9 @@ test("B6. a code block keeps its coloured part while it streams and recolours ev
   const settled = firstWord();
   setText(text() + "\nlet c = 3;");
   assert.ok(firstWord() === settled, "a delta does not rebuild the coloured part");
+  t.mock.timers.tick(100);
+  assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"]);
+  assert.ok(firstWord() === settled, "nor does the next colouring rebuild finished lines");
   setText(text() + "\n```\n\n完");
   assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"], "a finished block is coloured right away");
   dispose();
@@ -718,31 +712,16 @@ test("a suggested rule travels from the request to the reply unchanged", async (
   });
 });
 
-const inspector = (props: object) => {
-  const noop = () => {};
-  const mounted = mountWith(nodes, WorkbenchInspector, {
-    open: true,
-    tab: "context",
-    onTab: noop,
-    onClose: noop,
-    ready: true,
+const contextTab = (props: object) => {
+  const mounted = mountWith(nodes, ContextTab, {
     session: null,
-    diffFiles: [],
+    changedFiles: 0,
     contextUsage: null,
     currentWindow: { number: 3, fromStart: true },
     cacheState: { status: "unknown", remainingMs: null, detailLabel: "—", shortLabel: "—", tone: "muted" },
     turnRunning: false,
     handoffUrgePercent: 65,
     handoffForcePercent: 75,
-    revertPreviewAvailable: true,
-    jobs: [],
-    daemons: [],
-    daemonLogs: null,
-    autoCount: 0,
-    ledgerCount: 0,
-    subagentCount: 0,
-    runningSubagents: 0,
-    busyAction: "",
     ...props,
   });
   return { ...mounted, text: textOf(mounted.root) };
@@ -750,7 +729,7 @@ const inspector = (props: object) => {
 
 test("B9. the context tab shows the real total and counts, never an invented split", () => {
   const session = { session_id: "s1", ledgerNotes: [{}, {}], messages: [{}, {}, {}], checkpoints: [] };
-  const known = inspector({
+  const known = contextTab({
     session,
     contextUsage: {
       context_tokens: 100_000,
@@ -766,7 +745,7 @@ test("B9. the context tab shows the real total and counts, never an invented spl
   assert.doesNotMatch(known.text, /系统指令与工具/);
   assert.equal(findAll(known.root, (node) => node.props.class === "ctx-stack-bar").length, 0);
   known.dispose();
-  const unknown = inspector({ session });
+  const unknown = contextTab({ session });
   assert.doesNotMatch(unknown.text, /256k/, "an unknown window is not shown as 256k");
   unknown.dispose();
 });
@@ -804,7 +783,12 @@ test("B11. one threshold on its own is saved; only an inverted pair is refused",
 test("B12. the revert badge follows real checkpoints and server support", () => {
   const session = (checkpoints: string[]) => ({ session_id: "s1", ledgerNotes: [], messages: [], checkpoints });
   const badge = (props: object) => {
-    const { root, dispose } = inspector({ tab: "diff", ...props });
+    const { root, dispose } = mountWith(nodes, DiffTab, {
+      files: [],
+      onSelect: () => {},
+      revertPreviewAvailable: true,
+      ...props,
+    });
     const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("三向回退"))[0];
     const found = findAll(card, (node) => String(node.props.class).startsWith("micro-badge"))[0];
     dispose();
@@ -823,7 +807,7 @@ test("B17. the arrow keys keep the chosen command in view", () => {
     category: "命令",
     onSelect: () => {},
   }));
-  const { root, dispose } = mountWith(nodes, CommandPalette, { open: true, items, onClose: () => {} });
+  const { root, dispose } = mountWith(nodes, CommandPalette, { items, onClose: () => {} });
   Object.assign(findAll(root, (node) => node.tag === "input")[0], { focus: () => {} });
   const dialog = findAll(root, (node) => node.props.role === "dialog")[0];
   const options = findAll(root, (node) => node.props.role === "option");
@@ -1078,7 +1062,7 @@ test("C19. an event reaches only the tool card it belongs to, and that card stil
   }
 });
 
-test("C20. the first download leaves the settings page out", async () => {
+test("C20. the first download leaves out what is opened later", async () => {
   const eager = new Set<string>();
   const visit = async (url: string) => {
     if (eager.has(url)) return;
@@ -1088,8 +1072,9 @@ test("C20. the first download leaves the settings page out", async () => {
   };
   await visit("/src/App.tsx");
   assert.ok(eager.has("/src/Sidebar.tsx") && eager.has("/src/turnCore.ts"), "the walk follows static imports");
+  const later = ["Settings", "InspectorContent", "SubagentPanel", "Ledger", "AutomationList", "RunReceipt"];
   assert.deepEqual(
-    [...eager].filter((url) => /Settings\.tsx$/.test(url)),
+    [...eager].filter((url) => later.some((name) => url.endsWith(`/${name}.tsx`))),
     [],
   );
 });

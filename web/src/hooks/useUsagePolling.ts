@@ -1,9 +1,10 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { SafeRpc } from "../appRpc.ts";
 import type { CacheKeepaliveStatus } from "../cacheKeepaliveCore.ts";
+import { createPoll } from "../poll.ts";
 import { omitKey } from "../record.ts";
 import type { Can } from "../rpc/can.ts";
-import type { HarnessRpcClient } from "../rpc.tsx";
+import type { HarnessRpcClient } from "../rpcCore.ts";
 import type { StateAction } from "../state.tsx";
 import { normalizeSystemHealth, type SystemHealthInfo } from "../systemHealth.ts";
 import { parseTurnUsage, selectContextUsage } from "../turnCore.ts";
@@ -36,6 +37,8 @@ const EMPTY_CACHE_META: ServerCacheMeta = {
   expiresAtMs: null,
   turnRunning: false,
 };
+
+const HEALTH_POLL_MS = 20_000;
 
 export function useUsagePolling(opts: {
   client: HarnessRpcClient;
@@ -74,38 +77,19 @@ export function useUsagePolling(opts: {
 
   const applyUsage = (res: Partial<UsageResult> & { refreshing?: boolean }) => {
     if (!res.refreshing) setQuotaRefreshing(false);
-    const ka = res.cache_keepalive ?? null;
-    setCacheKeepalive(ka);
+    setCacheKeepalive(res.cache_keepalive ?? null);
     setServerCacheMeta({
-      cacheStatus:
-        typeof res.cache_status === "string"
-          ? res.cache_status
-          : typeof ka?.cache_status === "string"
-            ? ka.cache_status
-            : null,
-      lastActivityMs:
-        typeof res.cache_last_activity_ms === "number"
-          ? res.cache_last_activity_ms
-          : typeof res.last_activity_ms === "number"
-            ? res.last_activity_ms
-            : typeof ka?.last_activity_ms === "number"
-              ? ka.last_activity_ms
-              : null,
-      ttlMs:
-        typeof res.cache_ttl_ms === "number"
-          ? res.cache_ttl_ms
-          : typeof res.ttl_ms === "number"
-            ? res.ttl_ms
-            : typeof ka?.ttl_ms === "number"
-              ? ka.ttl_ms
-              : null,
-      expiresAtMs:
-        typeof res.cache_expires_at_ms === "number"
-          ? res.cache_expires_at_ms
-          : typeof ka?.expires_at_ms === "number"
-            ? ka.expires_at_ms
-            : null,
-      turnRunning: res.turn_running === true || ka?.turn_running === true,
+      cacheStatus: res.cache_status ?? null,
+      lastActivityMs: res.cache_last_activity_ms ?? null,
+      ttlMs: res.cache_ttl_ms ?? null,
+      expiresAtMs: res.cache_expires_at_ms ?? null,
+      turnRunning: !!res.turn_running,
+    });
+    opts.dispatch({
+      type: "usage.updated",
+      quotaBuckets: res.quota_buckets,
+      cacheTtlRemainingMs: res.cache_ttl_remaining_ms ?? null,
+      observedAtMs: Date.now(),
     });
     setCurrentProvider(res.current_provider ?? null);
     setUsageContext(res.context_usage ? { usage: res.context_usage, revision: res.context_usage_view_revision } : null);
@@ -120,110 +104,59 @@ export function useUsagePolling(opts: {
     }
   };
 
-  const fetchUsageOnce = async (connection = opts.client.initResult, refresh = false) => {
-    const usageSession = opts.state().activeSessionId;
-    const res = await opts.client.call("usage.get", {
-      session_id: usageSession ?? undefined,
-      ...(refresh ? { refresh: true } : {}),
-    });
-    if (connection !== opts.client.initResult || usageSession !== opts.state().activeSessionId) return;
-    if (res?.refreshing || res?.turn_quota?.pending) setUsageRefreshPending(true);
-    if (res) {
-      applyUsage(res);
-      const serverRem =
-        typeof res.cache_ttl_remaining_ms === "number"
-          ? res.cache_ttl_remaining_ms
-          : typeof res.cache_remaining_ms === "number"
-            ? res.cache_remaining_ms
-            : typeof res.remaining_ms === "number"
-              ? res.remaining_ms
-              : null;
-      opts.dispatch({
-        type: "usage.updated",
-        quotaBuckets: res.quota_buckets,
-        cacheTtlRemainingMs: serverRem,
-        observedAtMs: Date.now(),
+  let reading = false;
+  let lastReadMs = 0;
+  /** Reads the usage of the open session. An answer from before a reconnect or a change of the session is dropped. */
+  const readUsage = async (refresh = false) => {
+    const connection = opts.client.initResult;
+    const sessionId = opts.state().activeSessionId;
+    reading = true;
+    lastReadMs = Date.now();
+    // Whatever asks for a reading from here on needs another one.
+    setUsageRefreshPending(false);
+    try {
+      const res = await opts.client.call("usage.get", {
+        session_id: sessionId ?? undefined,
+        ...(refresh ? { refresh: true } : {}),
       });
+      if (connection !== opts.client.initResult || sessionId !== opts.state().activeSessionId) return;
+      applyUsage(res);
+      if (res.refreshing || res.turn_quota?.pending) setUsageRefreshPending(true);
+    } finally {
+      reading = false;
     }
   };
 
-  /** 额度读数平时最多缓存 3 分钟，这里要服务端马上重新读 / Quota readings are cached for up to 3 minutes; this asks for a new one now. */
+  /** The server keeps quota readings for up to 3 minutes; this asks for a new one now. */
   const refreshQuota = async () => {
     setQuotaRefreshing(true);
-    const res = await opts.safeRpc(() => fetchUsageOnce(opts.client.initResult, true));
+    const res = await opts.safeRpc(() => readUsage(true));
     if (!res.ok) setQuotaRefreshing(false);
   };
 
-  let healthBusy = false;
-  const pollSystemHealth = async () => {
-    if (!opts.ready() || !opts.can("system.health") || healthBusy) return;
-    const connection = opts.client.initResult;
-    healthBusy = true;
-    try {
-      const raw = await opts.client.call("system.health");
-      if (connection !== opts.client.initResult) return;
+  const health = createPoll({
+    load: () => opts.client.call("system.health"),
+    apply: (raw) => {
       setSystemHealth(normalizeSystemHealth(raw));
-    } catch {
-      // Graceful fallback on older servers or transient disconnect.
-    } finally {
-      healthBusy = false;
-    }
-  };
-
+      return HEALTH_POLL_MS;
+    },
+  });
   createEffect(() => {
-    if (!opts.ready() || !opts.can("system.health")) {
-      if (!opts.ready()) setSystemHealth(null);
-      return;
-    }
-    void pollSystemHealth();
-    const stop = visibleTimer(() => void pollSystemHealth(), 20_000);
-    onCleanup(stop);
+    if (!opts.ready()) setSystemHealth(null);
+    if (opts.ready() && opts.can("system.health")) void health.refresh(HEALTH_POLL_MS);
+    else health.stop();
   });
 
   onMount(() => {
-    let usageBusy = false;
-    let lastUsagePoll = 0;
     onCleanup(visibleClock(() => setNowMs(Date.now()), 1000));
     onCleanup(visibleClock(() => setSidebarNowMs(Date.now()), 30_000));
-    const timer = visibleTimer(() => {
-      const pollIntervalMs = opts.running() ? 3_000 : 15_000;
-      if (
-        opts.client.isConnected &&
-        (usageRefreshPending() || Date.now() - lastUsagePoll > pollIntervalMs) &&
-        !usageBusy
-      ) {
-        usageBusy = true;
-        lastUsagePoll = Date.now();
-        const usageSession = opts.state().activeSessionId;
-        const usageConnection = opts.client.initResult;
-        void opts.client
-          .call("usage.get", { session_id: usageSession ?? undefined })
-          .then((res) => {
-            if (usageConnection !== opts.client.initResult || usageSession !== opts.state().activeSessionId) return;
-            applyUsage(res);
-            const serverRem =
-              typeof res.cache_ttl_remaining_ms === "number"
-                ? res.cache_ttl_remaining_ms
-                : typeof res.cache_remaining_ms === "number"
-                  ? res.cache_remaining_ms
-                  : typeof res.remaining_ms === "number"
-                    ? res.remaining_ms
-                    : null;
-            opts.dispatch({
-              type: "usage.updated",
-              quotaBuckets: res.quota_buckets,
-              cacheTtlRemainingMs: serverRem,
-              observedAtMs: Date.now(),
-            });
-            setUsageRefreshPending(!!(res.refreshing || res.turn_quota?.pending));
-          })
-          .catch(() => setUsageRefreshPending(false))
-          .finally(() => {
-            usageBusy = false;
-          });
-      }
-    }, 1000);
-    onCleanup(timer);
+    onCleanup(
+      visibleTimer(() => {
+        if (reading || !opts.client.isConnected) return;
+        const pace = opts.running() ? 3_000 : 15_000;
+        if (usageRefreshPending() || Date.now() - lastReadMs > pace) void readUsage().catch(() => undefined);
+      }, 1000),
+    );
   });
 
   let usageSessionId: string | null | undefined;
@@ -313,9 +246,7 @@ export function useUsagePolling(opts: {
     sessionUsage,
     turnQuotaBySession,
     systemHealth,
-    pollSystemHealth,
-    applyUsage,
-    fetchUsageOnce,
+    readUsage,
     quotaRefreshing,
     refreshQuota,
     noteStreamActivity,

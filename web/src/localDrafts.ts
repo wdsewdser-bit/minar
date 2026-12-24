@@ -7,10 +7,13 @@ const MAX_TEXT = 32_000,
 
 export class LocalDrafts {
   private key: string;
+  private oldKey: string;
   private storage: StorageLike;
   constructor(storage: StorageLike, epoch: string, device: string) {
     this.storage = storage;
-    this.key = "harness.localDrafts.v1." + JSON.stringify([epoch, device]);
+    const name = `localDrafts.v1.${JSON.stringify([epoch, device])}`;
+    this.key = `minar.${name}`;
+    this.oldKey = `harness.${name}`;
   }
 
   // Absence means disabled. Do not silently turn it on after another tab disabled it.
@@ -32,9 +35,18 @@ export class LocalDrafts {
       )
       .slice(-MAX_ROWS);
   }
-  enabled(): boolean {
+
+  /** Whether drafts are kept here. The rows of a release before 1.0 are taken over. */
+  open(): boolean {
+    const old = this.storage.getItem(this.oldKey);
+    if (old !== null) {
+      if (this.storage.getItem(this.key) === null) this.storage.setItem(this.key, old);
+      // Turning the drafts off must delete the text, so no copy stays behind.
+      this.storage.removeItem(this.oldKey);
+    }
     return !!this.rows();
   }
+
   setEnabled(value: boolean) {
     if (!value) this.storage.removeItem(this.key);
     else this.storage.setItem(this.key, JSON.stringify(this.rows() ?? []));

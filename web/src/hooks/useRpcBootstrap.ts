@@ -4,7 +4,7 @@ import type { DecisionSettings } from "../decisionCore.ts";
 import { adjustTimelineScroll } from "../followScroll.ts";
 import { revealNearSlots } from "../Messages.tsx";
 import { type ProviderStatus, providerAvailability } from "../providerCore.ts";
-import { type HarnessRpcClient, readArchivedSession, readOlderTimeline, refreshProviderCatalog } from "../rpc.tsx";
+import { type HarnessRpcClient, readArchivedSession, readOlderTimeline, refreshProviderCatalog } from "../rpcCore.ts";
 import type { StateAction } from "../state.tsx";
 import type { AppState, SessionView, Tier, UltraDefaultTiers } from "../types.ts";
 import { visibleTimer } from "../visibility.ts";

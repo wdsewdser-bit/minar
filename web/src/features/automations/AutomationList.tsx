@@ -5,9 +5,9 @@ import { LoadError } from "../../components/LoadError.tsx";
 import { SettingsCard } from "../../components/SettingsCard.tsx";
 import { formatTime } from "../../lib/format/time.ts";
 import { Icon, Toggle } from "../../ui.tsx";
-import { displayAutomationName } from "../../workbenchRpc.ts";
 import type { AutomationRecord } from "../../workbenchTypes.ts";
 import { AutomationEditor, type ModelSource } from "./AutomationEditor.tsx";
+import { displayAutomationName } from "./automationName.ts";
 import type { Automations } from "./createAutomations.ts";
 import "./automations.css";
 

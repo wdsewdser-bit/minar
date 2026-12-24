@@ -1,13 +1,8 @@
 import { createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
+import { Backdrop } from "./components/Backdrop.tsx";
 import { registerModal, registerPopoverOwner } from "./modalStack.ts";
-import {
-  computePopoverStyle,
-  dialogBackdropInteractions,
-  MENU_NAV_SELECTOR,
-  type PopoverPlacement,
-  popoverInteractions,
-} from "./uiCore.ts";
+import { computePopoverStyle, MENU_NAV_SELECTOR, type PopoverPlacement, popoverInteractions } from "./uiCore.ts";
 
 const ICONS = {
   plus: "M12 5v14M5 12h14",
@@ -81,13 +76,16 @@ const FOCUSABLE =
  */
 export function Popover(props: {
   label: JSX.Element;
-  ariaLabel?: string;
+  ariaLabel: string;
+  /** What the button shows now. A screen reader reads the label instead of the content, so it needs this in words. */
+  value?: string;
   title?: string;
   triggerClass?: string;
   panelClass?: string;
   placement?: Placement;
   disabled?: boolean;
-  role?: "menu" | "dialog" | "listbox";
+  /** What opens, if not a dialog. The content then has this role itself, and the label. */
+  role?: "menu" | "listbox";
   width?: number;
   /** 打开时先聚焦的元素选择器 / Selector focused first on open. */
   focusSelector?: string;
@@ -176,20 +174,27 @@ export function Popover(props: {
   };
   onCleanup(detach);
 
-  const panelEl = () => (
-    <div
-      ref={(el) => {
+  const panelEl = () => {
+    const box = {
+      ref: (el: HTMLDivElement) => {
         panel = el;
         if (trigger) registerPopoverOwner(el, trigger);
-      }}
-      class={`popover ${props.panelClass ?? ""}`}
-      role={props.role ?? "dialog"}
-      aria-label={props.ariaLabel}
-      style={pos()}
-    >
-      {props.children(() => close())}
-    </div>
-  );
+      },
+      get class() {
+        return `popover ${props.panelClass ?? ""}`;
+      },
+      get style() {
+        return pos();
+      },
+    };
+    const content = props.children(() => close());
+    if (props.role) return <div {...box}>{content}</div>;
+    return (
+      <div {...box} role="dialog" aria-label={props.ariaLabel}>
+        {content}
+      </div>
+    );
+  };
 
   return (
     <>
@@ -197,7 +202,7 @@ export function Popover(props: {
         ref={trigger}
         type="button"
         class={props.triggerClass ?? "btn-ghost"}
-        aria-label={props.ariaLabel}
+        aria-label={props.value ? `${props.ariaLabel}：${props.value}` : props.ariaLabel}
         aria-haspopup={props.role ?? "dialog"}
         aria-expanded={open()}
         title={props.title}
@@ -244,7 +249,7 @@ export function MoreMenu(props: {
       label={props.label ?? <Icon name="more" />}
     >
       {(close) => (
-        <div class="menu">
+        <div class="menu" role="menu" aria-label={props.ariaLabel}>
           <For each={props.items}>
             {(item) => (
               <>
@@ -293,7 +298,9 @@ export function Dialog(props: {
   let card: HTMLElement | undefined;
   const modal = registerModal({ root: () => card, close: () => props.onClose(), busy: () => !!props.busy });
   onCleanup(modal.dispose);
-  const backdrop = dialogBackdropInteractions(() => !!props.busy || !modal.isTop(), props.onClose);
+  const closeFromOutside = () => {
+    if (!props.busy && modal.isTop()) props.onClose();
+  };
   const titleId = `dlg-${Math.random().toString(36).slice(2, 8)}`;
   const body = (
     <>
@@ -307,13 +314,8 @@ export function Dialog(props: {
     </>
   );
   return (
-    <div
-      class="modal-backdrop"
-      role="presentation"
-      onPointerDown={backdrop.pointerDown}
-      onPointerCancel={backdrop.pointerCancel}
-      onClick={backdrop.click}
-    >
+    <div class="modal-backdrop">
+      <Backdrop onClose={closeFromOutside} />
       <Show
         when={props.as === "form"}
         fallback={
@@ -324,7 +326,6 @@ export function Dialog(props: {
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
-            onClick={(e) => e.stopPropagation()}
           >
             {body}
           </div>
@@ -337,7 +338,6 @@ export function Dialog(props: {
           role="dialog"
           aria-modal="true"
           aria-labelledby={titleId}
-          onClick={(e) => e.stopPropagation()}
           onSubmit={(e) => props.onSubmit?.(e)}
         >
           {body}
@@ -354,9 +354,9 @@ export function Sheet(props: { title: string; onClose: () => void; onBack?: () =
   onCleanup(modal.dispose);
   return (
     <div class="sheet-layer">
-      <div
+      <Backdrop
         class="scrim"
-        onClick={() => {
+        onClose={() => {
           if (modal.isTop()) props.onClose();
         }}
       />
@@ -405,6 +405,7 @@ export function Select(props: {
   title?: string;
 }) {
   const current = () => props.options.find((o) => o.value === props.value);
+  const shown = () => current()?.label ?? props.placeholder ?? "请选择";
   const groups = () => {
     const out: Array<{ name?: string; items: SelectOption[] }> = [];
     for (const o of props.options) {
@@ -418,6 +419,7 @@ export function Select(props: {
     <Popover
       role="listbox"
       ariaLabel={props.ariaLabel}
+      value={shown()}
       title={props.title ?? current()?.hint ?? props.ariaLabel}
       triggerClass={`select-trigger ${props.class ?? ""}`}
       panelClass="select-panel"
@@ -430,13 +432,13 @@ export function Select(props: {
           <Show when={props.prefix}>
             <span class="select-k">{props.prefix}</span>
           </Show>
-          <span class="select-v truncate">{current()?.label ?? props.placeholder ?? "请选择"}</span>
+          <span class="select-v truncate">{shown()}</span>
           <Icon name="down" size={13} class="select-caret" />
         </>
       }
     >
       {(close) => (
-        <div class="menu">
+        <div class="menu" role="listbox" aria-label={props.ariaLabel}>
           <For each={groups()}>
             {(g) => (
               <>
@@ -477,28 +479,35 @@ export function Select(props: {
   );
 }
 
-/** 开关：原生 checkbox 保证键盘和读屏可用；onChange 得到 false 表示没保存成，拨回原位 /
- * Switch built on a native checkbox for keyboard and screen readers; an onChange that yields false saved nothing, so it moves back. */
+/** An on/off switch. While `onChange` saves, it shows what was asked for; then it shows what is true, so it moves back when nothing was saved. */
 export function Toggle(props: {
   checked: boolean;
-  onChange: (v: boolean) => unknown;
+  onChange: (on: boolean) => unknown;
   label: string;
   disabled?: boolean;
 }) {
-  const change = async (el: HTMLInputElement) => {
-    if ((await props.onChange(el.checked)) === false) el.checked = props.checked;
+  const [asked, setAsked] = createSignal<boolean>();
+  const on = () => asked() ?? props.checked;
+  const change = async () => {
+    if (asked() !== undefined) return;
+    const next = !on();
+    setAsked(next);
+    try {
+      await props.onChange(next);
+    } finally {
+      setAsked(undefined);
+    }
   };
   return (
-    <label class="switch" title={props.label}>
-      <input
-        type="checkbox"
-        role="switch"
-        aria-label={props.label}
-        checked={props.checked}
-        disabled={props.disabled}
-        onChange={(e) => void change(e.currentTarget)}
-      />
-      <span class="switch-track" aria-hidden="true" />
-    </label>
+    <button
+      type="button"
+      role="switch"
+      class="switch"
+      aria-checked={on()}
+      aria-label={props.label}
+      title={props.label}
+      disabled={props.disabled}
+      onClick={() => void change()}
+    />
   );
 }

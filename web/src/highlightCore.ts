@@ -1,6 +1,4 @@
 /**
- * 代码块的轻量着色：不引依赖，只分关键字、字符串、注释、数字，以及差异的增删行。
- * 不认识的语言原样返回。所有片段拼回去必须等于原文，渲染时只作为文本节点。
  * A small dependency-free colouring for code blocks: keywords, strings, comments, numbers and
  * diff lines. Unknown languages come back untouched. The pieces always join back into the
  * source, and they are only ever rendered as text nodes.
@@ -8,26 +6,29 @@
 export type TokenKind = "kw" | "str" | "com" | "num" | "add" | "del" | "meta";
 export type Token = { kind?: TokenKind; text: string };
 
-/** 超过这个长度不着色：流式输出时尾块每次追加都会重算 / Longer blocks stay plain; a streamed tail block is recomputed on every append. */
+/** The pieces of a text. Whatever may follow, the first `final` characters keep their colours. */
+type Scan = { tokens: Token[]; final: number };
+
+/** Longer blocks stay plain. */
 export const MAX_HIGHLIGHT_CHARS = 60_000;
 
 type Grammar = {
-  /** 行注释的起始符 / Line comment starters. */
+  /** Line comment starters. */
   line?: string[];
-  /** 行注释只在行首或空白之后才算（shell 的 $#、URL 里的 #）/ A line comment only counts at line start or after whitespace. */
+  /** A line comment only counts at line start or after whitespace, unlike $# in a shell or # in a URL. */
   commentNeedsSpace?: boolean;
   block?: [string, string][];
-  /** 能开启字符串的引号 / Characters that open a string. */
+  /** Characters that open a string. */
   quotes?: string;
-  /** 允许跨行的引号 / Quotes whose strings may span lines. */
+  /** Quotes whose strings may span lines. */
   multiline?: string;
-  /** Python 的三引号 / Python triple quotes. */
+  /** Python triple quotes. */
   triple?: boolean;
-  /** 单引号只是字符字面量（Rust 的生命周期 'a 不是字符串）/ A single quote is only a char literal (a Rust lifetime is not a string). */
+  /** A single quote is only a char literal (a Rust lifetime is not a string). */
   charLiteral?: boolean;
   keywords?: Set<string>;
   ignoreCase?: boolean;
-  /** JSON：后面跟冒号的字符串是键 / JSON: a string followed by a colon is a key. */
+  /** JSON: a string followed by a colon is a key. */
   keyStrings?: boolean;
 };
 
@@ -171,11 +172,13 @@ const isWord = (c: string) =>
 const isDigit = (c: string) => c >= "0" && c <= "9";
 const isSpace = (c: string) => c === " " || c === "\t" || c === "\n" || c === "\r";
 
-function scan(code: string, g: Grammar): Token[] {
+function scan(code: string, g: Grammar): Scan {
   const out: Token[] = [];
   const n = code.length;
   let plain = "";
   let i = 0;
+  let final = 0;
+  let unmatched = false;
   const push = (kind: TokenKind, text: string) => {
     if (plain) {
       out.push({ text: plain });
@@ -228,9 +231,9 @@ function scan(code: string, g: Grammar): Token[] {
         else if (code[j] === "\n" && !spans) break;
         j++;
       }
-      // 可跨行的引号没找到另一半时只当普通字符，否则一个撇号会把后面整块染成字符串。
       // An unmatched quote that may span lines stays plain, or one apostrophe would colour the rest of the block.
       if (spans && j >= n) {
+        unmatched = true;
         plain += c;
         i++;
         continue;
@@ -259,19 +262,28 @@ function scan(code: string, g: Grammar): Token[] {
     }
     plain += c;
     i++;
+    if (c === "\n" && !unmatched) final = i;
   }
   if (plain) out.push({ text: plain });
-  return out;
+  return { tokens: out, final };
 }
 
-function markup(code: string): Token[] {
+function markup(code: string): Scan {
   const out: Token[] = [];
   const pattern = /<!--[\s\S]*?(?:-->|$)|<\/?[A-Za-z][\w:.-]*|\/?>|"[^"\n]*"|'[^'\n]*'/g;
   let at = 0;
   let inTag = false;
+  let final = 0;
+  let seen = 0;
+  const plainUntil = (end: number) => {
+    const line = code.lastIndexOf("\n", end - 1) + 1;
+    if (!inTag && line > seen) final = line;
+  };
   for (const match of code.matchAll(pattern)) {
     const text = match[0];
     const index = match.index ?? 0;
+    plainUntil(index);
+    seen = index + text.length;
     let kind: TokenKind | undefined;
     if (text.startsWith("<!--")) kind = inTag ? undefined : "com";
     else if (text.startsWith("<")) {
@@ -286,11 +298,12 @@ function markup(code: string): Token[] {
     out.push({ kind, text });
     at = index + text.length;
   }
+  plainUntil(code.length);
   if (at < code.length) out.push({ text: code.slice(at) });
-  return out;
+  return { tokens: out, final };
 }
 
-function diff(code: string): Token[] {
+function diff(code: string): Scan {
   const out: Token[] = [];
   let at = 0;
   while (at < code.length) {
@@ -307,19 +320,49 @@ function diff(code: string): Token[] {
     out.push(kind ? { kind, text: line } : { text: line });
     at = stop;
   }
-  return out;
+  return { tokens: out, final: code.lastIndexOf("\n") + 1 };
 }
 
-/** 围栏信息串里的语言名：取第一个词，小写 / The language of a fence info string: its first word, lower-cased. */
+/** The language of a fence info string: its first word, lower-cased. */
 export function fenceLanguage(info: string): string {
   return (info.trim().match(/^[\w+#.-]+/)?.[0] ?? "").toLowerCase().slice(0, 24);
 }
 
-export function highlight(code: string, lang?: string): Token[] {
-  const name = (lang ?? "").toLowerCase();
-  if (!name || !code || code.length > MAX_HIGHLIGHT_CHARS) return [{ text: code }];
-  if (MARKUP.has(name)) return markup(code);
-  if (DIFF.has(name)) return diff(code);
-  const grammar = GRAMMARS.get(name);
-  return grammar ? scan(code, grammar) : [{ text: code }];
+function scanAs(language: string, code: string): Scan {
+  if (MARKUP.has(language)) return markup(code);
+  if (DIFF.has(language)) return diff(code);
+  const grammar = GRAMMARS.get(language);
+  return grammar && code ? scan(code, grammar) : { tokens: [{ text: code }], final: 0 };
+}
+
+/**
+ * Colours a text that grows, as a streamed block does. Its finished lines keep their pieces, so nothing is scanned
+ * or drawn twice. Any other change starts anew.
+ */
+export function createHighlighter() {
+  let done: Token[] = [];
+  let text = "";
+  let language = "";
+  return (code: string, lang = ""): Token[] => {
+    if (code.length > MAX_HIGHLIGHT_CHARS) return [{ text: code }];
+    if (lang.toLowerCase() !== language || !code.startsWith(text)) {
+      language = lang.toLowerCase();
+      done = [];
+      text = "";
+    }
+    const { tokens, final } = scanAs(language, code.slice(text.length));
+    const open: Token[] = [];
+    let left = final;
+    for (const token of tokens) {
+      if (token.text.length <= left) done.push(token);
+      else if (left > 0) {
+        // Only text without a colour runs across the end of a line.
+        done.push({ text: token.text.slice(0, left) });
+        open.push({ text: token.text.slice(left) });
+      } else open.push(token);
+      left = Math.max(0, left - token.text.length);
+    }
+    text = code.slice(0, text.length + final);
+    return [...done, ...open];
+  };
 }

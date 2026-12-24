@@ -1,4 +1,4 @@
-import { RpcError, rpcErrorText } from "./rpc.tsx";
+import { RpcError, rpcErrorText } from "./rpcCore.ts";
 import type { StateAction } from "./stateCore.ts";
 
 export function createSafeRpc(dispatch: (action: StateAction) => void) {

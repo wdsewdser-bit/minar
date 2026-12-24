@@ -1,6 +1,6 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { approvalBadge, readApprovalInbox } from "./approvalInboxCore.ts";
-import type { HarnessRpcClient } from "./rpc.tsx";
+import type { HarnessRpcClient } from "./rpcCore.ts";
 
 export function createApprovalBadge({
   client,

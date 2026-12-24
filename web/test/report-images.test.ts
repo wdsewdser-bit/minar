@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createComponent, renderToString } from "solid-js/web";
-import { buildChildSessionView, latestChildReport, mergeSubagentItems } from "../src/subagentCore.ts";
+import { buildChildSessionView, mergeSubagentItems } from "../src/subagentCore.ts";
 import { turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 import { ssrServer } from "./viteServer.ts";
@@ -95,7 +95,7 @@ test("child view exposes the latest completed report across rounds", () => {
   const view = buildChildSessionView(events);
   assert.equal(view.latestReport?.text, "第二步");
   assert.deepEqual(view.latestReport?.images, [IMG]);
-  assert.equal(latestChildReport([]), undefined);
+  assert.equal(buildChildSessionView([]).latestReport, undefined);
 });
 
 test("subagent list keeps the server-provided latest report when merging live cards", () => {

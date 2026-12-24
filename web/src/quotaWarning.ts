@@ -1,4 +1,4 @@
-import { createWeakAppendCache, runWeakAppendCache } from "./state/cache.ts";
+import { createFoldCache, foldEvents } from "./state/foldEvents.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "./types.ts";
 
 /** What became of the notice that asks a running subagent to finish its work. */
@@ -59,7 +59,7 @@ function joinWarnings(known: QuotaWarning | undefined, next: QuotaWarning): Quot
   return { ...known, children: [...known.children.filter((c) => c.id !== child.id), child] };
 }
 
-const warningsCache = createWeakAppendCache<{
+const warningsCache = createFoldCache<{
   /** Provider of the latest run. */
   backend: string | undefined;
   latest: QuotaWarning[];
@@ -68,10 +68,10 @@ const warningsCache = createWeakAppendCache<{
 
 /** The latest warning of each provider and window, without those of a provider the session has left. */
 export function quotaWarnings(events: DurableEvent[]): QuotaWarning[] {
-  return runWeakAppendCache(
+  return foldEvents(
     warningsCache,
-    events,
     4,
+    events,
     () => ({ backend: undefined, latest: [], out: [] }),
     (st, event) => {
       if (event.type === "run.started" && typeof event.data?.backend === "string") {

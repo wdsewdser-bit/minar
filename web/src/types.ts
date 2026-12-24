@@ -115,12 +115,7 @@ export interface UsageResult {
   cache_status?: import("./cacheKeepaliveCore.ts").CacheHealthStatus | string;
   cache_last_activity_ms?: number | null;
   cache_ttl_ms?: number | null;
-  cache_remaining_ms?: number | null;
   cache_expires_at_ms?: number | null;
-  last_activity_ms?: number | null;
-  remaining_ms?: number | null;
-  ttl_ms?: number | null;
-  cache_ttl_secs?: number | null;
   turn_running?: boolean;
   active_turn_usage?: TurnUsageSummary | null;
   /** Main requests of every turn in this session, including the running one. */

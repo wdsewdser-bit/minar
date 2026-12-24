@@ -3,8 +3,8 @@ import type { SafeRpc } from "../../appRpc.ts";
 import { createBusy } from "../../lib/busy.ts";
 import { type Can, readError } from "../../rpc/can.ts";
 import type { HarnessRpcClient } from "../../rpcCore.ts";
-import { displayAutomationName } from "../../workbenchRpc.ts";
 import type { AutomationInput, AutomationRecord } from "../../workbenchTypes.ts";
+import { displayAutomationName } from "./automationName.ts";
 
 export type Automations = ReturnType<typeof createAutomations>;
 

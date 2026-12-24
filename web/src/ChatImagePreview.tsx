@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Portal, render } from "solid-js/web";
+import { Backdrop } from "./components/Backdrop.tsx";
 import { registerModal } from "./modalStack.ts";
 import { type ToolPreview, toolPreviews } from "./toolImageCore.ts";
 import "./chat-image-preview.css";
@@ -100,7 +101,7 @@ export function ChatImageThumbs(props: { name: () => string; images: unknown; gr
   };
   return (
     <Show when={previews().length > 0}>
-      <span class={props.grid ? "chat-img-strip chat-img-grid" : "chat-img-strip"} onClick={stopAll}>
+      <span class={props.grid ? "chat-img-strip chat-img-grid" : "chat-img-strip"}>
         <For each={previews()}>
           {(p, i) => (
             <button
@@ -193,9 +194,9 @@ function ChatLightbox() {
           aria-modal="true"
           aria-label="会话图片预览"
           onKeyDown={onKey}
-          onClick={closeLightbox}
         >
-          <div class="chat-lightbox-body" onClick={(e) => e.stopPropagation()}>
+          <Backdrop onClose={closeLightbox} />
+          <div class="chat-lightbox-body">
             <img src={it().preview.url} alt="" />
             <div class="chat-lightbox-bar">
               <button type="button" aria-label="上一张" onClick={() => stepLightbox(-1)}>
