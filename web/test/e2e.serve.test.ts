@@ -1051,9 +1051,13 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
 
   const run1Res = capturedToolMessages.find((m) => m.tool_call_id === "call_w12_run_1");
   assert.ok(run1Res, "expected tool result for call_w12_run_1");
-  const parsed1 = JSON.parse(String(run1Res.content));
-  assert.equal(parsed1.ok, true);
-  assert.equal(parsed1.value, "W12_REAL_RUN_CODE_CONTENT_9021\n");
+  const returnPrefix = "[run_code] return: ";
+  const returned = (content: unknown) => {
+    const note = String(content).split("\n").findLast((l) => l.startsWith(returnPrefix));
+    assert.ok(note, "expected a return note in: " + String(content));
+    return note.slice(returnPrefix.length);
+  };
+  assert.equal(returned(run1Res.content), "W12_REAL_RUN_CODE_CONTENT_9021");
 
   await client.mutate("turn.send", {
     session_id: targetSessionId,
@@ -1068,8 +1072,5 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
 
   const run2Res = capturedToolMessages.find((m) => m.tool_call_id === "call_w12_run_2");
   assert.ok(run2Res, "expected tool result for call_w12_run_2");
-  const parsed2 = JSON.parse(String(run2Res.content));
-  assert.equal(parsed2.ok, true);
-  assert.equal(parsed2.value.globalType, "undefined");
-  assert.equal(parsed2.value.bareType, "undefined");
+  assert.deepEqual(JSON.parse(returned(run2Res.content)), { globalType: "undefined", bareType: "undefined" });
 });
