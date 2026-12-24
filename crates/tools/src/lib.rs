@@ -46,7 +46,7 @@ pub use exec::{
 };
 pub use files::{
     atomic_remove_file, atomic_write_bytes, compute_blake3, glob_workspace, glob_workspace_with_cancel, grep_workspace,
-    grep_workspace_with_cancel, read_file, read_file_slice_without_hash, read_file_with_cancel, resolve_workspace_path,
+    grep_workspace_with_cancel, read_file, read_file_with_cancel, resolve_workspace_path,
     EditHunk, GlobOptions, GlobResult, GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry, ReadOptions,
     ReadResult, WorkspacePath, WriteOptions,
 };
