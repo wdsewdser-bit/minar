@@ -12,10 +12,9 @@ use harness_providers::anthropic::ANTHROPIC_CONTEXT_MANAGEMENT_BETA;
 use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
     sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder, BoxFuture,
-    CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
-    HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver,
-    ModelStream, RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder,
-    SseParser,
+    CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse,
+    HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver, ModelStream,
+    RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -1882,11 +1881,7 @@ fn count_cache_breakpoints(payload: &Value) -> usize {
 
 #[test]
 fn capability_table_models_and_channel_cache_ttl() {
-    let table = CapabilityTable::new(ChannelTtlConfig {
-        anthropic_cache_ttl_secs: 300,
-        openai_cache_ttl_secs: 300,
-        deepseek_cache_ttl_secs: 600,
-    });
+    let table = CapabilityTable::default();
 
     for model_id in ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"] {
         let entry = table.get("anthropic", model_id).unwrap();
@@ -1899,7 +1894,7 @@ fn capability_table_models_and_channel_cache_ttl() {
     assert!(!table.get("anthropic", "claude-opus-5-6").unwrap().capabilities.lossless_thinking_switch);
     assert!(!table.get("anthropic", "claude-sonnet-5-6").unwrap().capabilities.lossless_thinking_switch);
 
-    assert_eq!(table.get("deepseek", "ds4.1f").unwrap().capabilities.cache_ttl_secs, 600);
+    assert_eq!(table.get("deepseek", "ds4.1f").unwrap().capabilities.cache_ttl_secs, 300);
 }
 
 #[tokio::test]

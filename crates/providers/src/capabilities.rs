@@ -141,24 +141,6 @@ pub enum ProviderThinkingMode {
     Fixed,
 }
 
-/// 各通道默认缓存有效期配置（秒）/ Per-channel configurable cache TTL settings in seconds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChannelTtlConfig {
-    pub anthropic_cache_ttl_secs: u64,
-    pub openai_cache_ttl_secs: u64,
-    pub deepseek_cache_ttl_secs: u64,
-}
-
-impl Default for ChannelTtlConfig {
-    fn default() -> Self {
-        Self {
-            anthropic_cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
-            openai_cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
-            deepseek_cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
-        }
-    }
-}
-
 /// 动态拉取的模型能力补丁 / Dynamic capability metadata discovered from provider endpoints.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DynamicModelCapabilities {
@@ -454,7 +436,7 @@ fn configured_claude_alias_requires_no_code_change() {
         r#"[{"id":"claude-new","aliases":["new"],"context":65536,"output":4096,"thinking":{"kind":"none"}}]"#,
     )
     .unwrap();
-    let table = CapabilityTable::with_claude_models(ChannelTtlConfig::default(), &rows);
+    let table = CapabilityTable::with_claude_models(&rows);
     assert_eq!(table.normalize_claude_model("new"), "claude-new");
 }
 
@@ -470,15 +452,10 @@ impl CapabilityTable {
     /// 返回进程级共享的默认能力表（通过 `OnceLock` 缓存，避免高频热路径重复构造）。
     /// Return a process-wide cached default capability table via `OnceLock`.
     pub fn shared() -> &'static Self {
-        DEFAULT_CAPABILITY_TABLE.get_or_init(|| Self::new(ChannelTtlConfig::default()))
-    }
-    /// 按每通道缓存 TTL 配置构建内置默认能力表（单一来源）。
-    /// Construct the default unified capability table with per-channel cache TTL settings.
-    pub fn new(ttl: ChannelTtlConfig) -> Self {
-        Self::with_claude_models(ttl, &CLAUDE_MODELS)
+        DEFAULT_CAPABILITY_TABLE.get_or_init(|| Self::with_claude_models(&CLAUDE_MODELS))
     }
 
-    fn with_claude_models(ttl: ChannelTtlConfig, models: &[ClaudeModel]) -> Self {
+    fn with_claude_models(models: &[ClaudeModel]) -> Self {
         let mut entries = Vec::new();
 
         // Native API models and subscription aliases share the same capability rows.
@@ -491,7 +468,7 @@ impl CapabilityTable {
             let thinking_mode = model.thinking;
             let prices = model.prices.map(|[input, output]| TokenPrices::from_io(input, output));
             let model_aliases = model.aliases.clone();
-            let mut caps = RequestCapabilities::native_api(ttl.anthropic_cache_ttl_secs);
+            let mut caps = RequestCapabilities::native_api(DEFAULT_NATIVE_CACHE_TTL_SECS);
             caps.lossless_thinking_switch = false;
             caps.can_strip_thinking_in_window = false;
             caps.thinking_counts_in_later_input = true;
@@ -610,15 +587,7 @@ impl CapabilityTable {
         ];
 
         for (id, short_alias, on_moyuu, window, max_output, mode) in openai_models {
-            entries.extend(openai_capability_rows(
-                id,
-                short_alias,
-                on_moyuu,
-                window,
-                max_output,
-                mode,
-                ttl.openai_cache_ttl_secs,
-            ));
+            entries.extend(openai_capability_rows(id, short_alias, on_moyuu, window, max_output, mode));
         }
 
         // 4. DeepSeek / Workbuddy / Command 模型
@@ -736,7 +705,7 @@ impl CapabilityTable {
             default_thinking,
         ) in deepseek_models
         {
-            let mut caps = RequestCapabilities::native_api(ttl.deepseek_cache_ttl_secs);
+            let mut caps = RequestCapabilities::native_api(DEFAULT_NATIVE_CACHE_TTL_SECS);
             caps.supports_explicit_cache_breakpoints = false;
             caps.reports_cache_write = false;
             caps.lossless_thinking_switch = false;
@@ -1351,12 +1320,11 @@ fn openai_capability_rows(
     context_window: u64,
     max_output_tokens: u64,
     reasoning_mode: OpenAiReasoningMode,
-    ttl: u64,
 ) -> Vec<ModelCapabilityEntry> {
     let mode = ProviderThinkingMode::OpenAi(reasoning_mode);
     let supported = levels_from_thinking_mode(mode);
     let default_thinking = default_thinking_for(&supported, ThinkingLevel::Medium);
-    let mut caps = RequestCapabilities::native_api(ttl);
+    let mut caps = RequestCapabilities::native_api(DEFAULT_NATIVE_CACHE_TTL_SECS);
     caps.supports_explicit_cache_breakpoints = false;
     caps.reports_cache_write = false;
     caps.lossless_thinking_switch = false;
@@ -1736,7 +1704,6 @@ mod tests {
                 384_000,
                 32_768,
                 OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true },
-                900,
             ),
         };
         for provider in ["openai", "moyuu"] {
@@ -1746,7 +1713,7 @@ mod tests {
             assert_eq!(cap.alias, format!("{provider}/gpt-6.2-sol"));
             assert_eq!(cap.display_name, "GPT-6.2 Sol");
             assert_eq!(cap.context_window, 384_000);
-            assert_eq!(cap.default_cache_ttl_secs(), 900);
+            assert_eq!(cap.default_cache_ttl_secs(), DEFAULT_NATIVE_CACHE_TTL_SECS);
             assert!(cap.supported_thinking_levels.contains(&ThinkingLevel::XHigh));
             assert!(cap.supports_vision());
         }
