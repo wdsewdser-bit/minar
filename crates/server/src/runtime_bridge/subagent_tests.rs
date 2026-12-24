@@ -4411,7 +4411,7 @@ async fn the_end_of_a_child_writes_only_what_a_resume_needs() {
     runner.remember_rollover_context("kid", false, None);
     assert_eq!((stored("subagent_paused"), stored("subagent_done_when").as_deref()), (None, Some("\"tests pass\"")));
     // Nothing to keep: the writer is not asked, so a held one does not matter.
-    let held = permissions::hot_tests::hold_writer(&f.service.store);
+    let held = permissions::tests::hold_writer(&f.service.store);
     let (done, quick) = std::sync::mpsc::channel();
     let quiet = runner.clone();
     std::thread::spawn(move || {

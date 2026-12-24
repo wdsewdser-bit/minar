@@ -123,7 +123,7 @@ async fn reading_a_child_report_leaves_the_worker_free_during_a_slow_commit() {
     })
     .await;
 
-    let writer = permissions::hot_tests::hold_writer(&f.service.store);
+    let writer = permissions::tests::hold_writer(&f.service.store);
     let (free, freed) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         let _ = freed.recv_timeout(Duration::from_secs(3));
