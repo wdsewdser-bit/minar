@@ -6,8 +6,11 @@ use super::entry::ModelCapabilitySource;
 use super::levels::split_effort_variant;
 use super::CapabilityTable;
 
+/// The window of an AGY model as long as nobody knows better.
+pub(super) const AGY_CONTEXT_WINDOW: u64 = 256_000;
+
 impl CapabilityTable {
-    /// 请求时将折叠模型 + 思考档位展开为实际发送给供应商的模型名。
+    /// The name that goes out for a model at this level.
     pub fn expand_model(
         &self,
         provider_id: &str,
@@ -68,29 +71,27 @@ impl CapabilityTable {
         }
     }
 
-    /// 查询上下文窗口（支持 Override > variant_context_windows > entry.context_window）。
+    /// The window known for this very name, else that of the model.
     pub fn context_window_for(&self, provider_id: &str, provider_kind: &str, model_id: &str) -> Option<u64> {
         let entry = self.resolve(provider_id, provider_kind, model_id)?;
         if let Some(&vw) = entry.variant_context_windows.get(model_id) {
             return Some(vw);
         }
         if provider_kind == "agy" && entry.effort_variants.values().any(|wire| wire == model_id) {
-            return Some(256_000);
+            return Some(AGY_CONTEXT_WINDOW);
         }
         (entry.context_window > 0).then_some(entry.context_window)
     }
 
-    /// AGY 线上传输模型名上下文窗口查询（兼容原有 `model_context_window` 语义）。
+    /// The window of an AGY wire name. A level that nobody measured has the general one, not that of its siblings.
     pub fn agy_wire_context_window(&self, wire_model: &str) -> u64 {
-        if let Some(entry) = self.get("agy", wire_model) {
-            if let Some(&vw) = entry.variant_context_windows.get(wire_model) {
-                return vw;
-            }
-            if split_effort_variant(wire_model).is_none() {
-                return entry.context_window;
-            }
-            return 256_000;
+        let Some(entry) = self.get("agy", wire_model) else {
+            return AGY_CONTEXT_WINDOW;
+        };
+        match entry.variant_context_windows.get(wire_model) {
+            Some(&window) => window,
+            None if split_effort_variant(wire_model).is_none() => entry.context_window,
+            None => AGY_CONTEXT_WINDOW,
         }
-        256_000
     }
 }
