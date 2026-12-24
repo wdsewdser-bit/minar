@@ -756,13 +756,12 @@ async fn run_hot_deploy(mode: FixtureMode) {
             loop {
                 let view = rpc(&mut ws, "idle-bash-owner", "session.get",
                     json!({"session_id":sid,"include":"timeline"})).await;
-                if view["summary"]["state"] == "idle" && view["messages"].to_string().contains("original bash turn done") {
-                    if !timer || work.join("timer-started.txt").exists() {
+                if view["summary"]["state"] == "idle" && view["messages"].to_string().contains("original bash turn done")
+                    && (!timer || work.join("timer-started.txt").exists()) {
                         if let Ok(pid) = fs::read_to_string(&witness) {
                             if let Ok(pid) = pid.trim().parse::<u32>() { break pid; }
                         }
                     }
-                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }).await.expect("bash did not start before the original turn ended"));
@@ -1039,9 +1038,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
             events
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, (kind, _, raw))| {
-                    (kind == name).then(|| (idx, serde_json::from_str::<Value>(raw).unwrap()))
-                })
+                .filter(|&(idx, (kind, _, raw))| (kind == name)).map(|(idx, (kind, _, raw))| (idx, serde_json::from_str::<Value>(raw).unwrap()))
                 .collect::<Vec<_>>()
         };
         let asked = events_of("permission.requested");

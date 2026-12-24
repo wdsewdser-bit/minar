@@ -1,7 +1,7 @@
 use super::*;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovery_fallback_never_removes_configured_or_saved_subscription_models() {
- let f=super::w11_review_tests::Fixture::new();let sid=f.create();
+ let f=w11_review_tests::Fixture::new();let sid=f.create();
  let stored_sid=sid.clone();
  f.service.store.write_with(move|tx,_|{tx.execute("UPDATE session SET backend_id='test',model_id='claude-sonnet-5-5',settings_json=json_set(settings_json,'$.explicit_model','test/custom-saved-model') WHERE id=?1",[&sid])?;Ok(())}).unwrap();
  f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["claude-haiku-5-5".into()],has_key:true,provider:None});

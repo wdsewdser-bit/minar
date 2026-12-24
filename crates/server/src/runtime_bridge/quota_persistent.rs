@@ -112,7 +112,7 @@ const READY: &str = "
 #[cfg(test)]
 #[harness_fixture_test::test]
 async fn persistent_quota_boundary_does_not_scan_event_history() {
-    let f = crate::runtime_bridge::w11_review_tests::Fixture::new();
+    let f = w11_review_tests::Fixture::new();
     let plan = f.service.store.read_with(|db| {
         let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {READY}"))?;
         let rows = stmt.query_map(("gpt:test", MODEL, 0_i64, None::<&str>, None::<&str>),

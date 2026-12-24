@@ -200,7 +200,7 @@ pub struct ChatGptSession {
     login_state: Mutex<String>,
     models: Mutex<Vec<String>>,
     model_capabilities: Mutex<std::collections::BTreeMap<String, Value>>,
-    persistent_policy: Mutex<Option<(String, super::persistent::Policy)>>,
+    persistent_policy: Mutex<Option<(String, persistent::Policy)>>,
     persistent_runs: Mutex<std::collections::HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
     prepared: Arc<Mutex<PreparedAdapters>>,
     #[cfg(feature = "test-support")]
@@ -533,7 +533,7 @@ impl ChatGptSession {
             if remaining.is_zero() {
                 return;
             }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
+            if timeout(remaining, notified).await.is_err() {
                 return;
             }
         }
@@ -571,12 +571,12 @@ impl ChatGptSession {
     pub fn thinking_capabilities(&self) -> Value {
         let mut capabilities = json!(*self.model_capabilities.lock().unwrap());
         if self.active().ok().is_some_and(|account| self.persistent_policy_for(&account).is_some()) {
-            capabilities[super::persistent::MODEL]["native_persistent"] = json!(true);
+            capabilities[persistent::MODEL]["native_persistent"] = json!(true);
         }
         capabilities
     }
 
-    fn persistent_policy_for(&self, account: &Account) -> Option<super::persistent::Policy> {
+    fn persistent_policy_for(&self, account: &Account) -> Option<persistent::Policy> {
         self.persistent_policy.lock().unwrap().as_ref()
             .filter(|(key, _)| key == &account.record.key)
             .map(|(_, policy)| policy.clone())
@@ -587,7 +587,7 @@ impl ChatGptSession {
     }
 
     fn persistent_deadline(&self, account: &Account, run: &str) -> Result<chrono::DateTime<chrono::Utc>, ProviderError> {
-        let policy = self.persistent_policy_for(account).ok_or_else(super::persistent::unavailable)?;
+        let policy = self.persistent_policy_for(account).ok_or_else(persistent::unavailable)?;
         let now = chrono::Utc::now();
         let mut runs = self.persistent_runs.lock().unwrap();
         // No unbounded process state from completed requests.
@@ -824,7 +824,7 @@ impl ChatGptSession {
         }
         account.needs_login.store(false, Ordering::Release);
         *self.persistent_policy.lock().unwrap() = catalog
-            .iter().find_map(super::persistent::Policy::from_model)
+            .iter().find_map(persistent::Policy::from_model)
             .map(|policy| (account.record.key.clone(), policy));
         let metadata=catalog.iter().filter_map(|model| {
             let id=model["slug"].as_str()?;
@@ -1407,7 +1407,7 @@ impl RequestProvider for SessionProvider {
                     || r.thinking != harness_types::ThinkingLevel::Persistent
                     || !self.session.persistent_target_ready(&account.record.key)
                 {
-                    return Err(super::persistent::unavailable());
+                    return Err(persistent::unavailable());
                 }
             }
             for message in &mut r.messages[..boundary] {
@@ -1415,8 +1415,8 @@ impl RequestProvider for SessionProvider {
             }
         }
         let deadline = if r.thinking == harness_types::ThinkingLevel::Persistent {
-            if r.model_id != super::persistent::MODEL || r.quota_bucket_id.0 == "prefetch" {
-                return Err(super::persistent::unavailable());
+            if r.model_id != persistent::MODEL || r.quota_bucket_id.0 == "prefetch" {
+                return Err(persistent::unavailable());
             }
             let deadline = self.session.persistent_deadline(&account, r.run_id.as_str())?;
             // Reuse the ordinary content/tool codec, then replace the wire's reasoning object.
@@ -1477,9 +1477,9 @@ impl RequestProvider for SessionProvider {
             None => provider.prepare(r)?,
         };
         if let Some(deadline) = deadline {
-            super::persistent::encode(&mut wire.payload, deadline)?;
+            persistent::encode(&mut wire.payload, deadline)?;
         } else {
-            super::adapter::instructions_as_developer(&mut wire.payload);
+            adapter::instructions_as_developer(&mut wire.payload);
         }
         self.session.apply_service_tier(&mut wire, &account)?;
         let key = format!("{}:{}", wire.request_key, wire.wire_hash);
@@ -1545,11 +1545,11 @@ impl RequestProvider for SessionProvider {
                 }
                 return provider.start(r, c).await;
             }
-            let persistent = super::persistent::is_wire(&r.payload);
+            let persistent = persistent::is_wire(&r.payload);
             if persistent {
                 let active = session.active().map_err(provider_error)?;
                 if !Arc::ptr_eq(&active.auth, &account.auth) || session.persistent_policy_for(&account).is_none() {
-                    return Err(super::persistent::unavailable());
+                    return Err(persistent::unavailable());
                 }
             }
             if persistent {

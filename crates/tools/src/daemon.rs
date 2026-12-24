@@ -163,7 +163,7 @@ pub fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
 
     // 最多回退 3 个续字节（10xx_xxxx）寻找尾部字符的起始字节（即使 buf.len() == max_len 也必须检查，避免恰好在读缓冲边界切碎多字节字符）。
     let mut back = 0usize;
-    while back < 3 && back + 1 <= end {
+    while back < 3 && back < end {
         let idx = end - 1 - back;
         if (buf[idx] & 0xC0) == 0x80 {
             back += 1;
@@ -354,7 +354,7 @@ struct DaemonPipeTask {
 impl DaemonPipeTask {
     fn cancel_io(&self) {
         self.cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
         if let Ok(guard) = self.handle_slot.lock() {
             if let Some(raw) = *guard {
                 unsafe {

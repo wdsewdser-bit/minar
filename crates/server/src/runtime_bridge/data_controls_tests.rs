@@ -215,7 +215,7 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
     }))).await.unwrap();
     let step = |id: &str, input_tokens| vec![
         ModelEvent::ContextSnapshot { input_tokens },
-        ModelEvent::ToolCall { call_id:harness_types::CallId::new(id), name:"read".into(), input:json!({"path":"fixture.txt"}) },
+        ModelEvent::ToolCall { call_id:CallId::new(id), name:"read".into(), input:json!({"path":"fixture.txt"}) },
     ];
     f.model.scripts.lock().unwrap().extend([
         step("before", 191_999), step("at-limit", 192_000),
@@ -270,9 +270,9 @@ async fn ui2_local_estimate_keeps_system_and_tool_overhead() {
  let sample=f.events(&sid,"context.usage")[0].clone();
  let (provider,model)=(sample["provider_id"].as_str().unwrap(),sample["model_id"].as_str().unwrap());
  // 窗口被清空后仍保留开销 / The overhead survives an emptied window.
- let empty=super::context_usage::local_context_estimate(&f.service.store,&sid,provider,model,None,&[]).unwrap();
+ let empty=context_usage::local_context_estimate(&f.service.store,&sid,provider,model,None,&[]).unwrap();
  assert!(empty>8000 && empty<=9000,"{empty}");
- assert_eq!(super::context_usage::local_context_estimate(&f.service.store,&sid,provider,"other",None,&[]).unwrap(),0);
+ assert_eq!(context_usage::local_context_estimate(&f.service.store,&sid,provider,"other",None,&[]).unwrap(),0);
  f.shutdown().await;
 }
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]

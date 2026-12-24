@@ -172,13 +172,12 @@ impl SseFrameState {
                     self.last_event_id = Some(value.to_owned());
                 }
             }
-            "retry" => {
-                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+            "retry"
+                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
                     if let Ok(ms) = value.parse::<u64>() {
                         self.retry_ms = Some(ms);
                     }
                 }
-            }
             _ => {}
         }
         None
@@ -452,7 +451,7 @@ pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
 pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let summary = truncate_error_body(&failure.body, 400);
     match failure.status {
-        403 if serde_json::from_str::<serde_json::Value>(&failure.body).is_ok_and(|body| {
+        403 if serde_json::from_str::<Value>(&failure.body).is_ok_and(|body| {
             body["error"]["code"] == "insufficient_user_quota" || body["code"] == "insufficient_user_quota"
         }) => (
             ProviderError::RateLimited {
@@ -488,7 +487,7 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             false,
             None,
         ),
-        429 if serde_json::from_str::<serde_json::Value>(&failure.body)
+        429 if serde_json::from_str::<Value>(&failure.body)
             .is_ok_and(|body| body["type"] == "subscription_reset") => (
             ProviderError::RateLimited {
                 message: format!("HTTP 429 rate limited: {summary}"),
@@ -653,8 +652,8 @@ pub struct ReqwestTransport {
     response_header_timeout: Duration,
     error_body_timeout: Duration,
 }
-impl std::fmt::Debug for ReqwestTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ReqwestTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ReqwestTransport")
     }
 }

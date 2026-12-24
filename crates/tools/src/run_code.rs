@@ -438,7 +438,7 @@ impl RunCodeRunner {
 
         let js_timeout_ms = timeout_ms
             .filter(|&v| v > 0)
-            .unwrap_or_else(|| self.config.default_timeout.as_millis() as u64);
+            .unwrap_or(self.config.default_timeout.as_millis() as u64);
         let exec_msg = json!({
             "type": "exec",
             "call_id": call_id,
@@ -852,7 +852,7 @@ impl Drop for RunCodeRunner {
 
 fn spawn_runner_process(
     cmd: &mut Command,
-) -> Result<(Child, Option<Arc<crate::windows_process::JobObject>>), ToolsError> {
+) -> Result<(Child, Option<Arc<JobObject>>), ToolsError> {
     match spawn_tree_with_hooks(cmd, &ProcessControlHooks::default())? {
         SpawnTreeOutcome::InJob { child, job } => Ok((child, Some(job))),
         SpawnTreeOutcome::DegradedToolHelp { child, .. } => Ok((child, None)),

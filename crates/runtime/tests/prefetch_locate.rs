@@ -83,7 +83,7 @@ fn multiple_hits_merge_windows_and_stay_within_caps() {
     assert_eq!((slices[1].start_line, slices[1].end_line), (860, 940));
     let used: u32 = slices.iter().map(|s| s.end_line - s.start_line + 1).sum();
     assert!(used <= MAX_FILE_LINES as u32, "per-file cap exceeded: {used}");
-    assert!(slices.iter().all(|s| s.end_line - s.start_line + 1 <= MAX_WINDOW_LINES as u32));
+    assert!(slices.iter().all(|s| s.end_line - s.start_line < MAX_WINDOW_LINES as u32));
     // 超出单文件上限的后续命中不再切片 / Hits past the per-file cap are dropped.
     assert!(!contains(&slices, 1500), "{slices:?}");
     for pair in slices.windows(2) {
@@ -129,7 +129,7 @@ fn dense_hit_cluster_splits_into_bounded_contiguous_windows() {
     );
     assert!(slices.len() >= 2, "{slices:?}");
     for slice in &slices {
-        assert!(slice.end_line - slice.start_line + 1 <= MAX_WINDOW_LINES as u32, "{slice:?}");
+        assert!(slice.end_line - slice.start_line < MAX_WINDOW_LINES as u32, "{slice:?}");
     }
     for pair in slices.windows(2) {
         assert_eq!(pair[0].end_line + 1, pair[1].start_line, "{slices:?}");

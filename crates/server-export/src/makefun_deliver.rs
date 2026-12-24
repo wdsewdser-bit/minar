@@ -1762,10 +1762,10 @@ if (a[0] === 'init') {
             // 以真实 Minar 会话身份：MAKEFUN_REAL_DB=<harness sqlite>，MAKEFUN_REAL_SESSION=<session id>
             let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
             // The live server writes the same WAL database; wait instead of reading a busy error as None.
-            conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+            conn.busy_timeout(Duration::from_secs(10)).unwrap();
             let sid = std::env::var("MAKEFUN_REAL_SESSION").unwrap();
             let dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
-            let root = std::path::PathBuf::from(std::env::var("MAKEFUN_REAL_DATA").unwrap());
+            let root = PathBuf::from(std::env::var("MAKEFUN_REAL_DATA").unwrap());
             let mut plan = plan_sessions(&conn, &root, &sid, dir.as_deref(), Some(Path::new(&std::env::var("MAKEFUN_REAL_PLAN_REPO").unwrap_or_else(|_| repo.clone()))));
             for n in plan.family_notes.iter().chain(&plan.skipped) { println!("NOTE {n}"); }
             plan.mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|s| {

@@ -395,7 +395,6 @@ impl SmartSlicePrefetcher {
             clock_util::elapsed(self.clock.as_ref(), start).as_millis() as u64,
         )
     }
-    #[allow(clippy::too_many_arguments)]
     fn complete(
         &self,
         input_id: InputId,

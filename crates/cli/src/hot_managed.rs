@@ -686,7 +686,7 @@ impl Manager {
         // Treat this like a keeper restart; a leftover `browser` would also block the new brain's own.
         self.http.cancel_all_streams();
         self.processes.stop_all().await;
-        let started = tokio::time::timeout(RECOVERY_START, boot(release, &self.launch))
+        let started = timeout(RECOVERY_START, boot(release, &self.launch))
             .await
             .unwrap_or_else(|_| Err("startup deadline".into()));
         let (peer, pid) = match started {
@@ -945,7 +945,7 @@ impl Participants for Deployment {
     }
     async fn terminate_bridges(&mut self) {
         self.manager.serving.write().unwrap().pid = None;
-        let _ = tokio::time::timeout(
+        let _ = timeout(
             Duration::from_secs(1),
             self.manager.broker.release_all(
                 self.id,

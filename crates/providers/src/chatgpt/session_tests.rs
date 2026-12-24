@@ -25,9 +25,9 @@ mod rotation {
             let id = req.headers.iter().find(|(k,_)| k == "chatgpt-account-id").unwrap().1.clone();
             self.sent.lock().unwrap().push(id.clone());
             self.lite.lock().unwrap().push(req.headers.iter().any(|(k, v)|
-                k == crate::chatgpt::persistent::LITE_HEADER && v == "true"));
+                k == persistent::LITE_HEADER && v == "true"));
             self.affinity.lock().unwrap().push(req.headers.iter().filter(|(k, _)|
-                k == crate::chatgpt::persistent::SESSION_HEADER || k == crate::chatgpt::persistent::CONVERSATION_HEADER).cloned().collect());
+                k == persistent::SESSION_HEADER || k == persistent::CONVERSATION_HEADER).cloned().collect());
             self.tiers.lock().unwrap().push(req.body["service_tier"].as_str().map(str::to_owned));
             let exhausted = self.fail.contains(&id.as_str());
             Box::pin(async move {
@@ -341,7 +341,7 @@ mod rotation {
         let fresh = p.prepare(request).unwrap();
         assert!(fresh.payload.to_string().contains("progress checkpoint"));
         assert!(!fresh.payload.to_string().contains("OLD-OPAQUE-ITEM"));
-        assert!(crate::chatgpt::persistent::is_wire(&fresh.payload));
+        assert!(persistent::is_wire(&fresh.payload));
         assert_eq!(s.persistent_account_key("fresh"), Some(new));
         assert!(p.start(fresh, CancellationToken::new()).await.is_ok());
         assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
@@ -375,7 +375,7 @@ mod rotation {
 
     fn persistent_catalog() -> Value {
         json!({"models":[{
-            "slug": crate::chatgpt::persistent::MODEL,
+            "slug": persistent::MODEL,
             "use_responses_lite": true,
             "supported_reasoning_levels": [{"effort":"max"},{"effort":"persistent"}],
             "model_messages": {"persistent_turn_budget": {"budget_seconds": 86400}}
@@ -465,7 +465,7 @@ mod rotation {
         assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
     }
 
-    fn sample_credits(account: &Account, credits: serde_json::Value) {
+    fn sample_credits(account: &Account, credits: Value) {
         account.quota.lock().unwrap().observe_usage(&json!({"credits": credits}), quota_now_ms());
     }
 
@@ -621,13 +621,13 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
             std::task::Poll::Ready(self.0.take().map(Ok))
         }
     }
-    struct Http(Mutex<Vec<serde_json::Value>>);
+    struct Http(Mutex<Vec<Value>>);
     impl HttpTransport for Http {
         fn post_sse(
             &self,
             request: HttpRequestSpec,
             _: CancellationToken,
-        ) -> crate::BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             self.0.lock().unwrap().push(request.body);
             Box::pin(async {
                 Ok(HttpSseResponse{stream:Box::pin(BytesOnce(Some(bytes::Bytes::from_static(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":8000,\"output_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":7900}}}}\n\n")))) as ByteChunkStream,status:200})
@@ -1155,7 +1155,7 @@ async fn refresh_usage_for_key_does_not_spin_when_throttled_without_inflight() {
     // Simulate a recent failed attempt inside the 60s throttle window with no in-flight refresh.
     account.usage_attempt.store(auth::unix_now(), Ordering::Release);
     account.usage_refresh_in_flight.store(false, Ordering::Release);
-    tokio::time::timeout(Duration::from_millis(250), session.refresh_usage_for_key(&key))
+    timeout(Duration::from_millis(250), session.refresh_usage_for_key(&key))
         .await
         .expect("refresh_usage_for_key must return immediately instead of spinning forever");
 }

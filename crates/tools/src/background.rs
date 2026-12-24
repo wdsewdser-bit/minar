@@ -435,7 +435,7 @@ mod windows {
             let (_, path) = owner.daemon("tail", false).unwrap().unwrap();
             drop(gw);
             std::thread::sleep(Duration::from_millis(350));
-            fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(9 * 1024 * 1024).unwrap();
+            OpenOptions::new().write(true).open(&path).unwrap().set_len(9 * 1024 * 1024).unwrap();
             let mut next = crate::ToolGateway::new(&ws, store, Default::default());
             next.attach_session(workspace, session);
             let deadline = std::time::Instant::now() + Duration::from_secs(4);

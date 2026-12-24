@@ -1474,7 +1474,7 @@ async fn rewind_without_session_identity_or_with_duplicate_anchor_is_rejected() 
     let mut config = regression_config();
     config.claude_config_dir = Some(tmp.path.clone());
     let cwd = std::env::current_dir().unwrap();
-    let transcript = harness_providers::claude_bridge::resolve_claude_transcript_path(
+    let transcript = resolve_claude_transcript_path(
         "cs-regression", &cwd, config.claude_config_dir.as_deref(),
     ).unwrap();
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
@@ -1937,7 +1937,7 @@ async fn accepted_rewind_survives_bridge_process_loss() {
         let mut config = regression_config();
         config.claude_config_dir = Some(tmp.path.clone());
         let cwd = std::env::current_dir().unwrap();
-        let transcript = harness_providers::claude_bridge::resolve_claude_transcript_path(
+        let transcript = resolve_claude_transcript_path(
             "cs-regression", &cwd, config.claude_config_dir.as_deref(),
         ).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
@@ -2249,7 +2249,7 @@ fn hot_parser_checkpoint_does_not_repeat_the_previous_assistant_snapshot() {
             "message":{"id":"message-a","content":[{"type":"text","text":text}]}})
     }
     let mut old=ClaudeStreamParser::new().with_defer_finished(true);
-    let texts=|events:Vec<std::result::Result<BackendEvent,ProviderError>>| -> String {
+    let texts=|events:Vec<Result<BackendEvent,ProviderError>>| -> String {
         events.into_iter().filter_map(|e| match e.unwrap() {
             BackendEvent::Model(ModelEvent::TextDelta{text})=>Some(text),
             _=>None

@@ -37,7 +37,6 @@ pub(crate) struct ResolvedCacheStatus {
 /// Pure resolution of live prompt-cache freshness across meta baseline, live keeper status,
 /// verified keepalive probes, and active-turn real request activity (`context.usage` / `usage.recorded`).
 /// Never reports a stale pre-turn expired `0` while a turn is actively running.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_live_cache_status(
     now_ms: i64,
     ttl_secs: u64,
@@ -756,8 +755,8 @@ mod active_cache_tests {
         let f = Fixture::new();
         let mut hosts = Vec::new();
         let mut origins = Vec::new();
-        crate::auth::Allowlist::add_loopback(8787, &mut hosts, &mut origins);
-        let allowlist = crate::auth::Allowlist::new(hosts, origins).unwrap();
+        auth::Allowlist::add_loopback(8787, &mut hosts, &mut origins);
+        let allowlist = auth::Allowlist::new(hosts, origins).unwrap();
 
         let bare_server =
             crate::Server::new(f.service.store.clone(), allowlist.clone()).unwrap();

@@ -29,7 +29,7 @@ async fn mcp_settings_read_requires_manage() {
     use harness_types::DeviceScope::{Manage, Read};
 
     let f = Fixture::new();
-    let allowlist = crate::auth::Allowlist::new(
+    let allowlist = auth::Allowlist::new(
         vec!["127.0.0.1:1".into()],
         vec!["http://127.0.0.1:1".into()],
     ).unwrap();
@@ -56,7 +56,7 @@ async fn mcp_settings_read_requires_manage() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
     let f = Fixture::new();
-    let allowlist = crate::auth::Allowlist::new(vec!["127.0.0.1:1".into()], vec!["http://127.0.0.1:1".into()]).unwrap();
+    let allowlist = auth::Allowlist::new(vec!["127.0.0.1:1".into()], vec!["http://127.0.0.1:1".into()]).unwrap();
     let server = crate::Server::new(f.service.store.clone(), allowlist).unwrap().with_runtime(Arc::clone(&f.service));
     let gate = f._dir.path().join("release-list");
     let waiting = gate.with_extension("waiting");
@@ -69,7 +69,7 @@ async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
             while !waiting.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
         }).await.expect("fake server did not reach tools/list");
     };
-    let check_get = |server: crate::Server, admin: crate::auth::Device| async move {
+    let check_get = |server: crate::Server, admin: Device| async move {
         let value = tokio::time::timeout(Duration::from_secs(2), crate::rpc::dispatch(&server, &admin, "mcp.get", json!({})))
             .await.expect("mcp.get must return before tools/list is released").unwrap();
         assert_eq!(value["config"]["servers"]["slow"]["enabled"], true);
@@ -277,7 +277,7 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
         }}), json!({"type":"response.completed", "response":{}}));
     let mut gpt = harness_providers::sse_bytes_to_model_stream(
         Box::pin(futures_util::stream::iter([Ok(sse.into())])),
-        harness_providers::ResponsesStreamDecoder::new(harness_types::QuotaBucketId::new("gpt")),
+        harness_providers::ResponsesStreamDecoder::new(QuotaBucketId::new("gpt")),
         CancellationToken::new(),
     );
     assert!(matches!(gpt.next().await, Some(Ok(ModelEvent::ToolCall { name, input, .. })) if name == canonical && input == json!({"text":"hi"})));
@@ -340,7 +340,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
     assert_eq!(initial["runtime"]["tools"].as_array().unwrap().len(), 0);
 
     // Non-Manage device cannot mutate MCP settings.
-    let read_dev = crate::auth::Device {
+    let read_dev = Device {
         id: "reader".into(),
         label: "reader".into(),
         scopes: vec![harness_types::DeviceScope::Read],
@@ -697,7 +697,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
     let f = Fixture::new();
-    let allowlist = crate::auth::Allowlist::new(
+    let allowlist = auth::Allowlist::new(
         vec!["127.0.0.1:8787".into()],
         vec!["http://127.0.0.1:8787".into()],
     )

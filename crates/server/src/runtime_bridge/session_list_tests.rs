@@ -531,7 +531,7 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
     std::fs::create_dir_all(&custom).unwrap();
     // The service persists a canonical path. Windows TEMP can use an 8.3 alias;
     // resolve it before removing the test workspace, not after it disappears.
-    let expected_path = super::RuntimeService::display_workspace_path(&custom.canonicalize().unwrap());
+    let expected_path = RuntimeService::display_workspace_path(&custom.canonicalize().unwrap());
 
     let older = create_named(&f, "ws-recent-old", "Older");
     tokio::time::sleep(Duration::from_millis(8)).await;
@@ -790,11 +790,11 @@ async fn directory_queries_use_event_indexes() {
     let f = Fixture::new();
     let plans = f.service.store.read_with(|c| {
         let mut list = Vec::<String>::new();
-        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", super::sessions::SESSION_LIST_SQL))?;
+        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", sessions::SESSION_LIST_SQL))?;
         let mut rows = q.query((None::<String>, None::<i64>, 100_i64, None::<i64>))?;
         while let Some(r) = rows.next()? { list.push(r.get(3)?); }
         let mut ws = Vec::<String>::new();
-        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", super::sessions::WORKSPACE_LIST_SQL))?;
+        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", sessions::WORKSPACE_LIST_SQL))?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? { ws.push(r.get(3)?); }
         Ok([list, ws])
@@ -826,7 +826,7 @@ async fn subagent_event_query_uses_the_type_index() {
     let f = Fixture::new();
     let plan = f.service.store.read_with(|c| {
         let mut steps = Vec::<String>::new();
-        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", super::sessions::SUBAGENT_EVENTS_SQL))?;
+        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", sessions::SUBAGENT_EVENTS_SQL))?;
         let mut rows = q.query(("s", 100, 105))?;
         while let Some(r) = rows.next()? { steps.push(r.get(3)?); }
         Ok(steps)

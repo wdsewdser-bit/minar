@@ -852,7 +852,7 @@ impl RuntimeService {
     /// It does not re-run preparation, register a second request, or deliver two receipts.
     pub(super) async fn finish_user_reply(&self, sid: String, handle: SessionActorHandle,
         user: Arc<UserEpilogue>, pending: PendingSubmission,
-        reply_rx: tokio::sync::oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>,
+        reply_rx: oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>,
     ) {
         let key = (sid.clone(), user.input_id.clone());
         let guard = self.hot_user_turns.lock().expect("hot supervisors").contains_key(&key)
@@ -891,7 +891,7 @@ impl RuntimeService {
             let provider = snap.active.provider_id.as_str();
             let model = &snap.active.model_id;
             let reported = if outcome.status != RunStatus::Succeeded || source == "local_estimated" {
-                super::context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
+                context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
             } else {
                 None
             };
@@ -1033,7 +1033,6 @@ fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn consider_auto_handoff(
     registry: &ProviderRegistry,
     store: &Store,
@@ -1077,7 +1076,6 @@ pub(super) async fn consider_auto_handoff(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_turn_outcome(
     dispatcher: &Dispatcher,
     store: &Store,
@@ -1149,7 +1147,7 @@ pub(super) fn finalize_turn_outcome(
     }
 
     if outcome.status == RunStatus::Succeeded {
-        if let Err(error) = super::quota_automation::recover_after_success(registry, store, sid, run_id_str) {
+        if let Err(error) = quota_automation::recover_after_success(registry, store, sid, run_id_str) {
             eprintln!("could not lift quota cooldown after a successful turn in {sid}: {error}");
         }
     }
@@ -1607,7 +1605,7 @@ mod hot_epilogue_tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "running".into() }]);
-        f.service.turn_send(&f.admin, crate::runtime_bridge::w11_review_tests::command("hot-running", json!({
+        f.service.turn_send(&f.admin, w11_review_tests::command("hot-running", json!({
             "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"hold this step"}]
         }))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {

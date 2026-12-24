@@ -130,7 +130,6 @@ fn make_message(
 }
 
 /// 构造 PreparedRequest / Construct a PreparedRequest.
-#[allow(clippy::too_many_arguments)]
 fn make_prepared_request(
     session_tag: &str,
     step_num: u64,

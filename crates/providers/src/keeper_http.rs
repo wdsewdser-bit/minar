@@ -524,7 +524,7 @@ tokio::task_local! {
     static ACTIVE_NATIVE_STREAM_CONTEXT: NativeStreamContext;
 }
 
-pub async fn with_native_stream_context<F: std::future::Future>(
+pub async fn with_native_stream_context<F: Future>(
     ctx: NativeStreamContext,
     fut: F,
 ) -> F::Output {
@@ -1839,7 +1839,6 @@ pub async fn open_keeper_model_stream(
 }
 
 /// Open a new keeper-hosted native model stream with optional AGY multi-account rotation.
-#[allow(clippy::too_many_arguments)]
 pub async fn open_keeper_model_stream_with_agy_accounts(
     ctx: NativeStreamContext,
     spec: HttpRequestSpec,

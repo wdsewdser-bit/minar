@@ -1376,7 +1376,7 @@ impl ToolGateway {
 
         let batch = crate::apply_patch::plan_batch(&self.workspace_root, ops);
         let mut applied_results: Vec<FileMutationResult> = Vec::with_capacity(batch.valid.len());
-        let mut failed_entries: Vec<serde_json::Value> = batch
+        let mut failed_entries: Vec<Value> = batch
             .errors
             .iter()
             .map(|e| {
@@ -1410,7 +1410,7 @@ impl ToolGateway {
             return Ok(applied_results);
         }
 
-        let applied_summary: Vec<serde_json::Value> = applied_results
+        let applied_summary: Vec<Value> = applied_results
             .iter()
             .map(|r| {
                 json!({
@@ -1694,7 +1694,7 @@ impl ToolGateway {
         }
     }
 
-    fn search(root: &std::path::Path, name: &str, args: Value, cancel: Option<crate::CancelToken>) -> Result<Value, ToolsError> {
+    fn search(root: &Path, name: &str, args: Value, cancel: Option<crate::CancelToken>) -> Result<Value, ToolsError> {
         match name {
             "grep" | "h.grep" => {
                 #[derive(Deserialize)]

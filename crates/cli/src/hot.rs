@@ -200,7 +200,7 @@ async fn dispatch(
     http: HttpBroker,
     managed: Managed,
 ) -> io::Result<()> {
-    let mut link = tokio::io::BufReader::new(link);
+    let mut link = BufReader::new(link);
     let mut line = String::new();
     if link.read_line(&mut line).await? == 0 {
         return Ok(());
@@ -589,7 +589,7 @@ mod tests {
             tokio::task::spawn_blocking(move || -> io::Result<_> {
                 let (reading, ready) = std::sync::mpsc::sync_channel(0);
                 let read = std::thread::spawn(move || -> io::Result<String> {
-                    let mut stdout = std::io::BufReader::new(stdout);
+                    let mut stdout = io::BufReader::new(stdout);
                     let mut line = String::new();
                     let _ = reading.send(());
                     stdout.read_line(&mut line)?;

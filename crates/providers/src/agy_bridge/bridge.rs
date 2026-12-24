@@ -570,7 +570,6 @@ impl AgyBridge {
     }
 
     /// 启动单个 AGY 回合（默认关闭常驻模式，走单次 `-p` 路径）。
-    #[allow(clippy::too_many_arguments)]
     pub fn run_turn(
         &self,
         session_id: impl Into<String>,
@@ -598,7 +597,6 @@ impl AgyBridge {
     }
 
     /// 启动单个 AGY 回合（支持 `AgyTurnOptions::resident` 后台常驻交互模式及异常自动回退 `-p` 模式）。
-    #[allow(clippy::too_many_arguments)]
     pub fn run_turn_with_options(
         &self,
         session_id: impl Into<String>,
@@ -615,7 +613,6 @@ impl AgyBridge {
     }
 
     /// Run a direct subagent turn with explicitly scoped per-step and turn-total usage.
-    #[allow(clippy::too_many_arguments)]
     pub fn run_subagent_turn(
         &self,
         session_id: impl Into<String>,
@@ -631,7 +628,6 @@ impl AgyBridge {
                             user_prompt, AgyTurnOptions { mcp_env, resident: false }, cancel, true)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_turn_inner(
         &self,
         session_id: impl Into<String>,
@@ -769,7 +765,7 @@ impl AgyBridge {
             let settings_json = build_turn_settings_with_tools(tools, &allow_rules);
             let stdin_payload = encode_stdin_user_message(&effective_prompt);
 
-            let mut env_vars = Vec::from_iter(super::process::without_browser());
+            let mut env_vars = Vec::from_iter(without_browser());
             let turn_tool_cancel = CancellationToken::new();
             if let Some(ref mcp) = mcp_env {
                 env_vars.push(("HARNESS_MCP_ENDPOINT".to_owned(), mcp.endpoint.clone()));

@@ -52,7 +52,7 @@ use harness_types::backend::StableDeveloperPrefix;
 
 /// Take only the system/developer text actually present on the prepared API wire.
 pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
-    super::makefun_atif::wire_system_prompt(payload)
+    makefun_atif::wire_system_prompt(payload)
 }
 
 /// Global single-switch lookup for universal automatic mistake notes (`scope = 'machine'`).
@@ -85,20 +85,6 @@ pub(super) fn record_wire_system_prompt(store: &Store, dispatcher: &Dispatcher, 
     append_internal_event(dispatcher, session, "system.prompt", Some(run),
         json!({"prompt_hash":blob.blake3,"output_ref":blob,"step_id":step}), None, auth::now_ms())?;
     Ok(())
-}
-
-#[cfg(test)]
-mod wire_prompt_tests {
-    use super::*;
-
-    #[test]
-    fn makefun_wire_prompt_reads_native_api_system_fields() {
-        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"system","content":"primary"},{"role":"user","content":"not system"}]})).as_deref(), Some("primary"));
-        assert_eq!(wire_system_prompt(&json!({"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})).as_deref(), Some("a\n\nb"));
-        assert_eq!(wire_system_prompt(&json!({"input":[{"role":"developer","content":[{"type":"input_text","text":"standing"}]}],"instructions":"run specific"})).as_deref(), Some("standing\n\nrun specific"));
-        assert_eq!(wire_system_prompt(&json!({"systemInstruction":{"parts":[{"text":"Gemini rules"}]}})).as_deref(), Some("Gemini rules"));
-        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"user","content":"hi"}]})), None);
-    }
 }
 
 /// Name the tools bound after the prompt was assembled (window, jobs, team), as the bridges do.
@@ -492,7 +478,7 @@ impl RuntimeBackend for SessionBackend {
         let entry = self.registry.get_provider(provider.as_str()).ok_or_else(unavailable)?;
         let bridge = self.registry.claude_bridge().ok_or_else(unavailable)?;
         let store = self.registry.store.lock().expect("registry store").clone().ok_or_else(unavailable)?;
-        super::checkpoints::validate_claude_checkpoint_anchor(&store, &bridge, &entry.kind, session.as_str(), anchor)
+        checkpoints::validate_claude_checkpoint_anchor(&store, &bridge, &entry.kind, session.as_str(), anchor)
     }
     fn context_window_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         self.registry.model_window(provider.as_str(), model)
@@ -890,7 +876,7 @@ impl ProviderRegistry {
                 let pinned_gw = if entry.kind == "agy" {
                     *st.agy_gateway_route.get_or_insert_with(|| {
                         resume_store.as_ref().is_some_and(|s| {
-                            super::provider_registry::session_agy_gateway_from_store(
+                            provider_registry::session_agy_gateway_from_store(
                                 s,
                                 &session_id,
                             )
@@ -910,7 +896,7 @@ impl ProviderRegistry {
             let vision = if agy_gateway_enabled && resume_store.is_some() {
                 true
             } else {
-                crate::runtime_bridge::tool_images::visible_with_table(
+                tool_images::visible_with_table(
                     &cap_table,
                     &entry,
                     &request.model_id,
@@ -920,7 +906,7 @@ impl ProviderRegistry {
             let vision = vision && (child.as_ref().is_none_or(|child| child.claude.is_none())
                 || claude_bridge.as_ref().is_none_or(|bridge| bridge.capabilities().supports_vision));
             if !vision {
-                crate::runtime_bridge::tool_images::downgrade(&mut request);
+                tool_images::downgrade(&mut request);
             }
             agy_mcp.set_image_delivery(request.session_id.as_str(), resume_store.clone(), vision);
             let cache_ttl_secs = keeper_policy.ttl_secs;
@@ -1258,7 +1244,7 @@ impl ProviderRegistry {
                     if let (Some(store), Some(native_ref)) = (resume_store.as_ref(), resume_ref.as_deref()) {
                         let live_ref = claude.claude_session_id(&session_id);
                         if live_ref.as_deref().is_none_or(|id| id == native_ref) {
-                            if let Some(prefix) = super::checkpoints::load_claude_resume_system_prompt(store, &entry.kind, &session_id, native_ref) {
+                            if let Some(prefix) = checkpoints::load_claude_resume_system_prompt(store, &entry.kind, &session_id, native_ref) {
                                 request.system_layers = vec![prefix];
                                 if !api_child {
                                     append_ultra_rules(&mut request, Some(store));
@@ -1591,7 +1577,7 @@ impl ProviderRegistry {
                 if switched_from_gateway {
                     agy.close_session(&session_id);
                     if let Some(store) = resume_store.as_ref() {
-                        super::checkpoints::clear_backend_resume(store, &entry.kind, &session_id);
+                        checkpoints::clear_backend_resume(store, &entry.kind, &session_id);
                     }
                     resume_ref = None;
                     let summary = summarize_gateway_history_for_native_switch(&request.messages);
@@ -2244,4 +2230,18 @@ fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
         return String::new();
     }
     harness_context::truncate_to_token_budget(&lines.join("\n"), 1200)
+}
+
+#[cfg(test)]
+mod wire_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn makefun_wire_prompt_reads_native_api_system_fields() {
+        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"system","content":"primary"},{"role":"user","content":"not system"}]})).as_deref(), Some("primary"));
+        assert_eq!(wire_system_prompt(&json!({"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})).as_deref(), Some("a\n\nb"));
+        assert_eq!(wire_system_prompt(&json!({"input":[{"role":"developer","content":[{"type":"input_text","text":"standing"}]}],"instructions":"run specific"})).as_deref(), Some("standing\n\nrun specific"));
+        assert_eq!(wire_system_prompt(&json!({"systemInstruction":{"parts":[{"text":"Gemini rules"}]}})).as_deref(), Some("Gemini rules"));
+        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"user","content":"hi"}]})), None);
+    }
 }

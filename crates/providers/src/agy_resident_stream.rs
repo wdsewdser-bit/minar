@@ -245,7 +245,6 @@ fn same_slot(map: &mut HashMap<String, Entry>, sid: &str, id: &Arc<()>) -> bool 
     map.get(sid).is_some_and(|e| Arc::ptr_eq(&e.id, id))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_resident_turn_attempt(
     config: &AgyBridgeConfig,
     runner: &Arc<dyn AgyCommandRunner>,

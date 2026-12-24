@@ -232,9 +232,9 @@ impl ProviderRegistry {
     /// Do not run usage.get (which requests fresh GPT usage for *every* provider).
     /// Bridge samples and quota resets use Unix wall time, independent of the
     /// scheduler's monotonic TTL clock. Never substitute a weekly limit.
-    pub(crate) fn keeper_quota(&self, req: &harness_types::PreparedRequest) -> Option<f64> {
+    pub(crate) fn keeper_quota(&self, req: &PreparedRequest) -> Option<f64> {
         let account = current_account(self, req.provider_id.as_str(), &req.model_id)?;
-        cached_windows_for(self, &account, crate::auth::now_ms(), QuotaUse::Keeper)
+        cached_windows_for(self, &account, auth::now_ms(), QuotaUse::Keeper)
             .into_iter().find(|w| w.period == Period::FiveHour).map(|w| w.used)
     }
 

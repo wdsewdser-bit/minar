@@ -1074,7 +1074,7 @@ impl CapabilityTable {
                 plain_ids.push(raw.clone());
             }
         }
-        for (raw, _) in dynamic_caps {
+        for raw in dynamic_caps.keys() {
             if raw.trim().is_empty() {
                 continue;
             }
@@ -1651,7 +1651,7 @@ mod tests {
     #[test]
     fn deepseek_models_keep_vision_on_every_kind() {
         for kind in ["anthropic", "responses", "chatgpt", "chat_completions", "deepseek"] {
-            let e = super::default_entry_for_kind("p", kind, "deepseek-v4", None, DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS);
+            let e = default_entry_for_kind("p", kind, "deepseek-v4", None, DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS);
             assert!(e.supports_vision(), "{kind}");
         }
     }

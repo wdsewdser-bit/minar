@@ -507,7 +507,7 @@ pub fn cleanup_owned_harness_agents(dir: &Path, owner: &Path, sessions: &std::co
         if !entry.file_type()?.is_dir() {continue;}
         let name=entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("harness-") {continue;}
-        let marker=std::fs::read(entry.path().join("harness-owner.json")).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let marker=std::fs::read(entry.path().join("harness-owner.json")).ok().and_then(|b|serde_json::from_slice::<Value>(&b).ok());
         let Some(marker)=marker else {continue;};
         let Some(sid)=marker["session_id"].as_str() else {continue;};
         if marker["data_dir"].as_str()!=Some(owner.as_str()) || name!=agent_name_for_session(sid) || sessions.contains(sid) {continue;}

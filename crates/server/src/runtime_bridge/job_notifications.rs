@@ -44,7 +44,7 @@ impl Drop for NotificationWorker {
     }
 }
 
-type Reply = tokio::sync::oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>;
+type Reply = oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>;
 
 /// Notices carried by a run adopted in a hot switch, held in flight until that run ends.
 #[derive(Default)]
@@ -57,7 +57,7 @@ impl CarriedNotices {
     /// Release the notices once the adopted run has replied.
     pub(super) fn until(self, reply: Reply) -> Reply {
         if self.ids.is_empty() { return reply; }
-        let (tx, settled) = tokio::sync::oneshot::channel();
+        let (tx, settled) = oneshot::channel();
         tokio::spawn(async move {
             let outcome = reply.await;
             drop(self);
@@ -80,7 +80,7 @@ struct Drain {
     store: Store,
     dispatcher: Dispatcher,
     registry: Arc<ProviderRegistry>,
-    submissions: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    submissions: Arc<Mutex<HashMap<String, usize>>>,
     update_gate: Arc<tokio::sync::Mutex<()>>,
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     sid: String,
@@ -500,7 +500,7 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
         })?;
         let candidates: Vec<_> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         let mut max_seen = watermark;
-        let mut by_session: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut by_session: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, (_, sid, _, _, _, updated_at)) in candidates.iter().enumerate() {
             if *updated_at > max_seen {
                 max_seen = *updated_at;
@@ -1180,7 +1180,7 @@ mod tests {
         assert_eq!(first.status, RunStatus::Succeeded);
         assert_eq!(first.tool_outputs.len(), 1, "the tool batch in flight was completed first");
         assert!(first.events.iter().any(|event| matches!(event,
-            harness_types::events::PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
+            PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
         wait_round(&mut rounds, 1).await;
         let requests = f.model.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "the first run must not request another model step before the notice");
@@ -1219,7 +1219,7 @@ mod tests {
         release.notify_one();
         let first = tokio::time::timeout(Duration::from_secs(10), first).await.expect("first run").unwrap().unwrap();
         assert!(!first.events.iter().any(|event| matches!(event,
-            harness_types::events::PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
+            PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
         wait_round(&mut rounds, 1).await;
         let requests = f.model.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "the first run went on to its next step; the read result gets no turn of its own");
@@ -1246,7 +1246,7 @@ mod tests {
         let token = CancelToken::new();
         let id = jobs.register_bridge_job(JobKind::Exec, "long job".into(), token.clone(), "detached-origin");
         assert!(jobs.promote(&id).unwrap());
-        let wait = |jobs: JobRegistry, store: harness_store::Store, sid: String, id: harness_types::JobId| tokio::spawn(async move {
+        let wait = |jobs: JobRegistry, store: Store, sid: String, id: harness_types::JobId| tokio::spawn(async move {
             crate::agy_mcp::jobs::control(Some(&store), &sid, &jobs,
                 &json!({"job_id":id,"action":"wait","wait_ms":600000}), CancellationToken::new()).await
         });
@@ -1360,7 +1360,7 @@ mod tests {
         release.notify_one();
         let first = first.await.unwrap().unwrap();
         assert!(!first.events.iter().any(|event| matches!(event,
-            harness_types::events::PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
+            PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
         wait_round(&mut rounds, before_idle + 1).await;
         assert_eq!(f.model.requests.lock().unwrap().len(), 2, "two steps of the original turn, no wake turn");
         assert!(f.events(&sid, "input.enqueued").is_empty());
@@ -1389,7 +1389,7 @@ mod tests {
         script_reply(&f);
         let later = handle.submit_turn_channel(TurnRequest::new("context that will be reverted")).await.unwrap().await.unwrap().unwrap();
         assert_eq!(later.status, RunStatus::Succeeded);
-        let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
         let cancel = CancelToken::new();
         cancel.register_abort_hook(move || { let _ = cancelled_tx.send(()); });
         let id = jobs.register_bridge_job(JobKind::Exec,"must settle before revert".into(),cancel,later.run_id.as_str());
@@ -1399,8 +1399,8 @@ mod tests {
         f.service.store.enqueue_job_notification(already_queued,&sid,"job.bridge",&data.to_string(),auth::now_ms()).unwrap();
         let completed_race = jobs.register_bridge_job(JobKind::Exec,"finishes during rewind".into(),CancelToken::new(),later.run_id.as_str());
         assert!(jobs.promote(&completed_race).unwrap());
-        let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel();
-        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let (stopping_tx, stopping_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
         let exec_jobs = jobs.clone();
         let exec_id = id.clone();
         let race_id = completed_race.clone();
@@ -1742,7 +1742,7 @@ mod tests {
         assert!(detached && !receipt.is_error, "{}", receipt.output);
         let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
         assert_eq!(runner.jobs.get(&harness_types::JobId::new(&id)).unwrap().state, JobState::Running);
-        f.service.turn_interrupt(&f.admin, crate::runtime_bridge::w11_review_tests::command("stop-bg",
+        f.service.turn_interrupt(&f.admin, w11_review_tests::command("stop-bg",
             json!({"session_id":sid,"run_id":"stop-origin"}))).await.unwrap();
         let query = json!({"job_id":id,"action":"wait"});
         let result = tokio::time::timeout(Duration::from_secs(15), jobs::control(Some(&f.service.store), &sid,
@@ -1760,7 +1760,7 @@ mod tests {
         seed_origin(&f, &sid, "fault-origin");
         let store = &f.service.store;
         let jobs = JobRegistry::new(Some(store.clone()));
-        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        jobs.attach_session(SessionId::new(&sid), None);
         let register = || {
             let id = jobs.register_bridge_job(JobKind::RunCode, "test crash window".into(), CancelToken::new(), "fault-origin");
             assert!(jobs.promote(&id).unwrap());
@@ -1821,7 +1821,7 @@ mod tests {
         script_reply(&f);
         let later = handle.submit_turn_channel(TurnRequest::new("later turn with no file writes")).await.unwrap().await.unwrap().unwrap();
         assert_eq!(later.status, RunStatus::Succeeded);
-        let (stopped, stopping) = tokio::sync::oneshot::channel();
+        let (stopped, stopping) = oneshot::channel();
         let cancel = CancelToken::new();
         cancel.register_abort_hook(move || { let _ = stopped.send(()); });
         let job = jobs.register_bridge_job(JobKind::Exec, "no file writes".into(), cancel, later.run_id.as_str());
@@ -1854,7 +1854,7 @@ mod tests {
         seed_origin(&f, &sid, "wait-origin");
         let store = &f.service.store;
         let jobs = JobRegistry::new(Some(store.clone()));
-        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        jobs.attach_session(SessionId::new(&sid), None);
         let id = jobs.register_bridge_job(JobKind::Exec, "long build".into(), CancelToken::new(), "wait-origin");
         assert!(jobs.promote(&id).unwrap());
         let args = json!({"job_id":id,"action":"wait"});
@@ -1900,7 +1900,7 @@ mod tests {
         seed_origin(&f, &sid, "wait-origin");
         let store = &f.service.store;
         let jobs = JobRegistry::new(Some(store.clone()));
-        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        jobs.attach_session(SessionId::new(&sid), None);
         let id = jobs.register_bridge_job(JobKind::Exec, "long build".into(), CancelToken::new(), "wait-origin");
         assert!(jobs.promote(&id).unwrap());
         tokio::time::pause();
@@ -1925,7 +1925,7 @@ mod tests {
         // Exercise the real store without starting a worker to consume the notices.
         let store = &f.service.store;
         let jobs = JobRegistry::new(Some(store.clone()));
-        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        jobs.attach_session(SessionId::new(&sid), None);
         let register = || jobs.register_bridge_job(JobKind::Exec, "cache test".into(), CancelToken::new(), "cache-origin");
         for _ in 0..140 {
             let foreground = register();
@@ -2178,7 +2178,7 @@ mod tests {
         let requests = f.model.requests.lock().unwrap().clone();
         assert_eq!(requests.len(),3);
         for request in &requests[1..] {
-            let model_text = request.messages.iter().map(crate::runtime_bridge::provider_backend::message_text).collect::<Vec<_>>().join("\n");
+            let model_text = request.messages.iter().map(message_text).collect::<Vec<_>>().join("\n");
             for marker in markers { assert_eq!(model_text.matches(marker).count(),1,"{model_text}"); }
         }
         assert_eq!(f.events(&sid,"input.enqueued").iter().filter(|e| e["role"]=="system_notification").count(),1);
@@ -2433,7 +2433,7 @@ mod tests {
         // One usage item, followed by the gated terminal item.
         release.notify_one();
         wait_round(&mut rounds, 1).await;
-        assert!(matches!(queued.await.unwrap(), Err(harness_runtime::RuntimeError::ActorClosed)));
+        assert!(matches!(queued.await.unwrap(), Err(RuntimeError::ActorClosed)));
 
         let id = format!("notif-job-{}", job.as_str());
         assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none());
@@ -2487,7 +2487,7 @@ mod tests {
         let (sid, lost) = session_whose_actor_exited(&f).await;
         for _ in 0..4 { script_reply(&f); }
         f.service.turn_send(&f.admin, plain_message("after-exit", &sid, "sent after the exit")).await.unwrap();
-        let texts = |request: &harness_types::PreparedRequest| request.messages.iter().flat_map(|m| m.blocks.iter())
+        let texts = |request: &PreparedRequest| request.messages.iter().flat_map(|m| m.blocks.iter())
             .filter_map(|b| match b { Block::Text { text } => Some(text.clone()), _ => None }).collect::<Vec<_>>().join("\n");
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -2597,7 +2597,7 @@ mod tests {
         let run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
         let enqueue = |i: u32| {
             let id = format!("old-receipt-{i}");
-            let kind = if i % 2 == 0 { "job.bridge" } else { "job.subagent" };
+            let kind = if i.is_multiple_of(2) { "job.bridge" } else { "job.subagent" };
             let payload = json!({"job_id":id,"job_kind":kind,"status":"succeeded","origin_run_id":run,"summary":format!("OLD_RESULT_{i}")});
             assert!(store.enqueue_job_notification(&id, &sid, kind, &payload.to_string(), auth::now_ms()).unwrap());
         };

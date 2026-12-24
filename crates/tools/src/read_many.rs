@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn read_many_reports_the_first_error_in_input_order_even_when_slowest() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let rx = std::sync::Mutex::new(rx);
+        let rx = Mutex::new(rx);
         let result = ordered_reads(&["first", "second"], None, |path| {
             if *path == "first" {
                 rx.lock()

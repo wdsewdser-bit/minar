@@ -61,9 +61,9 @@ impl RuntimeService {
             let obj = value.as_object().ok_or_else(Error::invalid)?;
             let mut patch: harness_providers::ModelCapabilityOverride = serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?;
             if let Some(cw) = patch.context_window {
-                crate::runtime_bridge::context_usage::validate_context_window(cw)?;
+                context_usage::validate_context_window(cw)?;
             }
-            if patch.max_output_tokens.is_some_and(|n| crate::runtime_bridge::context_usage::validate_output_tokens(n).is_err()) || patch.prices.as_ref().is_some_and(|p| !p.valid()) {
+            if patch.max_output_tokens.is_some_and(|n| context_usage::validate_output_tokens(n).is_err()) || patch.prices.as_ref().is_some_and(|p| !p.valid()) {
                 return Err(Error::invalid());
             }
             if let Some(prev) = existing_override.as_ref() {
@@ -101,9 +101,9 @@ impl RuntimeService {
                         let fs_path = path_display
                             .as_deref()
                             .filter(|p| !p.is_empty())
-                            .or_else(|| std::path::Path::new(&owner_id).is_absolute().then_some(owner_id.as_str()));
+                            .or_else(|| Path::new(&owner_id).is_absolute().then_some(owner_id.as_str()));
                         if let Some(p) = fs_path {
-                            if !std::path::Path::new(p).is_dir() {
+                            if !Path::new(p).is_dir() {
                                 continue;
                             }
                         }
@@ -166,7 +166,7 @@ impl RuntimeService {
             "null".to_owned()
         } else {
             let tokens = cw_val.as_u64().ok_or_else(Error::invalid)?;
-            crate::runtime_bridge::context_usage::validate_context_window(tokens)?.to_string()
+            context_usage::validate_context_window(tokens)?.to_string()
         };
         let key = format!("provider_context_window:{provider}");
         self.store.write_with(move |tx, _| {
@@ -215,7 +215,7 @@ impl RuntimeService {
         // Do not refresh/re-resolve actors here: their dangling selection must remain visible.
         Ok(json!({"deleted":true,"confirmation_required":false,"references":refs,"selection_status":"provider_deleted"}))
     }
-    pub(crate) async fn validate_selected_provider(&self, handle:&harness_runtime::actor::SessionActorHandle, sid:&str, tier:Option<Tier>, model:Option<&str>)->Result<()> {
+    pub(crate) async fn validate_selected_provider(&self, handle:&SessionActorHandle, sid:&str, tier:Option<Tier>, model:Option<&str>)->Result<()> {
         let mut provider=handle.snapshot().await.map_err(runtime_rpc_error)?.active.provider_id.to_string();
         if let Some(tier) = tier {
             let service = self.clone();

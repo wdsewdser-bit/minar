@@ -86,7 +86,7 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default(),tool_runner:None};
         let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)},HotFile{path:"other.rs".into(),current_blob_hash:"b".repeat(64)}],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
         if mode=="pass"{assert!(matches!(decision,PrefetchDecision::Pass));assert_eq!(f.model.scripts.lock().unwrap().len(),1);}else if mode=="positive"{assert!(matches!(decision,PrefetchDecision::Prefetch{ref slices} if slices[0].path=="source.rs" && slices[0].start_line<=250 && slices[0].end_line>=250),"local locate must center on the matched line: {decision:?}");assert_eq!(f.model.scripts.lock().unwrap().len(),1,"Gemini ranking must not trigger a second serial low-model call");}else{assert!(matches!(decision,PrefetchDecision::Prefetch{..}));assert!(f.model.scripts.lock().unwrap().is_empty());}
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),usize::from(mode!="missing"));
+        assert_eq!(hits.load(Ordering::SeqCst),usize::from(mode!="missing"));
         if mode=="positive"{assert_eq!(seen.lock().unwrap()["questions"].as_object().unwrap().len(),4);}
         let events=f.events(&sid,"decision.completed");assert_eq!(events.iter().filter(|e|e["phase"]=="completed").count(),1);
         assert_eq!(events.last().unwrap()["fallback"],matches!(mode,"missing"|"invalid"|"timeout"|"exhausted"));
@@ -125,7 +125,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     let start = tokio::time::Instant::now();
     let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents)).run(
         &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router,
-        PrefetchInput { input_id:harness_types::InputId::new("slow"), skip_prefetch:false, workspace_root:f._dir.path().to_owned(), ledger_and_notes:String::new(), hot_files:vec![HotFile { path:"source.rs".into(), current_blob_hash:"a".repeat(64) }], recent_text_turns:vec![], recent_tool_outputs:vec![], user_text:"inspect source.rs".into(), screenshots:vec![], main_supports_vision:true }
+        PrefetchInput { input_id:InputId::new("slow"), skip_prefetch:false, workspace_root:f._dir.path().to_owned(), ledger_and_notes:String::new(), hot_files:vec![HotFile { path:"source.rs".into(), current_blob_hash:"a".repeat(64) }], recent_text_turns:vec![], recent_tool_outputs:vec![], user_text:"inspect source.rs".into(), screenshots:vec![], main_supports_vision:true }
     ).await;
     assert!(marker.exists(), "real CLI transport must have received the classifier request");
     assert!(start.elapsed() >= Duration::from_secs(10));
@@ -281,7 +281,7 @@ fn brief_assembly_includes_user_turns_errors_ledger_candidates_and_seed_clues() 
     };
     let ranked = vec![(0.92, "src/worker.py".to_owned())];
     let seeds = vec![(
-        harness_runtime::prefetch::SliceCoordinate {
+        SliceCoordinate {
             path: "src/worker.py".into(),
             start_line: 200,
             end_line: 230,
@@ -457,7 +457,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
             &features,
             &router,
             PrefetchInput {
-                input_id: harness_types::InputId::new("inp_agent"),
+                input_id: InputId::new("inp_agent"),
                 skip_prefetch: false,
                 workspace_root: root.clone(),
                 ledger_and_notes: String::new(),
@@ -512,7 +512,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     assert_eq!(tool_names, vec!["read", "grep", "glob", "report_blocker", "report_safety_block", "session_logs", "run_code",
         "context", "ledger_append", "ledger_read", "history"]);
     let results: Vec<_> = sub_reqs[1].messages.iter().flat_map(|m| &m.blocks).filter_map(|block| {
-        if let harness_types::Block::ToolResult { call_id, content, is_error, .. } = block {
+        if let Block::ToolResult { call_id, content, is_error, .. } = block {
             Some((call_id.as_str(), content.as_str(), *is_error))
         } else { None }
     }).collect();
@@ -602,7 +602,7 @@ async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_us
             &features,
             &router,
             PrefetchInput {
-                input_id: harness_types::InputId::new("inp_timeout"),
+                input_id: InputId::new("inp_timeout"),
                 skip_prefetch: false,
                 workspace_root: root,
                 ledger_and_notes: String::new(),
@@ -695,13 +695,13 @@ async fn prefetch_harness_note_is_injected_at_tail_without_mutating_cached_prefi
 
     // Turn 1 establishes cached conversation prefix.
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "turn 1 reply".into() }]);
-    let r1 = handle.submit_turn(harness_runtime::actor::TurnRequest::new("hello turn 1")).await.unwrap();
+    let r1 = handle.submit_turn(TurnRequest::new("hello turn 1")).await.unwrap();
     assert_eq!(r1.assistant_text, "turn 1 reply");
 
     // Turn 2 attaches a prefetch agent HarnessNote.
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "adopted finding".into() }]);
     let r2 = handle.submit_turn(
-        harness_runtime::actor::TurnRequest::new("为什么崩溃了？")
+        TurnRequest::new("为什么崩溃了？")
             .with_harness_notes(vec![("harness_runtime".into(), "src/app.rs:210-215 panic root cause".into())])
     ).await.unwrap();
     assert_eq!(r2.assistant_text, "adopted finding");
@@ -716,12 +716,12 @@ async fn prefetch_harness_note_is_injected_at_tail_without_mutating_cached_prefi
     assert_eq!(req2.messages[0].id, req1.messages[0].id);
     assert_eq!(req2.messages[0].role, req1.messages[0].role);
     assert_eq!(req2.messages[0].blocks, req1.messages[0].blocks);
-    assert_eq!(req2.messages[1].role, harness_types::Role::Assistant);
-    assert_eq!(req2.messages[2].role, harness_types::Role::User);
+    assert_eq!(req2.messages[1].role, Role::Assistant);
+    assert_eq!(req2.messages[2].role, Role::User);
     assert!(matches!(&req2.messages[2].blocks[0], Block::Text { text } if text == "为什么崩溃了？"));
     // Tail message carries Block::HarnessNote.
     let tail = req2.messages.last().unwrap();
-    assert_eq!(tail.role, harness_types::Role::User);
+    assert_eq!(tail.role, Role::User);
     assert!(matches!(&tail.blocks[0], Block::HarnessNote { source, text } if source == "harness_runtime" && text.contains("src/app.rs:210-215")));
 }
 
@@ -743,7 +743,7 @@ async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
             "output": "Traceback: src/app.py:210 ZeroDivisionError",
         }),
         None,
-        crate::auth::now_ms(),
+        auth::now_ms(),
     );
     let mut features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
     features.enable_rationale = false;
@@ -780,7 +780,7 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     let server=tokio::spawn(async move {
         let (mut socket,_)=listener.accept().await.unwrap();let mut raw=Vec::new();
         loop {let mut buf=[0u8;4096];let n=socket.read(&mut buf).await.unwrap();if n==0 {break;}raw.extend_from_slice(&buf[..n]);if let Some(at)=raw.windows(4).position(|s|s==b"\r\n\r\n") {let head=String::from_utf8_lossy(&raw[..at]);let length=head.lines().find_map(|l|l.to_lowercase().strip_prefix("content-length:").and_then(|n|n.trim().parse::<usize>().ok())).unwrap_or(0);if raw.len()>=at+4+length {break;}}}
-        count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        count.fetch_add(1,Ordering::SeqCst);
         let at=raw.windows(4).position(|s|s==b"\r\n\r\n").unwrap()+4;let body:Value=serde_json::from_slice(&raw[at..]).unwrap();
         assert!(!body["input"].as_str().unwrap().contains("DO_NOT_DUPLICATE_PREVIOUS_ASSISTANT"));
         assert_eq!(body["questions"]["tier"]["type"],"choice");assert_eq!(body["questions"]["confidence"]["type"],"noul");assert!(body["questions"]["prefetch"].is_object());assert!(body["questions"]["file_0"].is_object());
@@ -797,7 +797,7 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     let DecisionResult::Available(ref decision)=result else {panic!("available");};assert_eq!(decision.direction.as_deref(),Some("up"));assert_eq!(decision.confidence,Some(0.9));assert!(decision.tier_score.is_none() || decision.tier_score.is_some_and(|s| (s - 0.75).abs() < 1e-6), "{:?}", decision.tier_score);
     model.timings.lock().unwrap().turn_decision=Some(result);
     assert!(matches!(model.decision_or_low(prompt).await,Ok(PrefetchDecision::Pass)));
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);
+    assert_eq!(calls.load(Ordering::SeqCst),1);
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -842,7 +842,7 @@ async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
                 &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
                 &router,
                 PrefetchInput {
-                    input_id: harness_types::InputId::new("rule-a"),
+                    input_id: InputId::new("rule-a"),
                     skip_prefetch: false,
                     workspace_root: f.service.resolve_workspace_path("isolated").unwrap(),
                     ledger_and_notes: String::new(),
@@ -858,7 +858,7 @@ async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
         prefetch_next::annotate_completion(&timings, &mut out.event);
         commit_persistent_event(&f.service.dispatcher, &sid, None, &out.event).unwrap();
 
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "rule (a) must not call decision API");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "rule (a) must not call decision API");
         assert!(f.events(&sid, "decision.completed").is_empty());
         assert_eq!(out.action, harness_types::events::PrefetchAction::Prefetch);
         assert!(out.harness_notes[0].1.contains("target_entry"));
@@ -898,7 +898,7 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
             &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
             &router,
             PrefetchInput {
-                input_id: harness_types::InputId::new("rule-b"),
+                input_id: InputId::new("rule-b"),
                 skip_prefetch: false,
                 workspace_root: root,
                 ledger_and_notes: String::new(),
@@ -914,7 +914,7 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
     prefetch_next::annotate_completion(&timings, &mut out.event);
     commit_persistent_event(&f.service.dispatcher, &sid, None, &out.event).unwrap();
 
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "rule (b) must not call decision API");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "rule (b) must not call decision API");
     assert!(f.events(&sid, "decision.completed").is_empty());
     assert_eq!(out.action, harness_types::events::PrefetchAction::Skipped);
     let completed = &f.events(&sid, "prefetch.completed")[0];
@@ -991,7 +991,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
                     &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
                     &r,
                     PrefetchInput {
-                        input_id: harness_types::InputId::new(&inp_owned),
+                        input_id: InputId::new(&inp_owned),
                         skip_prefetch: false,
                         workspace_root: wr,
                         ledger_and_notes: String::new(),
@@ -1015,7 +1015,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
 
     clock.advance_ms(250);
     let out1 = run_turn("auto-off-1").await;
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "auto-off must block decision API call");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "auto-off must block decision API call");
     assert_eq!(out1.action, harness_types::events::PrefetchAction::Skipped);
     let state = f.service.registry.decision_get();
     assert_eq!(state["prefetch_backend"], "low");
@@ -1052,7 +1052,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     assert!(reenabled["prefetch_auto_off"].is_null());
 
     let out2 = run_turn("auto-off-2").await;
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "re-enabled backend must call decision API again");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "re-enabled backend must call decision API again");
     assert_eq!(out2.action, harness_types::events::PrefetchAction::Pass);
 
     task.abort();

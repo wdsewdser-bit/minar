@@ -27,7 +27,7 @@ async fn decision_request_and_prefetch_history_exclude_reverted_reply() {
     cfg.auto_tier_shadow = true;
     f.service.registry.configure_decision(cfg);
     send(&f, &sid, "next-after-revert").await;
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let request = seen.lock().unwrap().to_string();
     assert!(request.contains("answer keep-answer-alpha"), "{request}");
     assert!(!request.contains("discard-answer-beta"), "{request}");
@@ -52,9 +52,9 @@ async fn unsent_context_revert_can_be_undone_once() {
  let call=|id:&'static str,undo:bool|f.service.session_context_mutate(&f.admin,"session.revert",command(id,json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","undo":undo})));
  assert_eq!(call("nothing",true).await.unwrap_err().message,"NOTHING_TO_UNDO");
  call("revert",false).await.unwrap();assert_eq!(users(&f),1);
- assert!(super::checkpoints::pending_backend_context(&f.service.store,&sid,"claude").unwrap().is_some());
+ assert!(pending_backend_context(&f.service.store,&sid,"claude").unwrap().is_some());
  call("undo",true).await.unwrap();assert_eq!(users(&f),2);
- assert!(super::checkpoints::pending_backend_context(&f.service.store,&sid,"claude").unwrap().is_none());
+ assert!(pending_backend_context(&f.service.store,&sid,"claude").unwrap().is_none());
  assert_eq!(call("twice",true).await.unwrap_err().message,"NOTHING_TO_UNDO");
  send(&f,&sid,"third").await;assert_eq!(users(&f),3);
  call("revert-again",false).await.unwrap();send(&f,&sid,"replacement").await;
@@ -72,12 +72,12 @@ async fn current_checkpoint_noop_emits_no_events_and_no_checkpoint() {
 async fn selected_user_boundary_applies_to_files_and_context_independently() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;
  let root=f.service.resolve_workspace_path("isolated").unwrap();
- let second;
+ 
  {
   let mut gateway=ToolGateway::new(&root,f.service.store.clone(),HarnessFeatures::vanilla_classic());gateway.attach_session(WorkspaceId::new("isolated"),SessionId::new(&sid));
   gateway.write("revert-target.txt","before",harness_tools::WriteOptions::default()).unwrap();
  }
- send(&f,&sid,"second").await;second=f.service.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap()["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="user").last().unwrap()["message_id"].clone();
+ send(&f,&sid,"second").await;let second = f.service.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap()["messages"].as_array().unwrap().iter().rfind(|m|m["role"]=="user").unwrap()["message_id"].clone();
  {
   let mut gateway=ToolGateway::new(&root,f.service.store.clone(),HarnessFeatures::vanilla_classic());gateway.attach_session(WorkspaceId::new("isolated"),SessionId::new(&sid));gateway.write("revert-target.txt","after",harness_tools::WriteOptions{force:true,..Default::default()}).unwrap();
  }

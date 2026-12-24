@@ -149,7 +149,7 @@ pub(super) fn checkpoint_native_ref(
 /// Validate the sealed anchor against the persisted native session, not the bridge process.
 pub(super) fn validate_claude_checkpoint_anchor(
     store: &Store,
-    bridge: &harness_providers::claude_bridge::ClaudeBridge,
+    bridge: &ClaudeBridge,
     kind: &str,
     sid: &str,
     anchor: &str,

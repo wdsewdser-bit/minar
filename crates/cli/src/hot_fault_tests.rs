@@ -301,7 +301,7 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
         "previous": null, "changed_at":"fixture", "process_id": 42,
         "keeper": {"id":std::process::id(), "endpoint":endpoint, "ticks":1}
     });
-    let read_state = || serde_json::from_slice::<serde_json::Value>(&fs::read(&state_path).unwrap()).unwrap();
+    let read_state = || serde_json::from_slice::<Value>(&fs::read(&state_path).unwrap()).unwrap();
     fs::write(&state_path, cold.to_string()).unwrap();
     let mut launch_args = vec!["--deploy-state".into(), state_path.display().to_string()];
     if scenario == "go_deadlock" || requested.ends_with("_healthz") {
@@ -351,7 +351,7 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
         .unwrap();
     assert_eq!(queued["status"], "queued");
     let id = queued["deploy_id"].as_u64().unwrap();
-    let mut slot = tokio::time::timeout(Duration::from_secs(12), manager.active.lock())
+    let mut slot = timeout(Duration::from_secs(12), manager.active.lock())
         .await
         .expect("managed deployment did not settle");
     let terminal = book.status(id).unwrap();
@@ -602,7 +602,7 @@ async fn hot_supervisor_abandons_a_release_that_keeps_failing_for_the_previous_o
     let new = stage(tmp.path(), "new", &"b".repeat(40), &fixture_node());
     fs::write(tmp.path().join("scenario"), "crash_loop").unwrap();
     let book = Arc::new(StatusBook::default());
-    let mut manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
+    let manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
         book.clone(), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
     manager.supervise();
     // A healthy hot switch to "new" (it only crashes when cold-started), so "old" becomes previous.

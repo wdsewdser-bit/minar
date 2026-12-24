@@ -355,7 +355,7 @@ pub(super) fn local_context_estimate(
     provider: &str,
     model: &str,
     cut: Option<u64>,
-    window: &[harness_types::Message],
+    window: &[Message],
 ) -> Result<u64> {
     let limit = cut.unwrap_or(i64::MAX as u64);
     let first: Option<(u64, u64)> = store.read_with(|conn| {
@@ -378,7 +378,7 @@ pub(super) fn local_context_estimate(
         Some((seq, tokens)) => {
             let then = harness_runtime::reconstruct_session_context_up_to(
                 store,
-                &harness_types::SessionId::new(sid),
+                &SessionId::new(sid),
                 Some(seq),
                 None,
             )
@@ -391,14 +391,14 @@ pub(super) fn local_context_estimate(
 }
 
 /// 历史思考不随下一次请求发送，不计入 / Historical reasoning is not resent.
-fn window_estimate(window: &[harness_types::Message]) -> u64 {
+fn window_estimate(window: &[Message]) -> u64 {
     window
         .iter()
         .map(|m| {
             let reasoning: u64 = m
                 .blocks
                 .iter()
-                .filter(|b| matches!(b, harness_types::Block::Reasoning { .. }))
+                .filter(|b| matches!(b, Block::Reasoning { .. }))
                 .map(harness_context::estimate_block_tokens)
                 .sum();
             harness_context::estimate_message_tokens(m).saturating_sub(reasoning)

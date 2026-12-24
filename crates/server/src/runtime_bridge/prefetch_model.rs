@@ -48,7 +48,7 @@ pub(super) fn prefetch_skip_reason(prompt: &PrefetchPrompt) -> Option<&'static s
 pub(super) fn prefetch_stack_seeds(
     outputs: &[String],
     candidates: &[String],
-) -> Vec<harness_runtime::prefetch::SliceCoordinate> {
+) -> Vec<SliceCoordinate> {
     fn texts(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::String(s) => {
@@ -103,7 +103,7 @@ pub(super) fn prefetch_stack_seeds(
                     if (normalized == key || normalized.ends_with(&format!("/{key}")))
                         && seen.insert((candidate.clone(), n))
                     {
-                        coords.push(harness_runtime::prefetch::SliceCoordinate {
+                        coords.push(SliceCoordinate {
                             path: candidate.clone(),
                             start_line: n.saturating_sub(12).max(1),
                             end_line: n.saturating_add(12),
@@ -121,7 +121,7 @@ pub(super) fn prefetch_stack_seeds(
 pub(super) fn build_prefetch_agent_brief(
     prompt: &PrefetchPrompt,
     ranked_files: &[(f64, String)],
-    seed_slices: &[(harness_runtime::prefetch::SliceCoordinate, String)],
+    seed_slices: &[(SliceCoordinate, String)],
 ) -> String {
     let recent_msgs = if prompt.recent_text_turns.is_empty() {
         "(无历史消息)".to_owned()
@@ -292,7 +292,7 @@ Hot files:
                     &prompt.user_text,
                 );
             if exact.is_empty() {
-                exact = prefetch_stack_seeds(&[prompt.user_text.clone()], &all);
+                exact = prefetch_stack_seeds(std::slice::from_ref(&prompt.user_text), &all);
             }
             {
                 let mut t = self.timings.lock().expect("timings");
@@ -488,7 +488,7 @@ Hot files:
                         &prompt.user_text,
                     );
                 if exact.is_empty() {
-                    exact = prefetch_stack_seeds(&[prompt.user_text.clone()], &all);
+                    exact = prefetch_stack_seeds(std::slice::from_ref(&prompt.user_text), &all);
                 }
                 if exact.is_empty() {
                     exact = prefetch_stack_seeds(&prompt.recent_tool_outputs, &all);
@@ -911,10 +911,7 @@ impl ProviderPrefetchModel {
             let stream_start = std::time::Instant::now();
             let mut acc = String::new();
             while let Some(ev) = stream.next().await {
-                match ev.map_err(|e| e.to_string())? {
-                    ModelEvent::TextDelta { text } => acc.push_str(&text),
-                    _ => {}
-                }
+                if let ModelEvent::TextDelta { text } = ev.map_err(|e| e.to_string())? { acc.push_str(&text) }
             }
             {
                 let mut t = timings.lock().expect("timings");

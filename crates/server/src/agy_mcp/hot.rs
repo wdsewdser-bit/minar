@@ -705,7 +705,7 @@ mod tests {
     async fn hot_mcp_handoff_reattaches_original_and_returns_exact_finished_reply() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+            Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
         let dispatcher = crate::Dispatcher::new(store.clone()).unwrap();
         let old = AgyMcpServer::new();
         let first = Arc::new(ApprovalFixture::default());

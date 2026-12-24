@@ -513,7 +513,7 @@ impl RuntimeService {
                     next_default_output = Some(None);
                 } else {
                     let tokens = v.as_u64().ok_or_else(Error::invalid)?;
-                    next_default_output = Some(Some(crate::runtime_bridge::context_usage::validate_output_tokens(tokens)?));
+                    next_default_output = Some(Some(context_usage::validate_output_tokens(tokens)?));
                 }
             }
             if let Some(gw) = params.get("global_context_window") {
@@ -521,7 +521,7 @@ impl RuntimeService {
                     next_global_window = Some(None);
                 } else {
                     let tokens = gw.as_u64().ok_or_else(Error::invalid)?;
-                    next_global_window = Some(Some(crate::runtime_bridge::context_usage::validate_context_window(tokens)?));
+                    next_global_window = Some(Some(context_usage::validate_context_window(tokens)?));
                 }
             }
         }
@@ -968,7 +968,7 @@ impl RuntimeService {
         let confirmation_device = constraint_touched.then(|| device.clone());
         let f_str_opt = features_upd
             .as_ref()
-            .map(|f| serde_json::to_string(f))
+            .map(serde_json::to_string)
             .transpose()?;
         let t_upd_str = tier_upd.as_ref().map(|(s, _)| s.clone());
         let title_clone = title_upd.clone();
@@ -1508,7 +1508,7 @@ mod tests {
                 let mut stream = bridge.run_turn_with_options(
                     &sid, run, "gemini-4-hydrogen-low", "", vec![], "hi",
                     AgyTurnOptions { resident: true, ..Default::default() },
-                    tokio_util::sync::CancellationToken::new(),
+                    CancellationToken::new(),
                 ).await.unwrap();
                 let mut attempted = false;
                 while let Some(event) = stream.next().await {

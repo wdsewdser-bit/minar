@@ -153,7 +153,7 @@ async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn decision_warm_rpc_returns_immediately_and_never_touches_the_generation_endpoint() {
     let f=Fixture::new();
-    let allowlist=crate::auth::Allowlist::new(vec!["127.0.0.1:8787".into()],vec!["http://127.0.0.1:8787".into()]).unwrap();
+    let allowlist=auth::Allowlist::new(vec!["127.0.0.1:8787".into()],vec!["http://127.0.0.1:8787".into()]).unwrap();
     let server=crate::Server::new(f.service.store.clone(),allowlist).unwrap().with_runtime(f.service.clone());
     // 后端默认关闭时预热是空操作，但 RPC 仍立即成功 / A disabled backend is a no-op, yet the RPC still answers at once.
     let started=std::time::Instant::now();
@@ -173,9 +173,9 @@ async fn decision_warm_rpc_returns_immediately_and_never_touches_the_generation_
     task.abort();let _=task.await;
 }
 fn negative_prefetch_outcome(f: &Fixture, sid: &str) {
-    crate::runtime_bridge::append_observed_event(&f.service.dispatcher, sid, "prefetch.outcome", None,
+    append_observed_event(&f.service.dispatcher, sid, "prefetch.outcome", None,
         json!({"schema_version":2,"counts":{"covered":0,"redundant":0,"miss":1}}),
-        None, crate::auth::now_ms());
+        None, auth::now_ms());
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -270,7 +270,7 @@ async fn quota_rotation_daily_minute_all_exhausted_and_restart_state() {
         if kind=="all"{assert!(matches!(result,DecisionResult::Unavailable(r) if r.contains("所有 key")));}else{assert_eq!(result,DecisionResult::Available(0.8));}
         assert_eq!(count.load(Ordering::SeqCst),2);let bodies=captured.lock().unwrap();assert_eq!(bodies[0],bodies[1],"rotation must retry the identical batch");drop(bodies);
         let state=f.service.registry.decision_get();let keys=state["keys"].as_array().unwrap();assert_eq!(keys.len(),2);assert_eq!(keys[0]["suffix"],"1111");
-        if kind=="PerMinute"{assert_eq!(keys[0]["status"],"冷却中");assert!(keys[0]["cooldown_until_ms"].as_i64().unwrap()>crate::auth::now_ms()+110000);}else{assert_eq!(keys[0]["status"],"今日已用完");assert_eq!(keys[0]["exhausted_until_ms"],next_pacific_midnight_ms(crate::auth::now_ms()));}
+        if kind=="PerMinute"{assert_eq!(keys[0]["status"],"冷却中");assert!(keys[0]["cooldown_until_ms"].as_i64().unwrap()>auth::now_ms()+110000);}else{assert_eq!(keys[0]["status"],"今日已用完");assert_eq!(keys[0]["exhausted_until_ms"],next_pacific_midnight_ms(auth::now_ms()));}
         let raw=f.service.store.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key='decision_key_state'",[],|r|r.get::<_,String>(0))?)).unwrap();
         assert!(!raw.contains("fixture-rotation"));
         let restarted=ProviderRegistry::new(f.service.dispatcher.clone());restarted.configure_decision(cfg);restarted.set_store(f.service.store.clone());

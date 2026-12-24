@@ -630,8 +630,7 @@ mod win_impl {
 
         if resumed == 0 {
             return Err(first_err.unwrap_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Other,
+                io::Error::other(
                     format!("no threads found for suspended process {pid}"),
                 )
             }));
@@ -779,12 +778,12 @@ mod win_impl {
             let c_flag = Arc::clone(&cancelled);
             let slot = Arc::clone(&handle_slot);
             let join = std::thread::spawn(move || {
-                let res = if poll {
+                if poll {
                     read_pipe_bounded_with_cancel(PollPipe(pipe, c_flag.clone()), max_bytes, &c_flag, &slot, progress, &sink)
                 } else {
                     read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot, progress, &sink)
                 };
-                let _ = tx.send(res);
+                let _ = tx.send(());
             });
 
             Self {

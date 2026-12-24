@@ -26,8 +26,8 @@ impl RuleScope {
         let (directory, command_prefix) = (get("directory")?, get("command_prefix")?);
         if directory.is_empty() == command_prefix.is_empty() { return Err(Error::invalid()); }
         if !directory.is_empty() {
-            let p = std::path::Path::new(&directory);
-            if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            let p = Path::new(&directory);
+            if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
                 return Err(Error::invalid());
             }
         }
@@ -39,12 +39,12 @@ impl RuleScope {
 /// directory-scoped always rules match relative tool paths and can canonicalize symlinks.
 pub(super) fn approval_resources_in_workspace(
     input: &Value,
-    workspace_root: Option<&std::path::Path>,
+    workspace_root: Option<&Path>,
 ) -> Value {
     if let Some(path_val) = input.get("path").or_else(|| input.get("repo")) {
         if let Some(raw) = path_val.as_str() {
             let resolved = match workspace_root {
-                Some(root) if !std::path::Path::new(raw).is_absolute() => {
+                Some(root) if !Path::new(raw).is_absolute() => {
                     root.join(raw).to_string_lossy().into_owned()
                 }
                 _ => raw.to_owned(),
@@ -63,13 +63,13 @@ pub(super) fn approval_resources_in_workspace(
 
 const COMMAND_CHAIN_CHARS: &[char] = &[';', '&', '|', '`', '$', '<', '>', '\n', '\r', '(', ')', '{', '}'];
 
-fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
         if let Some(rest) = s.strip_prefix(r"\\?\") {
             if !rest.starts_with("UNC\\") {
-                return std::path::PathBuf::from(rest);
+                return PathBuf::from(rest);
             }
         }
     }
@@ -78,9 +78,9 @@ fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
 
 /// Canonicalize an absolute path (resolving symlinks on the target or nearest existing ancestor).
 /// Fails closed (returns `None`) if the path contains `..` or hits a dangling/unresolvable symlink.
-fn canonicalize_scope_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+fn canonicalize_scope_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute()
-        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
     {
         return None;
     }
@@ -116,14 +116,14 @@ fn scoped_rule_matches(directory: &str, prefix: &str, item: &str) -> bool {
         return !item.contains(COMMAND_CHAIN_CHARS)
             && (item == prefix || item.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(char::is_whitespace)));
     }
-    let Some(path) = canonicalize_scope_path(std::path::Path::new(item)) else {
+    let Some(path) = canonicalize_scope_path(Path::new(item)) else {
         return false;
     };
-    let Some(dir) = canonicalize_scope_path(std::path::Path::new(directory)) else {
+    let Some(dir) = canonicalize_scope_path(Path::new(directory)) else {
         return false;
     };
-    let norm = |p: std::path::PathBuf| -> std::path::PathBuf {
-        if cfg!(windows) { std::path::PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p }
+    let norm = |p: PathBuf| -> PathBuf {
+        if cfg!(windows) { PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p }
     };
     norm(path).starts_with(norm(dir))
 }
@@ -137,7 +137,7 @@ fn suggested_rule(action: &str, resources: &Value) -> Option<Value> {
         json!({"command_prefix": command_rule_prefix(first)?})
     } else if is_file_write_tool(action) {
         // A whole drive is never "the folder this file is in".
-        let dir = std::path::Path::new(first).parent().filter(|dir| dir.parent().is_some())?;
+        let dir = Path::new(first).parent().filter(|dir| dir.parent().is_some())?;
         json!({"directory": dir})
     } else {
         return None;

@@ -2742,7 +2742,7 @@ fn a_background_checkpoint_does_not_hold_up_writers_while_it_copies_the_wal() {
         // Best of a few rounds, because a loaded machine can stall any one of them.
         let shares: Vec<f64> = (0..6).filter_map(|_| locked_out()).take(3).collect();
         assert!(shares.iter().any(|share| *share < 0.5), "share of the checkpoint in which writes were refused: {shares:?}");
-        assert_eq!(std::fs::metadata(dir.path().join("database.sqlite-wal")).unwrap().len(), 0, "the WAL is still truncated");
+        assert_eq!(fs::metadata(dir.path().join("database.sqlite-wal")).unwrap().len(), 0, "the WAL is still truncated");
     }
 
     #[test]

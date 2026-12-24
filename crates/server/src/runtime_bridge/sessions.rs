@@ -432,7 +432,7 @@ impl RuntimeService {
         let after = params
             .get("after_gseq")
             .map(|v| {
-                let n = crate::replay::decimal(v.as_str().ok_or_else(Error::invalid)?)?;
+                let n = decimal(v.as_str().ok_or_else(Error::invalid)?)?;
                 i64::try_from(n).map_err(|_| Error::invalid())
             })
             .transpose()?;
@@ -638,10 +638,10 @@ impl RuntimeService {
             || context
                 .window_messages
                 .iter()
-                .any(|m| m.role == harness_types::Role::Assistant);
+                .any(|m| m.role == Role::Assistant);
         let mut observed_at_ms = resp["summary"]["last_active_at_ms"].clone();
         resp["context_usage"] = if let Some((tokens, at_ms)) =
-            super::context_usage::last_reported_usage(&self.store, &session_id, backend, model, Some(cut))?
+            context_usage::last_reported_usage(&self.store, &session_id, backend, model, Some(cut))?
         {
             observed_at_ms = json!(at_ms);
             self.registry.context_usage_value(backend, model, tokens, "reported_canonical")
@@ -653,7 +653,7 @@ impl RuntimeService {
                 "reported_canonical",
             )
         } else if has_request {
-            let estimated = super::context_usage::local_context_estimate(
+            let estimated = context_usage::local_context_estimate(
                 &self.store,
                 &session_id,
                 backend,
@@ -1223,11 +1223,11 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                 legacy.sort_by(|(a_id, a), (b_id, b)| b["at_ms"].as_i64().cmp(&a["at_ms"].as_i64()).then(a_id.cmp(b_id)));
                 for (child_id, ev) in legacy {
                     if exists.query_row([child_id], |row| row.get::<_, bool>(0))? { continue; }
-                    let status = subagent_status(&ev, ev["state"].as_str().unwrap_or("interrupted"), false);
+                    let status = subagent_status(ev, ev["state"].as_str().unwrap_or("interrupted"), false);
                     out.push(json!({
                         "name": legacy_child_name(child_id), "child_id": child_id, "status": status,
                         "task_summary": subagent::task_summary(ev["brief"].as_str().unwrap_or("")),
-                        "last_activity_at_ms": ev["at_ms"], "failure_reason": listed_failure(&ev, status), "resumable": true,
+                        "last_activity_at_ms": ev["at_ms"], "failure_reason": listed_failure(ev, status), "resumable": true,
                     }));
                 }
             }
@@ -1291,7 +1291,6 @@ pub(super) struct ChildSessionMeta<'a> {
     pub automatic: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn insert_child_session(
     dispatcher: &Dispatcher,
     parent: &str,
@@ -1360,7 +1359,6 @@ fn insert_child_session(
     }).map_err(Error::from))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn insert_api_child_session(
     dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
@@ -1573,7 +1571,6 @@ pub(in crate::runtime_bridge) fn next_run_seq_for_stream(store: &Store, sid: &st
         + 1
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::runtime_bridge) fn touch_resumed_child_session(
     dispatcher: &Dispatcher,
     sid: &str,
@@ -1751,9 +1748,9 @@ pub(super) fn finalized_text(store: &Store, event: &Value) -> String {
     }
     let bytes = event["content_ref"]["blake3"].as_str().and_then(|hash| store.get_blob(hash).ok().flatten());
     let Some(bytes) = bytes else { return String::new() };
-    match serde_json::from_slice::<harness_types::Message>(&bytes) {
+    match serde_json::from_slice::<Message>(&bytes) {
         Ok(message) => message.blocks.iter().filter_map(|block| match block {
-            harness_types::Block::Text { text } => Some(text.as_str()),
+            Block::Text { text } => Some(text.as_str()),
             _ => None,
         }).collect::<Vec<_>>().join("\n"),
         Err(_) => crate::attachments::decode_text(&bytes),
@@ -1815,7 +1812,6 @@ fn fit_fallback_summary(parts: &[String], gap_after_first: bool, budget: usize) 
     out.join("\n")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn insert_bridge_child_session(
     dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, meta: ChildSessionMeta<'_>,

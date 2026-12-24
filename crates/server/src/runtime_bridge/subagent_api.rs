@@ -4,7 +4,7 @@ use harness_providers::tool_activity::ToolActivity;
 use harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX;
 
 /// 子会话账本里每个任务的最新状态，只列未结束的 / Latest state per child ledger task, unfinished ones only.
-fn unfinished_tasks(store: &harness_store::Store, child_id: &str) -> String {
+fn unfinished_tasks(store: &Store, child_id: &str) -> String {
     let rows = store.read_with(|c| {
         let mut stmt = c.prepare("SELECT task_key,status,content FROM ledger_note WHERE session_id=?1 ORDER BY created_at_ms DESC, rowid DESC LIMIT 200")?;
         let rows = stmt.query_map([child_id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))?;
@@ -54,7 +54,7 @@ impl ChildSettings {
         if self.readonly {
             build_readonly_subagent_schema()
         } else {
-            subagent::build_writable_subagent_schema(features, external_mcp_tools)
+            build_writable_subagent_schema(features, external_mcp_tools)
         }
     }
 
@@ -85,7 +85,7 @@ pub(in crate::runtime_bridge) struct Execution {
 }
 
 struct ChildUsageMeter {
-    store: harness_store::Store,
+    store: Store,
     parent: String,
     job: Option<String>,
     identity: Value,
@@ -211,7 +211,7 @@ pub(super) struct Dispatch<'a> {
     pub max_rollovers: Option<&'a Value>,
     pub timeout: Duration,
     pub cancel: CancellationToken,
-    pub background: Option<&'a mut super::BackgroundDispatch>,
+    pub background: Option<&'a mut BackgroundDispatch>,
     pub approvals: Option<Arc<PermissionManager>>,
     pub automatic: bool,
     pub trigger: &'a str,
@@ -276,7 +276,7 @@ impl SessionToolRunner {
             .is_some_and(|entry| matches!(entry.kind.as_str(), "claude" | "claude-bridge"));
         let has_native_resume = is_claude && registry.get_provider(&dispatch.provider_id).is_some_and(|entry| {
             registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child_id)).is_some()
-                || super::checkpoints::load_backend_resume(&self.store, &entry.kind, child_id).is_some()
+                || load_backend_resume(&self.store, &entry.kind, child_id).is_some()
         });
         if dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident) && is_claude && !has_native_resume {
             return Report::error("The resident's native Claude session is unavailable; dispatch a fresh resident instead of silently resetting it");
@@ -346,7 +346,7 @@ impl SessionToolRunner {
         match prep {
             Ok((seq, name)) => {
                 *dispatch.child_name = name;
-                super::set_dispatch_seq(registry, child_id, seq);
+                set_dispatch_seq(registry, child_id, seq);
             }
             Err(error) => return Report::error(error),
         }
@@ -398,7 +398,7 @@ impl SessionToolRunner {
         let mut resume_fallback_reason: Option<String> = None;
         let mut effective_brief = dispatch.brief.clone();
         let reconstructed = if dispatch.is_resume && !dispatch.insert_row {
-            match harness_runtime::reconstruct_session_context_from_events(
+            match reconstruct_session_context_from_events(
                 &self.store,
                 &SessionId::new(child_id),
             ) {
@@ -415,7 +415,7 @@ impl SessionToolRunner {
             && (is_claude || reconstructed.as_ref()
                 .is_none_or(|c| c.window_messages.is_empty() && c.completed_turns == 0));
         if needs_fallback {
-            let summary = sessions::build_child_history_fallback_summary(
+            let summary = build_child_history_fallback_summary(
                 &self.store,
                 child_id,
                 &dispatch.legacy_events,
@@ -512,7 +512,7 @@ impl SessionToolRunner {
             .unwrap_or(8_192)
             .min((window / 4).clamp(1, 16_384));
         let timeout_ms=dispatch.timeout.as_millis() as u64;
-        let terminal=super::Terminal { call_id:dispatch.call_id.clone(),resolved_tier:dispatch.tier,resolved_provider:Some(dispatch.provider_id.clone()),
+        let terminal=Terminal { call_id:dispatch.call_id.clone(),resolved_tier:dispatch.tier,resolved_provider:Some(dispatch.provider_id.clone()),
             resolved_model:Some(dispatch.model_id.clone()),readonly:settings.readonly,automatic:dispatch.automatic,trigger:dispatch.trigger.into(),
             trigger_reason:dispatch.trigger_reason.map(str::to_owned),actual_context:dispatch.context.into(),context_fallback_reason:dispatch.context_fallback_reason.map(str::to_owned),
             child_name:dispatch.child_name.clone(),task_summary:dispatch.task_summary.into(),usage_request_key:dispatch.usage_request_key.into(),dispatched_child:Some(child_id.clone()),done_when:dispatch.done_when.map(str::to_owned) };
@@ -734,7 +734,7 @@ impl SessionToolRunner {
                 }
             }
             failure = turns::finalize_turn_outcome(&self.dispatcher, &self.store, registry, child_id,
-                run_id.as_str(), &features, &mut outcome, guard, notification, Some(&uncommitted))
+                run_id.as_str(), features, &mut outcome, guard, notification, Some(&uncommitted))
                 .err().map(|error| error.to_string());
             changes += outcome.applied_file_changes;
             if !team_lead || team_job.is_none() || stopped.is_some() || failure.is_some() || outcome.status != RunStatus::Succeeded {
@@ -752,7 +752,7 @@ impl SessionToolRunner {
                         .values().filter(|run| run.parent == *child_id).map(|run| run.done.clone()).collect();
                     let rows = self.store.pending_subagent_notifications(child_id, auth::now_ms())?;
                     if !rows.is_empty() {
-                        return super::job_notifications::accept_lead_notifications(&self.store, &self.dispatcher,
+                        return job_notifications::accept_lead_notifications(&self.store, &self.dispatcher,
                             registry, child_id, &saved.recipe.provider_id, &saved.recipe.model_id, &rows);
                     }
                     if members.is_empty() { return Ok(None); }
@@ -788,7 +788,7 @@ impl SessionToolRunner {
         changes += uncollected_changes(registry, child_id, is_claude);
         let partial = execution.partial.lock().expect("partial");
         let clean =
-            |text: &str| extract_notes_with_seqs(text, &features, &BTreeSet::new()).cleaned_text;
+            |text: &str| extract_notes_with_seqs(text, features, &BTreeSet::new()).cleaned_text;
         let report = clean(&outcome.final_assistant_text);
         let error = stopped
             .map(str::to_owned)
@@ -894,7 +894,7 @@ struct ActorRecipe {
 pub(in crate::runtime_bridge) struct HotChild {
     pub(in crate::runtime_bridge) child_id:String,
     pub(in crate::runtime_bridge) parent_id:String,
-    recipe:ActorRecipe,terminal:super::Terminal,job:Option<(String,String)>,resident:bool,
+    recipe:ActorRecipe,terminal:Terminal,job:Option<(String,String)>,resident:bool,
     timeout_ms:u64,timeout_at:Option<i64>,started_at:i64,resume_fallback_reason:Option<String>,
     partial:SubagentPartialState,changes:usize,notification:bool,max_output:u64,dispatch_seq:Option<u64>,
 }
@@ -1015,7 +1015,7 @@ impl RuntimeService {
                 identity:json!({"call_id":t.call_id,"usage_request_key":t.usage_request_key,"trigger":t.trigger,"tier":t.resolved_tier,
                     "provider":t.resolved_provider,"model":t.resolved_model}),started_at:saved.started_at}),
             partial:Mutex::new(saved.partial.clone()),..Execution::default()});
-        let ctx=harness_runtime::reconstruct_session_context_from_events(&self.store,&SessionId::new(id)).map_err(|e|e.to_string())?;
+        let ctx=reconstruct_session_context_from_events(&self.store,&SessionId::new(id)).map_err(|e|e.to_string())?;
         let (handle,runner)=parent.spawn_child_actor(id,r,reg.clone(),execution.clone(),permissions,1,Some(ctx))?;
         let cancel=CancellationToken::new();
         let done=CancellationToken::new();
@@ -1081,7 +1081,7 @@ mod hot_child_tests {
         let recipe=ActorRecipe{provider_id:"test".into(),model_id:"one".into(),thinking:ThinkingLevel::Medium,
             tier:Tier::Low,tools:settings.schema(&features),features,settings,window:256000,fork_prefix:None,
             team_job:None,team_lead:false,team_resume:false,parent_browser_enabled:false,fork_catalog:None};
-        let terminal=super::super::Terminal { call_id:CallId::new(call),resolved_tier:Tier::Low,resolved_provider:Some("test".into()),
+        let terminal=Terminal { call_id:CallId::new(call),resolved_tier:Tier::Low,resolved_provider:Some("test".into()),
             resolved_model:Some("one".into()),readonly:true,automatic:false,trigger:"manual".into(),trigger_reason:None,
             actual_context:"fresh".into(),context_fallback_reason:None,child_name:name,task_summary:"read fixture".into(),
             usage_request_key:id.into(),dispatched_child:Some(id.into()),done_when:None };

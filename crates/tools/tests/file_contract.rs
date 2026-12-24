@@ -188,7 +188,7 @@ fn large_log_slice_and_explicit_grep_keep_digest_and_report_skips() {
     assert_eq!(direct.matches[0].rev_short, slice.rev_short);
     assert_eq!(direct.matches[0].after[0].text, "x");
     assert!(direct.skipped.is_empty());
-    let glob = harness_tools::files::glob_workspace(&fx.workspace_root, "*.log", harness_tools::files::GlobOptions { max_files: Some(1), ..Default::default() }).unwrap();
+    let glob = harness_tools::files::glob_workspace(&fx.workspace_root, "*.log", GlobOptions { max_files: Some(1), ..Default::default() }).unwrap();
     assert_eq!(serde_json::to_value(glob).unwrap(), json!({"files":["large.log"],"returned_count":1,"truncated":true}));
 }
 
@@ -518,7 +518,7 @@ fn anchor_mismatch_rejects_ambiguous_or_out_of_range_without_fuzzy_patch() {
         &rev,
     )
     .expect("out-of-range anchor unique in whole file is relocated");
-    let after = std::fs::read_to_string(fx.workspace_root.join("src/lib.rs")).unwrap();
+    let after = fs::read_to_string(fx.workspace_root.join("src/lib.rs")).unwrap();
     assert!(after.contains("    other();\n") && !after.contains("unique_target"));
 }
 
@@ -3210,7 +3210,7 @@ fn hot_run_code_handoff_requires_an_empty_non_squash_batch() {
 fn path_escape_message_has_workspace_root_and_hint() {
     let fx = TestFixture::new();
     let store = fx.open_store();
-    let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
+    let gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
     for bad in ["../outside.txt", "/tmp/claude-0/x/scratchpad/a.txt"] {
         let err = gw
             .read(bad, ReadOptions::default())

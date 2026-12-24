@@ -220,7 +220,7 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
         if let Some(agy) = registry.agy_bridge() {
             let sessions = store.read_with(|c| {
                 let mut query=c.prepare("SELECT id FROM session")?;
-                let sessions=query.query_map([], |r|r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::BTreeSet<_>,_>>()?;
+                let sessions=query.query_map([], |r|r.get::<_,String>(0))?.collect::<Result<std::collections::BTreeSet<_>,_>>()?;
                 Ok(sessions)
             })?;
             if let Err(err)=agy.cleanup_stale_agents_for_sessions(&sessions) {

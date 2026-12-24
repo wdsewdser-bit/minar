@@ -237,7 +237,7 @@ fn anchor_revision_mismatch_does_not_pass_as_a_unique_fresh_match() {
     let current_rev = blake3::hash(current).to_hex().to_string();
     std::fs::write(root.join("f.txt"), current).unwrap();
     let stale = anchor_entry("stale", "f.txt", "ANCHOR", Some(&old_rev));
-    let stale_snippet = snippets(root, &[stale.clone()]);
+    let stale_snippet = snippets(root, std::slice::from_ref(&stale));
     assert!(stale_snippet.contains(r#"task="stale" Anchor revision changed;"#));
     assert!(!stale_snippet.contains("NEW_NEIGHBOR"));
     let rev = current_rev[..8].to_ascii_uppercase();
@@ -679,7 +679,7 @@ async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let mut headers = HeaderMap::new();
     headers.insert("x-harness-mcp-token", token.parse().unwrap());
     headers.insert("x-harness-mcp-catalog", catalog.id.parse().unwrap());
-    let (status, Json(result)) = handle_mcp_tool(axum::extract::State(server.inner.clone()), headers,
+    let (status, Json(result)) = handle_mcp_tool(State(server.inner.clone()), headers,
         Json(McpToolRequest { tool: "ledger_append".into(), call_id: None, arguments: json!({
             "task_id":"agy", "title":"Investigate", "status":"in_progress", "text":"located", "next_step":"AGY_NEXT"
         }) })).await;
@@ -714,7 +714,7 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
         let mut headers = HeaderMap::new();
         headers.insert("x-harness-mcp-token", token.parse().unwrap());
         headers.insert("x-harness-mcp-catalog", catalog.parse().unwrap());
-        handle_mcp_tool(axum::extract::State(server.inner.clone()), headers,
+        handle_mcp_tool(State(server.inner.clone()), headers,
             Json(McpToolRequest { tool: "history".into(), arguments, call_id: None }))
     };
     let args = json!({"action":"read","seq":gap,"max_bytes":64});
@@ -1784,7 +1784,7 @@ async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
     let saved: Vec<(String, String)> = auto_turn.store.read_with(|db| {
         let mut stmt = db.prepare("SELECT kind, content FROM ledger_note WHERE session_id=?1 AND id LIKE 'bridge-mistake-%'")?;
         let rows = stmt.query_map([&auto_turn.session], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }).unwrap();
     assert_eq!(saved, vec![("reasoning".to_owned(), format!("[mistake_note] {note}"))]);

@@ -327,8 +327,8 @@ impl HSummaryTracker {
                     if !meta.read_outline_only && !meta.read_has_range {
                         let total_lines = val.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
                         let bytes = val.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-                        if total_lines > super::tool_dispatch::WHOLE_FILE_READ_HINT_MIN_LINES
-                            || bytes > super::tool_dispatch::WHOLE_FILE_READ_HINT_MIN_BYTES
+                        if total_lines > tool_dispatch::WHOLE_FILE_READ_HINT_MIN_LINES
+                            || bytes > tool_dispatch::WHOLE_FILE_READ_HINT_MIN_BYTES
                         {
                             self.summary.read.large_whole_file_calls += 1;
                         }
@@ -376,16 +376,16 @@ impl HSummaryTracker {
     fn note_shell_json(&mut self, args: &Value) {
         let cmd = args["cmd"].as_str().or_else(|| args["command"].as_str()).unwrap_or_default();
         if self.shell_json_since_ms.is_none() && cmd.to_ascii_lowercase().contains("json") {
-            self.shell_json_since_ms = Some(crate::auth::now_ms());
+            self.shell_json_since_ms = Some(auth::now_ms());
         }
     }
 
     /// h.write 的 JSON 已有预检；shell 写出的在这里补查，只提醒，不影响结果。
     /// Batch preflight covers h.write; check JSON written by shell commands here. A reminder only.
-    pub(super) fn add_shell_json_diagnostics(&self, root: &std::path::Path, report: &mut BatchReport) {
+    pub(super) fn add_shell_json_diagnostics(&self, root: &Path, report: &mut BatchReport) {
         let Some(since) = self.shell_json_since_ms.and_then(|ms| u64::try_from(ms).ok()) else { return };
         // Coarse file clocks may lag slightly behind the wall clock.
-        let since = std::time::UNIX_EPOCH + std::time::Duration::from_millis(since.saturating_sub(50));
+        let since = std::time::UNIX_EPOCH + Duration::from_millis(since.saturating_sub(50));
         for found in harness_tools::broken_json_since(root, since) {
             if !report.diagnostics.iter().any(|d| d.path == found.path) { report.diagnostics.push(found); }
         }
@@ -422,7 +422,7 @@ impl RunCodeHost for SessionRunCodeHost {
 impl SessionRunCodeHost {
     pub(super) fn call_tool_with_keeper(
         &mut self, tool: &str, mut args: Value, cancel: Option<CancelToken>,
-        keeper: Option<&super::keeper_run_code::KeeperCallback<'_>>,
+        keeper: Option<&keeper_run_code::KeeperCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
         let canonical = tool.strip_prefix("h.").unwrap_or(tool);
         let meta = HSummaryTracker::extract_meta(canonical, &args);
@@ -494,7 +494,7 @@ impl SessionRunCodeHost {
         tool: &str,
         args: Value,
         cancel: Option<CancelToken>,
-        keeper: Option<&super::keeper_run_code::KeeperCallback<'_>>,
+        keeper: Option<&keeper_run_code::KeeperCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
         if self.async_cancel.is_cancelled()
             || cancel.as_ref().is_some_and(CancelToken::is_cancelled)
@@ -507,10 +507,10 @@ impl SessionRunCodeHost {
         // read_many is private to run_code and can only issue ordinary checked reads.
         let name = if tool == "h.read_many" { "read" } else { tool.strip_prefix("h.").unwrap_or(tool) };
         if name == "history" {
-            return super::workbench::history_tool_from_store(&self.store, &self.session_id, &args);
+            return workbench::history_tool_from_store(&self.store, &self.session_id, &args);
         }
         if name == "ledger" {
-            return super::workbench::ledger_tool_from_store(
+            return workbench::ledger_tool_from_store(
                 &self.store,
                 self.permissions.dispatcher(),
                 &self.session_id,
@@ -617,7 +617,7 @@ impl SessionRunCodeHost {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
             let ws_root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
-            let resources = super::permissions::approval_resources_in_workspace(&args, Some(&ws_root));
+            let resources = permissions::approval_resources_in_workspace(&args, Some(&ws_root));
             let always = !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
             let policy = if detached { self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into()) }
                 else { self.policy.lock().expect("policy").clone() };
@@ -702,14 +702,14 @@ impl SessionRunCodeHost {
                 c.register_abort_hook(move || wait.cancel())
             });
             let _guard = RpcCancelHookGuard { cancel, hook_id };
-            let result = self.tokio_handle.block_on(super::image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
+            let result = self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
             if let Some(job) = &self.h_summary.receipt_job { job.record_write()?; }
             return Ok(result);
         }
         if name == "makefun_deliver" {
             // Now gated by standard permission checks above (no P0 bypass).
-            let repo = super::makefun_deliver::repo_arg(&args)?;
-            let mut cfg = super::makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
+            let repo = makefun_deliver::repo_arg(&args)?;
+            let mut cfg = makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
             let sid = self.session_id.clone();
             let repo_for_plan = repo.canonicalize().unwrap_or_else(|_| repo.clone());
             let repo_for_plan = PathBuf::from(repo_for_plan.to_string_lossy().trim_start_matches(r"\\?\"));
@@ -724,7 +724,7 @@ impl SessionRunCodeHost {
             cfg.sessions = Some(
                 self.store
                     .read_with(move |c| {
-                        let mut plan = super::makefun_deliver::plan_sessions(c, &data_root, &sid, claude_dir.as_deref(), Some(repo_for_plan.as_path()));
+                        let mut plan = makefun_deliver::plan_sessions(c, &data_root, &sid, claude_dir.as_deref(), Some(repo_for_plan.as_path()));
                         plan.mcp_server = mcp_server;
                         Ok(plan)
                     })
@@ -733,11 +733,11 @@ impl SessionRunCodeHost {
             let token = cancel.clone();
             let async_cancel = self.async_cancel.clone();
             let cancelled = move || async_cancel.is_cancelled() || token.as_ref().is_some_and(CancelToken::is_cancelled);
-            let result = super::makefun_deliver::deliver(&args, &cfg, &cancelled)?;
+            let result = makefun_deliver::deliver(&args, &cfg, &cancelled)?;
             if result.get("session_notice").is_some() {
                 let slug = args["competition"].as_str().unwrap_or("?");
                 let log = result["log"].as_str().unwrap_or("?");
-                super::makefun_deliver::record_failure(
+                makefun_deliver::record_failure(
                     &self.store,
                     &format!("makefun_deliver {slug}: 会话记录检查未通过，详见日志 {log}"),
                 );
@@ -865,7 +865,7 @@ impl SessionRunCodeHost {
         // h.read 已成功返回，才计入本回合的读取观察。
         // Count h.read only after it returned successfully.
         if !self.job_execution.as_ref().is_some_and(|e| e.was_steered()) {
-            self.observations.record_read_tool_call(tool, &recorded_args);
+            self.observations.record_read_tool_call(tool, recorded_args);
         }
         if is_mutating_tool(tool) {
             let bash_aborted = matches!(tool, "bash" | "h.bash") && val["status"] != "succeeded";
@@ -1083,7 +1083,7 @@ pub(super) fn output_cap(input: &Value) -> usize {
 /// Bound the entire serialized model response. Keep structural fields where possible
 /// and save the full omitted body (including oversized metadata) under a handle.
 pub(super) fn cap_model_output(
-    store: &harness_store::Store,
+    store: &Store,
     session_id: &str,
     out: String,
     cap: usize,
@@ -1363,7 +1363,7 @@ mod tests {
     #[test]
     fn output_cap_includes_large_diagnostics_and_json_escapes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
         let raw = json!({"ok":false, "diagnostics": format!("START{}END", "\n\t".repeat(40_000))});
         let capped = cap_model_output(&store, "session", raw.to_string(), 1000);
         assert!(capped.chars().count() <= 1000);

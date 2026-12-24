@@ -511,7 +511,6 @@ impl ClaudeBridge {
     }
 
     /// 启动单个 Claude 回合（自动管理进程初始化、自检退化告警、MCP 透传、闪回、Idle 尾部剥离）。
-    #[allow(clippy::too_many_arguments)]
     pub fn run_turn(
         &self,
         session_id: impl Into<String>,
@@ -685,11 +684,10 @@ impl ClaudeBridge {
                 }
             }
 
-            if channel == ClaudeChannel::InteractiveCli {
-                                if !options.image_content.is_empty() || options.resume_session_at.is_some() || options.use_safe_anchor || guard.pending_rewind.is_some() {
+            if channel == ClaudeChannel::InteractiveCli
+                                && (!options.image_content.is_empty() || options.resume_session_at.is_some() || options.use_safe_anchor || guard.pending_rewind.is_some()) {
                     return Err(ProviderError::CapabilityUnsupported { capability: "Interactive Claude CLI does not support images or rewind; select an SDK channel".into() });
                 }
-            }
             if let Some(native) = guard.claude_session_id.as_deref() {
                 let interactive = channel == ClaudeChannel::InteractiveCli;
                 let known_other_profile = guard.process_selfcheck.is_some()

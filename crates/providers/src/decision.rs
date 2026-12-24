@@ -598,23 +598,23 @@ mod tests {
     /// Regression: a stale cache returns old keys immediately and refreshes in the background.
     #[tokio::test]
     async fn stale_key_cache_is_served_immediately_and_refreshed_in_background() {
-        let backend = super::DecisionBackend::default();
-        let mut config = super::DecisionConfig::default();
+        let backend = DecisionBackend::default();
+        let mut config = DecisionConfig::default();
         config.api_key_env = "HARNESS_TEST_UNSET_DECISION_KEY".into();
         let gen = backend.config_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(120)).unwrap();
+        let old = Instant::now().checked_sub(Duration::from_secs(120)).unwrap();
         *backend.key_cache.lock().unwrap() = Some((gen, old, vec!["stale-key".into()]));
         assert!(backend.cached_keys().is_none(), "fresh path must treat it as expired");
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         assert_eq!(backend.stale_keys_refreshing(&config), Some(vec!["stale-key".to_owned()]));
-        assert!(t.elapsed() < std::time::Duration::from_millis(50), "must not block on lookup");
+        assert!(t.elapsed() < Duration::from_millis(50), "must not block on lookup");
         for _ in 0..100 {
             if !backend.key_refreshing.load(std::sync::atomic::Ordering::SeqCst) { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let (g, at, keys) = backend.key_cache.lock().unwrap().clone().unwrap();
         assert_eq!(g, gen);
-        assert!(at.elapsed() < std::time::Duration::from_secs(60), "background refresh must restamp the cache");
+        assert!(at.elapsed() < Duration::from_secs(60), "background refresh must restamp the cache");
         assert!(!keys.contains(&"stale-key".to_owned()));
         // 换配置代后旧缓存不可用 / A new config generation never serves the old cache.
         backend.config_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -112,7 +112,7 @@ TOOL_IMAGE_REJECTED: {error}"
 pub(crate) fn publish_report_images(
     store: &Store,
     session: &str,
-    images: &[harness_types::ToolImage],
+    images: &[ToolImage],
 ) -> Result<Vec<Value>, String> {
     if images.is_empty() {
         return Ok(Vec::new());

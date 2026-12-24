@@ -986,7 +986,6 @@ fn convert_gemini_messages(
     Ok((system_parts, contents, stats))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_tool_result_block(
     call_id: &CallId,
     content: &str,
@@ -2181,10 +2180,10 @@ mod tests {
         impl futures_core::Stream for PendingWithDrop {
             type Item = Result<Bytes, ProviderError>;
             fn poll_next(
-                self: std::pin::Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Self::Item>> {
-                std::task::Poll::Pending
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                Poll::Pending
             }
         }
 
@@ -2694,9 +2693,9 @@ mod tests {
         use std::sync::Mutex;
         use std::task::{Context, Poll};
 
-        struct BytesOnce(Option<bytes::Bytes>);
+        struct BytesOnce(Option<Bytes>);
         impl futures_core::Stream for BytesOnce {
-            type Item = Result<bytes::Bytes, ProviderError>;
+            type Item = Result<Bytes, ProviderError>;
             fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
                 Poll::Ready(self.0.take().map(Ok))
             }
@@ -2776,7 +2775,7 @@ mod tests {
         let sse_ok: &'static [u8] = br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok-from-c"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}}
 
 "#;
-        let ok_stream: crate::ByteChunkStream = Box::pin(BytesOnce(Some(bytes::Bytes::from_static(sse_ok))));
+        let ok_stream: crate::ByteChunkStream = Box::pin(BytesOnce(Some(Bytes::from_static(sse_ok))));
         let seen_slots = Arc::new(Mutex::new(Vec::new()));
         let transport = Arc::new(ScriptedTransport {
             seen_slots: Arc::clone(&seen_slots),
@@ -2813,7 +2812,7 @@ mod tests {
         let wire = provider.prepare(req).unwrap();
         let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
         let mut text = String::new();
-        while let Some(ev) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        while let Some(ev) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             if let Ok(ModelEvent::TextDelta { text: delta }) = ev {
                 text.push_str(&delta);
             }

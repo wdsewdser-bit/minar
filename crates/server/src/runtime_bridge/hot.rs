@@ -461,7 +461,7 @@ impl RuntimeService {
             self.registry.cache_keepalive.hot_probes.close().await;
             loop {
                 if let Some(b) = self.persistent_hot_blocker() {
-                    return Err(b.into());
+                    return Err(b);
                 }
                 self.hot_native_arm_new(id, &mut native).await?;
                 self.fence_active_native_streams(id, &native, &mut fenced_native_streams)
@@ -553,7 +553,7 @@ impl RuntimeService {
                 return Err("MCP callbacks have not settled".into());
             }
             if let Some(b) = self.persistent_hot_blocker() {
-                return Err(b.into());
+                return Err(b);
             }
             self.hot_native_arm_new(id, &mut native).await?;
             self.fence_active_native_streams(id, &native, &mut fenced_native_streams)
@@ -575,7 +575,7 @@ impl RuntimeService {
             all.extend(native.iter().cloned());
             waiting = format!("settlement sessions={all:?}");
             if let Some(b) = self.transient_hot_blocker(&all).await? {
-                return Err(b.into());
+                return Err(b);
             }
             // A previously admitted turn may have started another job while
             // ingress was closing. Freeze it before detaching shared services.

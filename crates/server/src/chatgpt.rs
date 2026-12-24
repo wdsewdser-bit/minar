@@ -54,7 +54,7 @@ impl ProviderRegistry {
         let discovery = if logged_in {
             self.chatgpt.discover().await
         } else {
-            Err(harness_providers::chatgpt::AuthError::LoginRequired)
+            Err(AuthError::LoginRequired)
         };
         use harness_providers::chatgpt::AuthError;
         if matches!(discovery, Err(AuthError::DiscoverySuperseded)) {

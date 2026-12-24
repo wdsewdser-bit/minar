@@ -74,7 +74,7 @@ pub(super) async fn control(
     };
     let wait = saved.unwrap_or_else(|| KeeperJobWait {
         job_id: id.to_owned(),
-        deadline_ms: Some(crate::auth::now_ms() + args["wait_ms"].as_i64().unwrap_or(super::DEFAULT_JOB_WAIT_MS as i64)),
+        deadline_ms: Some(auth::now_ms() + args["wait_ms"].as_i64().unwrap_or(DEFAULT_JOB_WAIT_MS as i64)),
         finished: None,
     });
     observe(
@@ -111,7 +111,7 @@ async fn observe(
     }
     let at = wait
         .deadline_ms
-        .map(|at| Duration::from_millis((at - crate::auth::now_ms()).max(0) as u64));
+        .map(|at| Duration::from_millis((at - auth::now_ms()).max(0) as u64));
     // A top-level callback becomes transferable only *after* the original session-owned
     // launch has been located and its watch subscribed. Dropping this wait never stops it.
     let _watch = call.map(|call| jobs.track_keeper_wait(call, wait, &changes));
@@ -149,7 +149,7 @@ async fn observe(
     value[flag] = json!(true);
     if flag == "hot_update" {
         value["wait_interrupted"] = json!(true);
-        value["reason"] = json!(super::HOT_UPDATE_REASON);
+        value["reason"] = json!(HOT_UPDATE_REASON);
     }
     ToolExecResult::ok_readonly(value.to_string())
 }

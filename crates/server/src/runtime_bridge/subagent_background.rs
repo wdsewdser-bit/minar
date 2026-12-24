@@ -119,7 +119,7 @@ pub(super) struct LiveRun {
 }
 
 impl ProviderRegistry {
-    fn residents_of_job(store: &harness_store::Store, lead_job: &str) -> Vec<String> {
+    fn residents_of_job(store: &Store, lead_job: &str) -> Vec<String> {
         store.read_with(|db| {
             let mut q = db.prepare("SELECT child FROM team_card WHERE resident_owner_job=?1")?;
             let rows = q.query_map([lead_job], |r| r.get::<_, String>(0))?;
@@ -130,7 +130,7 @@ impl ProviderRegistry {
         })
     }
 
-    pub(super) async fn stop_residents(&self, store: &harness_store::Store, lead_job: &str) {
+    pub(super) async fn stop_residents(&self, store: &Store, lead_job: &str) {
         let ids = Self::residents_of_job(store, lead_job);
         let runs: Vec<_> = {
             let live = self.subagent_runs.lock().expect("subagent runs");

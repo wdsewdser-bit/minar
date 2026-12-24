@@ -330,20 +330,20 @@ pub(super) fn collect_prefetch_context(
     // Repository paths expand a working set, but cannot create one on their own.
     // Keep the index for explicit lookups and traceback frames on a fresh session.
     let hot_files = if session_files.is_empty() && !explicit_request
-        && prefetch_model::prefetch_stack_seeds(&tool_logs, &tracked).is_empty() {
+        && prefetch_stack_seeds(&tool_logs, &tracked).is_empty() {
         Vec::new()
     } else {
         collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
     };
-    let fs_ms = scan_ms.max(0).saturating_add(hash_start.elapsed().as_millis() as u64);
-    return (
+    let fs_ms = scan_ms.saturating_add(hash_start.elapsed().as_millis() as u64);
+    (
         hot_files,
         ledger_text,
         recent_turns,
         tool_logs,
         fs_ms,
         db_ms,
-    );
+    )
 }
 
 fn collect_prefetch_db(
@@ -424,7 +424,6 @@ pub(super) fn write_prefetch_outcome(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_prefetch_outcome_with_meta(
     dispatcher: &Dispatcher,
     stream_id: &str,

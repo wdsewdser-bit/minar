@@ -2690,8 +2690,8 @@ src/util.ts:22:3 - error TS2304: Cannot find name 'missing'.
 
     #[test]
     fn reporting_files_with_tier2_toggles_tier2_on_demand() {
-        let map = || Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let base = DefaultPreflightChecker::default();
+        let map = || Arc::new(Mutex::new(HashMap::new()));
+        let base = DefaultPreflightChecker;
         assert!(!base.has_tier2());
         let with_off = base.reporting_files_with_tier2(map(), false).unwrap();
         assert!(!with_off.has_tier2());

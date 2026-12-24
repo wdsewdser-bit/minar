@@ -231,7 +231,7 @@ fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
 async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_new_version() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let old = f.service.clone();
-    old.registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::new(Default::default())));
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
     let release = Arc::new(tokio::sync::Notify::new());
     provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
         tool_call_events("child-read", "read", json!({"path":"missing.txt", "rationale":"inspect a file before the hot switch"}))));
@@ -256,7 +256,7 @@ async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_ne
     let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
     let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
     registry.register(old.registry.get_provider("tiered").unwrap());
-    registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::new(Default::default())));
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
     let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher, registry,
         old.default_bindings.lock().unwrap().clone()));
     new.hot_bind_manifest(&manifest).await.unwrap();
@@ -361,7 +361,7 @@ async fn stopping_a_subagent_job_stops_the_child_and_reports_to_the_parent() {
     assert_eq!(f.finalized(&sid).await["text"], "PARENT_CONTINUED");
     let jobs = f.service.job_list(json!({"session_id":sid})).unwrap();
     let job = jobs["jobs"].as_array().unwrap().iter().find(|j| j["kind"] == "subagent").unwrap()["job_id"].clone();
-    let reply = f.service.job_cancel(&f.admin, w11_review_tests::command("stop-child-job", json!({"job_id":job,"session_id":sid}))).unwrap();
+    let reply = f.service.job_cancel(&f.admin, command("stop-child-job", json!({"job_id":job,"session_id":sid}))).unwrap();
     assert_eq!(reply["cancelled"], true);
     wait_for(|| f.service.registry.subagent_runs.lock().unwrap().is_empty().then_some(())).await;
     let ended = wait_for(|| f.events(&sid, "subagent.failed").into_iter().next()).await;
@@ -444,7 +444,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
   event('state_changed',{to:'Idle'});
 });
 "#).unwrap();
-        let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
             bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
         }));
         f.service.registry.set_claude_bridge(bridge.clone());

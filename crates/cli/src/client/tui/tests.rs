@@ -103,16 +103,16 @@ fn help_and_settings_overlays_and_approval_priority() {
 
     // Settings overlay renders sections and sanitized content
     state.help_open = false;
-    let mut snap = super::super::settings::SettingsSnapshot::default();
-    snap.features = Some(super::super::settings::RpcResult::Ok(
+    let mut snap = settings::SettingsSnapshot::default();
+    snap.features = Some(settings::RpcResult::Ok(
         json!({"active_preset":"balanced","features":{"soft_gate":true}}),
     ));
-    snap.mcp = Some(super::super::settings::RpcResult::Ok(
-        super::super::settings::sanitize_mcp(&json!({
+    snap.mcp = Some(settings::RpcResult::Ok(
+        settings::sanitize_mcp(&json!({
             "config":{"servers":{"demo":{"enabled":true,"url":"https://u:p@h.local/mcp?k=1","env":{"SECRET":"plain"}}}}
         })),
     ));
-    let mut overlay = super::model::SettingsOverlay {
+    let mut overlay = model::SettingsOverlay {
         section_idx: 0,
         scroll: 0,
         snapshot: snap,
@@ -125,9 +125,9 @@ fn help_and_settings_overlays_and_approval_priority() {
 
     // Switch section
     overlay.next_section();
-    assert_eq!(overlay.current_section(), super::super::settings::SettingsSection::Features);
+    assert_eq!(overlay.current_section(), settings::SettingsSection::Features);
     overlay.prev_section();
-    assert_eq!(overlay.current_section(), super::super::settings::SettingsSection::All);
+    assert_eq!(overlay.current_section(), settings::SettingsSection::All);
 
     // Approval must never be hidden by open help or settings overlay
     state.event(&json!({
@@ -143,7 +143,7 @@ fn help_and_settings_overlays_and_approval_priority() {
 
 #[test]
 fn settings_scroll_stops_at_last_line() {
-    let mut overlay = super::model::SettingsOverlay {
+    let mut overlay = model::SettingsOverlay {
         section_idx: 0,
         scroll: 0,
         snapshot: Default::default(),
@@ -161,7 +161,7 @@ fn start_of(session: &str, input: &str, run: &str) -> Value {
 
 #[test]
 fn stop_pressed_in_another_session_leaves_the_queued_input_alone() {
-    let mut pending = super::model::PendingStop::default();
+    let mut pending = PendingStop::default();
     pending.sent("a", "input-a");
     // The user moved to session B, which has no run, and pressed Ctrl+C there.
     assert!(!pending.arm(Some("b")));
@@ -233,7 +233,7 @@ async fn spawn_mock_rpc(
     initial_sessions: Vec<String>,
 ) -> (
     String,
-    std::sync::Arc<std::sync::Mutex<MockRpcState>>,
+    Arc<std::sync::Mutex<MockRpcState>>,
     tokio::task::JoinHandle<()>,
 ) {
     use futures_util::{SinkExt, StreamExt};
@@ -242,7 +242,7 @@ async fn spawn_mock_rpc(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(MockRpcState {
+    let shared = Arc::new(std::sync::Mutex::new(MockRpcState {
         sessions: initial_sessions,
         ..Default::default()
     }));

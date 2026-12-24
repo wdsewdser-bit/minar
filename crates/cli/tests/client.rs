@@ -316,7 +316,7 @@ impl Fixture {
                             .query_map([], |r| {
                                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                             })?
-                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                            .collect::<Result<Vec<_>, _>>()?;
                         Ok(rows)
                     })
                     .unwrap()
@@ -407,7 +407,7 @@ impl TestRpc {
             let frame = self.ws.next().await.unwrap().unwrap();
             if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
                 let v: Value = serde_json::from_str(&text).unwrap();
-                if v["id"] == self.id.to_string() {
+                if v["id"] == self.id {
                     assert!(v.get("error").is_none(), "{method}: {v}");
                     return v["result"].clone();
                 }

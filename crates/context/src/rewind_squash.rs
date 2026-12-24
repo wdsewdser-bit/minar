@@ -366,7 +366,7 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     // frozen `is_in_prefix` segment so prompt-cache prefix bytes stay intact while reclaimed
     // interval/suffix messages still honor `image_ttl_turns`.
     let folded_snapshot = fold_expired_images(&rewound_messages, input.features.image_ttl_turns);
-    for (msg, folded) in rewound_messages.iter_mut().zip(folded_snapshot.into_iter()) {
+    for (msg, folded) in rewound_messages.iter_mut().zip(folded_snapshot) {
         if !is_in_prefix(msg) {
             *msg = folded;
         }

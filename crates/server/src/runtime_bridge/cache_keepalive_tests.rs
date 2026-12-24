@@ -132,12 +132,12 @@ async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
     registry.child_cache_start(PreparedRequest {
         session_id: SessionId::new(child),
         run_id: RunId::new("r"),
-        step_id: harness_types::StepId::new("s"),
+        step_id: StepId::new("s"),
         provider_id: ProviderId::new("account-agy"),
         model_id: "4h".into(),
         tier: Tier::Low,
         thinking: ThinkingLevel::Off,
-        quota_bucket_id: harness_types::QuotaBucketId::new("agy:gemini"),
+        quota_bucket_id: QuotaBucketId::new("agy:gemini"),
         system_layers: vec![],
         messages: vec![],
         tools_schema: json!({}),
@@ -180,12 +180,12 @@ fn probe_request(sid: &str, provider: &str) -> PreparedRequest {
     PreparedRequest {
         session_id: SessionId::new(sid),
         run_id: RunId::new("keeper-r"),
-        step_id: harness_types::StepId::new("keeper-s"),
+        step_id: StepId::new("keeper-s"),
         provider_id: ProviderId::new(provider),
         model_id: "gpt-test".into(),
         tier: Tier::Low,
         thinking: ThinkingLevel::High,
-        quota_bucket_id: harness_types::QuotaBucketId::new("chatgpt:subscription"),
+        quota_bucket_id: QuotaBucketId::new("chatgpt:subscription"),
         system_layers: vec![],
         messages: vec![],
         tools_schema: json!({}),
@@ -454,7 +454,7 @@ async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
     register_revoke_fixture(registry, old.clone());
 
     let parent = f.create();
-    let child = f.service.session_create(&f.admin, super::w11_review_tests::command(
+    let child = f.service.session_create(&f.admin, w11_review_tests::command(
         "create-keeper-revoke-child", json!({"workspace_id":"isolated"})
     )).unwrap()["session_id"].as_str().unwrap().to_owned();
     registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), parent.clone());
@@ -633,12 +633,12 @@ async fn subagent_keeper_uses_custom_interval() {
     let req = PreparedRequest {
         session_id: SessionId::new("child-iv"),
         run_id: RunId::new("r"),
-        step_id: harness_types::StepId::new("s"),
+        step_id: StepId::new("s"),
         provider_id: ProviderId::new("test"),
         model_id: "one".into(),
         tier: Tier::Low,
         thinking: ThinkingLevel::Off,
-        quota_bucket_id: harness_types::QuotaBucketId::new("test"),
+        quota_bucket_id: QuotaBucketId::new("test"),
         system_layers: vec![],
         messages: vec![],
         tools_schema: json!({}),
@@ -664,12 +664,12 @@ async fn subagent_cache_rollover_uses_only_the_latest_window_sample() {
     let req = PreparedRequest {
         session_id: SessionId::new("child-iv"),
         run_id: RunId::new("r"),
-        step_id: harness_types::StepId::new("s"),
+        step_id: StepId::new("s"),
         provider_id: ProviderId::new("test"),
         model_id: "one".into(),
         tier: Tier::Low,
         thinking: ThinkingLevel::Off,
-        quota_bucket_id: harness_types::QuotaBucketId::new("test"),
+        quota_bucket_id: QuotaBucketId::new("test"),
         system_layers: vec![],
         messages: vec![],
         tools_schema: json!({}),
@@ -696,7 +696,7 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let clock = Arc::new(harness_types::ManualClock::new(now));
     let f = Fixture::with_clock(clock.clone());
     let create = |id| f.service.session_create(&f.admin,
-        super::w11_review_tests::command(id, json!({"workspace_id":"isolated"})))
+        w11_review_tests::command(id, json!({"workspace_id":"isolated"})))
         .unwrap()["session_id"].as_str().unwrap().to_owned();
     let due = create("keeper-due");
     let expired = create("keeper-expired");
@@ -715,7 +715,7 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     "#).unwrap();
     let profile = f._dir.path().join("claude-profile");
     let registry = &f.service.registry;
-    registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
         bridge_script: Some(script), claude_config_dir: Some(profile.clone()), ..Default::default()
     })));
     registry.register(ProviderEntry { id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),

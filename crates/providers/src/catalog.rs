@@ -66,7 +66,7 @@ pub fn user_key_names(prefix:&str)->Vec<String> {
     names
 }
 /// Delete only the configured local credential reference; never print its value.
-pub fn delete_user_key(name:&str)->std::result::Result<(),String> {
+pub fn delete_user_key(name:&str)->Result<(),String> {
     if name.is_empty() || !name.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') {return Err("invalid key reference".into());}
     #[cfg(windows)] {
         let status=harness_process::command("powershell.exe").env_remove("PSModulePath").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')")]).status().map_err(|_|"credential deletion failed")?;
@@ -297,8 +297,8 @@ pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<Strin
 
 #[cfg(test)]
 fn parse_agy_models_command_result(
-    output: std::result::Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
-) -> std::result::Result<Vec<String>, String> {
+    output: Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
+) -> Result<Vec<String>, String> {
     match output {
         Err(_) => Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into()),
         Ok(Err(e)) => Err(format!("AGY 不可用，无法执行 agy models：{e} / AGY unavailable")),
@@ -323,7 +323,7 @@ fn parse_agy_models_command_result(
 }
 
 /// 执行 `agy models` 拉取 AGY 聊天模型 ID（仅在手动重新检测时调用）。
-pub async fn discover_agy_models() -> std::result::Result<Vec<String>, String> {
+pub async fn discover_agy_models() -> Result<Vec<String>, String> {
     let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
     command.arg("models");
     match probe_cli(command, Duration::from_secs(20)).await {

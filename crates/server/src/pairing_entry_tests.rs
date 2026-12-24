@@ -155,7 +155,7 @@ async fn local_browser_reuses_persisted_identity_rotates_credentials_and_preserv
         session = next_session;
         browser = next_browser;
     }
-    server.auth = auth::Auth::new(server.auth.store.clone());
+    server.auth = Auth::new(server.auth.store.clone());
     // 无会话 Cookie 仍可凭持久标识复用，但仅限本机登录入口 / Identifier reuse is restricted to local login.
     let (grant, _, _) = browser_grant(browser_login(&server, "/auth/local/browser", Some(&browser), json!({}), false).await).await;
     assert_eq!(grant["device_id"], first["device_id"]);

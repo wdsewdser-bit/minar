@@ -69,8 +69,10 @@ unused_qualifications = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
-# Argument lists and enum sizes are reviewed case by case; the lints only produced local allows.
+# Argument lists and value sizes are reviewed case by case; the lints only produced local allows.
+field_reassign_with_default = "allow"
 large_enum_variant = "allow"
+result_large_err = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
 

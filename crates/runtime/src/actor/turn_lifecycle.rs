@@ -1413,7 +1413,7 @@ where
         PreparedRequest {
             session_id: self.session_id.clone(), run_id: turn.run_id.clone(), step_id: key.clone(),
             provider_id: target.provider_id.clone(), model_id: target.model_id.clone(),
-            tier: target.tier, thinking: harness_types::ThinkingLevel::Off,
+            tier: target.tier, thinking: ThinkingLevel::Off,
             quota_bucket_id: QuotaBucketId(format!("{}:default", target.provider_id.0)),
             system_layers: vec!["Decide whether an assistant is stuck in a tool-failure loop. Reply with exactly two lines. Line 1: 'VERDICT: loop' if the failures repeat with no sign of change or the approach cannot work, or 'VERDICT: progressing' if the errors differ or are correctable. Line 2: 'HINT: ' plus one sentence telling the assistant how to correct course (for a loop, why it is one). Do not call tools.".into()],
             messages: vec![Message {
@@ -1641,7 +1641,6 @@ where
                             }
                         }
                         self.continue_after_step_output(turn, output).await;
-                        return;
                     }
                 }
             }
@@ -1657,7 +1656,7 @@ where
                         .into_iter()
                         .filter(|(_, res)| res.output != "__DEFER_EFFORT_TO_ACTOR__")
                         .map(|(tc, res)| Block::ToolResult {
-                            content: super::model_tool_text(&tc.name, res.output),
+                            content: model_tool_text(&tc.name, res.output),
                             call_id: tc.call_id,
                             is_error: res.is_error,
                             images: res.images,
@@ -1737,7 +1736,7 @@ where
                         slump_escalation: escalation_record,
                     });
                     tool_result_blocks.push(Block::ToolResult {
-                        content: super::model_tool_text(&tc.name, res.output),
+                        content: model_tool_text(&tc.name, res.output),
                         call_id: tc.call_id,
                         is_error: res.is_error,
                         images: res.images,
@@ -2758,7 +2757,7 @@ pub(super) const SAFETY_BLOCK_NOTICE_API: &str = "上一次请求被提供方安
 #[test]
 fn partial_receipt_prunes_only_delivered_child() {
     let dir=tempfile::tempdir().unwrap();
-    let store=harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+    let store=Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
     store.write_with(|tx,_| {
         tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','w','w',1);
             INSERT INTO stream(id,kind) VALUES('s','session');
@@ -2776,7 +2775,7 @@ fn partial_receipt_prunes_only_delivered_child() {
     assert_eq!(req.job_notification_meta.unwrap()["applied_file_changes"],2);
 }
 
-pub(super) fn prune_read_reports(store: &harness_store::Store, sid: &str, request: &mut TurnRequest) -> Result<(),RuntimeError> {
+pub(super) fn prune_read_reports(store: &Store, sid: &str, request: &mut TurnRequest) -> Result<(),RuntimeError> {
     let ids = &mut request.job_notification_ids;
     let Some(meta) = request.job_notification_meta.as_mut().filter(|m| m["kind"] == "job.subagent" && ids.len()>1) else {return Ok(())};
     let keep = store.read_with(|c| harness_store::job_notifications::pending_receipt_indices(c,sid,ids))?;
@@ -2794,7 +2793,7 @@ pub(super) fn prune_read_reports(store: &harness_store::Store, sid: &str, reques
     next["id"]=serde_json::json!(ids[0]);
     next["summary"]=serde_json::json!(kept.iter().filter_map(|j|j["summary"].as_str()).collect::<Vec<_>>().join(" · "));
     next["applied_file_changes"]=serde_json::json!(kept.iter().fold(0u64,|n,j|n.saturating_add(j["applied_file_changes"].as_u64().unwrap_or_default())));
-    if kept.len()>1 { next["jobs"]=serde_json::Value::Array(kept); }
+    if kept.len()>1 { next["jobs"]=Value::Array(kept); }
     *meta=next;
     request.user_content=vec![Block::Text{text:prompt.clone()}];
     request.user_input=prompt;

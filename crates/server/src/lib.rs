@@ -98,7 +98,7 @@ impl Server {
     }
 
     /// 仅从已绑定监听器生成手机链接，保留配置顺序 / Build phone links only from bound listeners, in configuration order.
-    fn phone_pair_info(&self, code: &str, expires: i64) -> serde_json::Value {
+    fn phone_pair_info(&self, code: &str, expires: i64) -> Value {
         let entries = self.lan_entries.read().expect("LAN entry lock");
         let base = entries.iter().flatten().next();
         let pair_url = base.map(|base| format!("{base}/#p={}", code.replace('-', "")));

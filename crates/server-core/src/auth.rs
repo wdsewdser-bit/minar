@@ -918,7 +918,7 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
         }
         let mut needed = 0;
         GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut data = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
         let ok = GetTokenInformation(
             token,
             TokenUser,

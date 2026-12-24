@@ -99,23 +99,6 @@ pub(super) fn tail_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
-#[cfg(test)]
-mod tail_tests {
-    use super::*;
-
-    #[test]
-    fn stderr_tail_respects_utf8_boundaries() {
-        // 9000 bytes; the naive cut at len - 8192 lands inside a character.
-        let cjk = "中".repeat(3000);
-        let tail = tail_utf8_bytes(&cjk, 8192);
-        assert!(tail.len() <= 8192 && tail.ends_with('中'));
-        let lossy = String::from_utf8_lossy(&[0xFF; 9000]).into_owned();
-        let tail = tail_utf8_bytes(&lossy, 8192);
-        assert!(tail.len() <= 8192 && tail.chars().all(|c| c == '\u{FFFD}'));
-        assert_eq!(tail_utf8_bytes("short", 8192), "short");
-    }
-}
-
 /// 无状态/流式 `agy` `stream-json` 解析器 / Stateful parser for `agy` stream-json output lines.
 pub struct AgyStreamParser {
     model_id: String,
@@ -325,7 +308,6 @@ impl AgyStreamParser {
         })));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_tool_step(
         &mut self,
         call_suffix: Option<usize>,
@@ -756,5 +738,22 @@ impl AgyStreamParser {
             }));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn stderr_tail_respects_utf8_boundaries() {
+        // 9000 bytes; the naive cut at len - 8192 lands inside a character.
+        let cjk = "中".repeat(3000);
+        let tail = tail_utf8_bytes(&cjk, 8192);
+        assert!(tail.len() <= 8192 && tail.ends_with('中'));
+        let lossy = String::from_utf8_lossy(&[0xFF; 9000]).into_owned();
+        let tail = tail_utf8_bytes(&lossy, 8192);
+        assert!(tail.len() <= 8192 && tail.chars().all(|c| c == '\u{FFFD}'));
+        assert_eq!(tail_utf8_bytes("short", 8192), "short");
     }
 }

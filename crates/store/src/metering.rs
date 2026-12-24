@@ -50,7 +50,6 @@ pub fn record_usage_in_tx(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn upsert_usage_in_tx(
     tx: &Transaction<'_>,
     run: &str,
@@ -328,7 +327,7 @@ impl RequestMeter {
             session_id: r.session_id.clone(), run_id: r.run_id.clone(), step_id: r.step_id.clone(),
             provider_id: r.provider_id.clone(), model_id: r.model_id.clone(), tier: r.tier,
             thinking: r.thinking, quota_bucket_id: r.quota_bucket_id.clone(),
-            system_layers: vec![], messages: vec![], tools_schema: serde_json::Value::Null,
+            system_layers: vec![], messages: vec![], tools_schema: Value::Null,
             max_output_tokens: r.max_output_tokens,
         }
     }

@@ -64,7 +64,7 @@ struct HostSnapshot {
     images: Vec<harness_types::ToolImage>,
     tracked: bool,
     slump: Vec<Option<harness_runtime::SlumpSignal>>,
-    summary: super::run_code_host::HSummaryTracker,
+    summary: run_code_host::HSummaryTracker,
 }
 
 impl HostSnapshot {
@@ -569,7 +569,7 @@ impl SessionToolRunner {
             let mut hot_files = host.h_summary.take_hot_files();
             for change in &report.changes {
                 if !change.is_unchanged() {
-                    super::run_code_host::upsert_hot_file_in_batch(
+                    run_code_host::upsert_hot_file_in_batch(
                         &mut hot_files,
                         &change.path,
                         &change.after_rev_short,

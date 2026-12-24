@@ -70,9 +70,9 @@ async fn cold_start_compensates_an_uncommitted_file_rewind() {
 
     struct LostProcess;
     impl RestoreApplyHook for LostProcess {
-        fn before_apply(&self, _: &std::path::Path) -> std::io::Result<()> { Ok(()) }
+        fn before_apply(&self, _: &Path) -> std::io::Result<()> { Ok(()) }
         fn before_store_commit(&self) -> std::result::Result<(), StoreError> { Err(StoreError::ChannelClosed) }
-        fn before_compensate(&self, _: &std::path::Path) -> std::io::Result<()> {
+        fn before_compensate(&self, _: &Path) -> std::io::Result<()> {
             Err(std::io::Error::other("process disappeared before compensation"))
         }
     }

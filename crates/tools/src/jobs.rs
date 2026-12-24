@@ -391,7 +391,7 @@ pub struct JobRegistry {
 /// 热部署排空信号：flag 为 true 表示正在排空，started 在排空开始时唤醒阻塞中的 wait。
 #[derive(Clone)]
 pub struct HotDrainSignal {
-    pub flag: Arc<std::sync::atomic::AtomicBool>,
+    pub flag: Arc<AtomicBool>,
     pub started: Arc<tokio::sync::Notify>,
 }
 
@@ -429,7 +429,7 @@ impl JobRegistry {
             let notified = signal.started.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if signal.flag.load(std::sync::atomic::Ordering::Acquire) { return; }
+            if signal.flag.load(Ordering::Acquire) { return; }
             notified.await;
         }
     }

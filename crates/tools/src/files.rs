@@ -50,10 +50,10 @@ static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 type PathWriteLocks = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
 static PATH_WRITE_LOCKS: LazyLock<PathWriteLocks> = LazyLock::new(Mutex::default);
 
-fn canonical_lock_parent(path: &Path) -> std::io::Result<PathBuf> {
+fn canonical_lock_parent(path: &Path) -> io::Result<PathBuf> {
     let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     match fs::canonicalize(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match (path.parent(), path.file_name()) {
                 (Some(parent), Some(leaf)) => Ok(canonical_lock_parent(parent)?.join(leaf)),
                 _ => Err(error),
@@ -328,7 +328,7 @@ fn resolve_workspace_path_impl(
                             cur_rel = canon_rel;
                         }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
                         // 尚未存在的末端组件：仍保持在后续 '..' / verify_existing_ancestor 控制下。
                     }
                     Err(err) => return Err(ToolsError::Io(err)),
@@ -383,7 +383,7 @@ fn verify_existing_ancestor(
     let meta = loop {
         match fs::symlink_metadata(&probe) {
             Ok(m) => break Some(m),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if !probe.pop() {
                     break None;
                 }
@@ -1669,7 +1669,7 @@ pub(crate) fn prepare_write_bytes(
                     ),
                     json!({
                         "path": wp.display,
-                        "expected_rev": serde_json::Value::Null,
+                        "expected_rev": Value::Null,
                         "actual_rev_short": short,
                         "actual_blake3": full,
                         "slice": {
@@ -1702,8 +1702,8 @@ pub(crate) fn prepare_write_bytes(
                     json!({
                         "path": wp.display,
                         "expected_rev": exp,
-                        "actual_rev_short": serde_json::Value::Null,
-                        "actual_blake3": serde_json::Value::Null,
+                        "actual_rev_short": Value::Null,
+                        "actual_blake3": Value::Null,
                     }),
                 ));
             }
@@ -2031,7 +2031,7 @@ fn unix_replacement_stages_private_file_contents_with_private_permissions() {
 pub fn atomic_remove_file(abs_path: &Path) -> Result<(), ToolsError> {
     match fs::remove_file(abs_path) {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(ToolsError::Io(err)),
     }
 }
@@ -2048,7 +2048,7 @@ pub(crate) fn atomic_remove_file_cas(
     fire_test_cancel_hook("before_atomic_remove");
     match fs::remove_file(abs_path) {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(ToolsError::rejected(
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ToolsError::rejected(
             RejectionCode::StaleRevision,
             format!("target {} disappeared before atomic delete", abs_path.display()),
             json!({ "path": abs_path.display().to_string(), "expected_blake3": expected_before_blake3 }),
@@ -2778,8 +2778,7 @@ mod tests {
             vec![EditHunk { start: 1, end: 1, old_anchor: "foo".to_owned(), new_text: "bar".to_owned() }],
             &rev,
         )
-        .err()
-        .expect("ambiguous anchor must still be rejected");
+        .expect_err("ambiguous anchor must still be rejected");
         assert!(format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch"), "{err:?}");
     }
 
@@ -2797,7 +2796,7 @@ mod tests {
         assert!(err.to_string().contains("found 2"), "{err}");
         let err = prepare_edit(tmp.path(), "o.rs", vec![
             EditHunk { start: 2, end: 4, old_anchor: "}\n}".into(), new_text: "X".into() },
-        ], &rev).err().expect("overlapping duplicate anchor must be rejected");
+        ], &rev).expect_err("overlapping duplicate anchor must be rejected");
         assert!(is_mismatch(&err), "{err:?}");
         // CRLF 文件 + LF 锚点走换行回退路径，同样拒绝；范围外重定位也不得选中其一。
         let crlf = b"a\r\n}\r\n}\r\n}\r\n";
@@ -2806,7 +2805,7 @@ mod tests {
         for (start, end) in [(2, 4), (1, 1)] {
             let err = prepare_edit(tmp.path(), "c.rs", vec![
                 EditHunk { start, end, old_anchor: "}\n}".into(), new_text: "X".into() },
-            ], &rev).err().expect("overlapping duplicate anchor must be rejected");
+            ], &rev).expect_err("overlapping duplicate anchor must be rejected");
             assert!(is_mismatch(&err), "{err:?}");
         }
         assert_eq!(anchor_matches("\u{e9}\u{e9}\u{e9}", "\u{e9}\u{e9}"), (2, vec![0, 2]));

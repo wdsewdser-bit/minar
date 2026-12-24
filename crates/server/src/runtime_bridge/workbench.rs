@@ -1851,7 +1851,7 @@ impl RuntimeService {
             .to_owned();
 
         // Serialize active messages & context spec blobs outside the write transaction.
-        let mut msg_blobs: Vec<(harness_types::Message, harness_types::BlobRef)> = Vec::new();
+        let mut msg_blobs: Vec<(Message, harness_types::BlobRef)> = Vec::new();
         for msg in &reconstructed.window_messages {
             let bytes = serde_json::to_vec(msg)?;
             let blob_ref = self.store.put_blob(&bytes, "application/json")?;
@@ -1958,13 +1958,13 @@ impl RuntimeService {
                     let fork_tag = &new_sid_tx[..new_sid_tx.len().min(12)];
                     for (idx, (msg, blob_ref)) in msg_blobs.iter().enumerate() {
                         seq += 1;
-                        let ev_id = format!("evt_fork_msg_{}_{}", idx, &new_sid_tx);
+                        let ev_id = format!("evt_fork_msg_{}_{}", idx, new_sid_tx);
                         let forked_msg_id = format!("fork_{}_{}_{}", fork_tag, idx, msg.id.as_str());
                         let role_str = match msg.role {
-                            harness_types::Role::User => "user",
-                            harness_types::Role::Assistant => "assistant",
-                            harness_types::Role::Tool => "tool",
-                            harness_types::Role::System => "system_squash",
+                            Role::User => "user",
+                            Role::Assistant => "assistant",
+                            Role::Tool => "tool",
+                            Role::System => "system_squash",
                         };
                         // Replay decodes the full event; a missing field drops the message from the model window.
                         let payload = json!({
@@ -1985,8 +1985,8 @@ impl RuntimeService {
                         // The branch owns images and tool artifacts too, so they outlive the parent session.
                         for block in &msg.blocks {
                             let (images, blob): (&[harness_types::ToolImage], _) = match block {
-                                harness_types::Block::Image { blob, .. } => (&[], Some(blob)),
-                                harness_types::Block::ToolResult { images, artifact_ref, .. } => (images, artifact_ref.as_ref()),
+                                Block::Image { blob, .. } => (&[], Some(blob)),
+                                Block::ToolResult { images, artifact_ref, .. } => (images, artifact_ref.as_ref()),
                                 _ => continue,
                             };
                             for blob in images.iter().map(|image| &image.blob).chain(blob) {
@@ -2332,7 +2332,7 @@ mod tests {
             complete: true,
         })
         .unwrap();
-        crate::runtime_bridge::persistence::append_internal_event(
+        append_internal_event(
             &f.service.dispatcher,
             &sid,
             "message.finalized",
@@ -2361,7 +2361,7 @@ mod tests {
         }
 
         let window = |id: &str| {
-            harness_runtime::rewind::reconstruct_session_context_from_events(store, &SessionId::new(id))
+            reconstruct_session_context_from_events(store, &SessionId::new(id))
                 .unwrap()
                 .window_messages
         };
@@ -2525,7 +2525,7 @@ mod tests {
             .clone();
         let res = runner
             .execute(
-                harness_types::CallId::new("call-image-deny"),
+                CallId::new("call-image-deny"),
                 "run_code".into(),
                 json!({
                     "code": "return h.image_gen({ prompt: 'fox', path: 'fox.png' });"
@@ -2567,7 +2567,7 @@ mod tests {
             .clone();
         let res = runner
             .execute(
-                harness_types::CallId::new("call-deliver-deny"),
+                CallId::new("call-deliver-deny"),
                 "run_code".into(),
                 json!({
                     "code": "return h.makefun_deliver({ competition: 'demo', repo: '.' });"

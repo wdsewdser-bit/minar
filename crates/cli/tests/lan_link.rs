@@ -179,7 +179,7 @@ async fn connect(
     origin: Option<&str>,
     cookie: Option<&str>,
     bearer: Option<&str>,
-) -> std::result::Result<Ws, tungstenite::Error> {
+) -> Result<Ws, tungstenite::Error> {
     let mut request = format!("ws://{ip}:{port}/rpc")
         .into_client_request()
         .unwrap();

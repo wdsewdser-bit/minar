@@ -262,8 +262,8 @@ impl ChangeJournal {
         workspace_root: &Path,
     ) -> Result<(WorkspaceId, SessionId), ToolsError> {
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let workspace_id = WorkspaceId::new(crate::journal::persistent_id(&format!("tools-ws-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
-        let session_id = SessionId::new(crate::journal::persistent_id(&format!("tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let workspace_id = WorkspaceId::new(persistent_id(&format!("tools-ws-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let session_id = SessionId::new(persistent_id(&format!("tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
         let now_ms = now_unix_ms();
 
         let root_display = workspace_root.to_string_lossy().replace('\\', "/");
@@ -287,7 +287,7 @@ impl ChangeJournal {
             policy_json: json!({}),
             settings_json: json!({}),
             created_at_ms: now_ms,
-            event_id: EventId::new(crate::journal::persistent_id(&format!("ev-tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
+            event_id: EventId::new(persistent_id(&format!("ev-tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
             command: None,
         })?;
 
@@ -338,7 +338,7 @@ impl ChangeJournal {
             None => None,
         };
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let change_id = ChangeId::new(crate::journal::persistent_id(&format!("chg-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let change_id = ChangeId::new(persistent_id(&format!("chg-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
 
         if let Some(ctx) = &self.session_ctx {
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -355,7 +355,7 @@ impl ChangeJournal {
                 after_bytes: None,
                 unified_diff: String::new(),
                 phase: ChangePhase::Prepared.as_str().to_owned(),
-                event_id: EventId::new(crate::journal::persistent_id(&format!("ev-fc-prep-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
+                event_id: EventId::new(persistent_id(&format!("ev-fc-prep-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                 at_ms: now_unix_ms(),
             }, bridge_origin.clone())?;
         }
@@ -418,7 +418,7 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let event_id = EventId::new(crate::journal::persistent_id(&format!("ev-fc-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+            let event_id = EventId::new(persistent_id(&format!("ev-fc-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
             let now_ms = now_unix_ms();
             match self.store.complete_prepared_file_change(
                 CompletePreparedFileChangeRequest {
@@ -502,7 +502,7 @@ impl ChangeJournal {
 
         if let Some(ctx) = &self.session_ctx {
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let ev_id = EventId::new(crate::journal::persistent_id(&format!("ev-fc-uncertain-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+            let ev_id = EventId::new(persistent_id(&format!("ev-fc-uncertain-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
             let now_ms = now_unix_ms();
             let transitioned = self
                 .store
@@ -584,14 +584,14 @@ impl ChangeJournal {
             let _ = self.store.append_event_idempotent(
                 IdempotentCommand {
                     device_id,
-                    command_id: CommandId::new(crate::journal::persistent_id(&format!("cmd-preflight-{batch_id}-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
+                    command_id: CommandId::new(persistent_id(&format!("cmd-preflight-{batch_id}-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                     method: "file.preflight".to_owned(),
                     params_hash,
                     expected_seq: None,
                     created_at_ms: now_ms,
                 },
                 AppendEventRequest {
-                    event_id: EventId::new(crate::journal::persistent_id(&format!("ev-preflight-{batch_id}-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
+                    event_id: EventId::new(persistent_id(&format!("ev-preflight-{batch_id}-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                     stream_id: StreamId::new(ctx.session_id.as_str()),
                     event_type: "file.preflight".to_owned(),
                     event_version: 1,
@@ -788,7 +788,7 @@ impl ChangeJournal {
                     after_bytes: restored_before_bytes,
                     unified_diff: String::new(),
                     phase: ChangePhase::Restored.as_str().to_owned(),
-                    event_id: EventId::new(crate::journal::persistent_id(&format!("ev-fc-restore-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
+                    event_id: EventId::new(persistent_id(&format!("ev-fc-restore-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                     at_ms: now_unix_ms(),
                 })?;
             }

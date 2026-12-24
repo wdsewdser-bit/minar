@@ -578,13 +578,13 @@ pub fn reconstruct_session_context_up_to(
     }
 
     // Context blobs stay immutable; normalize repaired IDs after replaying snapshots.
-    let aliases: std::collections::BTreeMap<String, String> = store.read_with(|c| {
+    let aliases: BTreeMap<String, String> = store.read_with(|c| {
         let mut q = c.prepare("SELECT duplicate_id,canonical_id FROM message_alias WHERE session_id=?1")?;
         let rows = q.query_map([session_id.as_str()], |r| Ok((r.get(0)?,r.get(1)?)))?;
         Ok(rows.collect::<Result<_,_>>()?)
     })?;
     for messages in [&mut window_messages, &mut tower_state.recent_skeletal_history] {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for message in messages.iter_mut() {
             if let Some(id) = aliases.get(message.id.as_str()) { message.id = MessageId::new(id); }
         }

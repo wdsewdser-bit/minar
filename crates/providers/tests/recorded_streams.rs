@@ -1236,7 +1236,7 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
 #[test]
 fn refusal_streams_emit_each_part_once_and_keep_final_only_refusals() {
     use harness_providers::{chat_completions::ChatCompletionsStreamDecoder, responses::ResponsesStreamDecoder, stream::{SseEvent, SseEventDecoder}};
-    fn collect(decoder: &mut impl SseEventDecoder, frames: &[serde_json::Value]) -> String {
+    fn collect(decoder: &mut impl SseEventDecoder, frames: &[Value]) -> String {
         frames.iter().flat_map(|v| decoder.on_sse_event(SseEvent { event: None, data: v.to_string(), id: None, retry_ms: None }).unwrap())
             .filter_map(|e| match e { ModelEvent::TextDelta { text } => Some(text), _ => None }).collect::<Vec<_>>().concat()
     }
@@ -1548,9 +1548,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
     assert!(matches!(rsp_ev.last(), Some(Err(ProviderError::Protocol { .. }))));
 
     // 3. Chat Completions: tool_calls 无 [DONE]/finish_reason -> 报 Protocol 错误且不刷新 ToolCall
-    let cc_incomplete = concat!(
-        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_x\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\"}}]},\"finish_reason\":null}]}\n\n"
-    );
+    let cc_incomplete = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_x\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\"}}]},\"finish_reason\":null}]}\n\n";
     let cc_ev = collect_model_events(sse_bytes_to_model_stream(
         chunked_byte_stream(cc_incomplete.as_bytes().to_vec(), 8),
         harness_providers::ChatCompletionsStreamDecoder::new(QuotaBucketId::new("openai:api")),
@@ -2049,7 +2047,7 @@ fn deepseek_effort_metadata_and_compatible_wire_protocols() {
     }]));
     assert_eq!(caps["deepseek-flash"].supported_thinking_levels, Some(vec![Off, Low, High, Max]));
     assert_eq!(caps["deepseek-flash"].default_thinking, Some(High));
-    let table = harness_providers::CapabilityTable::default();
+    let table = CapabilityTable::default();
     assert_eq!(table.get("deepseek", "deepseek-flash").unwrap().supported_thinking_levels, vec![Off, Low, Medium, High, Max]);
     let anthropic = AnthropicProvider::new(anthropic_test_config());
     let responses = ResponsesProvider::new(responses_test_config());

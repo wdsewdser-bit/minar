@@ -287,7 +287,7 @@ impl Keeper {
         let now = crate::clock_util::now(clock);
         let wall = clock.now_ms();
         let age = wall.saturating_sub(saved.started_ms);
-        let at = |ms| now.checked_sub(std::time::Duration::from_millis(wall.saturating_sub(ms).max(0) as u64));
+        let at = |ms| now.checked_sub(Duration::from_millis(wall.saturating_sub(ms).max(0) as u64));
         let started = at(saved.started_ms);
         let paused = if age < 0 { Some("clock_changed".into()) }
             else if age as u64 >= ttl_secs.saturating_mul(1000) || started.is_none() { Some("ttl_expired".into()) }
@@ -375,7 +375,7 @@ impl Keeper {
         p: &Policy,
         running: bool,
         quota: Option<f64>,
-        elapsed: impl Fn(Instant) -> std::time::Duration,
+        elapsed: impl Fn(Instant) -> Duration,
     ) -> Option<String> {
         if let Some(r) = &p.blocked_reason {
             return Some(r.clone());
@@ -440,7 +440,7 @@ impl Keeper {
         p: &Policy,
         running: bool,
         quota: Option<f64>,
-        elapsed: impl Fn(Instant) -> std::time::Duration,
+        elapsed: impl Fn(Instant) -> Duration,
     ) -> bool {
         self.reason_with(p, running, quota, &elapsed).is_none()
             && self.rate_limit_wait_ms(&elapsed) == 0

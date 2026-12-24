@@ -521,7 +521,7 @@ pub fn execute_bash(
             Some(&on_pid),
         ).map_err(ToolsError::Io)
     }
-    .map_err(|err| {
+    .inspect_err(|err| {
         if owns_job {
             jobs.finish_job(
                 &job_id,
@@ -531,7 +531,6 @@ pub fn execute_bash(
                 Some(json!({ "spawn_error": err.to_string() })),
             );
         }
-        err
     })?;
     Ok(render_bash(outcome, opts, features, jobs, store, job_id, owns_job))
 }

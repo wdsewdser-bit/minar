@@ -5,7 +5,7 @@ use super::*;
 
 const MAX_PARTS: usize = 16;
 const MAX_BYTES: usize = 16 * 1024;
-const MAX_DRAIN: std::time::Duration = std::time::Duration::from_millis(4);
+const MAX_DRAIN: Duration = Duration::from_millis(4);
 
 trait Fragment {
     fn fragment(&mut self) -> Option<(bool, &mut String)>;

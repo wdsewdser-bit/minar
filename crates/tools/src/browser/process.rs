@@ -118,7 +118,7 @@ impl LocalProcess {
         #[cfg(windows)]
         {
             let _ = self.job.terminate(1);
-            return self.job.wait_until_empty(Duration::from_secs(2));
+            self.job.wait_until_empty(Duration::from_secs(2))
         }
         #[cfg(not(windows))]
         {

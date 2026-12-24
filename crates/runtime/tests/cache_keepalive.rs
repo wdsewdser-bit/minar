@@ -376,7 +376,7 @@ async fn real_request_cancels_probe_instead_of_waiting() {
         .await
         .expect("user turn must not wait for the cache probe")
         .unwrap();
-    assert_eq!(outcome.status, harness_types::events::RunStatus::Succeeded);
+    assert_eq!(outcome.status, events::RunStatus::Succeeded);
     assert_eq!(b.fake.recorded_requests().len(), 2);
     let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
     assert_eq!(snapshot.pending_turns, 0);

@@ -623,8 +623,8 @@ fn convert_anthropic_messages(
                             replayed_native_thinking = true;
                         }
                     }
-                    "redacted_thinking" => {
-                        if item.payload.get("data").and_then(Value::as_str).is_some() {
+                    "redacted_thinking"
+                        if item.payload.get("data").and_then(Value::as_str).is_some() => {
                             let mut obj = item.payload.clone();
                             if let Some(m) = obj.as_object_mut() {
                                 m.insert("type".to_owned(), json!("redacted_thinking"));
@@ -632,7 +632,6 @@ fn convert_anthropic_messages(
                             blocks_out.push(obj);
                             replayed_native_thinking = true;
                         }
-                    }
                     _ => {}
                 }
             }

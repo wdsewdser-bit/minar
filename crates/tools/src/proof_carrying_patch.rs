@@ -387,7 +387,7 @@ fn load_artifact<T: DeserializeOwned>(
     if bytes.len() > MAX_ARTIFACT_BYTES || compute_blake3(&bytes).0 != hash {
         return Err(unavailable());
     }
-    Ok(serde_json::from_slice(&bytes).map_err(|_| unavailable())?)
+    serde_json::from_slice(&bytes).map_err(|_| unavailable())
 }
 
 pub(crate) fn record_verification_receipt(

@@ -533,7 +533,7 @@ impl SessionToolRunner {
             let mut result = runner
                 .execute_once(call_id.clone(), name.clone(), input.clone(), cancel.clone())
                 .await;
-            crate::runtime_bridge::tool_images::retain(&runner,&call_id,&name,&mut result);
+            tool_images::retain(&runner,&call_id,&name,&mut result);
             if name == "subagent" || result.is_behavior_soft_reject() {
                 return result;
             }
@@ -684,7 +684,7 @@ impl SessionToolRunner {
         const SOURCE_EXTENSIONS: [&str; 12] = [
             "rs", "ts", "tsx", "js", "mjs", "cjs", "py", "json", "toml", "md", "txt", "sh",
         ];
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut sections = Vec::new();
         for detail in failures {
             let Some(arguments) = detail.lines().find_map(|line| line.strip_prefix("Arguments: ")) else {
@@ -807,7 +807,7 @@ impl SessionToolRunner {
     }
 
     pub(super) async fn child_results(&self, input: &Value, cancel: &CancellationToken,
-        keeper: Option<(&super::keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>)
+        keeper: Option<(&keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>)
         -> std::result::Result<(Value, usize), String> {
         let waiting = input["action"] == "wait";
         let names: Vec<String> = match input.get("names").filter(|_| waiting) {
@@ -1309,7 +1309,7 @@ output,
         } else if let Some(meta) = resumed_meta.as_ref() {
             meta.tier
         } else if let Some(kind) = default_kind {
-            let defaults = match super::session_settings::ultra_default_tiers(&self.store) {
+            let defaults = match session_settings::ultra_default_tiers(&self.store) {
                 Ok(defaults) => defaults,
                 Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
             };
@@ -1327,7 +1327,7 @@ output,
         let target = if let Some(ov) = &self.child_override {
             let target = &ov.target;
             Ok((target.provider_id.to_string(), target.model_id.clone(), thinking_to_str(target.default_thinking).to_owned()))
-        } else if let Some(ref meta) = resumed_meta.as_ref().filter(|m| !explicit_tier && !m.provider_id.is_empty() && !m.model_id.is_empty()) {
+        } else if let Some(meta) = resumed_meta.as_ref().filter(|m| !explicit_tier && !m.provider_id.is_empty() && !m.model_id.is_empty()) {
             let default_thinking = serde_json::to_value(meta.thinking).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "medium".to_owned());
             Ok((meta.provider_id.clone(), meta.model_id.clone(), default_thinking))
         } else {
@@ -1693,7 +1693,7 @@ output,
                             if entry.kind == "agy" && registry.session_agy_gateway_enabled(&self.session_id) {
                                 true
                             } else {
-                                crate::runtime_bridge::tool_images::visible_with_table(
+                                tool_images::visible_with_table(
                                     &registry.capability_table(),
                                     &entry,
                                     &model_id,
@@ -1729,7 +1729,7 @@ output,
                                 "automatic": automatic,
                                 "trigger": trigger,
                                 "trigger_reason": trigger_reason,
-                                "brief": bounded(&brief_base, 12000),
+                                "brief": bounded(brief_base, 12000),
                                 "context": actual_context,
                                 "context_fallback_reason": context_fallback_reason,
                                 "resumed": is_resume,
@@ -2054,7 +2054,7 @@ output,
         let wake = bg_job.is_some_and(|job| {
             // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
             let job_state = if explicitly_cancelled { "cancelled" } else { status };
-            let exact = (job_state == "succeeded").then(|| super::team_receipts::current_exact_ticket(
+            let exact = (job_state == "succeeded").then(|| team_receipts::current_exact_ticket(
                 &self.store, &self.workspace_root, &job.child, &job.id)).flatten();
             subagent_background::finish(job, &self.dispatcher, job_state, terminal_event, &parent_output, total_changes, finished_at, exact).unwrap_or_else(|error| {
                 eprintln!("background subagent {} could not persist completion: {error}", job.child);
@@ -2089,7 +2089,6 @@ output,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn subagent_work(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -2151,7 +2150,7 @@ output,
                 let has_live = agy.session_conversation_id(&child_id).is_some();
                 let restored = if has_live {
                     true
-                } else if let Some(persisted) = crate::runtime_bridge::checkpoints::load_backend_resume(
+                } else if let Some(persisted) = load_backend_resume(
                     &self.store,
                     &entry.kind,
                     &child_id,
@@ -2161,7 +2160,7 @@ output,
                     false
                 };
                 if !restored {
-                    let summary = sessions::build_child_history_fallback_summary(
+                    let summary = build_child_history_fallback_summary(
                         &self.store,
                         &child_id,
                         &legacy_events,
@@ -2198,7 +2197,7 @@ output,
                 activity.touch();
                 if !persisted_resume_ref {
                     if let Some(conv_id) = agy.session_conversation_id(&child_id) {
-                        crate::runtime_bridge::checkpoints::persist_backend_resume(
+                        checkpoints::persist_backend_resume(
                             &self.store,
                             &entry.kind,
                             &child_id,
@@ -2251,7 +2250,7 @@ output,
                 }
             }
             if let Some(conv_id) = agy.session_conversation_id(&child_id) {
-                crate::runtime_bridge::checkpoints::persist_backend_resume(
+                checkpoints::persist_backend_resume(
                     &self.store,
                     &entry.kind,
                     &child_id,

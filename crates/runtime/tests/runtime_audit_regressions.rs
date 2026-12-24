@@ -498,7 +498,7 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
     let mut direct = TowerEngine::new(ContextAssemblyConfig::default());
     let caps = RequestCapabilities::native_api(300);
     let d1 = direct.assemble_request(&features, &caps, &[], &[], &[], true);
-    direct.upsert_note(harness_context::LedgerNoteEntry {
+    direct.upsert_note(LedgerNoteEntry {
         id: "n-1".into(),
         kind: "decision".into(),
         task_key: Some("k".into()),
@@ -1820,7 +1820,7 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     // At window transition (SkeletalHandoff), expired unpinned images MUST fold per image_ttl_turns=2.
     let compact = actor
         .compact(harness_runtime::ActorCompactRequest {
-            mode: harness_types::rpc::CompactMode::SkeletalHandoff,
+            mode: CompactMode::SkeletalHandoff,
             target_checkpoint_id: None,
             explicit_squash_requested: false,
         })

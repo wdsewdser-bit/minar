@@ -86,7 +86,7 @@ async fn failed_step_after_measured_step_keeps_reported_window_size() {
         .with_context_config(context);
     let actor = SessionActorHandle::spawn(config, backend, Arc::new(FakeToolRunner::new())).unwrap();
     let out = actor.submit_turn(TurnRequest::new("work")).await;
-    assert!(!matches!(&out, Ok(o) if o.status == harness_types::events::RunStatus::Succeeded), "second step must fail");
+    assert!(!matches!(&out, Ok(o) if o.status == events::RunStatus::Succeeded), "second step must fail");
     let snap = actor.context_snapshot().await.unwrap();
     assert_eq!(snap.last_canonical_input_usage.expect("reported usage kept").total_input_tokens, 174_939);
     assert_eq!(snap.window_usage_source, WindowUsageSource::ReportedCanonical);

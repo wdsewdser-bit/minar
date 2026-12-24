@@ -87,7 +87,6 @@ macro_rules! insert_blob_in_tx {
     }};
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_context_spec_payload(
     state: &TowerStateSnapshot,
     reason: ContextActivationReason,

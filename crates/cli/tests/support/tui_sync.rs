@@ -26,9 +26,9 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     tui.change("thinking", "off").await.unwrap();
     tui.change("baseline_tier", "low").await.unwrap();
     tui.state.input = "OUTPUT_TEST from TUI".into();
-    tui.handle_key(crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Enter,
-        crossterm::event::KeyModifiers::NONE,
+    tui.handle_key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
     ))
     .await
     .unwrap();
@@ -154,9 +154,9 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     .unwrap();
     tui.send("OUTPUT_TEST queued by TUI").await.unwrap();
     assert!(!tui
-        .handle_key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('c'),
-            crossterm::event::KeyModifiers::CONTROL
+        .handle_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
         ))
         .await
         .unwrap());

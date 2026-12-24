@@ -536,7 +536,6 @@ impl State {
         assistant(session, id, text, reasoning, false, None);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn live_delta(
         &mut self,
         sid: &str,

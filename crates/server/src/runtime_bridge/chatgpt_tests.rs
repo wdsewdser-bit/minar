@@ -65,7 +65,7 @@ async fn builtin_chatgpt_cannot_be_replaced_with_custom_endpoint_and_quota_is_dy
 #[harness_fixture_test::test]
 async fn chatgpt_rpc_methods_are_registered_dispatched_and_manage_scoped() {
     let f = Fixture::new();
-    let allowlist = crate::auth::Allowlist::new(
+    let allowlist = auth::Allowlist::new(
         vec!["127.0.0.1:29999".into()],
         vec!["http://127.0.0.1:29999".into()],
     )

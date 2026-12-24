@@ -16,11 +16,11 @@ pub struct ClaudeStreamParser {
     pub(super) claude_session_id: Option<String>,
     pub(super) open_tool_ids: HashSet<String>,
     pub(super) last_assistant_uuid: Option<String>,
-    partial_text_blocks: std::collections::HashSet<u64>,
+    partial_text_blocks: HashSet<u64>,
     stream_message_id: String,
     streamed_text: HashMap<String, HashMap<u64,String>>,
     snapshot_text: HashMap<String, HashMap<usize, String>>,
-    partial_thinking_blocks: std::collections::HashSet<u64>,
+    partial_thinking_blocks: HashSet<u64>,
     #[serde(default)]
     streamed_thinking: HashMap<String, HashMap<u64, String>>,
     #[serde(default)]
@@ -169,7 +169,7 @@ impl ClaudeStreamParser {
                     }
                 }
                 "tail_strip_cache_check" => {
-                    out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item:harness_types::NativeItem {backend:"claude-bridge".into(),kind:event_name.into(),payload:data.clone()} })));
+                    out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item:NativeItem {backend:"claude-bridge".into(),kind:event_name.into(),payload:data.clone()} })));
                 }
                 "warning" => {
                     let code = data
@@ -324,7 +324,7 @@ impl ClaudeStreamParser {
                     }
                 }
                 "tail_stripped" => {
-                    out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item:harness_types::NativeItem {backend:"claude-bridge".into(),kind:"tail_stripped".into(),payload:data.clone()} })));
+                    out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item:NativeItem {backend:"claude-bridge".into(),kind:"tail_stripped".into(),payload:data.clone()} })));
                     if data.get("changed").and_then(Value::as_bool) == Some(true) {
                         let stripped = data
                             .get("strippedBlocks")

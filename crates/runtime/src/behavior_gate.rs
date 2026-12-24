@@ -691,7 +691,6 @@ impl BehaviorGate {
     }
 
     /// 执行后结果评价（用于 `MicroHintOnly` 等仅提示规则，绝不触发软拒绝）。
-    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_post_result(
         &mut self,
         features: &HarnessFeatures,

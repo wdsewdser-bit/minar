@@ -466,7 +466,7 @@ pub(super) enum BridgeOutputFrame {
     StdoutClosed(Option<String>),
 }
 
-pub(super) type RpcResult = std::result::Result<Value, ProviderError>;
+pub(super) type RpcResult = Result<Value, ProviderError>;
 
 pub(super) type TurnChannel = (u64, mpsc::UnboundedSender<BridgeOutputFrame>);
 

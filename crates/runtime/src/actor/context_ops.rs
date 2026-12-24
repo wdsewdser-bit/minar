@@ -186,7 +186,7 @@ where
     }
 
     pub(super) fn apply_context_sample(&mut self, tokens: u64) {
-        self.last_canonical_input_usage = Some(harness_context::HandoffInputUsage {
+        self.last_canonical_input_usage = Some(HandoffInputUsage {
             total_input_tokens: tokens,
             cache_write_known: false,
             known_cache_write_tokens: None,

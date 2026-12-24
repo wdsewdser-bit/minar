@@ -69,7 +69,7 @@ async fn rewind_then_stop_then_missing_anchor_recovers_with_durable_reason() {
 }
 
 async fn rewind_then_stop_and_restart(missing_after_stop: bool) {
-    let f=super::w11_review_tests::Fixture::new();
+    let f=w11_review_tests::Fixture::new();
     let script=f._dir.path().join("fake-claude.mjs");
     std::fs::write(&script,r#"
 import readline from 'node:readline';
@@ -93,10 +93,10 @@ if(r.op==='send_turn'||r.op==='rewind'){
     f.service.registry.set_claude_bridge(bridge.clone());
     f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
     let sid=f.create();
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("seed-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed context"}]}))).await.unwrap();
+    f.service.turn_send(&f.admin,w11_review_tests::command("seed-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed context"}]}))).await.unwrap();
     f.finalized(&sid).await;
     let cp=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("extra-before-real-revert",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"discard this extra turn"}]}))).await.unwrap();
+    f.service.turn_send(&f.admin,w11_review_tests::command("extra-before-real-revert",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"discard this extra turn"}]}))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").len()<2{tokio::task::yield_now().await;}}).await.unwrap();
     let native = bridge.claude_session_id(&sid).unwrap();
     let cwd = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
@@ -104,24 +104,24 @@ if(r.op==='send_turn'||r.op==='rewind'){
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     let write_anchor = |anchor| std::fs::write(&transcript, format!("{}\n", json!({"type":"assistant","uuid":anchor,"sessionId":native,"message":{"content":[{"type":"text","text":"seed context"}]}}))).unwrap();
     write_anchor("different-anchor");
-    let revert = |id| super::w11_review_tests::command(id,json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}));
+    let revert = |id| w11_review_tests::command(id,json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}));
     let before = f.seq(&sid);
     let error = f.service.session_context_mutate(&f.admin,"session.revert",revert("missing-w16d")).await.unwrap_err();
     assert_eq!(error.message, "UNSAFE_REWIND_ANCHOR");
     assert_eq!(f.seq(&sid), before);
     write_anchor("anchor-1");
     f.service.session_context_mutate(&f.admin,"session.revert",revert("rewind-w16d")).await.unwrap();
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("hang-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"HANG_W16D"}]}))).await.unwrap();
+    f.service.turn_send(&f.admin,w11_review_tests::command("hang-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"HANG_W16D"}]}))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async{while bridge.active_turn_run_id(&sid).is_none(){tokio::task::yield_now().await;}}).await.unwrap();
     let run=bridge.active_turn_run_id(&sid).unwrap();
-    f.service.turn_interrupt(&f.admin,super::w11_review_tests::command("stop-w16d",json!({"session_id":sid,"run_id":run,"reason":"user_stop"}))).await.unwrap();
+    f.service.turn_interrupt(&f.admin,w11_review_tests::command("stop-w16d",json!({"session_id":sid,"run_id":run,"reason":"user_stop"}))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").len()<3{tokio::task::yield_now().await;}}).await.unwrap();
     // 停止后模拟桥接进程回收，保留未 ACK 的已接受激活 / Reap bridge after stop; retain the unacknowledged accepted activation.
     bridge.close_session(&sid);
     assert!(bridge.claude_session_id(&sid).is_none());
     if missing_after_stop { write_anchor("different-anchor"); }
     assert!(pending_backend_context(&f.service.store,&sid,"claude-bridge").unwrap().is_some());
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("resume-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
+    f.service.turn_send(&f.admin,w11_review_tests::command("resume-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(8),async{while f.events(&sid,"run.finished").len()<4{tokio::task::yield_now().await;}}).await.unwrap();
     assert_eq!(f.events(&sid,"run.finished").last().unwrap()["status"],"succeeded");
     let warnings = f.events(&sid,"provider.warning");
@@ -137,7 +137,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
     assert!(!f.events(&sid,"provider.warning").iter().any(|v|v["message"].as_str().is_some_and(|m|m.contains("此前对话历史对该后端不可见"))));
     assert!(pending_backend_context(&f.service.store,&sid,"claude-bridge").unwrap().is_none());
     for index in 0..2 {
-        f.service.turn_send(&f.admin,super::w11_review_tests::command(&format!("after-recovery-{index}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"follow-up without repeating context"}]}))).await.unwrap();
+        f.service.turn_send(&f.admin,w11_review_tests::command(&format!("after-recovery-{index}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"follow-up without repeating context"}]}))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(8),async {while f.events(&sid,"run.finished").len()<4+index {tokio::task::yield_now().await;}}).await.unwrap();
         assert_eq!(f.events(&sid,"message.finalized").iter().rev().find(|m|m["role"]=="assistant").unwrap()["text"],"CONTEXT_OK");
     }
@@ -149,7 +149,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
 async fn provider_direct_key_is_write_only_persistent_replaceable_and_deleted() {
     use axum::{routing::get, Json, Router};
     use harness_providers::chatgpt::keyring::ProviderKeySlot;
-    let f = super::w11_review_tests::Fixture::new();
+    let f = w11_review_tests::Fixture::new();
     let path = f._dir.path().join("provider-fixture.json");
     let registry = &f.service.registry;
     registry.configure_catalog(path.clone(), vec![]);
@@ -197,7 +197,7 @@ async fn provider_direct_key_is_write_only_persistent_replaceable_and_deleted() 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn provider_save_requires_manage_preserves_config_and_checks_immediately(){
     let clock = Arc::new(harness_types::ManualClock::new(1_000));
-    let f=super::w11_review_tests::Fixture::with_clock(clock.clone());let path=f._dir.path().join("config.json");
+    let f=w11_review_tests::Fixture::with_clock(clock.clone());let path=f._dir.path().join("config.json");
     std::fs::write(&path,r#"{"schema_version":16,"lan":{"enabled":true,"addresses":["10.0.0.2"]},"extra":"keep"}"#).unwrap();
     f.service.registry.configure_catalog(path.clone(),vec![]);
     let params=json!({"provider":{"id":"fixture","kind":"chat_completions","base_url":"http://127.0.0.1:1/v1","api_key_env":"HARNESS_KEY_W16D_UNSET","models":["fixture-flash"]}});
@@ -213,14 +213,14 @@ async fn provider_save_requires_manage_preserves_config_and_checks_immediately()
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models(){
     use std::io::{Read,Write};
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();
+    let f=w11_review_tests::Fixture::new();let sid=f.create();
     let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
     let worker=std::thread::spawn(move||{for _ in 0..2 {let(mut s,_)=listener.accept().unwrap();let mut b=[0;8192];let n=s.read(&mut b).unwrap();assert!(String::from_utf8_lossy(&b[..n]).starts_with("GET /v1/models "));let body=r#"{"data":[{"id":"flash"}]}"#;write!(s,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();}});
     let p=harness_providers::catalog::ProviderConfig{id:"command".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}/v1"),api_key_env:"PATH".into(),models:vec![], ..Default::default()};
     f.service.registry.configure_catalog(f._dir.path().join("catalog.json"),vec![p]);
     let checked=f.service.registry.check_provider("command").await.unwrap();assert_eq!(checked["connectivity"],"reachable");assert_eq!(checked["conversation_status"],"unverified");
     let fingerprint=f.service.registry.catalog.fingerprint("command");
-    f.service.registry.catalog.observe("command",&fingerprint,&Err(harness_types::ProviderError::AuthRequired{message:"HTTP 401: expired key".into()}),Some(&f.service.store),&f.service.dispatcher,&sid);
+    f.service.registry.catalog.observe("command",&fingerprint,&Err(ProviderError::AuthRequired{message:"HTTP 401: expired key".into()}),Some(&f.service.store),&f.service.dispatcher,&sid);
     let disabled=f.service.registry.catalog_list()["items"][0].clone();assert_eq!(disabled["available"],false);assert_eq!(disabled["conversation_status"],"auth_invalid");assert!(disabled["reason"].as_str().unwrap().contains("command"));assert!(disabled["reason"].as_str().unwrap().contains("重新检测"));assert!(f.events(&sid,"provider.warning").iter().any(|v|v["code"]=="PROVIDER_AUTH_INVALID"));
     let restored=f.service.registry.recheck_provider("command").await.unwrap();assert_eq!(restored["available"],true);assert_eq!(restored["connectivity"],"reachable");assert_eq!(restored["conversation_status"],"unverified");worker.join().unwrap();
 }
@@ -228,7 +228,7 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
 // AGY and Claude sign in with an account: one failed sign-in is not an expired key and must not disable the provider for good.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provider() {
-    let f = super::w11_review_tests::Fixture::new();
+    let f = w11_review_tests::Fixture::new();
     let sid = f.create();
     let login = |id: &str, kind: &str| harness_providers::catalog::ProviderConfig { id: id.into(), kind: kind.into(), ..Default::default() };
     f.service.registry.configure_catalog(f._dir.path().join("catalog.json"), vec![login("agy", "agy"), login("claude-bridge", "claude-bridge")]);
@@ -236,7 +236,7 @@ async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provi
     for id in ["agy", "claude-bridge"] {
         let ready = json!({"provider_id": id, "available": true, "conversation_status": "ready"});
         catalog.set_test_state(id, ready.clone());
-        catalog.observe(id, &catalog.fingerprint(id), &Err(harness_types::ProviderError::AuthRequired { message: "please sign in again".into() }),
+        catalog.observe(id, &catalog.fingerprint(id), &Err(ProviderError::AuthRequired { message: "please sign in again".into() }),
             Some(&f.service.store), &f.service.dispatcher, &sid);
         assert_eq!(catalog.state_of(id), Some(ready), "{id}");
         let warnings = f.events(&sid, "provider.warning");
@@ -252,12 +252,12 @@ async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provi
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn native_http_401_preserves_input_and_marks_provider_auth_invalid(){
     use std::io::{Read,Write};
-    let f=super::w11_review_tests::Fixture::new();let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
-    let (done, done_rx) = tokio::sync::oneshot::channel();
+    let f=w11_review_tests::Fixture::new();let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
+    let (done, done_rx) = oneshot::channel();
     let worker=std::thread::spawn(move||{for step in 0..2 {let(mut s,_)=listener.accept().unwrap();let mut b=[0;32768];let n=s.read(&mut b).unwrap();let request=String::from_utf8_lossy(&b[..n]);let (status,body)=if step==0 {assert!(request.starts_with("GET /v1/models "));("200 OK",r#"{"data":[{"id":"one"}]}"#)}else{assert!(request.starts_with("POST /v1/chat/completions "));("401 Unauthorized",r#"{"error":{"message":"API key expired"}}"#)};write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();} let _ = done.send(());});
     let provider=harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}/v1"),api_key_env:"PATH".into(),models:vec!["one".into()], ..Default::default()};
     f.service.registry.configure_catalog(f._dir.path().join("catalog.json"),vec![provider]);f.service.registry.check_provider("test").await.unwrap();let sid=f.create();
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("auth-401-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"preserve my message"}]}))).await.unwrap();f.finalized(&sid).await;
+    f.service.turn_send(&f.admin,w11_review_tests::command("auth-401-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"preserve my message"}]}))).await.unwrap();f.finalized(&sid).await;
     if let Err(error) = tokio::time::timeout(Duration::from_secs(5), done_rx).await {
         let recent = f.service.store.list_events(&sid, 0, 1000).unwrap();
         let statuses: Vec<_> = recent.iter().filter(|e| e.event_type.contains("error") || e.event_type.contains("finished")).map(|e| (&e.event_type, &e.payload_json)).collect();
@@ -271,8 +271,8 @@ async fn native_http_401_preserves_input_and_marks_provider_auth_invalid(){
 // Acceptance and finalization share one user message, including idempotent retries.
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_successful_turn_has_one_canonical_user_message_even_after_retry(){
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();
-    let params=super::w11_review_tests::command("r2-one-input",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"one canonical message"}]}));
+    let f=w11_review_tests::Fixture::new();let sid=f.create();
+    let params=w11_review_tests::command("r2-one-input",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"one canonical message"}]}));
     let first=f.service.turn_send(&f.admin,params.clone()).await.unwrap();f.finalized(&sid).await;
     assert_eq!(f.service.turn_send(&f.admin,params).await.unwrap(),first);
     let inputs=f.events(&sid,"input.enqueued");assert_eq!(inputs.len(),1);
@@ -285,11 +285,11 @@ async fn r2_successful_turn_has_one_canonical_user_message_even_after_retry(){
 // Paired phone scopes lack exec; file revert denial is real authorization, not provider health.
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_file_revert_requires_exec_but_context_revert_does_not(){
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();f.service.turn_send(&f.admin,super::w11_review_tests::command("r2-revert-seed",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}))).await.unwrap();f.finalized(&sid).await;
+    let f=w11_review_tests::Fixture::new();let sid=f.create();f.service.turn_send(&f.admin,w11_review_tests::command("r2-revert-seed",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}))).await.unwrap();f.finalized(&sid).await;
     let mut paired=f.admin.clone();paired.scopes=vec![harness_types::DeviceScope::Read,harness_types::DeviceScope::Send,harness_types::DeviceScope::Approve];
     let cp=f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].clone();
-    for mode in ["files_only","both"]{let error=f.service.session_context_mutate(&paired,"session.revert",super::w11_review_tests::command(mode,json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}))).await.unwrap_err();assert_eq!(error.message,"FORBIDDEN");}
-    f.service.session_context_mutate(&paired,"session.revert",super::w11_review_tests::command("r2-context",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}))).await.unwrap();
+    for mode in ["files_only","both"]{let error=f.service.session_context_mutate(&paired,"session.revert",w11_review_tests::command(mode,json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}))).await.unwrap_err();assert_eq!(error.message,"FORBIDDEN");}
+    f.service.session_context_mutate(&paired,"session.revert",w11_review_tests::command("r2-context",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}))).await.unwrap();
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn permission_preview_shows_the_real_change_and_says_when_it_is_cut(){
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_permission_request_includes_file_path_and_bounded_preview(){
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();let details=tool_permission_preview(std::path::Path::new("."),"write",&json!({"path":"preview.txt","content":"hello preview"}));
+    let f=w11_review_tests::Fixture::new();let sid=f.create();let details=tool_permission_preview(Path::new("."),"write",&json!({"path":"preview.txt","content":"hello preview"}));
     let (id,_rx,_deadline)=f.service.permissions.request_permission_details(&sid,"r2-call","write",json!(["preview.txt"]),details).unwrap();
     let event=&f.events(&sid,"permission.requested")[0];assert_eq!(event["resources"][0],"preview.txt");assert_eq!(event["preview"],"hello preview");
     f.service.permissions.reply(&f.admin,&id,PermissionDecisionKind::Once).unwrap();assert_eq!(f.events(&sid,"permission.resolved").len(),1);
@@ -387,7 +387,7 @@ async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
 #[test]
 fn r2_repeated_input_concurrent_write_child() {
     let Ok(root) = std::env::var("HARNESS_R2_COMBINED_ROOT") else { return; };
-    let root = std::path::PathBuf::from(root);
+    let root = PathBuf::from(root);
     let store = Store::open(harness_store::StoreConfig::new(root.join("data"))).unwrap();
     let sid = std::env::var("HARNESS_R2_COMBINED_SID").unwrap();
     let round = std::env::var("HARNESS_R2_COMBINED_ROUND").unwrap();
@@ -411,7 +411,7 @@ fn r2_repeated_input_concurrent_write_child() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once() {
     const SENDS: usize = 4;
-    let f = super::w11_review_tests::Fixture::new();
+    let f = w11_review_tests::Fixture::new();
     let sid = f.create();
     std::fs::create_dir(f._dir.path().join("workspace")).unwrap();
     // Hold the first turn open until both fresh tool processes have finished: tool writes
@@ -419,7 +419,7 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "pending tools".into() }]);
-    let send = |index| super::w11_review_tests::command(
+    let send = |index| w11_review_tests::command(
         &format!("r2-identical-{index}"),
         json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"same repeated input"}]}),
     );
@@ -469,7 +469,7 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(inputs.len(), SENDS);
     assert_eq!(users.len(), SENDS);
-    let accepted_ids: std::collections::BTreeSet<_> = inputs.iter().map(|e| e["message_id"].as_str().unwrap()).collect();
+    let accepted_ids: BTreeSet<_> = inputs.iter().map(|e| e["message_id"].as_str().unwrap()).collect();
     assert_eq!(accepted_ids.len(), SENDS, "distinct commands must not dedupe identical text");
     for (input, user) in inputs.iter().zip(&users) {
         assert_eq!(input["text"], "same repeated input");
@@ -490,9 +490,9 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
 // The durable idempotency key is (device_id, command_id), never message text.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
-    let f = super::w11_review_tests::Fixture::new();
+    let f = w11_review_tests::Fixture::new();
     let sid = f.create();
-    let params = super::w11_review_tests::command("r2-same-key", json!({
+    let params = w11_review_tests::command("r2-same-key", json!({
         "session_id": sid, "skip_prefetch": true,
         "content": [{"type": "text", "text": "one accepted input"}]
     }));
@@ -524,11 +524,11 @@ async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_user_message_upsert_by_canonical_id_is_idempotent() {
     use harness_runtime::{persist_turn_commit, StoreTurnCommitRequest, TowerStateSnapshot};
-    let f = super::w11_review_tests::Fixture::new();
+    let f = w11_review_tests::Fixture::new();
     let sid = f.create();
     let message = Message {
         id: harness_types::MessageId::new("accepted-canonical-id"), seq: 0, role: Role::User,
-        blocks: vec![harness_types::events::Block::Text { text: "same accepted message".into() }],
+        blocks: vec![Block::Text { text: "same accepted message".into() }],
         extracted_notes: vec![], skeletal_summary: "same accepted message".into(),
         canonical_bytes_ref: None, source: Provenance::User { device_id: DeviceId::new(&f.admin.id) },
         is_pinned: false, complete: true, native_items: vec![],
@@ -557,13 +557,13 @@ async fn r2_user_message_upsert_by_canonical_id_is_idempotent() {
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_paired_single_user_device_can_revert_files_and_both() {
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();
+    let f=w11_review_tests::Fixture::new();let sid=f.create();
     let now=auth::now_ms();
     let (code,_)=auth::Auth::new(f.service.store.clone()).create_pair_short(&f.admin,vec![harness_types::DeviceScope::Read,harness_types::DeviceScope::Send,harness_types::DeviceScope::Approve,harness_types::DeviceScope::Exec],120,now).unwrap();
     let auth=auth::Auth::new(f.service.store.clone());
     let (_,token)=auth.consume(&code,"own phone","web",false,now).unwrap();let phone=auth.by_token(&token,now).unwrap();
     assert!(phone.scopes.contains(&harness_types::DeviceScope::Exec));
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("exec-seed",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}))).await.unwrap();f.finalized(&sid).await;
+    f.service.turn_send(&f.admin,w11_review_tests::command("exec-seed",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}))).await.unwrap();f.finalized(&sid).await;
     let cp=f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].clone();
     for mode in ["files_only","both"] {
         let root=f.service.resolve_workspace_path("isolated").unwrap();
@@ -571,14 +571,14 @@ async fn r2_paired_single_user_device_can_revert_files_and_both() {
         gateway.attach_session(WorkspaceId::new("isolated"),SessionId::new(&sid));
         gateway.write("paired-revert.txt","own file",harness_tools::WriteOptions::default()).unwrap();
         assert!(root.join("paired-revert.txt").exists());
-        f.service.session_context_mutate(&phone,"session.revert",super::w11_review_tests::command(mode,json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}))).await.unwrap();
+        f.service.session_context_mutate(&phone,"session.revert",w11_review_tests::command(mode,json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}))).await.unwrap();
         assert!(!root.join("paired-revert.txt").exists());
     }
 }
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn e_fable_dropdown_id_survives_session_storage_and_sdk_wire_without_alias() {
-    let f=super::w11_review_tests::Fixture::new();
+    let f=w11_review_tests::Fixture::new();
     let script=f._dir.path().join("fake-fable.mjs");
     std::fs::write(&script,r#"
 import fs from 'node:fs';import readline from 'node:readline';
@@ -594,19 +594,19 @@ if(r.op==='send_turn'){fs.appendFileSync(new URL('./model-wire.jsonl',import.met
     let (models,_)=harness_providers::catalog::merge_claude_models(vec!["claude-fable-5-1".into()]);
     let selected=models.iter().find(|m|m.as_str()=="claude-fable-5-2").unwrap();
     f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:models.clone(),has_key:true,provider:None});
-    let sid=f.service.session_create(&f.admin,super::w11_review_tests::command("fable-session",json!({"workspace_id":"isolated","baseline_tier":"low","explicit_model":format!("test/{selected}"),"thinking":"low"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid=f.service.session_create(&f.admin,w11_review_tests::command("fable-session",json!({"workspace_id":"isolated","baseline_tier":"low","explicit_model":format!("test/{selected}"),"thinking":"low"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
     let stored:String=f.service.store.read_with(|c|Ok(c.query_row("SELECT model_id FROM session WHERE id=?1",[&sid],|r|r.get(0))?)).unwrap();assert_eq!(stored,*selected);
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("fable-fixture",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"no real model call"}]}))).await.unwrap();f.finalized(&sid).await;
+    f.service.turn_send(&f.admin,w11_review_tests::command("fable-fixture",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"no real model call"}]}))).await.unwrap();f.finalized(&sid).await;
     let wire:Value=serde_json::from_str(std::fs::read_to_string(f._dir.path().join("model-wire.jsonl")).unwrap().trim()).unwrap();assert_eq!(wire["model"],*selected);
     let assistant=f.events(&sid,"message.finalized").into_iter().find(|e|e["role"]=="assistant").unwrap();assert_eq!(assistant["actual_model"],*selected);bridge.shutdown(Duration::from_secs(2)).await;
 }
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn e_usage_ttl_reads_persisted_last_request_and_actual_model_survives_reload() {
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();
+    let f=w11_review_tests::Fixture::new();let sid=f.create();
     assert!(f.service.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].is_null());
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"done".into()},ModelEvent::NativeItemCaptured{item:harness_types::NativeItem{backend:"fixture".into(),kind:"actual_model".into(),payload:json!({"model":"actual-fixture-version"})}}]);
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("cache-and-model",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"cache and actual model"}]}))).await.unwrap();f.finalized(&sid).await;
+    f.service.turn_send(&f.admin,w11_review_tests::command("cache-and-model",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"cache and actual model"}]}))).await.unwrap();f.finalized(&sid).await;
     let replay=f.restart();let timeline=replay.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap();
     let assistant=timeline["messages"].as_array().unwrap().iter().find(|m|m["role"]=="assistant").unwrap();assert_eq!(assistant["actual_model"],"actual-fixture-version");
     let ttl=replay.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].as_i64().unwrap();assert!(ttl>0 && ttl<=300_000);
@@ -614,10 +614,10 @@ async fn e_usage_ttl_reads_persisted_last_request_and_actual_model_survives_relo
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn e_reasoning_delta_reaches_live_web_snapshot_before_finalization() {
-    let f=super::w11_review_tests::Fixture::new();let sid=f.create();let gate=Arc::new(tokio::sync::Notify::new());
+    let f=w11_review_tests::Fixture::new();let sid=f.create();let gate=Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap()=Some(gate.clone());
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ReasoningDelta{text:"visible thinking".into()}]);
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("thinking-live",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"think"}]}))).await.unwrap();
+    f.service.turn_send(&f.admin,w11_review_tests::command("thinking-live",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"think"}]}))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async {while f.service.dispatcher.live_message_ids(&sid).is_empty(){tokio::task::yield_now().await;}}).await.unwrap();
     let replay=f.service.dispatcher.begin(&f.admin,crate::replay::Subscribe{session_ids:vec![sid.clone()],include_global:false,mode:"baseline".into(),cursor:None}).unwrap();
     let blocks:Vec<_>=replay.notifications.iter().flat_map(|n|n["params"]["live_blocks"].as_array().into_iter().flatten()).collect();
@@ -689,7 +689,7 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
 "#).unwrap();
-    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
     }));
     f.service.registry.set_claude_bridge(bridge.clone());
@@ -757,7 +757,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
 "#).unwrap();
-    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
     }));
     f.service.registry.set_claude_bridge(bridge.clone());
@@ -839,7 +839,7 @@ return reply;
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
 "#).unwrap();
-    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
     }));
     f.service.registry.set_claude_bridge(bridge.clone());

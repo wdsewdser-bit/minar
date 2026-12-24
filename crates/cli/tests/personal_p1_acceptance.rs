@@ -365,7 +365,7 @@ impl TestHarness {
 
         // 等待本地端口就绪 / Wait for loopback listener readiness.
         for _ in 0..50 {
-            if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -386,7 +386,7 @@ impl TestHarness {
         origin: Option<&str>,
         body: Option<&str>,
     ) -> String {
-        let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -993,7 +993,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         let reqs = h.provider.take_requests();
                         if enabled {
                             assert!(reqs.iter().any(|req| req.tier == Tier::Med && req.model_id == "model-a" && req.run_id.as_str().contains("subagent")), "subagent must use med tier");
-                            let main_last = reqs.iter().filter(|req| !req.run_id.as_str().contains("subagent")).last().unwrap();
+                            let main_last = reqs.iter().filter(|req| !req.run_id.as_str().contains("subagent")).next_back().unwrap();
                             assert_eq!(main_last.model_id, "model-low");
                             let tool_out = tool_outputs(main_last).join("\n");
                             assert!(!tool_out.contains("ANTI-SLUMP SUBAGENT"));
@@ -1363,11 +1363,10 @@ fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
                 requests.last().unwrap().model_id,
                 "model-low"
             );
-            assert_eq!(
-                tool_outputs(requests.last().unwrap())
+            assert!(
+                !tool_outputs(requests.last().unwrap())
                     .join("\n")
-                    .contains("ANTI-SLUMP"),
-                false
+                    .contains("ANTI-SLUMP")
             );
         }
     });

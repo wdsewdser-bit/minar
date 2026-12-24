@@ -324,7 +324,7 @@ impl Driver {
             .and_then(|s| s.approvals.values().next())
             .cloned()
             .ok_or_else(|| Error::client("No pending approval"))?;
-        super::reply(&mut self.rpc, &approval, choice).await?;
+        reply(&mut self.rpc, &approval, choice).await?;
         // Only the authoritative permission.resolved event removes the card on every client.
         self.state.notice = "Approval submitted".into();
         Ok(())
@@ -779,7 +779,7 @@ impl Driver {
             KeyCode::F(6) => {
                 self.state.help_open = false;
                 let snapshot =
-                    super::settings::fetch(&self.rpc, super::settings::SettingsSection::All).await;
+                    settings::fetch(&self.rpc, settings::SettingsSection::All).await;
                 self.state.settings = Some(model::SettingsOverlay {
                     section_idx: 0,
                     scroll: 0,

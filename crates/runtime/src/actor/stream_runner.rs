@@ -107,7 +107,7 @@ pub(super) async fn execute_backend_step<B: RuntimeBackend>(
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled.into()),
             res = backend.run_step_with_dispatch(attempt, cancel.clone(), dispatch.clone(),
-                input_control.clone(), stable_prefix.clone()) => res?,
+                input_control.clone(), stable_prefix) => res?,
         };
         // A delivered next-step input is already in req; never claim it twice.
         if let Some(plan) = dispatch.take() { plan.confirm()?; }

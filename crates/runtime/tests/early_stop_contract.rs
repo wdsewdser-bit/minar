@@ -199,5 +199,5 @@ async fn empty_response_and_step_budget_do_not_call_decider() {
 async fn cancel_during_decision_remains_responsive_and_never_continues() {
     let started=Arc::new(Notify::new());let mut b=Backend::new(Some(1.0));b.started=Some(started.clone());b.release=Some(Arc::new(Notify::new()));b.fake.push_scripts([FakeStepScript::text("还需要做")]);let b=Arc::new(b);let actor=spawn(b.clone());
     let reply=actor.submit_turn_channel(TurnRequest::new("work")).await.unwrap();started.notified().await;
-    actor.cancel_active_turn().await.unwrap();let out=reply.await.unwrap().unwrap();assert_eq!(out.status,harness_types::events::RunStatus::Cancelled);assert_eq!(b.fake.recorded_requests().len(),1);assert!(!b.records.lock().unwrap()[0].2);actor.shutdown().await.unwrap();
+    actor.cancel_active_turn().await.unwrap();let out=reply.await.unwrap().unwrap();assert_eq!(out.status,events::RunStatus::Cancelled);assert_eq!(b.fake.recorded_requests().len(),1);assert!(!b.records.lock().unwrap()[0].2);actor.shutdown().await.unwrap();
 }

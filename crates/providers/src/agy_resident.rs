@@ -97,7 +97,7 @@ fn transcript_identity(file: &std::fs::File) -> Option<(u64, u128)> {
     }
     let mut info = FileIdInfo { volume: 0, id: [0; 16] };
     // SAFETY: the file handle remains open and info has the FILE_ID_INFO layout.
-    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 18, &mut info, std::mem::size_of::<FileIdInfo>() as u32) };
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 18, &mut info, size_of::<FileIdInfo>() as u32) };
     (ok != 0).then(|| (info.volume, u128::from_ne_bytes(info.id)))
 }
 

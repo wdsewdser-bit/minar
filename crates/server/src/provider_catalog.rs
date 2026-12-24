@@ -697,7 +697,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let r = registry.clone();
         std::thread::spawn(move || { let _ = tx.send(r.runtime_model_ids("chatgpt", "chatgpt", &[], &[])); });
-        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "runtime_model_ids blocked on the specs lock");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "runtime_model_ids blocked on the specs lock");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

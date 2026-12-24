@@ -464,7 +464,7 @@ fn only_domain_separated_hashes_are_stored() {
         .read_with(|c| {
             let mut q = c.prepare("SELECT token_hash FROM device ORDER BY id")?;
             let rows = q.query_map([], |r| r.get(0))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
         .unwrap();
     assert!(hashes.contains(&auth::digest(TOKEN_DOMAIN, &token)));
@@ -1411,7 +1411,7 @@ impl Running {
         token: Option<&str>,
         origin: Option<&str>,
         protocol: bool,
-    ) -> std::result::Result<Ws, tungstenite::Error> {
+    ) -> Result<Ws, tungstenite::Error> {
         let mut r = self.url.clone().into_client_request().unwrap();
         r.headers_mut()
             .insert("host", "127.0.0.1:8787".parse().unwrap());
@@ -2805,7 +2805,7 @@ async fn w17_r1_message_content_rpc_is_advertised_and_readable() {
 #[test]
 fn w17_r1_expanded_blobs_page_and_oversized_body_remains_readable() {
     let f = Fixture::new();
-    let texts = vec!["a".repeat(130 * 1024), "b".repeat(130 * 1024), "界".repeat(110 * 1024)];
+    let texts = ["a".repeat(130 * 1024), "b".repeat(130 * 1024), "界".repeat(110 * 1024)];
     for (i,text) in texts.iter().enumerate() {
         let message = json!({"id":format!("large-{i}"),"seq":i+1,"role":"user","blocks":[{"type":"text","text":text}],
             "extracted_notes":[],"skeletal_summary":"large","source":{"kind":"core_synthetic"},"is_pinned":false,"complete":true,"native_items":[]});

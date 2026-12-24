@@ -13,7 +13,7 @@ fn invalid(message: impl std::fmt::Display) -> ToolsError {
 }
 
 /// Everything that can be refused is refused here, before any quota is spent.
-fn plan(root: &std::path::Path, args: &Value) -> std::result::Result<(ImageRequest, Vec<WorkspacePath>), ToolsError> {
+fn plan(root: &Path, args: &Value) -> std::result::Result<(ImageRequest, Vec<WorkspacePath>), ToolsError> {
     let known = ["prompt", "path", "refs", "n", "force"];
     if let Some(key) = args.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
         return Err(invalid(format!("unknown option '{key}'; options are {}. Describe the shape (square, wide, tall) in the prompt", known.join(", "))));
@@ -55,7 +55,7 @@ fn plan(root: &std::path::Path, args: &Value) -> std::result::Result<(ImageReque
     Ok((ImageRequest { prompt: prompt.to_owned(), references }, targets))
 }
 
-pub(super) async fn generate(root: &std::path::Path, session: Option<&ChatGptSession>, args: &Value, cancel: &CancellationToken) -> std::result::Result<Value, ToolsError> {
+pub(super) async fn generate(root: &Path, session: Option<&ChatGptSession>, args: &Value, cancel: &CancellationToken) -> std::result::Result<Value, ToolsError> {
     let (request, targets) = plan(root, args)?;
     let session = session.ok_or_else(|| ToolsError::CapabilityUnsupported("CAPABILITY_UNSUPPORTED: image_gen is only available in the main session".into()))?;
     let results = futures_util::future::join_all(targets.iter().map(|_| session.generate_image(&request, cancel))).await;

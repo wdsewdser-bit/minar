@@ -41,18 +41,15 @@ pub(crate) trait TurnLifecycleHook: Send + Sync {
 /// Schedule specification for a workflow automation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Default)]
 pub(crate) enum ScheduleSpec {
     Hourly,
     Interval { minutes: u32 },
     Cron { expr: String },
+    #[default]
     Manual,
 }
 
-impl Default for ScheduleSpec {
-    fn default() -> Self {
-        Self::Manual
-    }
-}
 
 /// Persisted workflow automation definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -979,7 +976,7 @@ impl RuntimeService {
         device.require(harness_types::DeviceScope::Send)?;
         let cmd = parse_idempotent_command(device, "automation.run", &params)?;
         let _one_at_a_time = self.registry.makefun.manual_run.lock().await;
-        if let Some(replayed) = super::persistence::lookup_dedupe_async(&self.store, &cmd).await? {
+        if let Some(replayed) = persistence::lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
         let id = params

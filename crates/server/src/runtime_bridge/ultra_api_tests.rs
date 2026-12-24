@@ -90,7 +90,7 @@ async fn ultra_api_first_request_after_skeletal_rollover_uses_durable_offer() {
     let mut untouched=second.clone();
     untouched.messages.pop();
     let before=serde_json::to_vec(&untouched).unwrap();
-    assert!(super::super::provider_backend::append_team_offer(&mut untouched,None).is_none());
+    assert!(provider_backend::append_team_offer(&mut untouched,None).is_none());
     assert_eq!(serde_json::to_vec(&untouched).unwrap(),before);
 }
 
@@ -423,7 +423,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
         assert_eq!(card_state,"needs_work","the lead returned without passing its frozen check");
         assert_eq!(phase.as_deref(),Some("standby"));
         assert!(bridge.claude_session_id(&member).is_none(),"standby does not keep a bridge worker");
-        let native = super::checkpoints::load_backend_resume(&f.service.store,"claude-bridge",&member);
+        let native = load_backend_resume(&f.service.store,"claude-bridge",&member);
         assert_eq!(native.as_deref(),Some("synthetic-member"));
         f.service.turn_send(&f.admin, command("rework-sdk-ultra",json!({"session_id":sid,"skip_prefetch":true,
             "content":[{"type":"text","text":format!("REWORK:{lead}")}]}))).await.unwrap();
@@ -432,7 +432,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("second lead job resumed the original resident native thread");
-        assert_eq!(super::checkpoints::load_backend_resume(&f.service.store,"claude-bridge",&member),native);
+        assert_eq!(load_backend_resume(&f.service.store,"claude-bridge",&member),native);
         assert_eq!(f.events(&lead,"subagent.started").iter().filter(|e| e["child_id"]==member).count(),2);
     }
     bridge.shutdown(Duration::from_secs(2)).await;

@@ -392,13 +392,13 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
             let (program,args)=crate::browser::launcher(&url);
             if std::process::Command::new(program).args(args).spawn().is_err(){return Err(Error::client("Cannot open browser; use harness chatgpt login --device"));}
         }
-        let wait=async {loop {tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let wait=async {loop {tokio::time::sleep(Duration::from_secs(2)).await;
             let status=rpc.call("chatgpt.status",json!({})).await?;
             let state=string(&status,"login_state");
             if state=="complete" {println!("ChatGPT signed in. Select the chatgpt provider in settings.");return Ok(0);}
             if !state.starts_with("pending_"){return Err(Error::client(format!("ChatGPT sign-in did not complete: {}",one_line(&state))));}
         }};
-        return tokio::select!{r=tokio::time::timeout(std::time::Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
+        return tokio::select!{r=tokio::time::timeout(Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
 
     }
     if options.command == "settings" {
@@ -497,8 +497,8 @@ struct WakeWatch {
 }
 impl WakeWatch {
     /// Upper bounds only for servers that never answer; normal paths end on an event.
-    const DECISION: std::time::Duration = std::time::Duration::from_secs(15);
-    const WAKE: std::time::Duration = std::time::Duration::from_secs(90);
+    const DECISION: Duration = Duration::from_secs(15);
+    const WAKE: Duration = Duration::from_secs(90);
     fn note(&mut self, kind: &str) { if kind == "context.bridge_ledger" { self.ledger_seen = true; } }
     /// True when the CLI must keep listening for a continuation after a clean finish.
     fn finished(&mut self, clean: bool, now: tokio::time::Instant) -> bool {
@@ -738,7 +738,7 @@ impl RunEndpoint<'_> {
         *rpc = self.reconnect(async |replacement| {
             match replacement.start_subscription(sid, Some(cursor)).await {
                 Ok(_) => {}
-                Err(e) if matches!(e.kind, ErrorKind::Rpc(-32011 | -32012 | -32013)) => {
+                Err(e) if matches!(e.kind, ErrorKind::Rpc(-32013..=-32011)) => {
                     let accepted = replacement.start_subscription(sid, None).await?;
                     cursor.subscription_key = string(&accepted, "subscription_key");
                     // Keep de-duplication for expired cursors in the same log,

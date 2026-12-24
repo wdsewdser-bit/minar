@@ -253,7 +253,7 @@ impl Running {
         origin: Option<&str>,
         cookie: Option<&str>,
         bearer: Option<&str>,
-    ) -> std::result::Result<Ws, tungstenite::Error> {
+    ) -> Result<Ws, tungstenite::Error> {
         let mut r = format!("ws://127.0.0.1:{}/rpc", self.port)
             .into_client_request()
             .unwrap();
@@ -432,8 +432,7 @@ async fn unpaired_lan_requests_and_master_key_are_rejected() {
         let err = running
             .connect(LAN_HOST, origin, cookie, bearer)
             .await
-            .err()
-            .expect("unpaired LAN websocket must be rejected");
+            .expect_err("unpaired LAN websocket must be rejected");
         match err {
             tungstenite::Error::Http(resp) => {
                 assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{origin:?}")
@@ -677,8 +676,7 @@ async fn paired_lan_device_gets_ws_and_revocation_cuts_it_immediately() {
     let err = running
         .connect(LAN_HOST, Some(LAN_ORIGIN), Some(&cookie), None)
         .await
-        .err()
-        .expect("revoked device cannot reconnect");
+        .expect_err("revoked device cannot reconnect");
     match err {
         tungstenite::Error::Http(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
         other => panic!("unexpected handshake failure: {other:?}"),

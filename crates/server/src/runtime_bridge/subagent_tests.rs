@@ -342,7 +342,7 @@ anchor line 2
         .iter()
         .flat_map(|m| m.blocks.iter())
         .filter_map(|b| match b {
-            harness_types::Block::ToolResult { content, .. } => Some(content.as_str()),
+            Block::ToolResult { content, .. } => Some(content.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -353,16 +353,16 @@ anchor line 2
     let tail_msg = main_reqs[2].messages.last().expect("tail message");
     // With automatic windows enabled, evidence receipts coexist with the actionable final note.
     assert!(tail_msg.blocks.iter().any(|b| matches!(b,
-        harness_types::Block::HarnessNote { source, text } if source == "history" && text.contains("[#"))));
-    assert!(matches!(tail_msg.blocks.last(), Some(harness_types::Block::HarnessNote { source, text })
+        Block::HarnessNote { source, text } if source == "history" && text.contains("[#"))));
+    assert!(matches!(tail_msg.blocks.last(), Some(Block::HarnessNote { source, text })
         if source == "harness_runtime" && text.contains("SUBAGENT_DIAGNOSIS: fix exit code")));
-    assert_eq!(tail_msg.source, harness_types::Provenance::CoreSynthetic);
+    assert_eq!(tail_msg.source, Provenance::CoreSynthetic);
     assert!(matches!(main_reqs[2].messages.get(main_reqs[2].messages.len() - 2).map(|m| m.role), Some(Role::Tool)));
     let note_text = tail_msg
         .blocks
         .iter()
         .find_map(|b| match b {
-            harness_types::Block::HarnessNote { source, text } if source == "harness_runtime" => Some(text.as_str()),
+            Block::HarnessNote { source, text } if source == "harness_runtime" => Some(text.as_str()),
             _ => None,
         })
         .expect("tail message must contain Block::HarnessNote from harness_runtime");
@@ -939,7 +939,7 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     use harness_providers::{anthropic::{AnthropicConfig, AnthropicProvider}, chat_completions::{ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider}, RequestProvider};
     let sys = vec!["static-layer-1".to_owned(), "static-layer-2".to_owned()];
     let tools_schema = json!({"mode": "classic_tools", "tools": [{"name": "bash", "description": "run", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]});
-    let mk_msg = |id: &str, seq: u64, role: Role, blocks: Vec<Block>| harness_types::Message {
+    let mk_msg = |id: &str, seq: u64, role: Role, blocks: Vec<Block>| Message {
         id: harness_types::MessageId::new(id),
         seq,
         role,
@@ -947,7 +947,7 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
         extracted_notes: vec![],
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
-        source: harness_types::Provenance::CoreSynthetic,
+        source: Provenance::CoreSynthetic,
         is_pinned: false,
         complete: seq < 3,
         native_items: vec![],
@@ -1052,7 +1052,7 @@ async fn anti_slump_brief_includes_files_named_by_failed_commands() {
 }
 
 
-fn tiered_bindings(low: &str, med: &str) -> Vec<harness_types::TierBindingInfo> {
+fn tiered_bindings(low: &str, med: &str) -> Vec<TierBindingInfo> {
     [
         (Tier::Low, low, ThinkingLevel::Off),
         (Tier::Med, med, ThinkingLevel::Medium),
@@ -1060,10 +1060,10 @@ fn tiered_bindings(low: &str, med: &str) -> Vec<harness_types::TierBindingInfo> 
         (Tier::XHigh, "model-high", ThinkingLevel::XHigh),
     ]
     .into_iter()
-    .map(|(tier, model, th)| harness_types::TierBindingInfo {
+    .map(|(tier, model, th)| TierBindingInfo {
         tier,
-        primary: harness_types::TierBindingTarget {
-            provider_id: harness_types::ProviderId::new("tiered"),
+        primary: TierBindingTarget {
+            provider_id: ProviderId::new("tiered"),
             model_id: model.into(),
             default_thinking: th,
         },
@@ -1152,7 +1152,7 @@ async fn a_new_shipped_default_is_not_a_config_edit() {
     let retired = tiered_bindings("model-low", "model-med");
     let current = tiered_bindings("model-high", "model-med");
     let shipped: Vec<_> = retired[..1].iter().chain(&current).cloned().collect();
-    let sync = |config: &[harness_types::TierBindingInfo]| {
+    let sync = |config: &[TierBindingInfo]| {
         *f.service.default_bindings.lock().unwrap() = config.to_vec();
         f.service.sync_config_tiers(&shipped).unwrap()
     };
@@ -2001,7 +2001,7 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
         "description": "ping",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
     })];
-    let writable = super::subagent::build_writable_subagent_schema(&feat, &ext);
+    let writable = subagent::build_writable_subagent_schema(&feat, &ext);
     let writable_names: Vec<&str> = writable["tools"]
         .as_array()
         .unwrap()
@@ -2015,7 +2015,7 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
     for forbidden in ["subagent", "effort", "history"] {
         assert!(!writable_names.contains(&forbidden), "unexpected {forbidden} in {writable_names:?}");
     }
-    let api_writable = super::subagent::api::ChildSettings { readonly: false, max_rollovers: 2, native_claude: false }.schema_with_mcp(&feat, &ext);
+    let api_writable = subagent::api::ChildSettings { readonly: false, max_rollovers: 2, native_claude: false }.schema_with_mcp(&feat, &ext);
     let api_names: Vec<&str> = api_writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(api_names.contains(&"run_code"));
     assert!(api_names.contains(&"mcp__custom__ping"));
@@ -2146,7 +2146,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     let att_path = f.service.store.attachment(&sid, "att_parent_1").unwrap().unwrap().path(&f.service.store);
     std::fs::create_dir_all(att_path.parent().unwrap()).unwrap();
     std::fs::write(&att_path, png_bytes).unwrap();
-    let mut child_gw = harness_tools::ToolGateway::new(ws.clone(), f.service.store.clone(), feat.clone());
+    let mut child_gw = ToolGateway::new(ws.clone(), f.service.store.clone(), feat.clone());
     child_gw.attach_session(WorkspaceId::new("isolated"), SessionId::new("child-att-test"));
     child_gw.set_fallback_attachment_session(sid.clone());
     let (_, imgs) = child_gw.call_tool_with_images("read", json!({"path": att_path.to_string_lossy()}), None).unwrap();
@@ -2400,7 +2400,7 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
     assert_eq!(budget_events[0]["native"], "child-native-5");
     assert_eq!(budget_events[0]["rollovers"], 4);
     assert!(f.service.registry.agy_mcp().session_env(&child).is_err());
-    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-5"));
+    assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-5"));
 
     f.service.turn_send(&f.admin, command("claude-window-resume", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{child}")}]
@@ -2418,7 +2418,7 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
             && !s.contains("STALE_RESUME_WINDOW") && !s.contains("subagent_resume_fallback"))),
         "parent output: {:?}", messages.last().map(|e| &e["text"]));
     assert_eq!(f.events(&child, "context.bridge_handoff").len(), 6);
-    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
+    assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
     assert_eq!(notes(&sid), parent_notes);
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
@@ -2513,7 +2513,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     let txt1 = fin1["text"].as_str().unwrap();
     let child_id = txt1.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
     assert_eq!(
-        super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child_id).as_deref(),
+        load_backend_resume(&f.service.store, "claude-bridge", &child_id).as_deref(),
         Some("claude-native-123"),
         "native claude_session_id must be persisted for child"
     );
@@ -2564,8 +2564,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 
     // Pre-upgrade legacy <session>-subagent-<random> without session row / backend_resume
     let legacy_id = format!("{sid}-subagent-legacy999");
-    let now = crate::auth::now_ms();
-    super::append_observed_event(&f.service.dispatcher, &sid, "subagent.started", None, json!({
+    let now = auth::now_ms();
+    append_observed_event(&f.service.dispatcher, &sid, "subagent.started", None, json!({
         "call_id": "legacy-call-1",
         "child_id": legacy_id,
         "tier": "med",
@@ -2574,7 +2574,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         "readonly": true,
         "trigger_reason": "历史遗留子代理",
     }), None, now);
-    super::append_observed_event(&f.service.dispatcher, &sid, "tool.state", None, json!({
+    append_observed_event(&f.service.dispatcher, &sid, "tool.state", None, json!({
         "call_id": "legacy-call-1",
         "name": "subagent",
         "state": "completed",
@@ -2582,7 +2582,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         "brief": "检查遗留日志",
         "output": "LEGACY_OUTPUT_EVIDENCE",
     }), None, now + 1);
-    super::append_observed_event(&f.service.dispatcher, &sid, "subagent.completed", None, json!({
+    append_observed_event(&f.service.dispatcher, &sid, "subagent.completed", None, json!({
         "call_id": "legacy-call-1",
         "child_id": legacy_id,
         "summary": "LEGACY_SUMMARY_42",
@@ -2619,9 +2619,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         let settings = || f.service.store.read_with(|c| Ok(c.query_row(
             "SELECT settings_json FROM session WHERE id=?1", [&old_id], |r| r.get::<_, String>(0),
         )?)).map(|raw| serde_json::from_str::<Value>(&raw).unwrap()).unwrap();
-        super::sessions::insert_bridge_child_session(
+        sessions::insert_bridge_child_session(
             &f.service.dispatcher, &sid, &old_id, "cb", "claude-med", Tier::Med, ThinkingLevel::Medium,
-            &HarnessFeatures::default(), super::sessions::ChildSessionMeta {
+            &HarnessFeatures::default(), sessions::ChildSessionMeta {
                 name_base: "old-bridge", task_summary: "Old direct body", call_id: "old-direct-call",
                 trigger: "manual", trigger_reason: None, brief: "OLD_DIRECT_BRIEF", readonly: true, automatic: false,
             }, None,
@@ -2639,12 +2639,12 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
                 json!({"message_id":format!("{old_id}-{role}"),"role":role,"content_ref":blob,"text":text,
                     "extracted_notes":[],"finish":"stop","complete":true}), None, now).unwrap();
         }
-        super::persistence::append_finished_event(&f.service.dispatcher, &old_id, &old_run,
+        persistence::append_finished_event(&f.service.dispatcher, &old_id, &old_run,
             json!({"run_id":old_run,"status":"succeeded","reason":"completed","pending_input_ids":[]}), now).unwrap();
-        let replay = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&old_id)).unwrap();
+        let replay = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&old_id)).unwrap();
         assert!(replay.completed_turns > 0 || !replay.window_messages.is_empty(), "must exercise old rows with recoverable events");
         if let Some(native) = native {
-            super::checkpoints::persist_backend_resume(&f.service.store, "claude-bridge", &old_id, native, &old_run);
+            checkpoints::persist_backend_resume(&f.service.store, "claude-bridge", &old_id, native, &old_run);
         }
         service2.turn_send(&f.admin, command(&format!("res-old-direct-{idx}"), json!({
             "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{old_id}:FOLLOWUP_OLD_DIRECT")}]
@@ -2743,7 +2743,7 @@ async fn subagent_resume_api_history_and_errors() {
     assert_eq!(list()["items"][0]["model"], "model-high");
     let msgs_text: String = reqs2[0].messages.iter()
         .flat_map(|m| m.blocks.iter())
-        .filter_map(|b| match b { harness_types::Block::Text { text } => Some(text.as_str()), _ => None })
+        .filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(msgs_text.contains("FIRST_STEP_TASK"), "missing turn 1 user msg: {msgs_text}");
@@ -2801,14 +2801,14 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         append_internal_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     };
     ev("message.finalized", json!({"message_id": "m-task", "role": "user", "text": format!("原始任务：修复渲染管线。{}任务结尾", "细节".repeat(1500))}));
-    let short_history = sessions::build_child_history_fallback_summary(&f.service.store, &sid, &[]);
+    let short_history = build_child_history_fallback_summary(&f.service.store, &sid, &[]);
     assert!(short_history.ends_with("任务结尾"), "the first task gets the same budget in a short history");
     for i in 0..80 {
         ev("tool.state", json!({"state": "running", "name": "run_code", "call_id": format!("c{i}")}));
         ev("tool.state", json!({"state": "completed", "name": "run_code", "call_id": format!("c{i}"), "output": format!("第{i}步输出 {}", "结果".repeat(200))}));
     }
     ev("error.recorded", json!({"code": "TIMEOUT", "message_key": "最后一次失败：渲染超时"}));
-    let summary = sessions::build_child_history_fallback_summary(&f.service.store, &sid, &[]);
+    let summary = build_child_history_fallback_summary(&f.service.store, &sid, &[]);
     assert!(chars(&summary) <= 8000, "{}", chars(&summary));
     assert!(summary.starts_with("[user] 原始任务：修复渲染管线"), "{summary}");
     assert!(summary.contains("任务结尾\n[… earlier entries omitted …]"), "a 3000-character brief is kept whole");
@@ -2832,7 +2832,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         append_internal_event(&f.service.dispatcher, &short, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     }
     assert_eq!(
-        sessions::build_child_history_fallback_summary(&f.service.store, &short, &[]),
+        build_child_history_fallback_summary(&f.service.store, &short, &[]),
         "[user] 小任务\n[tool:bash] 命令失败\n[assistant] 已处理",
     );
 
@@ -2841,7 +2841,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     append_internal_event(&f.service.dispatcher, huge, "message.finalized", Some("r1"), json!({
         "message_id":"huge-brief", "role":"user", "text":format!("任务开头{}尾部验收", "细节".repeat(2_500))
     }), None, auth::now_ms()).unwrap();
-    let summary = sessions::build_child_history_fallback_summary(&f.service.store, huge, &[]);
+    let summary = build_child_history_fallback_summary(&f.service.store, huge, &[]);
     assert!(summary.starts_with("[user] 任务开头") && summary.contains("omitted") && summary.ends_with("尾部验收"));
 
     // 3. Legacy parent-stream events go through the same budget.
@@ -2850,7 +2850,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         legacy.push(("tool.state".to_owned(), json!({"brief": format!("第{i}轮任务"), "output": "输出".repeat(900)}).to_string(), 2 + i));
     }
     legacy.push(("subagent.failed".to_owned(), json!({"error": "最近失败"}).to_string(), 99));
-    let summary = sessions::build_child_history_fallback_summary(&f.service.store, "missing-child", &legacy);
+    let summary = build_child_history_fallback_summary(&f.service.store, "missing-child", &legacy);
     assert!(chars(&summary) <= 8000, "{}", chars(&summary));
     assert!(summary.starts_with("Trigger reason: 首个原因"), "{summary}");
     assert!(summary.ends_with("Previous failure: 最近失败"), "{summary}");

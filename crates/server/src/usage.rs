@@ -62,9 +62,8 @@ fn unavailable_reason(error:Option<&str>)->&'static str {
 }
 fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
     let mut buckets = Vec::new();
-    for (id, label, quota) in [
-        ("agy:gemini", "AGY Gemini", snapshot.map(|s| &s.gemini)),
-    ] {
+    {
+        let (id, label, quota) = ("agy:gemini", "AGY Gemini", snapshot.map(|s| &s.gemini));
         let windows: Vec<Value> = quota.into_iter().flat_map(|q| [q.five_hour.as_ref(), q.weekly.as_ref()]).flatten().map(|w| {
             let window_minutes = match w.window.as_str() {
                 "5h" => Some(300u64),

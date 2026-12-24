@@ -339,7 +339,7 @@ async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
     let reqs = backend.recorded_requests();
     let last_req = reqs.last().unwrap();
 
-    let marker = format!("[harness_hint: {}]", crate::runtime_bridge::HIGH_CONTEXT_STALL_MESSAGE);
+    let marker = format!("[harness_hint: {}]", HIGH_CONTEXT_STALL_MESSAGE);
     let out7 = find_tool_result_content(last_req, "s-7");
     assert!(out7.contains(&marker), "{out7}");
     let out8 = find_tool_result_content(last_req, "s-8-execute");

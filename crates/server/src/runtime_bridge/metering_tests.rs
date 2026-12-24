@@ -172,12 +172,12 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
                 // This API fixture gates observable events and appends its own Finished.
                 // Native cache and response identity signals have no context or metering
                 // event to release this fixture's gate.
-                harness_types::BackendEvent::Model(
+                BackendEvent::Model(
                     ModelEvent::Finished { .. } | ModelEvent::RequestCacheUsage { .. },
                 ) => (),
-                harness_types::BackendEvent::Model(ModelEvent::NativeItemCaptured { item })
+                BackendEvent::Model(ModelEvent::NativeItemCaptured { item })
                     if item.backend == "claude-bridge" && item.kind == "response_observation" => (),
-                harness_types::BackendEvent::Model(event) => script.push(event),
+                BackendEvent::Model(event) => script.push(event),
                 event => panic!("unexpected bridge event: {event:?}"),
             }
         }
@@ -287,7 +287,7 @@ createInterface({input:process.stdin}).on('line', async line => {
     emit({type:'event', event:'state_changed', data:{to:'Idle'}});
 });
 "#).unwrap();
-    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+    let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
         bridge_script: Some(script),
         auto_strip_tail_on_idle: false,
         ..Default::default()
@@ -677,7 +677,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
 
     // Evidence for ledger_append is sent separately so the read result remains valid JSON.
     let receipt = f.model.requests.lock().unwrap()[1].messages.last().unwrap().clone();
-    assert_eq!(receipt.source, harness_types::Provenance::CoreSynthetic);
+    assert_eq!(receipt.source, Provenance::CoreSynthetic);
     // Keepalive row stays intact in usage table with purpose='cache_keepalive' and creates 0 messages.
     f.service
         .store

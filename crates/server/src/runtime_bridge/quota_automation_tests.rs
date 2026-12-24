@@ -18,7 +18,7 @@ async fn fixture_from(f: Fixture) -> (Fixture, String, String, i64, i64) {
             .replace("NEXT_RESET", &next_reset.to_string()),
     )
     .unwrap();
-    let bridge = Arc::new(harness_providers::ClaudeBridge::new(
+    let bridge = Arc::new(ClaudeBridge::new(
         harness_providers::ClaudeBridgeConfig {
             bridge_script: Some(path),
             auto_strip_tail_on_idle: false,
@@ -249,10 +249,10 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
         parent: sid.clone(), cancel: Default::default(), done: Default::default(), dispatch_seq: None, readonly: true,
     });
     rt.registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), sid.clone());
-    let request = harness_types::PreparedRequest {
+    let request = PreparedRequest {
         session_id: SessionId::new(&child), run_id: RunId::new(&child), step_id: StepId::new("subagent-last"),
         provider_id: ProviderId::new(PROVIDER), model_id: MODEL.into(), tier: Tier::Low, thinking: ThinkingLevel::Low,
-        quota_bucket_id: harness_types::QuotaBucketId::new("subagent"), system_layers: Vec::new(), messages: Vec::new(),
+        quota_bucket_id: QuotaBucketId::new("subagent"), system_layers: Vec::new(), messages: Vec::new(),
         tools_schema: json!([]), max_output_tokens: 16,
     };
     rt.registry.child_cache_start(request.clone());
@@ -544,11 +544,11 @@ async fn account_switch_withdraws_the_queued_old_wrap_even_if_its_wait_was_rejec
 
 /// 一条 AGY 通道，账号额度由 PerAccount 回答；`open` 时会话里有一个正在运行的 AGY 回合。
 /// An AGY route whose quota PerAccount answers; with `open` the session has a running AGY turn.
-fn agy_route(f: &Fixture, accounts: &[&str]) -> (String, Arc<harness_providers::AgyBridge>, Arc<crate::usage::tests::PerAccount>) {
+fn agy_route(f: &Fixture, accounts: &[&str]) -> (String, Arc<AgyBridge>, Arc<crate::usage::tests::PerAccount>) {
     let registry = &f.service.registry;
     crate::usage::tests::write_agy_accounts(registry.agy_accounts.accounts_root(), accounts);
     let runner = Arc::new(crate::usage::tests::PerAccount::default());
-    let bridge = Arc::new(harness_providers::AgyBridge::with_runner(Default::default(), runner.clone()));
+    let bridge = Arc::new(AgyBridge::with_runner(Default::default(), runner.clone()));
     registry.set_agy_bridge(Arc::clone(&bridge));
     registry.register(ProviderEntry { id: "agy-fixture".into(), kind: "agy".into(), base_url: "".into(),
         models: vec!["gemini-fixture".into()], has_key: true, provider: Some(f.model.clone()) });
@@ -570,7 +570,7 @@ async fn agy_quota_is_probed_only_while_an_agy_turn_is_open() {
     let f = Fixture::new();
     let rt = &f.service;
     let (sid, bridge, runner) = agy_route(&f, &[]);
-    let probes = || runner.0.load(std::sync::atomic::Ordering::SeqCst);
+    let probes = || runner.0.load(Ordering::SeqCst);
     rt.quota_tick(auth::now_ms()).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(probes(), 0, "each probe is a process of about 200 MB");
@@ -666,10 +666,10 @@ async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
         })).unwrap();
         message.native_items.push(NativeItem { backend:"harness".into(),kind:"job_notification".into(),payload:notice });
         let request = PreparedRequest { session_id:f.create().into(), run_id:format!("quota-{i}").into(), step_id:"step".into(),
-            provider_id:"chatgpt".into(), model_id:"fixture".into(), tier:harness_types::Tier::Low, thinking:harness_types::ThinkingLevel::Low,
+            provider_id:"chatgpt".into(), model_id:"fixture".into(), tier:Tier::Low, thinking:ThinkingLevel::Low,
             quota_bucket_id:"chatgpt:default".into(), system_layers:vec![], messages:vec![message], tools_schema:json!({"tools":[]}),max_output_tokens:16 };
         let run_id = request.run_id.to_string();
-        let result = harness_runtime::RuntimeBackend::run_step(registry.as_ref(), request, tokio_util::sync::CancellationToken::new()).await;
+        let result = RuntimeBackend::run_step(registry.as_ref(), request, CancellationToken::new()).await;
         assert!(result.is_ok(), "unexpected provider error: {:?}", result.err());
         f.service.store.write_with(move |tx, _| { tx.execute("UPDATE run SET state=?2 WHERE id=?1", (run_id, "succeeded"))?; Ok(()) }).unwrap();
     }
@@ -1020,14 +1020,14 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         let inbox = rt.store.read_with(|db| harness_store::team::offer_window(db, sid))
             .unwrap().unwrap().text;
         assert!(inbox.contains("提醒生成时的读数"), "{inbox}");
-        assert!(inbox.contains(&crate::runtime_bridge::turns::format_utc_iso_ms(reset)), "{inbox}");
+        assert!(inbox.contains(&turns::format_utc_iso_ms(reset)), "{inbox}");
     }
 }
 
 fn pause_target(provider: &str, model: &str, thinking: ThinkingLevel) -> harness_runtime::ResolvedModelTarget {
     harness_runtime::ResolvedModelTarget {
         provider_id: provider.into(), model_id: model.into(), thinking,
-        tier: harness_types::Tier::Low, alias: None,
+        tier: Tier::Low, alias: None,
     }
 }
 

@@ -75,7 +75,7 @@ async fn run_code_daemon_persist_reaches_daemon_manager() {
         let alive = harness_tools::is_process_alive(pid);
         // Only a persistent daemon is discoverable through a new gateway for the same session.
         let root = f.service.resolve_workspace_path("isolated").unwrap();
-        let mut gateway = harness_tools::ToolGateway::new(
+        let mut gateway = ToolGateway::new(
             &root, f.service.store.clone(), HarnessFeatures::default(),
         );
         gateway.attach_session(WorkspaceId::new("isolated"), SessionId::new(&sid));

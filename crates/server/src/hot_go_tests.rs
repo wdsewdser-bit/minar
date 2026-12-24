@@ -11,7 +11,7 @@ async fn hot_go_does_not_serve_http_until_activated() {
     let store = Store::open(harness_store::StoreConfig::new(state.path())).unwrap();
     let server = Server::new(
         store,
-        auth::Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
+        Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
     )
     .unwrap();
     let (bound, port) = oneshot::channel();
@@ -76,7 +76,7 @@ fn hot_staged_server_reads_epoch_and_does_not_write_until_go() {
     let cold = Store::open(config.clone()).unwrap();
     let server = Server::new(
         cold.clone(),
-        auth::Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
+        Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
     )
     .unwrap();
     drop(server);
@@ -85,7 +85,7 @@ fn hot_staged_server_reads_epoch_and_does_not_write_until_go() {
     let hot = Store::open_hot(config).unwrap();
     Server::new_hot(
         hot.clone(),
-        auth::Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
+        Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
     )
     .unwrap();
     assert!(hot

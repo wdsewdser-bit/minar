@@ -52,7 +52,7 @@ const timer=setInterval(()=>{
     .unwrap();
     let broker = Arc::new(ProcessBroker::default());
     let new_manager = || {
-        let mut m = DaemonManager::new(&ws, Some(store.clone()));
+        let m = DaemonManager::new(&ws, Some(store.clone()));
         let jobs = harness_tools::JobRegistry::new(Some(store.clone()));
         jobs.attach_session(sid.clone(), None);
         jobs.set_keeper_daemons(m.set_keeper(broker.clone()));
@@ -78,7 +78,7 @@ const timer=setInterval(()=>{
     until(|| ws.join("advanced").exists());
     let state: harness_tools::daemon::DaemonHandoff = serde_json::from_slice(&manifest).unwrap();
     state.prepare(broker.as_ref()).unwrap();
-    let (mut new, new_jobs) = new_manager();
+    let (new, new_jobs) = new_manager();
     assert!(new_jobs.keeper_daemon(job).is_none(), "no launch before GO");
     new.attach_after_go(state).unwrap();
     assert_eq!(new_jobs.keeper_daemon(job).unwrap().borrow().pid, started.pid);
@@ -126,7 +126,7 @@ const timer=setInterval(()=>{
             .unwrap()
     };
     assert_eq!(notification_count(), 0);
-    let (mut last, last_jobs) = new_manager();
+    let (last, last_jobs) = new_manager();
     last.attach_after_go(second).unwrap();
     until(|| notification_count() == 1);
     let status = last.status("dev").unwrap();
@@ -137,7 +137,7 @@ const timer=setInterval(()=>{
     );
     let complete = last.detach_for_handoff().unwrap();
     drop(last);
-    let (mut final_manager, final_jobs) = new_manager();
+    let (final_manager, final_jobs) = new_manager();
     final_manager.attach_after_go(complete).unwrap();
     assert_eq!(
         final_manager.logs("dev", Default::default()).unwrap().lines,

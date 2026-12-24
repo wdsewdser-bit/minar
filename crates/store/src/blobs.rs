@@ -1695,7 +1695,7 @@ fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
     }
     let end = buf.len().min(max_len);
     let mut back = 0usize;
-    while back < 3 && back + 1 <= end {
+    while back < 3 && back < end {
         let idx = end - 1 - back;
         if (buf[idx] & 0xC0) == 0x80 {
             back += 1;

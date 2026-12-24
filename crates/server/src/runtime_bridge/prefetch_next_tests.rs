@@ -52,7 +52,7 @@ fn prompt(f: &Fixture, sid: &str, user: &str, outputs: Vec<String>) -> PrefetchP
     }
 }
 fn configure(f: &Fixture, url: String, gate: bool, timeout: u64) {
-    let mut c = super::decision_settings_tests::config(url);
+    let mut c = decision_settings_tests::config(url);
     c.prefetch_next = true;
     c.prefetch_cost_gate = gate;
     c.prefetch_subagent_timeout_ms = timeout;
@@ -269,7 +269,7 @@ async fn positive_net_multi_hop_dispatches_and_timeout_continues() {
 async fn skip_is_scoped_idempotent_and_does_not_cancel_main() {
     assert!(harness_types::rpc::RpcMethod::ALL.iter().any(|m|m.as_str()=="prefetch.skip"));
     let f = Fixture::new();
-    let allow=crate::auth::Allowlist::new(vec!["127.0.0.1:18821".into()],vec!["http://127.0.0.1:18821".into()]).unwrap();
+    let allow=auth::Allowlist::new(vec!["127.0.0.1:18821".into()],vec!["http://127.0.0.1:18821".into()]).unwrap();
     let rpc_server=crate::Server::new(f.service.store.clone(),allow).unwrap().with_runtime(f.service.clone());
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();

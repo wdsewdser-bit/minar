@@ -19,7 +19,7 @@ pub struct KeeperToolHandoff {
     browser: BrowserHandoff,
     daemons: Vec<(String, DaemonHandoff)>,
     bash: Vec<(String, Vec<KeeperBashHandoff>)>,
-    run_code: Vec<(String, super::keeper_run_code::RunCodeHandoff)>,
+    run_code: Vec<(String, keeper_run_code::RunCodeHandoff)>,
 }
 
 impl ProviderRegistry {
@@ -243,14 +243,14 @@ impl SessionToolRunner {
                     };
                     let val = serde_json::to_value(&result).expect("serializable bash result");
                     let output = val.to_string();
-                    let display = super::tool_display::build_tool_display("bash", &val);
+                    let display = tool_display::build_tool_display("bash", &val);
                     let payload = json!({"state":"completed", "output":output.chars().take(16000).collect::<String>(),
                         "output_truncated":output.chars().count() > 16000, "display":display});
                     (state, result.exit_code, output, payload)
                 }
                 Err(error) => {
                     let output = error.to_string();
-                    let display = super::tool_display::build_tool_error_display("bash", &output);
+                    let display = tool_display::build_tool_error_display("bash", &output);
                     let payload = json!({"state":"failed","error":output,"display":display});
                     (harness_tools::JobState::Failed, None, output, payload)
                 }

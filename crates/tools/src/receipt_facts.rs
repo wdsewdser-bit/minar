@@ -394,7 +394,7 @@ pub fn detect_selector_flags(cmd: &str) -> Vec<String> {
             flags.push(tok.to_owned());
         } else if tok == "-x" || tok == "--exitfirst" {
             flags.push(tok.to_owned());
-        } else if tok.contains("::test_") || tok.contains("::") && tok.ends_with(".py") == false {
+        } else if tok.contains("::test_") || tok.contains("::") && !tok.ends_with(".py") {
             flags.push(tok.to_owned());
         }
         i += 1;
@@ -1221,9 +1221,9 @@ mod tests {
         };
 
         let facts = rebuild_receipt_facts(&input);
-        assert_eq!(facts.tool_accessed_ranges[0].stale, true);
+        assert!(facts.tool_accessed_ranges[0].stale);
         assert_eq!(facts.tool_accessed_ranges[0].certainty, FactCertainty::Stale);
-        assert_eq!(facts.model_visible_ranges[0].stale, true);
+        assert!(facts.model_visible_ranges[0].stale);
         assert_eq!(facts.model_visible_ranges[0].certainty, FactCertainty::Stale);
         assert_eq!(facts.file_changes.len(), 1);
         assert_eq!(facts.file_changes[0].attribution, ChangeAttribution::ToolTracked);

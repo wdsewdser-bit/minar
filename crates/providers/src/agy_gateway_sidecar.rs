@@ -977,7 +977,7 @@ mod tests {
         }
         std::thread::spawn(|| {
             let mut buffer = [0; 1];
-            let _ = std::io::stdin().read(&mut buffer);
+            let _ = io::stdin().read(&mut buffer);
             std::process::exit(0);
         });
         if mode == "hang" {

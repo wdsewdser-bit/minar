@@ -651,7 +651,7 @@ pub struct TurnRequest {
     #[serde(default)]
     pub harness_notes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_notification_meta: Option<serde_json::Value>,
+    pub job_notification_meta: Option<Value>,
     /// Trusted durable receipt IDs, supplied only by notification admission.
     #[serde(skip)]
     pub job_notification_ids: Vec<String>,

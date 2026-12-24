@@ -352,7 +352,7 @@ fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Mes
         if matches!(source[first_kept].role, Role::Assistant | Role::Tool) {
             if let Some(prev_user) = source[..first_kept]
                 .iter()
-                .rposition(|m| is_active_turn_trigger(m))
+                .rposition(is_active_turn_trigger)
                 .or_else(|| source[..first_kept].iter().rposition(|m| m.role == Role::User))
             {
                 keep[prev_user] = true;

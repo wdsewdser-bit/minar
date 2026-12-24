@@ -156,11 +156,11 @@ mod tests {
         big.set_len(MAX_REPORT_IMAGE_BYTES + 1).unwrap();
         drop(big);
         assert!(load_report_images(&ws, &store, &["big.png".into()]).unwrap_err().starts_with("REPORT_IMAGE_TOO_LARGE"));
-        let many: Vec<serde_json::Value> = (0..=MAX_REPORT_IMAGES).map(|i| serde_json::json!(format!("{i}.png"))).collect();
-        let e = parse_report_image_paths(Some(&serde_json::Value::Array(many))).unwrap_err();
+        let many: Vec<Value> = (0..=MAX_REPORT_IMAGES).map(|i| serde_json::json!(format!("{i}.png"))).collect();
+        let e = parse_report_image_paths(Some(&Value::Array(many))).unwrap_err();
         assert!(e.starts_with("REPORT_IMAGES_TOO_MANY") && e.contains("33"), "{e}");
         assert!(parse_report_image_paths(Some(&serde_json::json!("a.png"))).unwrap_err().starts_with("REPORT_IMAGES_INVALID"));
         assert!(parse_report_image_paths(None).unwrap().is_empty());
-        assert!(parse_report_image_paths(Some(&serde_json::Value::Null)).unwrap().is_empty());
+        assert!(parse_report_image_paths(Some(&Value::Null)).unwrap().is_empty());
     }
 }

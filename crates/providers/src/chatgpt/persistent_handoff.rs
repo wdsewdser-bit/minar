@@ -7,7 +7,7 @@ use super::*;
 pub struct HotPersistentState {
     account: String,
     started_at_ms: i64,
-    policy: super::super::persistent::Policy,
+    policy: persistent::Policy,
 }
 
 pub struct PersistentHandoff {
@@ -40,7 +40,7 @@ impl ChatGptSession {
         let policy = self.persistent_policy.lock().unwrap().as_ref()
             .filter(|(key, _)| key == &account).map(|(_, p)| p.clone());
         #[cfg(feature = "test-support")]
-        let policy = policy.or_else(|| self.test_account.lock().unwrap().as_ref().map(|_| super::super::persistent::Policy {
+        let policy = policy.or_else(|| self.test_account.lock().unwrap().as_ref().map(|_| persistent::Policy {
             budget_seconds: 86_400, refresh_seconds: None,
         }));
         Some(HotPersistentState { account, started_at_ms: started_at.timestamp_millis(), policy: policy? })
@@ -198,7 +198,7 @@ impl ChatGptSession {
             };
             if catalog
                 .iter()
-                .any(|m| super::super::persistent::Policy::from_model(m).is_some())
+                .any(|m| persistent::Policy::from_model(m).is_some())
             {
                 return Some(PersistentHandoff {
                     source: source.into(),

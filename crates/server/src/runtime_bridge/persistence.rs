@@ -239,7 +239,6 @@ pub(super) fn queue_message_part(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_event(
     dispatcher: &Dispatcher, stream_id: &str, event_type: &str, run_id: Option<&str>,
     payload: Value, event_id: Option<String>, at_ms: i64, stream_open: Option<&Arc<AtomicBool>>,

@@ -355,7 +355,7 @@ mod routing_tests {
     }
 
     struct StatefulKeeper {
-        exited: std::sync::atomic::AtomicBool,
+        exited: AtomicBool,
         forgotten: std::sync::atomic::AtomicUsize,
     }
 
@@ -451,7 +451,7 @@ mod routing_tests {
         seed_durable_run(&store, "sess-hot-1", "run-hot-1");
 
         let keeper = Arc::new(StatefulKeeper {
-            exited: std::sync::atomic::AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             forgotten: std::sync::atomic::AtomicUsize::new(0),
         });
         let jobs = JobRegistry::new(Some(store.clone()));

@@ -626,7 +626,7 @@ pub(crate) struct WindowTurn {
     in_turn: bool,
     child: bool,
     budget_exhausted: std::sync::atomic::AtomicBool,
-    exhausted_rollovers: std::sync::atomic::AtomicU64,
+    exhausted_rollovers: AtomicU64,
     state: tokio::sync::Mutex<State>,
 }
 
@@ -1053,7 +1053,7 @@ impl WindowTurn {
         } else {
             0
         };
-        Ok((tokens > 0 && tokens <= (1u64 << 53) - 1).then_some(tokens))
+        Ok((tokens > 0 && tokens < (1u64 << 53)).then_some(tokens))
     }
 
     /// 模型明确要求接续却没有开始时的原因 / Why a continuation the model explicitly asked for did not start.
@@ -2363,7 +2363,7 @@ fn relative_path(path: &str) -> bool {
 }
 
 pub(super) async fn handle(
-    axum::extract::State(inner): axum::extract::State<Arc<AgyMcpInner>>,
+    State(inner): axum::extract::State<Arc<AgyMcpInner>>,
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> McpHttpReply {

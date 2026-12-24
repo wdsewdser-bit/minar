@@ -368,7 +368,7 @@ impl ProviderRegistry {
             let Some(native) = self.claude_bridge().and_then(|b| b.cache_baseline(sid)) else { return; };
             let p = self.keeper_policy(request);
             if !p.enabled || p.blocked_reason.is_some() { return; }
-            let Ok(Some(session)) = store.read_with(|db| Ok(cache_keeper_session(db, sid, &entry.kind)?)) else { return; };
+            let Ok(Some(session)) = store.read_with(|db| cache_keeper_session(db, sid, &entry.kind)) else { return; };
             if session.native_id.as_deref() != Some(&native.native_id) { return; }
             DurableBaseline { backend: entry.kind, provider: request.provider_id.to_string(), model: request.model_id.clone(),
                 tier: request.tier, thinking: request.thinking, native, ttl_secs: p.ttl_secs, guard: session.guard, keeper }
@@ -850,11 +850,9 @@ impl ProviderRegistry {
                 .as_ref()
                 .and_then(|e| e.provider.as_ref())
                 .is_some_and(|p| p.capabilities().supports_explicit_cache_breakpoints)
-        {
-            if !matches!(p.ttl_secs, 0 | 300 | 3600) {
+            && !matches!(p.ttl_secs, 0 | 300 | 3600) {
                 p.blocked_reason = Some("Anthropic cache_control 仅支持 5m/1h TTL".into());
             }
-        }
         // Off disables protection, not the provider's normal prompt cache. Unsupported
         // wire TTLs also retain the real provider default while the keeper stays blocked.
         let explicit_protocol = entry

@@ -182,7 +182,7 @@ fn status_failure(mut failure: crate::HttpStatusFailure, now: i64) -> Failure {
         401..=403 => Failure::Account(format!("HTTP {status}, images are not available to it")),
         429 => {
             let wait = failure.retry_after_ms.and_then(|ms| i64::try_from(ms).ok());
-            failure.body = super::adapter::redacted_status_body(&failure);
+            failure.body = adapter::redacted_status_body(&failure);
             let message = match crate::classify_http_failure(failure).0 {
                 ProviderError::RateLimited { message, .. } => message,
                 overloaded => return Failure::Request(overloaded),

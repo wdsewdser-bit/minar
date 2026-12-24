@@ -10,7 +10,7 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
         dir.path().join("profile"),
         Duration::from_secs(60),
     );
-    let _shutdown = super::browser::BrowserShutdown(service.clone());
+    let _shutdown = browser::BrowserShutdown(service.clone());
     let mut features = HarnessFeatures::ultra_saver();
     features.enable_rationale = false;
     features.enable_anti_slump = false;
@@ -30,10 +30,10 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
     let captured=runner.execute(CallId::new("real"),"run_code".into(),json!({"code":"await h.browser([{action:'open',url:'about:blank'},{action:'screenshot',format:'png'}]); console.log('discarded host result');"}),CancellationToken::new()).await;
     assert!(!captured.is_error, "{}", captured.output);
     assert_eq!(captured.images.len(), 1);
-    let content = super::tool_images::mcp_content(Some(&runner.store), &captured, true).unwrap();
+    let content = tool_images::mcp_content(Some(&runner.store), &captured, true).unwrap();
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["mimeType"], "image/png");
-    let degraded = super::tool_images::mcp_content(Some(&runner.store), &captured, false).unwrap();
+    let degraded = tool_images::mcp_content(Some(&runner.store), &captured, false).unwrap();
     assert_eq!(degraded.len(), 1);
     assert!(degraded[0]["text"].as_str().unwrap().contains("模型不可见"));
     let events = f.events(&sid, "tool.state");
@@ -48,7 +48,7 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
     assert_eq!(a.blob, captured.images[0].blob);
     let mut forged = captured.clone();
     forged.images[0].blob.blake3 = "0".repeat(64);
-    super::tool_images::retain(&runner, &CallId::new("invalid"), "browser", &mut forged);
+    tool_images::retain(&runner, &CallId::new("invalid"), "browser", &mut forged);
     assert!(forged.images.is_empty());
     assert!(forged.is_error);
     assert!(forged.output.contains("TOOL_IMAGE_REJECTED"));

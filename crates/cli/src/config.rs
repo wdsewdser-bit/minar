@@ -202,7 +202,7 @@ fn retired_low_tier() -> serde_json::Value {
 
 impl AppConfig {
     /// 出过厂的默认档位（旧的在前），作为 config 档位同步的基线 / Every tier default ever shipped, older ones first: the baseline for config tier sync.
-    pub fn builtin_tier_bindings() -> Vec<harness_types::TierBindingInfo> {
+    pub fn builtin_tier_bindings() -> Vec<TierBindingInfo> {
         let retired = serde_json::from_value(retired_low_tier()).expect("retired tier");
         let mut shipped = vec![to_binding(Tier::Low, &retired)];
         shipped.extend(Self::default().to_tier_bindings());

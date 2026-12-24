@@ -920,7 +920,7 @@ async fn execute_mcp_tool(
     let window_tool = window.filter(|turn| window::tool(&req.tool)
         && (req.tool != window::MISTAKE_TOOL || reg.mistake_trial_allowed(turn.mistake_trial())));
     let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
-    let deploy = hot::deployer_for(&inner, &reg, &req.tool, &headers);
+    let deploy = hot::deployer_for(inner, reg, &req.tool, headers);
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
@@ -965,9 +965,9 @@ async fn execute_mcp_tool(
     let special = if let Some(deploy) = deploy {
         Some((hot::enqueue_deploy(deploy, &reg.session_id, &args).await, true))
     } else if team_tool {
-        Some((team::execute(&reg, args.clone()), true))
+        Some((team::execute(reg, args.clone()), true))
     } else if let Some(window) = window_tool {
-        Some((window.execute(&reg, &req.tool, args.clone()).await, true))
+        Some((window.execute(reg, &req.tool, args.clone()).await, true))
     } else if req.tool == "job" {
         let result = match reg.tool_runner.bridge_job_registry() {
             Some(registry) => jobs::control_keyed_in_turn(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone(),
@@ -1019,7 +1019,7 @@ async fn execute_mcp_tool(
         }
     }
     if reg.team_child && req.tool == "read" && !exec_res.is_error {
-        if let Some(handle) = team::evidence_handle(&reg, call_id.as_str()) {
+        if let Some(handle) = team::evidence_handle(reg, call_id.as_str()) {
             content.push(json!({"type":"text","text":handle}));
         }
     }
@@ -1092,7 +1092,7 @@ mod tests {
     fn mcp_listener_rebinds_when_fetch_would_reject_the_allocated_port() {
         use std::net::{Ipv4Addr, SocketAddr};
         let mut candidates = [1719, 5060, 10080, 5062, 30000].into_iter();
-        let (chosen, addr) = super::bind_fetch_listener(|| {
+        let (chosen, addr) = bind_fetch_listener(|| {
             let port = candidates.next().expect("expected an allowed candidate");
             Ok((port, SocketAddr::from((Ipv4Addr::LOCALHOST, port))))
         }).unwrap();

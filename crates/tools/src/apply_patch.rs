@@ -100,11 +100,11 @@ fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>, Option<
                 let old_start = old_spec.split(',').next().and_then(|s| s.parse::<usize>().ok());
                 let old_len_ok = old_spec
                     .split_once(',')
-                    .map_or(true, |(_, len)| len.parse::<usize>().is_ok());
+                    .is_none_or(|(_, len)| len.parse::<usize>().is_ok());
                 let new_ok = new_spec.strip_prefix('+').is_some_and(|rest| {
                     let mut sp = rest.split(',');
                     sp.next().is_some_and(|s| s.parse::<usize>().is_ok())
-                        && sp.next().map_or(true, |s| s.parse::<usize>().is_ok())
+                        && sp.next().is_none_or(|s| s.parse::<usize>().is_ok())
                         && sp.next().is_none()
                 });
                 if let (Some(old_line), true, true) = (old_start, old_len_ok, new_ok) {

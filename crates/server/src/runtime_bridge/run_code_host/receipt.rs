@@ -57,13 +57,7 @@ impl Receipt {
         let (status, exit_code, output_saved) = match result {
             Err(_) => ("host_error", None, false),
             Ok(v) => {
-                let status = match v["status"].as_str() {
-                    Some(
-                        s @ ("succeeded" | "passed" | "failed" | "timed_out" | "cancelled"
-                        | "no_match" | "incomplete"),
-                    ) => s,
-                    _ => "unknown",
-                };
+                let status = v["status"].as_str().unwrap_or("unknown");
                 let exit = v["exit_code"].as_i64().and_then(|n| i32::try_from(n).ok());
                 let saved = ["output_ref", "evidence_ref"]
                     .iter()

@@ -95,7 +95,7 @@ async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
     assert_eq!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), first_cp.as_str()), Some(basis.clone()));
     assert!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, "other-session", first_cp.as_str()).is_none());
     let state = reconstruct_session_context_from_events(&store, &sid).unwrap();
-    assert!(state.window_messages.iter().any(|m| m.seq > sealed && m.blocks.iter().any(|b| matches!(b, harness_types::Block::SystemSquash { .. }))));
+    assert!(state.window_messages.iter().any(|m| m.seq > sealed && m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. }))));
     let second=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap();
     assert!(matches!(second.squash_outcome,Some(SquashOutcome::Executed{..})));
     let second_cp = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
@@ -264,7 +264,7 @@ fn tower_chapter_keeps_opening_and_final_conclusion() {
 
 #[test]
 fn tower_prefix_and_catalog_are_locked_until_next_epoch() {
-    let mut engine = harness_runtime::TowerEngine::new(Default::default());
+    let mut engine = TowerEngine::new(Default::default());
     let features = HarnessFeatures::default();
     let caps = RequestCapabilities::native_api(300);
     let first = engine.assemble_request(&features, &caps, &[], &[], &[], true);
@@ -1469,7 +1469,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     assert!(layer3.contains("First question with locked epoch prefix"));
     assert!(layer3.contains("crates/runtime/src/rewind.rs:1-40"));
     assert!(layer3.contains("Always check external BLAKE3 before restore"));
-    assert_eq!(
+    assert!(
         handoff
             .handoff_result
             .as_ref()
@@ -1477,9 +1477,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
             .new_chapter_card
             .as_ref()
             .map(|c| c.start_seq)
-            .unwrap_or(0)
-            >= 1,
-        true
+            .unwrap_or(0) >= 1
     );
 
     handle.shutdown().await.unwrap();
@@ -1663,10 +1661,10 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     handle.submit_turn(TurnRequest::new("Baseline")).await.unwrap();
     let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
-    let rec_a = record_disk_and_store_write(
+    record_disk_and_store_write(
         &store, &workspace_id, &session_id, &ws_root, "a.txt", "replace", Some(b"a-v1"), Some(b"a-v2"), 1, true,
     );
-    let rec_b = record_disk_and_store_write(
+    record_disk_and_store_write(
         &store, &workspace_id, &session_id, &ws_root, "b.txt", "replace", Some(b"b-v1"), Some(b"b-v2"), 2, true,
     );
     handle.submit_turn(TurnRequest::new("Turn 2 wrote a & b")).await.unwrap();
@@ -1687,7 +1685,7 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     assert_eq!(fs::read(&b_path).unwrap(), b"b-v2");
 
     // 1B: 篡改第二个文件的前置快照 Blob 内容使其 BLAKE3 不匹配 -> 第一个文件 a.txt 也必须零改动！
-    let _ = (rec_a, rec_b);
+    let _ = ((), ());
     let b_blob: String = store
         .read_with(|conn| {
             let h: String = conn.query_row(
@@ -1731,7 +1729,7 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
         target_fail: std::path::PathBuf,
     }
     impl RestoreApplyHook for FailSecondHook {
-        fn before_apply(&self, abs_path: &std::path::Path) -> Result<(), std::io::Error> {
+        fn before_apply(&self, abs_path: &Path) -> Result<(), std::io::Error> {
             if abs_path == self.target_fail {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -1923,7 +1921,7 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
         delete_race: std::path::PathBuf,
     }
     impl RestoreApplyHook for RaceModifyHook {
-        fn before_apply(&self, abs_path: &std::path::Path) -> Result<(), std::io::Error> {
+        fn before_apply(&self, abs_path: &Path) -> Result<(), std::io::Error> {
             if abs_path == self.write_race {
                 fs::write(abs_path, b"RACE-WRITE-EDITED")?;
             } else if abs_path == self.delete_race {
@@ -4852,7 +4850,7 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
 
 
 fn safeguards_error() -> harness_runtime::FakeStepScript {
-    harness_runtime::FakeStepScript::error(harness_types::ProviderError::Transport {
+    harness_runtime::FakeStepScript::error(ProviderError::Transport {
         message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).".into(),
         retryable: false,
     })
@@ -4930,7 +4928,7 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
 async fn bridge_safety_block_in_the_new_window_stops_without_switching_again() {
     assert_safety_retry_stops_in_new_window(safeguards_error()).await;
     let mut refusal = harness_runtime::FakeStepScript::text("");
-    refusal.events = vec![Ok(harness_types::ModelEvent::Finished {
+    refusal.events = vec![Ok(ModelEvent::Finished {
         finish_reason: "refusal".into(), native_finish_reason: None,
     })];
     assert_safety_retry_stops_in_new_window(refusal).await;
@@ -4965,7 +4963,7 @@ async fn assert_safety_retry_stops_in_new_window(mut blocked: harness_runtime::F
 struct ChatgptKindBackend(RecordingBackend);
 impl RuntimeBackend for ChatgptKindBackend {
     fn capabilities(&self) -> RequestCapabilities { self.0.capabilities() }
-    fn tier_cache_provider_kind(&self, _: &harness_types::ProviderId) -> String { "chatgpt".into() }
+    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String { "chatgpt".into() }
     fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.0.run_step(request, cancel)
     }
@@ -5011,8 +5009,8 @@ async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
 struct BoundaryKindBackend(RecordingBackend, &'static str, harness_runtime::InputBoundary);
 impl RuntimeBackend for BoundaryKindBackend {
     fn capabilities(&self) -> RequestCapabilities { self.0.capabilities() }
-    fn tier_cache_provider_kind(&self, _: &harness_types::ProviderId) -> String { self.1.into() }
-    fn input_boundary(&self, _: &SessionId, _: &harness_types::ProviderId, _: &harness_types::RunId) -> harness_runtime::InputBoundary { self.2 }
+    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String { self.1.into() }
+    fn input_boundary(&self, _: &SessionId, _: &ProviderId, _: &harness_types::RunId) -> harness_runtime::InputBoundary { self.2 }
     fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.0.run_step(request, cancel)
     }

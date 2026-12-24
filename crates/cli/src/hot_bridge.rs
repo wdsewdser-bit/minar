@@ -522,7 +522,7 @@ mod tests {
         drop(old);
         closed.await.unwrap().unwrap();
 
-        let (killed, mut idle_gone) = tokio::sync::mpsc::unbounded_channel();
+        let (killed, mut idle_gone) = mpsc::unbounded_channel();
         broker.0.lock().unwrap().insert(
             "session:idle".into(),
             OwnedChild::new(SpawnedClaudeBridge {
@@ -584,7 +584,7 @@ mod tests {
         let (mut old, old_gone) = owner();
         assert_eq!(line(&mut old).await, "{\"ok\":true}\n");
 
-        let (killed, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (killed, mut seen) = mpsc::unbounded_channel();
         let child = SpawnedClaudeBridge {
             stdin: Box::new(io::sink()),
             stdout: Box::new(io::empty()),

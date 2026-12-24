@@ -131,15 +131,11 @@ pub fn extract_trace_frames(output: &str) -> Vec<ParsedTraceFrame> {
             ))
         } else if let Some(caps) = rust_trace_re().captures(trimmed) {
             Some((caps[1].to_owned(), caps[2].parse::<usize>().ok(), None))
-        } else if let Some(caps) = js_stack_re().captures(trimmed) {
-            Some((
+        } else { js_stack_re().captures(trimmed).map(|caps| (
                 caps[2].to_owned(),
                 caps[3].parse::<usize>().ok(),
                 caps.get(1).map(|m| m.as_str().to_owned()),
-            ))
-        } else {
-            None
-        };
+            )) };
 
         if let Some((raw_path, Some(line), symbol)) = parsed {
             if line == 0 {

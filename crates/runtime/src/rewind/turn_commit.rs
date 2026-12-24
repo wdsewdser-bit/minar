@@ -670,7 +670,7 @@ fn a_finished_job_claims_its_files_without_reading_the_whole_change_log() {
     }).unwrap();
     let write = |job: &str, path: &str| {
         store.record_file_change_with_origin(harness_store::RecordFileChangeRequest {
-            change_id: harness_types::ChangeId::new(path), workspace_id: WorkspaceId::new("w"), session_id: SessionId::new("s"),
+            change_id: ChangeId::new(path), workspace_id: WorkspaceId::new("w"), session_id: SessionId::new("s"),
             call_id: None, source_checkpoint_id: None, path_display: path.into(), path_key: path.into(),
             operation: "create".into(), before_bytes: None, after_bytes: Some(b"x".to_vec()), unified_diff: String::new(),
             phase: "applied".into(), event_id: harness_types::EventId::new(format!("ev-{path}")), at_ms: 1,

@@ -1248,10 +1248,10 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
     let root = dir.path();
     let outside_dir = tempfile::tempdir().unwrap();
     let outside_file = outside_dir.path().join("outside_secret.py");
-    std::fs::write(&outside_file, "SECRET_TOKEN = 'do-not-leak-outside'
+    fs::write(&outside_file, "SECRET_TOKEN = 'do-not-leak-outside'
 ").unwrap();
 
-    std::fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
     let app_src = (1..=12)
         .map(|i| {
             if i == 7 {
@@ -1262,7 +1262,7 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
         })
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(root.join("src/app.py"), &app_src).unwrap();
+    fs::write(root.join("src/app.py"), &app_src).unwrap();
 
     let combined = format!(
         "Traceback (most recent call last):\n  File \"{}\", line 1, in <module>\n  File \"/usr/lib/python3.11/site-packages/pkg/helper.py\", line 12, in wrap\n  File \"src/app.py\", line 7, in line_7\nZeroDivisionError: division by zero\n",
@@ -1326,7 +1326,7 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
         many_frames_src.push_str(&format!("x_{i} = '{}'\n", "a".repeat(120)));
         many_trace.push_str(&format!("  File \"src/big.py\", line {i}, in fn_{i}\n"));
     }
-    std::fs::write(root.join("src/big.py"), many_frames_src).unwrap();
+    fs::write(root.join("src/big.py"), many_frames_src).unwrap();
     let small_opts = harness_tools::TraceBundleOptions {
         max_frames: 2,
         context_radius: 2,
@@ -1344,12 +1344,12 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
 fn p3_72_trace_bundling_reads_verify_targets_failure_snippet_fields() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
     let src = (1..=14)
         .map(|i| if i == 12 { "    assert 1 == 2".to_owned() } else { format!("x_{i} = {i}") })
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(root.join("tests/test_calc.py"), src).unwrap();
+    fs::write(root.join("tests/test_calc.py"), src).unwrap();
 
     let raw = serde_json::json!({
         "status": "failed",
@@ -1801,8 +1801,7 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
     // 4. Rust project_tool_result vs Node model_view.mjs parity on identical fixtures
     let combined = "build complete\nlint notice";
     let bash_ref = harness_types::BlobRef::from_bytes(combined.as_bytes(), "text/plain; charset=utf-8");
-    let fixtures = vec![
-        (
+    let fixtures = [(
             "h.read",
             serde_json::json!({
                 "path": "sample.rs", "start_line": 3, "end_line": 6, "total_lines": 8,
@@ -1859,8 +1858,7 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
             }),
         ),
         ("h.read", serde_json::json!(null)),
-        ("h.bash", serde_json::json!([1, 2, 3])),
-    ];
+        ("h.bash", serde_json::json!([1, 2, 3]))];
 
     let rust_projected: Vec<Value> = fixtures
         .iter()

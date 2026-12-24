@@ -2294,8 +2294,7 @@ fn cache_guard_atomic_write_failure_preserves_previous_file() {
         Arc::new(|tmp_file| {
             // 故意破坏临时文件内容并报错，验证不会覆盖目标旧文件，且临时文件被清理。
             std::fs::write(tmp_file, b"{half-written")?;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            Err(std::io::Error::other(
                 "simulated mid-write crash before rename",
             ))
         }),
@@ -4562,7 +4561,7 @@ async fn consecutive_safety_blocks_stop_after_the_retry_limit_and_reset_on_a_new
 }
 
 fn bridge_safeguards_error() -> FakeStepScript {
-    FakeStepScript::error(harness_types::ProviderError::Transport {
+    FakeStepScript::error(ProviderError::Transport {
         message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).\n\nIt looked like a request for Claude's internal reasoning.".into(),
         retryable: false,
     })

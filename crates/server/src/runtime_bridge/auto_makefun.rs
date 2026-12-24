@@ -40,7 +40,7 @@ impl Settings {
     pub(super) fn main_effort(&self) -> Option<ThinkingLevel> { self.main_effort }
     pub(super) fn subagent_model(&self) -> Option<&str> { self.subagent_model.as_deref() }
     pub(super) fn subagent_effort(&self) -> Option<ThinkingLevel> { self.subagent_effort }
-    pub(super) fn from_automation(a: &super::automation::WorkflowAutomation) -> Self {
+    pub(super) fn from_automation(a: &automation::WorkflowAutomation) -> Self {
         Self {
             enabled: a.enabled,
             limit: a.concurrency_limit,
@@ -127,7 +127,7 @@ fn next_hour(store: &Store, now: i64) -> Result<i64> {
 // Fixed: do NOT drop due hourly runs if the runtime woke up >5s past the boundary;
 // durable slot claiming in `meta` prevents double-firing the same slot.
 fn due(now: i64, target: i64) -> bool {
-    super::automation::is_due(now, target)
+    automation::is_due(now, target)
 }
 
 fn running_count(
@@ -234,9 +234,9 @@ impl RuntimeService {
                 .ok()
                 .flatten();
             if let Some(raw_list) = custom_schedule {
-                if let Ok(list) = serde_json::from_str::<Vec<super::automation::WorkflowAutomation>>(&raw_list) {
-                    if let Some(entry) = list.iter().find(|a| a.id == super::automation::AUTO_MAKEFUN_ID) {
-                        if !matches!(entry.schedule, super::automation::ScheduleSpec::Hourly) {
+                if let Ok(list) = serde_json::from_str::<Vec<automation::WorkflowAutomation>>(&raw_list) {
+                    if let Some(entry) = list.iter().find(|a| a.id == automation::AUTO_MAKEFUN_ID) {
+                        if !matches!(entry.schedule, automation::ScheduleSpec::Hourly) {
                             return Ok(false);
                         }
                     }
@@ -903,9 +903,8 @@ mod tests {
                 .archive_makefun(sid.clone(), format!("run-{sid}"))
                 .await
                 .unwrap();
-            assert_eq!(
-                sessions::is_archived(&f.service.store, sid).unwrap(),
-                false // neither session has a completed automatic opening
+            assert!(
+                !sessions::is_archived(&f.service.store, sid).unwrap() // neither session has a completed automatic opening
             );
         }
     }

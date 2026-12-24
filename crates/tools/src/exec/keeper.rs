@@ -138,7 +138,7 @@ impl KeeperBash {
     pub fn poll(
         &mut self,
         host: &dyn KeeperProcesses,
-        cancel: &crate::CancelToken,
+        cancel: &CancelToken,
     ) -> io::Result<(bool, Option<ProcessTreeOutcome>)> {
         let result = self.poll_once(host, cancel);
         if !cancel.is_cancelled() && self.silence.forgives(&result) {
@@ -150,7 +150,7 @@ impl KeeperBash {
     fn poll_once(
         &mut self,
         host: &dyn KeeperProcesses,
-        cancel: &crate::CancelToken,
+        cancel: &CancelToken,
     ) -> io::Result<(bool, Option<ProcessTreeOutcome>)> {
         let id = self.id.as_str();
         if self.exit.is_none() {
@@ -258,7 +258,7 @@ pub(super) fn capture(
     features: &HarnessFeatures,
     jobs: &JobRegistry,
     host: &dyn KeeperProcesses,
-    cancel: &crate::CancelToken,
+    cancel: &CancelToken,
     timeout: Duration,
 ) -> Result<ProcessTreeOutcome, ToolsError> {
     let bash = start(
@@ -287,7 +287,7 @@ fn start(
     opts: &BashOptions,
     features: &HarnessFeatures,
     host: &dyn KeeperProcesses,
-    cancel: &crate::CancelToken,
+    cancel: &CancelToken,
     timeout: Duration,
     background: Option<crate::BackgroundOwner>,
 ) -> Result<KeeperBash, ToolsError> {
@@ -337,7 +337,7 @@ impl KeeperBash {
         opts: &BashOptions,
         features: &HarnessFeatures,
         host: &dyn KeeperProcesses,
-        cancel: &crate::CancelToken,
+        cancel: &CancelToken,
         background: Option<crate::BackgroundOwner>,
     ) -> Result<Self, ToolsError> {
         if opts.timeout_ms == Some(0) {
@@ -372,7 +372,7 @@ impl KeeperBash {
             compress_config: Some(self.compress_config),
             ..Default::default()
         };
-        super::render_bash(
+        render_bash(
             outcome,
             opts,
             &HarnessFeatures::default(),
@@ -387,7 +387,7 @@ impl KeeperBash {
 fn collect(
     host: &dyn KeeperProcesses,
     slot: &BashSlot,
-    cancel: &crate::CancelToken,
+    cancel: &CancelToken,
 ) -> Result<(ProcessTreeOutcome, KeeperBash), ToolsError> {
     let mut backoff_ms = 5u64;
     loop {
@@ -425,7 +425,7 @@ fn collect(
 pub(crate) fn collect_adopted(
     host: &dyn KeeperProcesses,
     slot: &BashSlot,
-    cancel: &crate::CancelToken,
+    cancel: &CancelToken,
     jobs: &JobRegistry,
     store: &Store,
 ) -> Result<BashResult, ToolsError> {
@@ -442,7 +442,7 @@ pub(crate) fn shell_process_spec(
     output: ProcessOutput,
 ) -> SpawnProcess {
     #[cfg(windows)]
-    let raw = matches!(shell, BashShell::Auto | BashShell::Cmd).then(|| super::cmd_raw_arg(cmd));
+    let raw = matches!(shell, BashShell::Auto | BashShell::Cmd).then(|| cmd_raw_arg(cmd));
     #[cfg(not(windows))]
     let raw = {
         let _ = (cmd, shell);
@@ -637,7 +637,7 @@ mod tests {
     fn a_lost_answer_to_the_release_keeps_the_command_result() {
         let host = LostRelease::default();
         let (outcome, _) =
-            collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+            collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
         assert_eq!(
             (outcome.exit_code, outcome.stdout.text.as_str()),
             (Some(0), "kept\n")
@@ -672,7 +672,7 @@ mod tests {
             stopped: 0.into(),
         };
         let (outcome, _) =
-            collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+            collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
         assert_eq!(
             (outcome.exit_code, outcome.stdout.text.as_str()),
             (Some(7), "kept\n")
@@ -688,7 +688,7 @@ mod tests {
             forget: None,
             stopped: 0.into(),
         };
-        let err = collect(&host, &running_bash().slot(), &crate::CancelToken::new())
+        let err = collect(&host, &running_bash().slot(), &CancelToken::new())
             .err()
             .unwrap();
         assert!(err.to_string().contains("unknown keeper process"), "{err}");
@@ -703,7 +703,7 @@ mod tests {
             stopped: 0.into(),
         };
         let (outcome, _) =
-            collect(&host, &running_bash().slot(), &crate::CancelToken::new()).unwrap();
+            collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
         assert_eq!(
             (outcome.exit_code, outcome.stdout.text.as_str()),
             (Some(7), "kept\n")
@@ -717,7 +717,7 @@ mod tests {
             turn: 0.into(),
             forgotten: 0.into(),
         };
-        let cancel = crate::CancelToken::new();
+        let cancel = CancelToken::new();
         let mut old = KeeperBash {
             id: JobId::new("job-exec-original"),
             pid: 42,

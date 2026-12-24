@@ -9,9 +9,9 @@ fn invalid() -> ToolsError {
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<(String, Encoding), ToolsError> {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
-        if bytes.len() % 2 != 0 { return Err(invalid()); }
+        if !bytes.len().is_multiple_of(2) { return Err(invalid()); }
         let le = bytes[0] == 0xff;
-        let words = bytes[2..].chunks_exact(2).map(|p| {
+        let words = bytes[2..].as_chunks::<2>().0.iter().map(|p| {
             if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }
         });
         let text = char::decode_utf16(words).collect::<Result<String,_>>().map_err(|_| invalid())?;

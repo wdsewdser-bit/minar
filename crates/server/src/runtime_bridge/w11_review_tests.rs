@@ -304,7 +304,7 @@ fn fixture_teardown_joins_detached_store_holder_before_removing_directory() {
                 path: path.clone(),
                 released_before_cleanup: released.clone(),
             };
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, rx) = oneshot::channel();
             tokio::spawn(async move {
                 tx.send(()).unwrap();
                 std::future::pending::<()>().await;
@@ -424,10 +424,10 @@ async fn ultra_rules_follow_the_switch_on_a_resumed_prefix_on_every_channel() {
     let rules = suffix.as_str();
     let f = Fixture::new();
     let sid = f.create();
-    let request = |layers: Vec<String>| harness_types::PreparedRequest {
+    let request = |layers: Vec<String>| PreparedRequest {
         session_id: SessionId::new(&sid), run_id: RunId::new("r"), step_id: StepId::new("s"),
         provider_id: ProviderId::new("claude"), model_id: "m".into(), tier: Tier::Med, thinking: ThinkingLevel::Low,
-        quota_bucket_id: harness_types::QuotaBucketId::new("q"), system_layers: layers, messages: Vec::new(),
+        quota_bucket_id: QuotaBucketId::new("q"), system_layers: layers, messages: Vec::new(),
         tools_schema: json!([]), max_output_tokens: 16,
     };
     let set = |on: &str| {
@@ -470,7 +470,7 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
     for pair in requests.windows(2) {
         assert_soft_watermarks_leave_request_unchanged(&pair[0], &pair[1]);
     }
-    let epoch_id = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state.epoch_id;
+    let epoch_id = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state.epoch_id;
     append_internal_event(&f.service.dispatcher, &sid, "context.handoff_advised", None,
         json!({"epoch_id":epoch_id,"level":"urge","current_usage_tokens":130_000,"effective_limit":180_000,"message":"Legacy advice must never reach the model"}), None, auth::now_ms()).unwrap();
     let restart=f.restart();
@@ -489,7 +489,7 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
 fn assert_soft_watermarks_leave_request_unchanged(previous: &PreparedRequest, current: &PreparedRequest) {
     assert_eq!(previous.system_layers, current.system_layers);
     assert_eq!(previous.tools_schema, current.tools_schema);
-    let message_bytes = |messages: &[harness_types::Message]| serde_json::to_vec(&messages.iter().map(|m| json!({"role":m.role,"blocks":m.blocks,"native_items":m.native_items})).collect::<Vec<_>>()).unwrap();
+    let message_bytes = |messages: &[Message]| serde_json::to_vec(&messages.iter().map(|m| json!({"role":m.role,"blocks":m.blocks,"native_items":m.native_items})).collect::<Vec<_>>()).unwrap();
     assert_eq!(message_bytes(&previous.messages), message_bytes(&current.messages[..previous.messages.len()]));
     let last = current.messages.last().unwrap();
     assert_eq!(last.role, Role::User);
@@ -517,9 +517,9 @@ async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
         tokio::time::timeout(Duration::from_secs(5), async { while f.events(&sid, "run.finished").len() < i + 1 { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
     }
     assert!(f.events(&sid, "context.handoff_advised").is_empty());
-    let old_epoch = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state.epoch_id;
+    let old_epoch = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state.epoch_id;
     f.service.session_context_mutate(&f.admin, "session.compact", command("new-epoch", json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}))).await.unwrap();
-    let replayed = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap();
+    let replayed = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap();
     assert_ne!(replayed.tower_state.epoch_id, old_epoch);
     assert_eq!(replayed.tower_state.handoff_advice_level, 0);
     assert!(replayed.tower_state.handoff_advice_prompt.is_none());
@@ -530,7 +530,7 @@ async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
         f.finalized(&sid).await;
         tokio::time::timeout(Duration::from_secs(5), async { while f.events(&sid, "run.finished").len() < i + 3 { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
         assert!(f.events(&sid, "context.handoff_advised").is_empty());
-        let state = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap();
+        let state = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap();
         assert_eq!(state.tower_state.handoff_advice_level, 0);
         assert!(state.tower_state.handoff_advice_prompt.is_none());
     }
@@ -553,7 +553,7 @@ async fn legacy_handoff_advice_replay_keeps_only_epoch_scoped_status() {
             append_internal_event(&f.service.dispatcher, &sid, kind, None, payload, None, auth::now_ms()).unwrap();
         };
         let advice = |epoch: &str, level: &str| append("context.handoff_advised", json!({"epoch_id":epoch,"level":level,"current_usage_tokens":130_000,"effective_limit":180_000,"message":format!("{epoch}-{level}")}));
-        let replay = || harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state;
+        let replay = || reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state;
         advice("epoch-1", "urge");
         assert_eq!(replay().handoff_advice_level, 2);
         let bytes = if source == "malformed" { b"not a spec".to_vec() } else { serde_json::to_vec(&json!({"epoch_no":2,"epoch_id":"epoch-2","reason":"skeletal_handoff"})).unwrap() };
@@ -1693,7 +1693,7 @@ impl AgyMock {
     }
 
     fn killed_count(&self) -> usize {
-        self.killed.load(std::sync::atomic::Ordering::SeqCst)
+        self.killed.load(Ordering::SeqCst)
     }
 
     fn last_argv(&self) -> String {
@@ -1761,7 +1761,7 @@ impl AgyCommandRunner for AgyMock {
                 hold: Duration::ZERO,
             });
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
         let killed_script = Arc::clone(&killed);
         let killed_wait = Arc::clone(&killed);
         let killed_hook = Arc::clone(&killed);
@@ -1769,14 +1769,14 @@ impl AgyCommandRunner for AgyMock {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in script.lines {
-                if killed_script.load(std::sync::atomic::Ordering::Acquire) {
+                if killed_script.load(Ordering::Acquire) {
                     break;
                 }
                 let _ = tx.send(line);
             }
             let start = std::time::Instant::now();
             while start.elapsed() < script.hold
-                && !killed_script.load(std::sync::atomic::Ordering::Acquire)
+                && !killed_script.load(Ordering::Acquire)
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1784,7 +1784,7 @@ impl AgyCommandRunner for AgyMock {
         });
         let wait_handle = std::thread::spawn(move || {
             let _ = done_rx.recv();
-            Some(if killed_wait.load(std::sync::atomic::Ordering::Acquire) {
+            Some(if killed_wait.load(Ordering::Acquire) {
                 1
             } else {
                 0
@@ -1797,8 +1797,8 @@ impl AgyCommandRunner for AgyMock {
             stderr_handle,
             wait_handle,
             kill_fn: Box::new(move |_pid| {
-                kill_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                killed_hook.store(true, std::sync::atomic::Ordering::Release);
+                kill_counter.fetch_add(1, Ordering::SeqCst);
+                killed_hook.store(true, Ordering::Release);
             }),
         })
     }
@@ -2044,7 +2044,7 @@ fn user_message(text: &str) -> Message {
 
 /// Raw run_step bypasses the actor, which would otherwise close each run.
 fn finish_raw_run(f: &Fixture, sid: &str, run: &str) {
-    crate::runtime_bridge::persistence::append_internal_event(&f.service.dispatcher, sid, "run.finished", Some(run),
+    append_internal_event(&f.service.dispatcher, sid, "run.finished", Some(run),
         json!({"run_id":run,"status":"succeeded","reason":"succeeded"}), None, auth::now_ms()).unwrap();
 }
 
@@ -2192,7 +2192,7 @@ async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
     let cp=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
     f.service.session_context_mutate(&f.admin,"session.compact",command("first-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"rewind_squash","target_checkpoint_id":cp}))).await.unwrap();
     // 以无活进程白名单的 Claude 供应商复现不可交付状态 / Install a Claude provider with no live whitelist to reproduce undeliverability.
-    let bridge=Arc::new(harness_providers::ClaudeBridge::new(Default::default()));
+    let bridge=Arc::new(ClaudeBridge::new(Default::default()));
     let mut report=harness_providers::claude_bridge::ClaudeSelfCheckReport::degraded("fixture");report.capabilities.rewind_available=true;
     bridge.apply_self_check_report(report);f.service.registry.set_claude_bridge(bridge);
     f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://claude".into(),models:vec!["one".into()],has_key:true,provider:None});
@@ -2214,7 +2214,7 @@ async fn w17_unsafe_native_checkpoint_rpc_has_no_side_effects() {
     }))).await.unwrap();
     f.finalized(&sid).await;
     let before = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
-    let bridge = Arc::new(harness_providers::ClaudeBridge::new(Default::default()));
+    let bridge = Arc::new(ClaudeBridge::new(Default::default()));
     let mut report = harness_providers::claude_bridge::ClaudeSelfCheckReport::degraded("fixture");
     report.capabilities.rewind_available = true;
     bridge.apply_self_check_report(report);
@@ -2275,12 +2275,12 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     f.service.turn_send(&f.admin,command("agy-first",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"remember W17_AGY_T1"}]}))).await.unwrap();
     f.finalized(&sid).await;
     let tower=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
-    let child_cancel = tokio_util::sync::CancellationToken::new();
-    let child_done = tokio_util::sync::CancellationToken::new();
+    let child_cancel = CancellationToken::new();
+    let child_done = CancellationToken::new();
     // A live registry entry after the squash cutoff. Mark its wait handle ready so a
     // regression is reported by the cancellation assertion rather than a hanging test.
     child_done.cancel();
-    f.service.registry.subagent_runs.lock().unwrap().insert("w17-live-child".into(), super::subagent_background::LiveRun { hot:None,
+    f.service.registry.subagent_runs.lock().unwrap().insert("w17-live-child".into(), subagent_background::LiveRun { hot:None,
         parent: sid.clone(), cancel: child_cancel.clone(), done: child_done,
         dispatch_seq: Some(f.seq(&sid).parse::<u64>().unwrap() + 1), readonly: false,
     });
@@ -2595,9 +2595,9 @@ async fn agy_resident_stop_overtakes_blocked_rpc_on_same_websocket() {
     ).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
-    let allow = crate::auth::Allowlist::new(vec![host.clone()], vec![format!("http://{host}")]).unwrap();
+    let allow = auth::Allowlist::new(vec![host.clone()], vec![format!("http://{host}")]).unwrap();
     let server = crate::Server::new(f.service.store.clone(), allow).unwrap().with_runtime(f.service.clone());
-    let token = crate::auth::load_or_create_key(&f._dir.path().join("auth")).unwrap();
+    let token = auth::load_or_create_key(&f._dir.path().join("auth")).unwrap();
     let serving = tokio::spawn(async move { axum::serve(listener, server.router()).await.unwrap() });
     let mut request = format!("ws://{host}/rpc").into_client_request().unwrap();
     request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -2627,7 +2627,7 @@ async fn agy_resident_stop_overtakes_blocked_rpc_on_same_websocket() {
     assert_eq!(response["result"]["status"], "requested");
     let cancelled = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(ev) = stream.next().await {
-            if matches!(ev, Err(harness_types::ProviderError::Cancelled)) { return true; }
+            if matches!(ev, Err(ProviderError::Cancelled)) { return true; }
         }
         false
     }).await;
@@ -2731,9 +2731,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
    match idx {
     0 => {
      // Step 1 of Turn 2: return thought + signed functionCall for run_code
-     let sse = concat!(
-      "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Need to compute 40+2\",\"thought\":true,\"thoughtSignature\":\"sig_t_1\"},{\"functionCall\":{\"id\":\"gw_call_1\",\"name\":\"run_code\",\"args\":{\"code\":\"return 40 + 2;\",\"rationale\":\"compute answer\"}},\"thoughtSignature\":\"sig_fc_1\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":500,\"cachedContentTokenCount\":0,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":15}}\n\n"
-     );
+     let sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Need to compute 40+2\",\"thought\":true,\"thoughtSignature\":\"sig_t_1\"},{\"functionCall\":{\"id\":\"gw_call_1\",\"name\":\"run_code\",\"args\":{\"code\":\"return 40 + 2;\",\"rationale\":\"compute answer\"}},\"thoughtSignature\":\"sig_fc_1\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":500,\"cachedContentTokenCount\":0,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":15}}\n\n";
      let resp = format!(
       "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
       sse.len(),
@@ -3195,7 +3193,7 @@ async fn agy_gateway_prefetch_uses_parent_session_flag_with_isolated_classifier_
     break;
    }
   }
-  gw_hit_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  gw_hit_clone.fetch_add(1, Ordering::SeqCst);
   let sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"{\\\"action\\\":\\\"pass\\\"}\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":80,\"candidatesTokenCount\":5}}\n\n";
   let resp = format!(
    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -3205,7 +3203,7 @@ async fn agy_gateway_prefetch_uses_parent_session_flag_with_isolated_classifier_
   sock.write_all(resp.as_bytes()).await.unwrap();
  });
 
- let pf = super::ProviderPrefetchModel {
+ let pf = ProviderPrefetchModel {
   registry: Arc::clone(&f.service.registry),
   session_id: sid.clone(),
   workspace_root: f._dir.path().to_path_buf(),
@@ -3232,7 +3230,7 @@ async fn agy_gateway_prefetch_uses_parent_session_flag_with_isolated_classifier_
 
  let decision = pf.decide_low(prompt).await.expect("prefetch decide_low");
  assert!(matches!(decision, PrefetchDecision::Pass), "{decision:?}");
- assert_eq!(gw_hit.load(std::sync::atomic::Ordering::SeqCst), 1, "prefetch must route through agy_gateway when parent session enabled it");
+ assert_eq!(gw_hit.load(Ordering::SeqCst), 1, "prefetch must route through agy_gateway when parent session enabled it");
  assert_eq!(mock.calls.lock().unwrap().len(), 0, "native AgyMock must not be invoked by prefetch when agy_gateway=true");
  // Verify main session cache_keepalive map was NOT polluted by the temporary *-prefetch-* session_id
  assert!(!f.service.registry.cache_keepalive.native.lock().unwrap().contains_key(&sid));
@@ -3993,7 +3991,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
     );
     let code = "console.log('HEAD'); for (let i = 0; i < 400; i++) console.log('汉字行-' + i + '汉'.repeat(100)); console.log('TAIL');";
     let res = runner
-        .execute(CallId::new("cap-1"), "run_code".into(), json!({ "code": code }), tokio_util::sync::CancellationToken::new())
+        .execute(CallId::new("cap-1"), "run_code".into(), json!({ "code": code }), CancellationToken::new())
         .await;
     assert!(!res.is_error, "{}", res.output);
     let val: Value = serde_json::from_str(&res.output).unwrap();
@@ -4008,7 +4006,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
         "let offset = 0, pages = 0, size = 0; for (;;) {{ const r = await h.evidence_slice({{ handle: '{handle}', offset, limit: 8192 }}); pages++; size = r.captured_bytes; if (!r.has_more) break; offset = r.next_offset; }} for (let i = 0; i < 4; i++) {{ for (let o = 0; o < size - 8192; o += 8192) await h.evidence_slice({{ handle: '{handle}', offset: 0, limit: 8192 }}); }} return {{ pages, size }};"
     );
     let res = runner
-        .execute(CallId::new("cap-2"), "run_code".into(), json!({ "code": page }), tokio_util::sync::CancellationToken::new())
+        .execute(CallId::new("cap-2"), "run_code".into(), json!({ "code": page }), CancellationToken::new())
         .await;
     assert!(!res.is_error, "{}", res.output);
     let val: Value = serde_json::from_str(&res.output).unwrap();
@@ -4020,7 +4018,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
             CallId::new("cap-ref"),
             "run_code".into(),
             json!({ "code": r#"const b = await h.bash("node -e \"console.log('z'.repeat(20000))\""); const a = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 100 }); const c = await h.evidence_slice({ handle: b.evidence_handle, offset: 0, limit: 100 }); return a.text.length + c.text.length;"# }),
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         )
         .await;
     let val: Value = serde_json::from_str(&res.output).unwrap();
@@ -4032,7 +4030,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
             CallId::new("cap-3"),
             "run_code".into(),
             json!({ "code": "console.log('x'.repeat(20000));", "maxChars": 50000 }),
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         )
         .await;
     assert!(!res.output.contains("output_truncated"), "{}", res.output.len());
@@ -4043,7 +4041,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
             CallId::new("cap-4"),
             "run_code".into(),
             json!({ "code": "console.log('y'.repeat(20000)); throw new Error('boom');" }),
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         )
         .await;
     assert!(res.is_error && res.output.contains("output_truncated") && res.output.contains("boom"));
@@ -4405,7 +4403,7 @@ async fn hot_deploy_continue_opens_turn_after_batch_boundary_terminal() {
 
 #[test]
 fn resume_cue_retry_backs_off_one_two_four_capped_at_thirty_seconds() {
-    let secs: Vec<u64> = (0..8).map(|n| super::job_notifications::backoff(n, 1_000, 30_000).as_secs()).collect();
+    let secs: Vec<u64> = (0..8).map(|n| job_notifications::backoff(n, 1_000, 30_000).as_secs()).collect();
     assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30, 30]);
 }
 

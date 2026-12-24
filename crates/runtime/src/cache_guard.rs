@@ -319,7 +319,7 @@ impl FileCapabilityDowngradeStore {
         loop {
             match lock_file.try_lock() {
                 Ok(()) => return Ok(lock_file),
-                Err(std::fs::TryLockError::WouldBlock) => {
+                Err(fs::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -332,7 +332,7 @@ impl FileCapabilityDowngradeStore {
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+                Err(fs::TryLockError::Error(err)) => return Err(err),
             }
         }
     }

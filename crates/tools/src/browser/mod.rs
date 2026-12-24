@@ -254,7 +254,7 @@ impl Drop for CancelHookGuard {
 }
 pub struct BrowserCall { pub value: Value, pub images: Vec<harness_types::ToolImage> }
 struct Request {
-    images: Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>,
+    images: Arc<Mutex<Vec<harness_types::ToolImage>>>,
     session: u64,
     steps: Vec<Value>,
     allowed: HashSet<String>,
@@ -279,7 +279,7 @@ impl Drop for Lease {
         }
         let (reply, _) = mpsc::channel();
         let _ = self.service.tx.send(BrowserMessage::Call(Request {
-            images: Arc::new(std::sync::Mutex::new(Vec::new())),
+            images: Arc::new(Mutex::new(Vec::new())),
             session: self.id,
             steps: vec![],
             allowed: HashSet::new(),
@@ -297,7 +297,7 @@ impl Drop for Lease {
 pub struct BrowserSession {
     lease: Arc<Lease>,
     enabled: bool,
-    approved: Arc<std::sync::Mutex<HashSet<String>>>,
+    approved: Arc<Mutex<HashSet<String>>>,
     root: Option<PathBuf>,
 }
 impl BrowserService {
@@ -467,7 +467,7 @@ impl BrowserService {
         if self
             .tx
             .send(BrowserMessage::Call(Request {
-                images: Arc::new(std::sync::Mutex::new(Vec::new())),
+                images: Arc::new(Mutex::new(Vec::new())),
                 session: 0,
                 steps: vec![],
                 allowed: HashSet::new(),
@@ -578,12 +578,12 @@ impl BrowserSession {
         Ok(self.call_with_images(args,store,cancel)?.value)
     }
     pub fn call_with_images(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>)->std::result::Result<BrowserCall,ToolsError>{
-        let images=Arc::new(std::sync::Mutex::new(Vec::new()));
+        let images=Arc::new(Mutex::new(Vec::new()));
         let value=self.call_inner(args,store,cancel,images.clone())?;
         let images=images.lock().unwrap().clone();
         Ok(BrowserCall{value,images})
     }
-    fn call_inner(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>,images:Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>)->std::result::Result<Value,ToolsError>{
+    fn call_inner(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>,images:Arc<Mutex<Vec<harness_types::ToolImage>>>)->std::result::Result<Value,ToolsError>{
         if !self.enabled {
             return Err(ToolsError::CapabilityUnsupported(
                 "browser disabled for this session".into(),

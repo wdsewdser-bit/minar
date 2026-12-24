@@ -799,7 +799,7 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
     );
 
     let updated = store
-        .update_file_change_preflight_status(&[chg_apply.clone()], "passed")
+        .update_file_change_preflight_status(std::slice::from_ref(&chg_apply), "passed")
         .expect("update preflight_status");
     assert_eq!(updated, 1);
     assert_eq!(
@@ -807,7 +807,7 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
         Some(("applied".to_owned(), "passed".to_owned()))
     );
 
-    let bad_status = store.update_file_change_preflight_status(&[chg_apply.clone()], "bogus");
+    let bad_status = store.update_file_change_preflight_status(std::slice::from_ref(&chg_apply), "bogus");
     assert!(matches!(bad_status, Err(StoreError::InvalidArgument(_))));
 
     // Abort / delete & uncertain transitions from prepared:

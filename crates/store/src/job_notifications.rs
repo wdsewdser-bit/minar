@@ -233,11 +233,11 @@ pub struct BackgroundSubagentJob {
 impl BackgroundSubagentJob {
     // Written in the same transaction as the child session so an acknowledged
     // ID always remains resumable, even if no provider request has started yet.
-    pub fn insert(&self, tx: &Transaction<'_>, now: i64) -> std::result::Result<u64, StoreError> {
+    pub fn insert(&self, tx: &Transaction<'_>, now: i64) -> Result<u64, StoreError> {
         self.insert_with_kind(tx, now, crate::team::TeamKind::default())
     }
 
-    pub fn insert_with_kind(&self, tx: &Transaction<'_>, now: i64, kind: crate::team::TeamKind) -> std::result::Result<u64, StoreError> {
+    pub fn insert_with_kind(&self, tx: &Transaction<'_>, now: i64, kind: crate::team::TeamKind) -> Result<u64, StoreError> {
         // Check before inserting a running member job: that row itself would
         // make the owner look like it has unprocessed work and mask acceptance.
         if self.team.is_none() && crate::team::resident_phase(tx, &self.child)?.as_deref() == Some("released") {
@@ -265,7 +265,7 @@ impl BackgroundSubagentJob {
 
 }
 
-pub fn settle_background_subagent_in_tx(tx: &Transaction<'_>, job: &BackgroundSubagentJob, status: &str, mut event: Value, mut payload: Value, now: i64) -> std::result::Result<bool, StoreError> {
+pub fn settle_background_subagent_in_tx(tx: &Transaction<'_>, job: &BackgroundSubagentJob, status: &str, mut event: Value, mut payload: Value, now: i64) -> Result<bool, StoreError> {
     let state = match status {
         "succeeded" | "cancelled" => status,
         "interrupted" => "uncertain",

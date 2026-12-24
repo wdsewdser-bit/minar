@@ -58,7 +58,7 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
     let source = source.map(str::to_owned);
     let ancestors: Vec<_> = ancestors.iter().flatten().map(|s| s.to_string()).collect();
     let Window { period, used, reset } = window;
-    let reset_at = crate::runtime_bridge::turns::format_utc_iso_ms(reset);
+    let reset_at = turns::format_utc_iso_ms(reset);
     let own_reading = format!("{}已用 {used:.1}%", period.label());
     let branch_reading = format!("一个直属分支的{own_reading}");
     let own_text = if switch && running { persistent::SWITCH_NOTICE.to_owned() } else { format!("{own_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。{}", match period {
@@ -113,7 +113,7 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
 pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Result<()> {
     // Exact recorded waits, not notices or a timestamp heuristic. Includes a
     // grandchild's direct rejection even if its lead uses a different account.
-    let mut groups = std::collections::BTreeMap::<(String, String), Vec<(Target, i64)>>::new();
+    let mut groups = BTreeMap::<(String, String), Vec<(Target, i64)>>::new();
     for (target, reset) in due {
         let (root, owns_team_recovery) = store.read_with(|db| Ok(db.query_row(
             "SELECT COALESCE(lead.owner,c.owner,?1),
@@ -135,7 +135,7 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
             if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))?
                 || harness_store::job_notifications::job_wakes_paused_for_quota(tx, &root)? { return Ok(()); }
             let own = waits.iter().any(|(target, _)| target.sid == root);
-            let mut branches = std::collections::BTreeMap::<String, String>::new();
+            let mut branches = BTreeMap::<String, String>::new();
             let mut paused = Vec::new();
             let mut trigger = None;
             for (target, reset) in &waits {

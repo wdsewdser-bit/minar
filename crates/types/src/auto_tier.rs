@@ -90,7 +90,7 @@ pub fn decision_input(tier:Tier,effort:ThinkingLevel,user:&str,assistant:&str)->
 }
 pub fn relative_tier(current:Tier,direction:&str)->Tier {match direction {"up"=>match current {Tier::Low=>Tier::Med,Tier::Med=>Tier::High,_=>current},"down"=>match current {Tier::XHigh=>Tier::High,Tier::High=>Tier::Med,Tier::Med=>Tier::Low,_=>current},_=>current}}
 pub fn relative_effort(current:ThinkingLevel,direction:&str)->ThinkingLevel {use ThinkingLevel::*;match direction {"up"=>match current {Off=>Low,Low=>Medium,Medium=>High,High=>XHigh,XHigh=>Max,Max=>Max,Persistent=>Persistent},"down"=>match current {Max=>XHigh,XHigh=>High,High=>Medium,Medium=>Low,Low=>Off,Off=>Off,Persistent=>Persistent},_=>current}}
-pub fn accepted_direction<'a>(direction:&'a str,confidence:Option<f64>,up:f64,down:f64,protected:bool)->&'a str {
+pub fn accepted_direction(direction:&str,confidence:Option<f64>,up:f64,down:f64,protected:bool)->&str {
  if direction=="down"&&(protected||confidence.is_none_or(|c|c<down))||direction=="up"&&confidence.is_none_or(|c|c<up) {"keep"} else {direction}
 }
 #[cfg(test)]

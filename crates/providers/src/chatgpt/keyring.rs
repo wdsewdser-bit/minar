@@ -370,7 +370,7 @@ mod tests {
         }
         fn read_legacy_password(&self) -> Result<String, AuthError> {
             let raw = self.read("")?.ok_or(AuthError::KeyringUnavailable)?;
-            let units: Vec<_> = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let units: Vec<_> = raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
             String::from_utf16(&units).map_err(|_| AuthError::KeyringUnavailable)
         }
         fn write(&self, suffix: &str, value: &[u8]) -> Result<(), AuthError> {
@@ -446,7 +446,7 @@ mod tests {
         let text = "x".repeat(4_100);
         let parts = split_chunks(&text);
         assert_eq!(parts.len(), 3);
-        assert!(parts.iter().all(|p| p.len() <= CHUNK_BYTES && p.len() * 1 < 2560));
+        assert!(parts.iter().all(|p| p.len() <= CHUNK_BYTES && p.len() < 2560));
         assert_eq!(parts.concat(), text.as_bytes());
     }
     /// 真实写 Windows 凭据库：cargo test -p harness-providers --features chatgpt-experimental -- --ignored real_keyring

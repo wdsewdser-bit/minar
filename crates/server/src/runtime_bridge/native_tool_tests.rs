@@ -305,7 +305,7 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
             complete: true, native_items: Vec::new(),
         };
         let content_ref = f.service.store.put_blob(&serde_json::to_vec(&msg).unwrap(), "application/json").unwrap();
-        super::persistence::commit_persistent_event(&f.service.dispatcher, &old_sid, None,
+        commit_persistent_event(&f.service.dispatcher, &old_sid, None,
             &PersistentEvent::MessageFinalized { message_id: msg.id.clone(), role, content_ref,
                 extracted_notes: Vec::new(), finish: "stop".into(), complete: true }).unwrap();
         legacy_prefix.push(msg);
@@ -504,7 +504,7 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let raw: Value = serde_json::from_str(event["output"].as_str().unwrap()).unwrap();
     assert_eq!(raw["logs"].as_array().unwrap().len(), 3);
     let change: harness_tools::FileMutationResult = serde_json::from_value(raw["applied_changes"][0].clone()).unwrap();
-    let previous = super::run_code_host::model_view_applied_changes(&[change], false);
+    let previous = run_code_host::model_view_applied_changes(&[change], false);
     let previous = previous[0].to_string();
     let compact = compact.to_string();
     assert!(compact.chars().count() < previous.chars().count());
@@ -637,7 +637,7 @@ async fn native_write_sets_checkpoint_applied_writes() {
  let f=Fixture::new();let sid=f.create();
  let runner=f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
  f.service.registry.agy_mcp.register_session(&sid,f._dir.path().to_owned(),runner);
- let result=harness_runtime::actor::ToolExecResult {applied_file_changes:1,preflight_status:Some(PreflightCompileStatus::Skipped),..harness_runtime::actor::ToolExecResult::ok_readonly("written")};
+ let result=ToolExecResult {applied_file_changes:1,preflight_status:Some(PreflightCompileStatus::Skipped),..ToolExecResult::ok_readonly("written")};
  f.service.registry.agy_mcp.record_completed_for_test(&sid,CallId::new("write"),"write".into(),result);
  f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"written".into()}]);
  f.service.turn_send(&f.admin,command("written",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"record native write"}]}))).await.unwrap();
@@ -767,7 +767,7 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     std::fs::create_dir_all(&harness_home_dir).unwrap();
     let harness_home_str = harness_home_dir.to_string_lossy().into_owned();
     let bridge_script = {
-        let local = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/main.mjs");
+        let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/main.mjs");
         if local.is_file() && local.parent().is_some_and(|d| d.join("node_modules").is_dir()) {
             Some(local)
         } else {
@@ -917,9 +917,9 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         let f = &f;
         let sid = &sid;
         async move {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
                 while f.events(sid, "run.finished").len() < n {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
