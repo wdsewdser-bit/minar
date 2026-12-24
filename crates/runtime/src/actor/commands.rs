@@ -2,6 +2,102 @@
 
 use super::*;
 
+pub(super) type TurnReply = oneshot::Receiver<Result<TurnOutcome, RuntimeError>>;
+pub(super) type PendingInputFence = Box<dyn FnOnce(&MessageId) -> Result<bool, RuntimeError> + Send>;
+
+pub(super) struct DeferredInput {
+    pub(super) policy: InputPolicy,
+    pub(super) route: Option<ResolvedModelTarget>,
+    pub(super) origin_run: Option<RunId>,
+    pub(super) device_id: DeviceId,
+    pub(super) disposition: oneshot::Sender<InputDisposition>,
+    pub(super) prepared: oneshot::Receiver<TurnRequest>,
+}
+
+pub(super) enum ActorCommand {
+    Hot(Box<HotCommand>),
+    SubmitTurn {
+        request: TurnRequest,
+        deferred: Option<DeferredInput>,
+        reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
+    },
+    SetEffort {
+        selector: ModelSelector,
+        reply: oneshot::Sender<Result<OverrideOutcome, RuntimeError>>,
+    },
+    UpdateBaseline {
+        selector: ModelSelector,
+        reply: oneshot::Sender<Result<OverrideOutcome, RuntimeError>>,
+    },
+    UpdateFeatures {
+        features: HarnessFeatures,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    WithdrawQueuedInput {
+        input_id: InputId,
+        commit: PendingInputFence,
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
+    CancelActiveTurn {
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
+    CancelRun {
+        expected_run_id: RunId,
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
+    RefreshTierBindings {
+        tier_bindings: Vec<harness_types::TierBindingInfo>,
+        enabled_pool: Vec<harness_types::ModelPoolItem>,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Revert {
+        request: ActorRevertRequest,
+        reply: oneshot::Sender<Result<RevertOutcome, RuntimeError>>,
+    },
+    CompactRewindCutoff {
+        request: ActorCompactRequest,
+        expected_seq: u64,
+        reply: oneshot::Sender<Result<Option<u64>, RuntimeError>>,
+    },
+    Compact {
+        request: ActorCompactRequest,
+        expected_seq: Option<u64>,
+        reply: oneshot::Sender<Result<CompactOutcome, RuntimeError>>,
+    },
+    TogglePin {
+        target_kind: PinTargetKind,
+        target_id: String,
+        pinned: bool,
+        reply: oneshot::Sender<Result<PinToggleOutcome, RuntimeError>>,
+    },
+    BridgeHandoff {
+        run_id: String,
+        preview_epoch: Option<String>,
+        migration: Option<crate::rewind::NativeHandoffCommit>,
+        reply: oneshot::Sender<Result<Value, RuntimeError>>,
+    },
+    RecordNote {
+        note: LedgerNoteEntry,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ContextSnapshot {
+        reply: oneshot::Sender<Result<ContextStateSnapshot, RuntimeError>>,
+    },
+    Snapshot {
+        reply: oneshot::Sender<Result<SessionActorSnapshot, RuntimeError>>,
+    },
+    /// A native run is at a tool-batch boundary: forget queued notices it has already read.
+    DropReadReports {
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ReadyForJobWake {
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
 impl<B, T> SessionActor<B, T>
 where
     B: RuntimeBackend,

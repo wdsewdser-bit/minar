@@ -1,6 +1,5 @@
 //! Starts a turn from a request or from the queue.
 
-use super::tool_batch::prune_read_reports;
 use super::*;
 
 impl<B, T> SessionActor<B, T>

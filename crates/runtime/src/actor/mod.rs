@@ -22,15 +22,14 @@ use harness_context::{
 use harness_store::{Store, StoreError};
 use harness_tools::ToolsError;
 use harness_types::backend::StableDeveloperPrefix;
-use harness_types::clock;
 use harness_types::events::{PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus};
 use harness_types::features::tool_surface_for_features;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
-    BlobRef, Block, CallId, CheckpointId, DeviceId, EphemeralNotification, EpochId, HarnessFeatures, InputId, Message,
-    MessageId, ModelEvent, ModelSelector, OperationId, OverrideDuration, PersistentEvent, PreparedRequest, Provenance,
-    ProviderError, ProviderId, QuotaBucketId, RejectionError, RequestCapabilities, Role, RunId, SessionId, StepId,
-    ThinkingLevel, Tier, TokenUsage, WorkspaceId,
+    clock, BlobRef, Block, CallId, CheckpointId, DeviceId, EphemeralNotification, EpochId, HarnessFeatures, InputId,
+    Message, MessageId, ModelEvent, ModelSelector, OperationId, OverrideDuration, PersistentEvent, PreparedRequest,
+    Provenance, ProviderError, ProviderId, QuotaBucketId, RejectionError, RequestCapabilities, Role, RunId, SessionId,
+    StepId, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,9 +38,28 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::early_stop::{EarlyStopContext, EarlyStopDecision, CONTINUE_NOTE};
-
+use self::commands::{ActorCommand, DeferredInput, TurnReply};
+use self::consult::consult_prefix;
+use self::contracts::MAX_AUTO_CONTINUES;
+use self::effort::parse_effort_selector;
+use self::hot::{FenceSlot, HotCommand};
+use self::stream_runner::{
+    collect_step, execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation,
+};
+use self::tool_batch::prune_read_reports;
+use self::turn_finish::{
+    compute_exploration_tokens, estimate_local_window_tokens, estimate_serialized_window_bytes, is_safety_block,
+    is_safety_block_error, stored_message_seqs, truncation_reason,
+};
+use self::turn_state::{
+    parse_tool_loop_diagnosis, partial_usage_gate_context, render_deferred_job, reply_closed_to_command, AbortOnDrop,
+    ActiveProgress, ActiveTurn, CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase,
+    QueuedTurn, SessionActor, StepFailure, StepModelOutput, StreakAction, ToolBatch, ToolFailureStreak,
+    DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT,
+    TOOL_LOOP_NUDGE,
+};
 use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock, SystemClock};
+use crate::early_stop::{EarlyStopContext, EarlyStopDecision, CONTINUE_NOTE};
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason};
 use crate::rewind::{
     apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note, execute_store_revert,
@@ -60,10 +78,14 @@ mod contracts;
 mod handle;
 #[macro_use]
 mod turn_state;
+mod backend;
 mod commands;
+mod config;
 mod consult;
 mod context_ops;
 mod effort;
+mod error;
+mod finish_reason;
 mod hot;
 mod keepalive;
 mod notes;
@@ -74,9 +96,27 @@ mod step_result;
 mod stream_runner;
 mod tool_batch;
 mod tool_images;
+mod tool_runner;
 mod turn_finish;
 mod turn_start;
 mod window;
+
+pub use self::backend::{BoxFuture, ModelStream, RuntimeBackend};
+pub use self::config::{SessionActorConfig, DEFAULT_MAX_PENDING_TURNS};
+pub use self::contracts::{
+    AcceptedInputChannels, ActorCompactRequest, ActorRevertRequest, CompactOutcome, ContextStateSnapshot,
+    InputBoundary, InputDisposition, InputPolicy, SessionActorSnapshot, SessionActorState, TurnOutcome, TurnRequest,
+    WindowUsageSource, MAX_SAFETY_RETRIES,
+};
+pub use self::error::RuntimeError;
+pub use self::finish_reason::{
+    RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
+    RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_QUOTA_PAUSED, RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX,
+    RUN_FINISHED_REASON_SUCCEEDED, RUN_FINISHED_REASON_TRUNCATED,
+};
+pub use self::handle::{SessionActorHandle, WeakSessionActorHandle};
+pub use self::hot::ActorHandoff;
+pub use self::tool_runner::{ToolExecResult, ToolOutputRecord, ToolRunner, WindowBoundary, WindowVerdict};
 
 /// What the transcript carries to the model for a finished tool call.
 fn model_tool_text(name: &str, output: String) -> String {
@@ -85,40 +125,3 @@ fn model_tool_text(name: &str, output: String) -> String {
         _ => output,
     }
 }
-
-pub use contracts::{
-    AcceptedInputChannels, ActorCompactRequest, ActorRevertRequest, BoxFuture, CompactOutcome, ContextStateSnapshot,
-    InputBoundary, InputDisposition, InputPolicy, ModelStream, RuntimeBackend, RuntimeError, SessionActorConfig,
-    SessionActorSnapshot, SessionActorState, ToolExecResult, ToolOutputRecord, ToolRunner, TurnOutcome, TurnRequest,
-    WindowBoundary, WindowUsageSource, WindowVerdict, DEFAULT_MAX_PENDING_TURNS, MAX_SAFETY_RETRIES,
-    RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
-    RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_QUOTA_PAUSED, RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX,
-    RUN_FINISHED_REASON_SUCCEEDED, RUN_FINISHED_REASON_TRUNCATED,
-};
-use contracts::{ActorCommand, DeferredInput, TurnReply, CANCEL_GRACE, MAX_AUTO_CONTINUES, SHUTDOWN_ABORT_TIMEOUT};
-
-pub use handle::{SessionActorHandle, WeakSessionActorHandle};
-
-pub use hot::ActorHandoff;
-use hot::{FenceSlot, HotCommand};
-
-use turn_state::{
-    parse_tool_loop_diagnosis, partial_usage_gate_context, render_deferred_job, reply_closed_to_command, AbortOnDrop,
-    ActiveProgress, ActiveTurn, CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase,
-    QueuedTurn, SessionActor, StepFailure, StepModelOutput, StreakAction, ToolBatch, ToolFailureStreak,
-    DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT,
-    TOOL_LOOP_NUDGE,
-};
-
-use self::consult::consult_prefix;
-use self::effort::parse_effort_selector;
-use self::tool_batch::prune_read_reports;
-
-use turn_finish::{
-    compute_exploration_tokens, estimate_local_window_tokens, estimate_serialized_window_bytes, is_safety_block,
-    is_safety_block_error, stored_message_seqs, truncation_reason,
-};
-
-use stream_runner::{
-    collect_step, execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation,
-};
