@@ -95,6 +95,7 @@ mod run_loop;
 mod start;
 mod step_input;
 mod step_launch;
+mod step_output;
 mod step_result;
 mod stream_runner;
 mod tool_batch;
