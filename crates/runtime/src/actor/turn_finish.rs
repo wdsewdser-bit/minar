@@ -999,6 +999,19 @@ impl std::io::Write for CountingWriter {
     }
 }
 
+/// Approximate JSON length of `value`, without formatting numbers or escapes.
+fn rough_json_len(value: &Value) -> u64 {
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 8,
+        Value::String(text) => 2 + text.len() as u64,
+        Value::Array(items) => 2 + items.iter().map(|item| 1 + rough_json_len(item)).sum::<u64>(),
+        Value::Object(fields) => {
+            2 + fields.iter().map(|(key, field)| 4 + key.len() as u64 + rough_json_len(field)).sum::<u64>()
+        }
+    }
+}
+
 /// Fast zero-allocation window JSON byte estimator; only runs a zero-alloc streaming JSON count
 /// when the rough size approaches the 20 MiB byte cap (>= 3 MiB), eliminating per-step `to_vec`.
 pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
@@ -1015,9 +1028,10 @@ pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
                 Block::Reasoning { text, signature } => {
                     48 + text.len() as u64 + signature.as_deref().map_or(0, |s| s.len() as u64)
                 }
-                Block::ToolUse { call_id, name, rationale, .. } => {
+                Block::ToolUse { call_id, name, input, rationale, .. } => {
                     128 + call_id.0.len() as u64
                         + name.len() as u64
+                        + rough_json_len(input)
                         + rationale.as_deref().map_or(0, |r| r.len() as u64)
                 }
                 Block::ToolResult { call_id, content, images, .. } => {
@@ -1033,7 +1047,9 @@ pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
             });
         }
         for item in &msg.native_items {
-            rough = rough.saturating_add(64 + item.backend.len() as u64 + item.kind.len() as u64);
+            rough = rough.saturating_add(
+                64 + item.backend.len() as u64 + item.kind.len() as u64 + rough_json_len(&item.payload),
+            );
         }
         for note in &msg.extracted_notes {
             rough = rough.saturating_add(64 + note.content.len() as u64);
@@ -1066,5 +1082,40 @@ pub(super) fn to_preflight_gate_status(status: Option<PreflightCompileStatus>) -
             PreflightGateStatus::Failed { diagnostics: vec!["preflight compile/typecheck failed".to_string()] }
         }
         Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_types::NativeItem;
+
+    fn assistant_message(blocks: Vec<Block>, native_items: Vec<NativeItem>) -> Message {
+        Message {
+            id: MessageId::new("m1"),
+            seq: 1,
+            role: Role::Assistant,
+            blocks,
+            extracted_notes: Vec::new(),
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::CoreSynthetic,
+            is_pinned: false,
+            complete: true,
+            native_items,
+        }
+    }
+
+    #[test]
+    fn window_size_includes_tool_inputs_and_native_payloads() {
+        // Above the size from which the window is counted exactly.
+        let large = json!({"text": "x".repeat(4 * 1024 * 1024)});
+        let call =
+            Block::ToolUse { call_id: CallId::new("c1"), name: "write".into(), input: large.clone(), rationale: None };
+        let native = NativeItem { backend: "claude-bridge".into(), kind: "message".into(), payload: large };
+        for window in [vec![assistant_message(vec![call], vec![])], vec![assistant_message(vec![], vec![native])]] {
+            let exact = serde_json::to_vec(&window).unwrap().len() as u64;
+            assert_eq!(estimate_serialized_window_bytes(&window), exact);
+        }
     }
 }
