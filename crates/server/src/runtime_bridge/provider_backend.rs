@@ -8,6 +8,7 @@ use stored_settings::{machine_features, session_features};
 
 mod agy_route;
 mod history_text;
+mod plan;
 
 #[cfg(test)]
 use agy_route::agy_route_key;
@@ -17,6 +18,9 @@ use history_text::{
     conversation_text, native_user_prompt, native_user_text, note_context_rebuilt,
     summarize_gateway_history_for_native_switch, unseen_history, with_unseen_history,
 };
+use plan::StepPlan;
+
+type StepResult<T> = std::result::Result<T, ProviderError>;
 
 pub(super) fn make_retry_observer(
     dispatcher: Dispatcher,
@@ -776,179 +780,38 @@ impl ProviderRegistry {
         input_control: Arc<harness_runtime::TurnInputControl>,
         mut stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        let api_child = child.is_some();
-        let persistent = request.thinking == ThinkingLevel::Persistent;
-        if persistent
-            && (api_child
-                || request.provider_id.as_str() != "chatgpt"
-                || request.model_id != harness_providers::chatgpt::persistent::MODEL)
-        {
-            return Box::pin(async {
-                Err(ProviderError::CapabilityUnsupported {
-                    capability: "Persistent requires a root GPT-6.3 Astra ChatGPT subscription session".into(),
-                })
-            });
-        }
-        if self.provider_deleted(request.provider_id.as_str()) {
-            return Box::pin(async {
-                Err(ProviderError::Transport {
-                    message: "供应商已删除，请重新选择 / PROVIDER_DELETED_RESELECT".into(),
-                    retryable: false,
-                })
-            });
-        }
-        // A wrap may already be in history when the pool changes accounts.
-        // Replace its stop instruction, without altering durable history or touching real user input.
-        if request.provider_id.as_str() == "chatgpt" {
-            for message in request.messages.iter_mut().filter(|message| message.role == Role::User) {
-                let mut replacement = None;
-                message.native_items.retain(|item| {
-                    if item.kind != "job_notification" || item.payload["kind"] != "quota.wrap" { return true; }
-                    if quota_automation::stale_chatgpt_wrap(self, &item.payload) ||
-                    (!persistent && item.payload["quota_account"].as_str().is_some_and(|account|
-                        quota_automation::has_quota_alternate(self, "chatgpt", account))) {
-                        replacement = Some("【Harness】如已切换 ChatGPT 订阅账号或有可用备用账号，旧账号的额度收尾指令已撤销；请从当前进度继续原任务，无需等待旧账号重置。");
-                        false
-                    } else { true }
-                });
-                if let Some(text) = replacement {
-                    message.blocks = vec![Block::Text { text: text.to_owned() }];
-                }
-            }
-        }
-        let quota_notice = request
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == Role::User)
-            .and_then(|message| {
-                message.native_items.iter().find(|item| {
-                    item.kind == "job_notification"
-                        && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota."))
-                })
-            })
-            .map(|item| &item.payload);
-        if quota_notice.is_some_and(|payload| {
-            !quota_automation::route_matches(self, payload)
-                || (payload["kind"] != "quota.resume" && payload["provider_id"] != request.provider_id.as_str())
-        }) {
-            return Box::pin(async {
-                Err(ProviderError::AuthRequired {
-                    message: "未投递额度通知：订阅账号或会话路由已变化".into()
-                })
-            });
-        }
-        use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND};
-        let auto_handoff =
-            request.messages.iter().rev().find(|message| message.role == Role::User).and_then(|message| {
-                message
-                    .native_items
-                    .iter()
-                    .find(|item| item.kind == "job_notification" && item.payload["kind"] == AUTO_WAKE_KIND)
-            });
-        let auto_handoff = if let Some(item) = auto_handoff {
-            match serde_json::from_value::<AutoHandoff>(item.payload.clone()) {
-                Ok(wake)
-                    if !api_child
-                        && wake.provider_id == request.provider_id.as_str()
-                        && wake.model_id == request.model_id =>
-                {
-                    Some(wake)
-                }
-                _ => {
-                    return Box::pin(async {
-                        Err(ProviderError::Protocol { message: "Automatic handoff route changed".into() })
-                    })
-                }
-            }
-        } else {
-            None
+        let plan = match StepPlan::resolve(self, &mut request, child.is_some()) {
+            Ok(plan) => plan,
+            Err(error) => return Box::pin(async { Err(error) }),
         };
-        let mut fallback_reason = None;
-        if !persistent
-            && !api_child
-            && quota_notice.is_none()
-            && auto_handoff.is_none()
-            && self.catalog_definitely_unavailable(request.provider_id.as_str())
-        {
-            if let Some(store) = self.store() {
-                // A pinned model may coincide with a tier primary. Only tier routing
-                // consents to fallback; fail closed if the selection cannot be read.
-                let explicit = store
-                    .read_with(|c| {
-                        Ok(c.query_row(
-                    "SELECT json_extract(settings_json,'$.explicit_model') IS NOT NULL FROM session WHERE id=?1",
-                    [request.session_id.as_str()], |r| r.get::<_, bool>(0),
-                )?)
-                    })
-                    .unwrap_or(true);
-                if explicit {
-                    let message = format!(
-                        "显式指定的模型 {}/{} 不可用，请检查供应商状态或重新选择模型",
-                        request.provider_id, request.model_id
-                    );
-                    return Box::pin(async move { Err(ProviderError::Transport { message, retryable: false }) });
-                }
-                let route:Option<(String,String,String,String,String)>=store.read_with(|c|{
-                    let mut q=c.prepare("SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1")?;
-                    let mut rows=q.query((tier_to_str(request.tier),request.session_id.as_str()))?;
-                    Ok(if let Some(r)=rows.next()?{Some((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))}else{None})
-                }).ok().flatten();
-                if let Some((primary, model, provider, alternative, thinking)) = route {
-                    if primary == request.provider_id.as_str()
-                        && model == request.model_id
-                        && self.catalog_available(&provider) == Some(true)
-                    {
-                        fallback_reason=Some(format!("主供应商 {primary} 检测不可用，本回合由备用 {provider} / {alternative} 回答 / Primary unavailable; using configured fallback"));
-                        request.provider_id = ProviderId::new(provider);
-                        request.model_id = alternative;
-                        if let Ok(level) = parse_thinking(&thinking) {
-                            request.thinking = level;
-                        }
-                    }
-                }
-            }
-        }
-        let provider = self.provider_registration(request.provider_id.as_str());
-        let dispatcher = self.dispatcher.clone();
-        let run_live_states = Arc::clone(&self.run_live_states);
-        let safety_switch =
-            self.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
-        let agy_bridge = self.agy_bridge();
-        let agy_gateway = provider.as_ref().filter(|(entry, _)| is_agy_kind(&entry.kind)).map(|_| self.agy_gateway());
-        let keeper_http = self.keeper_http();
-        let native_stream_tracker = Arc::clone(&self.native_stream_tracker);
-        let claude_bridge = self.claude_bridge();
-        let agy_mcp = Arc::clone(&self.agy_mcp);
-        let resume_store = self.store();
-        let catalog = Arc::clone(&self.catalog);
-        let keeper = Arc::clone(&self.cache_keepalive);
-        let capabilities = self.capabilities();
-        let resolved_window =
-            provider.as_ref().map(|(entry, _)| capabilities.resolve_context_window(&entry.id, &request.model_id));
-        let cap_table = capabilities.table;
-        let keeper_policy = self.keeper_policy_with(&cap_table, &request);
-        let expanded_model = provider
-            .as_ref()
-            .map(|(entry, _)| cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking))
-            .unwrap_or_else(|| request.model_id.clone());
-
-        let claude_supports_effort = provider.as_ref().is_some_and(|(entry, _)| {
-            is_claude_kind(&entry.kind)
-                && self.thinking_capability(&entry.id, &expanded_model).map_or_else(
-                    || {
-                        harness_providers::auto_effort::map_effort(&entry.kind, &expanded_model, ThinkingLevel::High)
-                            .is_some_and(|level| level != ThinkingLevel::Off)
-                    },
-                    |capability| capability["supports_effort"] == true,
-                )
-        });
-        let context_window = resolved_window.map(|r| r.tokens);
 
         Box::pin(async move {
-            let (entry, cache_registration) = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
-                capability: format!("provider:{}", request.provider_id.as_str()),
-            })?;
+            let api_child = child.is_some();
+            let StepPlan {
+                entry,
+                cache_registration,
+                expanded_model,
+                window,
+                cap_table,
+                keeper_policy,
+                claude_supports_effort,
+                persistent,
+                fallback_reason,
+                auto_handoff,
+                safety_switch,
+                store: resume_store,
+                dispatcher,
+                live_states: run_live_states,
+                agy_mcp,
+                catalog,
+                keeper,
+                keeper_http,
+                native_streams: native_stream_tracker,
+                claude_bridge,
+                agy_bridge,
+                agy_gateway,
+            } = plan;
+            let context_window = Some(window.tokens);
             // Append at the wire boundary, after routing and the epoch-locked system layers.
             let ultra_root = !api_child && append_ultra_rules(&mut request, resume_store.as_ref());
             let session_id = request.session_id.as_str().to_owned();
@@ -1018,7 +881,7 @@ impl ProviderRegistry {
                 model_id: request.model_id.clone(),
                 effective_model_id: expanded_model.clone(),
                 quota_bucket_id: metering_bucket,
-                window: resolved_window.map(StepWindow::from).unwrap_or_default(),
+                window: StepWindow::from(window),
                 thinking: request.thinking,
                 route: route.to_owned(),
                 billing_profile,
