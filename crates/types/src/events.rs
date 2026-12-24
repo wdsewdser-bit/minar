@@ -63,6 +63,13 @@ pub enum ContextActivationReason {
     FeatureChange,
 }
 
+impl ContextActivationReason {
+    /// The window was replaced: messages, usage and an open transaction from before it are not valid any more.
+    pub fn resets_window(self) -> bool {
+        matches!(self, Self::SkeletalHandoff | Self::Revert | Self::RewindSquash)
+    }
+}
+
 /// Prefetch completion action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
