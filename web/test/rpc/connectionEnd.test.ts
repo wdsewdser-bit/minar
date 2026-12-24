@@ -56,7 +56,7 @@ test("a refused handshake asks for the login: 401 ends it, a network error tries
     }) as any;
     assert.equal(await probeAuthSession(), "unknown");
 
-    // 401：握手没打开就失败 → 停止重连并回到配对态 / 401 on the upgrade: stop retrying.
+    // 401 on the upgrade: stop retrying.
     globalThis.fetch = (async () => new Response("{}", { status: 401 })) as any;
     const notifications: any[] = [];
     const { Socket, sockets } = fakeSockets();
@@ -77,7 +77,7 @@ test("a refused handshake asks for the login: 401 ends it, a network error tries
     assert.equal(warnings[0].warning.code, "SESSION_REVOKED");
     client.disconnect();
 
-    // 网络错误：照常退避重试 / Network errors keep backing off.
+    // Network errors keep backing off.
     globalThis.fetch = (async () => {
       throw new Error("offline");
     }) as any;
@@ -98,7 +98,7 @@ test("a refused handshake asks for the login: 401 ends it, a network error tries
   }
 });
 
-// W5: initialize 失败后主动关闭 socket 并安排重连
+// A failed initialize closes the socket and plans a reconnect.
 test("a failed initialize closes the socket and tries again", async () => {
   class FakeWebSocket {
     static instances: FakeWebSocket[] = [];

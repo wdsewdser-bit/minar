@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../../src/lib/modalHistory.ts";
 
-// ---- 3. 返回键关弹层 / Back closes modals
 function fakeHistory() {
   const entries: unknown[] = [{ other: "kept" }];
   let index = 0;
@@ -65,7 +64,7 @@ test("Back closes the top layer, and closing a layer takes its history entry alo
   assert.deepEqual(closed, ["dialog"]);
   assert.equal(mh.depth(), 1);
   assert.equal(deferred.length, 0, "a layer closed by Back does not go back again");
-  // 界面里关掉：下一拍退掉自己的条目 / Closed from the UI: its own entry is popped on the next tick.
+  // Closed from the UI: its own entry is popped on the next tick.
   releaseSheet();
   deferred.shift()!();
   h.flush();

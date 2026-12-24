@@ -1,6 +1,6 @@
 import type { DurableEvent } from "../../types.ts";
 
-/** 按会话管理在途发送计数：同一会话阻止重复提交，切到其他会话不阻塞 / Per-session in-flight send slots. */
+/** Counts the sends under way per session: the same session cannot send twice, others are not blocked. */
 export function isSendSlotActive(slots: Readonly<Record<string, number>>, sessionId?: string): boolean {
   return (slots[sessionId ?? ""] ?? 0) > 0;
 }
@@ -24,7 +24,7 @@ export interface ReconcilablePendingSend {
   commandId: string;
 }
 
-/** 用事件中的持久 (device_id, command_id) 与待确认发送对账，命中则返回可确认项，绝不猜正文 / Reconcile pending sends by durable (device_id, command_id). */
+/** Matches unconfirmed sends with events by the stored (device_id, command_id); never by their text. */
 export function reconcilePendingSends<T extends ReconcilablePendingSend>(
   pending: Map<string, T>,
   events: readonly DurableEvent[],

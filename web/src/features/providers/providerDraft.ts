@@ -8,17 +8,17 @@ export interface ProviderDraft {
   key?: string;
   keepKey?: boolean;
   kind: string;
-  /** 手动添加的模型 ID（与自动拉取的分开） / Manually added model ids. */
+  /** Manually added model ids. */
   customModels?: string[];
-  /** 自动获取模型列表，缺省为开启 / Auto-discover models from /models; default on. */
+  /** Auto-discover models from /models; default on. */
   discoverModels?: boolean;
-  /** 渠道级自定义请求参数（JSON 文本） / Channel-level custom request JSON text. */
+  /** Channel-level custom request JSON text. */
   extraBodyText?: string;
-  /** 模型级自定义请求参数：{模型ID: {...}} 的 JSON 文本 / Per-model custom JSON text. */
+  /** Per-model custom JSON text. */
   modelExtraText?: string;
 }
 
-/** 由 harness 管理、不允许自定义覆盖的顶层键 / Harness-owned keys that custom parameters may not set. */
+/** Harness-owned keys that custom parameters may not set. */
 export const PROTECTED_BODY_KEYS = [
   "model",
   "messages",
@@ -31,12 +31,12 @@ export const PROTECTED_BODY_KEYS = [
   "instructions",
 ];
 
-/** 模型 ID：非空、至多 200 字符、不含空白和控制字符；允许 @ / : . 等。 */
+/** A model id: 1 to 200 characters without spaces or control characters; @ / : . are allowed. */
 export function isValidModelId(id: string): boolean {
   return id.length > 0 && [...id].length <= 200 && !/[\s\u0000-\u001f\u007f]/.test(id);
 }
 
-/** 添加一个手动模型 ID；返回新列表或错误 / Add one manual model id. */
+/** Add one manual model id. */
 export function addCustomModel(list: string[], raw: string): { list: string[]; error?: string } {
   const id = raw.trim();
   if (!isValidModelId(id)) return { list, error: "模型 ID 不能为空、不能含空白或控制字符，最长 200 个字符" };
@@ -53,7 +53,7 @@ function protectedKey(o: Record<string, unknown>): string | undefined {
   return Object.keys(o).find((k) => PROTECTED_BODY_KEYS.includes(k));
 }
 
-/** 渠道级参数：空文本表示未设置；必须是 JSON 对象且不含受保护键。 */
+/** Parameters of the whole channel: empty means not set; else a JSON object without protected keys. */
 export function parseExtraBody(text: string | undefined): JsonObjectResult {
   const t = (text ?? "").trim();
   if (!t) return { ok: true, value: undefined };
@@ -69,7 +69,7 @@ export function parseExtraBody(text: string | undefined): JsonObjectResult {
   return { ok: true, value: v };
 }
 
-/** 模型级参数：{模型ID: {...}}，每项都是不含受保护键的对象。 */
+/** Parameters per model: {model id: {...}}, each an object without protected keys. */
 export function parseModelExtraBody(text: string | undefined): JsonObjectResult {
   const t = (text ?? "").trim();
   if (!t) return { ok: true, value: undefined };
@@ -175,7 +175,10 @@ export const KIND_OPTIONS = [
 /** A provider this program calls itself, with an address and a key from the user. */
 export const isNativeApi = (kind: string) => KIND_OPTIONS.some((option) => option.value === kind);
 
-/** 保存时只回传自动拉取的模型；手动模型单独保存，避免删除后残留 / Send only discovered models; manual ones travel separately. */
+/**
+ * Only discovered models go back; manual ones are stored apart, so that none stays behind after it was
+ * deleted.
+ */
 export function discoveredModels(p: ProviderStatus | undefined): string[] {
   const custom = new Set(p?.custom_models ?? []);
   return (p?.models ?? []).filter((m) => !custom.has(m));

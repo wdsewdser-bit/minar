@@ -18,7 +18,6 @@ const { load } = await ssrServer();
 
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
 
-// ---- 4. 窗口化渲染 / Windowed rendering
 test("the newest turns stay mounted, placeholders keep their height, and only changes above the view move it", () => {
   assert.equal(slotInitiallyMounted(100 - SLOT_INITIAL_TAIL, 100), true);
   assert.equal(slotInitiallyMounted(100 - SLOT_INITIAL_TAIL - 1, 100), false);
@@ -30,7 +29,7 @@ test("the newest turns stay mounted, placeholders keep their height, and only ch
   assert.equal(win.unmount("a", 400), 400, "an unmounted slot keeps its exact height");
   win.record("b", 200);
   assert.equal(win.placeholder("never-seen"), 300, "unmeasured items use the running average");
-  // 占位 300 -> 实际 500：在视口上方要补 200，视口里不补 / 300 -> 500 above the viewport shifts by 200.
+  // 300 -> 500 above the viewport shifts by 200.
   assert.equal(win.mount("c", 500, -900, 0), 200);
   assert.equal(win.mount("d", 100, 50, 0), 0);
   assert.equal(win.mount("a", 400, -2000, 0), 0, "remounting at the measured height never jumps");

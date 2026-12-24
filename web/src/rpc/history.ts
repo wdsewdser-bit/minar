@@ -12,8 +12,9 @@ export interface SessionDirectory {
 }
 
 /**
- * 目录回包是否不早于已应用的那次。几次 session.list 并发时回包可能乱序，
- * 较旧的快照不能整体覆盖工作区列表（会话条目另有逐项的新旧判断）。
+ * Whether an answer with the directory is at least as new as the one in use. Answers of concurrent
+ * session.list calls can overtake each other, and an older one must not replace the list of workspaces
+ * (session rows are compared one by one).
  */
 export function directoryReplyIsCurrent(replyGseq: string | undefined, appliedGseq: string | undefined): boolean {
   if (replyGseq === undefined || appliedGseq === undefined) return true;
@@ -62,7 +63,7 @@ export async function refreshProviderCatalog(client: HarnessRpcClient, targets: 
   if (failure) throw failure.reason;
 }
 
-/** 目录一次取的会话数，取服务端允许的上限。 */
+/** Sessions per page of the directory: the most the server allows. */
 export const SESSION_DIRECTORY_LIMIT = 500;
 
 export async function bootstrapSessionSubscription(

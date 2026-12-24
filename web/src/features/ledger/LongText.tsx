@@ -23,7 +23,7 @@ function Block(props: { block: TextBlock }) {
   );
 }
 
-/** 分段排版的长文；超过约 limit 个字先收起 / Segmented long text, clipped after about `limit` characters. */
+/** Segmented long text, clipped after about `limit` characters. */
 export function LongText(props: { text: string; foldId: string; limit?: number }) {
   const blocks = createMemo(() => segmentText(props.text));
   const preview = () => previewCount(blocks(), props.limit ?? 220);

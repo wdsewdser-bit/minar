@@ -5,16 +5,16 @@ import type { PendingPermission, PermissionDecision, PermissionRule } from "../.
 import { permissionActionLabel, ruleLabel } from "./approvals.ts";
 
 /**
- * 审批卡：贴在输入框上沿，和输入框是同一张卡片；一次只显示一张，处理完自动换下一张。
- * 出现时不抢焦点：正在打字的人按 Enter 不会批准。焦点在卡片本身时 Enter = 允许一次，Esc = 拒绝。/
- * Approval card docked on the composer; one at a time; never steals focus.
+ * Approval card on the upper edge of the composer, one at a time; the next follows when it is answered. It
+ * never takes the focus, so Enter approves nothing for someone who is typing. With the focus on the card
+ * itself Enter allows once and Escape rejects.
  */
 export function ApprovalCards(props: {
   items: PendingPermission[];
   submitting: Record<string, boolean>;
   unsupported: boolean;
   nowMs?: number;
-  /** 长期规则只有管理设备能设，其它设备不显示 / Only a managing device may set lasting rules. */
+  /** Only a managing device may set lasting rules. */
   canManage: boolean;
   onReply: (id: string, decision: PermissionDecision, rule?: PermissionRule) => void;
 }) {
@@ -32,7 +32,7 @@ export function ApprovalCards(props: {
           tabindex={-1}
           aria-label={`${props.items.length} 项等你批准`}
           onKeyDown={(e) => {
-            // 按住不放只算一次，否则会接着处理排在后面的几项 / A held key counts once, or it would answer the queued cards too.
+            // A held key counts once, or it would answer the queued cards too.
             if (e.repeat && (e.key === "Enter" || e.key === "Escape")) {
               e.preventDefault();
               e.stopPropagation();

@@ -15,7 +15,7 @@ import { freePort } from "../helpers/freePort.ts";
 const STEP_MS = 60_000;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// 使用当前任务的构建目录，不误测正在使用的旧程序 / Respect the task build directory instead of testing a stale executable.
+// Respect the task build directory instead of testing a stale executable.
 const HARNESS_BIN =
   process.env.HARNESS_TEST_BIN ??
   path.join(
@@ -322,7 +322,7 @@ async function removeDirWithRetry(dir: string): Promise<void> {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", async (t) => {
+test("a real server streams a turn, and a client that comes back resumes it", async (t) => {
   assert.ok(typeof globalThis.WebSocket === "function", "Node 22+ global WebSocket is required");
   assert.ok(
     fs.existsSync(HARNESS_BIN),
@@ -598,7 +598,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   assert.equal(finalized2.length, 2, "expected turn 2 finalized exactly once");
   assert.equal(finalized2[1].data.text, expectedTurn2);
 });
-test("W11 e2e: real tool execution and permission/sandbox gate via harness serve", async (t) => {
+test("a real server runs tools and asks for permission first", async (t) => {
   assert.ok(fs.existsSync(HARNESS_BIN), "expected compiled binary at " + HARNESS_BIN);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "harness-e2e-tools-"));
@@ -854,7 +854,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   );
 });
 
-test("W12 e2e: persistent run_code h.read and vm.createContext isolation via harness serve", async (t) => {
+test("a real server runs code that reads files and stays isolated", async (t) => {
   assert.ok(fs.existsSync(HARNESS_BIN), "expected compiled binary at " + HARNESS_BIN);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "harness-e2e-w12-"));

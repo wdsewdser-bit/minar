@@ -79,7 +79,7 @@ export function createChildSession({
     if (childPollGen !== gen || childView()?.id !== id) return;
     const current = childView();
     if (!current) return;
-    // 父会话显示运行中时继续轮询：续用的新事件可能尚未写入 / Keep polling while the parent reports a (resumed) run.
+    // Keep polling while the parent reports a (resumed) run.
     const item = activeSubagents().find((child) => child.child_id === id);
     if (item?.state !== "running" && (buildChildSessionView(current.events).finished || item?.background)) return;
     childPollTimer = visibleTimer(() => void pollChildSession(id, gen), 800, true);
@@ -118,7 +118,7 @@ export function createChildSession({
     }
   }
 
-  // 按需逐块加载子会话，运行中自动增量轮询 / Load child session incrementally and auto-poll while running.
+  // Load child session incrementally and auto-poll while running.
   async function stopChildSession(parentId: string, id: string) {
     setStoppingChild(id);
     try {
@@ -141,7 +141,7 @@ export function createChildSession({
     }
     setChildView((prev) => childViewOpening(prev, id, parentId));
     try {
-      // 先显示最新一段并滚到底，更早内容往上补，补时保持视口不跳 / Newest window first (scrolled to bottom); older windows prepend without moving the viewport.
+      // Newest window first (scrolled to bottom); older windows prepend without moving the viewport.
       let firstPage = true;
       const events = await readSessionEventsNewestFirst(
         client,
@@ -156,7 +156,7 @@ export function createChildSession({
             const fromBottom = scroller ? scroller.scrollHeight - scroller.scrollTop : 0;
             const wasFirst = firstPage;
             firstPage = false;
-            // 刷新时已有的内容留着，新读到的页并进去 / On a refresh the content already shown stays and new pages merge in.
+            // On a refresh the content already shown stays and new pages merge in.
             setChildView((prev) => {
               const kept = prev?.id === id ? prev.events : [];
               return {
@@ -186,7 +186,7 @@ export function createChildSession({
     } catch (error) {
       if (childPollGen === gen && childView()?.id === id) {
         setChildView((prev) => childViewLoadFailed(prev, id, parentId, errorText(error)));
-        // 已显示的部分仍然有效，继续跟进新事件 / What is shown is still valid; keep following new events.
+        // What is shown is still valid; keep following new events.
         if ((childView()?.events.length ?? 0) > 0) scheduleChildPoll(id, gen);
       }
     }

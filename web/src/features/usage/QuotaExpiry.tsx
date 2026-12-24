@@ -1,7 +1,7 @@
 import { formatTime } from "../../lib/format/time.ts";
 import type { ExpiringQuotaWindow } from "./quota.ts";
 
-/** 额度快到期时状态行里的提示 / Status-line note shown when a quota window is about to reset. */
+/** Status-line note shown when a quota window is about to reset. */
 export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: number }) {
   const clock = () => formatTime(props.expiring.resetAtMs, props.nowMs);
   return (

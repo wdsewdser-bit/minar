@@ -30,7 +30,6 @@ test("a query leaves only the rows on the page that it finds", () => {
   assert.ok(!showsFlag("no such setting", flag));
 });
 
-// ---- 设置分层与小项 / Settings tiers and small fixes
 test("the basic sections are presets, models, providers, devices and appearance", () => {
   const ids = (advanced: boolean) =>
     SETTINGS_SECTIONS.filter((section: { advanced?: true }) => !!section.advanced === advanced).map(

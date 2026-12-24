@@ -76,7 +76,7 @@ export function applyChildMessageContent(
   );
 }
 
-/** 子会话里点开的工具：把按需取回的完整字段合回对应事件 / Merge on-demand tool content into the child view's events. */
+/** Merge on-demand tool content into the child view's events. */
 export function applyChildToolContent(
   events: readonly DurableEvent[],
   seq: string,
@@ -89,7 +89,7 @@ export function applyChildToolContent(
   );
 }
 
-/** 整体替换子会话事件时，沿用已取回完整内容的工具事件 / Keep loaded tool content when replacing the child view's events. */
+/** Keep loaded tool content when replacing the child view's events. */
 export function carryLoadedChildContent(previous: readonly DurableEvent[], next: DurableEvent[]): DurableEvent[] {
   const loaded = new Map<string, DurableEvent>();
   for (const e of previous) {
@@ -133,9 +133,9 @@ export interface ChildSessionViewData {
   terminalReason?: string;
   modelLabel?: string;
   lastSeq: string;
-  /** 续用之前的各轮，按时间顺序 / Rounds before the latest resume, oldest first. */
+  /** Rounds before the latest resume, oldest first. */
   earlier: ChildSessionViewData[];
-  /** 整个子会话最近一条成功汇报 / Latest completed report across all rounds. */
+  /** Latest completed report across all rounds. */
   latestReport?: LatestReport;
 }
 
@@ -297,7 +297,7 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
   return { ...latest, earlier: st.earlierViews, latestReport: st.latestReport };
 }
 
-/** 子会话记录弹窗的状态 / State of the child session dialog. */
+/** State of the child session dialog. */
 export interface ChildViewState {
   id: string;
   parentId?: string;
@@ -308,10 +308,8 @@ export interface ChildViewState {
 }
 
 /**
- * 打开或刷新子会话。同一个子会话已有内容时保留它、只标记正在补载；不能先清空再读，
- * 否则读失败就什么都不剩。
- * Open or refresh a child session. Content already shown for the same child stays and is only
- * marked as loading more; clearing first would leave nothing when the read fails.
+ * Open or refresh a child session. Content already shown for the same child stays and is only marked as
+ * loading more; clearing first would leave nothing when the read fails.
  */
 export function childViewOpening(previous: ChildViewState | undefined, id: string, parentId?: string): ChildViewState {
   if (previous?.id === id && previous.events.length > 0)
@@ -319,7 +317,7 @@ export function childViewOpening(previous: ChildViewState | undefined, id: strin
   return { id, parentId, loading: true, events: [] };
 }
 
-/** 读取失败：已显示的部分留着，只记下错误 / A failed read keeps what is shown and records the error. */
+/** A failed read keeps what is shown and records the error. */
 export function childViewLoadFailed(
   previous: ChildViewState | undefined,
   id: string,

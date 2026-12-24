@@ -365,7 +365,7 @@ test("a squash keeps a notification whose turn produced tools and text", () => {
       name,
     );
   }
-  // 只加载了较新一页时，更早的通知回合还没读到，不该凭空出现 / With only the newer page loaded the older run is not there yet.
+  // With only the newer page loaded the older run is not there yet.
   assert.deepEqual(
     paged.sessions["sess-1"].messages.map((m) => m.message_id),
     ["human", "summary"],

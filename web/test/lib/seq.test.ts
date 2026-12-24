@@ -4,7 +4,7 @@ import { isChoiceOverrideActive } from "../../src/features/sessions/choiceOverri
 import { compareSeq, laterSeq } from "../../src/lib/seq.ts";
 import type { TierBindingTarget } from "../../src/types.ts";
 
-// W3: 模型选择覆盖仅在视图 lastSeq 追上本次修改前有效
+// A model chosen here only counts until the view has caught up with that change (lastSeq).
 test("sequence numbers are compared as numbers of any length", () => {
   const target: TierBindingTarget = {
     provider_id: "openai",

@@ -571,7 +571,7 @@ test("child view merges on-demand tool content back into the deferred tool event
   assert.equal(loaded.replayContent, undefined);
   assert.equal(loaded.output, "FULL");
   assert.deepEqual(pending.replayContent, { sessionId: "child", seq: "3" });
-  // 补载更早窗口时整体替换 events，已点开的内容要保留 / Older-window refills keep content already loaded.
+  // Older-window refills keep content already loaded.
   const refilled = carryLoadedChildContent(events, [deferred, other]);
   assert.equal(refilled[0].data.output, "FULL");
   assert.equal(refilled[1], other);

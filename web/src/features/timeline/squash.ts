@@ -1,4 +1,4 @@
-/** rewind_squash 生成的系统摘要消息识别 / Detect system summaries produced by rewind_squash. */
+/** Detect system summaries produced by rewind_squash. */
 export interface SquashInfo {
   from: string;
   through: string;

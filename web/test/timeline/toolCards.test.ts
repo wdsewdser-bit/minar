@@ -212,7 +212,8 @@ test("the button of a subagent row opens its session", (t) => {
   assert.deepEqual(opened, ["c1"]);
 });
 
-// 线上：部署重启打断了回合，工具没收到结束事件；会话随后开始新回合，历史里那个工具一直转圈。
+// Seen live: a restart cut the turn off, the tool never got its last event, and in the history it kept spinning
+// after the session had started a new turn.
 test("a tool that an interrupted run left running stops once another run starts", () => {
   restartEvents();
   const events = [
@@ -264,11 +265,11 @@ test("a tool that went to the background runs there and is not interrupted", () 
   const html = sessionHtml(MessageList, events, "r2");
   assert.doesNotMatch(html, /已中断/);
   assert.match(html, /后台运行中/);
-  // 会话空闲时也一样：作业还在跑。 / The same while the session is idle: the job is still running.
+  // The same while the session is idle: the job is still running.
   const idle = sessionHtml(MessageList, [...events, nextEvent("run.finished", { status: "succeeded" }, "r2")], null);
   assert.doesNotMatch(idle, /已中断/);
   assert.match(idle, /后台运行中/);
-  // 作业没等到结果就没了（比如服务重启）：回到“已中断”。 / The job is gone without a result, as after a restart: interrupted again.
+  // The job is gone without a result, as after a restart: interrupted again.
   const lost = [
     ...events,
     nextEvent("job.changed", {
@@ -281,7 +282,7 @@ test("a tool that went to the background runs there and is not interrupted", () 
   ];
   assert.equal(callInBackground(getSessionTimelineProjection(lost).backgroundCalls, "long"), false);
   assert.match(sessionHtml(MessageList, lost, "r2"), /已中断/);
-  // 作业跑完，工具拿到结果。 / The job finishes and the tool gets its result.
+  // The job finishes and the tool gets its result.
   const done = [
     ...events,
     nextEvent("tool.state", { call_id: "long", name: "run_code", state: "completed" }),
@@ -289,8 +290,8 @@ test("a tool that went to the background runs there and is not interrupted", () 
   ];
   const finished = sessionHtml(MessageList, done, "r2");
   assert.doesNotMatch(finished, /已中断|后台运行中/);
-  // 结果在下一回合进行中才到：仍记在原来那次调用上，下一回合结束后也不会变回“已中断”。
-  // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted once that run ends.
+  // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted
+  // once that run ends.
   const toolStates = (owner: string, list: DurableEvent[]) =>
     (getSessionTimelineProjection(list).byAnchor.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", done), 2);
@@ -333,7 +334,7 @@ test("the result of a job without a call id still reaches its call", () => {
   assert.equal(toolStates("u1", events), 2);
   assert.equal(toolStates("u2", events), 0);
   assert.doesNotMatch(sessionHtml(MessageList, events, null), /已中断/);
-  // 下一回合里重新开始的同名调用是新的一次调用，留在下一回合。 / A call that starts again under the same id in the next run is a new call and stays there.
+  // A call that starts again under the same id in the next run is a new call and stays there.
   const reused = [
     ...events.slice(0, 7),
     nextEvent("tool.state", { call_id: "long", name: "run_code", state: "running" }),

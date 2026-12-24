@@ -1,6 +1,4 @@
-/* =========================================================================
-   对话框与底部弹层
-   ========================================================================= */
+/* Dialogs and bottom sheets */
 /* The layer itself is positioned too, or this would lie above it. */
 .backdrop {
   position: absolute;

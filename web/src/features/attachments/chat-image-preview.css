@@ -88,7 +88,7 @@
   line-height: 20px;
   text-decoration: none;
 }
-/* report 附图：网格自适应，缩略图尺寸受控，只按需加载可见项 / Report images: adaptive grid, bounded thumbs, lazy-loaded. */
+/* Report images: adaptive grid, bounded thumbs, lazy-loaded. */
 .chat-img-strip.chat-img-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));

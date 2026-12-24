@@ -1,4 +1,4 @@
-/** Server texts can still end with an English half ("没有可回退的内容 / Nothing to revert."): this removes it. */
+/** Nothing to revert."): this removes it. */
 export function zhOnly(text: string): string {
   // The separator may follow Chinese punctuation without a space. "供应商 / 账户" stays: its second half is Chinese.
   return text.replace(/\s*\/\s(?=[A-Z])[^㐀-鿿＀-￯]*$/u, "").trimEnd();

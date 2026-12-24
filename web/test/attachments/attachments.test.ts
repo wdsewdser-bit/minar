@@ -179,7 +179,6 @@ test("turn.send gives up after the retry budget and keeps the draft", async () =
   assert.equal(cleared, false);
 });
 
-// ---- 没有会话也能先选附件 / Attachments before the first session exists
 test("files picked before a session exists are uploaded with the first message", async () => {
   const { createAttachmentDrafts } = await load("/src/features/attachments/createAttachmentDrafts.ts");
   const opened: string[] = [];

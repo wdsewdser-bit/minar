@@ -165,16 +165,15 @@ test("only global events are followed when there is no session to open", async (
 });
 
 test("a late session list does not replace the workspaces", () => {
-  // 首次（尚无水位）和旧服务端（不带水位）都照常应用 / First reply and watermark-less servers always apply.
+  // First reply and watermark-less servers always apply.
   assert.equal(directoryReplyIsCurrent("5", undefined), true);
   assert.equal(directoryReplyIsCurrent(undefined, "9"), true);
   assert.equal(directoryReplyIsCurrent("9", "9"), true);
   assert.equal(directoryReplyIsCurrent("10", "9"), true);
-  // 数值比较而不是字符串比较 / Numeric, not lexical.
+  // Numeric, not lexical.
   assert.equal(directoryReplyIsCurrent("9", "10"), false);
   assert.equal(directoryReplyIsCurrent("90071992547409931", "90071992547409930"), true);
 
-  // 新建会话后的刷新先到（水位 12，含新目录），自动刷新的旧回包后到（水位 10，不含）。
   // The post-create refresh lands first; the older automatic refresh lands later.
   const fresh = [
     { workspace_id: "default", path_display: "~" },

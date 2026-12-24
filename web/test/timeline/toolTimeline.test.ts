@@ -44,7 +44,6 @@ test("local prefetch progress stays under its owning message on reverse replay",
   );
 });
 
-// ---- 1. 工具时间线 / Tool timeline
 test("one mark per step, the rest as a number, and running steps count in the total", () => {
   assert.equal(timelineMark({ state: "running" }), "running");
   assert.equal(timelineMark({ state: "failed" }), "failed");

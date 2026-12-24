@@ -13,7 +13,7 @@ import {
 } from "../../src/features/auth/pairing.ts";
 import { type QrMatrix, qrMatrix, qrSvg } from "../../src/lib/qr.ts";
 
-// ---------- 配对纯函数 / pairing helpers ----------
+// pairing helpers
 
 test("short codes normalize like the Rust side and render as XXXX-XXXX", () => {
   assert.equal(normalizePairCode("abcd-efgh"), "ABCDEFGH");
@@ -21,7 +21,7 @@ test("short codes normalize like the Rust side and render as XXXX-XXXX", () => {
   assert.equal(formatPairCode("abcdefgh"), "ABCD-EFGH");
   assert.equal(normalizePairCode("ABCD-EFG"), null);
   assert.equal(normalizePairCode("ABCD-EFG\u0131"), null); // Unicode dotless i must not turn into 1
-  assert.equal(normalizePairCode("ABCD-EFGU"), null); // U 不在字母表里 / U is not in the alphabet
+  assert.equal(normalizePairCode("ABCD-EFGU"), null); // U is not in the alphabet
   assert.equal(normalizePairCode("ioao-blco"), "10A0B1C0"); // O→0, I/L→1 like the Rust side
   assert.equal(normalizePairCode(""), null);
   assert.equal(formatPairCode("master-key-raw"), "master-key-raw");
@@ -57,7 +57,7 @@ test("countdown and entry helpers", () => {
   assert.equal(isRevoked({ id: "d", label: "l", scopes: [], created_at_ms: 0, revoked_at_ms: null }), false);
 });
 
-// ---------- 二维码结构 / QR structure ----------
+// QR structure
 
 const VERSION_ALIGN: Record<number, number[]> = {
   1: [],
@@ -161,7 +161,7 @@ const MASK_FNS = [
   (x: number, y: number) => (((x + y) % 2) + ((x * y) % 3)) % 2 === 0,
 ];
 
-/** 独立解码器：验证置位顺序、掩码与数据往返 / Independent decoder: placement, mask and payload round trip. */
+/** Independent decoder: placement, mask and payload round trip. */
 function decode(matrix: QrMatrix): string {
   const version = versionOf(matrix);
   const size = matrix.size;
@@ -195,7 +195,7 @@ function decode(matrix: QrMatrix): string {
     }
   }
   assert.equal(visited % 8, version === 1 ? 0 : 7, "remainder bits per version");
-  // 首个码字：模式 + 长度 / first codewords: mode nibble then length
+  // first codewords: mode nibble then length
   const allBits: number[] = [];
   for (const byte of bytes) for (let i = 7; i >= 0; i--) allBits.push((byte >>> i) & 1);
   const mode = parseInt(allBits.slice(0, 4).join(""), 2);
@@ -217,7 +217,7 @@ test("QR symbols carry standard finder, timing, alignment and format modules", (
   assertFinder(matrix, 0, 0);
   assertFinder(matrix, size - 7, 0);
   assertFinder(matrix, 0, size - 7);
-  // 分隔带必须全浅 / separators are light
+  // separators are light
   for (let i = 0; i < 8; i++) {
     assert.equal(isDark(matrix, 7, i), false);
     assert.equal(isDark(matrix, i, 7), false);
@@ -226,12 +226,12 @@ test("QR symbols carry standard finder, timing, alignment and format modules", (
     assert.equal(isDark(matrix, 7, size - 1 - i), false);
     assert.equal(isDark(matrix, i, size - 8), false);
   }
-  // 时序图样 / timing patterns
+  // timing patterns
   for (let i = 8; i < size - 8; i++) {
     assert.equal(isDark(matrix, i, 6), i % 2 === 0, `timing col ${i}`);
     assert.equal(isDark(matrix, 6, i), i % 2 === 0, `timing row ${i}`);
   }
-  // 对齐图样（版本 3 只有一个 22,22）/ single alignment pattern for version 3
+  // single alignment pattern for version 3
   for (let dy = -2; dy <= 2; dy++) {
     for (let dx = -2; dx <= 2; dx++) {
       const expected = Math.max(Math.abs(dx), Math.abs(dy)) !== 1;
@@ -239,7 +239,7 @@ test("QR symbols carry standard finder, timing, alignment and format modules", (
     }
   }
   assert.equal(isDark(matrix, 8, size - 8), true, "dark module");
-  detectMask(matrix); // 两份格式信息一致且 BCH 合法 / both copies agree and pass BCH
+  detectMask(matrix); // both copies agree and pass BCH
 });
 
 test("QR payloads round-trip through an independent decoder", () => {
@@ -259,7 +259,7 @@ test("QR payloads round-trip through an independent decoder", () => {
 test("long payloads escalate versions and oversize input fails closed", () => {
   const longest = "http://192.168.100.200:65535/#p=ABCDEFGH";
   assert.equal(versionOf(qrMatrix(longest)), 3);
-  // 版本 3 的字节上限是 42，版本 4 是 62 / version 3 holds 42 bytes, version 4 holds 62.
+  // Version 3 holds 42 bytes, version 4 holds 62.
   assert.ok(longest.length <= 42);
   const padded = longest + "x".repeat(62 - longest.length);
   assert.equal(padded.length, 62);

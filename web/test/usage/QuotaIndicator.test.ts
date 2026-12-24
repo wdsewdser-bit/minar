@@ -76,7 +76,7 @@ test("the quota of the current provider is shown, and only the cache for a custo
   assert.match(details, /只显示缓存状态/);
   assert.match(details, /查看全部额度/);
   assert.equal(quotaWindowLabel({ id: "five_hour" } as never), "5 小时");
-  // 只有 AGY 的读数能手动刷新，别家点了也没用 / Only the AGY reading can be probed on demand.
+  // Only the AGY reading can be probed on demand.
   const withRefresh = (provider: string, bucket: string, refreshing = false) =>
     visibleText(
       renderToString(() =>

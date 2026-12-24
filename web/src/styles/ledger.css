@@ -1,6 +1,4 @@
-/* =========================================================================
-   账本内容：概况、已钉住、任务卡、零散笔记、底部技术信息
-   ========================================================================= */
+/* Ledger: overview, pinned items, task cards, loose notes, technical details */
 .ledger {
   display: flex;
   flex-direction: column;

@@ -198,7 +198,7 @@ export function historyLoaded(state: AppState, action: ActionOf<"session.history
         activeRunId: null,
         title: current.title,
         liveBlocks: {},
-        // 目录可能已同步到更新的修订号，旧快照不得让它倒退 / A newer directory revision must survive an older snapshot.
+        // A newer directory revision must survive an older snapshot.
         lastSeq: laterSeq(current.lastSeq, history.lastSeq),
         lastEventGseq:
           compareSeq(current.lastEventGseq, history.lastEventGseq) > 0 ? current.lastEventGseq : history.lastEventGseq,

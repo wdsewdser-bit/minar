@@ -93,7 +93,8 @@ export function mergeSubagentItems(
     let existing = byKey.get(mappedKey);
     if (existing?.call_id && callId && existing.call_id !== callId) {
       const cardStart = startedAtByCall.get(callId);
-      // 服务端记录的派发更新时忽略旧事件；否则旧派发的时间和错误不能带到新派发 / Skip stale calls; never carry an older call's outcome forward.
+      // Ignores events older than the call the server has on record: the time and error of an old call must not
+      // reach a new one.
       if (cardStart !== undefined && cardStart < (existing.started_at_ms ?? 0)) continue;
       existing = {
         ...existing,

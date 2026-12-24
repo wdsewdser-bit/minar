@@ -13,7 +13,7 @@ const { load, setFoldOpen } = await ssrServer();
 const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
 
 test("real Thinking component renders public summaries safely; live and finalized both collapse to one line", () => {
-  // 改版后思考默认折叠成一行，流式时摘要显示“进行中”和最新一行 / Thinking collapses by default; live shows progress in the summary.
+  // Thinking collapses by default; live shows progress in the summary.
   const html = renderToString(() => Thinking({ reasoning: "public <script> summary", live: true }));
   assert.match(html, /<details/);
   assert(!/<details[^>]*\sopen/.test(html));
@@ -93,7 +93,7 @@ test("the newest thinking of a running turn stands outside the group of tools", 
   );
   assert.equal((live[1] as { text: string }).text, "newest");
   const html = htmlOf(() => Thinking({ reasoning: "新的思考内容", live: true }));
-  assert.doesNotMatch(html, / 字</); // 进行中没有真实 token 时不显示字数 / No char count while running
+  assert.doesNotMatch(html, / 字</); // No char count while running
 });
 
 test("missing thinking is explained, and no thinking shows nothing", () => {

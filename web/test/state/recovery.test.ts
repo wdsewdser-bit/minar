@@ -34,7 +34,7 @@ test("a run cut short by a restart or a crashed session is reported, on the page
     assert.deepEqual(backendNotices([done]), [reason]);
     assert.equal(classifyAwayEvent(done)?.kind, "failed", reason);
   }
-  // 用户自己停的不提醒 / The user's own stop stays quiet.
+  // The user's own stop stays quiet.
   assert.equal(
     classifyAwayEvent({ ...event(2, "run.finished", { status: "cancelled", reason: "user_stop" }), run_id: "r" }),
     null,

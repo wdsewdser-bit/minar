@@ -27,7 +27,7 @@ test("every feature has a value in the presets and is read from any answer", () 
     "receipt_facts",
     "agy_gateway",
   ] as const;
-  // AGY 常驻默认开启（vanilla_classic 全关）/ AGY resident on by default except vanilla_classic.
+  // AGY resident on by default except vanilla_classic.
   assert.equal(PRESET_FEATURES.ultra_saver.agy_resident, true);
   assert.equal(PRESET_FEATURES.balanced.agy_resident, true);
   assert.equal(PRESET_FEATURES.vanilla_classic.agy_resident, false);

@@ -13,7 +13,7 @@ export function runTruncationReason(data: Record<string, unknown> | undefined): 
   return data?.reason === "truncated" ? "truncated" : null;
 }
 
-/** 一个回合里最后一次结束是否截断 / Truncation of the last finished run among a turn's events. */
+/** Truncation of the last finished run among a turn's events. */
 export function turnTruncation(events: readonly DurableEvent[]): TruncationInfo | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];

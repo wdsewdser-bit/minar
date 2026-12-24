@@ -4,7 +4,7 @@ import { normalizeThinking, thinkingBlocks, thinkingPreview } from "../../src/fe
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
 
-// 线上：推理摘要各段首尾相连，标题挤成一行且粗体标记原样露出 / Live bug: summary parts ran together with raw bold markers.
+// Live bug: summary parts ran together with raw bold markers.
 const glued = "**正在检查工作区****我先检查工作区****Removing key**";
 
 test("glued summary titles split into one bold heading per line", () => {

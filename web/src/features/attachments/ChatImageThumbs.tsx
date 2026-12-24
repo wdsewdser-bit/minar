@@ -9,7 +9,7 @@ let seq = 0;
 
 const baseName = (p: unknown) => (typeof p === "string" ? (p.split(/[\\/]/).pop() ?? "") : "");
 
-/** 工具卡摘要行右侧的缩略图；悬停预览，点击开灯箱 / Summary-row thumbnails: hover preview, click opens lightbox. */
+/** Summary-row thumbnails: hover preview, click opens lightbox. */
 export function ChatImageThumbs(props: { name: () => string; images: unknown; grid?: boolean }) {
   const id = String(++seq);
   const previews = () => toolPreviews(props.images);
@@ -17,16 +17,15 @@ export function ChatImageThumbs(props: { name: () => string; images: unknown; gr
   const [hover, setHover] = createSignal<{ key: string; x: number; y: number } | null>(null);
   createEffect(() => {
     const items = previews().map((p, i) => ({ key: keyOf(i), preview: p, name: baseName(p.path) || props.name() }));
-    // 多数工具卡没有图片，不登记，免得每来一条事件就把所有卡片走一遍 / Most cards have no image; registering them would make every event walk all cards.
+    // Most cards have no image; registering them would make every event walk all cards.
     setOwners((o) => {
       const rest = o.filter((x) => x.id !== id);
       if (items.length === 0) return rest.length === o.length ? o : rest;
       return [...rest, { id, items }].sort((a, b) => Number(a.id) - Number(b.id));
     });
   });
-  // 流式渲染可能替换缩略图按钮，旧按钮收不到 mouseleave；滚动也不会触发它。
-  // 预览显示期间改用全局指针/滚动判定，指针不在缩略图上就关闭 /
-  // Re-rendered thumbs never get mouseleave and scrolling does not fire it; close on any pointer move off a thumb or scroll.
+  // Re-rendered thumbs never get mouseleave and scrolling does not fire it; close on any pointer move off a thumb
+  // or scroll.
   createEffect(() => {
     if (!hover()) return;
     const onMove = (e: PointerEvent) => {
@@ -78,7 +77,8 @@ export function ChatImageThumbs(props: { name: () => string; images: unknown; gr
               }}
               onMouseLeave={() => setHover(null)}
               onFocus={(e) => {
-                // 只有键盘焦点才预览；点击或灯箱关闭后归还的焦点不应留下浮层 / Keyboard focus only.
+                // Preview only on keyboard focus: focus that comes back after a click or the lightbox must not
+                // leave a preview open.
                 if (!e.currentTarget.matches(":focus-visible")) return;
                 const r = e.currentTarget.getBoundingClientRect();
                 setHover({ key: keyOf(i()), x: r.left, y: r.bottom + 6 });

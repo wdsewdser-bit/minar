@@ -5,7 +5,6 @@ import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
 
-// ---- 5. 离线可读 / Offline browsing
 test("without a connection the list and the search work and changes are disabled", async () => {
   const { SidebarFrame } = await load("/src/app/AppSidebar.tsx");
   const frame = (signedIn: boolean) =>

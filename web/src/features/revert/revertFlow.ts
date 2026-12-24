@@ -1,10 +1,7 @@
 import type { RevertReply } from "../../rpc/wire.ts";
 import type { DurableEvent, RevertMode } from "../../types.ts";
 
-/**
- * 最新一次上下文回退之后还没发消息时可撤销；与服务端判定一致，只用于决定是否显示入口
- * An unsent context-only revert can be undone; mirrors the server check and only drives the entry point.
- */
+/** An unsent context-only revert can be undone; mirrors the server check and only drives the entry point. */
 export function undoableRevert(events: DurableEvent[]): boolean {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
@@ -22,10 +19,8 @@ export function undoableRevert(events: DurableEvent[]): boolean {
 }
 
 /**
- * 回退的实际结果。RPC 成功不等于回退完成：文件被别处改过时服务端跳过它们（上下文仍会回退），
- * 中途 I/O 出错时停下且不回退上下文。
- * What a revert actually did. A successful RPC is not a finished revert: externally modified files
- * are skipped (the context still reverts), and an I/O error stops the restore and leaves the context.
+ * What a revert actually did. A successful RPC is not a finished revert: externally modified files are
+ * skipped (the context still reverts), and an I/O error stops the restore and leaves the context.
  */
 export function revertOutcome(
   mode: RevertMode,

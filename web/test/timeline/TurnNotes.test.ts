@@ -110,7 +110,6 @@ test("a warning stands above the steps of its turn, a failure below", () => {
   assert.ok(iFail > iFlow, "terminal run failure should render after turn-flow");
 });
 
-// ---- 截断 / Truncation
 test("the last finished run of a turn says whether it was cut off", () => {
   assert.equal(runTruncationReason({ reason: "truncated", truncation: "max_tokens" }), "max_tokens");
   assert.equal(runTruncationReason({ reason: "truncated" }), "truncated", "a log from before the field");

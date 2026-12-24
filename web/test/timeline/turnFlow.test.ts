@@ -124,7 +124,8 @@ test("an input during a turn splits its display and nothing else", () => {
 });
 
 test("a notification that waited does not take the tools of the run", () => {
-  // 线上回放（run-51）：思考分片带 run_id，tool.state 不带；回合开始前排队的通知不能把工具领走。
+  // From a live session: thinking parts carry a run_id, tool.state does not. A notification queued before the
+  // turn must not take its tools.
   restartEvents();
   const events = [
     nextEvent("input.enqueued", { input_id: "i1", message_id: "u1", requested_delivery: "steer" }),
@@ -155,7 +156,8 @@ test("a notification that waited does not take the tools of the run", () => {
   );
 });
 
-// 线上：回合运行中到达的系统通知一直停在时间线末尾，没有任何说明。
+// Seen live: a system message that arrived during a turn stayed at the end of the timeline without a word of
+// explanation.
 test("a notification behind a running turn is queued until its own run starts", () => {
   restartEvents();
   const waiting = [

@@ -3,7 +3,7 @@ import { Icon } from "../components/Icon.tsx";
 import { ThemeSwitcher } from "../components/ThemeSwitcher.tsx";
 import type { SystemHealthInfo } from "../features/usage/systemHealth.ts";
 
-/** 侧栏底部：宿主健康条、额度条、设置入口和三主题快速切换器 / Sidebar foot: health dock, quota card, Settings, and 3-theme switcher. */
+/** Sidebar foot: health dock, quota card, Settings, and 3-theme switcher. */
 export function GlobalActions(props: {
   quota?: JSX.Element;
   health?: SystemHealthInfo | null;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SubagentRefreshGate } from "../../src/features/subagents/subagentPoll.ts";
 
-// W2: 同一会话的子代理列表同时只读一次 / One read of the subagent list per session at a time.
+// One read of the subagent list per session at a time.
 test("the list of one session is read once at a time", () => {
   const gate = new SubagentRefreshGate();
   assert.equal(gate.tryEnter(""), false);

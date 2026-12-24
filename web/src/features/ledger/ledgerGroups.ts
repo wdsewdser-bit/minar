@@ -123,10 +123,7 @@ export interface TowerDigest {
   summary: string;
 }
 
-/**
- * 记忆塔摘要只取返回里真实存在的字段；原文另行只读展示 / Digest uses only fields actually present;
- * the raw snapshot stays available read-only.
- */
+/** Digest uses only fields actually present; the raw snapshot stays available read-only. */
 export function towerDigest(raw: unknown): TowerDigest {
   if (!raw || typeof raw !== "object") return { rows: [], summary: "" };
   const t = raw as Record<string, unknown>;
