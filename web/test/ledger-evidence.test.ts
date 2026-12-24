@@ -3,6 +3,7 @@ import test from "node:test";
 import { renderToString } from "solid-js/web";
 import { citations, type EvidenceView, evidenceViewer } from "../src/ledgerEvidence.ts";
 import { buildLedgerModel, ledgerItems } from "../src/ledgerView.ts";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 test("only attested primary and bridge references become clickable, never list indices or child notes", () => {
@@ -165,7 +166,7 @@ test("the rendered main ledger advertises evidence on demand only; older servers
   const html = renderToString(() => LedgerPanel({ session, readEvidence }));
   for (const seq of ["2", "7", "8", "12"]) assert.ok(html.includes('aria-label="查看证据 #' + seq + '"'), html);
   assert.equal(calls, 0);
-  const old = renderToString(() => LedgerPanel({ session })).replace(/<!--.*?-->/g, "");
+  const old = htmlOf(() => LedgerPanel({ session }));
   assert.match(old, /#8/);
   assert.doesNotMatch(old, /查看证据/);
 });

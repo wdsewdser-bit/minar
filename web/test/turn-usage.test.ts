@@ -5,6 +5,7 @@ import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { formatTurnUsage, getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { latestChatGptFast } from "../src/usageCore.ts";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 test("Fast reflects the latest Codex request tier, regardless of the response tier", () => {
@@ -122,7 +123,7 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
   assert.equal(getSessionTimelineProjection(session.events).turnUsages.size, 1);
 
   const render = (view: typeof session, withReceipt = false) =>
-    renderToString(() =>
+    htmlOf(() =>
       MessageList({
         session: view,
         live: [],
@@ -137,7 +138,7 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
         onSkipPrefetch: async () => {},
         onFeedback: () => {},
       }),
-    ).replace(/<!--.*?-->/g, "");
+    );
   const html = render(session);
 
   assert.equal(html.match(/class="turn-usage/g)?.length, 1);

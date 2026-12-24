@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
 import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
+import { htmlOf, visibleText } from "./html.ts";
 import { type ReplayFixture, replaySession } from "./replay/replay.ts";
 import { ssrServer } from "./viteServer.ts";
 
@@ -55,13 +56,12 @@ const get = (name: string) => {
 const render = (name: string) => {
   const { session } = get(name);
   openTools(session.events);
-  return renderToString(() => ReplayTimeline({ session })).replace(/<!--[\s\S]*?-->/g, "");
+  return htmlOf(() => ReplayTimeline({ session }));
 };
 const cards = (html: string, cls: string) =>
   [...html.matchAll(/<details\b[^>]*class="([^"]*)"[^>]*>[\s\S]*?<\/details>/g)]
     .filter((match) => match[1].split(/\s+/).includes(cls))
     .map((match) => match[0]);
-const visible = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 for (const [name, { fixture, session }] of sessions) {
   test(name + ": replays the whole stream through the reducer and renders messages", () => {
@@ -100,7 +100,7 @@ test("job-notification: the unique system card owns its model reply and per-turn
   for (const view of [html, withoutAssistant]) {
     assert.equal(view.match(/class="turn-usage/g)?.length, 1);
     assert.equal(view.match(/class="msg msg-user/g)?.length, 1);
-    assert.match(visible(view), /系统通知[\s\S]*输入 128 · 缓存读 25% · 输出 17/);
+    assert.match(visibleText(view), /系统通知[\s\S]*输入 128 · 缓存读 25% · 输出 17/);
   }
 });
 
@@ -153,7 +153,7 @@ test("read-rpc: first durable tool occupies its seq slot in the reply", () => {
 test("prefetch-local: one card retains outcome, timings and each source slice", () => {
   const prefetch = cards(render("prefetch-local"), "prefetch-card");
   assert.equal(prefetch.length, 1);
-  const text = visible(prefetch[0]);
+  const text = visibleText(prefetch[0]);
   assert.match(text, /已注入 2 段代码/);
   assert.match(text, /890 ms/);
   assert.match(text, /结论 已注入 2 段代码/);
@@ -171,7 +171,7 @@ test("prefetch-local: one card retains outcome, timings and each source slice", 
 test("read-rpc: pass card retains phase, reason, timing and path without merging turns", () => {
   const prefetch = cards(render("read-rpc"), "prefetch-card");
   assert.equal(prefetch.length, 3);
-  const text = visible(prefetch[0]);
+  const text = visibleText(prefetch[0]);
   assert.match(text, /预取 未注入预取证据 · 决策 1772ms 77 ms/);
   assert.match(text, /精确定位 未命中/);
   assert.match(text, /子代理 因成本跳过（主模型不比子代理贵，预取不省钱）/);
@@ -185,8 +185,8 @@ test("read-rpc: pass card retains phase, reason, timing and path without merging
 test("prefetch-subagent: renders the actual subagent and its injected slice", () => {
   const html = render("prefetch-subagent");
   assert.equal(cards(html, "subagent-card").length, 1);
-  assert.match(visible(html), /子代理结论/);
-  assert.match(visible(html), /src\/scheduler\.rs 第 440–440 行/);
+  assert.match(visibleText(html), /子代理结论/);
+  assert.match(visibleText(html), /src\/scheduler\.rs 第 440–440 行/);
 });
 
 test("bash-failure: two failed calls retain diagnostic output and the last call succeeds", () => {
@@ -195,7 +195,7 @@ test("bash-failure: two failed calls retain diagnostic output and the last call 
   );
   assert.equal(bash.length, 3);
   assert.ok(bash.slice(0, 2).every((card) => /is-failed/.test(card) && /<pre\b[^>]*>[^<]+/.test(card)));
-  assert.match(visible(bash[2]), /运行 完成/);
+  assert.match(visibleText(bash[2]), /运行 完成/);
 });
 
 test("attachments: the actual image and text metadata produce separate attachment UI", () => {
@@ -212,7 +212,7 @@ test("read-rpc: legacy tool.state without display falls back cleanly to toolOutp
   }
   const legacySession = replaySession(cloned);
   openTools(legacySession.events);
-  const html = renderToString(() => ReplayTimeline({ session: legacySession })).replace(/<!--[\s\S]*?-->/g, "");
+  const html = htmlOf(() => ReplayTimeline({ session: legacySession }));
   const read = cards(html, "tool-card").find((card) => /<span class="k" title="read">读取<\/span>/.test(card));
   assert.ok(read);
   const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
@@ -223,8 +223,8 @@ test("read-rpc: legacy tool.state without display falls back cleanly to toolOutp
 
 test("read-rpc and prefetch-subagent: render per-turn usage lines and server-formatted grep display", () => {
   const readHtml = render("read-rpc");
-  assert.match(visible(readHtml), /输入 10\.3k · 缓存读 98% · 写 0 · 输出 412/);
-  assert.match(visible(readHtml), /输入 6k · 缓存读 97% · 写 0 · 输出 320/);
+  assert.match(visibleText(readHtml), /输入 10\.3k · 缓存读 98% · 写 0 · 输出 412/);
+  assert.match(visibleText(readHtml), /输入 6k · 缓存读 97% · 写 0 · 输出 320/);
 
   const subHtml = render("prefetch-subagent");
   const grepCard = cards(subHtml, "tool-card").find((card) => /<span class="k" title="grep">搜索<\/span>/.test(card));
@@ -234,7 +234,7 @@ test("read-rpc and prefetch-subagent: render per-turn usage lines and server-for
   assert.match(grepCard, /480: pub fn settle_timeout_window/);
   assert.ok(!grepCard.includes("9a68979c"));
   assert.match(subHtml, /class="turn-usage is-cache-miss"/);
-  assert.match(visible(subHtml), /输入 1\.8k · 缓存读 0% · 写 1\.6k · 输出 260/);
+  assert.match(visibleText(subHtml), /输入 1\.8k · 缓存读 0% · 写 1\.6k · 输出 260/);
 });
 
 test("job.bridge: render a typed, collapsed result, without changing delivery or quota text", () => {
@@ -255,7 +255,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
       else delete e.data.notification;
     }
     const session = replaySession(copy);
-    const html = renderToString(() => ReplayTimeline({ session })).replace(/<!--[\s\S]*?-->/g, "");
+    const html = htmlOf(() => ReplayTimeline({ session }));
     assert.equal(session.messages.filter((m) => m.text === raw).length, 1);
     assert.equal(html.match(/class="msg job-notification/g)?.length, 1);
     assert.equal(html.match(/class="turn-usage/g)?.length, 1);

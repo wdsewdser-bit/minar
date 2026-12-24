@@ -9,6 +9,7 @@ import {
   selectContextUsage,
   turnFlow,
 } from "../src/turnCore.ts";
+import { visibleText } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 test("replay associates injected input without duplicating the owning turn", () => {
@@ -73,11 +74,6 @@ const { load, openTools } = await ssrServer();
 const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
 const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
 const { Thinking } = await load("/src/Thinking.tsx");
-const visible = (html: string) =>
-  html
-    .replace(/<!--.*?-->/g, "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\s+/g, " ");
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) =>
   ({ seq: String(seq), gseq: String(seq), type, data, run_id }) as unknown as DurableEvent;
 
@@ -145,7 +141,7 @@ test("prefetch phases and the authoritative outcome merge into one card without 
   assert.equal(toolActivity(events).length, 1);
   openTools(events);
   const html = renderToString(() => ToolActivity({ events }));
-  const text = visible(html);
+  const text = visibleText(html);
   assert.match(text, /预取 未注入预取证据 · 决策 40ms/);
   assert.match(text, /精确定位 未命中 子代理 因成本跳过/);
   assert.match(text, /主模型不比子代理贵/);
@@ -163,8 +159,8 @@ test("prefetch phases and the authoritative outcome merge into one card without 
       ],
     }),
   );
-  assert.match(visible(injected), /已注入 1 段代码/);
-  assert.match(visible(injected), /src\/a\.rs 第 3–9 行/);
+  assert.match(visibleText(injected), /已注入 1 段代码/);
+  assert.match(visibleText(injected), /src\/a\.rs 第 3–9 行/);
   assert.equal(prefetchReasonLabel({ reason: "rule:something new" }), "已跳过");
   assert.equal(prefetchReasonLabel({ reason_code: "unknown_price" }), "缺少价格数据");
 });
@@ -183,12 +179,12 @@ test("prefetch completion independently describes exact misses, ranked hits and 
     }),
   ];
   openTools([...events, { data: { input_id: "i2" } }]);
-  const text = visible(renderToString(() => ToolActivity({ events })));
+  const text = visibleText(renderToString(() => ToolActivity({ events })));
   assert.match(text, /精确定位 未命中 排名定位 命中 2 段 子代理 因成本跳过（main_not_dearer）/);
   assert.match(text, /结论 已注入 2 段代码/);
   assert(!text.includes("不需要"));
   const negative = [ev(1, "prefetch.completed", { input_id: "i2", action: "pass", reason_code: "not_needed" })];
-  assert.match(visible(renderToString(() => ToolActivity({ events: negative }))), /结论 不需要/);
+  assert.match(visibleText(renderToString(() => ToolActivity({ events: negative }))), /结论 不需要/);
 });
 
 test("context ring never draws a fake percentage when the window is unknown", () => {
@@ -333,7 +329,7 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
     },
   };
   const base = { order: ["agy:gemini", "claude:weekly"], buckets, cacheState: WARM_CACHE, connection: "connected" };
-  const claude = visible(
+  const claude = visibleText(
     renderToString(() =>
       QuotaIndicator({
         ...base,
@@ -350,7 +346,7 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
   assert.match(claude, /Claude/);
   assert.match(claude, /35%/);
   assert(!claude.includes("99%"));
-  const custom = visible(
+  const custom = visibleText(
     renderToString(() =>
       QuotaIndicator({
         ...base,
@@ -366,7 +362,7 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
   );
   assert(!/\d+%/.test(custom));
   assert.match(custom, /缓存/);
-  const details = visible(
+  const details = visibleText(
     renderToString(() =>
       QuotaDetails({
         ...base,
@@ -385,7 +381,7 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
   assert.equal(quotaWindowLabel({ id: "five_hour" } as never), "5 小时");
   // 只有 AGY 的读数能手动刷新，别家点了也没用 / Only the AGY reading can be probed on demand.
   const withRefresh = (provider: string, bucket: string, refreshing = false) =>
-    visible(
+    visibleText(
       renderToString(() =>
         QuotaDetails({
           ...base,
@@ -416,22 +412,22 @@ test("cache panel shows the observed probe, not its legacy flag", () => {
     }),
   ];
   const props = { order: [], buckets: {}, cacheState: WARM_CACHE, connection: "connected", cacheEvents };
-  const idle = visible(renderToString(() => QuotaDetails(props)));
+  const idle = visibleText(renderToString(() => QuotaDetails(props)));
   assert.match(idle, /读取 100，另写入 99,900 缓存 token/);
-  const running = visible(renderToString(() => QuotaDetails({ ...props, turnRunning: true })));
+  const running = visibleText(renderToString(() => QuotaDetails({ ...props, turnRunning: true })));
   assert.doesNotMatch(running, /最近保活/);
 });
 
 test("thinking status: not thought renders nothing, missing text is explained, legacy fallback kept", () => {
   assert.equal(
-    visible(renderToString(() => Thinking({ status: "not_thought", tokens: 0, model: "claude-haiku-5-5" }))).trim(),
+    visibleText(renderToString(() => Thinking({ status: "not_thought", tokens: 0, model: "claude-haiku-5-5" }))).trim(),
     "",
   );
   assert.match(
-    visible(renderToString(() => Thinking({ status: "text_unavailable", tokens: 64 }))),
+    visibleText(renderToString(() => Thinking({ status: "text_unavailable", tokens: 64 }))),
     /已思考 64 tokens，供应商没有返回思考文本/,
   );
-  assert.match(visible(renderToString(() => Thinking({ model: "haiku" }))), /未返回思考正文/);
+  assert.match(visibleText(renderToString(() => Thinking({ model: "haiku" }))), /未返回思考正文/);
 });
 
 test("Chinese-only display handles a separator right after CJK punctuation and English-only reasons", () => {

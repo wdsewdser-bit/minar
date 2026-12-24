@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { renderToString } from "solid-js/web";
 import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
 import { formatElapsed } from "../src/lib/format/time.ts";
 import { idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
@@ -16,6 +15,7 @@ import {
 } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
+import { htmlOf } from "./html.ts";
 import { flatSource } from "./source.ts";
 import { ssrServer } from "./viteServer.ts";
 
@@ -39,7 +39,6 @@ const ev = (type: string, data: Record<string, unknown>, run_id?: string, at = 1
     ...(run_id ? { run_id } : {}),
   } as DurableEvent;
 };
-const strip = (html: string) => html.replace(/<!--[^>]*-->/g, "");
 
 test("run activity reads tool events without run_id after run.started", () => {
   n = 0;
@@ -84,7 +83,7 @@ test("subagent badge and list share one source", () => {
   const g = splitSubagents(items);
   assert.equal(g.running.length, 2);
   assert.equal(g.finished.length, 2);
-  const mobile = (running: number) => strip(renderToString(() => SubagentButtons({ running, total: 22, onOpen() {} })));
+  const mobile = (running: number) => htmlOf(() => SubagentButtons({ running, total: 22, onOpen() {} }));
   const html = mobile(9);
   const btn = html.slice(html.indexOf("subagent-mobile-btn"));
   assert.match(btn, /class="subagent-pill">9</);
@@ -142,7 +141,7 @@ test("running turn keeps the newest reasoning outside the tool group", () => {
     ["group", "reasoning"],
   );
   assert.equal((live[1] as { text: string }).text, "newest");
-  const html = strip(renderToString(() => Thinking({ reasoning: "新的思考内容", live: true })));
+  const html = htmlOf(() => Thinking({ reasoning: "新的思考内容", live: true }));
   assert.doesNotMatch(html, / 字</); // 进行中没有真实 token 时不显示字数 / No char count while running
 });
 
@@ -158,22 +157,20 @@ test("a reported blocker is an inline status, not a send error", () => {
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
   assert.equal(session.activeRunId, null);
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /class="inline-note" role="status">需要人工介入：缺少签名密钥；已检查环境。/);
   assert.equal(html.match(/需要人工介入/g)?.length, 1);
@@ -201,22 +198,20 @@ test("safety-block retries and a model-confirmed block are inline timeline notes
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /回复被安全分类器拦截，正在自动重试（第 1 次）/);
   assert.match(html, /回复被安全分类器拦截，正在自动重试（第 2 次）/);
@@ -240,22 +235,20 @@ test("exhausted safety retries show the stop notice", () => {
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const session = state.sessions.s;
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /连续被拦截 4 次，已停止自动重试/);
   assert.doesNotMatch(html, /Blocked 4 times/);
@@ -286,23 +279,21 @@ test("late-finalized message of the previous run stays above the next turn", () 
     getSessionTimelineProjection(session.events).runIdsByUserTurn,
   ).map((m) => m.message_id);
   assert.ok(order.indexOf("a26") < order.indexOf("u27"), order.join(","));
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session: { ...session, activeRunId: "r27" },
-        live: [],
-        noProvider: false,
-        waiting: { seconds: 1705, phase: null, activity: "思考中", lastOutputSeconds: 3 },
-        idleNote: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session: { ...session, activeRunId: "r27" },
+      live: [],
+      noProvider: false,
+      waiting: { seconds: 1705, phase: null, activity: "思考中", lastOutputSeconds: 3 },
+      idleNote: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   const a26 = html.indexOf('data-message-id="a26"');
   const u27 = html.indexOf('data-message-id="u27"');
@@ -351,22 +342,20 @@ test("run-33 replay renders live reasoning after a tool that followed a queued i
   });
   const session = state.sessions.session;
   assert.equal(session.activeRunId, "run-33");
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session,
-        live: [],
-        noProvider: false,
-        waiting: { seconds: 632, phase: null, lastOutputSeconds: 3 },
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: { seconds: 632, phase: null, lastOutputSeconds: 3 },
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   const first = html.indexOf("first tool</span>");
   const queued = html.indexOf('data-message-id="queued"');
@@ -452,23 +441,21 @@ test("idle session keeps server-reported background children running", () => {
 });
 
 test("idle main session with background children shows a status line", () => {
-  const html = strip(
-    renderToString(() =>
-      MessageList({
-        session: null,
-        live: [],
-        noProvider: false,
-        waiting: null,
-        idleNote: "空闲 · 9 个子代理在后台运行",
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  const html = htmlOf(() =>
+    MessageList({
+      session: null,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      idleNote: "空闲 · 9 个子代理在后台运行",
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
   assert.match(html, /空闲 · 9 个子代理在后台运行/);
 });
@@ -476,23 +463,21 @@ test("idle main session with background children shows a status line", () => {
 const renderSession = (events: DurableEvent[], activeRunId: string | null) => {
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
-  return strip(
-    renderToString(() =>
-      MessageList({
-        session: { ...state.sessions.s, activeRunId },
-        live: [],
-        noProvider: false,
-        waiting: null,
-        idleNote: null,
-        unsupported: () => false,
-        onConfigure() {},
-        onPin() {},
-        onRevert() {},
-        onLoadFull() {},
-        onSkipPrefetch: async () => {},
-        onFeedback() {},
-      }),
-    ),
+  return htmlOf(() =>
+    MessageList({
+      session: { ...state.sessions.s, activeRunId },
+      live: [],
+      noProvider: false,
+      waiting: null,
+      idleNote: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
   );
 };
 

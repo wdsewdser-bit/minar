@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { RawText } from "./components/Fold.tsx";
 import { errorText } from "./lib/errors.ts";
 import { formatTime } from "./lib/format/time.ts";
 import { zhOnly, zhReason } from "./lib/text.ts";
@@ -495,18 +496,8 @@ export function ProvidersSection(props: {
                       <dd>{p().models_supplemental?.join(", ")}：列表未收录，按已知可用加入</dd>
                     </Show>
                   </dl>
-                  <Show when={p().last_error}>
-                    <details class="raw">
-                      <summary>对话失败原因</summary>
-                      <pre>{p().last_error}</pre>
-                    </details>
-                  </Show>
-                  <Show when={p().models_error}>
-                    <details class="raw">
-                      <summary>模型拉取详情</summary>
-                      <pre>{p().models_error}</pre>
-                    </details>
-                  </Show>
+                  <Show when={p().last_error}>{(text) => <RawText label="对话失败原因" text={text()} />}</Show>
+                  <Show when={p().models_error}>{(text) => <RawText label="模型拉取详情" text={text()} />}</Show>
                 </article>
               )}
             </Show>

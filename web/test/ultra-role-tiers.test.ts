@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { renderToString } from "solid-js/web";
 import { PRESET_FEATURES, setUltraRoleTier, TIER_ORDER, ULTRA_ROLES } from "../src/settingsCore.ts";
 import { buildCreateSessionParams } from "../src/stateCore.ts";
 import type { Tier, TierBindingInfo, UltraDefaultTiers } from "../src/types.ts";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
@@ -18,7 +18,7 @@ const tiers: TierBindingInfo[] = TIER_ORDER.map((tier, n) => ({
   },
 }));
 const render = (roles: UltraDefaultTiers) =>
-  renderToString(() =>
+  htmlOf(() =>
     Settings({
       section: "tiers",
       ultraDefaultTiers: roles,
@@ -31,7 +31,7 @@ const render = (roles: UltraDefaultTiers) =>
       activePreset: "balanced",
       onSaveUltraDefaultTiers: async () => {},
     }),
-  ).replace(/<!--.*?-->/gs, "");
+  );
 const marker = 'aria-label="Ultra 角色默认档位"';
 const rolePickers = (html: string) => {
   const rows = html.slice(html.indexOf(marker)).split('class="row"').slice(1);

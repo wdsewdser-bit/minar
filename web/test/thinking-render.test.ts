@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load, setFoldOpen } = await ssrServer();
@@ -21,7 +22,7 @@ test("real Thinking component renders public summaries safely; live and finalize
 });
 test("real Thinking fallback renders counts without inventing text, and recognizes aliases/backend", () => {
   assert.match(
-    renderToString(() => Thinking({ tokens: 37, model: "haiku" })).replace(/<!--.*?-->/g, ""),
+    htmlOf(() => Thinking({ tokens: 37, model: "haiku" })),
     /已思考 37 tokens/,
   );
   for (const props of [
@@ -54,9 +55,9 @@ test("count and backend survive real message-finalized event reduction", () => {
 });
 test("expanded Thinking renders each glued summary title as its own bold heading", () => {
   setFoldOpen("think:titles", true);
-  const html = renderToString(() =>
+  const html = htmlOf(() =>
     Thinking({ foldId: "think:titles", reasoning: "**正在检查工作区****我先检查工作区****Removing key**" }),
-  ).replace(/<!--.*?-->/g, "");
+  );
   assert(!html.includes("**"), "raw bold markers must not reach the page");
   assert.deepEqual(
     [...html.matchAll(/<strong[^>]*class="thinking-h"[^>]*>([^<]*)<\/strong>/g)].map((m) => m[1]),

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderToString } from "solid-js/web";
 import { visionNotice } from "../src/attachmentsCore.ts";
 import {
   displayTarget,
@@ -13,6 +12,7 @@ import {
   thinkingChoices,
 } from "../src/providerCore.ts";
 import type { ModelPoolItem } from "../src/types.ts";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
@@ -95,7 +95,7 @@ test("web uses server unified pool capabilities for display name, thinking level
   assert.equal(modelVisionSupport(moyuu, "gpt-6.2-sol", pool), false);
   assert.match(visionNotice("responses", "gpt-6.2-sol", modelVisionSupport(moyuu, "gpt-6.2-sol", pool))!, /不支持看图/);
 
-  const html = renderToString(() =>
+  const html = htmlOf(() =>
     ModelChoice({
       target: { provider_id: "moyuu", model_id: "gpt-6.2-sol", default_thinking: "medium" },
       providers: [moyuu],
@@ -104,6 +104,6 @@ test("web uses server unified pool capabilities for display name, thinking level
       onConfigure: () => {},
       onRecheck: async () => {},
     }),
-  ).replace(/<!--.*?-->/g, "");
+  );
   assert.match(html, /GPT-6.2 Sol/);
 });

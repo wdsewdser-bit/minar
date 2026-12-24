@@ -89,7 +89,7 @@ test("tool timeline renders collapsed: summary carries the step marks and total,
     ev(7, "run.finished", { status: "completed" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: session(events) }));
-  const group = html.match(/<details class="fold act flow-group[^"]*"[^>]*>/)?.[0] ?? "";
+  const group = html.match(/<details[^>]* class="fold act flow-group[^"]*"[^>]*>/)?.[0] ?? "";
   assert.ok(group, "group rendered");
   assert.doesNotMatch(group, /\sopen/, "a settled group is collapsed by default");
   const summary = html.slice(html.indexOf(group), html.indexOf("</summary>", html.indexOf(group)));

@@ -23,6 +23,7 @@ import {
   SessionControls,
 } from "./Composer.tsx";
 import { ConfirmHost, confirmDialog } from "./components/ConfirmDialog.tsx";
+import { ErrorText } from "./components/ErrorNote.tsx";
 import { ComposerDrafts } from "./composerDraftCore.ts";
 import { makeDecisionWarmer } from "./decisionCore.ts";
 import { AutomationsTab } from "./features/automations/AutomationList.tsx";
@@ -42,7 +43,7 @@ import { type InputWithdrawal, withdrawInput } from "./inputCancelCore.ts";
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
-import { errorText, explainError } from "./lib/errors.ts";
+import { errorText } from "./lib/errors.ts";
 import { formatElapsed } from "./lib/format/time.ts";
 import { compareSeq, laterSeq } from "./lib/seq.ts";
 import { zhOnly, zhReason } from "./lib/text.ts";
@@ -1555,11 +1556,7 @@ export function App() {
           <div class="banner" role="alert">
             <Icon name="info" size={15} />
             <div class="banner-text">
-              {explainError(msg)}
-              <details class="raw">
-                <summary>原始信息</summary>
-                <pre>{msg}</pre>
-              </details>
+              <ErrorText message={msg} />
             </div>
             <button
               type="button"

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
@@ -223,7 +224,7 @@ test("a list cannot absorb a thematic break or the header of a table", async () 
   assert.deepEqual(kinds("1. first\n\n2. header | B\n---|---\na|b"), ["ol", "table"]);
 });
 test("inline code only matches whole runs of the same width on one line", () => {
-  const render = (text: string) => renderToString(() => Markdown({ text })).replace(/<!--.*?-->/g, "");
+  const render = (text: string) => htmlOf(() => Markdown({ text }));
   const tick = "\x60";
   assert.doesNotMatch(render("a " + tick.repeat(3) + "x" + tick.repeat(2) + " b"), /<code/);
   assert.doesNotMatch(render("a " + tick.repeat(2) + "x" + tick.repeat(3) + " b"), /<code/);

@@ -34,7 +34,7 @@ export async function moduleServer(config: InlineConfig) {
 /** Loads components for `renderToString`: the HTML of one state, without events or later updates. */
 export async function ssrServer() {
   const { load } = await moduleServer({ plugins: [solid({ ssr: true })] });
-  const { setFoldOpen } = await load("/src/uiCore.ts");
+  const { setFoldOpen } = await load("/src/lib/foldState.ts");
   /** Opens the tool cards and groups of these events, as clicks do: a closed fold holds no body. */
   const openTools = (events: { data: Record<string, any> }[]) => {
     for (const { data } of events)

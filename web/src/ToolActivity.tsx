@@ -1,6 +1,8 @@
 import { createContext, createEffect, createMemo, createSignal, For, onCleanup, Show, useContext } from "solid-js";
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs, chatImagePreviewOn } from "./ChatImagePreview.tsx";
+import { Fold } from "./components/Fold.tsx";
+import { isFoldOpen } from "./lib/foldState.ts";
 import { formatDuration, formatElapsed } from "./lib/format/time.ts";
 import { Markdown } from "./Markdown.tsx";
 import { subagentEventState } from "./subagentCore.ts";
@@ -8,7 +10,6 @@ import { formatToolDisplay, formatToolOutput, toolDisplayName, toolVerb } from "
 import { prefetchReasonLabel } from "./turnCore.ts";
 import type { DurableEvent, SubagentItem } from "./types.ts";
 import { Icon } from "./ui.tsx";
-import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 import { visibleClock } from "./visibility.ts";
 
 type Rec = Record<string, unknown>;
@@ -406,7 +407,6 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   const childId = () =>
     props.tool.child_session === true && typeof props.tool.child_id === "string" ? props.tool.child_id : undefined;
   // 折叠时不渲染正文 / Render the body only once opened.
-  const [toggled, setToggled] = createSignal(false);
   const tool = () => props.tool;
   const readContent = useContext(ToolContentReader);
   const contentRef = () => tool().replayContent as { sessionId: string; seq: string } | undefined;
@@ -452,7 +452,7 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
   const foldId = () => `tool:${String(tool().call_id ?? "")}`;
   createEffect(() => {
     const ref = contentRef();
-    if (ref && (toggled() || isFoldOpen(foldId()))) void loadContent(ref);
+    if (ref && isFoldOpen(foldId())) void loadContent(ref);
   });
   const elapsed = () =>
     isRunning() && (isPrefetch() || typeof tool().started_at_ms === "number")
@@ -545,144 +545,140 @@ export function ToolCard(props: { tool: Rec; now: number; onSkipPrefetch?: (call
     <div
       class={`${isSubagent() ? "fold-wrap subagent-wrap" : "fold-wrap"}${hasOpenBtn() ? " has-sa-open" : ""}${hasSkipBtn() ? " has-fold-action" : ""}`}
     >
-      <details
+      <Fold
         class={`fold act tool-card${isPrefetch() ? " prefetch-card" : ""}${pass() ? " prefetch-pass" : ""}${isSubagent() ? " subagent-card" : ""}${hasName() ? " has-sa-name" : ""}${hasLatest() ? " has-sa-latest" : ""}${isFailed() ? " is-failed" : ""}${isRunning() ? " is-running" : ""}`}
-        open={isFoldOpen(foldId())}
-        onToggle={(e) => {
-          setToggled(e.currentTarget.open);
-          setFoldOpen(foldId(), e.currentTarget.open);
-        }}
-      >
-        <summary>
-          <span class={"act-dot is-" + dotState()} aria-hidden="true" />
-          <span class="chev" aria-hidden="true" />
-          <span class="k" title={label()}>
-            {verb()}
-          </span>{" "}
-          <span class="tool-summary-copy">
-            <Show when={!isSubagent()}>{stateChip()}</Show>
-            <span class="s">{summaryDetail().rest}</span>
-            <Show when={isSubagent()}>{stateChip()}</Show>
-          </span>
-          <Show when={agentName() && isSubagent()}>
-            <AgentAvatar name={agentName()} size={16} />
-            <span class="sa-name" title={agentName()}>
-              {agentName()}
+        id={foldId()}
+        summary={
+          <>
+            <span class={"act-dot is-" + dotState()} aria-hidden="true" />
+            <span class="chev" aria-hidden="true" />
+            <span class="k" title={label()}>
+              {verb()}
+            </span>{" "}
+            <span class="tool-summary-copy">
+              <Show when={!isSubagent()}>{stateChip()}</Show>
+              <span class="s">{summaryDetail().rest}</span>
+              <Show when={isSubagent()}>{stateChip()}</Show>
             </span>
-          </Show>
-          <Show when={isSubagent() && agentLine()}>
-            <span class="sa-latest">{agentLine()}</span>
-          </Show>
-          <Show when={isSubagent() ? agentTime() : showTime()}>
-            <span class="t">{isSubagent() ? agentTime() : elapsedLabel()}</span>
-          </Show>
-          <Show when={chatImagePreviewOn()}>
-            <ChatImageThumbs name={chatName} images={tool().images} />
-          </Show>
-        </summary>
-        <Show when={toggled() || isFoldOpen(foldId())}>
-          <Show
-            when={isPrefetch()}
-            fallback={
-              <div class="fold-body">
-                <Show when={!isSubagent() && fullRationale() && fullRationale() !== cleanRationale(tool().rationale)}>
-                  <p>{fullRationale()}</p>
-                </Show>
-                <Show when={openChild && childId()}>
-                  {(id) => (
-                    <button type="button" class="btn-secondary" onClick={() => openChild?.(id())}>
-                      查看子会话
-                    </button>
-                  )}
-                </Show>
-                <Show when={isSubagent() && (tool().trigger_reason || tool().brief)}>
-                  <div class="subagent-section subagent-trigger">
-                    <strong>触发原因</strong>
-                    <Show when={tool().trigger_reason}>
-                      <p>{String(tool().trigger_reason)}</p>
-                    </Show>
-                    <Show when={tool().brief}>
-                      <details class="nested">
-                        <summary>任务输入</summary>
-                        <pre>{String(tool().brief)}</pre>
-                      </details>
-                    </Show>
-                  </div>
-                </Show>
-                <Show when={isSubagent() && (typeof tool().duration_ms === "number" || usageText())}>
-                  <p class="subagent-meta">
-                    <Show when={typeof tool().duration_ms === "number"}>
-                      <span>{`耗时 ${String(tool().duration_ms)} ms`}</span>
-                    </Show>
-                    <Show when={usageText()}>
-                      <span>{typeof tool().duration_ms === "number" ? ` · ${usageText()}` : usageText()}</span>
+            <Show when={agentName() && isSubagent()}>
+              <AgentAvatar name={agentName()} size={16} />
+              <span class="sa-name" title={agentName()}>
+                {agentName()}
+              </span>
+            </Show>
+            <Show when={isSubagent() && agentLine()}>
+              <span class="sa-latest">{agentLine()}</span>
+            </Show>
+            <Show when={isSubagent() ? agentTime() : showTime()}>
+              <span class="t">{isSubagent() ? agentTime() : elapsedLabel()}</span>
+            </Show>
+            <Show when={chatImagePreviewOn()}>
+              <ChatImageThumbs name={chatName} images={tool().images} />
+            </Show>
+          </>
+        }
+      >
+        <Show
+          when={isPrefetch()}
+          fallback={
+            <div class="fold-body">
+              <Show when={!isSubagent() && fullRationale() && fullRationale() !== cleanRationale(tool().rationale)}>
+                <p>{fullRationale()}</p>
+              </Show>
+              <Show when={openChild && childId()}>
+                {(id) => (
+                  <button type="button" class="btn-secondary" onClick={() => openChild?.(id())}>
+                    查看子会话
+                  </button>
+                )}
+              </Show>
+              <Show when={isSubagent() && (tool().trigger_reason || tool().brief)}>
+                <div class="subagent-section subagent-trigger">
+                  <strong>触发原因</strong>
+                  <Show when={tool().trigger_reason}>
+                    <p>{String(tool().trigger_reason)}</p>
+                  </Show>
+                  <Show when={tool().brief}>
+                    <details class="nested">
+                      <summary>任务输入</summary>
+                      <pre>{String(tool().brief)}</pre>
+                    </details>
+                  </Show>
+                </div>
+              </Show>
+              <Show when={isSubagent() && (typeof tool().duration_ms === "number" || usageText())}>
+                <p class="subagent-meta">
+                  <Show when={typeof tool().duration_ms === "number"}>
+                    <span>{`耗时 ${String(tool().duration_ms)} ms`}</span>
+                  </Show>
+                  <Show when={usageText()}>
+                    <span>{typeof tool().duration_ms === "number" ? ` · ${usageText()}` : usageText()}</span>
+                  </Show>
+                </p>
+              </Show>
+              <Show when={contentRef()}>
+                {(ref) => (
+                  <p class="muted" role="status">
+                    {contentLoading() === ref().seq ? "正在加载完整工具输出…" : "完整工具输出尚未加载"}
+                    <Show when={contentError() === ref().seq}>
+                      <button type="button" class="btn-secondary" onClick={() => void loadContent(ref())}>
+                        重试
+                      </button>
                     </Show>
                   </p>
-                </Show>
-                <Show when={contentRef()}>
-                  {(ref) => (
-                    <p class="muted" role="status">
-                      {contentLoading() === ref().seq ? "正在加载完整工具输出…" : "完整工具输出尚未加载"}
-                      <Show when={contentError() === ref().seq}>
-                        <button type="button" class="btn-secondary" onClick={() => void loadContent(ref())}>
-                          重试
-                        </button>
-                      </Show>
-                    </p>
-                  )}
-                </Show>
-                <Show when={awaiting() && !isSubagent()}>
-                  <div class="act-skeleton" role="status" aria-label="等待工具结果">
-                    <i />
-                    <i />
-                    <i />
-                  </div>
-                </Show>
-                <Show
-                  when={isSubagent()}
-                  fallback={
-                    <Show when={!awaiting()}>
-                      <pre
-                        data-tool-kind={
-                          typeof (tool().display as Rec | undefined)?.kind === "string"
-                            ? String((tool().display as Rec).kind)
-                            : undefined
-                        }
-                      >
-                        {formatToolDisplay(tool().display, label()) ??
-                          (tool().output != null
-                            ? formatToolOutput(tool().output, label())
-                            : String(tool().error ?? "等待工具结果"))}
-                      </pre>
-                    </Show>
-                  }
-                >
-                  <div class="subagent-section subagent-conclusion">
-                    <strong>{isFailed() ? "失败原因" : "子代理结论"}</strong>
-                    {/* 结论是散文，按 Markdown 渲染；失败原因保留等宽原文 / Conclusions are prose; failure reasons stay verbatim. */}
-                    <Show
-                      when={!isFailed() && conclusion() != null}
-                      fallback={<pre>{String(conclusion() ?? "等待子代理结论")}</pre>}
+                )}
+              </Show>
+              <Show when={awaiting() && !isSubagent()}>
+                <div class="act-skeleton" role="status" aria-label="等待工具结果">
+                  <i />
+                  <i />
+                  <i />
+                </div>
+              </Show>
+              <Show
+                when={isSubagent()}
+                fallback={
+                  <Show when={!awaiting()}>
+                    <pre
+                      data-tool-kind={
+                        typeof (tool().display as Rec | undefined)?.kind === "string"
+                          ? String((tool().display as Rec).kind)
+                          : undefined
+                      }
                     >
-                      <div class="subagent-prose">
-                        <Markdown text={String(conclusion())} />
-                      </div>
-                    </Show>
-                  </div>
-                </Show>
-                <Show when={!chatImagePreviewOn()}>
-                  <ChatImageThumbs name={chatName} images={tool().images} grid />
-                </Show>
-                <Show when={tool().output_truncated}>
-                  <p class="muted">显示摘要，完整输出保存在工具记录中</p>
-                </Show>
-              </div>
-            }
-          >
-            <PrefetchBody tool={tool()} />
-          </Show>
+                      {formatToolDisplay(tool().display, label()) ??
+                        (tool().output != null
+                          ? formatToolOutput(tool().output, label())
+                          : String(tool().error ?? "等待工具结果"))}
+                    </pre>
+                  </Show>
+                }
+              >
+                <div class="subagent-section subagent-conclusion">
+                  <strong>{isFailed() ? "失败原因" : "子代理结论"}</strong>
+                  {/* 结论是散文，按 Markdown 渲染；失败原因保留等宽原文 / Conclusions are prose; failure reasons stay verbatim. */}
+                  <Show
+                    when={!isFailed() && conclusion() != null}
+                    fallback={<pre>{String(conclusion() ?? "等待子代理结论")}</pre>}
+                  >
+                    <div class="subagent-prose">
+                      <Markdown text={String(conclusion())} />
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+              <Show when={!chatImagePreviewOn()}>
+                <ChatImageThumbs name={chatName} images={tool().images} grid />
+              </Show>
+              <Show when={tool().output_truncated}>
+                <p class="muted">显示摘要，完整输出保存在工具记录中</p>
+              </Show>
+            </div>
+          }
+        >
+          <PrefetchBody tool={tool()} />
         </Show>
-      </details>
+      </Fold>
       <Show when={isSubagent() && openChild && childId()}>
         {(id) => (
           <button

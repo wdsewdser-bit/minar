@@ -3,14 +3,9 @@ import test from "node:test";
 import { renderToString } from "solid-js/web";
 import { getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { visibleText } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
-/** 去掉标签后的可见文本，断言不依赖具体 DOM 结构 / Visible text without tags. */
-const text = (html: string) =>
-  html
-    .replace(/<!--.*?-->/g, "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\s+/g, " ");
 const { load, openTools } = await ssrServer();
 const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
 /** The cards of these events after a click on each. */
@@ -91,7 +86,7 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
   assert.match(html, /防滑坡/);
   assert.match(html, /触发原因/);
   assert.match(html, /失败原因/);
-  assert.match(text(html), /派发 med · claude-sonnet-5-5 · 防滑坡 失败/);
+  assert.match(visibleText(html), /派发 med · claude-sonnet-5-5 · 防滑坡 失败/);
   assert.match(html, /class="st st-failed has-rest">失败<\/span>/);
   assert.match(html, /reasoning_extraction/);
   assert.match(html, /42 ms/);
@@ -132,7 +127,7 @@ test("subagent.completed event updates card state and separates trigger from con
   assert.equal(items.length, 1);
   assert.equal(items[0].state, "completed");
   const html = openHtml(events);
-  assert.match(text(html), /派发 med · claude-sonnet-5-5 · 防滑坡 完成/);
+  assert.match(visibleText(html), /派发 med · claude-sonnet-5-5 · 防滑坡 完成/);
   assert.match(html, /class="st st-completed has-rest">完成<\/span>/);
   assert.match(html, /触发原因/);
   assert.match(html, /连续 2 次工具失败：BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT/);
@@ -148,7 +143,7 @@ test("pass decisions have one quiet collapsed replayable timeline entry", () => 
   const event = { type: "prefetch.timing", data: { input_id: "i1", action: "pass", decision_api_ms: 321 } };
   assert.equal(toolActivity([event, event]).length, 1);
   const html = renderToString(() => ToolActivity({ events: [event] }));
-  assert.match(text(html), /预取 不需要 · 决策 321ms/);
+  assert.match(visibleText(html), /预取 不需要 · 决策 321ms/);
   assert.match(html, /prefetch-pass/);
   assert(!html.includes(" open"));
   assert(!html.includes("跳过调查"));
@@ -287,7 +282,10 @@ test("no-tool pass turn survives message filtering and renders on live and rever
   ];
   for (const source of [events, [...events].reverse()]) {
     const turns = getSessionTimelineProjection(source).byOwner;
-    assert.match(text(renderToString(() => ToolActivity({ events: turns.get("u1") }))), /预取 不需要 · 决策 630ms/);
+    assert.match(
+      visibleText(renderToString(() => ToolActivity({ events: turns.get("u1") }))),
+      /预取 不需要 · 决策 630ms/,
+    );
     assert.equal(turns.get("u2"), undefined);
   }
 });
@@ -346,7 +344,7 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
       },
     },
   ]);
-  assert.match(text(ruleB), /预取 没有可定位的源码文件/);
+  assert.match(visibleText(ruleB), /预取 没有可定位的源码文件/);
 
   const ruleA = openHtml([
     {
@@ -360,8 +358,8 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
       },
     },
   ]);
-  assert.match(text(ruleA), /已注入 1 段代码/);
-  assert.match(text(ruleA), /本地精确定位完成/);
+  assert.match(visibleText(ruleA), /已注入 1 段代码/);
+  assert.match(visibleText(ruleA), /本地精确定位完成/);
 
   const autoOff = openHtml([
     {
@@ -383,8 +381,8 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
       },
     },
   ]);
-  assert.match(text(autoOff), /净收益为负，已自动关闭决策 API/);
-  assert.match(text(autoOff), /净收益 -3/);
+  assert.match(visibleText(autoOff), /净收益为负，已自动关闭决策 API/);
+  assert.match(visibleText(autoOff), /净收益 -3/);
 });
 
 test("run_code card separates JS completion from host outcomes, including deferred replay", () => {
@@ -396,7 +394,7 @@ test("run_code card separates JS completion from host outcomes, including deferr
     ];
     assert.equal(toolActivity(events)[0].state, state);
     const html = renderToString(() => ToolActivity({ events }));
-    return text(html.match(/<summary>([\s\S]*?)<\/summary>/)![1]);
+    return visibleText(html.match(/<summary>([\s\S]*?)<\/summary>/)![1]);
   }
   const steps = [
     { tool: "bash", status: "failed", exit_code: 7 },

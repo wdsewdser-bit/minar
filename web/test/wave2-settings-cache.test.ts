@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { renderToString } from "solid-js/web";
 import { formatBytes } from "../src/lib/format/bytes.ts";
 import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/settingsCore.ts";
 import { featurePatch } from "../src/settingsSave.ts";
@@ -10,6 +9,7 @@ import { normalizeSystemHealth, type SystemHealthResponse } from "../src/systemH
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { resolvePromptCacheState } from "../src/usageCore.ts";
 import { displayAutomationName } from "../src/workbenchRpc.ts";
+import { htmlOf } from "./html.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
@@ -17,8 +17,6 @@ const { load } = await ssrServer();
 const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
 const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
 const { Settings } = await load("/src/Settings.tsx");
-
-const strip = (html: string) => html.replace(/<!--.*?-->/gs, "");
 
 function makeEv(type: string, atMs: number, runId: string, data: Record<string, unknown> = {}): DurableEvent {
   return {
@@ -167,8 +165,8 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
     connection: "connected",
   };
 
-  const indicatorHtml = strip(renderToString(() => QuotaIndicator(quotaProps)));
-  const detailsHtml = strip(renderToString(() => QuotaDetails(quotaProps)));
+  const indicatorHtml = htmlOf(() => QuotaIndicator(quotaProps));
+  const detailsHtml = htmlOf(() => QuotaDetails(quotaProps));
   assert.ok(!indicatorHtml.includes("已过期"), `QuotaIndicator must not show expired: ${indicatorHtml}`);
   assert.ok(!detailsHtml.includes("已过期"), `QuotaDetails must not show expired: ${detailsHtml}`);
   assert.ok(detailsHtml.includes("回合维持中"));
@@ -216,87 +214,85 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
     active_sessions: 3,
   });
 
-  const inspectorHtml = strip(
-    renderToString(() =>
-      WorkbenchInspector({
-        open: true,
-        docked: true,
-        tab: "context",
-        onTab: () => {},
-        onClose: () => {},
-        ready: true,
-        session: {
-          session_id: "s1",
-          title: "Live Turn",
-          baseline_tier: "med",
-          active_tier: "med",
-          events: [],
-          seenGseqs: {},
-          seenEventIds: {},
-          liveBlocks: {},
-          messages: [],
-          activeRunId: "r-live",
-          lastSeq: "10",
-          pendingPermissions: [],
-          ledgerNotes: [],
-          pinnedItems: [],
-          checkpoints: [],
-        } as SessionView,
-        diffFiles: [],
-        contextUsage: {
-          context_tokens: 476_000,
-          context_window: 1_000_000,
-          used_percent: 47.6,
-          source: "reported_canonical",
-          provider_id: "chatgpt",
-          model_id: "gpt-6.3-astra",
-          observed_at_ms: now - 18_000,
-        },
-        currentWindow: { number: 4, fromStart: true },
-        lastRunUsage: {
-          input_tokens: 476_000,
-          uncached_input_tokens: 29_000,
-          output_tokens: 2_900,
-          cache_read_tokens: 447_000,
-          cache_hit_rate: 0.94,
-        },
-        isLiveRunUsage: true,
-        sessionUsage: {
-          input_tokens: 5_000_000,
-          uncached_input_tokens: 1_000_000,
-          output_tokens: 40_000,
-          cache_read_tokens: 4_000_000,
-          cache_hit_rate: 0.8,
-        },
-        cacheState,
-        cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
-        turnRunning: true,
-        activeModelLabel: "gpt-6.3-astra · 中",
-        handoffUrgePercent: 70,
-        handoffForcePercent: 88,
-        systemHealth: health,
-        jobs: [],
-        daemons: [],
-        daemonLogs: null,
-        onCloseDaemonLogs: () => {},
-        jobsLoading: false,
-        onRefreshJobs: () => {},
-        canCancelJob: false,
-        onCancelJob: () => {},
-        canControlDaemon: false,
-        onControlDaemon: () => {},
-        subagentCount: 0,
-        runningSubagents: 0,
-        subagentView: null,
-        ledgerCount: 0,
-        canUpdateLedger: false,
-        onAddLedgerNote: async () => false,
-        ledgerView: null,
-        autoCount: 0,
-        automationsView: null,
-        busyAction: "",
-      }),
-    ),
+  const inspectorHtml = htmlOf(() =>
+    WorkbenchInspector({
+      open: true,
+      docked: true,
+      tab: "context",
+      onTab: () => {},
+      onClose: () => {},
+      ready: true,
+      session: {
+        session_id: "s1",
+        title: "Live Turn",
+        baseline_tier: "med",
+        active_tier: "med",
+        events: [],
+        seenGseqs: {},
+        seenEventIds: {},
+        liveBlocks: {},
+        messages: [],
+        activeRunId: "r-live",
+        lastSeq: "10",
+        pendingPermissions: [],
+        ledgerNotes: [],
+        pinnedItems: [],
+        checkpoints: [],
+      } as SessionView,
+      diffFiles: [],
+      contextUsage: {
+        context_tokens: 476_000,
+        context_window: 1_000_000,
+        used_percent: 47.6,
+        source: "reported_canonical",
+        provider_id: "chatgpt",
+        model_id: "gpt-6.3-astra",
+        observed_at_ms: now - 18_000,
+      },
+      currentWindow: { number: 4, fromStart: true },
+      lastRunUsage: {
+        input_tokens: 476_000,
+        uncached_input_tokens: 29_000,
+        output_tokens: 2_900,
+        cache_read_tokens: 447_000,
+        cache_hit_rate: 0.94,
+      },
+      isLiveRunUsage: true,
+      sessionUsage: {
+        input_tokens: 5_000_000,
+        uncached_input_tokens: 1_000_000,
+        output_tokens: 40_000,
+        cache_read_tokens: 4_000_000,
+        cache_hit_rate: 0.8,
+      },
+      cacheState,
+      cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
+      turnRunning: true,
+      activeModelLabel: "gpt-6.3-astra · 中",
+      handoffUrgePercent: 70,
+      handoffForcePercent: 88,
+      systemHealth: health,
+      jobs: [],
+      daemons: [],
+      daemonLogs: null,
+      onCloseDaemonLogs: () => {},
+      jobsLoading: false,
+      onRefreshJobs: () => {},
+      canCancelJob: false,
+      onCancelJob: () => {},
+      canControlDaemon: false,
+      onControlDaemon: () => {},
+      subagentCount: 0,
+      runningSubagents: 0,
+      subagentView: null,
+      ledgerCount: 0,
+      canUpdateLedger: false,
+      onAddLedgerNote: async () => false,
+      ledgerView: null,
+      autoCount: 0,
+      automationsView: null,
+      busyAction: "",
+    }),
   );
 
   assert.ok(!inspectorHtml.includes("缓存已过期"), "Context Inspector must NEVER show 缓存已过期 during active turn");
@@ -449,7 +445,7 @@ test("Settings v2 SSR renders redesigned sections, unified automations, and zero
   assert.equal(displayAutomationName({ name: "Auto Make.fun", template: "auto_makefun" }), "定时自动化任务");
   assert.equal(displayAutomationName({ name: "夜间回归巡检", template: "generic" }), "夜间回归巡检");
 
-  const advancedHtml = strip(renderToString(() => Settings({ ...baseProps, section: "advanced" })));
+  const advancedHtml = htmlOf(() => Settings({ ...baseProps, section: "advanced" }));
   assert.ok(advancedHtml.includes("上下文与换窗"));
   assert.ok(advancedHtml.includes("工具面与安全预检"));
   assert.ok(advancedHtml.includes("二层编译与类型静默预检"));
@@ -457,7 +453,7 @@ test("Settings v2 SSR renders redesigned sections, unified automations, and zero
   assert.ok(advancedHtml.includes("历史图片跨窗留存轮数"));
   assert.ok(!/make\.?fun|autofun/i.test(advancedHtml), "advanced Settings must never render make.fun/autofun");
 
-  const decisionHtml = strip(renderToString(() => Settings({ ...baseProps, section: "decision" })));
+  const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
   assert.ok(decisionHtml.includes("定时自动化任务"));
   assert.ok(decisionHtml.includes("夜间回归巡检"));
   assert.ok(!/make\.?fun|autofun/i.test(decisionHtml), "decision Settings must never render make.fun/autofun");
