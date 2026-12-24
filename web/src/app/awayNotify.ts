@@ -31,7 +31,8 @@ function truncateText(text: string, maxLen: number): string {
 /**
  * The results in the events of a session that matter to someone who is away:
  * - a turn is done (run.finished, not cancelled)
- * - a turn failed or was cut off (run.finished with failed, uncertain or error, or by a restart or a crash)
+ * - a turn failed or was cut off (run.finished with failed, uncertain or error, or by a restart or a crash), unless
+ *   the session tries it again without the user
  * - a permission is asked for (permission.requested)
  * - a quota is nearly used up (provider.warning with the code QUOTA_HIGH)
  */
@@ -46,6 +47,7 @@ export function classifyAwayEvent(
     const reason = typeof event.data?.reason === "string" ? event.data.reason.trim() : "";
     const interrupted = wasInterrupted(reason);
     if (status === "cancelled" && !interrupted) return null;
+    if (typeof event.data?.retry_at_ms === "number") return null;
 
     if (status === "failed" || status === "uncertain" || status === "error" || interrupted) {
       const detail = reason && reason !== status && reason !== "failed" ? `：${truncateText(reason, 60)}` : "";

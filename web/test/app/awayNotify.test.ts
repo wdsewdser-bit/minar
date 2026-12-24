@@ -61,6 +61,11 @@ test("away notification evaluates completed, failed, permission and quota events
 
 test("cancelled, global and non-terminal events do not notify or increment unread", () => {
   assert.equal(classifyAwayEvent(streamEvent(1, "s1", "run.finished", { status: "cancelled" })), null);
+  assert.equal(
+    classifyAwayEvent(streamEvent(1, "s1", "run.finished", { status: "failed", retry_at_ms: 2 })),
+    null,
+    "the session tries it again without the user",
+  );
   assert.equal(classifyAwayEvent(streamEvent(2, "global", "run.finished", { status: "succeeded" })), null);
   assert.equal(classifyAwayEvent(streamEvent(3, "s1", "message.started", { role: "assistant" })), null);
   assert.equal(classifyAwayEvent(streamEvent(4, "s1", "provider.warning", { code: "PROVIDER_RETRYING" })), null);

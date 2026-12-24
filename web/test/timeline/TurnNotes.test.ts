@@ -252,6 +252,39 @@ test("safety retries that are used up show that the turn stopped", () => {
   assert.doesNotMatch(html, /Blocked 4 times/);
 });
 
+test("a report that failed says when it is tried again, until the next run starts", () => {
+  restartEvents();
+  const failed = [
+    nextEvent("input.enqueued", {
+      role: "system_notification",
+      message_id: "card",
+      input_id: "notice",
+      text: "tests passed",
+      notification: { kind: "bash", status: "succeeded" },
+    }),
+    nextEvent("run.started", { input_ids: ["notice"] }, "r1"),
+    nextEvent(
+      "run.finished",
+      { status: "failed", reason: "connection reset", retry_at_ms: new Date(2026, 11, 25, 5, 38).getTime() },
+      "r1",
+    ),
+  ];
+  const waiting = sessionHtml(MessageList, failed, null);
+  assert.match(waiting, /connection reset/);
+  assert.match(waiting, /05:38 自动重试/);
+
+  const nextTry = nextEvent("run.started", { input_ids: ["notice"] }, "r2");
+  const retried = sessionHtml(MessageList, [...failed, nextTry], "r2");
+  assert.match(retried, /tests passed/);
+  assert.doesNotMatch(retried, /connection reset|自动重试/, "the next try takes the place of the first");
+
+  const question = nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "Are you there?" });
+  const byUser = nextEvent("run.started", { input_ids: ["i1"] }, "r3");
+  const answered = sessionHtml(MessageList, [...failed, question, byUser], "r3");
+  assert.match(answered, /connection reset/, "the run of another message does not hide what failed");
+  assert.doesNotMatch(answered, /自动重试/);
+});
+
 test("the end of the quota is one note and does not stop background output", () => {
   restartEvents();
   const events = [

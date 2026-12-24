@@ -40,6 +40,8 @@ export interface SessionTimelineProjection {
   leadingNoticesByAnchor: Map<string, string[]>;
   /** Terminal turn failure notices shown after turn-flow. */
   tailNoticesByAnchor: Map<string, string[]>;
+  /** The report of a background result failed in the turn of `anchor`; the session tries it again at this time. */
+  nextTry: { anchor: string; atMs: number } | undefined;
   /** Session-level notices not tied to any loaded turn. */
   orphanNotices: string[];
   /** The countdown to an automatic handoff; it goes when a message is sent or the handoff is cancelled. */
@@ -82,6 +84,7 @@ function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
     partOffsets: new Map(),
     leadingNoticesByAnchor: new Map(),
     tailNoticesByAnchor: new Map(),
+    nextTry: undefined,
     orphanNotices: [],
     pendingAutoHandoffNotice: null,
     inputs: new Map(),
@@ -150,6 +153,9 @@ function stepRunStart(st: ProjectionAcc, d: DurableEvent["data"], runId: string 
   const owner = ids.map((id) => st.inputs.get(id)).find(Boolean) ?? st.owner;
   st.openRun = runId;
   st.continuation = st.textPart = undefined;
+  // The next try takes the place of the one that failed.
+  if (st.nextTry?.anchor === owner) st.tailNoticesByAnchor.delete(owner);
+  st.nextTry = undefined;
   if (!runId || !owner) return;
   st.runOwners.set(runId, owner);
   st.runIdsByUserTurn.set(owner, runId);
@@ -171,6 +177,7 @@ function stepNotice(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
   const known = byAnchor.get(anchor);
   if (!known) byAnchor.set(anchor, [notice]);
   else if (!known.includes(notice)) known.push(notice);
+  if (typeof d.retry_at_ms === "number") st.nextTry = { anchor, atMs: d.retry_at_ms };
 }
 
 function stepBackgroundJob(st: ProjectionAcc, d: DurableEvent["data"]): void {
@@ -323,6 +330,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     partOffsets: st.partOffsets,
     leadingNoticesByAnchor: st.leadingNoticesByAnchor,
     tailNoticesByAnchor: st.tailNoticesByAnchor,
+    nextTry: st.nextTry,
     orphanNotices: st.orphanNotices,
     pendingAutoHandoffNotice: st.pendingAutoHandoffNotice,
   };
