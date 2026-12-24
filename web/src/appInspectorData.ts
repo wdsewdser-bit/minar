@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
+import { extractDiffFilesFromEvents } from "./diffFiles.ts";
 import { explainError } from "./providerCore.ts";
 import { type HarnessRpcClient, RpcError } from "./rpcCore.ts";
 import type { AutoMakefunSettings, DurableEvent, SessionView } from "./types.ts";
@@ -7,7 +8,6 @@ import {
   cancelJobRpc,
   controlDaemonRpc,
   deleteAutomationRpc,
-  extractDiffFilesFromEvents,
   fallbackAutomationsFromMakefun,
   fallbackJobsFromEvents,
   listAutomationsRpc,

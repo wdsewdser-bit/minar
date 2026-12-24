@@ -275,6 +275,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                           </div>
                         )}
                       </For>
+                      <Show when={cur().hiddenLines > 0}>
+                        <div class="diff-empty">还有 {cur().hiddenLines} 行未显示</div>
+                      </Show>
                     </div>
                   </Show>
                 </div>

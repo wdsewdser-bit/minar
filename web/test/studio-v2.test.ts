@@ -10,12 +10,7 @@ import {
 import { FEATURE_FLAGS_META } from "../src/settingsCore.ts";
 import { orderMessagesByRun } from "../src/turnCore.ts";
 import type { DurableEvent, TimelineMessage } from "../src/types.ts";
-import {
-  extractDiffFilesFromEvents,
-  fallbackAutomationsFromMakefun,
-  fallbackJobsFromEvents,
-  supportsRpcMethod,
-} from "../src/workbenchRpc.ts";
+import { fallbackAutomationsFromMakefun, fallbackJobsFromEvents, supportsRpcMethod } from "../src/workbenchRpc.ts";
 import { createServer } from "./viteServer.ts";
 
 class StubSocket implements WsLike {
@@ -366,21 +361,6 @@ test("workbenchRpc capability checks and local fallback projections work cleanly
   assert.equal(supportsRpcMethod(["job.list"], {}, "session.fork"), false);
 
   const events: DurableEvent[] = [
-    makeEvent("1", "1", "tool.state", {
-      state: "completed",
-      name: "edit",
-      arguments: {
-        path: "web/src/App.tsx",
-        old_string: "const a = 1;",
-        new_string: "const a = 2;\nconst b = 3;",
-        start_line: 10,
-      },
-    }),
-    makeEvent("2", "2", "file.changed", {
-      path_display: "crates/cli/src/client/rpc.rs",
-      after_blake3: "8f3c91a4deadbeef",
-      diff: "@@ -10,2 +10,3 @@\n fn foo() {\n-  old();\n+  new1();\n+  new2();\n }",
-    }),
     makeEvent("3", "3", "job.changed", {
       background: true,
       job_id: "job-1",
@@ -389,16 +369,6 @@ test("workbenchRpc capability checks and local fallback projections work cleanly
       command_summary: "cargo test",
     }),
   ];
-
-  const diffs = extractDiffFilesFromEvents(events);
-  assert.equal(diffs.length, 2);
-  assert.equal(diffs[0].path, "web/src/App.tsx");
-  assert.equal(diffs[0].add, 2);
-  assert.equal(diffs[0].del, 1);
-  assert.equal(diffs[1].path, "crates/cli/src/client/rpc.rs");
-  assert.equal(diffs[1].rev, "8f3c91a4");
-  assert.equal(diffs[1].add, 2);
-  assert.equal(diffs[1].del, 1);
 
   const jobs = fallbackJobsFromEvents(events);
   assert.equal(jobs.length, 1);
@@ -410,58 +380,6 @@ test("workbenchRpc capability checks and local fallback projections work cleanly
   assert.equal(autos[0].template, "auto_makefun");
   assert.equal(autos[0].enabled, true);
   assert.equal(autos[0].concurrency_limit, 3);
-});
-
-test("extractDiffFilesFromEvents parses live file.change and run_code applied_changes without double counting", () => {
-  const events: DurableEvent[] = [
-    makeEvent("1", "1", "file.change", {
-      phase: "planned",
-      change_id: "chg-1",
-      path_key: "repo/src/sky.wgsl",
-    }),
-    makeEvent("2", "2", "file.change", {
-      phase: "applied",
-      change_id: "chg-1",
-      path_key: "repo/src/sky.wgsl",
-      before_blake3: null,
-      after_blake3: "a53dd0c19c6ccb9d59ad5dd6babbd3d0",
-    }),
-    makeEvent("3", "3", "tool.state", {
-      name: "run_code",
-      state: "completed",
-      display: {
-        body: JSON.stringify({
-          applied_changes: [
-            {
-              change_id: "chg-1",
-              path: "src/sky.wgsl",
-              operation: "create",
-              after_rev_short: "a53dd0c1",
-              unified_diff: "--- a/src/sky.wgsl\n+++ b/src/sky.wgsl\n@@ -0,0 +1,2 @@\n+line1\n+line2",
-            },
-            {
-              change_id: "chg-2",
-              path: "src/main.ts",
-              operation: "replace",
-              after_rev_short: "beef1234",
-              unified_diff: "@@ -4,2 +4,2 @@\n-old();\n+new();",
-            },
-          ],
-        }),
-      },
-    }),
-  ];
-  const diffs = extractDiffFilesFromEvents(events);
-  assert.equal(diffs.length, 2);
-  assert.equal(diffs[0].path, "src/sky.wgsl");
-  assert.equal(diffs[0].status, "added");
-  assert.equal(diffs[0].rev, "a53dd0c1");
-  assert.equal(diffs[0].add, 2);
-  assert.equal(diffs[0].del, 0);
-  assert.equal(diffs[1].path, "src/main.ts");
-  assert.equal(diffs[1].rev, "beef1234");
-  assert.equal(diffs[1].add, 1);
-  assert.equal(diffs[1].del, 1);
 });
 
 test("FEATURE_FLAGS_META exposes enable_subagents", () => {
