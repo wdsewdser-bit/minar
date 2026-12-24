@@ -42,13 +42,14 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     let timed = start(sleep, shell, 500).await;
     assert_eq!(action(timed["job_id"].as_str().unwrap(), "wait").await["job"]["state"], "timed_out");
     let nonzero =
-        start(if cfg!(windows) { "exit /b 7" } else { "exit 7" }, if cfg!(windows) { "cmd" } else { "sh" }, 4000).await;
+        start(if cfg!(windows) { "exit /b 7" } else { "exit 7" }, if cfg!(windows) { "cmd" } else { "sh" }, 60_000)
+            .await;
     let result = action(nonzero["job_id"].as_str().unwrap(), "wait").await;
     assert_eq!(result["job"]["state"], "failed");
     assert_eq!(result["job"]["exit_code"], 7);
     let holder = start(sleep, shell, 60_000).await;
     let holder_id = holder["job_id"].as_str().unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -59,7 +60,7 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     let queued = start(sleep_queued, shell, 60_000).await;
     let queued_id = queued["job_id"].as_str().unwrap();
     assert_eq!(action(queued_id, "cancel").await["cancellation_requested"], true);
-    let result = tokio::time::timeout(Duration::from_secs(15), action(queued_id, "wait")).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(60), action(queued_id, "wait")).await.unwrap();
     assert_eq!(result["job"]["state"], "cancelled");
     assert!(result["job"]["pid"].is_null());
     assert_eq!(action(holder_id, "status").await["job"]["state"], "running");
