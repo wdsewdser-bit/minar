@@ -4,6 +4,7 @@
 //! authenticates with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so OAuth tokens and automatic
 //! refreshes stay strictly isolated per account without touching the Windows Credential Manager.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -42,16 +43,16 @@ fn random_hex(bytes: usize) -> String {
     out
 }
 
+/// The account folders of this Harness instance. The gateway is started with the same folder.
 pub fn default_agy_accounts_root() -> PathBuf {
-    std::env::var_os("AGY_GW_ACCOUNTS_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(|home| PathBuf::from(home).join(".harness").join("agy-accounts"))
-        })
-        .unwrap_or_else(|| PathBuf::from(".harness").join("agy-accounts"))
+    accounts_root_in(|name| std::env::var_os(name))
+}
+
+fn accounts_root_in(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    match var("AGY_GW_ACCOUNTS_ROOT").filter(|root| !root.is_empty()) {
+        Some(root) => root.into(),
+        None => harness_process::harness_home_in(var).unwrap_or_else(|| ".harness".into()).join("agy-accounts"),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1585,6 +1586,16 @@ mod tests {
         )
         .unwrap();
         staging
+    }
+
+    #[test]
+    fn an_instance_with_its_own_home_has_its_own_accounts() {
+        let root = |vars: &[(&str, &str)]| {
+            accounts_root_in(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()))
+        };
+        assert_eq!(root(&[("HARNESS_HOME", "own"), ("USERPROFILE", "user")]), Path::new("own").join("agy-accounts"));
+        assert_eq!(root(&[("AGY_GW_ACCOUNTS_ROOT", "set"), ("HARNESS_HOME", "own")]), Path::new("set"));
+        assert_eq!(root(&[("USERPROFILE", "user")]), Path::new("user").join(".harness").join("agy-accounts"));
     }
 
     #[test]

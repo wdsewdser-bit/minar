@@ -767,8 +767,7 @@ impl ClaudeBridge {
                     let interactive = channel == ClaudeChannel::InteractiveCli;
                     let known_other_profile = guard.process_selfcheck.is_some()
                         && (guard.process_channel == ClaudeChannel::InteractiveCli) != interactive;
-                    let is_interactive_transcript = std::env::var_os("USERPROFILE")
-                        .map(PathBuf::from)
+                    let is_interactive_transcript = harness_process::user_home()
                         .and_then(|home| {
                             resolve_claude_transcript_path(
                                 native,

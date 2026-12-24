@@ -21,6 +21,10 @@ pub(crate) mod process_job;
 mod response_observation;
 pub mod responses;
 pub mod stream;
+/// Shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/it/support/temp_dir.rs"]
+mod temp_dir;
 pub mod tool_activity;
 mod tool_images;
 
