@@ -1,4 +1,4 @@
-import { after } from "node:test";
+import { after, type TestContext } from "node:test";
 import type { Plugin } from "vite";
 import solid from "vite-plugin-solid";
 import { createServer } from "./viteServer.ts";
@@ -11,11 +11,13 @@ export type MountedNode = {
   parent: MountedNode | null;
 };
 
+/** Nodes have no layout: every box is empty and sits in the top left corner. */
 const NODES = `
 import { createRenderer } from "solid-js/universal";
+const box = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
 const detach = (node) => { if (node.parent) { node.parent.children.splice(node.parent.children.indexOf(node), 1); node.parent = null; } };
 export const { render, effect, memo, createComponent, createElement, createTextNode, insertNode, insert, spread, setProp, mergeProps, use } = createRenderer({
-  createElement: (tag) => ({ tag, props: {}, children: [], parent: null }),
+  createElement: (tag) => ({ tag, props: {}, children: [], parent: null, getBoundingClientRect: () => box, contains: () => false, querySelector: () => null, focus() {} }),
   createTextNode: (text) => ({ tag: "", text: String(text), props: {}, children: [], parent: null }),
   replaceText: (node, text) => { node.text = text; },
   isTextNode: (node) => node.text !== undefined,
@@ -28,16 +30,23 @@ export const { render, effect, memo, createComponent, createElement, createTextN
 });
 `;
 
+/** Stands in for solid-js/web: a layer appears next to the element that opened it. */
+const WEB = `
+export { render } from "virtual:nodes";
+export const isServer = false;
+export const Portal = (props) => props.children;
+`;
+
 /**
  * Compiles JSX onto plain objects, so a test can mount a real component without a browser and see
- * which nodes an update keeps. Components that need a document (Portal, layout reads) cannot be mounted.
+ * which nodes an update keeps. Components that listen to the page or open a layer also need `stubPage`.
  */
 export const mountable = (): Plugin[] => [
   {
     name: "mount-nodes",
     enforce: "pre",
-    resolveId: (id) => (id === "virtual:nodes" ? "\0nodes" : undefined),
-    load: (id) => (id === "\0nodes" ? NODES : undefined),
+    resolveId: (id) => ({ "virtual:nodes": "\0nodes", "solid-js/web": "\0web" })[id],
+    load: (id) => ({ "\0nodes": NODES, "\0web": WEB })[id],
   },
   solid({ ssr: false, solid: { generate: "universal", moduleName: "virtual:nodes" } }) as Plugin,
 ];
@@ -58,6 +67,19 @@ export async function mountServer() {
   return { vite, load, nodes: await load("virtual:nodes") };
 }
 
+/** A visible page for the length of a test: a document and a window that take listeners. */
+export function stubPage(t: Pick<TestContext, "after">, windowFields: object = {}) {
+  const page = {
+    document: Object.assign(new EventTarget(), { hidden: false }),
+    window: Object.assign(new EventTarget(), { innerWidth: 1440, innerHeight: 900, ...windowFields }),
+  };
+  Object.assign(globalThis, page);
+  t.after(() => {
+    for (const name of Object.keys(page)) Reflect.deleteProperty(globalThis, name);
+  });
+  return page;
+}
+
 /** Mounts a component with the renderer loaded from "virtual:nodes" by the same server. */
 export function mountWith(nodes: any, component: unknown, props: object) {
   const root: MountedNode = { tag: "root", props: {}, children: [], parent: null };
@@ -70,3 +92,10 @@ export const findAll = (node: MountedNode, match: (node: MountedNode) => boolean
   ...(match(node) ? [node] : []),
   ...node.children.flatMap((child) => findAll(child, match)),
 ];
+export const labelled = (root: MountedNode, label: string) =>
+  findAll(root, (node) => node.props["aria-label"] === label)[0];
+export const button = (root: MountedNode, text: string) =>
+  findAll(root, (node) => node.tag === "button" && textOf(node).trim() === text)[0];
+export const click = (node: MountedNode) => node.props.onClick({ stopPropagation() {}, preventDefault() {} });
+/** What a user types into a field; the field holds the whole text. */
+export const type = (field: MountedNode, value: string) => field.props.onInput({ currentTarget: { value } });

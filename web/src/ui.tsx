@@ -1,5 +1,5 @@
 import { createSignal, For, type JSX, onCleanup, Show } from "solid-js";
-import { isServer, Portal } from "solid-js/web";
+import { Portal } from "solid-js/web";
 import { registerModal, registerPopoverOwner } from "./modalStack.ts";
 import {
   computePopoverStyle,
@@ -94,8 +94,6 @@ export function Popover(props: {
   disabled?: boolean;
   role?: "menu" | "dialog" | "listbox";
   width?: number;
-  /** 关闭时也保留面板 DOM（隐藏），供读屏、SSR 与测试读取选项 / Keep the panel mounted (hidden) while closed. */
-  keepMounted?: boolean;
   /** 打开时先聚焦的元素选择器 / Selector focused first on open. */
   focusSelector?: string;
   /** Keep open on viewport changes and dismiss on outside click rather than pointerdown. */
@@ -193,7 +191,6 @@ export function Popover(props: {
       role={props.role ?? "dialog"}
       aria-label={props.ariaLabel}
       style={pos()}
-      hidden={!open()}
     >
       {props.children(() => close())}
     </div>
@@ -217,17 +214,8 @@ export function Popover(props: {
       >
         {props.label}
       </button>
-      <Show when={!isServer} fallback={<Show when={props.keepMounted}>{panelEl()}</Show>}>
-        <Show
-          when={props.keepMounted}
-          fallback={
-            <Show when={open()}>
-              <Portal>{panelEl()}</Portal>
-            </Show>
-          }
-        >
-          <Portal>{panelEl()}</Portal>
-        </Show>
+      <Show when={open()}>
+        <Portal>{panelEl()}</Portal>
       </Show>
     </>
   );
@@ -406,10 +394,7 @@ export interface SelectOption {
   group?: string;
 }
 
-/**
- * 统一下拉：替代原生 <select>，深色主题下不再出现白边方框；选项常驻 DOM（隐藏），键盘上下键可选 /
- * Custom listbox replacing native selects; options stay mounted (hidden) for a11y and SSR.
- */
+/** A listbox in place of the native select, which ignores the theme. The options exist only while it is open. */
 export function Select(props: {
   value: string;
   options: SelectOption[];
@@ -437,7 +422,6 @@ export function Select(props: {
   return (
     <Popover
       role="listbox"
-      keepMounted
       ariaLabel={props.ariaLabel}
       title={props.title ?? current()?.hint ?? props.ariaLabel}
       triggerClass={`select-trigger ${props.class ?? ""}`}

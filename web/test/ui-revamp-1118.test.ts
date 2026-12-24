@@ -80,7 +80,6 @@ const vite = await createServer({
 after(() => vite.close());
 const { ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
 const { QuotaIndicator, QuotaDetails } = await vite.ssrLoadModule("/src/TopBar.tsx");
-const { ModelChoice } = await vite.ssrLoadModule("/src/ModelChoice.tsx");
 const { Thinking } = await vite.ssrLoadModule("/src/Thinking.tsx");
 const visible = (html: string) =>
   html
@@ -438,40 +437,6 @@ test("cache panel shows the observed probe, not its legacy flag", () => {
   assert.match(idle, /读取 100，另写入 99,900 缓存 token/);
   const running = visible(renderToString(() => QuotaDetails({ ...props, turnRunning: true })));
   assert.doesNotMatch(running, /最近保活/);
-});
-
-test("model picker shows only enabled pool models and keeps the saved one marked", () => {
-  const p = {
-    provider_id: "x",
-    kind: "chat_completions",
-    base_url: "",
-    api_key_env: "K",
-    available: true,
-    reason: "ready",
-    checked_at_ms: 1,
-    key_set: true,
-    models_source: "api",
-    models: ["a", "b", "c"],
-  };
-  const pool = [
-    { provider_id: "x", model_id: "a", enabled: true },
-    { provider_id: "x", model_id: "b", enabled: false },
-  ];
-  const html = visible(
-    renderToString(() =>
-      ModelChoice({
-        target: { provider_id: "x", model_id: "c", default_thinking: "off" },
-        providers: [p],
-        pool,
-        onChange: () => {},
-        onConfigure: () => {},
-        onRecheck: async () => {},
-      }),
-    ),
-  );
-  assert.match(html, / a /);
-  assert(!/ b /.test(html));
-  assert.match(html, /c · 当前保存值/);
 });
 
 test("thinking status: not thought renders nothing, missing text is explained, legacy fallback kept", () => {

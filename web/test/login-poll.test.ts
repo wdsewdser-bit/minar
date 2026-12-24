@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { findAll, mountServer, mountWith, textOf } from "./mountNodes.ts";
+import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
 
 const { load, nodes } = await mountServer();
 const { createRoot } = await load("solid-js");
@@ -9,9 +9,8 @@ const { ChatGptLogin } = await load("/src/ChatGptLogin.tsx");
 const { useAuth } = await load("/src/hooks/useAuth.ts");
 
 /** A visible tab whose timers the test moves by hand. */
-function page(t: TestContext) {
-  Object.assign(globalThis, { document: Object.assign(new EventTarget(), { hidden: false }) });
-  t.after(() => Reflect.deleteProperty(globalThis, "document"));
+function page(t: TestContext, windowFields = {}) {
+  stubPage(t, windowFields);
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   t.mock.method(performance, "now", () => Date.now());
   const settle = async () => {
@@ -90,7 +89,7 @@ test("an answer that is no longer wanted is dropped, and nothing runs after the 
 });
 
 test("a ChatGPT login finishes on the page although one status request failed", async (t) => {
-  const { pass, settle } = page(t);
+  const { pass, settle } = page(t, { open: () => null });
   let state: Record<string, unknown> | Error = { login_state: "idle", accounts: [] };
   const action = async (method: string) => {
     if (method === "chatgpt.add")
@@ -98,8 +97,6 @@ test("a ChatGPT login finishes on the page although one status request failed", 
     if (state instanceof Error) throw state;
     return state;
   };
-  Object.assign(globalThis, { window: { open: () => null } });
-  t.after(() => Reflect.deleteProperty(globalThis, "window"));
   const fields = { read: (_: string, value: unknown) => value, edit() {} };
   const { root, dispose } = mountWith(nodes, ChatGptLogin, { action, canManage: true, saving: false, fields });
   const message = () => textOf(findAll(root, (node) => node.props?.role === "status")[0]);
@@ -122,9 +119,7 @@ test("a ChatGPT login finishes on the page although one status request failed", 
 });
 
 test("the cookie login is restored as soon as the server answers again", async (t) => {
-  const { pass, settle } = page(t);
-  Object.assign(globalThis, { window: { location: { hostname: "192.0.2.7" } } });
-  t.after(() => Reflect.deleteProperty(globalThis, "window"));
+  const { pass, settle } = page(t, { location: { hostname: "192.0.2.7" } });
   let asked = 0;
   let answer = (): unknown => {
     throw new TypeError("fetch failed");
