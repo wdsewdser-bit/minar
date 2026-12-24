@@ -1,15 +1,18 @@
-import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "./viteServer.ts";
-import solid from "vite-plugin-solid";
+import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
-import { formatTurnUsage, turnUsageByRun } from "../src/turnCore.ts";
+import solid from "vite-plugin-solid";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
+import { formatTurnUsage, turnUsageByRun } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { latestChatGptFast } from "../src/usageCore.ts";
+import { createServer } from "./viteServer.ts";
 
 test("Fast reflects the latest Codex request tier, regardless of the response tier", () => {
-  const requestedFast = { type: "usage.recorded", data: { provider_id: "chatgpt", requested_service_tier: "priority", service_tier: "default" } };
+  const requestedFast = {
+    type: "usage.recorded",
+    data: { provider_id: "chatgpt", requested_service_tier: "priority", service_tier: "default" },
+  };
   const responseOnly = { type: "usage.recorded", data: { provider_id: "chatgpt", service_tier: "priority" } };
   const otherProvider = { ...requestedFast, data: { ...requestedFast.data, provider_id: "other" } };
   assert.equal(latestChatGptFast([requestedFast]), true);
@@ -28,7 +31,11 @@ const vite = await createServer({
 after(() => vite.close());
 const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
 
-const visible = (html: string) => html.replace(/<!--.*?-->/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+const visible = (html: string) =>
+  html
+    .replace(/<!--.*?-->/g, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ");
 const evt = (seq: number, type: string, data: Record<string, unknown>, run_id?: string): DurableEvent => ({
   event_id: `e${seq}`,
   stream_id: "s1",
@@ -83,27 +90,38 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
     evt(2, "run.started", { input_ids: ["i1"], run_id: "r1" }, "r1"),
     evt(3, "message.part", { message_id: "m1", step_id: "st1", kind: "text", text: "ok" }, "r1"),
     evt(4, "message.finalized", { message_id: "m1", role: "assistant", text: "ok", complete: true }, "r1"),
-    evt(5, "run.finished", {
-      run_id: "r1",
-      status: "succeeded",
-      reason: "succeeded",
-      pending_input_ids: [],
-      usage: {
-        input_tokens: 12300,
-        uncached_input_tokens: 300,
-        output_tokens: 420,
-        cache_read_tokens: 0,
-        cache_write_tokens: 12000,
-        cache_hit_rate: 0,
+    evt(
+      5,
+      "run.finished",
+      {
+        run_id: "r1",
+        status: "succeeded",
+        reason: "succeeded",
+        pending_input_ids: [],
+        usage: {
+          input_tokens: 12300,
+          uncached_input_tokens: 300,
+          output_tokens: 420,
+          cache_read_tokens: 0,
+          cache_write_tokens: 12000,
+          cache_hit_rate: 0,
+        },
       },
-    }, "r1"),
+      "r1",
+    ),
     // Keepalive event must not enter messages or render a usage line
     evt(6, "cache.keepalive", {
       request_key: "ka1",
       provider: "claude-bridge",
       model: "claude-haiku-5-5",
       status: "succeeded",
-      usage: { input_tokens: 10, output_tokens: 1, cache_read_tokens: 10000, cache_write_tokens: 0, cache_write_known: true },
+      usage: {
+        input_tokens: 10,
+        output_tokens: 1,
+        cache_read_tokens: 10000,
+        cache_write_tokens: 0,
+        cache_write_known: true,
+      },
     }),
   ];
   for (const e of events) state = reduceState(state, { type: "event.received", event: e });
@@ -111,20 +129,23 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
   assert.equal(session.messages.length, 2);
   assert.equal(turnUsageByRun(session.events).size, 1);
 
-  const render = (view: typeof session, withReceipt = false) => renderToString(() => MessageList({
-    session: view,
-    live: [],
-    noProvider: false,
-    waiting: null,
-    unsupported: () => false,
-    onConfigure: () => {},
-    onPin: () => {},
-    onRevert: () => {},
-    onLoadFull: () => {},
-    onShowReceipt: withReceipt ? () => {} : undefined,
-    onSkipPrefetch: async () => {},
-    onFeedback: () => {},
-  })).replace(/<!--.*?-->/g, "");
+  const render = (view: typeof session, withReceipt = false) =>
+    renderToString(() =>
+      MessageList({
+        session: view,
+        live: [],
+        noProvider: false,
+        waiting: null,
+        unsupported: () => false,
+        onConfigure: () => {},
+        onPin: () => {},
+        onRevert: () => {},
+        onLoadFull: () => {},
+        onShowReceipt: withReceipt ? () => {} : undefined,
+        onSkipPrefetch: async () => {},
+        onFeedback: () => {},
+      }),
+    ).replace(/<!--.*?-->/g, "");
   const html = render(session);
 
   assert.equal(html.match(/class="turn-usage/g)?.length, 1);
@@ -138,9 +159,17 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
   const withoutAssistant = render({ ...session, messages: session.messages.filter((m) => m.role === "user") });
   assert.equal(withoutAssistant.match(/class="turn-usage/g)?.length, 1);
   assert.match(visible(withoutAssistant), /输入 12.3k · 缓存读 0% · 写 12k · 输出 420/);
-  assert.equal(render({ ...session, messages: session.messages.filter((m) => m.role === "user") }, true).match(/用量明细/g)?.length, 1);
+  assert.equal(
+    render({ ...session, messages: session.messages.filter((m) => m.role === "user") }, true).match(/用量明细/g)
+      ?.length,
+    1,
+  );
 
-  const keepaliveOnly = render({ ...session, messages: [], events: events.filter((e) => e.type === "cache.keepalive") });
+  const keepaliveOnly = render({
+    ...session,
+    messages: [],
+    events: events.filter((e) => e.type === "cache.keepalive"),
+  });
   assert.doesNotMatch(keepaliveOnly, /turn-usage|ka1/);
 });
 
@@ -152,20 +181,34 @@ test("quota-only footer survives replay of a cancelled run; the setting hides it
     evt(3, "run.started", { input_ids: ["i"], run_id: "r" }, "r"),
     evt(4, "run.finished", { status: "cancelled", reason: "by user" }, "r"),
   ];
-  const quota = { windows: [
+  const quota = {
+    windows: [
       { id: "five_hour", start: win(12), end: win(15), status: "ok", delta_percent: 3 },
       { id: "seven_day", start: win(25), end: win(2), status: "reset", delta_percent: null },
       { id: "seven_day_opus", start: { status: "stale", used_percent: 99 }, end: win(2), status: "stale" },
-    ] };
+    ],
+  };
   const replayed = [...events.slice(0, 3), evt(4, "run.finished", { ...events[3].data, quota_reading: quota }, "r")];
   const render = (showTurnQuota: boolean, replay: DurableEvent[], late = false) => {
     let state = reduceState(createInitialState(), { type: "session.select", sessionId: "s1" });
     for (const event of replay) state = reduceState(state, { type: "event.received", event });
-    return renderToString(() => MessageList({
-      session: state.sessions.s1, showTurnQuota, turnQuotaReadings: late ? { r: quota } : undefined, live: [], noProvider: false, waiting: null,
-      unsupported: () => false, onConfigure: () => {}, onPin: () => {}, onRevert: () => {},
-      onLoadFull: () => {}, onSkipPrefetch: async () => {}, onFeedback: () => {},
-    }));
+    return renderToString(() =>
+      MessageList({
+        session: state.sessions.s1,
+        showTurnQuota,
+        turnQuotaReadings: late ? { r: quota } : undefined,
+        live: [],
+        noProvider: false,
+        waiting: null,
+        unsupported: () => false,
+        onConfigure: () => {},
+        onPin: () => {},
+        onRevert: () => {},
+        onLoadFull: () => {},
+        onSkipPrefetch: async () => {},
+        onFeedback: () => {},
+      }),
+    );
   };
   const html = render(true, replayed);
   assert.match(html, /5小时额度 12%→15%（[+]3）/);

@@ -2,7 +2,13 @@ import { createEffect, createSignal, onCleanup } from "solid-js";
 import { approvalBadge, readApprovalInbox } from "./approvalInboxCore.ts";
 import type { HarnessRpcClient } from "./rpc.tsx";
 
-export function createApprovalBadge({ client, ready, approvalInboxSupported, approvalInboxOpen, currentApprovalCount }: {
+export function createApprovalBadge({
+  client,
+  ready,
+  approvalInboxSupported,
+  approvalInboxOpen,
+  currentApprovalCount,
+}: {
   client: HarnessRpcClient;
   ready: () => boolean;
   approvalInboxSupported: () => boolean;
@@ -19,7 +25,8 @@ export function createApprovalBadge({ client, ready, approvalInboxSupported, app
     }
     if (approvalInboxOpen()) return;
     currentApprovalCount();
-    let disposed = false, busy = false;
+    let disposed = false,
+      busy = false;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
       if (disposed || busy || document.hidden) return;
@@ -28,7 +35,7 @@ export function createApprovalBadge({ client, ready, approvalInboxSupported, app
       try {
         const snapshot = await readApprovalInbox(client);
         if (disposed || document.hidden) return;
-        delay = Math.max(1000, Math.min(delay, ...snapshot.items.map(i => i.next_expires_at_ms - snapshot.as_of_ms)));
+        delay = Math.max(1000, Math.min(delay, ...snapshot.items.map((i) => i.next_expires_at_ms - snapshot.as_of_ms)));
         setPendingBadge(approvalBadge(snapshot));
       } catch {
         if (!disposed) setPendingBadge("");

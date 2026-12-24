@@ -210,7 +210,8 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     zh: "回合结束后清掉旧的思考内容",
     en: "Strip Outdated Thinking",
     descZh: "在后端支持时，不再把已结束的旧思考带入后续回合；工具调用理由始终选填。",
-    descEn: "Omit sealed historical thinking from later turns on supported backends. Tool rationales are always optional.",
+    descEn:
+      "Omit sealed historical thinking from later turns on supported backends. Tool rationales are always optional.",
     group: "core",
     category: "context",
   },
@@ -338,7 +339,8 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     key: "enable_mistake_notes",
     zh: "自动记错笔记",
     en: "Auto Mistake Notes",
-    descZh: "全局生效（所有新旧会话、全通道通用）。助手在工具报错并自行验证修正后，自动记下简短避坑笔记，并在长对话换窗时带入新窗口；需开启「长对话自动换窗与历史压缩」。",
+    descZh:
+      "全局生效（所有新旧会话、全通道通用）。助手在工具报错并自行验证修正后，自动记下简短避坑笔记，并在长对话换窗时带入新窗口；需开启「长对话自动换窗与历史压缩」。",
     group: "experimental",
     category: "experimental",
   },
@@ -403,7 +405,11 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];
 
 export const ULTRA_ROLES: ReadonlyArray<[UltraRole, string]> = [
-  ["main", "主会话"], ["lead", "组长"], ["one_shot", "一次性成员"], ["resident", "驻留成员"], ["review", "审查"],
+  ["main", "主会话"],
+  ["lead", "组长"],
+  ["one_shot", "一次性成员"],
+  ["resident", "驻留成员"],
+  ["review", "审查"],
 ];
 
 export function setUltraRoleTier(tiers: UltraDefaultTiers, role: UltraRole, tier: Tier): UltraDefaultTiers {
@@ -473,9 +479,7 @@ export function detectPreset(features: HarnessFeatures): FeaturePreset | null {
   const norm = normalizeFeatures(features);
   for (const preset of ["ultra_saver", "balanced", "vanilla_classic"] as FeaturePreset[]) {
     const ref = PRESET_FEATURES[preset];
-    const allMatch = (Object.keys(ref) as (keyof HarnessFeatures)[]).every(
-      (k) => norm[k] === ref[k],
-    );
+    const allMatch = (Object.keys(ref) as (keyof HarnessFeatures)[]).every((k) => norm[k] === ref[k]);
     if (allMatch) return preset;
   }
   return null;
@@ -488,15 +492,13 @@ export function detectPreset(features: HarnessFeatures): FeaturePreset | null {
  * value is set the unset one moves out of the way.
  */
 export function effectiveHandoffPercent(softRemind: number | null, forcePercent: number | null, claude: boolean) {
-  const urge = softRemind ?? (claude ? 75 : 65), force = forcePercent ?? (claude ? 90 : 75);
+  const urge = softRemind ?? (claude ? 75 : 65),
+    force = forcePercent ?? (claude ? 90 : 75);
   if (urge < force) return { urge, force };
   return forcePercent === null ? { urge, force: Math.min(urge + 10, 99) } : { urge: Math.max(force - 10, 10), force };
 }
 
-export function validateHandoffThresholds(
-  softRemind: number | null,
-  forcePercent: number | null,
-): string | null {
+export function validateHandoffThresholds(softRemind: number | null, forcePercent: number | null): string | null {
   if (softRemind !== null && (!Number.isInteger(softRemind) || softRemind < 10 || softRemind > 95)) {
     return "软提醒阈值需为 10–95 的整数百分比（留空使用自动默认）";
   }

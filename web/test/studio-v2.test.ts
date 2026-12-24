@@ -1,6 +1,5 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "./viteServer.ts";
+import test from "node:test";
 import {
   HarnessRpcClient,
   interruptTurn,
@@ -10,13 +9,14 @@ import {
 } from "../src/rpcCore.ts";
 import { FEATURE_FLAGS_META } from "../src/settingsCore.ts";
 import { orderMessagesByRun } from "../src/turnCore.ts";
+import type { DurableEvent, TimelineMessage } from "../src/types.ts";
 import {
   extractDiffFilesFromEvents,
   fallbackAutomationsFromMakefun,
   fallbackJobsFromEvents,
   supportsRpcMethod,
 } from "../src/workbenchRpc.ts";
-import type { DurableEvent, TimelineMessage } from "../src/types.ts";
+import { createServer } from "./viteServer.ts";
 
 class StubSocket implements WsLike {
   static instances: StubSocket[] = [];
@@ -62,7 +62,13 @@ class StubSocket implements WsLike {
   }
 }
 
-function makeEvent(gseq: string, seq: string, type: string, data: Record<string, unknown>, runId?: string): DurableEvent {
+function makeEvent(
+  gseq: string,
+  seq: string,
+  type: string,
+  data: Record<string, unknown>,
+  runId?: string,
+): DurableEvent {
   return {
     event_id: `evt-${gseq}`,
     stream_id: "s1",
@@ -94,12 +100,16 @@ test("sendComposerDraft retries transient WebSocket disconnect keeping the exact
   const ok = await sendComposerDraft(
     fakeClient,
     { session_id: "s1", expected_seq: "1", text: "hello studio v2", delivery: "queue" },
-    () => { cleared = true; },
+    () => {
+      cleared = true;
+    },
     "cmd-fixed-id",
     {
       maxMs: 10_000,
       sleep: async () => {},
-      onWaiting: () => { waited++; },
+      onWaiting: () => {
+        waited++;
+      },
     },
   );
   assert.equal(ok, true);
@@ -122,13 +132,14 @@ test("sendComposerDraft does NOT retry WebSocket disconnect after manual disconn
   } as unknown as HarnessRpcClient;
 
   await assert.rejects(
-    () => sendComposerDraft(
-      fakeClient,
-      { session_id: "s1", expected_seq: "1", text: "bye", delivery: "queue" },
-      () => {},
-      "cmd-manual-disc",
-      { maxMs: 5000, sleep: async () => {} },
-    ),
+    () =>
+      sendComposerDraft(
+        fakeClient,
+        { session_id: "s1", expected_seq: "1", text: "bye", delivery: "queue" },
+        () => {},
+        "cmd-manual-disc",
+        { maxMs: 5000, sleep: async () => {} },
+      ),
     /WebSocket is not open/,
   );
   assert.equal(calls, 1);
@@ -191,7 +202,14 @@ test("stream.delta forward rev gap triggers timeline resync (event.subscribe) on
     ws.receiveJson({
       jsonrpc: "2.0",
       method: "subscription.snapshot",
-      params: { subscription_key: "sub-1", cut_gseq: "10", chunk_index: "0", complete: true, timeline: [], live_blocks: [] },
+      params: {
+        subscription_key: "sub-1",
+        cut_gseq: "10",
+        chunk_index: "0",
+        complete: true,
+        timeline: [],
+        live_blocks: [],
+      },
     });
     ws.receiveJson({
       jsonrpc: "2.0",
@@ -227,13 +245,16 @@ test("createAppStore fine-grained streaming: 50 stream.delta updates cause 0 sid
     root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
     appType: "custom",
     resolve: { conditions: ["browser", "development"] },
-    ssr: { noExternal: true, resolve: { conditions: ["browser", "development"], externalConditions: ["browser", "development"] } },
+    ssr: {
+      noExternal: true,
+      resolve: { conditions: ["browser", "development"], externalConditions: ["browser", "development"] },
+    },
     optimizeDeps: { noDiscovery: true },
     server: { middlewareMode: true, ws: false, watch: null },
   });
   try {
-    const solid = await vite.ssrLoadModule("solid-js") as typeof import("solid-js");
-    const stateMod = await vite.ssrLoadModule("/src/state.tsx") as typeof import("../src/state.tsx");
+    const solid = (await vite.ssrLoadModule("solid-js")) as typeof import("solid-js");
+    const stateMod = (await vite.ssrLoadModule("/src/state.tsx")) as typeof import("../src/state.tsx");
     solid.createRoot((dispose) => {
       try {
         const { state, dispatch } = stateMod.createAppStore();
@@ -348,7 +369,12 @@ test("workbenchRpc capability checks and local fallback projections work cleanly
     makeEvent("1", "1", "tool.state", {
       state: "completed",
       name: "edit",
-      arguments: { path: "web/src/App.tsx", old_string: "const a = 1;", new_string: "const a = 2;\nconst b = 3;", start_line: 10 },
+      arguments: {
+        path: "web/src/App.tsx",
+        old_string: "const a = 1;",
+        new_string: "const a = 2;\nconst b = 3;",
+        start_line: 10,
+      },
     }),
     makeEvent("2", "2", "file.changed", {
       path_display: "crates/cli/src/client/rpc.rs",

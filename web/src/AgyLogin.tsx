@@ -1,6 +1,6 @@
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { type AgyAccount, agyAuthorizationUrl } from "./agyCore.ts";
 import { visibleTimer } from "./visibility.ts";
-import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
-import { agyAuthorizationUrl, type AgyAccount } from "./agyCore.ts";
 
 export type AgyAction = (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
@@ -21,8 +21,7 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   let fileInputRef: HTMLInputElement | undefined;
   let stopPoll: (() => void) | undefined;
 
-  const isPendingState = (st: string) =>
-    st === "pending_browser" || st === "pending_manual" || st === "pending_plan";
+  const isPendingState = (st: string) => st === "pending_browser" || st === "pending_manual" || st === "pending_plan";
   const isPending = () => isPendingState(loginState());
 
   const apply = (value: Record<string, unknown>) => {
@@ -60,11 +59,14 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
   const poll = () => {
     stopPolling();
     stopPoll = visibleTimer(() => {
-      void props.action("agy.status").then((v) => {
-        apply(v);
-        const st = typeof v.login_state === "string" ? v.login_state : "idle";
-        if (!isPendingState(st)) stopPolling();
-      }).catch(() => {});
+      void props
+        .action("agy.status")
+        .then((v) => {
+          apply(v);
+          const st = typeof v.login_state === "string" ? v.login_state : "idle";
+          if (!isPendingState(st)) stopPolling();
+        })
+        .catch(() => {});
     }, 2000);
   };
 
@@ -182,9 +184,12 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
     <section class="settings-section" aria-label="AGY 账号池">
       <h3>AGY 账号池（agy_gateway）</h3>
       <p class="row-d">
-        每个账号独立隔离在 ~/.harness/agy-accounts/ 下，按 --gemini_dir 切换而不改动 Windows 凭据管理器。未添加任何账号时沿用本机全局 agy 登录。
+        每个账号独立隔离在 ~/.harness/agy-accounts/ 下，按 --gemini_dir 切换而不改动 Windows
+        凭据管理器。未添加任何账号时沿用本机全局 agy 登录。
       </p>
-      <Show when={notice()}><p class="status-note">{notice()}</p></Show>
+      <Show when={notice()}>
+        <p class="status-note">{notice()}</p>
+      </Show>
       <Show when={!props.canManage}>
         <p class="row-d">需要管理权限才能管理 AGY 账号。</p>
       </Show>
@@ -198,7 +203,9 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
                 : "429 配额耗尽或 401 失效时自动无缝切换到下一个可用账号（保留全部会话历史）。"}
             </div>
           </div>
-          <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => void refresh()}>刷新</button>
+          <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => void refresh()}>
+            刷新
+          </button>
         </div>
 
         <label class="row">
@@ -214,56 +221,60 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
           />
         </label>
 
-        <For each={accounts()}>{(account, i) => (
-          <div class="row">
-            <div class="row-l">
-              <div>
-                {account.email || `账号 ${i() + 1}`}
-                {account.active ? " · 当前使用" : ""}
-              </div>
-              <div class="row-d mono">槽位：{account.slot}</div>
-              <Show when={account.needs_login}>
-                <div class="row-d">此账号凭据已失效，需要重新登录，暂不作为自动轮换目标。</div>
-              </Show>
-              <Show when={account.cooldown_until}>{(until) => (
-                <div class="row-d">
-                  冷却至 {new Date(until()).toLocaleString()}{account.cooldown_estimated ? "（本地估计）" : ""}
+        <For each={accounts()}>
+          {(account, i) => (
+            <div class="row">
+              <div class="row-l">
+                <div>
+                  {account.email || `账号 ${i() + 1}`}
+                  {account.active ? " · 当前使用" : ""}
                 </div>
-              )}</Show>
-              <Show when={account.last_error}>{(err) => (
-                <div class="row-d">最近错误：{err()}</div>
-              )}</Show>
+                <div class="row-d mono">槽位：{account.slot}</div>
+                <Show when={account.needs_login}>
+                  <div class="row-d">此账号凭据已失效，需要重新登录，暂不作为自动轮换目标。</div>
+                </Show>
+                <Show when={account.cooldown_until}>
+                  {(until) => (
+                    <div class="row-d">
+                      冷却至 {new Date(until()).toLocaleString()}
+                      {account.cooldown_estimated ? "（本地估计）" : ""}
+                    </div>
+                  )}
+                </Show>
+                <Show when={account.last_error}>{(err) => <div class="row-d">最近错误：{err()}</div>}</Show>
+              </div>
+              <div class="settings-actions">
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  disabled={busy() || (account.active && !account.cooldown_until && !account.needs_login)}
+                  onClick={() => void run("switch", account.key)}
+                >
+                  切换
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost btn-sm"
+                  disabled={busy()}
+                  onClick={() => {
+                    if (window.confirm(`删除 AGY 账号 ${account.email || account.slot}？`)) {
+                      void run("delete", account.key);
+                    }
+                  }}
+                >
+                  删除
+                </button>
+              </div>
             </div>
-            <div class="settings-actions">
-              <button
-                type="button"
-                class="btn-secondary btn-sm"
-                disabled={busy() || (account.active && !account.cooldown_until && !account.needs_login)}
-                onClick={() => void run("switch", account.key)}
-              >
-                切换
-              </button>
-              <button
-                type="button"
-                class="btn-ghost btn-sm"
-                disabled={busy()}
-                onClick={() => {
-                  if (window.confirm(`删除 AGY 账号 ${account.email || account.slot}？`)) {
-                    void run("delete", account.key);
-                  }
-                }}
-              >
-                删除
-              </button>
-            </div>
-          </div>
-        )}</For>
+          )}
+        </For>
 
         <div class="row">
           <div class="row-l">
             <div>添加 / 重登账号</div>
             <div class="row-d">
-              支持浏览器直登、手动粘贴授权码，或直接导入 CPA / AGY 导出的 OAuth JSON 凭证（可一次多选多个文件）。同一邮箱会自动覆盖更新。
+              支持浏览器直登、手动粘贴授权码，或直接导入 CPA / AGY 导出的 OAuth JSON
+              凭证（可一次多选多个文件）。同一邮箱会自动覆盖更新。
             </div>
           </div>
           <div class="settings-actions">
@@ -310,14 +321,27 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
               <div class="row-d">请选择此 Google 账号对应的 AGY 计划：</div>
             </div>
             <div class="settings-actions">
-              <For each={planOptions().length > 0
-                ? planOptions().map((label, idx) => ({ num: String(idx + 1), label }))
-                : Array.from({ length: Math.max(planMax(), 1) }, (_, idx) => ({ num: String(idx + 1), label: `计划 ${idx + 1}` }))
-              }>{(opt) => (
-                <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("plan", opt.num)}>
-                  {opt.label}
-                </button>
-              )}</For>
+              <For
+                each={
+                  planOptions().length > 0
+                    ? planOptions().map((label, idx) => ({ num: String(idx + 1), label }))
+                    : Array.from({ length: Math.max(planMax(), 1) }, (_, idx) => ({
+                        num: String(idx + 1),
+                        label: `计划 ${idx + 1}`,
+                      }))
+                }
+              >
+                {(opt) => (
+                  <button
+                    type="button"
+                    class="btn-primary btn-sm"
+                    disabled={busy()}
+                    onClick={() => void run("plan", opt.num)}
+                  >
+                    {opt.label}
+                  </button>
+                )}
+              </For>
             </div>
           </div>
         </Show>
@@ -335,7 +359,9 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
                 placeholder="粘贴授权码或回调 URL"
                 value={manualCode()}
                 onInput={(e) => setManualCode(e.currentTarget.value)}
-                onKeyDown={(e) => { if (e.key === "Enter") void run("submit"); }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void run("submit");
+                }}
               />
               <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("submit")}>
                 提交授权码
@@ -348,7 +374,9 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
           <div class="row">
             <div class="row-l">
               <div>粘贴 CPA / AGY 凭证 JSON</div>
-              <div class="row-d">支持 CPA 导出的 antigravity-*.json 或 AGY StoredToken JSON，提交后自动调用 agy 校验并落槽。</div>
+              <div class="row-d">
+                支持 CPA 导出的 antigravity-*.json 或 AGY StoredToken JSON，提交后自动调用 agy 校验并落槽。
+              </div>
               <textarea
                 rows={4}
                 placeholder='{"access_token":"...","refresh_token":"...","email":"...","expired":"..."}'
@@ -357,7 +385,12 @@ export function AgyLogin(props: { action: AgyAction; canManage: boolean }) {
               />
             </div>
             <div class="settings-actions">
-              <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("import_paste")}>
+              <button
+                type="button"
+                class="btn-primary btn-sm"
+                disabled={busy()}
+                onClick={() => void run("import_paste")}
+              >
                 校验并导入
               </button>
             </div>

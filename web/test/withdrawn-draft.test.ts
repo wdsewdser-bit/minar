@@ -1,5 +1,5 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 
 test("restoring explicitly withdrawn input fills only an empty draft in the intended session", () => {

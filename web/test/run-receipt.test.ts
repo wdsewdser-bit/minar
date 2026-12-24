@@ -1,6 +1,12 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { readRunReceipt, receiptAvailable, receiptBillingProfile, receiptTokens, runElapsedMs } from "../src/runReceiptCore.ts";
+import test from "node:test";
+import {
+  readRunReceipt,
+  receiptAvailable,
+  receiptBillingProfile,
+  receiptTokens,
+  runElapsedMs,
+} from "../src/runReceiptCore.ts";
 
 test("run receipts must be explicitly advertised and not denied by the server", () => {
   assert.equal(receiptAvailable([], {}), false);
@@ -13,10 +19,12 @@ test("the receipt lookup stays bound to the requested run, version and scope", a
   const correct = { version: 1, session_id: "session", run_id: "run", scope: "main_requests_only" };
   let response: unknown = correct;
   const requests: [string, unknown][] = [];
-  const client = { async call<T>(method: string, params = {}): Promise<T> {
-    requests.push([method, params]);
-    return response as T;
-  } };
+  const client = {
+    async call<T>(method: string, params = {}): Promise<T> {
+      requests.push([method, params]);
+      return response as T;
+    },
+  };
   assert.equal(await readRunReceipt(client, "session", "run"), correct);
   assert.deepEqual(requests, [["usage.receipt", { session_id: "session", run_id: "run" }]]);
   for (const changed of [{ run_id: "other" }, { session_id: "other" }, { version: 2 }, { scope: "all" }]) {

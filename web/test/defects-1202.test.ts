@@ -1,10 +1,10 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { HarnessRpcClient, directoryReplyIsCurrent } from "../src/rpcCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { hasRunningSubagent, shouldPollSubagents, SubagentRefreshGate } from "../src/subagentCore.ts";
+import test from "node:test";
 import { compareSeq, isChoiceOverrideActive } from "../src/interactionCore.ts";
+import { directoryReplyIsCurrent, HarnessRpcClient } from "../src/rpcCore.ts";
+import { createInitialState, reduceState } from "../src/stateCore.ts";
+import { hasRunningSubagent, SubagentRefreshGate, shouldPollSubagents } from "../src/subagentCore.ts";
 import type { SubagentItem, TierBindingTarget } from "../src/types.ts";
 
 // W1: 断线期间主区不禁用，Composer 仍可输入，按发送/Enter 走已断开提示且不发 RPC
@@ -14,12 +14,17 @@ test("W1: disconnected main region keeps composer editable and blocks send/stop 
 
   assert.ok(app.includes('<fieldset class="auth-controls" data-region="main">'));
   assert.ok(!app.includes('<fieldset class="auth-controls" disabled={!ready()} data-region="main"'));
-  assert.ok(app.includes('disconnected={!ready()}'));
+  assert.ok(app.includes("disconnected={!ready()}"));
   assert.ok(app.includes('sendUnsupported={!ready() || isUnsupported("turn.send")}'));
-  assert.ok(app.includes('onBlockedSend={(reason) => setActionFeedback(blockedSendMessage(reason))}'));
+  assert.ok(app.includes("onBlockedSend={(reason) => setActionFeedback(blockedSendMessage(reason))}"));
 
-  assert.match(composer, /if \(props\.sendUnsupported\) \{\s*props\.onBlockedSend\?\.\(props\.disconnected \? "disconnected" : "unsupported"\);\s*return;\s*\}/);
-  assert.ok(composer.includes('disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}'));
+  assert.match(
+    composer,
+    /if \(props\.sendUnsupported\) \{\s*props\.onBlockedSend\?\.\(props\.disconnected \? "disconnected" : "unsupported"\);\s*return;\s*\}/,
+  );
+  assert.ok(
+    composer.includes("disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}"),
+  );
 });
 
 // W2: 子代理轮询依赖布尔 memo，且按 session 在途去重
@@ -46,10 +51,10 @@ test("W2: subagent polling helpers and per-session in-flight gate", () => {
   assert.equal(gate.tryEnter("sess-1"), true);
 
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.ok(app.includes('const hasRunningSubagentInList = createMemo('));
-  assert.ok(app.includes('const subagentTimerNeeded = createMemo('));
-  assert.ok(app.includes('if (!sid || !hasRunningSubagentInList()) return;'));
-  assert.ok(app.includes('if (!subagentTimerNeeded()) return;'));
+  assert.ok(app.includes("const hasRunningSubagentInList = createMemo("));
+  assert.ok(app.includes("const subagentTimerNeeded = createMemo("));
+  assert.ok(app.includes("if (!sid || !hasRunningSubagentInList()) return;"));
+  assert.ok(app.includes("if (!subagentTimerNeeded()) return;"));
 });
 
 // W3: 模型选择覆盖仅在视图 lastSeq 追上本次修改前有效
@@ -178,16 +183,30 @@ test("stale session.list reply does not replace the workspace list", () => {
 
   // 新建会话后的刷新先到（水位 12，含新目录），自动刷新的旧回包后到（水位 10，不含）。
   // The post-create refresh lands first; the older automatic refresh lands later.
-  const fresh = [{ workspace_id: "default", path_display: "~" }, { workspace_id: "new", path_display: "D:/new" }];
+  const fresh = [
+    { workspace_id: "default", path_display: "~" },
+    { workspace_id: "new", path_display: "D:/new" },
+  ];
   const stale = [{ workspace_id: "default", path_display: "~" }];
   let applied: string | undefined;
   let state = createInitialState();
-  for (const reply of [{ gseq: "12", workspaces: fresh }, { gseq: "10", workspaces: stale }]) {
+  for (const reply of [
+    { gseq: "12", workspaces: fresh },
+    { gseq: "10", workspaces: stale },
+  ]) {
     const current = directoryReplyIsCurrent(reply.gseq, applied);
-    state = reduceState(state, { type: "session.directory_synced", items: [], workspaces: current ? reply.workspaces : undefined, openedArchive: null });
+    state = reduceState(state, {
+      type: "session.directory_synced",
+      items: [],
+      workspaces: current ? reply.workspaces : undefined,
+      openedArchive: null,
+    });
     if (current) applied = reply.gseq;
   }
-  assert.deepEqual(state.workspaces.map((w) => w.workspace_id), ["default", "new"]);
+  assert.deepEqual(
+    state.workspaces.map((w) => w.workspace_id),
+    ["default", "new"],
+  );
   assert.equal(applied, "12");
 
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");

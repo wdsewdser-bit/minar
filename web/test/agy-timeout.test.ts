@@ -1,7 +1,7 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import {explainError} from "../src/providerCore.ts";
-import {zhOnly} from "../src/prefs.ts";
+import test from "node:test";
+import { zhOnly } from "../src/prefs.ts";
+import { explainError } from "../src/providerCore.ts";
 
 test("quota exhaustion takes precedence over a transport error and preserves the reset time", () => {
   const claude = "You've hit your 5-hour limit · resets 4:20am (Asia/Singapore) · out of usage credits";
@@ -13,7 +13,9 @@ test("quota exhaustion takes precedence over a transport error and preserves the
     const summary = zhOnly(explainError(reason));
     assert.match(summary, /额度已用尽/);
     assert.doesNotMatch(summary, /连接中断/);
-    assert.ok(summary.includes(reason.includes("Asia/Singapore") ? "resets 4:20am (Asia/Singapore)" : "resets at 16:30 UTC"));
+    assert.ok(
+      summary.includes(reason.includes("Asia/Singapore") ? "resets 4:20am (Asia/Singapore)" : "resets at 16:30 UTC"),
+    );
   }
   assert.match(explainError("transport error: out of usage credits"), /额度已用尽/);
   assert.match(explainError("transport error: WebSocket closed"), /连接中断/);
@@ -32,4 +34,7 @@ test("canonical overload and billing codes precede generic limits and network di
   assert.match(billing, /余额不足.*计费上限/);
   assert.doesNotMatch(billing, /等待额度恢复|连接中断/);
 });
-test("AGY timeout has a specific actionable error, not a generic provider hint",()=>{assert.match(explainError("transport error: AGY_TIMEOUT: no output"),/AGY 响应超时.*失败.*重试/);assert.equal(explainError("AGY 回合已提交；等待输出"),"AGY 回合已提交；等待输出");});
+test("AGY timeout has a specific actionable error, not a generic provider hint", () => {
+  assert.match(explainError("transport error: AGY_TIMEOUT: no output"), /AGY 响应超时.*失败.*重试/);
+  assert.equal(explainError("AGY 回合已提交；等待输出"), "AGY 回合已提交；等待输出");
+});

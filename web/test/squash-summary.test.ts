@@ -1,7 +1,7 @@
-import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { test } from "node:test";
 import { squashInfo, squashLabel } from "../src/squashCore.ts";
+import { flatSource } from "./source.ts";
 
 const text = "已完成微事务 [#19174~#22031]:\n- 操作说明 (Rationale): x\n# not a heading";
 
@@ -20,13 +20,13 @@ test("非系统或普通系统消息不折叠；仅 id 匹配时仍折叠", () =
 });
 
 test("摘要消息走默认折叠的 <pre>，不走 Markdown", () => {
-  const src = readFileSync(new URL("../src/Messages.tsx", import.meta.url), "utf8");
+  const src = flatSource("Messages.tsx");
   const i = src.indexOf("squashInfo(m())");
   assert.ok(i > 0);
   const block = src.slice(i, src.indexOf("</Show>", i));
-  assert.match(block, /fallback=\{<div class="msg-body"><Markdown/);
+  assert.match(block, /fallback=\{ ?<div class="msg-body"> ?<Markdown/);
   const body = block.slice(block.indexOf("{(info)"));
-  assert.ok(body.includes("<details") && body.includes("<pre class=\"fold-body\">"));
+  assert.ok(body.includes("<details") && body.includes('<pre class="fold-body">'));
   assert.ok(!body.includes("<Markdown"));
   assert.ok(!/<details[^>]*\sopen(?!=)/.test(body), "must not be open by default");
 });

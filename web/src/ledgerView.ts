@@ -56,7 +56,8 @@ export function ledgerItems(notes: readonly LedgerNote[]): LedgerItem[] {
 
 const DECISION = /^\s*Decision\s*[:：]/i;
 export const isDecision = (record: LedgerRecord) => record.kind === "decision" || DECISION.test(record.text);
-export const isClosedStatus = (status: string) => status === "done" || status === "completed" || status === "superseded" || status === "revoked";
+export const isClosedStatus = (status: string) =>
+  status === "done" || status === "completed" || status === "superseded" || status === "revoked";
 
 export function buildLedgerModel(items: LedgerItem[]): LedgerModel {
   const model: LedgerModel = { open: [], closed: [], loose: [] };
@@ -96,12 +97,15 @@ export interface TextBlock {
 const PARAGRAPH_TARGET = 56;
 const SENTENCE_BREAK = /(?<=[。！？；])(?![”’）」』\)\]。！？；])|(?<=[.!?])\s+(?=[A-Z一-鿿])/;
 // 时间（06:55）、地址端口（127.0.0.1:8787、localhost:5173）和盘符、网址都不是小标题 / Times, ports, drive letters and URLs are not labels.
-const LABEL = /^(?![\d.]+\s*[:：])([^\s:：，。,;；()（）]{1,12}(?:[(（][^()（）]{0,12}[)）])?\s*[:：])(?![\\/]|(?<=:)\d)\s*/;
+const LABEL =
+  /^(?![\d.]+\s*[:：])([^\s:：，。,;；()（）]{1,12}(?:[(（][^()（）]{0,12}[)）])?\s*[:：])(?![\\/]|(?<=:)\d)\s*/;
 
 function block(kind: TextBlock["kind"], raw: string): TextBlock {
   const text = raw.trim();
   const label = LABEL.exec(text);
-  return label && label[0].length < text.length ? { kind, label: label[1], text: text.slice(label[0].length) } : { kind, text };
+  return label && label[0].length < text.length
+    ? { kind, label: label[1], text: text.slice(label[0].length) }
+    : { kind, text };
 }
 
 /**
@@ -113,13 +117,19 @@ export function segmentText(source: string): TextBlock[] {
   for (const line of source.split(/\r?\n/)) {
     for (const piece of line.split(/(?=Decision\s*[:：])/i)) {
       if (!piece.trim()) continue;
-      let sentences = piece.split(SENTENCE_BREAK).map((s) => s.trim()).filter(Boolean);
+      let sentences = piece
+        .split(SENTENCE_BREAK)
+        .map((s) => s.trim())
+        .filter(Boolean);
       if (DECISION.test(piece)) {
         blocks.push(block("decision", sentences[0]));
         sentences = sentences.slice(1);
       }
       let paragraph = "";
-      const flush = () => { if (paragraph) blocks.push(block("p", paragraph)); paragraph = ""; };
+      const flush = () => {
+        if (paragraph) blocks.push(block("p", paragraph));
+        paragraph = "";
+      };
       for (const sentence of sentences) {
         // 带小标题的句子另起一段 / A labelled sentence opens its own paragraph.
         if (LABEL.test(sentence)) flush();

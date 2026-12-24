@@ -10,11 +10,31 @@ export function SubagentButtons(props: { running: number; total: number; active?
   const label = () => `子代理：${props.running} 个运行中，共 ${props.total} 个`;
   return (
     <>
-      <button type="button" class={`ledger-btn desktop-only${props.active ? " on" : ""}`} aria-pressed={props.active === true} aria-label={label()} title={label()} onClick={() => props.onOpen()}>
-        <Icon name="agents" /><span>子代理</span><Show when={props.running > 0}><span class="count">{props.running}</span></Show>
+      <button
+        type="button"
+        class={`ledger-btn desktop-only${props.active ? " on" : ""}`}
+        aria-pressed={props.active === true}
+        aria-label={label()}
+        title={label()}
+        onClick={() => props.onOpen()}
+      >
+        <Icon name="agents" />
+        <span>子代理</span>
+        <Show when={props.running > 0}>
+          <span class="count">{props.running}</span>
+        </Show>
       </button>
-      <button type="button" class="ledger-btn mobile-only subagent-mobile-btn" aria-label={label()} title={label()} onClick={() => props.onOpen()}>
-        <Icon name="agents" size={17} /><Show when={props.running > 0}><span class="subagent-pill">{props.running}</span></Show>
+      <button
+        type="button"
+        class="ledger-btn mobile-only subagent-mobile-btn"
+        aria-label={label()}
+        title={label()}
+        onClick={() => props.onOpen()}
+      >
+        <Icon name="agents" size={17} />
+        <Show when={props.running > 0}>
+          <span class="subagent-pill">{props.running}</span>
+        </Show>
       </button>
     </>
   );

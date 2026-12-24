@@ -14,10 +14,10 @@ export type PanelView =
   | { kind: "agent"; childId: string; parentId?: string };
 
 export function panelTab(view: PanelView | undefined): PanelTab | undefined {
-  return view?.kind === "agents" ? view.tab ?? "agents" : view?.kind === "ledger" ? "ledger" : undefined;
+  return view?.kind === "agents" ? (view.tab ?? "agents") : view?.kind === "ledger" ? "ledger" : undefined;
 }
 
-const tabView = (tab: PanelTab): PanelView => tab === "team" ? { kind: "agents", tab } : { kind: tab };
+const tabView = (tab: PanelTab): PanelView => (tab === "team" ? { kind: "agents", tab } : { kind: tab });
 
 export type PanelStack = PanelView[];
 
@@ -39,8 +39,12 @@ function isView(value: unknown): value is PanelView {
   const view = value as Record<string, unknown>;
   if (view.kind === "ledger") return true;
   if (view.kind === "agents") return view.tab === undefined || view.tab === "team";
-  return view.kind === "agent" && typeof view.childId === "string" && view.childId.length > 0
-    && (view.parentId === undefined || typeof view.parentId === "string");
+  return (
+    view.kind === "agent" &&
+    typeof view.childId === "string" &&
+    view.childId.length > 0 &&
+    (view.parentId === undefined || typeof view.parentId === "string")
+  );
 }
 
 /** 读历史条目里的面板状态；刷新页面后遗留的旧条目令牌不同，当作没有面板 / Stale entries from before a reload carry another token. */
@@ -102,7 +106,9 @@ export function allAgentsStep(stack: PanelStack): PanelStep {
 
 /** 切换会话后，属于别的会话的详情不能留在面板里 / Drop detail views that belong to another session. */
 export function sessionSwitchStep(stack: PanelStack, sessionId: string | undefined): PanelStep {
-  const foreign = stack.findIndex((view) => view.kind === "agent" && view.parentId !== undefined && view.parentId !== sessionId);
+  const foreign = stack.findIndex(
+    (view) => view.kind === "agent" && view.parentId !== undefined && view.parentId !== sessionId,
+  );
   return foreign < 0 ? NONE : { type: "go", delta: foreign - stack.length };
 }
 

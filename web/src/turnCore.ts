@@ -1,6 +1,16 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
+import {
+  blockerSummary,
+  canApplyContextUsage,
+  compareDecimal,
+  createWeakAppendCache,
+  eventNoticeMessage,
+  NOTICE_LIMIT,
+  runWeakAppendCache,
+  SAFETY_RETRY_CODES,
+  safetyBlockReason,
+} from "./stateCore.ts";
 import type { ContextUsage, DurableEvent, LiveBlock, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
-import { blockerSummary, eventNoticeMessage, NOTICE_LIMIT, safetyBlockReason, SAFETY_RETRY_CODES, canApplyContextUsage, compareDecimal, createWeakAppendCache, runWeakAppendCache } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
@@ -37,14 +47,22 @@ export const PREFETCH_REASON_LABELS: Record<string, string> = {
  */
 export function prefetchReasonLabel(data: Record<string, unknown> | undefined): string | null {
   if (!data) return null;
-  if (typeof data.reason_label === "string" && data.reason_label.trim() && /[一-鿿]/.test(data.reason_label)) return data.reason_label;
-  const code = typeof data.reason_code === "string" ? data.reason_code : typeof data.reason === "string" ? data.reason : "";
+  if (typeof data.reason_label === "string" && data.reason_label.trim() && /[一-鿿]/.test(data.reason_label))
+    return data.reason_label;
+  const code =
+    typeof data.reason_code === "string" ? data.reason_code : typeof data.reason === "string" ? data.reason : "";
   if (!code) return null;
   return PREFETCH_REASON_LABELS[code] ?? "已跳过";
 }
 
 const TURN_TYPES = (t: string) =>
-  t === "tool.state" || t === "message.part" || t === "context.activated" || t === "context.bridge_handoff" || t === "tier.decision" || t.startsWith("prefetch.") || t.startsWith("subagent.");
+  t === "tool.state" ||
+  t === "message.part" ||
+  t === "context.activated" ||
+  t === "context.bridge_handoff" ||
+  t === "tier.decision" ||
+  t.startsWith("prefetch.") ||
+  t.startsWith("subagent.");
 
 /** Group events by the input that owns the run, independent of display position. */
 function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEvent[] {
@@ -124,7 +142,7 @@ interface ProjectionAcc extends SessionTimelineProjection {
 
 function createProjectionAcc(): ProjectionAcc {
   return {
-    window: {number:1, fromStart:false},
+    window: { number: 1, fromStart: false },
     byOwner: new Map(),
     byAnchor: new Map(),
     runOwners: new Map(),
@@ -166,25 +184,32 @@ function createProjectionAcc(): ProjectionAcc {
 }
 
 function dismissedQuotaMessage(e: DurableEvent): string | undefined {
-  return e.type === "input.cancelled"
-    && (e.data?.reason === "quota_account_switched" || e.data?.reason === "subagent_already_read")
-    && typeof e.data.message_id === "string" ? e.data.message_id : undefined;
+  return e.type === "input.cancelled" &&
+    (e.data?.reason === "quota_account_switched" || e.data?.reason === "subagent_already_read") &&
+    typeof e.data.message_id === "string"
+    ? e.data.message_id
+    : undefined;
 }
 
 function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   const d = (e.data ?? {}) as Record<string, unknown>;
   // Count actual handoffs, not every epoch (revert/squash/pin). This runs in
   // the append-only timeline pass rather than rescanning long sessions on deltas.
-  if (e.type === "session.created") st.window = {...st.window, fromStart:true};
+  if (e.type === "session.created") st.window = { ...st.window, fromStart: true };
   if (isWindowSwitch(e)) {
     st.window = {
-      number: st.window.number + 1, fromStart: st.window.fromStart,
+      number: st.window.number + 1,
+      fromStart: st.window.fromStart,
       epoch: typeof d.epoch_id === "string" ? d.epoch_id : undefined,
     };
   }
-  if (e.type === "context.bridge_handoff" && st.window.epoch && d.epoch_id === st.window.epoch
-    && (d.reason === "force" || d.reason === "requested")) {
-    st.window = {...st.window, detail: windowDetailFromHandoff(e)};
+  if (
+    e.type === "context.bridge_handoff" &&
+    st.window.epoch &&
+    d.epoch_id === st.window.epoch &&
+    (d.reason === "force" || d.reason === "requested")
+  ) {
+    st.window = { ...st.window, detail: windowDetailFromHandoff(e) };
   }
   const dismissed = dismissedQuotaMessage(e);
   if (dismissed && !st.dismissedQuotaMessages.has(dismissed)) {
@@ -193,8 +218,13 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     st.outOfOrder = true;
     return;
   }
-  if (dismissed || (e.type === "input.enqueued" && d.role === "system_notification"
-    && st.dismissedQuotaMessages.has(String(d.message_id ?? "")))) return;
+  if (
+    dismissed ||
+    (e.type === "input.enqueued" &&
+      d.role === "system_notification" &&
+      st.dismissedQuotaMessages.has(String(d.message_id ?? "")))
+  )
+    return;
   if (e.type === "message.finalized") st.partOffsets.delete(String(d.message_id));
   const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
 
@@ -231,8 +261,10 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       if (d.requested_delivery === "steer") {
         st.inputDelivery.set(id, { label: "插话 · 打断当前输出后送达，运行中的工具转入后台" });
       } else if (d.requested_delivery === "queue") {
-        st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后送达",
-          ...(d.cancelable_before_dispatch === true ? { cancelInputId: inputId } : {}) });
+        st.inputDelivery.set(id, {
+          label: "已排队 · 当前工具结束后送达",
+          ...(d.cancelable_before_dispatch === true ? { cancelInputId: inputId } : {}),
+        });
       }
     } else if (e.type === "run.started" && Array.isArray(d.input_ids)) {
       for (const input of d.input_ids) {
@@ -250,7 +282,9 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       const id = st.deliveryByInput.get(inputId) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
       if (id) {
         if (e.type === "input.cancelled") {
-          st.inputDelivery.set(id, { label: d.reason === "user_cancelled_before_delivery" ? INPUT_WITHDRAWN_LABEL : "未投递" });
+          st.inputDelivery.set(id, {
+            label: d.reason === "user_cancelled_before_delivery" ? INPUT_WITHDRAWN_LABEL : "未投递",
+          });
         } else if (e.type === "input.uncertain") {
           st.inputDelivery.set(id, { label: "投递未确认 · 不会自动重发", runId: e.run_id });
         } else if (d.effective_at === "next_step") {
@@ -319,7 +353,10 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       const list = st.noticesByAnchor.get(noticeAnchor);
       if (!list) st.noticesByAnchor.set(noticeAnchor, [notice]);
       else if (!list.includes(notice)) list.push(notice);
-      const afterReply = e.type === "run.finished" || e.type === "context.bridge_auto_handoff_skipped" || d.code === "TURN_PERSIST_SKIPPED";
+      const afterReply =
+        e.type === "run.finished" ||
+        e.type === "context.bridge_auto_handoff_skipped" ||
+        d.code === "TURN_PERSIST_SKIPPED";
       const bucket = afterReply ? st.tailNoticesByAnchor : st.leadingNoticesByAnchor;
       const bucketList = bucket.get(noticeAnchor);
       if (!bucketList) bucket.set(noticeAnchor, [notice]);
@@ -338,33 +375,62 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     }
     if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
   }
-  if (!TURN_TYPES(e.type) && !isQuotaWrapFinish(e) && !(e.type === "run.finished" && d.status === "failed" && (blockerSummary(d.reason) || safetyBlockReason(d.reason)))
-    && !(e.type === "provider.warning" && SAFETY_RETRY_CODES.has(String(d.code ?? "")))) return;
+  if (
+    !TURN_TYPES(e.type) &&
+    !isQuotaWrapFinish(e) &&
+    !(
+      e.type === "run.finished" &&
+      d.status === "failed" &&
+      (blockerSummary(d.reason) || safetyBlockReason(d.reason))
+    ) &&
+    !(e.type === "provider.warning" && SAFETY_RETRY_CODES.has(String(d.code ?? "")))
+  )
+    return;
 
   const byInput = typeof d.input_id === "string" ? st.inputs.get(d.input_id) : undefined;
   const callId = typeof d.call_id === "string" ? d.call_id : undefined;
   const byCallInput = callId?.startsWith("prefetch-") ? st.inputs.get(callId.slice(9)) : undefined;
   const inlineTool = e.type === "tool.state" && callId && !callId.startsWith("prefetch");
-  const inline = e.type === "message.part" || inlineTool || e.type === "context.activated" || e.type === "context.bridge_handoff" || e.type.startsWith("subagent.");
+  const inline =
+    e.type === "message.part" ||
+    inlineTool ||
+    e.type === "context.activated" ||
+    e.type === "context.bridge_handoff" ||
+    e.type.startsWith("subagent.");
   // 转入后台的工具可能在后面的回合进行中才拿到结果：结果仍属于发起它的那次调用，不算当前回合的新工具。
   // 旧记录的作业事件不带 call_id，只按“发起回合转过后台、当前回合没见过这个调用、且不是开始事件”来认。
   // A tool handed to the background may get its result while a later run is open: the result belongs to the call
   // that started it, not to the open run. Older job events carry no call_id, so those are recognized only when the
   // starting run handed something off, the open run has not seen this call, and the event is not a start.
   const startRun = callId ? st.callRuns.get(callId) : undefined;
-  const handedOff = !!inlineTool && callId !== undefined && !explicitRun && !!st.openRun && startRun !== undefined && startRun !== st.openRun
-    && (st.backgroundCalls.has(callId)
-      || (d.state !== "running" && st.backgroundRuns.has(startRun) && !st.calls.has(st.openRun + "\u0001" + callId)));
+  const handedOff =
+    !!inlineTool &&
+    callId !== undefined &&
+    !explicitRun &&
+    !!st.openRun &&
+    startRun !== undefined &&
+    startRun !== st.openRun &&
+    (st.backgroundCalls.has(callId) ||
+      (d.state !== "running" && st.backgroundRuns.has(startRun) && !st.calls.has(st.openRun + "\u0001" + callId)));
   const runId = explicitRun ?? (inline && !handedOff ? st.openRun : undefined);
   const byRun = runId ? st.runOwners.get(runId) : undefined;
   const callKey = (runId ?? "") + "\u0001" + callId;
-  const known = callId ? st.calls.get(callKey) ?? (runId ? undefined : st.latestCallById.get(callId)) : undefined;
+  const known = callId ? (st.calls.get(callKey) ?? (runId ? undefined : st.latestCallById.get(callId))) : undefined;
   const input = byInput ?? byCallInput;
-  const who = input ?? byRun ?? known?.owner ?? (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ?? st.owner;
-  const output = e.type === "message.part" || (inlineTool && !known && !d.parent_call_id && !d.subagent_call_id) || isWindowSwitch(e);
+  const who =
+    input ??
+    byRun ??
+    known?.owner ??
+    (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ??
+    st.owner;
+  const output =
+    e.type === "message.part" ||
+    (inlineTool && !known && !d.parent_call_id && !d.subagent_call_id) ||
+    isWindowSwitch(e);
   const inOpenRun = !!st.openRun && runId === st.openRun;
   const isText = e.type === "message.part" && d.kind !== "reasoning";
-  const textAnchor = inOpenRun && isText && st.textPart && st.textPart.messageId === d.message_id ? st.textPart.anchor : undefined;
+  const textAnchor =
+    inOpenRun && isText && st.textPart && st.textPart.messageId === d.message_id ? st.textPart.anchor : undefined;
   const anchor = input ?? known?.anchor ?? textAnchor ?? (inline && inOpenRun ? st.continuation : undefined) ?? who;
   if (output && inOpenRun) st.textPart = isText ? { messageId: d.message_id, anchor } : undefined;
   if (callId && runId && e.type === "tool.state") st.callRuns.set(callId, runId);
@@ -447,22 +513,16 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
 
 export function getSessionTimelineProjection(events: readonly DurableEvent[]): SessionTimelineProjection {
   if (events.length === 0) return createProjectionAcc();
-  let st = runWeakAppendCache(
-    sessionProjectionCache,
-    events,
-    4,
-    createProjectionAcc,
-    (acc, e) => {
-      if (acc.outOfOrder) return;
-      const seq = e.seq ?? "0";
-      if (compareDecimal(seq, acc.lastSeq) < 0) {
-        acc.outOfOrder = true;
-        return;
-      }
-      acc.lastSeq = seq;
-      stepProjection(acc, e);
-    },
-  );
+  let st = runWeakAppendCache(sessionProjectionCache, events, 4, createProjectionAcc, (acc, e) => {
+    if (acc.outOfOrder) return;
+    const seq = e.seq ?? "0";
+    if (compareDecimal(seq, acc.lastSeq) < 0) {
+      acc.outOfOrder = true;
+      return;
+    }
+    acc.lastSeq = seq;
+    stepProjection(acc, e);
+  });
   if (st.outOfOrder) {
     const sorted = ensureSortedBySeq(events);
     const rebuilt = createProjectionAcc();
@@ -500,7 +560,11 @@ export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]
  * must stop showing as in progress. Decided by run, not by the turn block on screen: a message
  * arriving mid-run splits one run into two blocks, and a tool in the first may still be running.
  */
-export function callRunEnded(callRuns: ReadonlyMap<string, string>, callId: string, activeRunId?: string | null): boolean {
+export function callRunEnded(
+  callRuns: ReadonlyMap<string, string>,
+  callId: string,
+  activeRunId?: string | null,
+): boolean {
   if (!activeRunId) return true;
   const run = callRuns.get(callId);
   return run !== undefined && run !== activeRunId;
@@ -529,8 +593,7 @@ export function layoutTurnEvents(events: DurableEvent[], activeRunId?: string | 
   };
 }
 export type GroupChildSegment =
-  | { kind: "reasoning"; key: string; text: string; messageId: string }
-  | { kind: "tool"; key: string; callId: string };
+  { kind: "reasoning"; key: string; text: string; messageId: string } | { kind: "tool"; key: string; callId: string };
 
 export type FlowSegment =
   | GroupChildSegment
@@ -543,11 +606,14 @@ export type FlowSegment =
 export const isQuotaWrapFinish = (e: DurableEvent) =>
   e.type === "run.finished" && e.data.reason === "quota_paused" && e.data.status === "cancelled";
 
-export const isWindowSwitch = (e: DurableEvent) => e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
+export const isWindowSwitch = (e: DurableEvent) =>
+  e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
 
 /** 换窗卡片的说明；桥接换窗带有原因和换窗前用量 / Card detail; bridge switches carry reason and prior usage. */
 export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {
-  const bridge = events.find((e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id);
+  const bridge = events.find(
+    (e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id,
+  );
   if (!bridge) return "";
   const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
   const tokens = Number(bridge.data.input_tokens);
@@ -558,7 +624,12 @@ export function windowSwitchDetail(activation: DurableEvent, events: DurableEven
 export const stripNotes = (text: string) =>
   !text.includes("<note")
     ? text.trimEnd()
-    : text.replace(/(\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60)|<note\b[^<>]*\/>|<note\b[^<>]*>[\s\S]*?<\/note>|<note\s+kind=(?![\s\S]*<\/note>)[\s\S]*$/g, (_m, code?: string) => code ?? "").trimEnd();
+    : text
+        .replace(
+          /(\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60)|<note\b[^<>]*\/>|<note\b[^<>]*>[\s\S]*?<\/note>|<note\s+kind=(?![\s\S]*<\/note>)[\s\S]*$/g,
+          (_m, code?: string) => code ?? "",
+        )
+        .trimEnd();
 
 /**
  * 按 seq 把思考、正文分块和工具调用排成一条时间线：相邻同类分块合并；
@@ -695,15 +766,30 @@ function stepTurnFlowAcc(st: TurnFlowAcc, e: DurableEvent): void {
     const lastIdx = st.rawOut.length - 1;
     const last = lastIdx >= 0 ? st.rawOut[lastIdx] : undefined;
     const messageId = String(d.message_id ?? "");
-    if (last && (last.kind === "reasoning" || last.kind === "text") && last.kind === kind && last.messageId === messageId) {
+    if (
+      last &&
+      (last.kind === "reasoning" || last.kind === "text") &&
+      last.kind === kind &&
+      last.messageId === messageId
+    ) {
       const nextText = last.text + text;
       if (last.kind === "text") {
-        const updated: Extract<FlowSegment, { kind: "text" }> = { kind: "text", key: last.key, text: nextText, messageId };
+        const updated: Extract<FlowSegment, { kind: "text" }> = {
+          kind: "text",
+          key: last.key,
+          text: nextText,
+          messageId,
+        };
         st.rawOut[lastIdx] = updated;
         const stripped = stripNotes(nextText);
         st.cleanedByRaw[lastIdx] = stripped ? { kind: "text", key: last.key, text: stripped, messageId } : null;
       } else {
-        const updated: Extract<FlowSegment, { kind: "reasoning" }> = { kind: "reasoning", key: last.key, text: nextText, messageId };
+        const updated: Extract<FlowSegment, { kind: "reasoning" }> = {
+          kind: "reasoning",
+          key: last.key,
+          text: nextText,
+          messageId,
+        };
         st.rawOut[lastIdx] = updated;
         st.cleanedByRaw[lastIdx] = updated;
       }
@@ -723,7 +809,10 @@ function stepTurnFlowAcc(st: TurnFlowAcc, e: DurableEvent): void {
     return;
   }
   if (e.type === "tool.state" && typeof d.call_id === "string" && !String(d.call_id).startsWith("prefetch")) {
-    if ((typeof d.parent_call_id === "string" && d.parent_call_id) || (typeof d.subagent_call_id === "string" && d.subagent_call_id)) {
+    if (
+      (typeof d.parent_call_id === "string" && d.parent_call_id) ||
+      (typeof d.subagent_call_id === "string" && d.subagent_call_id)
+    ) {
       return;
     }
     if (d.name === "report") {
@@ -742,7 +831,13 @@ function stepTurnFlowAcc(st: TurnFlowAcc, e: DurableEvent): void {
         return;
       }
       st.seen.add(d.call_id);
-      const seg: Extract<FlowSegment, { kind: "report" }> = { kind: "report", key: e.seq, callId: d.call_id, text: reportText, ...(Array.isArray(d.images) ? { images: d.images } : {}) };
+      const seg: Extract<FlowSegment, { kind: "report" }> = {
+        kind: "report",
+        key: e.seq,
+        callId: d.call_id,
+        text: reportText,
+        ...(Array.isArray(d.images) ? { images: d.images } : {}),
+      };
       st.reports.set(d.call_id, st.rawOut.length);
       st.rawOut.push(seg);
       st.cleanedByRaw.push(seg);
@@ -764,17 +859,26 @@ function sameSegment(a: FlowSegment, b: FlowSegment): boolean {
   if (a.kind === "text" && b.kind === "text") return a.text === b.text && a.messageId === b.messageId;
   if (a.kind === "reasoning" && b.kind === "reasoning") return a.text === b.text && a.messageId === b.messageId;
   if (a.kind === "tool" && b.kind === "tool") return a.callId === b.callId;
-  if (a.kind === "report" && b.kind === "report") return a.callId === b.callId && a.text === b.text && a.images === b.images;
+  if (a.kind === "report" && b.kind === "report")
+    return a.callId === b.callId && a.text === b.text && a.images === b.images;
   if (a.kind === "window" && b.kind === "window") return a.detail === b.detail;
   if (a.kind === "group" && b.kind === "group") {
-    return a.callId === b.callId && a.items.length === b.items.length && a.items.every((item, i) => sameSegment(item, b.items[i]));
+    return (
+      a.callId === b.callId &&
+      a.items.length === b.items.length &&
+      a.items.every((item, i) => sameSegment(item, b.items[i]))
+    );
   }
   return false;
 }
 
 const turnFlowCache = createWeakAppendCache<TurnFlowAcc>();
 
-function groupSegments(visible: readonly FlowSegment[], liveTail: boolean, isPinned?: (seg: GroupChildSegment) => boolean): FlowSegment[] {
+function groupSegments(
+  visible: readonly FlowSegment[],
+  liveTail: boolean,
+  isPinned?: (seg: GroupChildSegment) => boolean,
+): FlowSegment[] {
   const grouped: FlowSegment[] = [];
   let run: GroupChildSegment[] = [];
   const flushRun = () => {
@@ -808,8 +912,13 @@ function stripNotesCached(st: TurnFlowAcc, raw: string): string {
   if (prev && raw.startsWith(prev.raw)) {
     const delta = raw.slice(prev.raw.length);
     const tailWindow = prev.raw.slice(-16);
-    if (!delta.includes("<note") && !delta.includes("</note") && !delta.includes("`")
-      && !tailWindow.includes("<") && !prev.raw.includes("<note kind=")) {
+    if (
+      !delta.includes("<note") &&
+      !delta.includes("</note") &&
+      !delta.includes("`") &&
+      !tailWindow.includes("<") &&
+      !prev.raw.includes("<note kind=")
+    ) {
       const stripped = (prev.stripped + delta).trimEnd();
       st.pendingStrip = { raw, stripped };
       return stripped;
@@ -822,22 +931,16 @@ function stripNotesCached(st: TurnFlowAcc, raw: string): string {
 
 export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): FlowSegment[] {
   if (events.length === 0) return [];
-  let st = runWeakAppendCache(
-    turnFlowCache,
-    events,
-    16,
-    createTurnFlowAcc,
-    (acc, e) => {
-      if (acc.outOfOrder) return;
-      const seq = e.seq ?? "0";
-      if (compareDecimal(seq, acc.lastSeq) < 0) {
-        acc.outOfOrder = true;
-        return;
-      }
-      acc.lastSeq = seq;
-      stepTurnFlowAcc(acc, e);
-    },
-  );
+  let st = runWeakAppendCache(turnFlowCache, events, 16, createTurnFlowAcc, (acc, e) => {
+    if (acc.outOfOrder) return;
+    const seq = e.seq ?? "0";
+    if (compareDecimal(seq, acc.lastSeq) < 0) {
+      acc.outOfOrder = true;
+      return;
+    }
+    acc.lastSeq = seq;
+    stepTurnFlowAcc(acc, e);
+  });
   if (st.outOfOrder) {
     const sorted = ensureSortedBySeq(events);
     st = createTurnFlowAcc();
@@ -873,10 +976,15 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
 
   let grouped: FlowSegment[];
   // Keep completed segments cached during streaming when pending only appends/updates a text tail.
-  const canFastAppendText = !!pending && !isPinned && !pending.reasoning && !!pending.text && (() => {
-    const last = st.rawOut.at(-1);
-    return !last || last.kind === "text" || last.kind === "report" || last.kind === "window";
-  })();
+  const canFastAppendText =
+    !!pending &&
+    !isPinned &&
+    !pending.reasoning &&
+    !!pending.text &&
+    (() => {
+      const last = st.rawOut.at(-1);
+      return !last || last.kind === "text" || last.kind === "report" || last.kind === "window";
+    })();
   if (canFastAppendText && pending) {
     let base = st.groupedCache.get(baseKey);
     if (!base) {
@@ -897,7 +1005,8 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
       const last = st.rawOut.at(-1);
       for (const kind of ["reasoning", "text"] as const) {
         if (!pending[kind]) continue;
-        const merge = last?.kind === kind && last.messageId === pending.messageId && !(kind === "text" && pending.reasoning);
+        const merge =
+          last?.kind === kind && last.messageId === pending.messageId && !(kind === "text" && pending.reasoning);
         // A new step after a tool has a live-only separator. Keep real
         // newlines within a growing Markdown segment intact.
         const suffix = kind === "text" && last?.kind === "tool" ? pending.text.replace(/^\n/, "") : pending[kind];
@@ -1031,15 +1140,19 @@ export function turnUsageByRun(events: DurableEvent[]): Map<string, TurnUsageSum
 
 export const TURN_QUOTA_HINT = "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。";
 const QUOTA_LABELS: Record<string, string> = {
-  five_hour: "5小时额度", seven_day: "周额度", seven_day_sonnet: "Sonnet 周额度",
-  seven_day_opus: "Opus 周额度", seven_day_oauth_apps: "应用周额度",
+  five_hour: "5小时额度",
+  seven_day: "周额度",
+  seven_day_sonnet: "Sonnet 周额度",
+  seven_day_opus: "Opus 周额度",
+  seven_day_oauth_apps: "应用周额度",
 };
 const quotaFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const quotaObject = (value: unknown) => (value ?? {}) as Record<string, unknown>;
 function quotaPercent(value: unknown): string {
   const w = quotaObject(value);
   return w.status === "ok" && typeof w.used_percent === "number" && w.used_percent >= 0 && w.used_percent <= 100
-    ? quotaFormat.format(w.used_percent) + "%" : "—";
+    ? quotaFormat.format(w.used_percent) + "%"
+    : "—";
 }
 
 /** Terminal history includes settled readings; usage.get can fill them after live delivery. */
@@ -1058,11 +1171,21 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
       const w = quotaObject(value);
       if (typeof w.id !== "string" || !Object.hasOwn(QUOTA_LABELS, w.id)) return [];
       const delta = w.delta_percent;
-      const reason = w.status === "reset" ? "窗口已重置" : w.status === "stale" ? "读数已过期"
-        : w.status === "reset_unknown" ? "重置时间未知" : "缺少读数";
-      const change = end && w.status === "ok" && typeof delta === "number" && Number.isFinite(delta) && delta >= 0
-        ? "+" + quotaFormat.format(delta) : reason;
-      return [QUOTA_LABELS[w.id] + " " + quotaPercent(end ? w.start : w) + "→" + quotaPercent(w.end) + "（" + change + "）"];
+      const reason =
+        w.status === "reset"
+          ? "窗口已重置"
+          : w.status === "stale"
+            ? "读数已过期"
+            : w.status === "reset_unknown"
+              ? "重置时间未知"
+              : "缺少读数";
+      const change =
+        end && w.status === "ok" && typeof delta === "number" && Number.isFinite(delta) && delta >= 0
+          ? "+" + quotaFormat.format(delta)
+          : reason;
+      return [
+        QUOTA_LABELS[w.id] + " " + quotaPercent(end ? w.start : w) + "→" + quotaPercent(w.end) + "（" + change + "）",
+      ];
     });
     result.set(id, lines.length ? lines : ["订阅额度：未取得读数"]);
   }
@@ -1099,12 +1222,10 @@ export function formatTurnUsage(usage: TurnUsageSummary): TurnUsageView {
   const inputText = `输入 ${fmtUsageTokens(usage.input_tokens)}`;
   const hitPct = Math.round(Math.max(0, Math.min(1, usage.cache_hit_rate)) * 100);
   const writeTokens = typeof usage.cache_write_tokens === "number" ? usage.cache_write_tokens : null;
-  const cacheText = writeTokens !== null
-    ? `缓存读 ${hitPct}% · 写 ${fmtUsageTokens(writeTokens)}`
-    : `缓存读 ${hitPct}%`;
+  const cacheText =
+    writeTokens !== null ? `缓存读 ${hitPct}% · 写 ${fmtUsageTokens(writeTokens)}` : `缓存读 ${hitPct}%`;
   const outputText = `输出 ${fmtUsageTokens(usage.output_tokens)}`;
-  const cacheInvalidated =
-    usage.cache_read_tokens === 0 && (writeTokens ?? 0) >= CACHE_INVALIDATION_WRITE_THRESHOLD;
+  const cacheInvalidated = usage.cache_read_tokens === 0 && (writeTokens ?? 0) >= CACHE_INVALIDATION_WRITE_THRESHOLD;
   return {
     text: `${inputText} · ${cacheText} · ${outputText}`,
     cacheInvalidated,
@@ -1129,7 +1250,9 @@ export const MIN_CONTEXT_WINDOW_TOKENS = 1_000;
 export const MAX_CONTEXT_WINDOW_TOKENS = 10_000_000;
 
 /** 解析上下文上限输入：支持纯数字或 k/K 后缀，留空返回 null 表示继承上一级。 */
-export function parseContextWindowInput(raw: string): { ok: true; value: number | null } | { ok: false; error: string } {
+export function parseContextWindowInput(
+  raw: string,
+): { ok: true; value: number | null } | { ok: false; error: string } {
   const s = raw.trim();
   if (!s) return { ok: true, value: null };
   const m = /^([0-9]+(?:\.[0-9]+)?)\s*([kK])?$/.exec(s);
@@ -1146,7 +1269,8 @@ export function parseContextWindowInput(raw: string): { ok: true; value: number 
 }
 
 export function selectContextUsage(
-  live: ContextUsage | undefined, liveSeq: string | undefined,
+  live: ContextUsage | undefined,
+  liveSeq: string | undefined,
   snapshot: { usage: ContextUsage; revision?: string } | null,
 ): ContextUsage | null | undefined {
   if (!snapshot) return live;
@@ -1164,7 +1288,9 @@ function windowSourceLabel(src?: ContextUsage["context_window_source"]): string 
   return "";
 }
 
-export function contextRingInfo(u: ContextUsage | null | undefined): { percent: number | null; label: string; tone: "ok" | "warn" | "danger" | "unknown" } | null {
+export function contextRingInfo(
+  u: ContextUsage | null | undefined,
+): { percent: number | null; label: string; tone: "ok" | "warn" | "danger" | "unknown" } | null {
   if (!u) return null;
   const winSrc = windowSourceLabel(u.context_window_source);
   const clampNote = u.clamped && u.physical_window != null ? `（受模型上限 ${fmtTokens(u.physical_window)} 限制）` : "";
@@ -1174,7 +1300,11 @@ export function contextRingInfo(u: ContextUsage | null | undefined): { percent: 
   }
   const est = u.source === "local_estimated" ? "（本地估算）" : "";
   if (u.context_window == null || u.used_percent == null) {
-    return { percent: null, label: `上下文：已用约 ${fmtTokens(u.context_tokens)} token，窗口大小未知${est}`, tone: "unknown" };
+    return {
+      percent: null,
+      label: `上下文：已用约 ${fmtTokens(u.context_tokens)} token，窗口大小未知${est}`,
+      tone: "unknown",
+    };
   }
   const used = Math.max(0, u.used_percent);
   const left = Math.max(0, 100 - Math.round(used));

@@ -1,5 +1,5 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 import { formatOutputLimit, outputSourceLabel, parseOutputLimitInput } from "../src/outputLimitCore.ts";
 
 test("output limit input parses k suffix, blank clears, rejects out of range", () => {

@@ -46,20 +46,9 @@ export function classifyAwayEvent(
     const interrupted = wasInterrupted(reason);
     if (status === "cancelled" && !interrupted) return null;
 
-    if (
-      status === "failed" ||
-      status === "uncertain" ||
-      status === "error" ||
-      interrupted
-    ) {
-      const detail =
-        reason && reason !== status && reason !== "failed"
-          ? `：${truncateText(reason, 60)}`
-          : "";
-      const body =
-        status === "uncertain" && !detail
-          ? "回合状态未知，请查看详情"
-          : `回合出错${detail}`;
+    if (status === "failed" || status === "uncertain" || status === "error" || interrupted) {
+      const detail = reason && reason !== status && reason !== "failed" ? `：${truncateText(reason, 60)}` : "";
+      const body = status === "uncertain" && !detail ? "回合状态未知，请查看详情" : `回合出错${detail}`;
       return { kind: "failed", sessionId, body };
     }
 
@@ -72,9 +61,7 @@ export function classifyAwayEvent(
 
   if (event.type === "permission.requested") {
     const action =
-      typeof event.data?.action === "string" && event.data.action.trim()
-        ? event.data.action.trim()
-        : "操作";
+      typeof event.data?.action === "string" && event.data.action.trim() ? event.data.action.trim() : "操作";
     return {
       kind: "permission",
       sessionId,
@@ -93,8 +80,7 @@ export function evaluateAwayNotification(input: AwayEvaluateInput): AwayEventDec
   if (!classified) return null;
 
   const countUnread = input.hidden;
-  const shouldNotify =
-    input.hidden && input.notifyEnabled && input.permission === "granted";
+  const shouldNotify = input.hidden && input.notifyEnabled && input.permission === "granted";
   const title = input.sessionTitle?.trim() || "Minar 会话";
 
   return {

@@ -56,7 +56,10 @@ export function createTurnAuxScanner(isPre: (type: string) => boolean) {
     for (let i = start; i < list.length; i++) {
       const e = list[i];
       if (isPre(e.type)) {
-        if (!preChanged) { turnPre = [...turnPre]; preChanged = true; }
+        if (!preChanged) {
+          turnPre = [...turnPre];
+          preChanged = true;
+        }
         turnPre.push(e);
       } else if (turnFirstRestAt === undefined && e.at_ms) {
         turnFirstRestAt = e.at_ms;
@@ -74,14 +77,32 @@ export function createTurnAuxScanner(isPre: (type: string) => boolean) {
   };
 }
 
-export function orderedTurnParts(
-  events: DurableEvent[],
-): Array<{ seq: string; kind: "text" | "reasoning" | "tool"; message_id?: string; call_id?: string; text?: string; data: Record<string, unknown> }> {
+export function orderedTurnParts(events: DurableEvent[]): Array<{
+  seq: string;
+  kind: "text" | "reasoning" | "tool";
+  message_id?: string;
+  call_id?: string;
+  text?: string;
+  data: Record<string, unknown>;
+}> {
   const tools = new Map<string, DurableEvent>();
-  const result: Array<{ seq: string; kind: "text" | "reasoning" | "tool"; message_id?: string; call_id?: string; text?: string; data: Record<string, unknown> }> = [];
+  const result: Array<{
+    seq: string;
+    kind: "text" | "reasoning" | "tool";
+    message_id?: string;
+    call_id?: string;
+    text?: string;
+    data: Record<string, unknown>;
+  }> = [];
   for (const e of [...events].sort((a, b) => compareDecimal(a.seq, b.seq))) {
     if (e.type === "message.part") {
-      result.push({ seq: e.seq, kind: e.data.kind as "text" | "reasoning", message_id: String(e.data.message_id), text: String(e.data.text ?? ""), data: e.data });
+      result.push({
+        seq: e.seq,
+        kind: e.data.kind as "text" | "reasoning",
+        message_id: String(e.data.message_id),
+        text: String(e.data.text ?? ""),
+        data: e.data,
+      });
     }
     if (e.type === "tool.state") {
       const id = String(e.data.call_id);
@@ -131,7 +152,10 @@ export function runAppendCache<S>(
   for (let i = 0; i < cache.length; i++) {
     const entry = cache[i];
     if (
-      entry.len > bestLen && entry.len < n && entry.first === first && events[entry.len - 1] === entry.last &&
+      entry.len > bestLen &&
+      entry.len < n &&
+      entry.first === first &&
+      events[entry.len - 1] === entry.last &&
       hasEventPrefix(events, entry.events, entry.len)
     ) {
       bestIdx = i;
@@ -204,7 +228,10 @@ export function runWeakAppendCache<S>(
     const entry = cache.byArray.get(arr);
     if (!entry) continue;
     if (
-      entry.len > bestLen && entry.len < n && entry.first === first && events[entry.len - 1] === entry.last &&
+      entry.len > bestLen &&
+      entry.len < n &&
+      entry.first === first &&
+      events[entry.len - 1] === entry.last &&
       hasEventPrefix(events, arr, entry.len)
     ) {
       bestEntry = entry;

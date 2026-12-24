@@ -1,6 +1,13 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { buildWarning, claimBuildReload, confirmBuildLoaded, createBuildVersionCheck, reloadTarget, watchBuildVisibility } from "../src/buildVersion.ts";
+import test from "node:test";
+import {
+  buildWarning,
+  claimBuildReload,
+  confirmBuildLoaded,
+  createBuildVersionCheck,
+  reloadTarget,
+  watchBuildVisibility,
+} from "../src/buildVersion.ts";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 
 test("matching builds are silent; mismatched and unmarked builds warn clearly", () => {
@@ -14,11 +21,15 @@ test("matching builds are silent; mismatched and unmarked builds warn clearly", 
 test("reconnect discovers the deployed build, even if the initial check responds last", async () => {
   const requests: { signal: AbortSignal; resolve: (response: Response) => void }[] = [];
   const warnings: string[] = [];
-  const check = createBuildVersionCheck("abc", warning => warnings.push(warning), (url, opts) => {
-    assert.equal(url, "/healthz");
-    assert.equal(opts?.cache, "no-store");
-    return new Promise(resolve => requests.push({ signal: opts!.signal!, resolve }));
-  });
+  const check = createBuildVersionCheck(
+    "abc",
+    (warning) => warnings.push(warning),
+    (url, opts) => {
+      assert.equal(url, "/healthz");
+      assert.equal(opts?.cache, "no-store");
+      return new Promise((resolve) => requests.push({ signal: opts!.signal!, resolve }));
+    },
+  );
   const first = check.check();
   const reconnected = check.check();
   assert.equal(requests[0].signal.aborted, true);
@@ -40,8 +51,11 @@ const newCommit = "b".repeat(40);
 test("auto reload requires a verified clean mismatch, not just a warning", async () => {
   let backend: unknown = newCommit;
   const results: [string, string | undefined][] = [];
-  const check = createBuildVersionCheck(oldCommit, (warning, target) => results.push([warning, target]),
-    async () => Response.json({ backend_commit: backend }));
+  const check = createBuildVersionCheck(
+    oldCommit,
+    (warning, target) => results.push([warning, target]),
+    async () => Response.json({ backend_commit: backend }),
+  );
   await check.check();
   assert.match(results.at(-1)?.[0] ?? "", /版本不一致/);
   assert.equal(results.at(-1)?.[1], newCommit);
@@ -57,8 +71,12 @@ test("stale HTML gets one automatic attempt until the target build actually load
   const data = new Map<string, string>();
   const tab = () => ({
     getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => { data.set(key, value); },
-    removeItem: (key: string) => { data.delete(key); },
+    setItem: (key: string, value: string) => {
+      data.set(key, value);
+    },
+    removeItem: (key: string) => {
+      data.delete(key);
+    },
   });
   assert.equal(claimBuildReload(newCommit, tab), true);
   assert.equal(claimBuildReload(newCommit, tab), false);
@@ -66,7 +84,12 @@ test("stale HTML gets one automatic attempt until the target build actually load
   assert.equal(claimBuildReload(newCommit, tab), false);
   confirmBuildLoaded(newCommit, tab);
   assert.equal(claimBuildReload(newCommit, tab), true);
-  assert.equal(claimBuildReload(newCommit, () => { throw new Error("storage unavailable"); }), false);
+  assert.equal(
+    claimBuildReload(newCommit, () => {
+      throw new Error("storage unavailable");
+    }),
+    false,
+  );
 });
 
 test("drafts in the home composer and inactive sessions prevent data loss on reload", () => {
@@ -86,10 +109,16 @@ test("the served frontend, not the brain build, controls the banner and reload g
   let info: object = { backend_commit: oldCommit, frontend_commit: newCommit };
   const results: [string, string | undefined][] = [];
   const seen: [string, string | undefined][] = [];
-  const old = createBuildVersionCheck(oldCommit, (warning, target) => results.push([warning, target]),
-    async () => Response.json(info));
-  const current = createBuildVersionCheck(newCommit, (warning, target) => seen.push([warning, target]),
-    async () => Response.json(info));
+  const old = createBuildVersionCheck(
+    oldCommit,
+    (warning, target) => results.push([warning, target]),
+    async () => Response.json(info),
+  );
+  const current = createBuildVersionCheck(
+    newCommit,
+    (warning, target) => seen.push([warning, target]),
+    async () => Response.json(info),
+  );
   await old.check();
   assert.equal(results.at(-1)?.[1], newCommit);
   await current.check();
@@ -103,16 +132,20 @@ test("the served frontend, not the brain build, controls the banner and reload g
 });
 
 test("dev preview makes no version check request", async () => {
-  const check = createBuildVersionCheck("dev", () => assert.fail("unexpected version warning"),
-    async () => assert.fail("unexpected fetch"));
+  const check = createBuildVersionCheck(
+    "dev",
+    () => assert.fail("unexpected version warning"),
+    async () => assert.fail("unexpected fetch"),
+  );
   await check.check();
 });
-
 
 test("returning to the foreground checks once and cleanup stops checks", () => {
   const page = Object.assign(new EventTarget(), { visibilityState: "hidden" as DocumentVisibilityState });
   let checks = 0;
-  const stop = watchBuildVisibility(page, () => { checks++; });
+  const stop = watchBuildVisibility(page, () => {
+    checks++;
+  });
   page.dispatchEvent(new Event("visibilitychange"));
   assert.equal(checks, 0);
   page.visibilityState = "visible";

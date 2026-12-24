@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sessionThinkingChoices, thinkingChoices, type ProviderStatus } from "../src/providerCore.ts";
+import { type ProviderStatus, sessionThinkingChoices, thinkingChoices } from "../src/providerCore.ts";
 
 const model = "gpt-6.3-astra";
 const base = {
@@ -8,7 +8,9 @@ const base = {
   kind: "chatgpt",
   available: true,
   models: [model],
-  thinking_capabilities: { [model]: { effort_levels: ["low", "medium", "high", "xhigh", "max"], native_persistent: true } },
+  thinking_capabilities: {
+    [model]: { effort_levels: ["low", "medium", "high", "xhigh", "max"], native_persistent: true },
+  },
 } satisfies Partial<ProviderStatus>;
 const levels = (p: Partial<ProviderStatus>, target = model) => sessionThinkingChoices(p as ProviderStatus, target);
 
@@ -20,6 +22,7 @@ test("native Persistent is added alongside Max only on the verified subscription
     { ...base, provider_id: "relay" },
     { ...base, kind: "responses" },
     { ...base, thinking_capabilities: { [model]: { effort_levels: ["max", "persistent"] } } },
-  ] as Partial<ProviderStatus>[]) assert.ok(!levels(p).includes("persistent"));
+  ] as Partial<ProviderStatus>[])
+    assert.ok(!levels(p).includes("persistent"));
   assert.ok(!levels(base, "gpt-6.2-astra").includes("persistent"));
 });

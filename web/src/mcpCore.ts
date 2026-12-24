@@ -125,7 +125,10 @@ export function parseArgsText(raw: string): string[] {
     }
     return parsed;
   }
-  return trimmed.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  return trimmed
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export function parseEnvJson(raw: string): Record<string, string> {

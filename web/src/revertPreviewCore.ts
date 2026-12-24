@@ -30,24 +30,53 @@ function count(x: unknown): x is number {
 }
 
 export function readRevertPreview(value: unknown, mode: RevertMode): RevertPreview | undefined {
-  if (!record(value) || value.mode !== mode || !seq(value.expected_seq) || !seq(value.target_through_seq)
-      || BigInt(value.target_through_seq) > BigInt(value.expected_seq)
-      || typeof value.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(value.fingerprint)
-      || !count(value.context_messages_removed) || !count(value.context_messages_restored)
-      || !count(value.path_count) || !count(value.conflict_count)
-      || !Array.isArray(value.paths) || !Array.isArray(value.conflicts)
-      || value.paths.length > value.path_count || value.conflicts.length > value.conflict_count
-      || !value.paths.every(p => record(p) && typeof p.path === "string" && (p.action === "restore" || p.action === "remove"))
-      || !value.conflicts.every(p => record(p) && typeof p.path === "string" && typeof p.code === "string" && typeof p.reason === "string")) return;
+  if (
+    !record(value) ||
+    value.mode !== mode ||
+    !seq(value.expected_seq) ||
+    !seq(value.target_through_seq) ||
+    BigInt(value.target_through_seq) > BigInt(value.expected_seq) ||
+    typeof value.fingerprint !== "string" ||
+    !/^[0-9a-f]{64}$/.test(value.fingerprint) ||
+    !count(value.context_messages_removed) ||
+    !count(value.context_messages_restored) ||
+    !count(value.path_count) ||
+    !count(value.conflict_count) ||
+    !Array.isArray(value.paths) ||
+    !Array.isArray(value.conflicts) ||
+    value.paths.length > value.path_count ||
+    value.conflicts.length > value.conflict_count ||
+    !value.paths.every(
+      (p) => record(p) && typeof p.path === "string" && (p.action === "restore" || p.action === "remove"),
+    ) ||
+    !value.conflicts.every(
+      (p) => record(p) && typeof p.path === "string" && typeof p.code === "string" && typeof p.reason === "string",
+    )
+  )
+    return;
   return value as unknown as RevertPreview;
 }
 
-export function revertReviewedParams(review: ReviewedRevert | undefined, sessionId: string,
-  messageId: string, mode: RevertMode, latestSeq: string, requirePreview: boolean) {
+export function revertReviewedParams(
+  review: ReviewedRevert | undefined,
+  sessionId: string,
+  messageId: string,
+  mode: RevertMode,
+  latestSeq: string,
+  requirePreview: boolean,
+) {
   const scope = { session_id: sessionId, before_message_id: messageId, mode };
   if (!requirePreview) return { ...scope, expected_seq: latestSeq };
-  if (!review || review.sessionId !== sessionId || review.messageId !== messageId || review.plan.mode !== mode
-      || !seq(latestSeq) || BigInt(latestSeq) > BigInt(review.plan.expected_seq)
-      || review.plan.conflict_count !== 0 || review.plan.path_count !== review.plan.paths.length) return;
+  if (
+    !review ||
+    review.sessionId !== sessionId ||
+    review.messageId !== messageId ||
+    review.plan.mode !== mode ||
+    !seq(latestSeq) ||
+    BigInt(latestSeq) > BigInt(review.plan.expected_seq) ||
+    review.plan.conflict_count !== 0 ||
+    review.plan.path_count !== review.plan.paths.length
+  )
+    return;
   return { ...scope, expected_seq: review.plan.expected_seq, reviewed_fingerprint: review.plan.fingerprint };
 }

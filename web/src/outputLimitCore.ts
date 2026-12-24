@@ -12,7 +12,8 @@ export function parseOutputLimitInput(raw: string): { ok: true; value: number | 
   const m = /^([0-9]+(?:\.[0-9]+)?)\s*([kK])?$/.exec(s);
   if (!m) return { ok: false, error: "请输入正整数或带 k 后缀的数值（如 128k）" };
   const scaled = m[2] ? Number(m[1]) * 1000 : Number(m[1]);
-  if (!Number.isFinite(scaled) || Math.round(scaled) !== scaled) return { ok: false, error: "换算后的 token 数必须是整数" };
+  if (!Number.isFinite(scaled) || Math.round(scaled) !== scaled)
+    return { ok: false, error: "换算后的 token 数必须是整数" };
   if (scaled < MIN_OUTPUT_TOKENS || scaled > MAX_OUTPUT_TOKENS) {
     return { ok: false, error: `范围需在 ${MIN_OUTPUT_TOKENS} ~ ${MAX_OUTPUT_TOKENS} token 之间` };
   }

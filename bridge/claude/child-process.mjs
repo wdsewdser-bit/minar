@@ -1,7 +1,7 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn } from "node:child_process";
 
 // The SDK and helper CLIs may be launched from a windowless Windows service.
-const hidden = options => ({ ...options, windowsHide: true });
+const hidden = (options) => ({ ...options, windowsHide: true });
 export function spawnHidden(executable, args, options) {
   return spawn(executable, args, hidden(options));
 }

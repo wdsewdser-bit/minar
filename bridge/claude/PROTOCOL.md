@@ -28,25 +28,29 @@ Interactive mode emits the same JSONL events but has a text-only surface: no too
 ## 2. 通用消息信封 / Message Envelopes
 
 ### 2.1 请求 / Request (`stdin`)
+
 ```json
 {
   "id": "req-1",
   "op": "send_turn",
-  "params": { }
+  "params": {}
 }
 ```
 
 ### 2.2 响应 / Response (`stdout`, 1-to-1 with `id`)
+
 成功 / Success:
+
 ```json
 {
   "type": "response",
   "id": "req-1",
   "ok": true,
-  "result": { }
+  "result": {}
 }
 ```
 失败 / Error:
+
 ```json
 {
   "type": "response",
@@ -61,6 +65,7 @@ Interactive mode emits the same JSONL events but has a text-only surface: no too
 ```
 
 ### 2.3 异步事件 / Asynchronous Event (`stdout`)
+
 ```json
 {
   "type": "event",
@@ -69,7 +74,7 @@ Interactive mode emits the same JSONL events but has a text-only surface: no too
   "turn_id": "turn-uuid-or-null",
   "state": "Idle",
   "ts": 1794758400000,
-  "data": { }
+  "data": {}
 }
 ```
 
@@ -78,6 +83,7 @@ Interactive mode emits the same JSONL events but has a text-only surface: no too
 ## 3. 严格 8 态会话状态机 / Strict 8-State Session FSM
 
 状态集合 / States:
+
 1. `Closed` — 初始/已关闭态 / Initial or cleanly closed.
 2. `Starting` — 正在启动自检（CLI 版本、SDK 可用性、`resumeSessionAt` / `--resume-session-at`）/ Startup self-check in progress.
 3. `Idle` — 空闲边界，无活跃进程或流；**唯一允许执行 `.jsonl` 尾部剥离的状态**。剥离由会话特性 `enable_thinking_tail_strip` 控制：默认的 `ultra_saver` 与 `balanced` 预设开启，`vanilla_classic` 关闭；宿主总会在 `initialize` 中显式传入该值并按回合再次判定，仅当参数缺省时桥接自身回退为关闭 / Idle boundary with exited process; **only state where `.jsonl` tail stripping is permitted**. Stripping follows the `enable_thinking_tail_strip` session feature: on in the default `ultra_saver` preset and in `balanced`, off in `vanilla_classic`. The host always sends it in `initialize` and re-checks it per turn; the bridge's own fallback is off only when the param is omitted.
@@ -88,6 +94,7 @@ Interactive mode emits the same JSONL events but has a text-only surface: no too
 8. `Failed` / `Uncertain` — 第 8 态故障终止态：`Failed` 为确定性失败；`Uncertain` 为回合中途崩溃或异常退出，**绝不自动重跑** / Fault terminal state (#8): `Failed` for deterministic failure; `Uncertain` for mid-turn crash/EOF where side-effects are unknown (**never auto-retried**).
 
 合法转换矩阵 / Allowed Transitions:
+
 - `Closed` → `Starting`
 - `Starting` → `Idle` | `Stopping` | `Failed` | `Uncertain`
 - `Idle` → `Requesting` | `Stopping` | `Failed` | `Uncertain`
@@ -104,17 +111,17 @@ Any illegal transition immediately returns `INVALID_STATE_TRANSITION` and emits 
 
 ## 4. 操作清单 / Operations (`op`)
 
-| `op` | 允许状态 / Allowed States | 参数 / Params | 返回 / Result |
-|---|---|---|---|
-| `ping` | 任意 / Any | `{}` | `{ pong: true, protocol_version, state, ts }` |
-| `initialize` / `start` | `Closed` | `{ cwd?, model?, system_prompt?, mcp_servers?, mcp_config_path?, session_id?, transcript_path?, backup_dir?, enable_thinking_tail_strip?, cli_executable? }` | `{ protocol_version, state: "Idle", session_id, preferred_transport, capabilities, selfcheck, baseline }` |
-| `status` / `capabilities` | 任意 / Any | `{}` | `{ state, session_id, turn_id, preferred_transport, capabilities, selfcheck, pending, last_turn_summary }` |
-| `send_turn` / `rewind` | `Idle` | `{ prompt, session_id?, resume_session_at?, resume_drops_turn?, model?, effort?, max_thinking_tokens?, system_prompt?, mcp_servers?, mcp_config_path?, allowed_tools?, streaming_input?, poll_quota?, quota_run_id?, turn_id? }` | `{ accepted: true, turn_id, transport, rewind_used }`（非阻塞，事件异步推送 / non-blocking; events stream async） |
-| `usage` | 已初始化 / Initialized | `{ fresh?, run_id? }` | `{ windows, observed_at_ms, stale }`；`fresh: true, run_id` 等待此回合最终 SDK `result` 触发的读数（含 `run_id`, `boundary_at_ms`）。未指定 `run_id` 时仍可做无输入探测 / waits for the named run’s final SDK result sample; without a run ID, a standalone input-free probe. |
-| `steer` | `Requesting`, `Gated` | `{ content }` | `{ queued: true, transport, turn_id }` |
-| `interrupt` | `Requesting`, `Gated` | `{ reason? }` | `{ interrupted: true, transport, receipt? | request_id? }` |
-| `strip_tail` | **仅 `Idle`（无活跃流且无未闭合工具） / `Idle` only (exited process, zero open tools)** | `{ transcript_path?, session_id?, backup_dir?, dry_run? }` | `{ changed, filePath, backupPath, strippedBlocks, droppedEntries, restored }` |
-| `shutdown` / `stop` | 非 `Closed` / Non-`Closed` | `{ reason? }` | `{ state: "Closed" }` |
+| `op`                      | 允许状态 / Allowed States                                                               | 参数 / Params                                                                                                                                                                                                                    | 返回 / Result                                                                                                                                                                                                                                                                 |
+| ------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ping`                    | 任意 / Any                                                                              | `{}`                                                                                                                                                                                                                             | `{ pong: true, protocol_version, state, ts }`                                                                                                                                                                                                                                 |
+| `initialize` / `start`    | `Closed`                                                                                | `{ cwd?, model?, system_prompt?, mcp_servers?, mcp_config_path?, session_id?, transcript_path?, backup_dir?, enable_thinking_tail_strip?, cli_executable? }`                                                                     | `{ protocol_version, state: "Idle", session_id, preferred_transport, capabilities, selfcheck, baseline }`                                                                                                                                                                     |
+| `status` / `capabilities` | 任意 / Any                                                                              | `{}`                                                                                                                                                                                                                             | `{ state, session_id, turn_id, preferred_transport, capabilities, selfcheck, pending, last_turn_summary }`                                                                                                                                                                    |
+| `send_turn` / `rewind`    | `Idle`                                                                                  | `{ prompt, session_id?, resume_session_at?, resume_drops_turn?, model?, effort?, max_thinking_tokens?, system_prompt?, mcp_servers?, mcp_config_path?, allowed_tools?, streaming_input?, poll_quota?, quota_run_id?, turn_id? }` | `{ accepted: true, turn_id, transport, rewind_used }`（非阻塞，事件异步推送 / non-blocking; events stream async）                                                                                                                                                             |
+| `usage`                   | 已初始化 / Initialized                                                                  | `{ fresh?, run_id? }`                                                                                                                                                                                                            | `{ windows, observed_at_ms, stale }`；`fresh: true, run_id` 等待此回合最终 SDK `result` 触发的读数（含 `run_id`, `boundary_at_ms`）。未指定 `run_id` 时仍可做无输入探测 / waits for the named run’s final SDK result sample; without a run ID, a standalone input-free probe. |
+| `steer`                   | `Requesting`, `Gated`                                                                   | `{ content }`                                                                                                                                                                                                                    | `{ queued: true, transport, turn_id }`                                                                                                                                                                                                                                        |
+| `interrupt`               | `Requesting`, `Gated`                                                                   | `{ reason? }`                                                                                                                                                                                                                    | `{ interrupted: true, transport, receipt?                                                                                                                                                                                                                                     | request_id? }` |
+| `strip_tail`              | **仅 `Idle`（无活跃流且无未闭合工具） / `Idle` only (exited process, zero open tools)** | `{ transcript_path?, session_id?, backup_dir?, dry_run? }`                                                                                                                                                                       | `{ changed, filePath, backupPath, strippedBlocks, droppedEntries, restored }`                                                                                                                                                                                                 |
+| `shutdown` / `stop`       | 非 `Closed` / Non-`Closed`                                                              | `{ reason? }`                                                                                                                                                                                                                    | `{ state: "Closed" }`                                                                                                                                                                                                                                                         |
 
 ---
 

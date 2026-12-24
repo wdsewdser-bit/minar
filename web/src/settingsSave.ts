@@ -31,17 +31,25 @@ export async function runSaveItems(items: SaveItem[]): Promise<SaveResult[]> {
       const note = await item.run();
       results.push({ key: item.key, label: item.label, ok: true, message: note || "已保存" });
     } catch (err) {
-      results.push({ key: item.key, label: item.label, ok: false, message: item.describeError ? item.describeError(err) : errorText(err) });
+      results.push({
+        key: item.key,
+        label: item.label,
+        ok: false,
+        message: item.describeError ? item.describeError(err) : errorText(err),
+      });
     }
   }
   return results;
 }
 
 /** Only clear the submitted credential, and only after the server accepts it. */
-export async function saveWithSecret<T>(secret: string, save: (key?: string) => Promise<T>,
-  update: (fn: (current: string) => string) => void): Promise<T> {
+export async function saveWithSecret<T>(
+  secret: string,
+  save: (key?: string) => Promise<T>,
+  update: (fn: (current: string) => string) => void,
+): Promise<T> {
   const result = await save(secret.trim() ? secret : undefined);
-  update(current => current === secret ? "" : current);
+  update((current) => (current === secret ? "" : current));
   return result;
 }
 
@@ -62,7 +70,8 @@ export function summarizeSave(results: SaveResult[]): SaveSummary {
   if (results.length === 0) return { tone: "idle", text: "" };
   const failed = results.filter((r) => !r.ok);
   if (failed.length === 0) return { tone: "ok", text: `已保存 ${results.length} 项` };
-  if (failed.length === results.length) return { tone: "error", text: `保存失败：${failed.map((r) => r.label).join("、")}` };
+  if (failed.length === results.length)
+    return { tone: "error", text: `保存失败：${failed.map((r) => r.label).join("、")}` };
   return {
     tone: "partial",
     text: `部分保存失败：${results.length - failed.length} 项成功，${failed.length} 项失败（${failed.map((r) => r.label).join("、")}）`,
@@ -117,7 +126,17 @@ export interface ProviderDraft {
 }
 
 /** 由 harness 管理、不允许自定义覆盖的顶层键 / Harness-owned keys that custom parameters may not set. */
-export const PROTECTED_BODY_KEYS = ["model", "messages", "input", "tools", "stream", "stream_options", "tool_choice", "system", "instructions"];
+export const PROTECTED_BODY_KEYS = [
+  "model",
+  "messages",
+  "input",
+  "tools",
+  "stream",
+  "stream_options",
+  "tool_choice",
+  "system",
+  "instructions",
+];
 
 /** 模型 ID：非空、至多 200 字符、不含空白和控制字符；允许 @ / : . 等。 */
 export function isValidModelId(id: string): boolean {
@@ -134,16 +153,23 @@ export function addCustomModel(list: string[], raw: string): { list: string[]; e
 
 export type JsonObjectResult = { ok: true; value: Record<string, unknown> | undefined } | { ok: false; error: string };
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-function protectedKey(o: Record<string, unknown>): string | undefined { return Object.keys(o).find((k) => PROTECTED_BODY_KEYS.includes(k)); }
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+function protectedKey(o: Record<string, unknown>): string | undefined {
+  return Object.keys(o).find((k) => PROTECTED_BODY_KEYS.includes(k));
+}
 
 /** 渠道级参数：空文本表示未设置；必须是 JSON 对象且不含受保护键。 */
 export function parseExtraBody(text: string | undefined): JsonObjectResult {
   const t = (text ?? "").trim();
   if (!t) return { ok: true, value: undefined };
   let v: unknown;
-  try { v = JSON.parse(t); } catch { return { ok: false, error: "自定义请求参数不是有效的 JSON" }; }
-  if (!isPlainObject(v)) return { ok: false, error: "自定义请求参数必须是 JSON 对象，例如 {\"service_tier\":\"flex\"}" };
+  try {
+    v = JSON.parse(t);
+  } catch {
+    return { ok: false, error: "自定义请求参数不是有效的 JSON" };
+  }
+  if (!isPlainObject(v)) return { ok: false, error: '自定义请求参数必须是 JSON 对象，例如 {"service_tier":"flex"}' };
   const bad = protectedKey(v);
   if (bad) return { ok: false, error: `参数 ${bad} 由系统管理，不能自定义` };
   return { ok: true, value: v };
@@ -154,8 +180,12 @@ export function parseModelExtraBody(text: string | undefined): JsonObjectResult 
   const t = (text ?? "").trim();
   if (!t) return { ok: true, value: undefined };
   let v: unknown;
-  try { v = JSON.parse(t); } catch { return { ok: false, error: "模型级参数不是有效的 JSON" }; }
-  if (!isPlainObject(v)) return { ok: false, error: "模型级参数必须是 {\"模型ID\": {...}} 形式的 JSON 对象" };
+  try {
+    v = JSON.parse(t);
+  } catch {
+    return { ok: false, error: "模型级参数不是有效的 JSON" };
+  }
+  if (!isPlainObject(v)) return { ok: false, error: '模型级参数必须是 {"模型ID": {...}} 形式的 JSON 对象' };
   for (const [id, body] of Object.entries(v)) {
     if (!isValidModelId(id)) return { ok: false, error: `模型 ID「${id}」无效` };
     if (!isPlainObject(body)) return { ok: false, error: `模型「${id}」的参数必须是 JSON 对象` };
@@ -166,12 +196,18 @@ export function parseModelExtraBody(text: string | undefined): JsonObjectResult 
 }
 
 /** 编辑已有供应商时，把后端状态转成表单里的三项自定义字段。 */
-export function customDraftFields(p: { discover_models?: boolean; custom_models?: string[]; extra_body?: Record<string, unknown>; model_extra_body?: Record<string, unknown> }) {
+export function customDraftFields(p: {
+  discover_models?: boolean;
+  custom_models?: string[];
+  extra_body?: Record<string, unknown>;
+  model_extra_body?: Record<string, unknown>;
+}) {
   return {
     discoverModels: p.discover_models !== false,
     customModels: [...(p.custom_models ?? [])],
     extraBodyText: p.extra_body && Object.keys(p.extra_body).length ? JSON.stringify(p.extra_body, null, 2) : "",
-    modelExtraText: p.model_extra_body && Object.keys(p.model_extra_body).length ? JSON.stringify(p.model_extra_body, null, 2) : "",
+    modelExtraText:
+      p.model_extra_body && Object.keys(p.model_extra_body).length ? JSON.stringify(p.model_extra_body, null, 2) : "",
   };
 }
 
@@ -188,7 +224,9 @@ export function usePastedKey(d: ProviderDraft): ProviderDraft {
 export function providerPayload(d: ProviderDraft, models: string[]) {
   const direct = d.keyMode === "direct";
   return {
-    id: d.id.trim(), kind: d.kind, base_url: d.url.trim(),
+    id: d.id.trim(),
+    kind: d.kind,
+    base_url: d.url.trim(),
     // With discovery off the cached/discovered list is not configuration: send none.
     models: d.discoverModels === false ? [] : models,
     api_key_env: direct ? "" : d.keyEnv.trim(),
@@ -220,10 +258,12 @@ export function validateProviderDraft(d: ProviderDraft): string | null {
   if (!extra.ok) return extra.error;
   const perModel = parseModelExtraBody(d.modelExtraText);
   if (!perModel.ok) return perModel.error;
-  if (d.discoverModels === false && !(d.customModels ?? []).length) return "已关闭自动获取模型列表，请至少手动添加一个模型 ID";
+  if (d.discoverModels === false && !(d.customModels ?? []).length)
+    return "已关闭自动获取模型列表，请至少手动添加一个模型 ID";
   if ((d.customModels ?? []).some((m) => !isValidModelId(m))) return "存在无效的手动模型 ID";
   if (d.keyMode === "direct") return d.key?.trim() || d.keepKey ? null : "请填写密钥";
   if (looksLikeKey(d.keyEnv)) return "这里需要环境变量名，粘贴密钥请改用直接填写密钥";
-  if (!/^[A-Za-z0-9_]+$/.test(d.keyEnv.trim())) return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";
+  if (!/^[A-Za-z0-9_]+$/.test(d.keyEnv.trim()))
+    return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";
   return null;
 }

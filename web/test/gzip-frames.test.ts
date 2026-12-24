@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
-import { HarnessRpcClient, supportsGzipDecompression, type RpcNotification } from "../src/rpcCore.ts";
+import { HarnessRpcClient, type RpcNotification, supportsGzipDecompression } from "../src/rpcCore.ts";
 
 class MockWs {
   static instances: MockWs[] = [];
@@ -312,7 +312,16 @@ test("enforces decompressed frame size limit, retains baseline checkpoint, and c
   ws2.receiveText({
     jsonrpc: "2.0",
     method: "event",
-    params: { event_id: "e-late", stream_id: "s-1", seq: "1", gseq: "1", type: "example", event_version: 1, at_ms: 1, data: {} },
+    params: {
+      event_id: "e-late",
+      stream_id: "s-1",
+      seq: "1",
+      gseq: "1",
+      type: "example",
+      event_version: 1,
+      at_ms: 1,
+      data: {},
+    },
   });
   await flushAsync();
   assert.equal(ws2.closedWith[0]?.code, 4002);
@@ -341,7 +350,16 @@ test("discards late decompression results from stale connections", async () => {
   ws1.receiveGzipArrayBuffer({
     jsonrpc: "2.0",
     method: "event",
-    params: { event_id: "stale", stream_id: "s-1", seq: "1", gseq: "99", type: "example", event_version: 1, at_ms: 1, data: {} },
+    params: {
+      event_id: "stale",
+      stream_id: "s-1",
+      seq: "1",
+      gseq: "99",
+      type: "example",
+      event_version: 1,
+      at_ms: 1,
+      data: {},
+    },
   });
   client.disconnect();
 
@@ -362,8 +380,11 @@ test("broken compact baseline on text and gzip frames retries whole bodies, then
   let paused = 0;
   const notes: RpcNotification[] = [];
   const client = new HarnessRpcClient({
-    url: "ws://test.invalid/rpc", WebSocketImpl: MockWs as any,
-    reconnectDelayMs: 50_000, onRecoveryPaused: () => paused++, onNotification: n => notes.push(n),
+    url: "ws://test.invalid/rpc",
+    WebSocketImpl: MockWs as any,
+    reconnectDelayMs: 50_000,
+    onRecoveryPaused: () => paused++,
+    onNotification: (n) => notes.push(n),
   });
   try {
     for (let i = 0; i < 4; ++i) {
@@ -380,15 +401,27 @@ test("broken compact baseline on text and gzip frames retries whole bodies, then
       const request = JSON.parse(ws.sent[1]);
       assert.equal(request.params.mode, "baseline");
       assert.equal(request.params.baseline_checkpoint, undefined);
-      ws.receiveText({id:request.id,result:{}});
-      const snapshot = {method:"subscription.snapshot",params:{
-        chunk_index:"0", complete:true, subscription_key:"sub", cut_gseq:"2",
-        baseline_checkpoint:"discard-me",
-        timeline:i < 3 ? [{type:"message.finalized",data:{message_id:"m",baseline_from_parts:{text:"1"}}}] : [],
-      }};
-      const sync = {method:"subscription.synced", params:{subscription_key:"sub", gseq:"2"}};
-      if (i === 1) { ws.receiveText(sync); ws.receiveGzipArrayBuffer(snapshot); }
-      else { ws.receiveText(snapshot); ws.receiveText(sync); }
+      ws.receiveText({ id: request.id, result: {} });
+      const snapshot = {
+        method: "subscription.snapshot",
+        params: {
+          chunk_index: "0",
+          complete: true,
+          subscription_key: "sub",
+          cut_gseq: "2",
+          baseline_checkpoint: "discard-me",
+          timeline:
+            i < 3 ? [{ type: "message.finalized", data: { message_id: "m", baseline_from_parts: { text: "1" } } }] : [],
+        },
+      };
+      const sync = { method: "subscription.synced", params: { subscription_key: "sub", gseq: "2" } };
+      if (i === 1) {
+        ws.receiveText(sync);
+        ws.receiveGzipArrayBuffer(snapshot);
+      } else {
+        ws.receiveText(snapshot);
+        ws.receiveText(sync);
+      }
       if (rejected) {
         await rejected;
         assert.equal(ws.closedWith[0]?.code, 4002);
@@ -399,5 +432,7 @@ test("broken compact baseline on text and gzip frames retries whole bodies, then
         assert.equal(notes[0].type, "baseline.commit");
       }
     }
-  } finally { client.disconnect(); }
+  } finally {
+    client.disconnect();
+  }
 });

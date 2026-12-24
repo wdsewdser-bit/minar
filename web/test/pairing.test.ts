@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { qrMatrix, qrSvg, type QrMatrix } from "../src/qr.ts";
 import {
-  PHONE_PAIR_SCOPES,
   absolutePairUrl,
   describeScopes,
   formatCountdown,
@@ -10,9 +8,11 @@ import {
   isLanEntry,
   isRevoked,
   normalizePairCode,
+  PHONE_PAIR_SCOPES,
   pairRemainingMs,
   parsePairFragment,
 } from "../src/pairingCore.ts";
+import { type QrMatrix, qrMatrix, qrSvg } from "../src/qr.ts";
 
 // ---------- 配对纯函数 / pairing helpers ----------
 
@@ -38,10 +38,7 @@ test("pair fragments are parsed from scan links and cleared formats", () => {
 });
 
 test("pair URLs become absolute for phones", () => {
-  assert.equal(
-    absolutePairUrl("/#p=ABCDEFGH", "http://192.168.1.6:8787"),
-    "http://192.168.1.6:8787/#p=ABCDEFGH",
-  );
+  assert.equal(absolutePairUrl("/#p=ABCDEFGH", "http://192.168.1.6:8787"), "http://192.168.1.6:8787/#p=ABCDEFGH");
   assert.equal(
     absolutePairUrl("http://192.168.1.6:8787/#p=ABCDEFGH", "http://127.0.0.1:8787"),
     "http://192.168.1.6:8787/#p=ABCDEFGH",
@@ -140,10 +137,7 @@ function functionMap(version: number, size: number): boolean[][] {
   const align = VERSION_ALIGN[version];
   for (let i = 0; i < align.length; i++) {
     for (let j = 0; j < align.length; j++) {
-      const corner =
-        (i === 0 && j === 0) ||
-        (i === 0 && j === align.length - 1) ||
-        (i === align.length - 1 && j === 0);
+      const corner = (i === 0 && j === 0) || (i === 0 && j === align.length - 1) || (i === align.length - 1 && j === 0);
       if (corner) continue;
       for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) mark(align[i] + dx, align[j] + dy);
     }
@@ -284,7 +278,7 @@ test("SVG output is self-contained, light-backed and quiet-zoned", () => {
   const dim = qrMatrix("http://192.168.1.6:8787/#p=ABCDEFGH").size + 8;
   assert.ok(svg.includes(`viewBox="0 0 ${dim} ${dim}"`));
   assert.ok(svg.includes('fill="#ffffff"'), "light background for scanners");
-  assert.ok(svg.includes("<path d=\"M"), "dark modules as one path");
+  assert.ok(svg.includes('<path d="M'), "dark modules as one path");
   assert.ok(!svg.includes("<script"), "no script inside the QR markup");
   assert.ok(svg.includes('role="img"'));
 });

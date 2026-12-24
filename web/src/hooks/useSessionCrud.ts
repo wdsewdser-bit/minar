@@ -9,16 +9,9 @@ import {
   type SessionRevisions,
 } from "../interactionCore.ts";
 import { explainError } from "../providerCore.ts";
-import { RpcError, RpcUnconfirmedError, type HarnessRpcClient } from "../rpc.tsx";
+import { type HarnessRpcClient, RpcError, RpcUnconfirmedError } from "../rpc.tsx";
 import { buildCreateSessionParams, type StateAction } from "../state.tsx";
-import type {
-  AppState,
-  PermissionDecision,
-  PermissionRule,
-  SessionView,
-  Tier,
-  TierBindingTarget,
-} from "../types.ts";
+import type { AppState, PermissionDecision, PermissionRule, SessionView, Tier, TierBindingTarget } from "../types.ts";
 import { randomUuid } from "../uuid.ts";
 import { forkSessionRpc, supportsRpcMethod } from "../workbenchRpc.ts";
 
@@ -56,9 +49,13 @@ export function useSessionCrud(opts: {
   const [createError, setCreateError] = createSignal("");
   const [homeWorkspacePick, setHomeWorkspacePick] = createSignal("");
   const [archivingId, setArchivingId] = createSignal<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(
+    null,
+  );
   const [deletingSession, setDeletingSession] = createSignal(false);
-  const [renameTarget, setRenameTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
+  const [renameTarget, setRenameTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(
+    null,
+  );
   const [renameText, setRenameText] = createSignal("");
   const [renaming, setRenaming] = createSignal(false);
   const [updatingSession, setUpdatingSession] = createSignal(false);
@@ -74,7 +71,11 @@ export function useSessionCrud(opts: {
   const homeWorkspace = () => {
     const known = opts.state().workspaces;
     const has = (id: string) => known.some((w) => w.workspace_id === id);
-    return has(homeWorkspacePick()) ? homeWorkspacePick() : has("default") ? "default" : known[0]?.workspace_id ?? "default";
+    return has(homeWorkspacePick())
+      ? homeWorkspacePick()
+      : has("default")
+        ? "default"
+        : (known[0]?.workspace_id ?? "default");
   };
 
   const currentTarget = (): TierBindingTarget => {
@@ -89,8 +90,13 @@ export function useSessionCrud(opts: {
         default_thinking: s.thinking ?? "off",
       };
     }
-    const binding = opts.state().tiers.find((t) => t.tier === (s?.baseline_tier ?? defaultBaselineTier())) ?? opts.state().tiers[0];
-    if (binding?.fallback && opts.providerUnavailable(binding.primary.provider_id) && opts.providerReady(binding.fallback.provider_id)) {
+    const binding =
+      opts.state().tiers.find((t) => t.tier === (s?.baseline_tier ?? defaultBaselineTier())) ?? opts.state().tiers[0];
+    if (
+      binding?.fallback &&
+      opts.providerUnavailable(binding.primary.provider_id) &&
+      opts.providerReady(binding.fallback.provider_id)
+    ) {
       return { ...binding.fallback, default_thinking: s?.thinking ?? binding.fallback.default_thinking };
     }
     const target = binding?.primary ?? { provider_id: "", model_id: "", default_thinking: "off" as const };
@@ -147,7 +153,7 @@ export function useSessionCrud(opts: {
     setCreateWsSelected(
       currentWs && validKnown.some((w) => w.workspace_id === currentWs)
         ? currentWs
-        : validKnown[0]?.workspace_id ?? known[0]?.workspace_id ?? "default",
+        : (validKnown[0]?.workspace_id ?? known[0]?.workspace_id ?? "default"),
     );
     setCreateWsCustom("");
     setCreateModalOpen(true);
@@ -171,14 +177,17 @@ export function useSessionCrud(opts: {
       return;
     }
     const form = JSON.stringify([createWsMode(), createWsSelected(), createWsCustom(), createTitle(), createUltra()]);
-    const attempt = pendingCreate?.form === form
-      ? pendingCreate
-      : { form, params: { ...built.params, inherit_auto_selection: true }, commandId: randomUuid() };
+    const attempt =
+      pendingCreate?.form === form
+        ? pendingCreate
+        : { form, params: { ...built.params, inherit_auto_selection: true }, commandId: randomUuid() };
     pendingCreate = attempt;
     setCreating(true);
     setCreateError("");
     try {
-      const created = await opts.client.mutate<{ session_id?: string }>("session.create", attempt.params, { commandId: attempt.commandId });
+      const created = await opts.client.mutate<{ session_id?: string }>("session.create", attempt.params, {
+        commandId: attempt.commandId,
+      });
       const sid = created?.session_id;
       if (typeof sid !== "string" || !sid.trim()) {
         setCreateError("服务端未确认创建会话，请刷新会话列表后重试");
@@ -196,7 +205,8 @@ export function useSessionCrud(opts: {
       opts.setActionFeedback("已创建并进入新会话");
     } catch (err) {
       if (err instanceof RpcError) pendingCreate = undefined;
-      const raw = err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err);
+      const raw =
+        err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err);
       setCreateError(explainError(raw));
     } finally {
       setCreating(false);
@@ -285,14 +295,19 @@ export function useSessionCrud(opts: {
     const target = renameTarget();
     const title = renameText().trim();
     if (!target || renaming() || !title) return;
-    if (title === target.title) { setRenameTarget(null); return; }
+    if (title === target.title) {
+      setRenameTarget(null);
+      return;
+    }
     setRenaming(true);
     try {
-      const res = await opts.safeRpc(() => opts.client.mutate<{ seq?: string }>("session.update", {
-        session_id: target.session_id,
-        expected_seq: opts.sessionRevisions.next(target.session_id, target.lastSeq),
-        patch: { title },
-      }));
+      const res = await opts.safeRpc(() =>
+        opts.client.mutate<{ seq?: string }>("session.update", {
+          session_id: target.session_id,
+          expected_seq: opts.sessionRevisions.next(target.session_id, target.lastSeq),
+          patch: { title },
+        }),
+      );
       if (res.ok) {
         if (res.value?.seq) opts.sessionRevisions.acknowledge(target.session_id, res.value.seq);
         setRenameTarget(null);
@@ -309,11 +324,13 @@ export function useSessionCrud(opts: {
     if (!s || updatingSession()) return;
     setUpdatingSession(true);
     try {
-      const res = await opts.safeRpc(() => opts.client.mutate<{ seq: string }>("session.update", {
-        session_id: s.session_id,
-        expected_seq: opts.sessionRevisions.next(s.session_id, s.lastSeq),
-        patch,
-      }));
+      const res = await opts.safeRpc(() =>
+        opts.client.mutate<{ seq: string }>("session.update", {
+          session_id: s.session_id,
+          expected_seq: opts.sessionRevisions.next(s.session_id, s.lastSeq),
+          patch,
+        }),
+      );
       if (res.ok) {
         opts.sessionRevisions.acknowledge(s.session_id, res.value.seq);
         if (!Object.hasOwn(patch, "ultra")) {
@@ -332,11 +349,7 @@ export function useSessionCrud(opts: {
     }
   };
 
-  const handleTogglePin = async (
-    targetKind: "message" | "file_slice" | "note",
-    targetId: string,
-    pinned: boolean,
-  ) => {
+  const handleTogglePin = async (targetKind: "message" | "file_slice" | "note", targetId: string, pinned: boolean) => {
     const s = opts.activeSession();
     if (!s) return;
     await opts.safeRpc(() =>
@@ -354,19 +367,21 @@ export function useSessionCrud(opts: {
     setSubmittingPermissions((prev) => ({ ...prev, [permissionId]: true }));
     try {
       const reply = await opts.safeRpc(() =>
-        opts.client.mutate(
-          "permission.reply",
-          { permission_id: permissionId, decision, ...(rule ? { rule } : {}) },
-          { dedupeKey: `permission.reply:${permissionId}` },
-        ).catch((err) => {
-          if (err instanceof RpcError && err.codeName === "NOT_FOUND") {
-            expired = true;
-            opts.dispatch({ type: "permission.expired", permissionId });
-            opts.setActionFeedback("这个审批已失效");
-            return;
-          }
-          throw err;
-        }),
+        opts.client
+          .mutate(
+            "permission.reply",
+            { permission_id: permissionId, decision, ...(rule ? { rule } : {}) },
+            { dedupeKey: `permission.reply:${permissionId}` },
+          )
+          .catch((err) => {
+            if (err instanceof RpcError && err.codeName === "NOT_FOUND") {
+              expired = true;
+              opts.dispatch({ type: "permission.expired", permissionId });
+              opts.setActionFeedback("这个审批已失效");
+              return;
+            }
+            throw err;
+          }),
       );
       if (reply.ok && !expired) opts.setActionFeedback(permissionReplyFeedback(decision));
     } finally {
@@ -378,10 +393,15 @@ export function useSessionCrud(opts: {
     }
   };
 
-  const canForkSession = createMemo(() =>
-    opts.ready() &&
-    !!opts.activeSession() &&
-    supportsRpcMethod(opts.state().connection.advertisedMethods, opts.state().connection.unsupportedMethods, "session.fork"),
+  const canForkSession = createMemo(
+    () =>
+      opts.ready() &&
+      !!opts.activeSession() &&
+      supportsRpcMethod(
+        opts.state().connection.advertisedMethods,
+        opts.state().connection.unsupportedMethods,
+        "session.fork",
+      ),
   );
 
   const handleForkSession = async (fromSeq?: string, label?: string) => {
@@ -395,11 +415,13 @@ export function useSessionCrud(opts: {
     try {
       const baseTitle = (s.title || "会话").replace(/^⑂\s*分支：/, "");
       const title = `⑂ 分支：${baseTitle}${label ? ` (${label})` : ""}`;
-      const res = await opts.safeRpc(() => forkSessionRpc(opts.client, {
-        session_id: s.session_id,
-        ...(fromSeq ? { from_seq: fromSeq } : {}),
-        title,
-      }));
+      const res = await opts.safeRpc(() =>
+        forkSessionRpc(opts.client, {
+          session_id: s.session_id,
+          ...(fromSeq ? { from_seq: fromSeq } : {}),
+          title,
+        }),
+      );
       if (res.ok && res.value?.session_id) {
         const newId = res.value.session_id;
         opts.setSessionFilter("active");

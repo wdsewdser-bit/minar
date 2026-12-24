@@ -3,8 +3,7 @@
 // or hash/line mismatch.
 
 const IV = new Uint32Array([
-  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ]);
 
 const MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
@@ -93,13 +92,7 @@ function makeOutput(inputCv, blockWords, counter, blockLen, flags) {
 }
 
 function chainingValue(output) {
-  return compress(
-    output.inputCv,
-    output.blockWords,
-    output.counter,
-    output.blockLen,
-    output.flags,
-  ).subarray(0, 8);
+  return compress(output.inputCv, output.blockWords, output.counter, output.blockLen, output.flags).subarray(0, 8);
 }
 
 function parentOutput(leftCv, rightCv, flags) {
@@ -168,13 +161,7 @@ export function blake3Hex(input) {
     output = parentOutput(cvStack.pop(), chainingValue(output), 0);
   }
 
-  const rootWords = compress(
-    output.inputCv,
-    output.blockWords,
-    output.counter,
-    output.blockLen,
-    output.flags | ROOT,
-  );
+  const rootWords = compress(output.inputCv, output.blockWords, output.counter, output.blockLen, output.flags | ROOT);
   return wordsToHex32(rootWords);
 }
 
@@ -267,11 +254,7 @@ export function bashOutputMatches(raw) {
   for (let i = 0; i < BASH_FALSE_FLAGS.length; i++) {
     if (raw[BASH_FALSE_FLAGS[i]] !== false) return false;
   }
-  if (
-    typeof raw.stdout !== "string" ||
-    typeof raw.stderr !== "string" ||
-    typeof raw.output !== "string"
-  ) {
+  if (typeof raw.stdout !== "string" || typeof raw.stderr !== "string" || typeof raw.output !== "string") {
     return false;
   }
   const ref = raw.output_ref;
@@ -285,10 +268,7 @@ export function bashOutputMatches(raw) {
 
   const combinedBytes = Buffer.from(combined, "utf8");
   const expectedHash = blake3Hex(combinedBytes);
-  if (
-    ref.blake3 !== expectedHash ||
-    ref.rev_short !== expectedHash.slice(0, 8)
-  ) {
+  if (ref.blake3 !== expectedHash || ref.rev_short !== expectedHash.slice(0, 8)) {
     return false;
   }
   let suffix = raw.output.slice(combined.length);

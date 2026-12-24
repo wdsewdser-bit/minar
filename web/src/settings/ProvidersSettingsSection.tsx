@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
-import { AgyLogin, type AgyAction } from "../AgyLogin.tsx";
-import { ChatGptLogin, type ChatGptAction } from "../ChatGptLogin.tsx";
+import { type AgyAction, AgyLogin } from "../AgyLogin.tsx";
+import { type ChatGptAction, ChatGptLogin } from "../ChatGptLogin.tsx";
 import { ClaudeChannelSettings, type createChannelDraft } from "../ClaudeChannelSettings.tsx";
 import { ProvidersSection } from "../Providers.tsx";
 import type { ProviderStatus } from "../providerCore.ts";

@@ -1,11 +1,11 @@
-import { For, Show, createMemo, createSignal, type JSX } from "solid-js";
-import { sessionGroupPref, setSessionGroupPref, type SessionGroupPref } from "./prefs.ts";
+import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
+import { type SessionGroupPref, sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
 import { shortWorkspaceLabel } from "./state.tsx";
-import type { SessionView } from "./types.ts";
-import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
 import { sessionSortAtMs } from "./stateCore.ts";
-import { Dialog, Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 import { ThemeSwitcher } from "./ThemeSwitcher.tsx";
+import type { SessionView } from "./types.ts";
+import { Dialog, Icon, type MenuItem, MoreMenu } from "./ui.tsx";
+import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
 
 export interface SessionPanelProps {
   parts: { active: SessionView[]; archived: SessionView[] };
@@ -33,11 +33,19 @@ export interface SessionPanelProps {
  * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
  */
 const OFFLINE_HINT = "连接已断开：已加载的会话仍可浏览，恢复连接后再操作";
-const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [["time", "按时间"], ["project", "按项目"]];
+const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [
+  ["time", "按时间"],
+  ["project", "按项目"],
+];
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
 
-const PILL_EMPTY = { all: "还没有会话，点上方“新建会话”开始", running: "没有运行中的会话", attn: "没有等你批准的会话", auto: "没有自动化创建的会话" };
+const PILL_EMPTY = {
+  all: "还没有会话，点上方“新建会话”开始",
+  running: "没有运行中的会话",
+  attn: "没有等你批准的会话",
+  auto: "没有自动化创建的会话",
+};
 const META_ATTN = "等你批准";
 const META_RUN = "运行中";
 const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
@@ -64,14 +72,29 @@ export function SessionPanel(props: SessionPanelProps) {
     return [...base].sort((x, y) => order.get(projectOf(x))! - order.get(projectOf(y))!);
   });
   const byId = createMemo(() => new Map(list().map((s) => [s.session_id, s])));
-  const ids = createMemo(() => list().map((s) => s.session_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
-  const groupOf = (id: string) => sessionGroupPref() === "project" ? projectOf(byId().get(id)) : activityGroup(sessionSortAtMs(byId().get(id)), props.nowMs);
+  const ids = createMemo(() => list().map((s) => s.session_id), [], {
+    equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+  });
+  const groupOf = (id: string) =>
+    sessionGroupPref() === "project"
+      ? projectOf(byId().get(id))
+      : activityGroup(sessionSortAtMs(byId().get(id)), props.nowMs);
   const emptyText = () =>
-    query().trim() ? `没有匹配“${query().trim()}”的会话` : archivedView() ? "没有已归档的会话" : PILL_EMPTY[pillFilter()];
+    query().trim()
+      ? `没有匹配“${query().trim()}”的会话`
+      : archivedView()
+        ? "没有已归档的会话"
+        : PILL_EMPTY[pillFilter()];
 
   const menuFor = (s: SessionView): MenuItem[] => {
     const items: MenuItem[] = [
-      { label: "重命名", icon: "edit", disabled: props.offline, hint: props.offline ? OFFLINE_HINT : undefined, onSelect: () => props.onRename(s) },
+      {
+        label: "重命名",
+        icon: "edit",
+        disabled: props.offline,
+        hint: props.offline ? OFFLINE_HINT : undefined,
+        onSelect: () => props.onRename(s),
+      },
       {
         label: s.archived ? "取消归档" : "归档",
         icon: "archive",
@@ -94,7 +117,11 @@ export function SessionPanel(props: SessionPanelProps) {
   };
   /** 状态点：琥珀 = 等你批准，青 = 运行中，空心 = 其余 / Amber waits on you, teal is running, hollow otherwise. */
   const dot = (s: SessionView): [string, string] =>
-    s.pendingPermissions.length > 0 ? ["s-dot attn", "等你批准"] : s.activeRunId ? ["s-dot run-dot", "运行中"] : ["s-dot", ""];
+    s.pendingPermissions.length > 0
+      ? ["s-dot attn", "等你批准"]
+      : s.activeRunId
+        ? ["s-dot run-dot", "运行中"]
+        : ["s-dot", ""];
   // 固定结构：状态一个 span，其余合成一段文本；值不变时 Solid 不动 DOM，流式期间会话对象频繁更新也不重建。
   // Fixed shape: one status span plus one joined text node, so unchanged values leave the DOM alone while streaming.
   const metaStatus = (s: SessionView) => (s.pendingPermissions.length > 0 ? META_ATTN : s.activeRunId ? META_RUN : "");
@@ -112,7 +139,13 @@ export function SessionPanel(props: SessionPanelProps) {
         type="button"
         class="new-session"
         disabled={props.offline || props.creating || props.createUnsupported}
-        title={props.offline ? OFFLINE_HINT : props.createUnsupported ? "当前服务不支持新建会话（session.create 不可用）" : "新建会话（Ctrl+Shift+O）"}
+        title={
+          props.offline
+            ? OFFLINE_HINT
+            : props.createUnsupported
+              ? "当前服务不支持新建会话（session.create 不可用）"
+              : "新建会话（Ctrl+Shift+O）"
+        }
         onClick={props.onCreate}
       >
         <span class="new-session-left">
@@ -121,27 +154,80 @@ export function SessionPanel(props: SessionPanelProps) {
         </span>
         <span class="kbd mono">⇧⌘O</span>
       </button>
-      <Show when={props.createUnsupported}><p class="hint warn-text">当前服务不支持新建会话</p></Show>
+      <Show when={props.createUnsupported}>
+        <p class="hint warn-text">当前服务不支持新建会话</p>
+      </Show>
       <label class="search">
         <Icon name="search" size={15} />
-        <input type="search" data-session-search aria-label="搜索会话" placeholder="搜索会话、目录或分支…" title="搜索会话" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+        <input
+          type="search"
+          data-session-search
+          aria-label="搜索会话"
+          placeholder="搜索会话、目录或分支…"
+          title="搜索会话"
+          value={query()}
+          onInput={(e) => setQuery(e.currentTarget.value)}
+        />
       </label>
       <Show when={!archivedView()}>
         <div class="filter-strip" role="tablist" aria-label="会话筛选">
-          <button type="button" role="tab" aria-selected={pillFilter() === "all"} class={`filter-pill${pillFilter() === "all" ? " active" : ""}`} onClick={() => setPillFilter("all")}>全部</button>
-          <button type="button" role="tab" aria-selected={pillFilter() === "running"} class={`filter-pill${pillFilter() === "running" ? " active" : ""}`} onClick={() => setPillFilter("running")}>运行{runningCount() ? ` ${runningCount()}` : ""}</button>
-          <button type="button" role="tab" aria-selected={pillFilter() === "attn"} class={`filter-pill${pillFilter() === "attn" ? " active" : ""}`} onClick={() => setPillFilter("attn")}>待批{attnCount() ? ` ${attnCount()}` : ""}</button>
-          <button type="button" role="tab" aria-selected={pillFilter() === "auto"} class={`filter-pill${pillFilter() === "auto" ? " active" : ""}`} onClick={() => setPillFilter("auto")}>自动</button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={pillFilter() === "all"}
+            class={`filter-pill${pillFilter() === "all" ? " active" : ""}`}
+            onClick={() => setPillFilter("all")}
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={pillFilter() === "running"}
+            class={`filter-pill${pillFilter() === "running" ? " active" : ""}`}
+            onClick={() => setPillFilter("running")}
+          >
+            运行{runningCount() ? ` ${runningCount()}` : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={pillFilter() === "attn"}
+            class={`filter-pill${pillFilter() === "attn" ? " active" : ""}`}
+            onClick={() => setPillFilter("attn")}
+          >
+            待批{attnCount() ? ` ${attnCount()}` : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={pillFilter() === "auto"}
+            class={`filter-pill${pillFilter() === "auto" ? " active" : ""}`}
+            onClick={() => setPillFilter("auto")}
+          >
+            自动
+          </button>
         </div>
       </Show>
       <div class="side-head">
         <Show when={archivedView()} fallback={<span>会话</span>}>
-          <button type="button" class="archived-back" onClick={() => props.onFilter("active")}><Icon name="back" size={13} /><span>已归档</span></button>
+          <button type="button" class="archived-back" onClick={() => props.onFilter("active")}>
+            <Icon name="back" size={13} />
+            <span>已归档</span>
+          </button>
         </Show>
         <div class="segmented mini" role="radiogroup" aria-label="会话分组方式">
           <For each={GROUPS}>
             {([key, label]) => (
-              <button type="button" role="radio" aria-checked={sessionGroupPref() === key} class={sessionGroupPref() === key ? "on" : ""} onClick={() => setSessionGroupPref(key)}>{label}</button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={sessionGroupPref() === key}
+                class={sessionGroupPref() === key ? "on" : ""}
+                onClick={() => setSessionGroupPref(key)}
+              >
+                {label}
+              </button>
             )}
           </For>
         </div>
@@ -162,17 +248,40 @@ export function SessionPanel(props: SessionPanelProps) {
                         type="button"
                         class="session-main"
                         aria-current={id === props.activeSessionId ? "true" : undefined}
-                        title={sess().lastActivityAtMs ? `最近活跃：${new Date(sess().lastActivityAtMs!).toLocaleString("zh-CN")}` : undefined}
+                        title={
+                          sess().lastActivityAtMs
+                            ? `最近活跃：${new Date(sess().lastActivityAtMs!).toLocaleString("zh-CN")}`
+                            : undefined
+                        }
                         onClick={() => props.onSelect(sess())}
                       >
-                        <span class={dot(sess())[0]} role={dot(sess())[1] ? "img" : undefined} aria-label={dot(sess())[1] || undefined} />
-                        <span class="session-title"><Show when={sess().origin === "auto_makefun" || sess().origin === "automation"}><small class="origin-tag" title="定时自动化会话">自动 · </small></Show>{sess().title || "未命名会话"}</span>
+                        <span
+                          class={dot(sess())[0]}
+                          role={dot(sess())[1] ? "img" : undefined}
+                          aria-label={dot(sess())[1] || undefined}
+                        />
+                        <span class="session-title">
+                          <Show when={sess().origin === "auto_makefun" || sess().origin === "automation"}>
+                            <small class="origin-tag" title="定时自动化会话">
+                              自动 ·{" "}
+                            </small>
+                          </Show>
+                          {sess().title || "未命名会话"}
+                        </span>
                         <span class="session-when">{relativeTime(sess().lastActivityAtMs, props.nowMs)}</span>
                         <Show when={metaStatus(sess()) || metaRest(sess())}>
-                          <span class="session-meta"><Show when={metaStatus(sess())}>{(st) => <span class={metaClass(st())}>{st()}</span>}</Show>{metaStatus(sess()) && metaRest(sess()) ? " · " : ""}{metaRest(sess())}</span>
+                          <span class="session-meta">
+                            <Show when={metaStatus(sess())}>{(st) => <span class={metaClass(st())}>{st()}</span>}</Show>
+                            {metaStatus(sess()) && metaRest(sess()) ? " · " : ""}
+                            {metaRest(sess())}
+                          </span>
                         </Show>
                       </button>
-                      <MoreMenu ariaLabel={`会话操作：${sess().title || "未命名会话"}`} triggerClass="icon-btn more-btn row-more" items={menuFor(sess())} />
+                      <MoreMenu
+                        ariaLabel={`会话操作：${sess().title || "未命名会话"}`}
+                        triggerClass="icon-btn more-btn row-more"
+                        items={menuFor(sess())}
+                      />
                     </div>
                   </>
                 )}
@@ -182,7 +291,9 @@ export function SessionPanel(props: SessionPanelProps) {
         </For>
         <Show when={!archivedView() && props.parts.archived.length > 0 && !query().trim()}>
           <button type="button" class="archived-toggle" onClick={() => props.onFilter("archived")}>
-            <Icon name="archive" size={15} /><span>已归档</span><span class="count">{props.parts.archived.length}</span>
+            <Icon name="archive" size={15} />
+            <span>已归档</span>
+            <span class="count">{props.parts.archived.length}</span>
           </button>
         </Show>
       </div>
@@ -215,7 +326,15 @@ export function GlobalActions(props: {
       </Show>
       {props.quota}
       <div class="foot-bar">
-        <button type="button" class={props.settingsActive ? "nav-item foot-btn on" : "nav-item foot-btn"} aria-current={props.settingsActive ? "page" : undefined} onClick={props.onSettings}><Icon name="gear" size={15} /><span>设置</span></button>
+        <button
+          type="button"
+          class={props.settingsActive ? "nav-item foot-btn on" : "nav-item foot-btn"}
+          aria-current={props.settingsActive ? "page" : undefined}
+          onClick={props.onSettings}
+        >
+          <Icon name="gear" size={15} />
+          <span>设置</span>
+        </button>
         <ThemeSwitcher />
       </div>
     </nav>
@@ -251,15 +370,42 @@ export function LogoutButton(props: { ready: boolean; onLogout: () => Promise<vo
   };
   return (
     <>
-      <button type="button" class="btn-danger-ghost btn-sm" disabled={!props.ready} title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"} onClick={openLogout}><Icon name="logout" size={15} /><span>注销这台设备</span></button>
+      <button
+        type="button"
+        class="btn-danger-ghost btn-sm"
+        disabled={!props.ready}
+        title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"}
+        onClick={openLogout}
+      >
+        <Icon name="logout" size={15} />
+        <span>注销这台设备</span>
+      </button>
       <Show when={confirmLogout()}>
-        <Dialog title="确认注销？" busy={loggingOut()} onClose={closeLogout} footer={<>
-          <button type="button" class="btn-ghost" disabled={loggingOut()} onClick={closeLogout}>取消</button>
-          <button type="button" class="btn-danger" disabled={!props.ready || loggingOut()} onClick={() => void doLogout()}>{loggingOut() ? "注销中…" : "确认注销"}</button>
-        </>}>
+        <Dialog
+          title="确认注销？"
+          busy={loggingOut()}
+          onClose={closeLogout}
+          footer={
+            <>
+              <button type="button" class="btn-ghost" disabled={loggingOut()} onClick={closeLogout}>
+                取消
+              </button>
+              <button
+                type="button"
+                class="btn-danger"
+                disabled={!props.ready || loggingOut()}
+                onClick={() => void doLogout()}
+              >
+                {loggingOut() ? "注销中…" : "确认注销"}
+              </button>
+            </>
+          }
+        >
           <p>注销会撤销当前设备的登录凭据并断开连接。再次使用需要重新登录或配对。</p>
           <Show when={logoutError()}>
-            <p class="inline-alert" role="alert">{logoutError()}</p>
+            <p class="inline-alert" role="alert">
+              {logoutError()}
+            </p>
           </Show>
         </Dialog>
       </Show>

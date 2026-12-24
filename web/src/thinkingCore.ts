@@ -31,7 +31,10 @@ export function thinkingBlocks(text: string): ThinkingBlock[] {
   const blocks: ThinkingBlock[] = [];
   let buffer: string[] = [];
   const flush = () => {
-    const body = buffer.join("\n").replace(/^\s*\n/, "").replace(/\s+$/, "");
+    const body = buffer
+      .join("\n")
+      .replace(/^\s*\n/, "")
+      .replace(/\s+$/, "");
     if (body) blocks.push({ kind: "text", text: body });
     buffer = [];
   };
@@ -47,7 +50,11 @@ export function thinkingBlocks(text: string): ThinkingBlock[] {
 }
 
 const clip = (line: string, max: number) => (line.length > max ? line.slice(0, max) + "…" : line);
-const unbold = (line: string) => line.replace(/\*\*([^*\n]+?)\*\*/g, "$1").replace(/^\*\*(?=\S)/, "").trim();
+const unbold = (line: string) =>
+  line
+    .replace(/\*\*([^*\n]+?)\*\*/g, "$1")
+    .replace(/^\*\*(?=\S)/, "")
+    .trim();
 
 /**
  * 折叠摘要：流式时取最新一段的标题（没有标题就取最后一行），完成后取第一段标题或首行。
@@ -58,7 +65,10 @@ const unbold = (line: string) => line.replace(/\*\*([^*\n]+?)\*\*/g, "$1").repla
 export function thinkingPreview(text: string, live?: boolean, max = 80): string {
   if (live) {
     const tail = normalizeThinking(text.trimEnd().slice(-4000));
-    const lines = tail.split("\n").map((l) => l.trim()).filter(Boolean);
+    const lines = tail
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
     for (let i = lines.length - 1; i >= 0; i--) {
       const heading = HEADING_LINE.exec(lines[i]);
       if (heading) return clip(heading[1].trim(), max);

@@ -1,5 +1,15 @@
 import { retryWhileDraining } from "./hotRetry.ts";
-import { randomUuid } from "./uuid.ts";
+import { type AuthProbeResult, probeAuthSession } from "./rpc/auth.ts";
+import { type AssembledBaseline, BaselineAssembler, IncompleteBaselineError } from "./rpc/baseline.ts";
+import {
+  canonicalJson,
+  DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
+  decompressGzipFrame,
+  RPC_SUBPROTOCOL,
+  RpcError,
+  RpcUnconfirmedError,
+  supportsGzipDecompression,
+} from "./rpc/codec.ts";
 import type {
   Cursor,
   DurableEvent,
@@ -9,64 +19,47 @@ import type {
   SnapshotChunk,
   StreamDelta,
 } from "./types.ts";
-import {
-  DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
-  RPC_SUBPROTOCOL,
-  RpcError,
-  RpcUnconfirmedError,
-  canonicalJson,
-  decompressGzipFrame,
-  supportsGzipDecompression,
-} from "./rpc/codec.ts";
-import {
-  BaselineAssembler,
-  IncompleteBaselineError,
-  type AssembledBaseline,
-} from "./rpc/baseline.ts";
-import {
-  probeAuthSession,
-  type AuthProbeResult,
-} from "./rpc/auth.ts";
+import { randomUuid } from "./uuid.ts";
 
 export {
+  type AuthProbeResult,
+  fetchAuthSession,
+  logoutSession,
+  pairConsume,
+  probeAuthSession,
+} from "./rpc/auth.ts";
+export {
+  type AssembledBaseline,
+  BaselineAssembler,
+} from "./rpc/baseline.ts";
+export {
+  canonicalJson,
+  DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
   RPC_SUBPROTOCOL,
   RpcError,
   RpcUnconfirmedError,
-  canonicalJson,
-  DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
   supportsGzipDecompression,
 } from "./rpc/codec.ts";
 export {
-  BaselineAssembler,
-  type AssembledBaseline,
-} from "./rpc/baseline.ts";
-export {
-  probeAuthSession,
-  fetchAuthSession,
-  pairConsume,
-  logoutSession,
-  type AuthProbeResult,
-} from "./rpc/auth.ts";
-export {
-  SESSION_DIRECTORY_LIMIT,
-  directoryReplyIsCurrent,
-  refreshProviderCatalog,
   bootstrapSessionSubscription,
+  type CatalogTargets,
+  directoryReplyIsCurrent,
+  readArchivedSession,
   readOlderTimeline,
-  readToolContent,
   readSessionEventsNewestFirst,
   readSessionEventsSince,
-  readArchivedSession,
+  readToolContent,
+  refreshProviderCatalog,
+  SESSION_DIRECTORY_LIMIT,
   type SessionDirectory,
-  type CatalogTargets,
 } from "./rpc/history.ts";
 export {
-  SEND_RETRY_MAX_MS,
-  isTransientDisconnectError,
-  sendComposerDraft,
-  interruptTurn,
   type ComposerSendParams,
+  interruptTurn,
+  isTransientDisconnectError,
+  SEND_RETRY_MAX_MS,
   type SendRetryOptions,
+  sendComposerDraft,
 } from "./rpc/turn.ts";
 
 export interface WsLike {
@@ -178,14 +171,18 @@ export class HarnessRpcClient {
   connect(): Promise<InitializeResult> {
     if (this.isConnected) return Promise.resolve(this.initResult!);
     if (this.connecting) return this.connecting;
-    const promise=this.openConnection();
-    this.connecting=promise;
-    void promise.finally(()=>{if(this.connecting===promise)this.connecting=null;}).catch(()=>{});
+    const promise = this.openConnection();
+    this.connecting = promise;
+    void promise
+      .finally(() => {
+        if (this.connecting === promise) this.connecting = null;
+      })
+      .catch(() => {});
     return promise;
   }
 
   private openConnection(): Promise<InitializeResult> {
-    if(this.ws) this.disconnect();
+    if (this.ws) this.disconnect();
     if (this.manualClose) this.replayFailures = 0;
     this.manualClose = false;
     if (this.reconnectTimer) {
@@ -211,7 +208,7 @@ export class HarnessRpcClient {
       let decodeFailed = false;
 
       const onOpen = () => {
-        if(this.ws!==ws)return;
+        if (this.ws !== ws) return;
         opened = true;
         const features = [
           "ephemeral_blocks_v1",
@@ -231,7 +228,7 @@ export class HarnessRpcClient {
           client_instance_id: this.clientInstanceId,
         })
           .then((res) => {
-            if(this.ws!==ws)return;
+            if (this.ws !== ws) return;
             this.initResult = res;
             this.unsupportedMethods.clear();
             this.reconnectAttempts = 0;
@@ -241,7 +238,13 @@ export class HarnessRpcClient {
             resolve(res);
           })
           .catch((err) => {
-            if(this.ws!==ws){if(!settled){settled=true;reject(err);}return;}
+            if (this.ws !== ws) {
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+              return;
+            }
             this.opts.onStatusChange?.("error", err instanceof Error ? err.message : String(err));
             if (!settled) {
               settled = true;
@@ -271,9 +274,8 @@ export class HarnessRpcClient {
         this.frameQueue = this.frameQueue
           .then(async () => {
             if (this.ws !== ws || decodeFailed) return;
-            const text = typeof data === "string"
-              ? data
-              : await decompressGzipFrame(data, this.maxDecompressedFrameBytes());
+            const text =
+              typeof data === "string" ? data : await decompressGzipFrame(data, this.maxDecompressedFrameBytes());
             if (this.ws !== ws || decodeFailed) return;
             this.handleRawMessage(text);
           })
@@ -288,16 +290,23 @@ export class HarnessRpcClient {
       };
 
       const onError = () => {
-        if(this.ws!==ws)return;
+        if (this.ws !== ws) return;
         this.opts.onStatusChange?.("error", "WebSocket error");
       };
 
       const onClose = (ev: { code?: number; reason?: string }) => {
-        if(this.ws!==ws){if(!settled){settled=true;reject(new Error("Connection replaced"));}return;}
+        if (this.ws !== ws) {
+          if (!settled) {
+            settled = true;
+            reject(new Error("Connection replaced"));
+          }
+          return;
+        }
         if (ev?.code === 4401) this.discardPartialBaseline();
         else if (this.subscribePhase === "baseline_pending") {
           const init = this.initResult;
-          if (init?.capabilities.baseline_resume_v1 && this.assembler.retainCheckpoint()) this.partialBaselineEpoch = init.log_epoch;
+          if (init?.capabilities.baseline_resume_v1 && this.assembler.retainCheckpoint())
+            this.partialBaselineEpoch = init.log_epoch;
           else this.discardPartialBaseline();
         }
         // While idle (handshake/catalog bootstrap), keep the previous checkpoint for the next retry.
@@ -353,7 +362,8 @@ export class HarnessRpcClient {
     this.discardPartialBaseline();
     this.subscribePhase = "idle";
     this.timelineSync?.reject(new Error("Connection disconnected"));
-    for (const pending of this.pending.values()) pending.reject(new RpcUnconfirmedError(pending.method, "Connection disconnected"));
+    for (const pending of this.pending.values())
+      pending.reject(new RpcUnconfirmedError(pending.method, "Connection disconnected"));
     this.pending.clear();
     this.inFlightMutations.clear();
     this.liveBases.clear();
@@ -399,10 +409,7 @@ export class HarnessRpcClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer || this.manualClose) return;
-    const delay = Math.min(
-      this.baseReconnectMs * Math.pow(2, this.reconnectAttempts),
-      this.maxReconnectMs,
-    );
+    const delay = Math.min(this.baseReconnectMs * Math.pow(2, this.reconnectAttempts), this.maxReconnectMs);
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -434,8 +441,10 @@ export class HarnessRpcClient {
     const run = async () => {
       while (this.isConnected) {
         const target = this.timelineTarget;
-        const same = target === null ? this.subscribedSessions.length === 0
-          : this.subscribedSessions.length === 1 && this.subscribedSessions[0] === target;
+        const same =
+          target === null
+            ? this.subscribedSessions.length === 0
+            : this.subscribedSessions.length === 1 && this.subscribedSessions[0] === target;
         const force = this.timelineBaselineRequested;
         this.timelineBaselineRequested = false;
         if (same && this.subscribePhase === "live" && !force) return;
@@ -443,7 +452,9 @@ export class HarnessRpcClient {
           this.appliedCursor = null;
           this.discardPartialBaseline();
         }
-        const synced = new Promise<void>((resolve, reject) => { this.timelineSync = { resolve, reject }; });
+        const synced = new Promise<void>((resolve, reject) => {
+          this.timelineSync = { resolve, reject };
+        });
         try {
           await Promise.all([this.subscribe(target ? [target] : [], true), synced]);
         } finally {
@@ -453,7 +464,11 @@ export class HarnessRpcClient {
       }
     };
     // Set the in-flight marker before a synchronous WebSocket callback can reenter.
-    this.timelineInFlight = Promise.resolve().then(run).finally(() => { this.timelineInFlight = null; });
+    this.timelineInFlight = Promise.resolve()
+      .then(run)
+      .finally(() => {
+        this.timelineInFlight = null;
+      });
     return this.timelineInFlight;
   }
 
@@ -471,16 +486,23 @@ export class HarnessRpcClient {
     includeGlobal = true,
   ): Promise<{ subscription_key: string; mode: "baseline" | "resume"; cut_gseq: string }> {
     const sessions = Array.from(new Set(sessionIds)).sort();
-    const same = this.includeGlobal === includeGlobal && sessions.length === this.subscribedSessions.length &&
+    const same =
+      this.includeGlobal === includeGlobal &&
+      sessions.length === this.subscribedSessions.length &&
       sessions.every((id, index) => this.subscribedSessions[index] === id);
-    const checkpoint = same && this.initResult?.capabilities.baseline_resume_v1 &&
-      this.partialBaselineEpoch === this.initResult.log_epoch ? this.assembler.retainCheckpoint() : undefined;
+    const checkpoint =
+      same &&
+      this.initResult?.capabilities.baseline_resume_v1 &&
+      this.partialBaselineEpoch === this.initResult.log_epoch
+        ? this.assembler.retainCheckpoint()
+        : undefined;
     this.subscribedSessions = sessions;
     this.includeGlobal = includeGlobal;
     if (!checkpoint) this.discardPartialBaseline();
 
     const canResume =
-      !checkpoint && this.appliedCursor !== null &&
+      !checkpoint &&
+      this.appliedCursor !== null &&
       this.initResult !== null &&
       this.appliedCursor.log_epoch === this.initResult.log_epoch;
 
@@ -497,9 +519,7 @@ export class HarnessRpcClient {
       } catch (err) {
         if (
           err instanceof RpcError &&
-          (err.codeName === "CURSOR_EXPIRED" ||
-            err.codeName === "RESET_REQUIRED" ||
-            err.codeName === "CURSOR_AHEAD")
+          (err.codeName === "CURSOR_EXPIRED" || err.codeName === "RESET_REQUIRED" || err.codeName === "CURSOR_AHEAD")
         ) {
           this.appliedCursor = null;
         } else {
@@ -517,7 +537,10 @@ export class HarnessRpcClient {
         return await this.call("event.subscribe", { ...params, baseline_checkpoint: checkpoint });
       } catch (err) {
         // A restarted server or a pruned log can no longer honor the fixed cut.
-        if (!(err instanceof RpcError) || !["RESET_REQUIRED", "CURSOR_EXPIRED", "CURSOR_AHEAD"].includes(err.codeName)) {
+        if (
+          !(err instanceof RpcError) ||
+          !["RESET_REQUIRED", "CURSOR_EXPIRED", "CURSOR_AHEAD"].includes(err.codeName)
+        ) {
           this.subscribePhase = "idle";
           throw err;
         }
@@ -541,14 +564,41 @@ export class HarnessRpcClient {
     this.subscribedSessions = this.subscribedSessions.filter((id) => !dropSet.has(id));
   }
 
-  listModels(providerId?:string,includeDisabled=false) {return this.call<import("./types.ts").ModelListResponse>("model.list",{provider_id:providerId,include_disabled:includeDisabled});}
-  setModelEnabled(providerId:string,modelId:string,enabled:boolean) {return this.call("model.set_enabled",{provider_id:providerId,model_id:modelId,enabled});}
-  setProviderContextWindow(providerId:string,contextWindow:number|null) {return this.call("provider.set_context_window",{provider_id:providerId,context_window:contextWindow});}
-  setModelContextWindow(providerId:string,modelId:string,contextWindow:number|null) {return this.call("model.set_enabled",{provider_id:providerId,model_id:modelId,override:{context_window:contextWindow}});}
-  setModelMaxOutput(providerId:string,modelId:string,maxOutputTokens:number|null) {return this.call("model.set_enabled",{provider_id:providerId,model_id:modelId,override:{max_output_tokens:maxOutputTokens}});}
-  deleteProvider(providerId:string,force=false) {return this.call<import("./types.ts").ProviderDeleteResult>("provider.delete",{provider_id:providerId,force});}
-  deleteDecisionKey(keyId:string) {return this.call("decision.key.delete",{key_id:keyId});}
-  usage(sessionId:string) {return this.call<import("./types.ts").UsageResult>("usage.get",{session_id:sessionId});}
+  listModels(providerId?: string, includeDisabled = false) {
+    return this.call<import("./types.ts").ModelListResponse>("model.list", {
+      provider_id: providerId,
+      include_disabled: includeDisabled,
+    });
+  }
+  setModelEnabled(providerId: string, modelId: string, enabled: boolean) {
+    return this.call("model.set_enabled", { provider_id: providerId, model_id: modelId, enabled });
+  }
+  setProviderContextWindow(providerId: string, contextWindow: number | null) {
+    return this.call("provider.set_context_window", { provider_id: providerId, context_window: contextWindow });
+  }
+  setModelContextWindow(providerId: string, modelId: string, contextWindow: number | null) {
+    return this.call("model.set_enabled", {
+      provider_id: providerId,
+      model_id: modelId,
+      override: { context_window: contextWindow },
+    });
+  }
+  setModelMaxOutput(providerId: string, modelId: string, maxOutputTokens: number | null) {
+    return this.call("model.set_enabled", {
+      provider_id: providerId,
+      model_id: modelId,
+      override: { max_output_tokens: maxOutputTokens },
+    });
+  }
+  deleteProvider(providerId: string, force = false) {
+    return this.call<import("./types.ts").ProviderDeleteResult>("provider.delete", { provider_id: providerId, force });
+  }
+  deleteDecisionKey(keyId: string) {
+    return this.call("decision.key.delete", { key_id: keyId });
+  }
+  usage(sessionId: string) {
+    return this.call<import("./types.ts").UsageResult>("usage.get", { session_id: sessionId });
+  }
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (!this.ws || this.ws.readyState !== 1) {
       return Promise.reject(new Error("WebSocket is not open"));
@@ -567,8 +617,14 @@ export class HarnessRpcClient {
       }, this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       this.pending.set(id, {
         method,
-        resolve: value => { clearTimeout(timer); resolve(value as T); },
-        reject: err => { clearTimeout(timer); reject(err); },
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       try {
         this.ws!.send(payload);
@@ -599,7 +655,10 @@ export class HarnessRpcClient {
       },
     };
     // Same command id on every retry, so the server replays an already-accepted command.
-    const issue = options?.retryDraining === false ? this.call<T>(method, params) : retryWhileDraining(() => this.call<T>(method, params));
+    const issue =
+      options?.retryDraining === false
+        ? this.call<T>(method, params)
+        : retryWhileDraining(() => this.call<T>(method, params));
     const promise = issue.finally(() => {
       if (this.inFlightMutations.get(dedupeKey) === promise) this.inFlightMutations.delete(dedupeKey);
     });
@@ -649,9 +708,7 @@ export class HarnessRpcClient {
       this.pending.delete(String(msg.id));
       if ("error" in msg && msg.error) {
         const code = Number(msg.error.code ?? -32603);
-        const codeName = String(
-          msg.error.data?.code_name ?? msg.error.message ?? "INTERNAL_ERROR",
-        );
+        const codeName = String(msg.error.data?.code_name ?? msg.error.message ?? "INTERNAL_ERROR");
         const err = new RpcError(code, codeName, req.method, msg.error.message);
         if (err.isCapabilityUnsupported) {
           this.unsupportedMethods.add(req.method);
@@ -681,13 +738,23 @@ export class HarnessRpcClient {
     const isCanonical = (s: string) => /^(0|[1-9][0-9]*)$/.test(s);
     const gt = (a: string, b: string) => a.length > b.length || (a.length === b.length && a > b);
     if (!prev || prev.session_id !== d.session_id || prev.rev !== d.base_rev) {
-      const forwardGap = isCanonical(d.base_rev) && (
-        (!prev && d.base_rev !== "0") ||
-        (!!prev && prev.session_id === d.session_id && isCanonical(prev.rev) && gt(d.base_rev, prev.rev))
-      );
-      if (forwardGap && this.isConnected && this.subscribePhase === "live" && this.timelineTarget === d.session_id && !this.liveResyncPending) {
+      const forwardGap =
+        isCanonical(d.base_rev) &&
+        ((!prev && d.base_rev !== "0") ||
+          (!!prev && prev.session_id === d.session_id && isCanonical(prev.rev) && gt(d.base_rev, prev.rev)));
+      if (
+        forwardGap &&
+        this.isConnected &&
+        this.subscribePhase === "live" &&
+        this.timelineTarget === d.session_id &&
+        !this.liveResyncPending
+      ) {
         this.liveResyncPending = true;
-        void this.rebaselineTimeline().catch(() => {}).finally(() => { this.liveResyncPending = false; });
+        void this.rebaselineTimeline()
+          .catch(() => {})
+          .finally(() => {
+            this.liveResyncPending = false;
+          });
       }
       return;
     }
@@ -700,8 +767,14 @@ export class HarnessRpcClient {
       rev: d.rev,
       text: apply(prev.text, d.text),
       reasoning: d.reasoning ? apply(prev.reasoning ?? "", d.reasoning) : prev.reasoning,
-      thinking_tokens: d.thinking_tokens !== undefined ? (d.thinking_tokens > 0 ? d.thinking_tokens : undefined) : prev.thinking_tokens,
-      updated_at_ms: d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev.updated_at_ms,
+      thinking_tokens:
+        d.thinking_tokens !== undefined
+          ? d.thinking_tokens > 0
+            ? d.thinking_tokens
+            : undefined
+          : prev.thinking_tokens,
+      updated_at_ms:
+        d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev.updated_at_ms,
     };
     this.rememberLive(block);
     this.opts.onNotification?.({ type: "stream.snapshot", block });
@@ -719,9 +792,14 @@ export class HarnessRpcClient {
   private commitBaseline(logEpoch: string): void {
     const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
     this.partialBaselineEpoch = undefined;
-    this.deliverTimeline({ type: "baseline.commit", baseline, logEpoch }, {
-      subscription_key: baseline.subscriptionKey, log_epoch: logEpoch, gseq: baseline.cutGseq,
-    });
+    this.deliverTimeline(
+      { type: "baseline.commit", baseline, logEpoch },
+      {
+        subscription_key: baseline.subscriptionKey,
+        log_epoch: logEpoch,
+        gseq: baseline.cutGseq,
+      },
+    );
     for (const block of baseline.liveBlocks) this.rememberLive(block);
     this.subscribePhase = "live";
     this.replayFailures = 0;
@@ -744,8 +822,10 @@ export class HarnessRpcClient {
           this.assembler.markSynced(subKey, gseq);
           if (this.assembler.isReady()) this.commitBaseline(epoch);
         } else {
-          this.deliverTimeline({ type: "resume.synced", subscriptionKey: subKey, gseq, logEpoch: epoch },
-            { subscription_key: subKey, log_epoch: epoch, gseq });
+          this.deliverTimeline(
+            { type: "resume.synced", subscriptionKey: subKey, gseq, logEpoch: epoch },
+            { subscription_key: subKey, log_epoch: epoch, gseq },
+          );
           this.subscribePhase = "live";
           this.replayFailures = 0;
           this.timelineSync?.resolve();
@@ -756,14 +836,19 @@ export class HarnessRpcClient {
         const subKey = String(params.subscription_key ?? "");
         const gseq = String(params.gseq ?? "0");
         const epoch = String(params.log_epoch ?? logEpoch);
-        this.deliverTimeline({ type: "watermark", subscriptionKey: subKey, gseq, logEpoch: epoch },
-          { subscription_key: subKey, log_epoch: epoch, gseq });
+        this.deliverTimeline(
+          { type: "watermark", subscriptionKey: subKey, gseq, logEpoch: epoch },
+          { subscription_key: subKey, log_epoch: epoch, gseq },
+        );
         this.subscribePhase = "live";
         break;
       }
       case "event": {
         const evt = params as DurableEvent;
-        const advance = this.subscribePhase === "live" && this.appliedCursor && evt.gseq &&
+        const advance =
+          this.subscribePhase === "live" &&
+          this.appliedCursor &&
+          evt.gseq &&
           BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq);
         const cursor = advance && this.appliedCursor ? { ...this.appliedCursor, gseq: evt.gseq } : this.appliedCursor;
         this.deliverTimeline({ type: "event", event: evt }, cursor);

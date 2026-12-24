@@ -1,10 +1,12 @@
-declare const __HARNESS_WEB_COMMIT__:string;
-export const webCommit=typeof __HARNESS_WEB_COMMIT__==="undefined"?"unknown":__HARNESS_WEB_COMMIT__;
-export function buildWarning(web:string,backend:unknown):string {
- if(web==="dev")return "";
- if(typeof backend!=="string"||backend==="unknown"||web==="unknown")return "网页版本无法核对，请刷新确认";
- if(web.includes("-dirty")||backend.includes("-dirty"))return "网页或部署版本含未提交构建，无法确认版本一致";
- return web===backend?"":"网页版本不一致：当前 "+web.slice(0,8)+"，已发布 "+backend.slice(0,8)+"。请刷新网页";
+declare const __HARNESS_WEB_COMMIT__: string;
+export const webCommit = typeof __HARNESS_WEB_COMMIT__ === "undefined" ? "unknown" : __HARNESS_WEB_COMMIT__;
+export function buildWarning(web: string, backend: unknown): string {
+  if (web === "dev") return "";
+  if (typeof backend !== "string" || backend === "unknown" || web === "unknown") return "网页版本无法核对，请刷新确认";
+  if (web.includes("-dirty") || backend.includes("-dirty")) return "网页或部署版本含未提交构建，无法确认版本一致";
+  return web === backend
+    ? ""
+    : "网页版本不一致：当前 " + web.slice(0, 8) + "，已发布 " + backend.slice(0, 8) + "。请刷新网页";
 }
 
 /** Reload only for two identified, clean builds; unknown/dirty warnings stay manual. */
@@ -35,11 +37,18 @@ export function confirmBuildLoaded(commit: string, storage: () => ReloadStorage 
   try {
     const tab = storage();
     if (tab.getItem(reloadKey) === commit) tab.removeItem(reloadKey);
-  } catch { /* guard was unavailable */ }
+  } catch {
+    /* guard was unavailable */
+  }
 }
 
-export function watchBuildVisibility(page: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">, check: () => void) {
-  const onChange = () => { if (page.visibilityState === "visible") check(); };
+export function watchBuildVisibility(
+  page: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">,
+  check: () => void,
+) {
+  const onChange = () => {
+    if (page.visibilityState === "visible") check();
+  };
   page.addEventListener("visibilitychange", onChange);
   return () => page.removeEventListener("visibilitychange", onChange);
 }
@@ -51,7 +60,10 @@ export function createBuildVersionCheck(
   request: typeof fetch = fetch,
 ) {
   let pending: AbortController | undefined;
-  const cancel = () => { pending?.abort(); pending = undefined; };
+  const cancel = () => {
+    pending?.abort();
+    pending = undefined;
+  };
   return {
     cancel,
     async check() {

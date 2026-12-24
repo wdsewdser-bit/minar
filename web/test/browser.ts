@@ -3,27 +3,44 @@ import { execFileSync, spawn } from "node:child_process";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import type { TestContext } from "node:test";
-import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
+import { createServer } from "./viteServer.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const FIXTURE = "browser-fixture";
-const fixturePage = (entry: string) => `<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="${entry}"></script>`;
+const fixturePage = (entry: string) =>
+  `<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="${entry}"></script>`;
 
 async function browserPath() {
   if (process.env.HARNESS_REPLAY_BROWSER) {
     await access(process.env.HARNESS_REPLAY_BROWSER);
     return process.env.HARNESS_REPLAY_BROWSER;
   }
-  const paths = process.platform === "win32"
-    ? [process.env["ProgramFiles(x86)"], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean).flatMap((dir) => [
-      join(dir!, "Microsoft", "Edge", "Application", "msedge.exe"), join(dir!, "Google", "Chrome", "Application", "chrome.exe"),
-    ])
-    : ["/usr/bin/microsoft-edge", "/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
-  for (const path of paths) if (await access(path).then(() => true, () => false)) return path;
+  const paths =
+    process.platform === "win32"
+      ? [process.env["ProgramFiles(x86)"], process.env.ProgramFiles, process.env.LOCALAPPDATA]
+          .filter(Boolean)
+          .flatMap((dir) => [
+            join(dir!, "Microsoft", "Edge", "Application", "msedge.exe"),
+            join(dir!, "Google", "Chrome", "Application", "chrome.exe"),
+          ])
+      : [
+          "/usr/bin/microsoft-edge",
+          "/usr/bin/google-chrome",
+          "/usr/bin/chromium",
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ];
+  for (const path of paths)
+    if (
+      await access(path).then(
+        () => true,
+        () => false,
+      )
+    )
+      return path;
 }
 
 export async function until<T>(probe: () => Promise<T>, label: string): Promise<NonNullable<T>> {
@@ -37,22 +54,36 @@ export async function until<T>(probe: () => Promise<T>, label: string): Promise<
 }
 
 /** Runs `run` in an isolated headless browser. `source` is a page of the web root, or a .tsx module that gets a bare page with #root. */
-export async function inBrowser(t: TestContext, source: string,
-  run: (evaluate: (expression: string) => Promise<any>) => Promise<void>) {
+export async function inBrowser(
+  t: TestContext,
+  source: string,
+  run: (evaluate: (expression: string) => Promise<any>) => Promise<void>,
+) {
   const exe = await browserPath();
-  if (!exe) { t.skip("Edge/Chrome/Chromium not installed; set HARNESS_REPLAY_BROWSER to run"); return; }
+  if (!exe) {
+    t.skip("Edge/Chrome/Chromium not installed; set HARNESS_REPLAY_BROWSER to run");
+    return;
+  }
   const profile = await mkdtemp(join(tmpdir(), "harness-web-browser-"));
   t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 5 }));
-  const server = await createServer({ root, configFile: false, plugins: [solid(), {
-    name: "browser-fixture",
-    configureServer(vite) {
-      vite.middlewares.use((req, res, next) => {
-        if (req.url !== "/" + FIXTURE) return next();
-        res.setHeader("Content-Type", "text/html; charset=utf-8");
-        res.end(fixturePage("/" + source));
-      });
-    },
-  }], server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
+  const server = await createServer({
+    root,
+    configFile: false,
+    plugins: [
+      solid(),
+      {
+        name: "browser-fixture",
+        configureServer(vite) {
+          vite.middlewares.use((req, res, next) => {
+            if (req.url !== "/" + FIXTURE) return next();
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            res.end(fixturePage("/" + source));
+          });
+        },
+      },
+    ],
+    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
+  });
   let ws: WebSocket | undefined;
   let child: ReturnType<typeof spawn> | undefined;
   let exited: Promise<unknown> | undefined;
@@ -60,9 +91,19 @@ export async function inBrowser(t: TestContext, source: string,
     const id = ++commandId;
     const socket = ws!;
     return new Promise<any>((resolve, reject) => {
-      const timer = setTimeout(() => { cleanup(); reject(new Error("DevTools timed out: " + method)); }, 7000);
-      const cleanup = () => { clearTimeout(timer); socket.removeEventListener("message", response); socket.removeEventListener("close", closed); };
-      const closed = () => { cleanup(); reject(new Error("DevTools closed: " + method)); };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("DevTools timed out: " + method));
+      }, 7000);
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.removeEventListener("message", response);
+        socket.removeEventListener("close", closed);
+      };
+      const closed = () => {
+        cleanup();
+        reject(new Error("DevTools closed: " + method));
+      };
       const response = ({ data }: MessageEvent) => {
         const message = JSON.parse(data);
         if (message.id !== id) return;
@@ -78,11 +119,30 @@ export async function inBrowser(t: TestContext, source: string,
   try {
     await server.listen();
     const url = server.resolvedUrls!.local[0] + (source.endsWith(".tsx") ? FIXTURE : source);
-    child = spawn(exe, ["--headless=new", "--disable-extensions", "--disable-sync", "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+    child = spawn(
+      exe,
+      [
+        "--headless=new",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--remote-debugging-port=0",
+        "--user-data-dir=" + profile,
+        "about:blank",
+      ],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
     let stderr = "";
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-1024); });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString()).slice(-1024);
+    });
     let spawnError: Error | undefined;
-    child.on("error", (error) => { spawnError = error; });
+    child.on("error", (error) => {
+      spawnError = error;
+    });
     exited = new Promise((resolve) => child!.once("close", resolve));
     const port = await until(async () => {
       if (spawnError) throw spawnError;
@@ -91,15 +151,22 @@ export async function inBrowser(t: TestContext, source: string,
       }
       return (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split(/\r?\n/)[0];
     }, "browser debugging port");
-    const targets = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: AbortSignal.timeout(5000) }).then(r => r.json());
+    const targets = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: AbortSignal.timeout(5000) }).then(
+      (r) => r.json(),
+    );
     const target = targets.find((p: { type: string; url: string }) => p.type === "page" && p.url === "about:blank");
     assert.ok(target?.webSocketDebuggerUrl, "isolated browser tab");
-    const socket = ws = new WebSocket(target.webSocketDebuggerUrl);
+    const socket = (ws = new WebSocket(target.webSocketDebuggerUrl));
     const connection = new Promise<void>((resolve, reject) => {
       socket.addEventListener("open", () => resolve(), { once: true });
       socket.addEventListener("error", () => reject(new Error("Cannot open DevTools WebSocket")), { once: true });
     });
-    await Promise.race([connection, delay(6000, undefined, { ref: false }).then(() => { throw new Error("DevTools connection timed out"); })]);
+    await Promise.race([
+      connection,
+      delay(6000, undefined, { ref: false }).then(() => {
+        throw new Error("DevTools connection timed out");
+      }),
+    ]);
     const navigation = await command("Page.navigate", { url });
     assert.equal(navigation.errorText, undefined);
     await command("Page.bringToFront");
@@ -111,16 +178,26 @@ export async function inBrowser(t: TestContext, source: string,
     await run(evaluate);
   } finally {
     if (ws?.readyState === WebSocket.OPEN) await command("Browser.close").catch(() => undefined);
-    try { ws?.close(); } catch { /* ignore */ }
+    try {
+      ws?.close();
+    } catch {
+      /* ignore */
+    }
     if (child && exited) {
       const closedCleanly = await Promise.race([exited.then(() => true), delay(1500, false, { ref: false })]);
       if (!closedCleanly) {
         if (process.platform === "win32" && child.pid) {
           try {
             execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", timeout: 3000 });
-          } catch { /* already exited */ }
+          } catch {
+            /* already exited */
+          }
         }
-        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
         await Promise.race([exited.then(() => true), delay(2500, false, { ref: false })]);
       }
       child.stderr?.destroy();

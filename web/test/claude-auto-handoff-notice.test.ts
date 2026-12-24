@@ -1,5 +1,5 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 import { explainError } from "../src/providerCore.ts";
 import { backendNotices } from "../src/stateCore.ts";
 import { getSessionTimelineProjection } from "../src/turnCore.ts";
@@ -19,15 +19,29 @@ test("a requested continuation that did not start, and a turn that was not store
   let seq = 0;
   const event = (type: string, data: Record<string, unknown> = {}) => {
     seq += 1;
-    return { event_id: `e${seq}`, stream_id: "s", gseq: String(seq), seq: String(seq), event_version: 1, at_ms: seq, type, data, run_id: "run" } as Parameters<typeof backendNotices>[0][number];
+    return {
+      event_id: `e${seq}`,
+      stream_id: "s",
+      gseq: String(seq),
+      seq: String(seq),
+      event_version: 1,
+      at_ms: seq,
+      type,
+      data,
+      run_id: "run",
+    } as Parameters<typeof backendNotices>[0][number];
   };
-  const skipped = "没有自动继续：这条回答的结尾在等你答复 / Not continued automatically: the reply ends by waiting for you";
+  const skipped =
+    "没有自动继续：这条回答的结尾在等你答复 / Not continued automatically: the reply ends by waiting for you";
   const events = [
     event("input.enqueued", { input_id: "m1", content: "go" }),
     event("message.finalized", { message_id: "m1", role: "user", content: "go" }),
     event("run.started", { run_id: "run", input_ids: ["m1"] }),
     event("run.finished", { status: "succeeded" }),
-    event("provider.warning", { code: "TURN_PERSIST_SKIPPED", message: "store turn commit skipped: connection timeout" }),
+    event("provider.warning", {
+      code: "TURN_PERSIST_SKIPPED",
+      message: "store turn commit skipped: connection timeout",
+    }),
     event("context.bridge_auto_handoff_skipped", { source: "claude_sdk", message: skipped }),
     event("context.bridge_auto_handoff_skipped", { source: "claude_sdk" }),
   ];

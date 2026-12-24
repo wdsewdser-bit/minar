@@ -92,9 +92,7 @@ function onWorkerFatal(worker, message) {
       logs: call.fallbackLogs,
       duration_ms: durationMs,
       revoked_late_timers: 0,
-      ...(call.fallbackLogsTruncated
-        ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 }
-        : {}),
+      ...(call.fallbackLogsTruncated ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 } : {}),
     });
   } else if (!shuttingDown && !warmWorker) {
     spawnWorker();
@@ -140,9 +138,7 @@ async function forceTerminateCall(call, code, message) {
     logs: call.fallbackLogs,
     duration_ms: durationMs,
     revoked_late_timers: 0,
-    ...(call.fallbackLogsTruncated
-      ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 }
-      : {}),
+    ...(call.fallbackLogsTruncated ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 } : {}),
   });
 }
 

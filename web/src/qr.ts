@@ -77,9 +77,7 @@ function pickSpec(byteLength: number): VersionSpec {
   for (const spec of SPECS) {
     if (neededBits <= spec.data * 8) return spec;
   }
-  throw new Error(
-    `QR payload too long: ${byteLength} bytes (max ${SPECS[SPECS.length - 1].data} codewords at ECC M)`,
-  );
+  throw new Error(`QR payload too long: ${byteLength} bytes (max ${SPECS[SPECS.length - 1].data} codewords at ECC M)`);
 }
 
 function encodeData(bytes: number[], spec: VersionSpec): number[] {
@@ -143,12 +141,8 @@ class Builder {
 
   constructor(version: number) {
     this.size = 17 + version * 4;
-    this.modules = Array.from({ length: this.size }, () =>
-      new Array<boolean>(this.size).fill(false),
-    );
-    this.isFunction = Array.from({ length: this.size }, () =>
-      new Array<boolean>(this.size).fill(false),
-    );
+    this.modules = Array.from({ length: this.size }, () => new Array<boolean>(this.size).fill(false));
+    this.isFunction = Array.from({ length: this.size }, () => new Array<boolean>(this.size).fill(false));
   }
 
   setFunction(x: number, y: number, dark: boolean): void {
@@ -216,8 +210,7 @@ function placeCodewords(builder: Builder, codewords: number[], remainder: number
   const { size, modules, isFunction } = builder;
   let index = 0;
   const totalBits = codewords.length * 8 + remainder;
-  const bitAt = (i: number) =>
-    i < codewords.length * 8 ? ((codewords[i >>> 3] >>> (7 - (i & 7))) & 1) !== 0 : false;
+  const bitAt = (i: number) => (i < codewords.length * 8 ? ((codewords[i >>> 3] >>> (7 - (i & 7))) & 1) !== 0 : false);
   for (let right = size - 1; right >= 1; right -= 2) {
     if (right === 6) right = 5;
     for (let vert = 0; vert < size; vert++) {
@@ -265,11 +258,7 @@ function penaltyScore(modules: boolean[][], size: number): number {
   for (let y = 0; y < size - 1; y++) {
     for (let x = 0; x < size - 1; x++) {
       const color = modules[y][x];
-      if (
-        modules[y][x + 1] === color &&
-        modules[y + 1][x] === color &&
-        modules[y + 1][x + 1] === color
-      ) {
+      if (modules[y][x + 1] === color && modules[y + 1][x] === color && modules[y + 1][x + 1] === color) {
         score += 3;
       }
     }
@@ -320,10 +309,7 @@ export function qrMatrix(text: string): QrMatrix {
   const align = spec.align;
   for (let i = 0; i < align.length; i++) {
     for (let j = 0; j < align.length; j++) {
-      const corner =
-        (i === 0 && j === 0) ||
-        (i === 0 && j === align.length - 1) ||
-        (i === align.length - 1 && j === 0);
+      const corner = (i === 0 && j === 0) || (i === 0 && j === align.length - 1) || (i === align.length - 1 && j === 0);
       if (!corner) builder.drawAlignment(align[i], align[j]);
     }
   }
@@ -359,11 +345,7 @@ export interface QrSvgOptions {
 }
 
 function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 /** 生成自包含 SVG；深色模块走白底，扫码器在暗色主题下也能读。

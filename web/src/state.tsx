@@ -8,10 +8,14 @@ export * from "./stateCore.ts";
 /** A reducer-owned log changes by replacement or by append. Capture the length
  * separately: reading it from the old array after an append is too late. */
 export function createLogMemo<T extends readonly unknown[]>(read: () => T) {
-  const snapshot = createMemo(() => {
-    const list = read();
-    return { list: ((list as { [$RAW]?: T })[$RAW] ?? list) as T, length: list.length };
-  }, undefined, { equals: (a, b) => a?.list === b.list && a.length === b.length });
+  const snapshot = createMemo(
+    () => {
+      const list = read();
+      return { list: ((list as { [$RAW]?: T })[$RAW] ?? list) as T, length: list.length };
+    },
+    undefined,
+    { equals: (a, b) => a?.list === b.list && a.length === b.length },
+  );
   return () => snapshot().list;
 }
 
@@ -19,21 +23,56 @@ export function createLogMemo<T extends readonly unknown[]>(read: () => T) {
  *  alone: in a long session one event would otherwise visit tens of thousands of mounted readers. */
 export function createQuiet<T>(read: () => T): () => T {
   const [value, setValue] = createSignal(undefined as T);
-  createComputed(() => { const next = read(); setValue(() => next); });
+  createComputed(() => {
+    const next = read();
+    setValue(() => next);
+  });
   return value;
 }
 
 const SESSION_KEYS: ReadonlyArray<keyof SessionView> = [
-  "origin", "ultra", "ultraSeq", "subagentCount", "turnQuotaEnabled", "contextUsage",
-  "contextUsageSeq", "selectionStatus", "providerClass", "auto_tier_selection", "policyId",
-  "workspaceId", "workspacePath", "archived", "lastActivityAtMs", "lastUserAtMs",
-  "lastEventGseq", "session_id", "title", "baseline_tier", "active_tier", "model",
-  "thinking", "explicit_model", "thinkingByModel", "historyBeforeSeq", "seenGseqs",
-  "seenEventIds", "foldedMessageIds", "liveBlocks", "messages", "activeRunId", "lastSeq",
-  "pendingPermissions", "ledgerNotes", "claudeInTurnHandoff", "pinnedItems", "checkpoints",
+  "origin",
+  "ultra",
+  "ultraSeq",
+  "subagentCount",
+  "turnQuotaEnabled",
+  "contextUsage",
+  "contextUsageSeq",
+  "selectionStatus",
+  "providerClass",
+  "auto_tier_selection",
+  "policyId",
+  "workspaceId",
+  "workspacePath",
+  "archived",
+  "lastActivityAtMs",
+  "lastUserAtMs",
+  "lastEventGseq",
+  "session_id",
+  "title",
+  "baseline_tier",
+  "active_tier",
+  "model",
+  "thinking",
+  "explicit_model",
+  "thinkingByModel",
+  "historyBeforeSeq",
+  "seenGseqs",
+  "seenEventIds",
+  "foldedMessageIds",
+  "liveBlocks",
+  "messages",
+  "activeRunId",
+  "lastSeq",
+  "pendingPermissions",
+  "ledgerNotes",
+  "claudeInTurnHandoff",
+  "pinnedItems",
+  "checkpoints",
 ];
 
-const isKeyed = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isKeyed = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * Fine-grained SolidJS store backed by createStore.
@@ -60,19 +99,24 @@ export function createAppStore(initial?: AppState) {
       setStore("sessions", sid, "events", next.events);
     }
     for (const key of SESSION_KEYS) {
-      const before = prev[key], after = next[key];
+      const before = prev[key],
+        after = next[key];
       if (before === after) continue;
       // setStore 对对象只合并、不删旧键，先清掉新值里没有的键。去重表有上万个键，多留无害，不逐个比对。
       // setStore merges objects and never drops keys, so remove the ones the new value lost. The dedupe tables are huge and safe to over-keep.
       if (key !== "seenGseqs" && key !== "seenEventIds" && isKeyed(before) && isKeyed(after)) {
-        for (const old of Object.keys(before)) if (!(old in after)) setStore("sessions", sid, key as any, old as any, undefined as any);
+        for (const old of Object.keys(before))
+          if (!(old in after)) setStore("sessions", sid, key as any, old as any, undefined as any);
       }
       setStore("sessions", sid, key as any, after as any);
     }
   };
 
   const finalizedIdsCache = new WeakMap<readonly { message_id: string; finalized: boolean }[], Set<string>>();
-  const isFinalizedMessage = (messages: readonly { message_id: string; finalized: boolean }[], messageId: string): boolean => {
+  const isFinalizedMessage = (
+    messages: readonly { message_id: string; finalized: boolean }[],
+    messageId: string,
+  ): boolean => {
     let ids = finalizedIdsCache.get(messages);
     if (!ids) {
       ids = new Set<string>();
@@ -112,7 +156,11 @@ export function createAppStore(initial?: AppState) {
       if (prev && compareDecimal(d.rev, prev.rev) < 0) return;
       const nextText = typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
       const nextReasoning = d.reasoning ?? prev?.reasoning;
-      const changed = !prev || compareDecimal(d.rev, prev.rev) > 0 || prev.text !== nextText || (d.reasoning !== undefined && d.reasoning !== prev.reasoning);
+      const changed =
+        !prev ||
+        compareDecimal(d.rev, prev.rev) > 0 ||
+        prev.text !== nextText ||
+        (d.reasoning !== undefined && d.reasoning !== prev.reasoning);
       const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0;
       const updated: SessionLiveBlock = {
         session_id: d.session_id,
@@ -146,7 +194,11 @@ export function createAppStore(initial?: AppState) {
       const prev = existing.liveBlocks[b.message_id];
       if (prev && compareDecimal(b.rev, prev.rev) < 0) return;
       const nextReasoning = b.reasoning ?? prev?.reasoning;
-      const changed = !prev || compareDecimal(b.rev, prev.rev) > 0 || b.text !== prev.text || (b.reasoning !== undefined && b.reasoning !== prev.reasoning);
+      const changed =
+        !prev ||
+        compareDecimal(b.rev, prev.rev) > 0 ||
+        b.text !== prev.text ||
+        (b.reasoning !== undefined && b.reasoning !== prev.reasoning);
       const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0;
       setStore("sessions", b.session_id, "liveBlocks", b.message_id, {
         ...prev,

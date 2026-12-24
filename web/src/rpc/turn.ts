@@ -46,7 +46,8 @@ export async function sendComposerDraft(
       break;
     } catch (err) {
       const transientClosed = isTransientDisconnectError(err) && !client.isManuallyDisconnected;
-      const retryable = (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError || transientClosed;
+      const retryable =
+        (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError || transientClosed;
       const delay = Math.min(500 * 2 ** attempt, 8000);
       if (!retryable || Date.now() - started + delay > maxMs) throw err;
       retry.onWaiting?.();
@@ -63,15 +64,19 @@ async function sendTurnOnce(
   trimmed: string,
   commandId: string,
 ): Promise<void> {
-  await client.mutate("turn.send", {
-    session_id: params.session_id,
-    expected_seq: params.expected_seq,
-    content: trimmed ? [{ type: "text", text: trimmed }] : [],
-    ...(params.attachments?.length ? { attachments: params.attachments } : {}),
-    delivery: params.delivery,
-    ...(params.tier_override ? { tier_override: params.tier_override } : {}),
-    ...(params.model_override ? { model_override: params.model_override } : {}),
-  }, { dedupeKey: `turn.send:${commandId}`, commandId, retryDraining: false });
+  await client.mutate(
+    "turn.send",
+    {
+      session_id: params.session_id,
+      expected_seq: params.expected_seq,
+      content: trimmed ? [{ type: "text", text: trimmed }] : [],
+      ...(params.attachments?.length ? { attachments: params.attachments } : {}),
+      delivery: params.delivery,
+      ...(params.tier_override ? { tier_override: params.tier_override } : {}),
+      ...(params.model_override ? { model_override: params.model_override } : {}),
+    },
+    { dedupeKey: `turn.send:${commandId}`, commandId, retryDraining: false },
+  );
 }
 
 // Stop must work without the timeline socket. A lost HTTP reply is retried

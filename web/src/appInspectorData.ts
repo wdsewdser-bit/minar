@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
 import { explainError } from "./providerCore.ts";
-import { RpcError, type HarnessRpcClient } from "./rpcCore.ts";
+import { type HarnessRpcClient, RpcError } from "./rpcCore.ts";
 import type { AutoMakefunSettings, DurableEvent, SessionView } from "./types.ts";
 import {
   cancelJobRpc,
@@ -18,17 +18,13 @@ import {
   supportsRpcMethod,
   updateLedgerRpc,
 } from "./workbenchRpc.ts";
-import type {
-  AutomationInput,
-  AutomationRecord,
-  DaemonRecord,
-  JobRecord,
-  WorkbenchTab,
-} from "./workbenchTypes.ts";
+import type { AutomationInput, AutomationRecord, DaemonRecord, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
 
 /** 读取失败的说明；服务端没有这个方法不算失败 / Why a read failed; a missing method is not a failure. */
 const readError = (err: unknown) =>
-  err instanceof RpcError && err.isCapabilityUnsupported ? "" : explainError(err instanceof Error ? err.message : String(err));
+  err instanceof RpcError && err.isCapabilityUnsupported
+    ? ""
+    : explainError(err instanceof Error ? err.message : String(err));
 
 export function createInspectorData(opts: {
   client: HarnessRpcClient;
@@ -54,15 +50,33 @@ export function createInspectorData(opts: {
   const [autoError, setAutoError] = createSignal("");
   const [busyAction, setBusyAction] = createSignal("");
 
-  const hasJobList = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "job.list"));
-  const hasJobCancel = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "job.cancel"));
-  const hasDaemonList = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "daemon.list"));
-  const hasDaemonControl = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "daemon.control"));
-  const hasLedgerUpdate = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "ledger.update"));
-  const hasAutomationList = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.list"));
-  const hasAutomationSave = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.save"));
-  const hasAutomationDelete = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.delete"));
-  const hasAutomationRun = createMemo(() => supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.run"));
+  const hasJobList = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "job.list"),
+  );
+  const hasJobCancel = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "job.cancel"),
+  );
+  const hasDaemonList = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "daemon.list"),
+  );
+  const hasDaemonControl = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "daemon.control"),
+  );
+  const hasLedgerUpdate = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "ledger.update"),
+  );
+  const hasAutomationList = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.list"),
+  );
+  const hasAutomationSave = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.save"),
+  );
+  const hasAutomationDelete = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.delete"),
+  );
+  const hasAutomationRun = createMemo(() =>
+    supportsRpcMethod(opts.advertisedMethods(), opts.unsupportedMethods(), "automation.run"),
+  );
 
   const diffFiles = createMemo(() => extractDiffFilesFromEvents(opts.activeEvents()));
   const totalDiffStats = createMemo(() => {
@@ -100,8 +114,12 @@ export function createInspectorData(opts: {
       if (hasJobList()) {
         tasks.push(
           listJobsRpc(opts.client, { session_id: sid, include_finished: true, limit: 50 })
-            .then((res) => { if (current()) setServerJobs(Array.isArray(res?.jobs) ? res.jobs : []); })
-            .catch((err) => { error ||= readError(err); }),
+            .then((res) => {
+              if (current()) setServerJobs(Array.isArray(res?.jobs) ? res.jobs : []);
+            })
+            .catch((err) => {
+              error ||= readError(err);
+            }),
         );
       } else {
         setServerJobs(null);
@@ -109,8 +127,12 @@ export function createInspectorData(opts: {
       if (hasDaemonList()) {
         tasks.push(
           listDaemonsRpc(opts.client, { session_id: sid, workspace_id: wsId })
-            .then((res) => { if (current()) setDaemons(Array.isArray(res?.daemons) ? res.daemons : []); })
-            .catch((err) => { error ||= readError(err); }),
+            .then((res) => {
+              if (current()) setDaemons(Array.isArray(res?.daemons) ? res.daemons : []);
+            })
+            .catch((err) => {
+              error ||= readError(err);
+            }),
         );
       } else {
         setDaemons([]);
@@ -140,12 +162,18 @@ export function createInspectorData(opts: {
     }
   };
 
-  createEffect(on(() => opts.activeSession()?.session_id, () => {
-    setServerJobs(null);
-    setDaemons([]);
-    setDaemonLogs(null);
-    setJobsError("");
-  }, { defer: true }));
+  createEffect(
+    on(
+      () => opts.activeSession()?.session_id,
+      () => {
+        setServerJobs(null);
+        setDaemons([]);
+        setDaemonLogs(null);
+        setJobsError("");
+      },
+      { defer: true },
+    ),
+  );
 
   createEffect(() => {
     if (!opts.ready() || !opts.inspectorOpen()) return;
@@ -164,7 +192,9 @@ export function createInspectorData(opts: {
     if (!hasJobCancel() || busyAction()) return;
     setBusyAction(`job:${jobId}`);
     try {
-      const res = await opts.safeRpc(() => cancelJobRpc(opts.client, { job_id: jobId, session_id: opts.activeSession()?.session_id }));
+      const res = await opts.safeRpc(() =>
+        cancelJobRpc(opts.client, { job_id: jobId, session_id: opts.activeSession()?.session_id }),
+      );
       if (res.ok) {
         opts.setActionFeedback(`已发送停止信号给作业 ${jobId.slice(0, 12)}`);
         void refreshJobsAndDaemons();
@@ -179,16 +209,19 @@ export function createInspectorData(opts: {
     const sid = opts.activeSession()?.session_id;
     setBusyAction(`daemon:${daemon.daemon_id}:${action}`);
     try {
-      const res = await opts.safeRpc(() => controlDaemonRpc(opts.client, {
-        daemon_id: daemon.daemon_id,
-        session_id: daemon.session_id ?? opts.activeSession()?.session_id,
-        workspace_id: daemon.workspace_id,
-        action,
-        tail_lines: action === "logs" ? 80 : undefined,
-      }));
+      const res = await opts.safeRpc(() =>
+        controlDaemonRpc(opts.client, {
+          daemon_id: daemon.daemon_id,
+          session_id: daemon.session_id ?? opts.activeSession()?.session_id,
+          workspace_id: daemon.workspace_id,
+          action,
+          tail_lines: action === "logs" ? 80 : undefined,
+        }),
+      );
       if (res.ok) {
         if (action === "logs") {
-          if (opts.activeSession()?.session_id === sid) setDaemonLogs({ id: daemon.daemon_id, lines: res.value.lines ?? [] });
+          if (opts.activeSession()?.session_id === sid)
+            setDaemonLogs({ id: daemon.daemon_id, lines: res.value.lines ?? [] });
         } else {
           opts.setActionFeedback(`守护进程 ${daemon.daemon_id} 已执行 ${action}`);
           void refreshJobsAndDaemons();
@@ -205,14 +238,16 @@ export function createInspectorData(opts: {
     if (!sid || !trimmed || !hasLedgerUpdate() || busyAction()) return false;
     setBusyAction("ledger:add");
     try {
-      const res = await opts.safeRpc(() => updateLedgerRpc(opts.client, {
-        session_id: sid,
-        action: "upsert",
-        kind,
-        status: "active",
-        content: trimmed,
-        is_pinned: isPinned,
-      }));
+      const res = await opts.safeRpc(() =>
+        updateLedgerRpc(opts.client, {
+          session_id: sid,
+          action: "upsert",
+          kind,
+          status: "active",
+          content: trimmed,
+          is_pinned: isPinned,
+        }),
+      );
       if (res.ok) {
         opts.setActionFeedback("已添加跨换窗账本记录");
         return true;
@@ -228,12 +263,14 @@ export function createInspectorData(opts: {
     if (!sid || !hasLedgerUpdate() || busyAction()) return;
     setBusyAction(`ledger:${noteId}`);
     try {
-      const res = await opts.safeRpc(() => updateLedgerRpc(opts.client, {
-        session_id: sid,
-        action: "upsert",
-        note_id: noteId,
-        status,
-      }));
+      const res = await opts.safeRpc(() =>
+        updateLedgerRpc(opts.client, {
+          session_id: sid,
+          action: "upsert",
+          note_id: noteId,
+          status,
+        }),
+      );
       if (res.ok) opts.setActionFeedback("账本状态已更新");
     } finally {
       setBusyAction("");
@@ -245,22 +282,27 @@ export function createInspectorData(opts: {
     if (!sid || !hasLedgerUpdate() || busyAction()) return;
     setBusyAction(`ledger:del:${noteId}`);
     try {
-      const res = await opts.safeRpc(() => updateLedgerRpc(opts.client, {
-        session_id: sid,
-        action: "delete",
-        note_id: noteId,
-      }));
+      const res = await opts.safeRpc(() =>
+        updateLedgerRpc(opts.client, {
+          session_id: sid,
+          action: "delete",
+          note_id: noteId,
+        }),
+      );
       if (res.ok) opts.setActionFeedback("已删除账本记录");
     } finally {
       setBusyAction("");
     }
   };
 
-  const ledgerNoteActions = () => hasLedgerUpdate() ? {
-    disabled: busyAction() !== "",
-    onUpdateStatus: (id: string, status: string) => void updateLedgerNoteStatus(id, status),
-    onDelete: (id: string) => void deleteLedgerNote(id),
-  } : undefined;
+  const ledgerNoteActions = () =>
+    hasLedgerUpdate()
+      ? {
+          disabled: busyAction() !== "",
+          onUpdateStatus: (id: string, status: string) => void updateLedgerNoteStatus(id, status),
+          onDelete: (id: string) => void deleteLedgerNote(id),
+        }
+      : undefined;
 
   const saveAutomation = async (input: AutomationInput) => {
     if (!hasAutomationSave() || busyAction()) return false;

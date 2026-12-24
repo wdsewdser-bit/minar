@@ -13,8 +13,16 @@ export function AgentAvatar(props: { name: string; size?: number }) {
     const [uppercase] = character.toUpperCase();
     return uppercase;
   };
-  return <span class="agent-avatar" aria-hidden="true" style={{
-    "--agent-avatar-size": props.size === undefined ? undefined : props.size + "px",
-    "background-color": agentAvatarColor(props.name),
-  }}>{initial()}</span>;
+  return (
+    <span
+      class="agent-avatar"
+      aria-hidden="true"
+      style={{
+        "--agent-avatar-size": props.size === undefined ? undefined : props.size + "px",
+        "background-color": agentAvatarColor(props.name),
+      }}
+    >
+      {initial()}
+    </span>
+  );
 }

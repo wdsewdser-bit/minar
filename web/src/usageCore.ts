@@ -20,11 +20,19 @@ export function formatCountdown(ms: number | null): string {
 }
 
 /** 本回合最近一次真实请求（context.usage / usage.recorded）的时间 / Last real request in the run. */
-export function lastRealRequestAtMs(events: readonly { type: string; run_id?: string | null; at_ms?: number }[], runId: string | null | undefined): number | null {
+export function lastRealRequestAtMs(
+  events: readonly { type: string; run_id?: string | null; at_ms?: number }[],
+  runId: string | null | undefined,
+): number | null {
   if (!runId) return null;
   let last: number | null = null;
   for (const e of events) {
-    if ((e.type === "context.usage" || e.type === "usage.recorded") && e.run_id === runId && typeof e.at_ms === "number") last = Math.max(last ?? 0, e.at_ms);
+    if (
+      (e.type === "context.usage" || e.type === "usage.recorded") &&
+      e.run_id === runId &&
+      typeof e.at_ms === "number"
+    )
+      last = Math.max(last ?? 0, e.at_ms);
   }
   return last;
 }
@@ -130,29 +138,32 @@ export interface ResolvePromptCacheInput {
  */
 export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptCacheState {
   const isActiveTurn = Boolean(
-    input.turnRunning
-    || input.cacheKeepalive?.turn_running === true
-    || input.cacheKeepalive?.reason === "turn_running"
-    || input.serverCacheStatus === "active_turn"
-    || input.cacheKeepalive?.cache_status === "active_turn"
+    input.turnRunning ||
+      input.cacheKeepalive?.turn_running === true ||
+      input.cacheKeepalive?.reason === "turn_running" ||
+      input.serverCacheStatus === "active_turn" ||
+      input.cacheKeepalive?.cache_status === "active_turn",
   );
 
   const explicitZeroTtl =
-    (typeof input.serverTtlMs === "number" && input.serverTtlMs <= 0)
-    || (typeof input.cacheKeepalive?.ttl_ms === "number" && input.cacheKeepalive.ttl_ms <= 0)
-    || (typeof input.cacheKeepalive?.ttl_secs === "number" && input.cacheKeepalive.ttl_secs <= 0);
+    (typeof input.serverTtlMs === "number" && input.serverTtlMs <= 0) ||
+    (typeof input.cacheKeepalive?.ttl_ms === "number" && input.cacheKeepalive.ttl_ms <= 0) ||
+    (typeof input.cacheKeepalive?.ttl_secs === "number" && input.cacheKeepalive.ttl_secs <= 0);
   const serverExplicitUnknown =
-    input.serverCacheStatus === "unknown"
-    || input.cacheKeepalive?.cache_status === "unknown";
+    input.serverCacheStatus === "unknown" || input.cacheKeepalive?.cache_status === "unknown";
 
   const serverTtlSecs =
     typeof input.serverTtlMs === "number" && Number.isFinite(input.serverTtlMs) && input.serverTtlMs > 0
       ? Math.round(input.serverTtlMs / 1000)
-      : typeof input.cacheKeepalive?.ttl_ms === "number" && Number.isFinite(input.cacheKeepalive.ttl_ms) && input.cacheKeepalive.ttl_ms > 0
+      : typeof input.cacheKeepalive?.ttl_ms === "number" &&
+          Number.isFinite(input.cacheKeepalive.ttl_ms) &&
+          input.cacheKeepalive.ttl_ms > 0
         ? Math.round(input.cacheKeepalive.ttl_ms / 1000)
         : null;
   const keepaliveTtlSecs =
-    typeof input.cacheKeepalive?.ttl_secs === "number" && Number.isFinite(input.cacheKeepalive.ttl_secs) && input.cacheKeepalive.ttl_secs > 0
+    typeof input.cacheKeepalive?.ttl_secs === "number" &&
+    Number.isFinite(input.cacheKeepalive.ttl_secs) &&
+    input.cacheKeepalive.ttl_secs > 0
       ? input.cacheKeepalive.ttl_secs
       : null;
   const rawTtl = keepaliveTtlSecs ?? serverTtlSecs ?? input.fallbackTtlSecs ?? 300;
@@ -280,10 +291,10 @@ export function formatCacheDisplay(opts: {
 }): PromptCacheState {
   if (opts.cacheState) return opts.cacheState;
   const active = Boolean(
-    opts.turnRunning
-    || opts.cacheKeepalive?.turn_running === true
-    || opts.cacheKeepalive?.reason === "turn_running"
-    || opts.cacheKeepalive?.cache_status === "active_turn"
+    opts.turnRunning ||
+      opts.cacheKeepalive?.turn_running === true ||
+      opts.cacheKeepalive?.reason === "turn_running" ||
+      opts.cacheKeepalive?.cache_status === "active_turn",
   );
   if (active) {
     if (opts.cacheMs !== null && opts.cacheMs > 0) {
@@ -304,8 +315,8 @@ export function formatCacheDisplay(opts: {
     };
   }
   const zeroTtl =
-    (typeof opts.cacheKeepalive?.ttl_secs === "number" && opts.cacheKeepalive.ttl_secs <= 0)
-    || (typeof opts.cacheKeepalive?.ttl_ms === "number" && opts.cacheKeepalive.ttl_ms <= 0);
+    (typeof opts.cacheKeepalive?.ttl_secs === "number" && opts.cacheKeepalive.ttl_secs <= 0) ||
+    (typeof opts.cacheKeepalive?.ttl_ms === "number" && opts.cacheKeepalive.ttl_ms <= 0);
   const explicitUnknown = opts.cacheKeepalive?.cache_status === "unknown";
   if (opts.cacheMs === null || ((zeroTtl || explicitUnknown) && opts.cacheMs <= 0)) {
     return {
@@ -335,10 +346,17 @@ export function formatCacheDisplay(opts: {
 }
 
 /** Claude 订阅窗口没有 window_minutes，按已知 id 给中文名 / Chinese names for Claude window ids. */
-const WINDOW_NAMES: Record<string, string> = { five_hour: "5 小时", seven_day: "7 天", seven_day_opus: "7 天 · Opus", seven_day_sonnet: "7 天 · Sonnet", seven_day_oauth_apps: "7 天 · 第三方应用" };
+const WINDOW_NAMES: Record<string, string> = {
+  five_hour: "5 小时",
+  seven_day: "7 天",
+  seven_day_opus: "7 天 · Opus",
+  seven_day_sonnet: "7 天 · Sonnet",
+  seven_day_oauth_apps: "7 天 · 第三方应用",
+};
 export function quotaWindowLabel(window: QuotaWindow): string {
   const minutes = window.window_minutes;
-  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return WINDOW_NAMES[window.id] ?? window.id;
+  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0)
+    return WINDOW_NAMES[window.id] ?? window.id;
   if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
   if (minutes % 60 === 0) return `${minutes / 60} 小时`;
   return `${minutes} 分钟`;
@@ -346,7 +364,8 @@ export function quotaWindowLabel(window: QuotaWindow): string {
 
 export function formatQuotaPool(qb: QuotaBucketStatus): string {
   const first = qb.windows[0];
-  if (!first || first.used_percent === undefined) return "额度暂不可用（不代表无法对话）："+(qb.unavailable_reason ?? "尚未取得额度数据");
+  if (!first || first.used_percent === undefined)
+    return "额度暂不可用（不代表无法对话）：" + (qb.unavailable_reason ?? "尚未取得额度数据");
   return `${Math.round(first.used_percent)}%`;
 }
 
@@ -362,7 +381,11 @@ export interface ExpiringQuotaWindow {
 }
 
 function inferWindowPeriodMinutes(window: QuotaWindow): number {
-  if (typeof window.window_minutes === "number" && Number.isFinite(window.window_minutes) && window.window_minutes > 0) {
+  if (
+    typeof window.window_minutes === "number" &&
+    Number.isFinite(window.window_minutes) &&
+    window.window_minutes > 0
+  ) {
     return window.window_minutes;
   }
   if (window.id === "five_hour" || window.id === "5h" || window.id.includes("5h")) return 300;
@@ -401,10 +424,8 @@ export function selectExpiringQuotaWindow(params: {
     }
   }
   if (!candidates.length) return null;
-  candidates.sort((a, b) =>
-    a.secondaryRank - b.secondaryRank
-    || a.periodMinutes - b.periodMinutes
-    || a.resetAtMs - b.resetAtMs
+  candidates.sort(
+    (a, b) => a.secondaryRank - b.secondaryRank || a.periodMinutes - b.periodMinutes || a.resetAtMs - b.resetAtMs,
   );
   const { secondaryRank: _rank, ...best } = candidates[0];
   return best;
@@ -413,11 +434,17 @@ export function selectExpiringQuotaWindow(params: {
 export function formatQuotaResetClock(resetAtMs: number, nowMs = Date.now()): string {
   const target = new Date(resetAtMs);
   const now = new Date(nowMs);
-  const sameDay = target.getFullYear() === now.getFullYear()
-    && target.getMonth() === now.getMonth()
-    && target.getDate() === now.getDate();
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
   return sameDay
     ? target.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
-    : target.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+    : target.toLocaleString("zh-CN", {
+        month: "numeric",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
 }
-

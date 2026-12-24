@@ -31,7 +31,9 @@ export class SlotWindow {
   private heights = new Map<string, number>();
   private total = 0;
   private readonly estimate: number;
-  constructor(estimate = SLOT_ESTIMATE_PX) { this.estimate = estimate; }
+  constructor(estimate = SLOT_ESTIMATE_PX) {
+    this.estimate = estimate;
+  }
 
   /** 占位高度：量过就用实测值，否则用已量项的平均值 / Measured height, else the running average, else the estimate. */
   placeholder(id: string): number {
@@ -40,7 +42,9 @@ export class SlotWindow {
     return this.heights.size ? Math.round(this.total / this.heights.size) : this.estimate;
   }
 
-  measured(id: string): boolean { return this.heights.has(id); }
+  measured(id: string): boolean {
+    return this.heights.has(id);
+  }
 
   record(id: string, height: number) {
     if (!(height > 0)) return;

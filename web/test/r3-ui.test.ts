@@ -1,18 +1,36 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { createServer } from "./viteServer.ts";
-import solidPlugin from "vite-plugin-solid";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
-import { SLOT_ESTIMATE_PX, SLOT_INITIAL_TAIL, SLOT_KEEP_TAIL, SlotWindow, slotInitiallyMounted, slotPinned, slotScrollAdjust } from "../src/renderWindow.ts";
-import { MODAL_STATE_KEY, createModalHistory, modalSerial } from "../src/modalHistory.ts";
-import { runTruncationReason, turnTruncation } from "../src/truncationCore.ts";
+import solidPlugin from "vite-plugin-solid";
+import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/modalHistory.ts";
+import {
+  SLOT_ESTIMATE_PX,
+  SLOT_INITIAL_TAIL,
+  SLOT_KEEP_TAIL,
+  SlotWindow,
+  slotInitiallyMounted,
+  slotPinned,
+  slotScrollAdjust,
+} from "../src/renderWindow.ts";
 import { subagentDisplayState, subagentFailureText } from "../src/subagentCore.ts";
+import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
+import { runTruncationReason, turnTruncation } from "../src/truncationCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
+import { flatSource } from "./source.ts";
+import { createServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
-  ({ event_id: String(seq), gseq: String(seq), seq: String(seq), stream_id: "s1", run_id, event_version: 1, at_ms: seq, type, data }) as unknown as DurableEvent;
+  ({
+    event_id: String(seq),
+    gseq: String(seq),
+    seq: String(seq),
+    stream_id: "s1",
+    run_id,
+    event_version: 1,
+    at_ms: seq,
+    type,
+    data,
+  }) as unknown as DurableEvent;
 
 const vite = await createServer({
   configFile: false,
@@ -23,13 +41,28 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
   server: { middlewareMode: true, ws: false, watch: null },
 });
-test.after(async () => { await vite.close(); });
+test.after(async () => {
+  await vite.close();
+});
 const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
 const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
 const { SETTINGS_SECTIONS, isAdvancedSection } = await vite.ssrLoadModule("/src/settings/SettingsNav.tsx");
 
-const session = (events: DurableEvent[], messages: unknown[] = [{ message_id: "u1", role: "user", text: "检查", created_at_ms: 1 }]) =>
-  ({ id: "s1", session_id: "s1", title: "t", created_at_ms: 1, updated_at_ms: 2, running: false, liveBlocks: {}, events, messages }) as unknown as SessionView;
+const session = (
+  events: DurableEvent[],
+  messages: unknown[] = [{ message_id: "u1", role: "user", text: "检查", created_at_ms: 1 }],
+) =>
+  ({
+    id: "s1",
+    session_id: "s1",
+    title: "t",
+    created_at_ms: 1,
+    updated_at_ms: 2,
+    running: false,
+    liveBlocks: {},
+    events,
+    messages,
+  }) as unknown as SessionView;
 
 // ---- 1. 工具时间线 / Tool timeline
 test("tool timeline: one mark per step, overflow counted, total time includes running steps", () => {
@@ -55,7 +88,14 @@ test("tool timeline renders collapsed: summary carries the step marks and total,
     ev(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
     ev(2, "run.started", { input_ids: ["i1"] }),
     ev(3, "tool.state", { call_id: "c1", name: "read", state: "completed", rationale: "读 A", duration_ms: 1200 }),
-    ev(4, "tool.state", { call_id: "c2", name: "grep", state: "failed", rationale: "搜 B", duration_ms: 300, error: "boom" }),
+    ev(4, "tool.state", {
+      call_id: "c2",
+      name: "grep",
+      state: "failed",
+      rationale: "搜 B",
+      duration_ms: 300,
+      error: "boom",
+    }),
     ev(5, "tool.state", { call_id: "c3", name: "bash", state: "completed", rationale: "跑测试", duration_ms: 500 }),
     ev(6, "message.part", { message_id: "m1", kind: "text", text: "好了。" }),
     ev(7, "run.finished", { status: "completed" }),
@@ -96,14 +136,19 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
 
 test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {
   const { loadedMessageRows } = await vite.ssrLoadModule("/src/Messages.tsx");
-  const ids = Array.from({length: 80}, (_, i) => "u" + i);
-  const messages = new Map(ids.map(slot => [slot, { text: "问题 " + slot }]));
+  const ids = Array.from({ length: 80 }, (_, i) => "u" + i);
+  const messages = new Map(ids.map((slot) => [slot, { text: "问题 " + slot }]));
   messages.set("reply", { text: "远处回答" });
-  const parts = [ev(2, "message.part", {message_id:"reply", text:"远处"}),
-    ev(3, "message.part", {message_id:"reply", text:"回答"})];
+  const parts = [
+    ev(2, "message.part", { message_id: "reply", text: "远处" }),
+    ev(3, "message.part", { message_id: "reply", text: "回答" }),
+  ];
   const rows = loadedMessageRows([...ids, "reply"], messages, new Set(["reply"]), new Map([["u0", parts]]), new Map());
   assert.equal(slotInitiallyMounted(0, ids.length), false);
-  assert.deepEqual(rows.slice(0, 2), [{ slot: "u0", text: "问题 u0" }, { slot: "u0", part: "2", text: "远处回答" }]);
+  assert.deepEqual(rows.slice(0, 2), [
+    { slot: "u0", text: "问题 u0" },
+    { slot: "u0", part: "2", text: "远处回答" },
+  ]);
   assert.equal(rows.length, 81);
 });
 
@@ -112,7 +157,13 @@ test("render window: server rendering keeps every slot rendered (no placeholders
   const messages: unknown[] = [];
   for (let i = 0; i < 60; i++) {
     messages.push({ message_id: "u" + i, role: "user", text: "问题 " + i, created_at_ms: i * 10 });
-    messages.push({ message_id: "a" + i, role: "assistant", text: "回答 " + i, created_at_ms: i * 10 + 1, run_id: "r" + i });
+    messages.push({
+      message_id: "a" + i,
+      role: "assistant",
+      text: "回答 " + i,
+      created_at_ms: i * 10 + 1,
+      run_id: "r" + i,
+    });
   }
   const html = renderToString(() => ReplayTimeline({ session: session(events, messages) }));
   assert.equal((html.match(/class="msg-slot"/g) ?? []).length, 120);
@@ -127,7 +178,12 @@ test("warnings render inline in their turn instead of pinned above history", () 
     ev(3, "run.finished", { status: "succeeded" }, "r1"),
     ev(4, "input.enqueued", { input_id: "i2", message_id: "u2", role: "user", text: "第二问" }, ""),
     ev(5, "run.started", { input_ids: ["i2"] }, "r2"),
-    ev(6, "provider.warning", { code: "BACKEND_CONTEXT_RESET", message: "BACKEND_CONTEXT_RESET: 期望续接旧会话" }, "r2"),
+    ev(
+      6,
+      "provider.warning",
+      { code: "BACKEND_CONTEXT_RESET", message: "BACKEND_CONTEXT_RESET: 期望续接旧会话" },
+      "r2",
+    ),
     ev(7, "run.finished", { status: "succeeded" }, "r2"),
     ev(8, "context.bridge_auto_handoff_planned", { message: "将自动换窗；5 秒内发送消息可取消。" }, ""),
   ];
@@ -157,21 +213,31 @@ test("failed turn notice renders inline once and skips duplicate when failure me
     ev(2, "run.started", { input_ids: ["i1"] }, "r1"),
     ev(3, "run.finished", { status: "failed", reason }, "r1"),
   ];
-  const withFailureMsg = renderToString(() => ReplayTimeline({
-    session: session(events, [
-      { message_id: "u1", role: "user", text: "提问", created_at_ms: 100 },
-      { message_id: "a1", role: "assistant", text: "", status: "failed", failureReason: reason, created_at_ms: 200, run_id: "r1" },
-    ]),
-  }));
+  const withFailureMsg = renderToString(() =>
+    ReplayTimeline({
+      session: session(events, [
+        { message_id: "u1", role: "user", text: "提问", created_at_ms: 100 },
+        {
+          message_id: "a1",
+          role: "assistant",
+          text: "",
+          status: "failed",
+          failureReason: reason,
+          created_at_ms: 200,
+          run_id: "r1",
+        },
+      ]),
+    }),
+  );
   assert.equal((withFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
   assert.doesNotMatch(withFailureMsg, /<summary>原始信息<\/summary>/);
   assert.ok(withFailureMsg.indexOf("提问") < withFailureMsg.indexOf(reason));
 
-  const withoutFailureMsg = renderToString(() => ReplayTimeline({
-    session: session(events, [
-      { message_id: "u1", role: "user", text: "提问", created_at_ms: 100 },
-    ]),
-  }));
+  const withoutFailureMsg = renderToString(() =>
+    ReplayTimeline({
+      session: session(events, [{ message_id: "u1", role: "user", text: "提问", created_at_ms: 100 }]),
+    }),
+  );
   assert.equal((withoutFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
   assert.ok(withoutFailureMsg.indexOf("提问") < withoutFailureMsg.indexOf(reason));
 });
@@ -184,15 +250,18 @@ test("non-terminal turn warnings render above turn-flow while terminal failures 
     ev(4, "message.part", { message_id: "a1", kind: "text", text: "正在持续输出正文内容" }, "r1"),
     ev(5, "run.finished", { status: "failed", reason: "upstream timeout at end" }, "r1"),
   ];
-  const html = renderToString(() => ReplayTimeline({
-    session: session(events, [
-      { message_id: "u1", role: "user", text: "开始长任务", created_at_ms: 100 },
-    ]),
-  }));
+  const html = renderToString(() =>
+    ReplayTimeline({
+      session: session(events, [{ message_id: "u1", role: "user", text: "开始长任务", created_at_ms: 100 }]),
+    }),
+  );
   const iWarn = html.indexOf("订阅额度提醒：5 小时额度已用 90%");
   const iFlow = html.indexOf("正在持续输出正文内容");
   const iFail = html.indexOf("upstream timeout at end");
-  assert.ok(iWarn >= 0 && iFlow > iWarn, "non-terminal warning should stay above turn-flow instead of hanging at bottom");
+  assert.ok(
+    iWarn >= 0 && iFlow > iWarn,
+    "non-terminal warning should stay above turn-flow instead of hanging at bottom",
+  );
   assert.ok(iFail > iFlow, "terminal run failure should render after turn-flow");
 });
 
@@ -203,30 +272,62 @@ function fakeHistory() {
   const listeners: ((state: unknown) => void)[] = [];
   const queue: (() => void)[] = [];
   return {
-    entries, listeners, queue,
-    get index() { return index; },
-    port: {
-      get state() { return entries[index]; },
-      pushState(data: unknown) { entries.splice(index + 1); entries.push(data); index++; },
-      back() { queue.push(() => { if (index > 0) { index--; for (const l of listeners) l(entries[index]); } }); },
+    entries,
+    listeners,
+    queue,
+    get index() {
+      return index;
     },
-    flush() { while (queue.length) queue.shift()!(); },
-    userBack() { this.port.back(); this.flush(); },
+    port: {
+      get state() {
+        return entries[index];
+      },
+      pushState(data: unknown) {
+        entries.splice(index + 1);
+        entries.push(data);
+        index++;
+      },
+      back() {
+        queue.push(() => {
+          if (index > 0) {
+            index--;
+            for (const l of listeners) l(entries[index]);
+          }
+        });
+      },
+    },
+    flush() {
+      while (queue.length) queue.shift()!();
+    },
+    userBack() {
+      this.port.back();
+      this.flush();
+    },
   };
 }
 
 test("modal history: Back closes the top layer only, and a UI close pops its own entry", () => {
   const h = fakeHistory();
   const deferred: (() => void)[] = [];
-  const mh = createModalHistory({ history: h.port, token: "t", defer: fn => deferred.push(fn) });
-  h.listeners.push(state => mh.popstate(state));
+  const mh = createModalHistory({ history: h.port, token: "t", defer: (fn) => deferred.push(fn) });
+  h.listeners.push((state) => mh.popstate(state));
   const closed: string[] = [];
   let releaseSheet = () => {};
   let releaseDialog = () => {};
-  releaseSheet = mh.open(() => { closed.push("sheet"); releaseSheet(); });
-  releaseDialog = mh.open(() => { closed.push("dialog"); releaseDialog(); });
+  releaseSheet = mh.open(() => {
+    closed.push("sheet");
+    releaseSheet();
+  });
+  releaseDialog = mh.open(() => {
+    closed.push("dialog");
+    releaseDialog();
+  });
   assert.equal(h.index, 2);
-  assert.deepEqual((h.port.state as Record<string, unknown>).minarPanel, { token: "p", stack: [{ kind: "ledger" }] }, "panel snapshot survives the push");
+  assert.deepEqual(
+    (h.port.state as Record<string, unknown>).minarPanel,
+    { token: "p", stack: [{ kind: "ledger" }] },
+    "panel snapshot survives the push",
+  );
   h.userBack();
   assert.deepEqual(closed, ["dialog"]);
   assert.equal(mh.depth(), 1);
@@ -242,13 +343,16 @@ test("modal history: Back closes the top layer only, and a UI close pops its own
 test("modal history: close-then-open in one tick leaves an orphan that Back skips; busy layers re-push", () => {
   const h = fakeHistory();
   const deferred: (() => void)[] = [];
-  const mh = createModalHistory({ history: h.port, token: "t", defer: fn => deferred.push(fn) });
-  h.listeners.push(state => mh.popstate(state));
+  const mh = createModalHistory({ history: h.port, token: "t", defer: (fn) => deferred.push(fn) });
+  h.listeners.push((state) => mh.popstate(state));
   const releaseA = mh.open(() => {});
   releaseA();
   let releaseB = () => {};
   const closed: string[] = [];
-  releaseB = mh.open(() => { closed.push("B"); releaseB(); });
+  releaseB = mh.open(() => {
+    closed.push("B");
+    releaseB();
+  });
   for (const fn of deferred.splice(0)) fn();
   h.flush();
   assert.equal(h.index, 2, "the stale entry under B is not popped while B is current");
@@ -256,7 +360,12 @@ test("modal history: close-then-open in one tick leaves an orphan that Back skip
   assert.deepEqual(closed, ["B"]);
   assert.equal(h.index, 0, "landing on the orphan skips it");
   let busy = true;
-  const releaseC = mh.open(() => { throw new Error("busy layer must not close"); }, () => busy);
+  const releaseC = mh.open(
+    () => {
+      throw new Error("busy layer must not close");
+    },
+    () => busy,
+  );
   h.userBack();
   assert.equal(mh.depth(), 1);
   assert.equal(modalSerial(h.port.state, "t") > 0, true, "busy layer re-pushed its entry");
@@ -272,26 +381,31 @@ test("reloading with nested modals skips stale layers, retaining the underlying 
   previous.open(() => {});
   assert.equal(h.index, 2);
   const current = createModalHistory({ history: h.port, token: "after" });
-  h.listeners.push(state => current.popstate(state));
+  h.listeners.push((state) => current.popstate(state));
   h.flush();
   assert.equal(h.index, 0);
   assert.deepEqual(h.port.state, { minarPanel: { token: "p", stack: [{ kind: "ledger" }] } });
   let closed = 0;
-  current.open(() => { closed++; });
+  current.open(() => {
+    closed++;
+  });
   h.userBack();
   assert.equal(closed, 1);
   assert.equal(h.index, 0);
 });
 
-test("appearance preview does not persist; discard restores both saved choices", async t => {
+test("appearance preview does not persist; discard restores both saved choices", async (t) => {
   const prefs = await vite.ssrLoadModule("/src/prefs.ts");
   const dataset: Record<string, string> = {};
   const writes = new Map<string, string>();
   const saved = { theme: prefs.themePref(), accent: prefs.accentPref() };
   const draft = { theme: "light", accent: "indigo" };
   const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {setItem: writes.set.bind(writes)} });
-  Object.assign(globalThis, { document: {documentElement: {dataset}} });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { setItem: writes.set.bind(writes) },
+  });
+  Object.assign(globalThis, { document: { documentElement: { dataset } } });
   t.after(() => {
     prefs.previewAppearance();
     prefs.setThemePref(saved.theme);
@@ -318,15 +432,43 @@ test("appearance preview does not persist; discard restores both saved choices",
 // ---- 5. 离线可读 / Offline browsing
 test("offline sidebar stays usable: list and search render enabled, mutations are disabled", async () => {
   const { SidebarFrame } = await vite.ssrLoadModule("/src/App.tsx");
-  const frame = (signedIn: boolean) => renderToString(() => SidebarFrame({ authSession: () => signedIn ? {} : null, ready: () => false, children: "会话" }));
+  const frame = (signedIn: boolean) =>
+    renderToString(() =>
+      SidebarFrame({ authSession: () => (signedIn ? {} : null), ready: () => false, children: "会话" }),
+    );
   assert.doesNotMatch(frame(true), /<fieldset[^>]*disabled/);
   assert.match(frame(true), /data-offline/);
   assert.match(frame(false), /<fieldset[^>]*disabled/);
-  const s = { session_id: "s1", title: "已加载的会话", archived: false, pendingPermissions: [], events: [], messages: [], lastActivityAtMs: 1 };
-  const render = (offline: boolean) => renderToString(() => SessionPanel({
-    parts: { active: [s], archived: [] }, activeSessionId: "s1", nowMs: 10, creating: false, offline, createUnsupported: false,
-    canManage: true, archivingId: null, deleting: false, filter: "active", onFilter() {}, onCreate() {}, onSelect() {}, onArchive() {}, onRename() {}, onDelete() {},
-  }));
+  const s = {
+    session_id: "s1",
+    title: "已加载的会话",
+    archived: false,
+    pendingPermissions: [],
+    events: [],
+    messages: [],
+    lastActivityAtMs: 1,
+  };
+  const render = (offline: boolean) =>
+    renderToString(() =>
+      SessionPanel({
+        parts: { active: [s], archived: [] },
+        activeSessionId: "s1",
+        nowMs: 10,
+        creating: false,
+        offline,
+        createUnsupported: false,
+        canManage: true,
+        archivingId: null,
+        deleting: false,
+        filter: "active",
+        onFilter() {},
+        onCreate() {},
+        onSelect() {},
+        onArchive() {},
+        onRename() {},
+        onDelete() {},
+      }),
+    );
   const offline = render(true);
   assert.match(offline, /已加载的会话/);
   assert.match(offline, /<button[^>]*class="new-session"[^>]*disabled/);
@@ -337,9 +479,18 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
 
 test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {
   const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
-  const render = (offline: boolean) => renderToString(() => MessageList({
-    session: session([], []), live: [], loading: true, offline, noProvider: false, waiting: null, unsupported: () => false,
-  }));
+  const render = (offline: boolean) =>
+    renderToString(() =>
+      MessageList({
+        session: session([], []),
+        live: [],
+        loading: true,
+        offline,
+        noProvider: false,
+        waiting: null,
+        unsupported: () => false,
+      }),
+    );
   assert.match(render(false), /正在加载历史消息/);
   assert.match(render(true), /恢复连接后会自动加载/);
   assert.doesNotMatch(render(true), /正在加载历史消息/);
@@ -352,8 +503,21 @@ test("truncation is decided in one place and accepts the candidate field names",
   assert.equal(runTruncationReason({ truncated: true }), "truncated");
   assert.equal(runTruncationReason({ stop_reason: "end_turn" }), null);
   assert.equal(runTruncationReason({ status: "completed" }), null);
-  assert.deepEqual(turnTruncation([ev(1, "run.finished", { stop_reason: "end_turn" }, "r0"), ev(2, "run.finished", { finish_reason: "max_tokens" }, "r1")]), { runId: "r1", reason: "max_tokens" });
-  assert.equal(turnTruncation([ev(1, "run.finished", { finish_reason: "max_tokens" }, "r0"), ev(2, "run.finished", { status: "completed" }, "r1")]), null, "only the last finish counts");
+  assert.deepEqual(
+    turnTruncation([
+      ev(1, "run.finished", { stop_reason: "end_turn" }, "r0"),
+      ev(2, "run.finished", { finish_reason: "max_tokens" }, "r1"),
+    ]),
+    { runId: "r1", reason: "max_tokens" },
+  );
+  assert.equal(
+    turnTruncation([
+      ev(1, "run.finished", { finish_reason: "max_tokens" }, "r0"),
+      ev(2, "run.finished", { status: "completed" }, "r1"),
+    ]),
+    null,
+    "only the last finish counts",
+  );
 });
 
 test("truncated last turn shows the Continue notice", () => {
@@ -373,7 +537,10 @@ test("subagent display state: finished-but-undelivered gets its own state; failu
   assert.equal(subagentDisplayState({ state: "completed", result_pending: true }), "pending_delivery");
   assert.equal(subagentDisplayState({ state: "running", result_pending: true }), "running");
   assert.equal(subagentDisplayState({ state: "completed" }), "completed");
-  assert.equal(subagentFailureText({ state: "failed", failure_reason: "模型超时（120 s）", error: "timeout" }), "模型超时（120 s）");
+  assert.equal(
+    subagentFailureText({ state: "failed", failure_reason: "模型超时（120 s）", error: "timeout" }),
+    "模型超时（120 s）",
+  );
   assert.equal(subagentFailureText({ state: "failed", error: "timeout" }), "timeout");
 });
 
@@ -381,22 +548,32 @@ test("subagent display state: finished-but-undelivered gets its own state; failu
 test("settings: the basic tier is exactly presets, models, providers, devices and appearance", () => {
   const basic = SETTINGS_SECTIONS.filter(([id]: [string]) => !isAdvancedSection(id)).map(([id]: [string]) => id);
   assert.deepEqual(basic, ["features", "tiers", "providers", "devices", "appearance"]);
-  assert.deepEqual(SETTINGS_SECTIONS.filter(([id]: [string]) => isAdvancedSection(id)).map(([id]: [string]) => id), ["advanced", "decision", "mcp"]);
+  assert.deepEqual(
+    SETTINGS_SECTIONS.filter(([id]: [string]) => isAdvancedSection(id)).map(([id]: [string]) => id),
+    ["advanced", "decision", "mcp"],
+  );
 });
 
 test("secondary text reaches 4.5:1 on every surface in both themes; composer text is 16px", () => {
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const css = flatSource("styles.css");
   const lum = (hex: string) => {
-    const c = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    const c = [1, 3, 5]
+      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
     return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
   };
-  const ratio = (a: string, b: string) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+  const ratio = (a: string, b: string) => {
+    const x = lum(a),
+      y = lum(b);
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  };
   for (const selector of [':root, [data-theme="dark"] {', '[data-theme="light"] {']) {
     const block = css.slice(css.indexOf(selector), css.indexOf("}", css.indexOf(selector)));
     const v = (name: string) => block.match(new RegExp("--" + name + ":\\s*(#[0-9a-f]{6})"))![1];
-    for (const fg of ["mute", "sub"]) for (const bg of ["bg", "side", "surface", "sunken", "hover"]) {
-      assert.ok(ratio(v(fg), v(bg)) >= 4.5, `${selector} --${fg} on --${bg}: ${ratio(v(fg), v(bg)).toFixed(2)}`);
-    }
+    for (const fg of ["mute", "sub"])
+      for (const bg of ["bg", "side", "surface", "sunken", "hover"]) {
+        assert.ok(ratio(v(fg), v(bg)) >= 4.5, `${selector} --${fg} on --${bg}: ${ratio(v(fg), v(bg)).toFixed(2)}`);
+      }
   }
   assert.match(css, /\.composer textarea \{[^}]*font: 16px/);
 });
@@ -406,19 +583,40 @@ test("attachments picked before a session exist are staged locally and uploaded 
   const { createAttachmentDrafts } = await vite.ssrLoadModule("/src/AttachmentPicker.tsx");
   const opened: string[] = [];
   class FakeXhr {
-    status = 200; responseText = ""; withCredentials = false; upload: { onprogress?: unknown } = {};
-    onload?: () => void; onerror?: () => void; onabort?: () => void; url = "";
-    open(_method: string, url: string) { this.url = url; opened.push(url); }
+    status = 200;
+    responseText = "";
+    withCredentials = false;
+    upload: { onprogress?: unknown } = {};
+    onload?: () => void;
+    onerror?: () => void;
+    onabort?: () => void;
+    url = "";
+    open(_method: string, url: string) {
+      this.url = url;
+      opened.push(url);
+    }
     setRequestHeader() {}
     abort() {}
-    send(file: File) { this.responseText = JSON.stringify({ id: "att-" + file.name, session_id: "s-new", name: file.name, blob: { blake3: "x", bytes: 1, media_type: "text/plain" } }); queueMicrotask(() => this.onload?.()); }
+    send(file: File) {
+      this.responseText = JSON.stringify({
+        id: "att-" + file.name,
+        session_id: "s-new",
+        name: file.name,
+        blob: { blake3: "x", bytes: 1, media_type: "text/plain" },
+      });
+      queueMicrotask(() => this.onload?.());
+    }
   }
   const original = (globalThis as Record<string, unknown>).XMLHttpRequest;
   (globalThis as Record<string, unknown>).XMLHttpRequest = FakeXhr;
   try {
     let sid: string | undefined;
     const notices: string[] = [];
-    const drafts = createAttachmentDrafts(() => sid, () => "csrf", (n: string) => notices.push(n));
+    const drafts = createAttachmentDrafts(
+      () => sid,
+      () => "csrf",
+      (n: string) => notices.push(n),
+    );
     drafts.add([new File(["a"], "plan.txt", { type: "text/plain" })]);
     assert.deepEqual(notices, [], "no longer asks to create a session first");
     assert.equal(drafts.items().length, 1);

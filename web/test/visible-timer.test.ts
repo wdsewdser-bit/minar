@@ -1,5 +1,5 @@
-import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
 import { turnClock, visibleTimer } from "../src/visibility.ts";
 
 function tab(t: TestContext, hidden = false) {
@@ -14,7 +14,7 @@ function tab(t: TestContext, hidden = false) {
   };
 }
 
-test("only a running turn ticks; returning samples the wall clock immediately", t => {
+test("only a running turn ticks; returning samples the wall clock immediately", (t) => {
   const hide = tab(t);
   const times: number[] = [];
   const update = (now: number) => times.push(now);
@@ -33,7 +33,7 @@ test("only a running turn ticks; returning samples the wall clock immediately", 
   assert.equal(times.length, 3);
 });
 
-test("periodic checks keep the remaining foreground time across multiple tab switches", t => {
+test("periodic checks keep the remaining foreground time across multiple tab switches", (t) => {
   const hide = tab(t);
   const hour = 3600_000;
   let calls = 0;
@@ -53,7 +53,7 @@ test("periodic checks keep the remaining foreground time across multiple tab swi
   stop();
 });
 
-test("one-shot retries preserve their delay and cancelled requests never wake", t => {
+test("one-shot retries preserve their delay and cancelled requests never wake", (t) => {
   const hide = tab(t, true);
   let calls = 0;
   const cancel = visibleTimer(() => calls++, 1200, true);

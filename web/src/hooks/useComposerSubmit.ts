@@ -1,6 +1,6 @@
 import { batch, createEffect, createMemo, createSignal } from "solid-js";
-import type { SafeRpc } from "../appRpc.ts";
 import { createAttachmentDrafts } from "../AttachmentPicker.tsx";
+import type { SafeRpc } from "../appRpc.ts";
 import { visionNotice } from "../attachmentsCore.ts";
 import { ComposerDrafts, type SubmittedDraft } from "../composerDraftCore.ts";
 import type { FirstSession } from "../firstSessionCore.ts";
@@ -15,17 +15,17 @@ import {
   ARCHIVED_SEND_HINT,
   explainError,
   modelVisionSupport,
-  providerAvailability,
   type ProviderStatus,
+  providerAvailability,
 } from "../providerCore.ts";
 import {
-  RpcError,
-  RpcUnconfirmedError,
-  interruptTurn,
-  isTransientDisconnectError,
-  sendComposerDraft,
   type ComposerSendParams,
   type HarnessRpcClient,
+  interruptTurn,
+  isTransientDisconnectError,
+  RpcError,
+  RpcUnconfirmedError,
+  sendComposerDraft,
 } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
 import { CONTINUE_TEXT } from "../truncationCore.ts";
@@ -225,7 +225,11 @@ export function useComposerSubmit(opts: {
         opts.setActionFeedback("请等待上传完成，或重试失败的附件");
         return;
       }
-      if (attachments.some((a) => a.file.type.startsWith("image/")) && imageNotice() && !imageNotice()?.startsWith("图片未送达")) {
+      if (
+        attachments.some((a) => a.file.type.startsWith("image/")) &&
+        imageNotice() &&
+        !imageNotice()?.startsWith("图片未送达")
+      ) {
         opts.setActionFeedback(imageNotice()!);
         return;
       }
@@ -240,7 +244,12 @@ export function useComposerSubmit(opts: {
       return;
     }
     const sendOwner = opts.getDraftOwner();
-    let draft = retry?.draft ?? composerDrafts.capture(s?.session_id, attachments.map((a) => a.key));
+    let draft =
+      retry?.draft ??
+      composerDrafts.capture(
+        s?.session_id,
+        attachments.map((a) => a.key),
+      );
     let attachmentIds = attachments.flatMap((a) => (a.uploaded ? [a.uploaded.id] : []));
     const submittedDelivery = delivery();
     let sendSessionKey = s?.session_id ?? "";
@@ -284,7 +293,9 @@ export function useComposerSubmit(opts: {
           try {
             attachmentIds = [...attachmentIds, ...(await attachmentDrafts.adopt(sid))];
           } catch {
-            opts.setActionFeedback(`已创建「${created.title}」，但附件上传失败，消息未发出；在附件上点“重试”后再发送。`);
+            opts.setActionFeedback(
+              `已创建「${created.title}」，但附件上传失败，消息未发出；在附件上点“重试”后再发送。`,
+            );
             return;
           }
         }
@@ -328,7 +339,9 @@ export function useComposerSubmit(opts: {
         );
         if (sendOwner !== opts.getDraftOwner()) return;
         forget();
-        opts.setActionFeedback((prev) => (prev === SLOW_SEND_HINT || prev === blockedSendMessage("sending") ? "" : prev));
+        opts.setActionFeedback((prev) =>
+          prev === SLOW_SEND_HINT || prev === blockedSendMessage("sending") ? "" : prev,
+        );
       } catch (err) {
         if (sendOwner !== opts.getDraftOwner()) return;
         setSendingSince((v) => {
@@ -336,7 +349,11 @@ export function useComposerSubmit(opts: {
           delete n[sid];
           return n;
         });
-        if (err instanceof RpcUnconfirmedError || isTransientDisconnectError(err) || (retry && !(err instanceof RpcError))) {
+        if (
+          err instanceof RpcUnconfirmedError ||
+          isTransientDisconnectError(err) ||
+          (retry && !(err instanceof RpcError))
+        ) {
           keepUnconfirmed(sid, attempt);
         } else {
           forget();
@@ -357,7 +374,8 @@ export function useComposerSubmit(opts: {
   };
 
   const handleStopRun = async () => {
-    const s = opts.activeSession(), auth = opts.authSession();
+    const s = opts.activeSession(),
+      auth = opts.authSession();
     if (!s?.activeRunId || !auth || stopping()) return;
     const stop = { sessionId: s.session_id, runId: s.activeRunId };
     setStopInFlight(stop);

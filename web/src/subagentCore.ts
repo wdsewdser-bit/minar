@@ -1,5 +1,5 @@
-import { compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
+import { type AppendCacheEntry, compareDecimal, runAppendCache } from "./stateCore.ts";
 import type { DurableEvent, LatestReport, SubagentItem } from "./types.ts";
 
 export function restartChildPollOnDispatch(
@@ -7,17 +7,31 @@ export function restartChildPollOnDispatch(
   view: { id: string; parentId?: string; loading: boolean } | undefined,
   restart: (id: string) => void,
 ): void {
-  if (event.type === "subagent.started" && view && !view.loading
-    && view.parentId === event.stream_id && view.id === event.data.child_id) restart(view.id);
+  if (
+    event.type === "subagent.started" &&
+    view &&
+    !view.loading &&
+    view.parentId === event.stream_id &&
+    view.id === event.data.child_id
+  )
+    restart(view.id);
 }
 
 export function subagentEventState(previous: Record<string, unknown>, event: DurableEvent): Record<string, unknown> {
   if (event.type === "subagent.started") return { name: "subagent", state: "running" };
   if (event.type === "subagent.completed" || event.type === "subagent.failed") {
-    return { name: "subagent", state: event.data.status === "failed" || event.data.status === "interrupted" || event.data.status === "paused"
-      ? event.data.status : event.data.state ?? (event.type === "subagent.completed" ? "completed" : "failed") };
+    return {
+      name: "subagent",
+      state:
+        event.data.status === "failed" || event.data.status === "interrupted" || event.data.status === "paused"
+          ? event.data.status
+          : (event.data.state ?? (event.type === "subagent.completed" ? "completed" : "failed")),
+    };
   }
-  if (event.data.name === "subagent" && (event.data.status === "failed" || event.data.status === "interrupted" || event.data.status === "paused")) {
+  if (
+    event.data.name === "subagent" &&
+    (event.data.status === "failed" || event.data.status === "interrupted" || event.data.status === "paused")
+  ) {
     return { state: event.data.status };
   }
   // The actor may settle the dispatch tool call before or after the child finishes.
@@ -55,7 +69,11 @@ function getSubagentEventsIndex(events: readonly DurableEvent[]): {
       }
       const cid = asStr(e.data?.call_id);
       if (cid) {
-        if (typeof e.at_ms === "number" && (et === "subagent.started" || (et === "tool.state" && e.data?.name === "subagent" && e.data?.state === "running"))) {
+        if (
+          typeof e.at_ms === "number" &&
+          (et === "subagent.started" ||
+            (et === "tool.state" && e.data?.name === "subagent" && e.data?.state === "running"))
+        ) {
           if (!idx.startedAtByCall.has(cid)) idx.startedAtByCall.set(cid, e.at_ms);
         }
         const previous = idx.calls.get(cid) ?? {};
@@ -89,15 +107,21 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 /** 列表和详情显示的状态：完成但结果还没送进主会话时单列一档 / Display state; a finished child whose result is still queued gets its own state. */
-export function subagentDisplayState(item: { state: string; result_pending?: boolean } | undefined, fallback = "running"): string {
+export function subagentDisplayState(
+  item: { state: string; result_pending?: boolean } | undefined,
+  fallback = "running",
+): string {
   const state = item?.state ?? fallback;
   return item?.result_pending === true && state === "completed" ? "pending_delivery" : state;
 }
 
 /** 给人看的失败原因：优先用服务端整理的 failure_reason，再退回原始 error / Readable failure reason. */
-export function subagentFailureText(item: { state?: string; failure_reason?: string | null; error?: string } | undefined): string | undefined {
+export function subagentFailureText(
+  item: { state?: string; failure_reason?: string | null; error?: string } | undefined,
+): string | undefined {
   if (!item) return undefined;
-  const reason = typeof item.failure_reason === "string" && item.failure_reason.trim() ? item.failure_reason.trim() : undefined;
+  const reason =
+    typeof item.failure_reason === "string" && item.failure_reason.trim() ? item.failure_reason.trim() : undefined;
   const error = typeof item.error === "string" && item.error.trim() ? item.error.trim() : undefined;
   return reason ?? error;
 }
@@ -115,7 +139,10 @@ export function formatDurationMs(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
 }
 
-export function formatSubagentDuration(item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">, now: number): string {
+export function formatSubagentDuration(
+  item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">,
+  now: number,
+): string {
   if (item.state === "running" && typeof item.started_at_ms === "number") {
     const ms = Math.max(Number(item.duration_ms ?? 0), now - item.started_at_ms);
     return "已 " + formatElapsed(ms / 1000);
@@ -158,10 +185,11 @@ export function mergeSubagentItems(
   for (const card of cards) {
     const callId = asStr(card.call_id);
     const childId = asStr(card.child_id);
-    const mappedKey = (childId && byKey.has(childId) ? childId : undefined)
-      ?? (callId ? callToKey.get(callId) : undefined)
-      ?? childId
-      ?? callId;
+    const mappedKey =
+      (childId && byKey.has(childId) ? childId : undefined) ??
+      (callId ? callToKey.get(callId) : undefined) ??
+      childId ??
+      callId;
     if (!mappedKey) continue;
 
     let existing = byKey.get(mappedKey);
@@ -169,12 +197,20 @@ export function mergeSubagentItems(
       const cardStart = startedAtByCall.get(callId);
       // 服务端记录的派发更新时忽略旧事件；否则旧派发的时间和错误不能带到新派发 / Skip stale calls; never carry an older call's outcome forward.
       if (cardStart !== undefined && cardStart < (existing.started_at_ms ?? 0)) continue;
-      existing = { ...existing, state: "running", started_at_ms: undefined, finished_at_ms: undefined, duration_ms: undefined, error: undefined, timed_out: undefined, partial: undefined };
+      existing = {
+        ...existing,
+        state: "running",
+        started_at_ms: undefined,
+        finished_at_ms: undefined,
+        duration_ms: undefined,
+        error: undefined,
+        timed_out: undefined,
+        partial: undefined,
+      };
     }
     const cardState = String(card.state ?? "running");
-    const mergedState = existing && existing.state !== "running" && cardState === "running"
-      ? existing.state
-      : cardState;
+    const mergedState =
+      existing && existing.state !== "running" && cardState === "running" ? existing.state : cardState;
     const merged: SubagentItem = {
       child_id: childId ?? existing?.child_id ?? "",
       name: asStr(card.subagent_name) ?? existing?.name,
@@ -192,7 +228,10 @@ export function mergeSubagentItems(
       brief: asStr(card.brief) ?? existing?.brief,
       readonly: typeof card.readonly === "boolean" ? card.readonly : existing?.readonly,
       automatic: typeof card.automatic === "boolean" ? card.automatic : existing?.automatic,
-      started_at_ms: existing?.started_at_ms ?? (callId ? startedAtByCall.get(callId) : undefined) ?? (typeof card.started_at_ms === "number" ? card.started_at_ms : undefined),
+      started_at_ms:
+        existing?.started_at_ms ??
+        (callId ? startedAtByCall.get(callId) : undefined) ??
+        (typeof card.started_at_ms === "number" ? card.started_at_ms : undefined),
       finished_at_ms: existing?.finished_at_ms,
       duration_ms: typeof card.duration_ms === "number" ? card.duration_ms : existing?.duration_ms,
       timed_out: typeof card.timed_out === "boolean" ? card.timed_out : existing?.timed_out,
@@ -212,10 +251,7 @@ export function mergeSubagentItems(
   return list.sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
 }
 
-export function mergeChildEvents(
-  existing: readonly DurableEvent[],
-  incoming: readonly DurableEvent[],
-): DurableEvent[] {
+export function mergeChildEvents(existing: readonly DurableEvent[], incoming: readonly DurableEvent[]): DurableEvent[] {
   if (incoming.length === 0) return [...existing];
   // Fast path: existing and incoming are disjoint and sorted in ascending seq order.
   if (existing.length > 0) {
@@ -250,15 +286,27 @@ export function mergeChildEvents(
 }
 
 function keepChildMessageText(previous: DurableEvent | undefined, next: DurableEvent): DurableEvent {
-  if (next.type !== "message.finalized" || next.data?.content_deferred !== true
-    || previous?.type !== "message.finalized" || previous.data?.content_deferred === true
-    || typeof previous.data?.text !== "string") return next;
+  if (
+    next.type !== "message.finalized" ||
+    next.data?.content_deferred !== true ||
+    previous?.type !== "message.finalized" ||
+    previous.data?.content_deferred === true ||
+    typeof previous.data?.text !== "string"
+  )
+    return next;
   return { ...next, data: { ...next.data, text: previous.data.text, content_deferred: false } };
 }
 
-export function applyChildMessageContent(events: readonly DurableEvent[], messageId: string, text: string): DurableEvent[] {
-  return events.map(event => event.type === "message.finalized" && event.data?.message_id === messageId && event.data.content_deferred === true
-    ? { ...event, data: { ...event.data, text, content_deferred: false } } : event);
+export function applyChildMessageContent(
+  events: readonly DurableEvent[],
+  messageId: string,
+  text: string,
+): DurableEvent[] {
+  return events.map((event) =>
+    event.type === "message.finalized" && event.data?.message_id === messageId && event.data.content_deferred === true
+      ? { ...event, data: { ...event.data, text, content_deferred: false } }
+      : event,
+  );
 }
 
 /** 子会话里点开的工具：把按需取回的完整字段合回对应事件 / Merge on-demand tool content into the child view's events. */
@@ -267,20 +315,30 @@ export function applyChildToolContent(
   seq: string,
   fields: Record<string, unknown>,
 ): DurableEvent[] {
-  return events.map((event) => event.type === "tool.state" && event.seq === seq && event.data?.replay_content_deferred === true
-    ? { ...event, data: { ...event.data, ...fields, replay_content_deferred: false } } : event);
+  return events.map((event) =>
+    event.type === "tool.state" && event.seq === seq && event.data?.replay_content_deferred === true
+      ? { ...event, data: { ...event.data, ...fields, replay_content_deferred: false } }
+      : event,
+  );
 }
 
 /** 整体替换子会话事件时，沿用已取回完整内容的工具事件 / Keep loaded tool content when replacing the child view's events. */
 export function carryLoadedChildContent(previous: readonly DurableEvent[], next: DurableEvent[]): DurableEvent[] {
   const loaded = new Map<string, DurableEvent>();
   for (const e of previous) {
-    if (e.event_id && ((e.type === "tool.state" && e.data?.replay_content_deferred === false)
-      || (e.type === "message.finalized" && e.data?.content_deferred !== true))) loaded.set(e.event_id, e);
+    if (
+      e.event_id &&
+      ((e.type === "tool.state" && e.data?.replay_content_deferred === false) ||
+        (e.type === "message.finalized" && e.data?.content_deferred !== true))
+    )
+      loaded.set(e.event_id, e);
   }
   if (loaded.size === 0) return next;
-  return next.map(e => e.type === "tool.state" && e.data?.replay_content_deferred === true
-    ? loaded.get(e.event_id) ?? e : keepChildMessageText(loaded.get(e.event_id), e));
+  return next.map((e) =>
+    e.type === "tool.state" && e.data?.replay_content_deferred === true
+      ? (loaded.get(e.event_id) ?? e)
+      : keepChildMessageText(loaded.get(e.event_id), e),
+  );
 }
 
 export interface ChildNote {
@@ -332,7 +390,14 @@ export function latestChildReport(events: readonly DurableEvent[]): LatestReport
     const text = typeof args.text === "string" ? args.text.trim() : "";
     if (!text) continue;
     if (best && compareDecimal(e.seq ?? "0", best.seq) <= 0) continue;
-    best = { seq: e.seq ?? "0", report: { text, images: Array.isArray(d.images) ? d.images : [], at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined } };
+    best = {
+      seq: e.seq ?? "0",
+      report: {
+        text,
+        images: Array.isArray(d.images) ? d.images : [],
+        at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined,
+      },
+    };
   }
   return best?.report;
 }
@@ -432,7 +497,9 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
 
 function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
   const settledTools = acc.finished
-    ? acc.toolEvents.map(e => (e.data?.state ?? "running") === "running" ? { ...e, data: { ...e.data, state: "interrupted" } } : e)
+    ? acc.toolEvents.map((e) =>
+        (e.data?.state ?? "running") === "running" ? { ...e, data: { ...e.data, state: "interrupted" } } : e,
+      )
     : [...acc.toolEvents];
   return {
     taskText: acc.taskText,
@@ -486,8 +553,10 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
         return;
       }
       acc.lastSeq = seq;
-      const opens = e.type === "run.started" || e.type === "input.enqueued"
-        || (e.type === "message.finalized" && e.data?.role === "user");
+      const opens =
+        e.type === "run.started" ||
+        e.type === "input.enqueued" ||
+        (e.type === "message.finalized" && e.data?.role === "user");
       if (acc.ended && opens) {
         const sealed = finalizeChildRound(acc.currentAcc);
         if (acc.earlierViews.length > 0) sealed.modelLabel ??= acc.earlierViews[acc.earlierViews.length - 1].modelLabel;
@@ -502,7 +571,14 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
         const args = d.arguments && typeof d.arguments === "object" ? (d.arguments as Record<string, unknown>) : {};
         const text = typeof args.text === "string" ? args.text.trim() : "";
         if (text && (!acc.bestReport || compareDecimal(seq, acc.bestReport.seq) > 0)) {
-          acc.bestReport = { seq, report: { text, images: Array.isArray(d.images) ? d.images : [], at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined } };
+          acc.bestReport = {
+            seq,
+            report: {
+              text,
+              images: Array.isArray(d.images) ? d.images : [],
+              at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined,
+            },
+          };
         }
       }
     },
@@ -517,8 +593,10 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
   const rounds: DurableEvent[][] = [[]];
   let ended = false;
   for (const e of sorted) {
-    const opens = e.type === "run.started" || e.type === "input.enqueued"
-      || (e.type === "message.finalized" && e.data?.role === "user");
+    const opens =
+      e.type === "run.started" ||
+      e.type === "input.enqueued" ||
+      (e.type === "message.finalized" && e.data?.role === "user");
     if (ended && opens) {
       rounds.push([]);
       ended = false;
@@ -547,14 +625,23 @@ export function shouldPollSubagents(open: boolean, items: readonly SubagentItem[
 }
 
 /** A visible team view includes billing that can change even with no live children. */
-export function subagentPanelPoll(allowProgressPoll: boolean, teamOpen: boolean, running: boolean): "board" | "items" | undefined {
+export function subagentPanelPoll(
+  allowProgressPoll: boolean,
+  teamOpen: boolean,
+  running: boolean,
+): "board" | "items" | undefined {
   if (teamOpen) return "board";
   if (allowProgressPoll && running) return "items";
 }
 
 /** Board reads follow committed parent-stream changes, including when no job is running. */
 export function boardChanged(type: string) {
-  return type === "team.changed" || type === "subagent.started" || type === "subagent.completed" || type === "subagent.failed";
+  return (
+    type === "team.changed" ||
+    type === "subagent.started" ||
+    type === "subagent.completed" ||
+    type === "subagent.failed"
+  );
 }
 
 export class SubagentRefreshGate {
@@ -580,7 +667,14 @@ export class SubagentRefreshGate {
 }
 
 /** 子会话记录弹窗的状态 / State of the child session dialog. */
-export interface ChildViewState { id: string; parentId?: string; loading: boolean; loadingMore?: boolean; events: DurableEvent[]; error?: string }
+export interface ChildViewState {
+  id: string;
+  parentId?: string;
+  loading: boolean;
+  loadingMore?: boolean;
+  events: DurableEvent[];
+  error?: string;
+}
 
 /**
  * 打开或刷新子会话。同一个子会话已有内容时保留它、只标记正在补载；不能先清空再读，
@@ -589,11 +683,17 @@ export interface ChildViewState { id: string; parentId?: string; loading: boolea
  * marked as loading more; clearing first would leave nothing when the read fails.
  */
 export function childViewOpening(previous: ChildViewState | undefined, id: string, parentId?: string): ChildViewState {
-  if (previous?.id === id && previous.events.length > 0) return { id, parentId, loading: false, loadingMore: true, events: previous.events };
+  if (previous?.id === id && previous.events.length > 0)
+    return { id, parentId, loading: false, loadingMore: true, events: previous.events };
   return { id, parentId, loading: true, events: [] };
 }
 
 /** 读取失败：已显示的部分留着，只记下错误 / A failed read keeps what is shown and records the error. */
-export function childViewLoadFailed(previous: ChildViewState | undefined, id: string, parentId: string | undefined, error: string): ChildViewState {
+export function childViewLoadFailed(
+  previous: ChildViewState | undefined,
+  id: string,
+  parentId: string | undefined,
+  error: string,
+): ChildViewState {
   return { id, parentId, loading: false, events: previous?.id === id ? previous.events : [], error };
 }

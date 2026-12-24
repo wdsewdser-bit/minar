@@ -2,9 +2,7 @@ import { RpcError } from "./rpc.tsx";
 import type { StateAction } from "./stateCore.ts";
 
 export function createSafeRpc(dispatch: (action: StateAction) => void) {
-  async function safeRpc<T>(
-    fn: () => Promise<T>,
-  ): Promise<{ ok: true; value: T } | { ok: false }> {
+  async function safeRpc<T>(fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
     try {
       const value = await fn();
       return { ok: true, value };
@@ -14,7 +12,8 @@ export function createSafeRpc(dispatch: (action: StateAction) => void) {
       }
       dispatch({
         type: "notice.push",
-        message: err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err),
+        message:
+          err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err),
       });
       return { ok: false };
     }

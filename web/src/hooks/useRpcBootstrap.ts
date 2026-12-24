@@ -1,15 +1,10 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { adjustTimelineScroll } from "../followScroll.ts";
-import { revealNearSlots } from "../Messages.tsx";
 import type { SafeRpc } from "../appRpc.ts";
 import type { DecisionSettings } from "../decisionCore.ts";
-import { providerAvailability, type ProviderStatus } from "../providerCore.ts";
-import {
-  readArchivedSession,
-  readOlderTimeline,
-  refreshProviderCatalog,
-  type HarnessRpcClient,
-} from "../rpc.tsx";
+import { adjustTimelineScroll } from "../followScroll.ts";
+import { revealNearSlots } from "../Messages.tsx";
+import { type ProviderStatus, providerAvailability } from "../providerCore.ts";
+import { type HarnessRpcClient, readArchivedSession, readOlderTimeline, refreshProviderCatalog } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
 import type {
   AppState,
@@ -52,9 +47,10 @@ export function useRpcBootstrap(opts: {
   };
   const tierReady = (tier: Tier) => {
     const t = opts.state().tiers.find((item) => item.tier === tier);
-    return !!t && (
-      providerReady(t.primary.provider_id)
-      || (providerUnavailable(t.primary.provider_id) && !!t.fallback && providerReady(t.fallback.provider_id))
+    return (
+      !!t &&
+      (providerReady(t.primary.provider_id) ||
+        (providerUnavailable(t.primary.provider_id) && !!t.fallback && providerReady(t.fallback.provider_id)))
     );
   };
 
@@ -87,7 +83,10 @@ export function useRpcBootstrap(opts: {
 
   createEffect(() => {
     if (opts.ready()) {
-      void opts.client.call<DecisionSettings>("decision.get", {}).then(setAutoConfig).catch(() => {});
+      void opts.client
+        .call<DecisionSettings>("decision.get", {})
+        .then(setAutoConfig)
+        .catch(() => {});
     }
   });
 
@@ -129,11 +128,13 @@ export function useRpcBootstrap(opts: {
     const target = timelineTarget();
     setTimelineFailed(false);
     const connection = opts.client.initResult;
-    void opts.safeRpc(() => opts.client.setTimelineSession(target)).then((result) => {
-      if (connection !== opts.client.initResult || target !== timelineTarget()) return;
-      setLoadedTimeline(target);
-      if (!result.ok) setTimelineFailed(true);
-    });
+    void opts
+      .safeRpc(() => opts.client.setTimelineSession(target))
+      .then((result) => {
+        if (connection !== opts.client.initResult || target !== timelineTarget()) return;
+        setLoadedTimeline(target);
+        if (!result.ok) setTimelineFailed(true);
+      });
   });
 
   const archiveTarget = createMemo(() => {
@@ -146,14 +147,21 @@ export function useRpcBootstrap(opts: {
     if (!id || !timelineEnabled()) return;
     let cancelled = false;
     const connection = opts.client.initResult;
-    onCleanup(() => { cancelled = true; });
-    void opts.safeRpc(() =>
-      readArchivedSession(opts.client, id, () => !cancelled && connection === opts.client.initResult, (events) =>
-        opts.dispatch({ type: "session.history_loaded", sessionId: id, events }),
-      ),
-    ).then(() => {
-      if (!cancelled) setLoadedTimeline(id);
+    onCleanup(() => {
+      cancelled = true;
     });
+    void opts
+      .safeRpc(() =>
+        readArchivedSession(
+          opts.client,
+          id,
+          () => !cancelled && connection === opts.client.initResult,
+          (events) => opts.dispatch({ type: "session.history_loaded", sessionId: id, events }),
+        ),
+      )
+      .then(() => {
+        if (!cancelled) setLoadedTimeline(id);
+      });
   });
 
   const historyLoading = () => {
@@ -201,7 +209,9 @@ export function useRpcBootstrap(opts: {
           adjustTimelineScroll(container, Math.max(0, container.scrollTop + delta), { unfollow: true });
           return;
         }
-        adjustTimelineScroll(container, Math.max(0, scrollTop + (container.scrollHeight - scrollHeight)), { unfollow: true });
+        adjustTimelineScroll(container, Math.max(0, scrollTop + (container.scrollHeight - scrollHeight)), {
+          unfollow: true,
+        });
       };
       alignToAnchor();
       if (revealNearSlots(container) > 0) {

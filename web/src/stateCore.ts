@@ -1,26 +1,5 @@
 import type { AssembledBaseline } from "./rpcCore.ts";
 import { detectPreset, normalizeFeatures } from "./settingsCore.ts";
-import type {
-  AppState,
-  DeviceScope,
-  ContextUsage,
-  DurableEvent,
-  FeaturePreset,
-  HarnessFeatures,
-  JobNotification,
-  LiveBlock,
-  PermissionRule,
-  SessionLiveBlock,
-  ModelPoolItem,
-  QuotaBucketStatus,
-  SessionDirectoryItem,
-  SessionView,
-  StreamDelta,
-  WorkspaceInfo,
-  Tier,
-  TierBindingInfo,
-  TimelineMessage,
-} from "./types.ts";
 import { compareDecimal } from "./state/cache.ts";
 import {
   blockerSummary,
@@ -30,48 +9,75 @@ import {
   safetyBlockReason,
   sortSessions,
 } from "./state/selectors.ts";
+import type {
+  AppState,
+  ContextUsage,
+  DeviceScope,
+  DurableEvent,
+  FeaturePreset,
+  HarnessFeatures,
+  JobNotification,
+  LiveBlock,
+  ModelPoolItem,
+  PermissionRule,
+  QuotaBucketStatus,
+  SessionDirectoryItem,
+  SessionLiveBlock,
+  SessionView,
+  StreamDelta,
+  Tier,
+  TierBindingInfo,
+  TimelineMessage,
+  WorkspaceInfo,
+} from "./types.ts";
 
 export {
+  type AppendCacheEntry,
   compareDecimal,
   createTurnAuxScanner,
+  createWeakAppendCache,
   orderedTurnParts,
   runAppendCache,
-  createWeakAppendCache,
   runWeakAppendCache,
-  type AppendCacheEntry,
   type WeakAppendCache,
 } from "./state/cache.ts";
 export {
-  NOTICE_LIMIT,
+  backendNotices,
+  backgroundJobsFromEvents,
   blockerSummary,
-  safetyBlockReason,
-  SAFETY_RETRY_CODES,
+  buildCreateSessionParams,
+  canApplyContextUsage,
+  createDefaultQuotaBuckets,
+  createEmptySession,
+  createInitialState,
+  currentQuotaBuckets,
+  eventNoticeMessage,
   INFO_PROVIDER_CODES,
   isMethodUnsupported,
-  backgroundJobsFromEvents,
-  currentQuotaBuckets,
-  canApplyContextUsage,
-  eventNoticeMessage,
-  backendNotices,
   latestLiveBlockSeq,
-  runPhaseLabel,
-  createEmptySession,
-  sessionSortAtMs,
-  sortSessions,
+  NOTICE_LIMIT,
   partitionSessions,
-  workspaceOptionLabel,
+  runPhaseLabel,
+  SAFETY_RETRY_CODES,
+  safetyBlockReason,
+  sessionSortAtMs,
   shortWorkspaceLabel,
-  buildCreateSessionParams,
-  createDefaultQuotaBuckets,
-  createInitialState,
+  sortSessions,
+  workspaceOptionLabel,
 } from "./state/selectors.ts";
 
 function jobNotification(data: Record<string, unknown>): JobNotification | undefined {
   return data.role === "system_notification" && typeof data.notification === "object" && data.notification !== null
-    ? data.notification as JobNotification : undefined;
+    ? (data.notification as JobNotification)
+    : undefined;
 }
 
-function markRunResult(messages: TimelineMessage[], runId: string | undefined, status: string, reason?: string): TimelineMessage[] {
+function markRunResult(
+  messages: TimelineMessage[],
+  runId: string | undefined,
+  status: string,
+  reason?: string,
+): TimelineMessage[] {
   if (runId === undefined) return messages;
   const hasReply = messages.some((m) => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
   if (status === "failed" && (blockerSummary(reason) || safetyBlockReason(reason))) {
@@ -87,7 +93,7 @@ function markRunResult(messages: TimelineMessage[], runId: string | undefined, s
       if (m.role === "user" && (!lastUser || compareDecimal(m.seq ?? "0", lastUser.seq ?? "0") >= 0)) lastUser = m;
     }
   }
-  const failureMessage = hasReply ? lastMessage : lastUser ?? lastMessage;
+  const failureMessage = hasReply ? lastMessage : (lastUser ?? lastMessage);
   return messages.map((m) => {
     if (m.run_id !== runId) return m;
     if (failed && m !== failureMessage) {
@@ -95,7 +101,9 @@ function markRunResult(messages: TimelineMessage[], runId: string | undefined, s
       return { ...m, status: undefined, failureReason: undefined };
     }
     const messageStatus = failed
-      ? (status === "failed" && hasReply ? "partial" : status)
+      ? status === "failed" && hasReply
+        ? "partial"
+        : status
       : m.role === "user" && hasReply
         ? undefined
         : status;
@@ -125,7 +133,13 @@ export type StateAction =
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "session.select"; sessionId: string; title?: string }
   | { type: "session.history_loaded"; sessionId: string; events: DurableEvent[] }
-  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[]; openedArchive?: string | null; keepHome?: boolean }
+  | {
+      type: "session.directory_synced";
+      items: SessionDirectoryItem[];
+      workspaces?: WorkspaceInfo[];
+      openedArchive?: string | null;
+      keepHome?: boolean;
+    }
   | { type: "session.deleted"; sessionId: string }
   | { type: "capability.unsupported"; method: string; message?: string }
   | {
@@ -197,14 +211,18 @@ function notificationTurnsWithOutput(events: readonly DurableEvent[]): Set<strin
   for (const event of events) {
     const d = event.data;
     if (event.type === "input.enqueued") {
-      if (d.role === "system_notification" && typeof d.input_id === "string") byInput.set(d.input_id, String(d.message_id ?? d.input_id));
+      if (d.role === "system_notification" && typeof d.input_id === "string")
+        byInput.set(d.input_id, String(d.message_id ?? d.input_id));
     } else if (event.type === "run.started") {
       openRun = event.run_id ?? undefined;
       const owner = (Array.isArray(d.input_ids) ? d.input_ids : []).map((id) => byInput.get(String(id))).find(Boolean);
       if (owner && openRun) byRun.set(openRun, owner);
     } else if (event.type === "run.finished") {
       if (event.run_id === openRun) openRun = undefined;
-    } else if (event.type === "message.part" || (event.type === "tool.state" && !String(d.call_id ?? "").startsWith("prefetch"))) {
+    } else if (
+      event.type === "message.part" ||
+      (event.type === "tool.state" && !String(d.call_id ?? "").startsWith("prefetch"))
+    ) {
       // 工具事件不带回合号，算在当时开着的回合上 / Tool events carry no run id; they count for the open run.
       const owner = byRun.get(event.run_id ?? openRun ?? "");
       if (owner) out.add(owner);
@@ -229,7 +247,11 @@ function loadedFinalizedText(previous: SessionView | undefined): Map<string, Loa
     if (carriesMessageText(event) && event.data.content_deferred === false && typeof event.data.text === "string") {
       entry.text = event.data.text;
     }
-    if (event.type === "message.finalized" && event.data.reasoning_deferred === false && typeof event.data.reasoning === "string") {
+    if (
+      event.type === "message.finalized" &&
+      event.data.reasoning_deferred === false &&
+      typeof event.data.reasoning === "string"
+    ) {
       entry.reasoning = event.data.reasoning;
     }
     if (entry.text !== undefined || entry.reasoning !== undefined) {
@@ -261,7 +283,7 @@ function partStart(event: DurableEvent): string {
 export function needsPartBaseline(session: SessionView | undefined, evt: DurableEvent): boolean {
   const from = partStart(evt);
   if (!session || from === evt.gseq) return false;
-  return session.events.some(old => {
+  return session.events.some((old) => {
     if (old.type !== "message.part" || old.data.message_id !== evt.data.message_id) return false;
     const start = partStart(old);
     if (compareDecimal(old.gseq, from) < 0 || compareDecimal(start, evt.gseq) > 0) return false;
@@ -298,7 +320,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       if (compareDecimal(start, from) < 0 || compareDecimal(old.gseq, evt.gseq) > 0) return session;
       replace.add(old);
     }
-    if (replace.size) held = held.filter(e => !replace.has(e));
+    if (replace.size) held = held.filter((e) => !replace.has(e));
   }
 
   // The log and its dedupe indexes are owned by the reducer. Appending keeps
@@ -320,17 +342,13 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
   let next: SessionView = {
     ...session,
     events,
-    lastActivityAtMs: Math.max(session.lastActivityAtMs??0,evt.at_ms),
+    lastActivityAtMs: Math.max(session.lastActivityAtMs ?? 0, evt.at_ms),
     lastUserAtMs:
       evt.type === "input.enqueued" && (evt.data?.role ?? "user") === "user"
         ? Math.max(session.lastUserAtMs ?? 0, evt.at_ms)
         : session.lastUserAtMs,
-    lastEventGseq:
-      compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0
-        ? evt.gseq
-        : session.lastEventGseq,
-    lastSeq:
-      compareDecimal(evt.seq, session.lastSeq) > 0 ? evt.seq : session.lastSeq,
+    lastEventGseq: compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0 ? evt.gseq : session.lastEventGseq,
+    lastSeq: compareDecimal(evt.seq, session.lastSeq) > 0 ? evt.seq : session.lastSeq,
   };
 
   const d = evt.data ?? {};
@@ -351,7 +369,7 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         model: typeof d.model === "string" ? d.model : next.model,
         explicit_model: typeof d.explicit_model === "string" ? d.explicit_model : null,
         thinking: d.thinking as SessionView["thinking"],
-        policyId: typeof d.policy_id==="string"?d.policy_id:"default",
+        policyId: typeof d.policy_id === "string" ? d.policy_id : "default",
       };
       next = applyUltra(next, d.ultra, evt.seq);
       break;
@@ -364,10 +382,12 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         ...next,
         title: typeof patch.title === "string" ? patch.title : next.title,
         archived: typeof patch.archived === "boolean" ? patch.archived : next.archived,
-        explicit_model: patch.explicit_model !== undefined ? patch.explicit_model as string | null : next.explicit_model,
-        thinking: patch.thinking !== undefined ? patch.thinking as SessionView["thinking"] : next.thinking,
-        policyId: typeof patch.policy_id==="string"?patch.policy_id:next.policyId,
-        auto_tier_selection: (patch.auto_tier_selection as SessionView["auto_tier_selection"])??next.auto_tier_selection,
+        explicit_model:
+          patch.explicit_model !== undefined ? (patch.explicit_model as string | null) : next.explicit_model,
+        thinking: patch.thinking !== undefined ? (patch.thinking as SessionView["thinking"]) : next.thinking,
+        policyId: typeof patch.policy_id === "string" ? patch.policy_id : next.policyId,
+        auto_tier_selection:
+          (patch.auto_tier_selection as SessionView["auto_tier_selection"]) ?? next.auto_tier_selection,
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };
@@ -377,9 +397,18 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
       break;
     }
     case "tier.decision": {
-      const advice=d.advice as Record<string,unknown>|undefined;
-      next={...next,active_tier:(d.selected as Tier)??next.active_tier,thinking:(d.selected_effort as SessionView["thinking"])??next.thinking};
-      if(d.reason!=="explicit_selection"&&d.reason!=="anti_slump_priority")next={...next,baseline_tier:(d.selected as Tier)??next.baseline_tier,...(advice?.mode==="tier"?{explicit_model:null}:{})};
+      const advice = d.advice as Record<string, unknown> | undefined;
+      next = {
+        ...next,
+        active_tier: (d.selected as Tier) ?? next.active_tier,
+        thinking: (d.selected_effort as SessionView["thinking"]) ?? next.thinking,
+      };
+      if (d.reason !== "explicit_selection" && d.reason !== "anti_slump_priority")
+        next = {
+          ...next,
+          baseline_tier: (d.selected as Tier) ?? next.baseline_tier,
+          ...(advice?.mode === "tier" ? { explicit_model: null } : {}),
+        };
       break;
     }
     case "effort.changed": {
@@ -392,8 +421,10 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
     }
     case "context.usage": {
       const usage = d as unknown as ContextUsage;
-      if ((!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0) &&
-          canApplyContextUsage(next.contextUsage, usage)) {
+      if (
+        (!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0) &&
+        canApplyContextUsage(next.contextUsage, usage)
+      ) {
         next = { ...next, contextUsage: usage, contextUsageSeq: evt.seq };
       }
       break;
@@ -401,14 +432,30 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
     case "input.enqueued": {
       // 标题只来自服务端会话字段；用户消息事件不再本地推导标题。
       // Titles come only from the server session field; input events never derive titles locally.
-      const id=String(d.message_id ?? d.input_id ?? "");
-      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:d.role==="system_notification"?"system_notification":"user",notification:jobNotification(d),text:String(d.text ?? ""),finalized:true,seq:evt.seq,gseq:evt.gseq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true,attachments:Array.isArray(d.attachments)?d.attachments:undefined,attachmentDelivery:typeof d.attachment_delivery==="string"?d.attachment_delivery:undefined})};
+      const id = String(d.message_id ?? d.input_id ?? "");
+      next = {
+        ...next,
+        messages: upsertMessage(next.messages, {
+          message_id: id,
+          session_id: next.session_id,
+          role: d.role === "system_notification" ? "system_notification" : "user",
+          notification: jobNotification(d),
+          text: String(d.text ?? ""),
+          finalized: true,
+          seq: evt.seq,
+          gseq: evt.gseq,
+          at_ms: evt.at_ms,
+          contentDeferred: d.content_deferred === true,
+          attachments: Array.isArray(d.attachments) ? d.attachments : undefined,
+          attachmentDelivery: typeof d.attachment_delivery === "string" ? d.attachment_delivery : undefined,
+        }),
+      };
       break;
     }
     case "run.started": {
       next = {
         ...next,
-        activeRunId: (evt.run_id ?? (d.run_id as string)) ?? next.activeRunId,
+        activeRunId: evt.run_id ?? (d.run_id as string) ?? next.activeRunId,
       };
       break;
     }
@@ -418,20 +465,21 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         ...next,
         activeRunId: next.activeRunId === finishedRunId ? null : next.activeRunId,
         liveBlocks: {},
-        messages: markRunResult(next.messages.filter((m) => m.finalized),finishedRunId,String(d.status),typeof d.reason==="string"?d.reason:undefined),
+        messages: markRunResult(
+          next.messages.filter((m) => m.finalized),
+          finishedRunId,
+          String(d.status),
+          typeof d.reason === "string" ? d.reason : undefined,
+        ),
         active_tier:
-          typeof d.reverted_to_baseline_tier === "string"
-            ? (d.reverted_to_baseline_tier as Tier)
-            : next.active_tier,
+          typeof d.reverted_to_baseline_tier === "string" ? (d.reverted_to_baseline_tier as Tier) : next.active_tier,
       };
       break;
     }
     case "message.started": {
       const messageId = String(d.message_id ?? "");
       const role = String(d.role ?? "assistant");
-      const alreadyFinalized = next.messages.some(
-        (m) => m.message_id === messageId && m.finalized,
-      );
+      const alreadyFinalized = next.messages.some((m) => m.message_id === messageId && m.finalized);
       if (messageId && !alreadyFinalized && !next.liveBlocks[messageId]) {
         next = {
           ...next,
@@ -454,15 +502,17 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
       const role = String(d.role ?? "assistant");
       if (role === "harness_note") break;
       // A user finalization commits the answer's context, not a new send time.
-      const position = (role === "user" ? next.events.find(e => humanInputId(e) === messageId) : undefined) ?? evt;
+      const position = (role === "user" ? next.events.find((e) => humanInputId(e) === messageId) : undefined) ?? evt;
       const live = next.liveBlocks[messageId];
       const text =
         typeof d.text === "string"
           ? d.text
-          : live?.text ?? (typeof d.content_ref === "string" ? `[ref:${d.content_ref}]` : "");
+          : (live?.text ?? (typeof d.content_ref === "string" ? `[ref:${d.content_ref}]` : ""));
       const restLive = { ...next.liveBlocks };
       delete restLive[messageId];
-      const terminal = evt.run_id ? next.events.find(e => e.type === "run.finished" && (e.run_id ?? e.data.run_id) === evt.run_id) : undefined;
+      const terminal = evt.run_id
+        ? next.events.find((e) => e.type === "run.finished" && (e.run_id ?? e.data.run_id) === evt.run_id)
+        : undefined;
       next = {
         ...next,
         liveBlocks: restLive,
@@ -472,14 +522,14 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
           status: d.finish === "cancelled" ? "cancelled" : "",
           failureReason: undefined,
           session_id: next.session_id,
-          role: role === "system_notification" ? role : live?.role ?? role,
+          role: role === "system_notification" ? role : (live?.role ?? role),
           notification: jobNotification(d),
           text,
           reasoning: typeof d.reasoning === "string" ? d.reasoning : undefined,
-          thinkingStatus:d.thinking_status as import("./types.ts").ThinkingStatus | undefined,
-          parts:Array.isArray(d.parts)?d.parts:undefined,
-          orderSource:d.order_source as TimelineMessage["orderSource"],
-          attachments:Array.isArray(d.attachments)?d.attachments:undefined,
+          thinkingStatus: d.thinking_status as import("./types.ts").ThinkingStatus | undefined,
+          parts: Array.isArray(d.parts) ? d.parts : undefined,
+          orderSource: d.order_source as TimelineMessage["orderSource"],
+          attachments: Array.isArray(d.attachments) ? d.attachments : undefined,
           rawThinkingTokens: typeof d.raw_thinking_tokens === "number" ? d.raw_thinking_tokens : undefined,
           backend: typeof d.backend === "string" ? d.backend : undefined,
           actualModel: typeof d.actual_model === "string" ? d.actual_model : undefined,
@@ -490,12 +540,19 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
           gseq: position.gseq,
           seq: position.seq,
           at_ms: position.at_ms,
-          extracted_notes: Array.isArray(d.extracted_notes)
-            ? (d.extracted_notes as string[])
-            : undefined,
+          extracted_notes: Array.isArray(d.extracted_notes) ? (d.extracted_notes as string[]) : undefined,
         }),
       };
-      if (terminal) next = { ...next, messages: markRunResult(next.messages, evt.run_id, String(terminal.data.status), typeof terminal.data.reason === "string" ? terminal.data.reason : undefined) };
+      if (terminal)
+        next = {
+          ...next,
+          messages: markRunResult(
+            next.messages,
+            evt.run_id,
+            String(terminal.data.status),
+            typeof terminal.data.reason === "string" ? terminal.data.reason : undefined,
+          ),
+        };
       break;
     }
     case "permission.requested": {
@@ -510,8 +567,11 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
               call_id: String(d.call_id ?? ""),
               action: String(d.action ?? "tool"),
               resources: Array.isArray(d.resources) ? (d.resources as string[]) : [],
-              preview: typeof d.preview==="string"?d.preview:undefined,
-              suggested_rule: d.suggested_rule && typeof d.suggested_rule === "object" && !Array.isArray(d.suggested_rule) ? d.suggested_rule as PermissionRule : undefined,
+              preview: typeof d.preview === "string" ? d.preview : undefined,
+              suggested_rule:
+                d.suggested_rule && typeof d.suggested_rule === "object" && !Array.isArray(d.suggested_rule)
+                  ? (d.suggested_rule as PermissionRule)
+                  : undefined,
               expires_at_ms: Number(d.expires_at_ms ?? 0),
             },
           ],
@@ -528,7 +588,14 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
       break;
     }
     case "context.bridge_handoff_mode": {
-      next = { ...next, claudeInTurnHandoff: { enabled: d.enabled === true, transport: String(d.transport ?? ""), message: typeof d.message === "string" ? d.message : undefined } };
+      next = {
+        ...next,
+        claudeInTurnHandoff: {
+          enabled: d.enabled === true,
+          transport: String(d.transport ?? ""),
+          message: typeof d.message === "string" ? d.message : undefined,
+        },
+      };
       break;
     }
     case "note.recorded": {
@@ -541,7 +608,10 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
           task_key: typeof d.task_key === "string" ? d.task_key : undefined,
           status: typeof d.status === "string" ? d.status : undefined,
           content: String(d.content ?? ""),
-          evidence_seq: typeof d.evidence_seq === "string" || Number.isSafeInteger(d.evidence_seq) ? String(d.evidence_seq) : undefined,
+          evidence_seq:
+            typeof d.evidence_seq === "string" || Number.isSafeInteger(d.evidence_seq)
+              ? String(d.evidence_seq)
+              : undefined,
           evidence_status: typeof d.evidence_status === "string" ? d.evidence_status : undefined,
           is_pinned: Boolean(d.is_pinned),
           source: String(d.source ?? "inline_note"),
@@ -560,27 +630,23 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
       const targetKind = (d.target_kind as "message" | "file_slice" | "note") ?? "note";
       const targetId = String(d.target_id ?? "");
       const pinned = Boolean(d.pinned);
-      const filtered = next.pinnedItems.filter(
-        (p) => !(p.target_kind === targetKind && p.target_id === targetId),
-      );
+      const filtered = next.pinnedItems.filter((p) => !(p.target_kind === targetKind && p.target_id === targetId));
       next = {
         ...next,
-        pinnedItems: pinned
-          ? [...filtered, { target_kind: targetKind, target_id: targetId, pinned: true }]
-          : filtered,
+        pinnedItems: pinned ? [...filtered, { target_kind: targetKind, target_id: targetId, pinned: true }] : filtered,
         ledgerNotes:
           targetKind === "note"
-            ? next.ledgerNotes.map((n) =>
-                n.note_id === targetId ? { ...n, is_pinned: pinned } : n,
-              )
+            ? next.ledgerNotes.map((n) => (n.note_id === targetId ? { ...n, is_pinned: pinned } : n))
             : next.ledgerNotes,
       };
       break;
     }
     // 同一不可变激活投影用于在线和重连 / The same immutable activation projection drives live and replay.
     case "context.activated": {
-      if (["skeletal_handoff", "rewind_squash", "revert"].includes(String(d.reason)) &&
-          (!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0)) {
+      if (
+        ["skeletal_handoff", "rewind_squash", "revert"].includes(String(d.reason)) &&
+        (!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0)
+      ) {
         next = { ...next, contextUsage: undefined, contextUsageSeq: evt.seq };
       }
       if (d.reason === "skeletal_handoff") {
@@ -588,8 +654,15 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         // A window switch changes only the model context; keep history and live blocks, remembering folded ids for later reverts.
         if (Array.isArray(d.active_message_ids)) {
           const active = new Set(d.active_message_ids as string[]);
-          next = { ...next, foldedMessageIds: [...new Set([...(next.foldedMessageIds ?? []),
-            ...next.messages.filter((m) => !active.has(m.message_id)).map((m) => m.message_id)])] };
+          next = {
+            ...next,
+            foldedMessageIds: [
+              ...new Set([
+                ...(next.foldedMessageIds ?? []),
+                ...next.messages.filter((m) => !active.has(m.message_id)).map((m) => m.message_id),
+              ]),
+            ],
+          };
         }
         break;
       }
@@ -606,31 +679,49 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
           if (inputId && !userInputs.has(inputId)) userInputs.set(inputId, event);
           if (event.type === "message.finalized") finalizedIds.add(id);
           const position = userInputs.get(id) ?? event;
-          index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, run_id: event.run_id ?? index.get(id)?.run_id, role: String(data.role ?? (event.type==="input.enqueued"?"user":"assistant")),
-            notification:jobNotification(data) ?? index.get(id)?.notification,
-            attachments:Array.isArray(data.attachments)?data.attachments:index.get(id)?.attachments,
-            attachmentDelivery:typeof data.attachment_delivery==="string"?data.attachment_delivery:index.get(id)?.attachmentDelivery,
-            thinkingStatus:data.thinking_status as TimelineMessage["thinkingStatus"],parts:Array.isArray(data.parts)?data.parts:undefined,orderSource:data.order_source as TimelineMessage["orderSource"],
-            text: String(data.text ?? ""), contentDeferred: data.content_deferred === true,
+          index.set(id, {
+            ...index.get(id),
+            message_id: id,
+            session_id: next.session_id,
+            run_id: event.run_id ?? index.get(id)?.run_id,
+            role: String(data.role ?? (event.type === "input.enqueued" ? "user" : "assistant")),
+            notification: jobNotification(data) ?? index.get(id)?.notification,
+            attachments: Array.isArray(data.attachments) ? data.attachments : index.get(id)?.attachments,
+            attachmentDelivery:
+              typeof data.attachment_delivery === "string"
+                ? data.attachment_delivery
+                : index.get(id)?.attachmentDelivery,
+            thinkingStatus: data.thinking_status as TimelineMessage["thinkingStatus"],
+            parts: Array.isArray(data.parts) ? data.parts : undefined,
+            orderSource: data.order_source as TimelineMessage["orderSource"],
+            text: String(data.text ?? ""),
+            contentDeferred: data.content_deferred === true,
             reasoning: typeof data.reasoning === "string" ? data.reasoning : index.get(id)?.reasoning,
-            reasoningDeferred: data.reasoning_deferred === true, finalized: true,
-            seq: position.seq, gseq: position.gseq, at_ms: position.at_ms,
-            extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });
+            reasoningDeferred: data.reasoning_deferred === true,
+            finalized: true,
+            seq: position.seq,
+            gseq: position.gseq,
+            at_ms: position.at_ms,
+            extracted_notes: Array.isArray(data.extracted_notes) ? (data.extracted_notes as string[]) : undefined,
+          });
         }
         const active = (d.active_message_ids as string[]).flatMap((id) => {
-          const message = index.get(id); return message ? [message] : [];
+          const message = index.get(id);
+          return message ? [message] : [];
         });
         // 早于回退点的已折叠消息仍属于可见历史 / Folded messages older than the revert point remain visible history.
         const activeIds = new Set(active.map((m) => m.message_id));
         const cut = typeof d.through_seq === "string" ? d.through_seq : "0";
-        const folded = (next.foldedMessageIds ?? []).flatMap((id) => {
-          const message = index.get(id);
-          return message?.seq && !activeIds.has(id) && compareDecimal(message.seq, cut) <= 0 ? [message] : [];
-        }).sort((a, b) => compareDecimal(a.seq!, b.seq!));
+        const folded = (next.foldedMessageIds ?? [])
+          .flatMap((id) => {
+            const message = index.get(id);
+            return message?.seq && !activeIds.has(id) && compareDecimal(message.seq, cut) <= 0 ? [message] : [];
+          })
+          .sort((a, b) => compareDecimal(a.seq!, b.seq!));
         // Squash removes messages from model context, not human sends from the transcript.
         // Other activations still keep unfinalized inputs only before the revert cut.
         const messages = [...folded, ...active];
-        const kept = new Set(messages.map(m => m.message_id));
+        const kept = new Set(messages.map((m) => m.message_id));
         // 通知开的回合，工具卡和回复都挂在通知这条消息下面：压缩后丢掉通知，整个回合就从历史里消失。
         // 没有产出的通知（比如刚开始就被打断）照旧不留。
         // A run started by a notification hangs its tool cards and reply under the notification message, so dropping
@@ -644,9 +735,14 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
             notificationsWithOutput ??= notificationTurnsWithOutput(next.events);
             if (!notificationsWithOutput.has(m.message_id)) continue;
           } else if (m.role !== "user") continue;
-          const preserveSquashedInput = isNotification || (d.reason === "rewind_squash" && userInputs.has(m.message_id));
+          const preserveSquashedInput =
+            isNotification || (d.reason === "rewind_squash" && userInputs.has(m.message_id));
           const message = index.get(m.message_id);
-          if (!message?.seq || (!preserveSquashedInput && (finalizedIds.has(m.message_id) || compareDecimal(message.seq, cut) > 0))) continue;
+          if (
+            !message?.seq ||
+            (!preserveSquashedInput && (finalizedIds.has(m.message_id) || compareDecimal(message.seq, cut) > 0))
+          )
+            continue;
           const at = messages.findIndex((other) => !!other.seq && compareDecimal(other.seq, message.seq!) > 0);
           messages.splice(at < 0 ? messages.length : at, 0, message);
         }
@@ -711,7 +807,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       for (const sid of replaced) {
         const previous = state.sessions[sid];
         for (const event of previous?.events ?? []) {
-          if (event.type === "tool.state" && event.data.replay_content_deferred === false) loadedTools.set(event.event_id, event);
+          if (event.type === "tool.state" && event.data.replay_content_deferred === false)
+            loadedTools.set(event.event_id, event);
         }
         loaded.set(sid, loadedFinalizedText(previous));
         nextSessions[sid] = freshReplaySession(sid, previous);
@@ -722,9 +819,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       }
 
       // Group timeline events by stream_id
-      const sortedTimeline = [...baseline.timeline].sort((a, b) =>
-        compareDecimal(a.gseq, b.gseq),
-      );
+      const sortedTimeline = [...baseline.timeline].sort((a, b) => compareDecimal(a.gseq, b.gseq));
       const deletedIds = new Set<string>();
       for (const evt of sortedTimeline) {
         if (evt.type === "session.deleted" && typeof evt.data?.session_id === "string") {
@@ -750,7 +845,10 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         const sid = evt.stream_id || "global";
         if (sid === "global" || deletedIds.has(sid)) continue;
         const cur = nextSessions[sid] ?? createEmptySession(sid);
-        const cachedTool = evt.type === "tool.state" && evt.data.replay_content_deferred === true ? loadedTools.get(evt.event_id) : undefined;
+        const cachedTool =
+          evt.type === "tool.state" && evt.data.replay_content_deferred === true
+            ? loadedTools.get(evt.event_id)
+            : undefined;
         nextSessions[sid] = applyEventToSession(cur, cachedTool ?? hydrateReplayEvent(evt, loaded.get(sid)));
       }
 
@@ -770,12 +868,11 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
       const sortedActive = sortSessions(Object.values(nextSessions).filter((s) => !s.archived));
       const sortedAll = sortSessions(Object.values(nextSessions));
-      const keepExisting =
-        state.activeSessionId && nextSessions[state.activeSessionId]
-          ? state.activeSessionId
-          : null;
+      const keepExisting = state.activeSessionId && nextSessions[state.activeSessionId] ? state.activeSessionId : null;
       const activeSessionId =
-        action.keepHome && !state.activeSessionId ? null : keepExisting ?? sortedActive[0]?.session_id ?? sortedAll[0]?.session_id ?? null;
+        action.keepHome && !state.activeSessionId
+          ? null
+          : (keepExisting ?? sortedActive[0]?.session_id ?? sortedAll[0]?.session_id ?? null);
 
       return {
         ...state,
@@ -790,8 +887,11 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "tool.content.loaded": {
       const current = state.sessions[action.sessionId];
       if (!current) return state;
-      const events = current.events.map(event => event.type === "tool.state" && event.seq === action.seq && event.data.replay_content_deferred === true
-        ? { ...event, data: { ...event.data, ...action.fields, replay_content_deferred: false } } : event);
+      const events = current.events.map((event) =>
+        event.type === "tool.state" && event.seq === action.seq && event.data.replay_content_deferred === true
+          ? { ...event, data: { ...event.data, ...action.fields, replay_content_deferred: false } }
+          : event,
+      );
       return { ...state, sessions: { ...state.sessions, [action.sessionId]: { ...current, events } } };
     }
 
@@ -799,7 +899,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const session = state.sessions[action.sessionId];
       if (!session) return state;
       const isReasoning = action.field === "reasoning";
-      const updated = { ...session,
+      const updated = {
+        ...session,
         messages: session.messages.map((m) =>
           m.message_id === action.messageId
             ? isReasoning
@@ -854,9 +955,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           delete remaining[delId];
           const nextActive =
             nextState.activeSessionId === delId
-              ? sortSessions(Object.values(remaining).filter((s) => !s.archived))[0]?.session_id ??
+              ? (sortSessions(Object.values(remaining).filter((s) => !s.archived))[0]?.session_id ??
                 sortSessions(Object.values(remaining))[0]?.session_id ??
-                null
+                null)
               : nextState.activeSessionId;
           return { ...nextState, sessions: remaining, activeSessionId: nextActive };
         }
@@ -886,12 +987,22 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       if (prev && compareDecimal(d.rev, prev.rev) < 0) {
         return state;
       }
-      const nextText =
-        typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
+      const nextText = typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
       const nextReasoning = d.reasoning ?? prev?.reasoning;
-      const nextThinkingTokens = d.thinking_tokens !== undefined ? (d.thinking_tokens > 0 ? d.thinking_tokens : undefined) : prev?.thinking_tokens;
-      const nextUpdatedAtMs = d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev?.updated_at_ms;
-      const changed = !prev || compareDecimal(d.rev, prev.rev) > 0 || prev.text !== nextText || (d.reasoning !== undefined && d.reasoning !== prev.reasoning) || nextThinkingTokens !== prev.thinking_tokens;
+      const nextThinkingTokens =
+        d.thinking_tokens !== undefined
+          ? d.thinking_tokens > 0
+            ? d.thinking_tokens
+            : undefined
+          : prev?.thinking_tokens;
+      const nextUpdatedAtMs =
+        d.updated_at_ms !== undefined ? (d.updated_at_ms > 0 ? d.updated_at_ms : undefined) : prev?.updated_at_ms;
+      const changed =
+        !prev ||
+        compareDecimal(d.rev, prev.rev) > 0 ||
+        prev.text !== nextText ||
+        (d.reasoning !== undefined && d.reasoning !== prev.reasoning) ||
+        nextThinkingTokens !== prev.thinking_tokens;
       const hasContent = nextText.length > 0 || (nextReasoning ?? "").length > 0 || (nextThinkingTokens ?? 0) > 0;
       const updated: SessionLiveBlock = {
         session_id: d.session_id,
@@ -932,7 +1043,12 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const nextReasoning = b.reasoning ?? prev?.reasoning;
       const nextThinkingTokens = b.thinking_tokens && b.thinking_tokens > 0 ? b.thinking_tokens : undefined;
       const nextUpdatedAtMs = b.updated_at_ms && b.updated_at_ms > 0 ? b.updated_at_ms : undefined;
-      const changed = !prev || compareDecimal(b.rev, prev.rev) > 0 || b.text !== prev.text || (b.reasoning !== undefined && b.reasoning !== prev.reasoning) || nextThinkingTokens !== prev.thinking_tokens;
+      const changed =
+        !prev ||
+        compareDecimal(b.rev, prev.rev) > 0 ||
+        b.text !== prev.text ||
+        (b.reasoning !== undefined && b.reasoning !== prev.reasoning) ||
+        nextThinkingTokens !== prev.thinking_tokens;
       const hasContent = b.text.length > 0 || (nextReasoning ?? "").length > 0 || (nextThinkingTokens ?? 0) > 0;
       return {
         ...state,
@@ -960,17 +1076,30 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const current = state.sessions[action.sessionId];
       if (!current || current.archived || current.historyBeforeSeq !== action.before) return state;
       const loaded = loadedFinalizedText(current);
-      const events = new Map(action.events.map(event => [event.event_id, event]));
+      const events = new Map(action.events.map((event) => [event.event_id, event]));
       for (const event of current.events) events.set(event.event_id, event);
       // Rebuild historical derivations in order without rewinding the live/CAS state.
-      const history = [...events.values()].sort((a, b) => compareDecimal(a.gseq, b.gseq))
-        .reduce((session, event) => applyEventToSession(session, hydrateReplayEvent(event, loaded)),
-          freshReplaySession(action.sessionId, current));
-      return { ...state, sessions: { ...state.sessions, [action.sessionId]: {
-        ...current, historyBeforeSeq: action.earlier, events: history.events,
-        seenGseqs: history.seenGseqs, seenEventIds: history.seenEventIds, messages: history.messages,
-        foldedMessageIds: history.foldedMessageIds,
-      } } };
+      const history = [...events.values()]
+        .sort((a, b) => compareDecimal(a.gseq, b.gseq))
+        .reduce(
+          (session, event) => applyEventToSession(session, hydrateReplayEvent(event, loaded)),
+          freshReplaySession(action.sessionId, current),
+        );
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [action.sessionId]: {
+            ...current,
+            historyBeforeSeq: action.earlier,
+            events: history.events,
+            seenGseqs: history.seenGseqs,
+            seenEventIds: history.seenEventIds,
+            messages: history.messages,
+            foldedMessageIds: history.foldedMessageIds,
+          },
+        },
+      };
     }
 
     case "session.history_loaded": {
@@ -978,23 +1107,43 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       if (!current?.archived) return state;
       // Pages have all arrived: replace the timeline and its dedupe indexes together.
       const loaded = loadedFinalizedText(current);
-      const history = action.events.reduce((session, event) => applyEventToSession(session, hydrateReplayEvent(event, loaded)),
-        freshReplaySession(action.sessionId, current));
+      const history = action.events.reduce(
+        (session, event) => applyEventToSession(session, hydrateReplayEvent(event, loaded)),
+        freshReplaySession(action.sessionId, current),
+      );
       // This is an archive view, not a live stream; older events cannot change its directory status.
-      return { ...state, sessions: { ...state.sessions, [action.sessionId]: {
-        ...history, archived: true, activeRunId: null, title: current.title, liveBlocks: {},
-        // 目录可能已同步到更新的修订号，旧快照不得让它倒退 / A newer directory revision must survive an older snapshot.
-        lastSeq: compareDecimal(current.lastSeq, history.lastSeq) > 0 ? current.lastSeq : history.lastSeq,
-        lastEventGseq: compareDecimal(current.lastEventGseq ?? "0", history.lastEventGseq ?? "0") > 0 ? current.lastEventGseq : history.lastEventGseq,
-        pendingPermissions: [], baseline_tier: current.baseline_tier, active_tier: current.active_tier,
-      } } };
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [action.sessionId]: {
+            ...history,
+            archived: true,
+            activeRunId: null,
+            title: current.title,
+            liveBlocks: {},
+            // 目录可能已同步到更新的修订号，旧快照不得让它倒退 / A newer directory revision must survive an older snapshot.
+            lastSeq: compareDecimal(current.lastSeq, history.lastSeq) > 0 ? current.lastSeq : history.lastSeq,
+            lastEventGseq:
+              compareDecimal(current.lastEventGseq ?? "0", history.lastEventGseq ?? "0") > 0
+                ? current.lastEventGseq
+                : history.lastEventGseq,
+            pendingPermissions: [],
+            baseline_tier: current.baseline_tier,
+            active_tier: current.active_tier,
+          },
+        },
+      };
     }
 
     case "session.select": {
       return {
         ...state,
         activeSessionId: action.sessionId,
-        sessions:{...state.sessions,[action.sessionId]:state.sessions[action.sessionId]??createEmptySession(action.sessionId, action.title)},
+        sessions: {
+          ...state.sessions,
+          [action.sessionId]: state.sessions[action.sessionId] ?? createEmptySession(action.sessionId, action.title),
+        },
       };
     }
 
@@ -1010,14 +1159,10 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         );
         const lastUserAtMs = Math.max(prev.lastUserAtMs ?? 0, item.last_user_at_ms ?? 0);
         const lastEventGseq =
-          item.last_event_gseq &&
-          compareDecimal(item.last_event_gseq, prev.lastEventGseq ?? "0") > 0
+          item.last_event_gseq && compareDecimal(item.last_event_gseq, prev.lastEventGseq ?? "0") > 0
             ? item.last_event_gseq
             : prev.lastEventGseq;
-        const lastSeq =
-          item.seq && compareDecimal(item.seq, prev.lastSeq) > 0
-            ? item.seq
-            : prev.lastSeq;
+        const lastSeq = item.seq && compareDecimal(item.seq, prev.lastSeq) > 0 ? item.seq : prev.lastSeq;
         // 目录响应可能比会话事件晚到；较旧的目录快照不能把标题改回占位符。
         // Do not let an older directory reply overwrite newer timeline state.
         const stale = compareDecimal(item.last_event_gseq ?? "0", prev.lastEventGseq ?? "0") < 0;
@@ -1030,8 +1175,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           title: stale ? prev.title : (item.title ?? prev.title),
           baseline_tier: stale ? prev.baseline_tier : (item.baseline_tier ?? prev.baseline_tier),
           active_tier: stale ? prev.active_tier : (item.active_tier ?? prev.active_tier),
-          archived:
-            stale ? prev.archived : typeof item.archived === "boolean"
+          archived: stale
+            ? prev.archived
+            : typeof item.archived === "boolean"
               ? item.archived
               : item.state === "archived"
                 ? true
@@ -1051,11 +1197,10 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ? state.activeSessionId
           : null;
       const activeSessionId =
-        action.keepHome && !state.activeSessionId ? null : keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
-      const nextWorkspaces =
-        Array.isArray(action.workspaces)
-          ? action.workspaces
-          : state.workspaces;
+        action.keepHome && !state.activeSessionId
+          ? null
+          : (keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null);
+      const nextWorkspaces = Array.isArray(action.workspaces) ? action.workspaces : state.workspaces;
       return {
         ...state,
         sessions: nextSessions,
@@ -1071,7 +1216,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const activePool = sortSessions(Object.values(remaining).filter((s) => !s.archived));
       const nextActive =
         state.activeSessionId === action.sessionId
-          ? activePool[0]?.session_id ?? sortSessions(Object.values(remaining))[0]?.session_id ?? null
+          ? (activePool[0]?.session_id ?? sortSessions(Object.values(remaining))[0]?.session_id ?? null)
           : state.activeSessionId;
       return {
         ...state,
@@ -1082,8 +1227,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
     case "capability.unsupported": {
       const notice =
-        action.message ??
-        `${action.method}: CAPABILITY_UNSUPPORTED (服务端暂不支持 / Unavailable on server)`;
+        action.message ?? `${action.method}: CAPABILITY_UNSUPPORTED (服务端暂不支持 / Unavailable on server)`;
       return {
         ...state,
         connection: {
@@ -1102,10 +1246,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       return {
         ...state,
         features: normalized,
-        activePreset:
-          action.activePreset !== undefined
-            ? action.activePreset
-            : detectPreset(normalized),
+        activePreset: action.activePreset !== undefined ? action.activePreset : detectPreset(normalized),
       };
     }
 
@@ -1128,17 +1269,22 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         ...state,
         quotaBuckets: nextBuckets,
         cacheTtlRemainingMs:
-          action.cacheTtlRemainingMs !== undefined
-            ? action.cacheTtlRemainingMs
-            : state.cacheTtlRemainingMs,
+          action.cacheTtlRemainingMs !== undefined ? action.cacheTtlRemainingMs : state.cacheTtlRemainingMs,
         cacheTtlObservedAtMs: action.observedAtMs ?? Date.now(),
       };
     }
 
     case "permission.expired": {
-      return { ...state, sessions: Object.fromEntries(Object.entries(state.sessions).map(([id,s]) =>
-        [id,{...s,pendingPermissions:s.pendingPermissions.filter(p=>p.permission_id!==action.permissionId)}])),
-        notices: pushNotice(state.notices, "这个审批已失效") };
+      return {
+        ...state,
+        sessions: Object.fromEntries(
+          Object.entries(state.sessions).map(([id, s]) => [
+            id,
+            { ...s, pendingPermissions: s.pendingPermissions.filter((p) => p.permission_id !== action.permissionId) },
+          ]),
+        ),
+        notices: pushNotice(state.notices, "这个审批已失效"),
+      };
     }
     case "notice.push": {
       // 同一条提示只留一份：断线重连期间每次失败的调用都会再推一次，会刷出一整屏相同的提示。

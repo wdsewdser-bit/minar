@@ -3,12 +3,7 @@ import test from "node:test";
 import { createEmptySession, createInitialState, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 
-function evt(
-  gseq: number,
-  streamId: string,
-  type: string,
-  data: Record<string, unknown> = {},
-): DurableEvent {
+function evt(gseq: number, streamId: string, type: string, data: Record<string, unknown> = {}): DurableEvent {
   return {
     event_id: `evt-${gseq}`,
     stream_id: streamId,

@@ -1,10 +1,13 @@
-import { visibleTimer } from "./visibility.ts";
-import type { SaveItem } from "./settingsSave.ts";
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
   isMcpDraftDirty,
+  type McpConfig,
+  type McpRawServerDraft,
+  type McpServerConfig,
+  type McpServerStatus,
+  type McpStateResponse,
   parseArgsText,
   parseCommaList,
   parseEnvJson,
@@ -13,13 +16,10 @@ import {
   upsertMcpServer,
   validateAndBuildMcpConfig,
   validateMcpServerName,
-  type McpConfig,
-  type McpRawServerDraft,
-  type McpServerConfig,
-  type McpServerStatus,
-  type McpStateResponse,
 } from "./mcpCore.ts";
+import type { SaveItem } from "./settingsSave.ts";
 import { Toggle } from "./ui.tsx";
+import { visibleTimer } from "./visibility.ts";
 
 interface McpDraftOptions {
   saving: boolean;
@@ -75,13 +75,21 @@ export function createMcpDraft(props: McpDraftOptions) {
   };
 
   const saveItem = (): SaveItem => ({
-    key: "mcp", label: "MCP 服务器", run: async () => {
+    key: "mcp",
+    label: "MCP 服务器",
+    run: async () => {
       setBusy(true);
       setError("");
       setNotice("");
       try {
         if (!props.save || props.canManage === false) throw new Error("当前连接不能保存 MCP 配置");
-        if (newName().trim() || newCmd().trim() || newArgs().trim() || newAllow().trim() || (newEnv().trim() && newEnv().trim() !== "{}")) {
+        if (
+          newName().trim() ||
+          newCmd().trim() ||
+          newArgs().trim() ||
+          newAllow().trim() ||
+          (newEnv().trim() && newEnv().trim() !== "{}")
+        ) {
           throw new Error("请先添加或清空正在填写的 MCP 服务器");
         }
         const validated = validateAndBuildMcpConfig(draft(), rawDrafts());
@@ -91,14 +99,21 @@ export function createMcpDraft(props: McpDraftOptions) {
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
         throw e;
-      } finally { setBusy(false); }
+      } finally {
+        setBusy(false);
+      }
     },
   });
   const discard = () => {
     const current = state();
     if (current) applyResponse(current);
-    setNewName(""); setNewCmd(""); setNewArgs(""); setNewEnv("{}"); setNewAllow("");
-    setError(""); setNotice("");
+    setNewName("");
+    setNewCmd("");
+    setNewArgs("");
+    setNewEnv("{}");
+    setNewAllow("");
+    setError("");
+    setNotice("");
   };
   const reconnect = async (server?: string) => {
     if (!props.reconnect) return;
@@ -161,14 +176,41 @@ export function createMcpDraft(props: McpDraftOptions) {
     }
   };
 
-  const statusOf = (name: string): McpServerStatus | undefined =>
-    state()?.runtime.servers.find((s) => s.name === name);
+  const statusOf = (name: string): McpServerStatus | undefined => state()?.runtime.servers.find((s) => s.name === name);
 
   const serverNames = () => Object.keys(draft().servers).sort();
   return {
-    dirty, discard, saveItem, pending, busy, refresh, reconnect, patchServer, addServer, statusOf, serverNames,
-    state, setState, draft, setDraft, rawDrafts, setRawDrafts, error, setError, notice, setNotice,
-    newName, setNewName, newCmd, setNewCmd, newArgs, setNewArgs, newEnv, setNewEnv, newAllow, setNewAllow,
+    dirty,
+    discard,
+    saveItem,
+    pending,
+    busy,
+    refresh,
+    reconnect,
+    patchServer,
+    addServer,
+    statusOf,
+    serverNames,
+    state,
+    setState,
+    draft,
+    setDraft,
+    rawDrafts,
+    setRawDrafts,
+    error,
+    setError,
+    notice,
+    setNotice,
+    newName,
+    setNewName,
+    newCmd,
+    setNewCmd,
+    newArgs,
+    setNewArgs,
+    newEnv,
+    setNewEnv,
+    newAllow,
+    setNewAllow,
   };
 }
 
@@ -179,40 +221,77 @@ export function McpSettings(props: {
   onSave: () => void;
 }) {
   const {
-    pending, busy, refresh, reconnect, patchServer, addServer, statusOf, serverNames,
-    state, setState, draft, setDraft, rawDrafts, setRawDrafts, error, setError, notice, setNotice,
-    newName, setNewName, newCmd, setNewCmd, newArgs, setNewArgs, newEnv, setNewEnv, newAllow, setNewAllow,
+    pending,
+    busy,
+    refresh,
+    reconnect,
+    patchServer,
+    addServer,
+    statusOf,
+    serverNames,
+    state,
+    setState,
+    draft,
+    setDraft,
+    rawDrafts,
+    setRawDrafts,
+    error,
+    setError,
+    notice,
+    setNotice,
+    newName,
+    setNewName,
+    newCmd,
+    setNewCmd,
+    newArgs,
+    setNewArgs,
+    newEnv,
+    setNewEnv,
+    newAllow,
+    setNewAllow,
   } = props.model;
-  onMount(() => { if (!pending() && !props.model.dirty()) void refresh(); });
+  onMount(() => {
+    if (!pending() && !props.model.dirty()) void refresh();
+  });
 
   // Poll only while a probe is pending. A poll updates status, never unsaved edits.
   createEffect(() => {
     const current = state();
     const load = props.load;
-    if (busy() || !load || !current?.runtime.servers.some(s => s.state === "connecting")) return;
+    if (busy() || !load || !current?.runtime.servers.some((s) => s.state === "connecting")) return;
     let stale = false;
     const poll = async () => {
       try {
         const next = await load();
-        if (!stale) setState(prev => prev ? { ...prev, runtime: next.runtime } : next);
+        if (!stale) setState((prev) => (prev ? { ...prev, runtime: next.runtime } : next));
       } catch {
         if (!stale) timer = visibleTimer(poll, 1000, true);
       }
     };
     let timer = visibleTimer(poll, 500, true);
-    onCleanup(() => { stale = true; timer(); });
+    onCleanup(() => {
+      stale = true;
+      timer();
+    });
   });
 
   return (
     <section class="mcp-settings">
       <Show when={error()}>
-        <p class="inline-alert" role="alert">{error()}</p>
+        <p class="inline-alert" role="alert">
+          {error()}
+        </p>
       </Show>
       <Show when={notice()}>
-        <p class="muted" role="status">{notice()}</p>
+        <p class="muted" role="status">
+          {notice()}
+        </p>
       </Show>
 
-      <Show when={state()} fallback={<p class="muted">{props.load ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}>
+      <Show
+        when={state()}
+        fallback={<p class="muted">{props.load ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}
+      >
         <h3 class="group-h">工具目录</h3>
         <div class="settings-group">
           <div class="row">
@@ -227,7 +306,12 @@ export function McpSettings(props: {
               <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void reconnect()}>
                 全部重连
               </button>
-              <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={() => props.onSave()}>
+              <button
+                type="button"
+                class="btn-primary btn-sm"
+                disabled={busy() || props.canManage === false}
+                onClick={() => props.onSave()}
+              >
                 {busy() ? "应用中…" : "保存并应用"}
               </button>
             </div>
@@ -245,11 +329,12 @@ export function McpSettings(props: {
                 <div class="row">
                   <div class="row-l">
                     <div>
-                      <strong>{name}</strong>{" "}
-                      <span class="muted">· {formatMcpStatusText(st())}</span>
+                      <strong>{name}</strong> <span class="muted">· {formatMcpStatusText(st())}</span>
                     </div>
                     <div class="row-d">
-                      <code>{srv().command} {srv().args.join(" ")}</code>
+                      <code>
+                        {srv().command} {srv().args.join(" ")}
+                      </code>
                     </div>
                   </div>
                   <Show when={srv().enabled}>
@@ -277,7 +362,9 @@ export function McpSettings(props: {
                 <details class="advanced inner">
                   <summary>参数、环境变量与工具过滤（{st()?.tool_count ?? 0} 个已加载工具）</summary>
                   <label class="row">
-                    <span class="row-l">命令<span class="row-d">启动服务器时执行的程序。</span></span>
+                    <span class="row-l">
+                      命令<span class="row-d">启动服务器时执行的程序。</span>
+                    </span>
                     <input
                       type="text"
                       value={srv().command}
@@ -286,7 +373,9 @@ export function McpSettings(props: {
                     />
                   </label>
                   <label class="row">
-                    <span class="row-l">参数<span class="row-d">每行一个参数，或填写 JSON 数组。</span></span>
+                    <span class="row-l">
+                      参数<span class="row-d">每行一个参数，或填写 JSON 数组。</span>
+                    </span>
                     <textarea
                       class="code-input"
                       rows={2}
@@ -305,7 +394,9 @@ export function McpSettings(props: {
                     />
                   </label>
                   <label class="row">
-                    <span class="row-l">环境变量<span class="row-d">以 JSON 对象填写。</span></span>
+                    <span class="row-l">
+                      环境变量<span class="row-d">以 JSON 对象填写。</span>
+                    </span>
                     <textarea
                       class="code-input"
                       rows={3}
@@ -324,7 +415,9 @@ export function McpSettings(props: {
                     />
                   </label>
                   <label class="row">
-                    <span class="row-l">工具白名单<span class="row-d">逗号分隔。留空不按白名单过滤。</span></span>
+                    <span class="row-l">
+                      工具白名单<span class="row-d">逗号分隔。留空不按白名单过滤。</span>
+                    </span>
                     <input
                       type="text"
                       value={srv().allowed_tools.join(", ")}
@@ -333,7 +426,9 @@ export function McpSettings(props: {
                     />
                   </label>
                   <label class="row">
-                    <span class="row-l">屏蔽工具<span class="row-d">用逗号分隔工具名。</span></span>
+                    <span class="row-l">
+                      屏蔽工具<span class="row-d">用逗号分隔工具名。</span>
+                    </span>
                     <input
                       type="text"
                       value={srv().blocked_tools.join(", ")}
@@ -342,7 +437,9 @@ export function McpSettings(props: {
                     />
                   </label>
                   <label class="row">
-                    <span class="row-l">超时秒数<span class="row-d">建议至少 120 秒。</span></span>
+                    <span class="row-l">
+                      超时秒数<span class="row-d">建议至少 120 秒。</span>
+                    </span>
                     <input
                       class="num"
                       type="number"
@@ -357,13 +454,18 @@ export function McpSettings(props: {
                     <Show when={(st()?.tools.length ?? 0) > 0}>
                       <div>
                         <div class="row-d">已暴露工具：</div>
-                        <div class="row-d"><code>{st()!.tools.join(", ")}</code></div>
+                        <div class="row-d">
+                          <code>{st()!.tools.join(", ")}</code>
+                        </div>
                       </div>
                     </Show>
                     <Show when={st()?.instructions}>
                       <div>
                         <div class="row-d">服务器 instructions 摘要：</div>
-                        <div class="row-d">{st()!.instructions!.slice(0, 280)}{st()!.instructions!.length > 280 ? "…" : ""}</div>
+                        <div class="row-d">
+                          {st()!.instructions!.slice(0, 280)}
+                          {st()!.instructions!.length > 280 ? "…" : ""}
+                        </div>
                       </div>
                     </Show>
                     <div class="row" style="padding: 8px 0 0; border-bottom: 0;">
@@ -373,7 +475,11 @@ export function McpSettings(props: {
                           class="btn-secondary btn-sm"
                           disabled={busy() || props.canManage === false}
                           onClick={() => {
-                            setRawDrafts((prev) => { const n = { ...prev }; delete n.anode; return n; });
+                            setRawDrafts((prev) => {
+                              const n = { ...prev };
+                              delete n.anode;
+                              return n;
+                            });
                             setDraft(upsertMcpServer(draft(), "anode", structuredClone(ANODE_DEFAULT_SERVER)));
                           }}
                         >
@@ -386,7 +492,11 @@ export function McpSettings(props: {
                         class="btn-danger-ghost btn-sm"
                         disabled={busy() || props.canManage === false}
                         onClick={() => {
-                          setRawDrafts((prev) => { const n = { ...prev }; delete n[name]; return n; });
+                          setRawDrafts((prev) => {
+                            const n = { ...prev };
+                            delete n[name];
+                            return n;
+                          });
                           const next = removeMcpServer(draft(), name);
                           setDraft(next);
                           setNotice("MCP 草稿已修改，保存后生效");
@@ -466,7 +576,12 @@ export function McpSettings(props: {
               </button>
             </Show>
             <span class="spacer" />
-            <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={addServer}>
+            <button
+              type="button"
+              class="btn-primary btn-sm"
+              disabled={busy() || props.canManage === false}
+              onClick={addServer}
+            >
               添加到草稿
             </button>
           </div>

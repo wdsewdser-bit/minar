@@ -1,10 +1,10 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
-import { createServer } from "./viteServer.ts";
+import test from "node:test";
 import solidPlugin from "vite-plugin-solid";
 import type { DurableEvent } from "../src/types.ts";
+import { createServer } from "./viteServer.ts";
 
 const vite = await createServer({
   configFile: false,
@@ -16,16 +16,18 @@ const vite = await createServer({
   server: { middlewareMode: true, ws: false, watch: null },
 });
 
-test.after(async () => { await vite.close(); });
+test.after(async () => {
+  await vite.close();
+});
 
-const turnCore = await vite.ssrLoadModule("/src/turnCore.ts") as typeof import("../src/turnCore.ts");
-const stateCore = await vite.ssrLoadModule("/src/stateCore.ts") as typeof import("../src/stateCore.ts");
-const subagentCore = await vite.ssrLoadModule("/src/subagentCore.ts") as typeof import("../src/subagentCore.ts");
-const runStatusCore = await vite.ssrLoadModule("/src/runStatusCore.ts") as typeof import("../src/runStatusCore.ts");
+const turnCore = (await vite.ssrLoadModule("/src/turnCore.ts")) as typeof import("../src/turnCore.ts");
+const stateCore = (await vite.ssrLoadModule("/src/stateCore.ts")) as typeof import("../src/stateCore.ts");
+const subagentCore = (await vite.ssrLoadModule("/src/subagentCore.ts")) as typeof import("../src/subagentCore.ts");
+const runStatusCore = (await vite.ssrLoadModule("/src/runStatusCore.ts")) as typeof import("../src/runStatusCore.ts");
 
 test("middle tool-content replacement refreshes the turn index and a replacement plus append invalidates the shared cache", () => {
   const event = (seq: string, type: string, data: DurableEvent["data"]): DurableEvent =>
-    ({ stream_id: "cache-regression", gseq: seq, seq, type, data } as DurableEvent);
+    ({ stream_id: "cache-regression", gseq: seq, seq, type, data }) as DurableEvent;
   const start = event("1", "run.started", {});
   const deferred = event("2", "tool.state", { call_id: "tool", deferred: true });
   const full = event("2", "tool.state", { call_id: "tool", output: "loaded" });
@@ -36,19 +38,31 @@ test("middle tool-content replacement refreshes the turn index and a replacement
   assert.equal(scan(original).callData.get("tool")?.[0], deferred);
   assert.equal(scan([start, full, part]).callData.get("tool")?.[0], full);
   const cache: import("../src/stateCore.ts").AppendCacheEntry<DurableEvent[]>[] = [];
-  const project = (events: DurableEvent[]) => stateCore.runAppendCache(
-    cache, events, 2, () => [] as DurableEvent[], (out, e) => { out.push(e); },
-  );
+  const project = (events: DurableEvent[]) =>
+    stateCore.runAppendCache(
+      cache,
+      events,
+      2,
+      () => [] as DurableEvent[],
+      (out, e) => {
+        out.push(e);
+      },
+    );
   assert.equal(project(original)[1], deferred);
   assert.equal(project([start, full, part, tail])[1], full);
 });
 
 test("incremental turn projection & flow keep historical references stable and run fast on large sanitized session", async (t) => {
-  const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/large-session-sanitized.json", import.meta.url), "utf8"));
+  const fixture = JSON.parse(
+    fs.readFileSync(new URL("./fixtures/large-session-sanitized.json", import.meta.url), "utf8"),
+  );
   const allEvents: DurableEvent[] = fixture.events;
   const splitIdx = allEvents.length - 200;
   const baseEvents = allEvents.slice(0, splitIdx);
-  const streamParts = allEvents.slice(splitIdx).filter((e) => e.type === "message.part").slice(0, 100);
+  const streamParts = allEvents
+    .slice(splitIdx)
+    .filter((e) => e.type === "message.part")
+    .slice(0, 100);
   const sid: string = fixture.stream_id;
 
   let state = stateCore.createInitialState();
@@ -143,7 +157,10 @@ test("incremental turn projection & flow keep historical references stable and r
   for (const [anchor, prevArr] of prevLayout.byAnchor) {
     if (finalLayout.byAnchor.get(anchor) === prevArr) unchangedAnchors++;
   }
-  assert.ok(unchangedAnchors >= prevLayout.byAnchor.size - 1, `expected historical anchors unchanged, got ${unchangedAnchors}/${prevLayout.byAnchor.size}`);
+  assert.ok(
+    unchangedAnchors >= prevLayout.byAnchor.size - 1,
+    `expected historical anchors unchanged, got ${unchangedAnchors}/${prevLayout.byAnchor.size}`,
+  );
   assert.equal(finalDelivery, prevDelivery);
   assert.equal(finalUsages, prevUsages);
   assert.equal(finalNotices, prevNotices);
@@ -154,7 +171,10 @@ test("incremental turn projection & flow keep historical references stable and r
   assert.deepEqual([...finalLayout.byAnchor.keys()], [...rebuiltLayout.byAnchor.keys()]);
   for (const [k, v] of finalLayout.byAnchor) {
     assert.equal(v.length, rebuiltLayout.byAnchor.get(k)?.length);
-    assert.deepEqual(turnCore.turnFlow(v, { liveTail: true }), turnCore.turnFlow(rebuiltLayout.byAnchor.get(k)!, { liveTail: true }));
+    assert.deepEqual(
+      turnCore.turnFlow(v, { liveTail: true }),
+      turnCore.turnFlow(rebuiltLayout.byAnchor.get(k)!, { liveTail: true }),
+    );
   }
 
   // Child session incremental build equivalence & timing
@@ -172,6 +192,8 @@ test("incremental turn projection & flow keep historical references stable and r
   assert.equal(childViewInc.reasoningText.length, childViewRebuilt.reasoningText.length);
   assert.equal(childViewInc.earlier.length, childViewRebuilt.earlier.length);
 
-  t.diagnostic(`AFTER per-part avg: ${perPartMs.toFixed(3)}ms, childView(14 pages): ${childMs.toFixed(2)}ms, breakdown=${JSON.stringify(Object.fromEntries(Object.entries(timings).map(([k, v]) => [k, +(v / streamParts.length).toFixed(3)])))}`);
+  t.diagnostic(
+    `AFTER per-part avg: ${perPartMs.toFixed(3)}ms, childView(14 pages): ${childMs.toFixed(2)}ms, breakdown=${JSON.stringify(Object.fromEntries(Object.entries(timings).map(([k, v]) => [k, +(v / streamParts.length).toFixed(3)])))}`,
+  );
   assert.ok(perPartMs < 3, `per-part compute too slow: ${perPartMs.toFixed(3)}ms`);
 });

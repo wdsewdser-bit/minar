@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
-import type { SessionView } from "./types.ts";
-import type { ChildNote } from "./subagentCore.ts";
 import { compareDecimal } from "./stateCore.ts";
+import type { ChildNote } from "./subagentCore.ts";
+import type { SessionView } from "./types.ts";
 
 export interface LedgerEntry {
   task_id: string;
@@ -19,28 +19,58 @@ export interface LedgerEntry {
 export function parseLedgerEntry(content: string): LedgerEntry | null {
   try {
     const v = JSON.parse(content);
-    if (typeof v?.task_id !== "string" || !v.task_id.trim() || typeof v.title !== "string" || !v.title.trim()) return null;
-    const string = (x: unknown) => typeof x === "string" ? x : undefined;
-    const num = (x: unknown) => typeof x === "number" && Number.isFinite(x) ? x : undefined;
+    if (typeof v?.task_id !== "string" || !v.task_id.trim() || typeof v.title !== "string" || !v.title.trim())
+      return null;
+    const string = (x: unknown) => (typeof x === "string" ? x : undefined);
+    const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : undefined);
     return {
-      task_id: v.task_id, title: v.title, status: string(v.status), text: string(v.text), next_step: string(v.next_step),
-      standing: string(v.standing), work_style: string(v.work_style), progress_seq: num(v.progress_seq),
-      anchors: Array.isArray(v.anchors) ? v.anchors.flatMap((a: LedgerEntry["anchors"][number] | null) => typeof a?.path === "string" ? [{ path: a.path, text: string(a.text), match: string(a.match), note: string(a.note) }] : []) : [],
-      evidence: Array.isArray(v.evidence) ? v.evidence.filter((n: unknown) => typeof n === "number" || typeof n === "string") : [],
+      task_id: v.task_id,
+      title: v.title,
+      status: string(v.status),
+      text: string(v.text),
+      next_step: string(v.next_step),
+      standing: string(v.standing),
+      work_style: string(v.work_style),
+      progress_seq: num(v.progress_seq),
+      anchors: Array.isArray(v.anchors)
+        ? v.anchors.flatMap((a: LedgerEntry["anchors"][number] | null) =>
+            typeof a?.path === "string"
+              ? [{ path: a.path, text: string(a.text), match: string(a.match), note: string(a.note) }]
+              : [],
+          )
+        : [],
+      evidence: Array.isArray(v.evidence)
+        ? v.evidence.filter((n: unknown) => typeof n === "number" || typeof n === "string")
+        : [],
     };
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
 const LEDGER_STATUS = new Map([
-  ["in_progress", "进行中"], ["active", "进行中"], ["blocked", "受阻"],
-  ["unverified_evidence", "证据未核实"], ["todo", "待办"], ["done", "完成"],
-  ["superseded", "已取代"], ["revoked", "已撤销"],
+  ["in_progress", "进行中"],
+  ["active", "进行中"],
+  ["blocked", "受阻"],
+  ["unverified_evidence", "证据未核实"],
+  ["todo", "待办"],
+  ["done", "完成"],
+  ["superseded", "已取代"],
+  ["revoked", "已撤销"],
 ]);
-const LEDGER_ORDER = [["in_progress", "active"], ["blocked"], ["unverified_evidence"], ["todo"], ["done"], ["superseded"], ["revoked"]];
+const LEDGER_ORDER = [
+  ["in_progress", "active"],
+  ["blocked"],
+  ["unverified_evidence"],
+  ["todo"],
+  ["done"],
+  ["superseded"],
+  ["revoked"],
+];
 export const ledgerStatusLabel = (status: string) => LEDGER_STATUS.get(status) ?? status;
 export const ledgerTaskActive = (status: string) => status === "in_progress" || status === "active";
 const ledgerRank = (status: string) => {
-  const rank = LEDGER_ORDER.findIndex(group => group.includes(status));
+  const rank = LEDGER_ORDER.findIndex((group) => group.includes(status));
   return rank < 0 ? LEDGER_ORDER.length : rank;
 };
 
@@ -57,19 +87,27 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
   for (const note of notes) {
     const entry = parseLedgerEntry(note.content);
     const key = entry?.task_id ?? (note.taskKey?.trim() || undefined);
-    const update = { ...note, entry, status: entry?.status || note.status, text: entry ? entry.text ?? "" : note.content };
+    const update = {
+      ...note,
+      entry,
+      status: entry?.status || note.status,
+      text: entry ? (entry.text ?? "") : note.content,
+    };
     const group = groups.get(key);
     if (group) group.push(update);
     else groups.set(key, [update]);
   }
   return Array.from(groups, ([id, group]) => {
     group.sort((a, b) => compareDecimal(a.seq, b.seq));
-    const title = [...group].reverse().find(note => note.entry)?.entry?.title ?? id ?? "其他记录";
+    const title = [...group].reverse().find((note) => note.entry)?.entry?.title ?? id ?? "其他记录";
     const latest = group.pop()!;
     return { id, title, latest, history: group };
-  }).sort((a, b) => Number(!a.id) - Number(!b.id)
-    || ledgerRank(a.latest.status ?? "") - ledgerRank(b.latest.status ?? "")
-    || compareDecimal(b.latest.seq, a.latest.seq));
+  }).sort(
+    (a, b) =>
+      Number(!a.id) - Number(!b.id) ||
+      ledgerRank(a.latest.status ?? "") - ledgerRank(b.latest.status ?? "") ||
+      compareDecimal(b.latest.seq, a.latest.seq),
+  );
 }
 
 /**
@@ -79,7 +117,7 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
 const folds = new Map<string, ReturnType<typeof createSignal<boolean | undefined>>>();
 function fold(id: string) {
   let signal = folds.get(id);
-  if (!signal) folds.set(id, signal = createSignal<boolean | undefined>(undefined));
+  if (!signal) folds.set(id, (signal = createSignal<boolean | undefined>(undefined)));
   return signal;
 }
 export function isFoldOpen(id: string, fallback = false): boolean {
@@ -117,7 +155,7 @@ export function computePopoverStyle(
   const preferTop = placement.startsWith("top");
   const openTop = preferTop
     ? !(spaceAbove < 180 && spaceBelow > spaceAbove)
-    : (spaceBelow < 180 && spaceAbove > spaceBelow);
+    : spaceBelow < 180 && spaceAbove > spaceBelow;
   if (openTop) {
     style.bottom = `${Math.max(8, vh - rect.top + 6)}px`;
     style["max-height"] = `${Math.max(80, Math.floor(spaceAbove))}px`;
@@ -194,9 +232,7 @@ export function listHighlight() {
       if (keys.length === 0) return null;
       const cur = active(keys);
       const idx = cur === null ? -1 : keys.indexOf(cur);
-      const next = idx < 0
-        ? (delta > 0 ? 0 : keys.length - 1)
-        : (idx + delta + keys.length) % keys.length;
+      const next = idx < 0 ? (delta > 0 ? 0 : keys.length - 1) : (idx + delta + keys.length) % keys.length;
       const key = keys[next] ?? null;
       setKeyboard(key);
       setLastInput("keyboard");
@@ -230,7 +266,9 @@ export function dialogBackdropInteractions(isBusy: () => boolean, close: () => v
     pointerDown(e: BackdropEvent) {
       pressedBackdrop = e.target === e.currentTarget && !isBusy();
     },
-    pointerCancel() { pressedBackdrop = false; },
+    pointerCancel() {
+      pressedBackdrop = false;
+    },
     click(e: BackdropEvent) {
       const dismiss = pressedBackdrop && e.target === e.currentTarget && !isBusy();
       pressedBackdrop = false;
@@ -247,7 +285,8 @@ export function filterSessions(
   filter: SessionFilter,
   query: string,
 ): SessionView[] {
-  const base = filter === "active" ? parts.active : filter === "archived" ? parts.archived : [...parts.active, ...parts.archived];
+  const base =
+    filter === "active" ? parts.active : filter === "archived" ? parts.archived : [...parts.active, ...parts.archived];
   const q = query.trim().toLowerCase();
   if (!q) return base;
   return base.filter((s) =>
@@ -281,7 +320,9 @@ export function relativeTime(atMs: number | undefined, nowMs: number): string {
 }
 
 /** 额度常驻指示取最紧张的池，不把不同池相加 / The resident meter shows the most constrained pool, never a sum. */
-export function worstQuotaPercent(buckets: Array<{ windows: Array<{ used_percent?: number }> } | undefined>): number | null {
+export function worstQuotaPercent(
+  buckets: Array<{ windows: Array<{ used_percent?: number }> } | undefined>,
+): number | null {
   let worst: number | null = null;
   for (const bucket of buckets) {
     for (const window of bucket?.windows ?? []) {
@@ -292,8 +333,14 @@ export function worstQuotaPercent(buckets: Array<{ windows: Array<{ used_percent
   return worst;
 }
 
-export interface TowerDigestRow { label: string; value: string }
-export interface TowerDigest { rows: TowerDigestRow[]; summary: string }
+export interface TowerDigestRow {
+  label: string;
+  value: string;
+}
+export interface TowerDigest {
+  rows: TowerDigestRow[];
+  summary: string;
+}
 
 /**
  * 记忆塔摘要只取返回里真实存在的字段；原文另行只读展示 / Digest uses only fields actually present;

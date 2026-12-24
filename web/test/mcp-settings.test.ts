@@ -1,14 +1,14 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
+  type McpConfig,
   parseArgsText,
   parseCommaList,
   parseEnvJson,
   toggleMcpServer,
   validateMcpServerName,
-  type McpConfig,
 } from "../src/mcpCore.ts";
 
 test("anode default config is disabled and matches integration spec", () => {
@@ -35,6 +35,12 @@ test("toggle and validation enforce clean MCP server names and parsing", () => {
   assert.deepEqual(parseCommaList("seat_status, seat_click\nseat_type"), ["seat_status", "seat_click", "seat_type"]);
   assert.deepEqual(parseEnvJson('{"FOO":"bar"}'), { FOO: "bar" });
 
-  assert.match(formatMcpStatusText({ name: "anode", enabled: true, state: "connected", tool_count: 15, tools: [], pid: 42 }), /已连接 · 15 个工具 · PID 42/);
-  assert.equal(formatMcpStatusText({ name: "anode", enabled: false, state: "disabled", tool_count: 0, tools: [] }), "未启用");
+  assert.match(
+    formatMcpStatusText({ name: "anode", enabled: true, state: "connected", tool_count: 15, tools: [], pid: 42 }),
+    /已连接 · 15 个工具 · PID 42/,
+  );
+  assert.equal(
+    formatMcpStatusText({ name: "anode", enabled: false, state: "disabled", tool_count: 0, tools: [] }),
+    "未启用",
+  );
 });

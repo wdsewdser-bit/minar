@@ -587,7 +587,10 @@ function buildSandbox(state) {
             return JSON.stringify({ ok: true, value: crypto.getHashes() });
           }
           if (a === "subtleDigest") {
-            const digest = crypto.createHash(b).update(Buffer.from(c || "", "base64")).digest();
+            const digest = crypto
+              .createHash(b)
+              .update(Buffer.from(c || "", "base64"))
+              .digest();
             return JSON.stringify({ ok: true, b64: digest.toString("base64") });
           }
           throw new TypeError("Unknown crypto operation: " + String(a));
@@ -785,8 +788,7 @@ function handleExec(msg) {
       activeCall = null;
     }
     const durationMs = Number((process.hrtime.bigint() - startNs) / 1_000_000n);
-    const extraDrained =
-      Array.isArray(drainedRpcs) && drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {};
+    const extraDrained = Array.isArray(drainedRpcs) && drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {};
     // Cut short by a timeout or cancel: the script may keep looping in this worker.
     const extraAbandoned = state.running ? { abandoned: true } : {};
     const extraWarnings = state.warnings.length > 0 ? { warnings: state.warnings } : {};
@@ -838,7 +840,10 @@ function handleExec(msg) {
   function notAwaitedError() {
     for (const error of state.unhandled.values()) {
       if (error.code === "CALL_REVOKED") continue; // reported below with the tool names
-      return { ...error, message: `${error.message}\nNothing awaited this, so the script went on without it. ${AWAIT_HINT}` };
+      return {
+        ...error,
+        message: `${error.message}\nNothing awaited this, so the script went on without it. ${AWAIT_HINT}`,
+      };
     }
     if (state.lateCalls.length === 0) return null;
     return {
@@ -923,8 +928,7 @@ function handleExec(msg) {
     });
   } catch (err) {
     const ser = serializeError(err);
-    const codeName =
-      err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" ? "TIMEOUT" : ser.code;
+    const codeName = err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" ? "TIMEOUT" : ser.code;
     emitResult(false, {
       code: codeName,
       message: ser.message,

@@ -1,13 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  createInitialState,
-
-  partitionSessions,
-  reduceState,
-  sortSessions,
-} from "../src/stateCore.ts";
 import { explainError } from "../src/providerCore.ts";
+import { createInitialState, partitionSessions, reduceState, sortSessions } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 function makeEvt(
@@ -30,47 +24,84 @@ function makeEvt(
 }
 
 test("lightweight directory deltas preserve background run dots, activity and title without loading history", () => {
-  let state = reduceState(createInitialState(), { type: "session.directory_synced", items: [
-    { session_id: "open", seq: "8", last_event_gseq: "8", last_active_at_ms: 4000 },
-    { session_id: "background", title: "Idle", seq: "1", last_event_gseq: "1", last_active_at_ms: 1000, active_run_id: null },
-  ] });
-  state = reduceState(state, { type: "session.directory_synced", items: [
-    { session_id: "background", title: "Started", seq: "2", last_event_gseq: "9", last_active_at_ms: 5000, active_run_id: "run-1" },
-  ] });
+  let state = reduceState(createInitialState(), {
+    type: "session.directory_synced",
+    items: [
+      { session_id: "open", seq: "8", last_event_gseq: "8", last_active_at_ms: 4000 },
+      {
+        session_id: "background",
+        title: "Idle",
+        seq: "1",
+        last_event_gseq: "1",
+        last_active_at_ms: 1000,
+        active_run_id: null,
+      },
+    ],
+  });
+  state = reduceState(state, {
+    type: "session.directory_synced",
+    items: [
+      {
+        session_id: "background",
+        title: "Started",
+        seq: "2",
+        last_event_gseq: "9",
+        last_active_at_ms: 5000,
+        active_run_id: "run-1",
+      },
+    ],
+  });
   assert.equal(state.activeSessionId, "open");
   assert.equal(partitionSessions(state.sessions).active[0].session_id, "background");
   assert.equal(state.sessions.background.activeRunId, "run-1");
   assert.equal(state.sessions.background.lastEventGseq, "9");
   assert.deepEqual(state.sessions.background.events, []);
-  state = reduceState(state, { type: "session.directory_synced", items: [
-    { session_id: "background", title: "Stale", last_event_gseq: "1", active_run_id: null },
-  ] });
+  state = reduceState(state, {
+    type: "session.directory_synced",
+    items: [{ session_id: "background", title: "Stale", last_event_gseq: "1", active_run_id: null }],
+  });
   assert.equal(state.sessions.background.activeRunId, "run-1");
   assert.equal(state.sessions.background.title, "Started");
-  state = reduceState(state, { type: "session.directory_synced", items: [
-    { session_id: "background", last_event_gseq: "10", last_active_at_ms: 6000, active_run_id: null },
-  ] });
+  state = reduceState(state, {
+    type: "session.directory_synced",
+    items: [{ session_id: "background", last_event_gseq: "10", last_active_at_ms: 6000, active_run_id: null }],
+  });
   assert.equal(state.sessions.background.activeRunId, null);
   assert.equal(state.sessions.background.lastEventGseq, "10");
 });
 
 test("Ultra syncs from the directory and session events, including false", () => {
-  let state = reduceState(createInitialState(), { type: "session.directory_synced", items: [
-    { session_id: "ultra", seq: "2", last_event_gseq: "2", ultra: true },
-  ] });
+  let state = reduceState(createInitialState(), {
+    type: "session.directory_synced",
+    items: [{ session_id: "ultra", seq: "2", last_event_gseq: "2", ultra: true }],
+  });
   assert.equal(state.sessions.ultra.ultra, true);
-  state = reduceState(state, { type: "event.received", event: makeEvt(3, "ultra", "session.changed", 3000, { patch: { ultra: false } }) });
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvt(3, "ultra", "session.changed", 3000, { patch: { ultra: false } }),
+  });
   assert.equal(state.sessions.ultra.ultra, false);
-  state = reduceState(state, { type: "session.directory_synced", items: [
-    { session_id: "ultra", seq: "2", last_event_gseq: "2", ultra: true },
-  ] });
+  state = reduceState(state, {
+    type: "session.directory_synced",
+    items: [{ session_id: "ultra", seq: "2", last_event_gseq: "2", ultra: true }],
+  });
   assert.equal(state.sessions.ultra.ultra, false);
-  state = reduceState(state, { type: "baseline.commit", logEpoch: "1", baseline: {
-    subscriptionKey: "ultra", cutGseq: "3", sessionIds: ["ultra"], liveBlocks: [],
-    timeline: [makeEvt(2, "ultra", "session.changed", 2000, { patch: { ultra: true } })],
-  } });
+  state = reduceState(state, {
+    type: "baseline.commit",
+    logEpoch: "1",
+    baseline: {
+      subscriptionKey: "ultra",
+      cutGseq: "3",
+      sessionIds: ["ultra"],
+      liveBlocks: [],
+      timeline: [makeEvt(2, "ultra", "session.changed", 2000, { patch: { ultra: true } })],
+    },
+  });
   assert.equal(state.sessions.ultra.ultra, false);
-  state = reduceState(state, { type: "event.received", event: makeEvt(4, "new", "session.created", 4000, { ultra: true }) });
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvt(4, "new", "session.created", 4000, { ultra: true }),
+  });
   assert.equal(state.sessions.new.ultra, true);
 });
 
@@ -199,8 +230,14 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
     }),
   });
   let parts = partitionSessions(state.sessions);
-  assert.deepEqual(parts.active.map((s) => s.session_id), ["s1"]);
-  assert.deepEqual(parts.archived.map((s) => s.session_id), ["s2"]);
+  assert.deepEqual(
+    parts.active.map((s) => s.session_id),
+    ["s1"],
+  );
+  assert.deepEqual(
+    parts.archived.map((s) => s.session_id),
+    ["s2"],
+  );
 
   // Unarchive s2 restores it to active list on top.
   state = reduceState(state, {
@@ -211,8 +248,14 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
     }),
   });
   parts = partitionSessions(state.sessions);
-  assert.deepEqual(parts.active.map((s) => s.session_id), ["s2", "s1"]);
-  assert.deepEqual(parts.archived.map((s) => s.session_id), []);
+  assert.deepEqual(
+    parts.active.map((s) => s.session_id),
+    ["s2", "s1"],
+  );
+  assert.deepEqual(
+    parts.archived.map((s) => s.session_id),
+    [],
+  );
 
   // Deleting s2 via global session.deleted switches activeSessionId to s1.
   state = reduceState(state, { type: "session.select", sessionId: "s2" });
@@ -222,7 +265,6 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
   });
   assert.equal(state.sessions["s2"], undefined);
   assert.equal(state.activeSessionId, "s1");
-
 
   assert.match(explainError("SESSION_BUSY"), /先停止/);
   assert.match(explainError("turn.send: SESSION_ARCHIVED"), /取消归档/);
@@ -324,20 +366,44 @@ test("session.directory_synced and session.created store workspaces and session 
 });
 
 test("sidebar order follows the user's last message, not assistant streaming", () => {
-  let state = reduceState(createInitialState(), { type: "session.directory_synced", items: [
-    { session_id: "a", seq: "1", last_event_gseq: "1", last_active_at_ms: 100, last_user_at_ms: 100 },
-    { session_id: "b", seq: "2", last_event_gseq: "2", last_active_at_ms: 200, last_user_at_ms: 200 },
-  ] });
-  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["b", "a"]);
+  let state = reduceState(createInitialState(), {
+    type: "session.directory_synced",
+    items: [
+      { session_id: "a", seq: "1", last_event_gseq: "1", last_active_at_ms: 100, last_user_at_ms: 100 },
+      { session_id: "b", seq: "2", last_event_gseq: "2", last_active_at_ms: 200, last_user_at_ms: 200 },
+    ],
+  });
+  assert.deepEqual(
+    sortSessions(Object.values(state.sessions)).map((s) => s.session_id),
+    ["b", "a"],
+  );
   // 助手在 a 里流式输出：顺序不变 / Assistant output in a must not move it up.
-  state = reduceState(state, { type: "event.received", event: makeEvt(3, "a", "message.started", 900, { message_id: "m1", role: "assistant" }) } as never);
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvt(3, "a", "message.started", 900, { message_id: "m1", role: "assistant" }),
+  } as never);
   assert.equal(state.sessions.a.lastActivityAtMs, 900);
-  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["b", "a"]);
+  assert.deepEqual(
+    sortSessions(Object.values(state.sessions)).map((s) => s.session_id),
+    ["b", "a"],
+  );
   // 系统通知不算用户发言 / System notifications do not count.
-  state = reduceState(state, { type: "event.received", event: makeEvt(4, "a", "input.enqueued", 950, { input_id: "n", role: "system_notification" }) } as never);
-  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["b", "a"]);
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvt(4, "a", "input.enqueued", 950, { input_id: "n", role: "system_notification" }),
+  } as never);
+  assert.deepEqual(
+    sortSessions(Object.values(state.sessions)).map((s) => s.session_id),
+    ["b", "a"],
+  );
   // 用户在 a 发消息：a 置顶 / A user message moves a to the top.
-  state = reduceState(state, { type: "event.received", event: makeEvt(5, "a", "input.enqueued", 1000, { input_id: "u", message_id: "u" }) } as never);
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvt(5, "a", "input.enqueued", 1000, { input_id: "u", message_id: "u" }),
+  } as never);
   assert.equal(state.sessions.a.lastUserAtMs, 1000);
-  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["a", "b"]);
+  assert.deepEqual(
+    sortSessions(Object.values(state.sessions)).map((s) => s.session_id),
+    ["a", "b"],
+  );
 });

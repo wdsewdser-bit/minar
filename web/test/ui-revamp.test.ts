@@ -1,23 +1,71 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { featurePatch, featureSaveRequest, runSaveItems, summarizeSave, looksLikeKey, providerPayload, usePastedKey, validateProviderDraft } from "../src/settingsSave.ts";
 import { readFileSync } from "node:fs";
-import { applyPreset, detectPreset, FEATURE_FLAGS_META, normalizeFeatures, PRESET_META, PRESET_FEATURES } from "../src/settingsCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { filterSessions, towerDigest, worstQuotaPercent, activityGroup } from "../src/uiCore.ts";
+import test from "node:test";
 import { resolveTheme, zhOnly } from "../src/prefs.ts";
-import { createEmptySession } from "../src/stateCore.ts";
+import {
+  applyPreset,
+  detectPreset,
+  FEATURE_FLAGS_META,
+  normalizeFeatures,
+  PRESET_FEATURES,
+  PRESET_META,
+} from "../src/settingsCore.ts";
+import {
+  featurePatch,
+  featureSaveRequest,
+  looksLikeKey,
+  providerPayload,
+  runSaveItems,
+  summarizeSave,
+  usePastedKey,
+  validateProviderDraft,
+} from "../src/settingsSave.ts";
+import { createEmptySession, createInitialState, reduceState } from "../src/stateCore.ts";
+import { activityGroup, filterSessions, towerDigest, worstQuotaPercent } from "../src/uiCore.ts";
 
 test("save bar runs every dirty section independently and never reports partial success as saved", async () => {
   const calls: string[] = [];
   const results = await runSaveItems([
-    { key: "decision", label: "决策 API", run: async () => { calls.push("decision.set"); } },
-    { key: "tier:low", label: "档位 low", run: async () => { calls.push("tier.set"); throw new Error("REVISION_CONFLICT"); } },
-    { key: "features", label: "功能开关", run: async () => { calls.push("features.set"); } },
-    { key: "provider", label: "供应商 x", run: async () => { calls.push("provider.save"); return "已保存；检测：可连通"; } },
+    {
+      key: "decision",
+      label: "决策 API",
+      run: async () => {
+        calls.push("decision.set");
+      },
+    },
+    {
+      key: "tier:low",
+      label: "档位 low",
+      run: async () => {
+        calls.push("tier.set");
+        throw new Error("REVISION_CONFLICT");
+      },
+    },
+    {
+      key: "features",
+      label: "功能开关",
+      run: async () => {
+        calls.push("features.set");
+      },
+    },
+    {
+      key: "provider",
+      label: "供应商 x",
+      run: async () => {
+        calls.push("provider.save");
+        return "已保存；检测：可连通";
+      },
+    },
   ]);
-  assert.deepEqual(calls, ["decision.set", "tier.set", "features.set", "provider.save"], "one failure does not stop the others");
-  assert.deepEqual(results.map((r) => r.ok), [true, false, true, true]);
+  assert.deepEqual(
+    calls,
+    ["decision.set", "tier.set", "features.set", "provider.save"],
+    "one failure does not stop the others",
+  );
+  assert.deepEqual(
+    results.map((r) => r.ok),
+    [true, false, true, true],
+  );
   assert.equal(results[3].message, "已保存；检测：可连通");
   const summary = summarizeSave(results);
   assert.equal(summary.tone, "partial");
@@ -29,7 +77,16 @@ test("save bar runs every dirty section independently and never reports partial 
 });
 
 test("decision save errors can be rewritten so secrets never reach the message", async () => {
-  const [r] = await runSaveItems([{ key: "decision", label: "决策 API", run: async () => { throw new Error("bad key sk-SECRET"); }, describeError: () => "保存失败，请检查连接" }]);
+  const [r] = await runSaveItems([
+    {
+      key: "decision",
+      label: "决策 API",
+      run: async () => {
+        throw new Error("bad key sk-SECRET");
+      },
+      describeError: () => "保存失败，请检查连接",
+    },
+  ]);
   assert.equal(r.ok, false);
   assert(!r.message.includes("SECRET"));
 });
@@ -47,13 +104,29 @@ test("feature drafts save as a preset only while untouched, otherwise as a minim
 });
 
 test("native provider form accepts a variable name, never a URL-less or key-looking value", () => {
-  assert.equal(validateProviderDraft({ id: "my-api", url: "https://api.example.com/v1", keyEnv: "MY_KEY", kind: "chat_completions" }), null);
+  assert.equal(
+    validateProviderDraft({
+      id: "my-api",
+      url: "https://api.example.com/v1",
+      keyEnv: "MY_KEY",
+      kind: "chat_completions",
+    }),
+    null,
+  );
   const env = { id: "ds", kind: "anthropic", url: "https://example.test", keyEnv: "sk-fixture" };
   assert.ok(looksLikeKey(env.keyEnv));
   assert.ok(looksLikeKey("a-very-long.key-value"));
   const direct = usePastedKey(env);
   assert.equal(validateProviderDraft(direct), null);
-  assert.deepEqual(providerPayload(direct, []), { id: "ds", kind: "anthropic", base_url: env.url, api_key_env: "", api_key: "sk-fixture", models: [], custom_models: [] });
+  assert.deepEqual(providerPayload(direct, []), {
+    id: "ds",
+    kind: "anthropic",
+    base_url: env.url,
+    api_key_env: "",
+    api_key: "sk-fixture",
+    models: [],
+    custom_models: [],
+  });
   const empty = { ...direct, key: "" };
   assert.ok(validateProviderDraft(empty));
   assert.equal(validateProviderDraft({ ...empty, keepKey: true }), null);
@@ -65,13 +138,25 @@ test("native provider form accepts a variable name, never a URL-less or key-look
 });
 
 test("quota indicator shows the most constrained pool, never a sum, and unknown stays unknown", () => {
-  assert.equal(worstQuotaPercent([{ windows: [{ used_percent: 40 }] }, { windows: [{ used_percent: 75 }] }, undefined]), 75);
+  assert.equal(
+    worstQuotaPercent([{ windows: [{ used_percent: 40 }] }, { windows: [{ used_percent: 75 }] }, undefined]),
+    75,
+  );
   assert.equal(worstQuotaPercent([{ windows: [] }, undefined]), null);
 });
 
 test("tower digest only reports fields that exist", () => {
-  const d = towerDigest({ epoch_no: 3, chapter_cards: [1, 2], notes: [], core_ledger_summary: " 重点 ", budget: { total: 3000 } });
-  assert.deepEqual(d.rows.map((r) => r.label), ["纪元", "章节卡", "笔记", "预算 · total"]);
+  const d = towerDigest({
+    epoch_no: 3,
+    chapter_cards: [1, 2],
+    notes: [],
+    core_ledger_summary: " 重点 ",
+    budget: { total: 3000 },
+  });
+  assert.deepEqual(
+    d.rows.map((r) => r.label),
+    ["纪元", "章节卡", "笔记", "预算 · total"],
+  );
   assert.equal(d.summary, "重点");
   assert.deepEqual(towerDigest(null), { rows: [], summary: "" });
 });
@@ -80,10 +165,22 @@ test("session filter combines archive state with title / workspace search", () =
   const a = { ...createEmptySession("a", "调度器超时"), workspacePath: "D:/repo/alpha" };
   const b = { ...createEmptySession("b", "手机配对"), archived: true };
   const parts = { active: [a], archived: [b] };
-  assert.deepEqual(filterSessions(parts, "active", "").map((s) => s.session_id), ["a"]);
-  assert.deepEqual(filterSessions(parts, "archived", "").map((s) => s.session_id), ["b"]);
-  assert.deepEqual(filterSessions(parts, "all", "alpha").map((s) => s.session_id), ["a"]);
-  assert.deepEqual(filterSessions(parts, "all", "配对").map((s) => s.session_id), ["b"]);
+  assert.deepEqual(
+    filterSessions(parts, "active", "").map((s) => s.session_id),
+    ["a"],
+  );
+  assert.deepEqual(
+    filterSessions(parts, "archived", "").map((s) => s.session_id),
+    ["b"],
+  );
+  assert.deepEqual(
+    filterSessions(parts, "all", "alpha").map((s) => s.session_id),
+    ["a"],
+  );
+  assert.deepEqual(
+    filterSessions(parts, "all", "配对").map((s) => s.session_id),
+    ["b"],
+  );
   assert.equal(filterSessions(parts, "active", "配对").length, 0, "search stays inside the chosen filter");
   const now = new Date(2026, 10, 17, 12).getTime();
   assert.equal(activityGroup(now - 3600_000, now), "今天");
@@ -92,7 +189,12 @@ test("session filter combines archive state with title / workspace search", () =
 
 test("Chinese-only display strips the trailing English half but keeps Chinese pairs and raw text", () => {
   assert.equal(zhOnly("没有可回退的内容 / Nothing to revert."), "没有可回退的内容");
-  assert.equal(zhOnly("后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置 / Check provider login and key configuration."), "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置");
+  assert.equal(
+    zhOnly(
+      "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置 / Check provider login and key configuration.",
+    ),
+    "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置",
+  );
   assert.equal(zhOnly("电脑登录 / 手机配对"), "电脑登录 / 手机配对");
   assert.equal(zhOnly("session.revert: path a / b"), "session.revert: path a / b");
   assert.equal(resolveTheme("system", true), "light");

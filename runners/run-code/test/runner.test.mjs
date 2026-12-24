@@ -159,23 +159,37 @@ test("h.daemon_start forwards persist and preserves existing options", async (t)
   const runner = new RunnerHarness(() => ({ state: "running" }));
   t.after(() => runner.close());
   await runner.ready();
-  const result = await runner.exec("daemon-options", `
+  const result = await runner.exec(
+    "daemon-options",
+    `
     await h.daemon_start("persistent", "serve", {
       cwd: "site", shell: "sh", max_log_lines: 40, port: 5000, persist: true,
     });
     await h.daemon_start("temporary", "serve", { persist: false });
     return await h.daemon_start("default", "serve");
-  `);
+  `,
+  );
   assert.equal(result.ok, true);
   assert.deepEqual(result.value, { state: "running" });
-  assert.deepEqual(runner.rpcCalls.map(({ tool, args }) => [tool, args]), [
-    ["h.daemon_start", {
-      id: "persistent", cmd: "serve", cwd: "site", shell: "sh",
-      max_log_lines: 40, port: 5000, persist: true,
-    }],
-    ["h.daemon_start", { id: "temporary", cmd: "serve", persist: false }],
-    ["h.daemon_start", { id: "default", cmd: "serve" }],
-  ]);
+  assert.deepEqual(
+    runner.rpcCalls.map(({ tool, args }) => [tool, args]),
+    [
+      [
+        "h.daemon_start",
+        {
+          id: "persistent",
+          cmd: "serve",
+          cwd: "site",
+          shell: "sh",
+          max_log_lines: 40,
+          port: 5000,
+          persist: true,
+        },
+      ],
+      ["h.daemon_start", { id: "temporary", cmd: "serve", persist: false }],
+      ["h.daemon_start", { id: "default", cmd: "serve" }],
+    ],
+  );
 });
 
 test("warm runner wakeup latency and persistent reuse", async (t) => {
@@ -199,7 +213,9 @@ test("warm runner wakeup latency and persistent reuse", async (t) => {
     assert.equal(res.value, i * 10);
   }
   const avgMs = samples.reduce((a, b) => a + b, 0) / samples.length;
-  console.log(`[W12] warm runner exec avg=${avgMs.toFixed(2)}ms samples=[${samples.map((x) => x.toFixed(2)).join(", ")}]`);
+  console.log(
+    `[W12] warm runner exec avg=${avgMs.toFixed(2)}ms samples=[${samples.map((x) => x.toFixed(2)).join(", ")}]`,
+  );
   assert.ok(avgMs < 50, `expected warm exec to be fast, got avg=${avgMs}ms`);
 });
 
@@ -314,11 +330,15 @@ test("only a rejected h.grep regex gets the String.raw hint; retry remains expli
   const parseError = "invalid regex pattern 'foo(': regex parse error:\n    foo(\nerror: unclosed group";
   const runner = new RunnerHarness(({ call_id, args }) => {
     if (args.pattern === String.raw`foo\(`) return { returned_count: 1 };
-    const message = call_id === "empty" ? "grep pattern must be non-empty"
-      : call_id === "size" ? "invalid regex pattern 'foo': Compiled regex exceeds size limit"
-      : parseError;
+    const message =
+      call_id === "empty"
+        ? "grep pattern must be non-empty"
+        : call_id === "size"
+          ? "invalid regex pattern 'foo': Compiled regex exceeds size limit"
+          : parseError;
     throw Object.assign(new Error(message), {
-      code: call_id === "denied" ? "PERMISSION_DENIED" : "INVALID_ARGUMENT", detail: { line: 1 },
+      code: call_id === "denied" ? "PERMISSION_DENIED" : "INVALID_ARGUMENT",
+      detail: { line: 1 },
     });
   });
   t.after(() => runner.close());
@@ -331,11 +351,19 @@ test("only a rejected h.grep regex gets the String.raw hint; retry remains expli
   assert.ok(rejected.error.message.startsWith(parseError + "\n"));
   const example = "await h.grep(String.raw`foo\\(`)";
   assert.ok(rejected.error.message.includes(example));
-  assert.deepEqual(runner.rpcCalls.map(c => c.args.pattern), ["foo("]);
+  assert.deepEqual(
+    runner.rpcCalls.map((c) => c.args.pattern),
+    ["foo("],
+  );
   const retry = await runner.exec("retry", "return " + example);
   assert.equal(retry.ok, true);
   assert.deepEqual(retry.value, { returned_count: 1 });
-  for (const [id, script] of [["empty", "await h.grep('')"], ["size", code], ["denied", code], ["other", "await h.glob('foo(')"]]) {
+  for (const [id, script] of [
+    ["empty", "await h.grep('')"],
+    ["size", code],
+    ["denied", code],
+    ["other", "await h.glob('foo(')"],
+  ]) {
     const res = await runner.exec(id, script);
     assert.equal(res.ok, false);
     assert.ok(!res.error.message.includes("String.raw"), id);
@@ -467,7 +495,6 @@ test("cancel aborts active call and revokes pending IPC", async (t) => {
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(runner.rpcCalls.length, callsBeforeCancel);
 });
-
 
 test("host realm isolation: no host constructors, no prototype leakage, and constructor escape blocked", async (t) => {
   const runner = new RunnerHarness(async (msg) => {
@@ -684,7 +711,10 @@ test("stdlib capabilities work and mutations to Buffer/path/URL/crypto do not le
   assert.equal(c1.value.bProtoFoo, 1);
   assert.equal(c1.value.urlHref, "https://example.com/a?k=2&m=3");
   assert.equal(c1.value.urlFoo, 2);
-  assert.deepEqual(c1.value.uspEntries, [["k", "2"], ["m", "3"]]);
+  assert.deepEqual(c1.value.uspEntries, [
+    ["k", "2"],
+    ["m", "3"],
+  ]);
   assert.equal(c1.value.hmacLen, 64);
   assert.equal(c1.value.randLen, 16);
   assert.equal(c1.value.randIsBuf, true);
@@ -858,7 +888,9 @@ test("structuredClone preserves shared ArrayBuffer views, clones class instances
       this.a = 1;
       this.b = "x";
     }
-    method() { return 42; }
+    method() {
+      return 42;
+    }
   }
   const natFoo = structuredClone(new NativeFoo());
 
@@ -1115,7 +1147,9 @@ test("P0b B01-B06: JS semantics preserved while console.log and return (includin
   });
 
   try {
-    const b01 = await runner.exec("p0b-b01-b02", `
+    const b01 = await runner.exec(
+      "p0b-b01-b02",
+      `
       const r = await h.read("sample.rs");
       const b = await h.bash("echo ok");
       const readKeys = Object.keys(r);
@@ -1136,7 +1170,8 @@ test("P0b B01-B06: JS semantics preserved while console.log and return (includin
         spreadRead,
         spreadBash,
       };
-    `);
+    `,
+    );
     assert.equal(b01.ok, true, JSON.stringify(b01));
     assert.deepEqual(b01.value.b01Arr, [bashFix.stdout, bashFix.stderr, bashFix.output]);
     assert.equal(b01.value.readContent, readFix.content);
@@ -1155,14 +1190,17 @@ test("P0b B01-B06: JS semantics preserved while console.log and return (includin
     assert.equal(b03.value.numbered_content, readFix.numbered_content);
     assert.equal(b03.value.rev_short, readFix.rev_short);
 
-    const b04 = await runner.exec("p0b-b04", `
+    const b04 = await runner.exec(
+      "p0b-b04",
+      `
       const r = await h.read("sample.rs");
       const b = await h.bash("echo ok");
       if (typeof r.content !== "string" || typeof b.stdout !== "string") {
         throw new Error("mutated original object");
       }
       return { a: [{ r: b }], read: r };
-    `);
+    `,
+    );
     assert.equal(b04.ok, true);
     assert.equal("stdout" in b04.value.a[0].r, false);
     assert.equal("stderr" in b04.value.a[0].r, false);
@@ -1170,14 +1208,17 @@ test("P0b B01-B06: JS semantics preserved while console.log and return (includin
     assert.equal("content" in b04.value.read, false);
     assert.equal(b04.value.read.numbered_content, readFix.numbered_content);
 
-    const b05 = await runner.exec("p0b-b05", `
+    const b05 = await runner.exec(
+      "p0b-b05",
+      `
       const r = await h.read("sample.rs");
       const b = await h.bash("echo ok");
       console.log(r);
       console.log({ r: b });
       console.log(b.stdout);
       return "ok";
-    `);
+    `,
+    );
     assert.equal(b05.ok, true);
     assert.equal(b05.logs.length, 3);
     const log0 = JSON.parse(b05.logs[0]);
@@ -1189,10 +1230,13 @@ test("P0b B01-B06: JS semantics preserved while console.log and return (includin
     assert.equal(log1.r.output, bashFix.output);
     assert.equal(b05.logs[2], bashFix.stdout);
 
-    const b06 = await runner.exec("p0b-b06", `
+    const b06 = await runner.exec(
+      "p0b-b06",
+      `
       const r = await h.read("sample.rs");
       return JSON.stringify(r);
-    `);
+    `,
+    );
     assert.equal(b06.ok, true);
     assert.deepEqual(JSON.parse(b06.value), readFix);
   } finally {
@@ -1222,7 +1266,13 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
     callCount += 1;
     if (rpc.tool === "h.read") {
       if (rpc.args.path === "outline.rs") {
-        return makeReadFixture({ path: "outline.rs", content: "", numbered_content: "1: fn a()", start_line: 1, end_line: 1 });
+        return makeReadFixture({
+          path: "outline.rs",
+          content: "",
+          numbered_content: "1: fn a()",
+          start_line: 1,
+          end_line: 1,
+        });
       }
       return makeReadFixture({ path: rpc.args.path || "sample.rs" });
     }
@@ -1244,7 +1294,9 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
   });
 
   try {
-    const b07a = await runner.exec("p0b-b07a", `
+    const b07a = await runner.exec(
+      "p0b-b07a",
+      `
       const [r1, r2, b1, b2] = await Promise.all([
         h.read("a.rs"),
         h.read("b.rs"),
@@ -1252,7 +1304,8 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
         h.bash("ok2"),
       ]);
       return { r1, r2, b1, b2 };
-    `);
+    `,
+    );
     assert.equal(b07a.ok, true);
     assert.equal(b07a.value.r1.path, "a.rs");
     assert.equal(b07a.value.r2.path, "b.rs");
@@ -1261,16 +1314,21 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
     assert.equal("stdout" in b07a.value.b1, false);
     assert.equal("stdout" in b07a.value.b2, false);
 
-    const b07b = await runner.exec("p0b-b07b",
-      "const fakeRead = " + JSON.stringify(readFix) + ";\n" +
-      "const realRead = await h.read('c.rs');\n" +
-      "return { fakeRead, realRead };"
+    const b07b = await runner.exec(
+      "p0b-b07b",
+      "const fakeRead = " +
+        JSON.stringify(readFix) +
+        ";\n" +
+        "const realRead = await h.read('c.rs');\n" +
+        "return { fakeRead, realRead };",
     );
     assert.equal(b07b.ok, true);
     assert.equal(b07b.value.fakeRead.content, readFix.content);
     assert.equal("content" in b07b.value.realRead, false);
 
-    const b08 = await runner.exec("p0b-b08-failopen", `
+    const b08 = await runner.exec(
+      "p0b-b08-failopen",
+      `
       const outline = await h.read("outline.rs");
       const failed = await h.bash("fail");
       const timedOut = await h.bash("timeout");
@@ -1280,7 +1338,8 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
       const comp = await h.bash("comp");
       const badref = await h.bash("badref");
       return { outline, failed, timedOut, cancelled, trunc, lossy, comp, badref };
-    `);
+    `,
+    );
     assert.equal(b08.ok, true);
     assert.equal(b08.value.outline.content, "");
     for (const k of ["failed", "timedOut", "cancelled", "trunc", "lossy", "comp", "badref"]) {
@@ -1288,7 +1347,9 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
       assert.equal(typeof b08.value[k].stderr, "string", k + " must preserve stderr");
     }
 
-    const mutated = await runner.exec("p0b-mutated", `
+    const mutated = await runner.exec(
+      "p0b-mutated",
+      `
       const rMod = await h.read("sample.rs");
       rMod.content = "MODIFIED BY SCRIPT";
       const bMod = await h.bash("ok");
@@ -1298,7 +1359,8 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
       console.log(rMod);
       console.log(rExtra);
       return { rMod, bMod, rExtra };
-    `);
+    `,
+    );
     assert.equal(mutated.ok, true);
     assert.equal(mutated.value.rMod.content, "MODIFIED BY SCRIPT");
     assert.equal(mutated.value.bMod.stdout, "MODIFIED STDOUT");
@@ -1308,22 +1370,28 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
     assert.equal("content" in JSON.parse(mutated.logs[1]), false);
     assert.equal(JSON.parse(mutated.logs[1]).userNote, "keep-me");
 
-    const circ = await runner.exec("p0b-circular", `
+    const circ = await runner.exec(
+      "p0b-circular",
+      `
       const r = await h.read("sample.rs");
       r.self = r;
       console.log(r);
       return r;
-    `);
+    `,
+    );
     assert.equal(circ.ok, false);
     assert.equal(circ.error.code, "SERIALIZATION_ERROR");
     assert.equal(circ.logs[0], "[object Object]");
 
-    const customToJson = await runner.exec("p0b-tojson", `
+    const customToJson = await runner.exec(
+      "p0b-tojson",
+      `
       const r = await h.read("sample.rs");
       r.toJSON = () => ({ custom: r.content });
       console.log(r);
       return r;
-    `);
+    `,
+    );
     assert.equal(customToJson.ok, true);
     assert.deepEqual(customToJson.value, { custom: readFix.content });
     assert.deepEqual(JSON.parse(customToJson.logs[0]), { custom: readFix.content });
@@ -1369,7 +1437,7 @@ test("B1: 500 logs followed by console.error records dropped_log_calls and dropp
       `for (let i = 0; i < 500; i++) console.log("L" + i);
        console.log("DROPPED_LOG");
        console.error("TAIL_ERROR");
-       return "done";`
+       return "done";`,
     );
     assert.equal(res.ok, true);
     assert.equal(res.value, "done");
@@ -1389,7 +1457,7 @@ test("B1: single oversized log followed by console.error records dropped counts"
       "b1-char-budget",
       `console.log("x".repeat(256 * 1024 + 1));
        console.error("TAIL_ERROR");
-       return "done";`
+       return "done";`,
     );
     assert.equal(res.ok, true);
     assert.equal(res.value, "done");
@@ -1409,7 +1477,7 @@ test("B1: no dropped logs omits truncation fields from exec_result", async () =>
       "b1-no-drop",
       `console.log("hello");
        console.error("warn-or-err");
-       return 42;`
+       return 42;`,
     );
     assert.equal(res.ok, true);
     assert.equal(res.value, 42);
@@ -1424,7 +1492,11 @@ test("B1: no dropped logs omits truncation fields from exec_result", async () =>
 
 test("h.sh delegates to h.bash once, keeps failure and both streams, rejects nested detach", async (t) => {
   const runner = new RunnerHarness(async () => ({
-    status: "failed", exit_code: 7, stdout: "out\n", stderr: "err\n", output: "out\nerr",
+    status: "failed",
+    exit_code: 7,
+    stdout: "out\n",
+    stderr: "err\n",
+    output: "out\nerr",
   }));
   t.after(() => runner.close());
   await runner.ready();
@@ -1433,37 +1505,43 @@ test("h.sh delegates to h.bash once, keeps failure and both streams, rejects nes
   assert.deepEqual(r.value, { status: "failed", exit_code: 7, stdout: "out\n", stderr: "err\n" });
   const rejected = await runner.exec("sh-detach", "return h.sh('check', {background:true});");
   assert.equal(rejected.error.code, "INVALID_ARGUMENT");
-  assert.deepEqual(runner.rpcCalls.map(({ tool, args }) => [tool, args]), [
-    ["h.bash", { cmd: "check | tail", cwd: "src", timeout_ms: 750, pipefail: true }],
-  ]);
+  assert.deepEqual(
+    runner.rpcCalls.map(({ tool, args }) => [tool, args]),
+    [["h.bash", { cmd: "check | tail", cwd: "src", timeout_ms: 750, pipefail: true }]],
+  );
 });
 
 test("h.read_many sends one ordered workspace-read RPC with a shared result", async (t) => {
-  const runner = new RunnerHarness(async () => [{content:"a"}, {content:"b"}]);
+  const runner = new RunnerHarness(async () => [{ content: "a" }, { content: "b" }]);
   t.after(() => runner.close());
   await runner.ready();
-  const r = await runner.exec("grouped", "return (await h.read_many(['a',{path:'b',start:2,end:3}])).map(x=>x.content);");
+  const r = await runner.exec(
+    "grouped",
+    "return (await h.read_many(['a',{path:'b',start:2,end:3}])).map(x=>x.content);",
+  );
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.deepEqual(r.value, ["a", "b"]);
   const empty = await runner.exec("empty", "return h.read_many([]);");
   assert.equal(empty.error.code, "INVALID_ARGUMENT");
-  assert.deepEqual(runner.rpcCalls.map(({tool, args})=>[tool,args]), [
-    ["h.read_many", { reads:[{path:"a"},{path:"b",start:2,end:3}] }],
-  ]);
+  assert.deepEqual(
+    runner.rpcCalls.map(({ tool, args }) => [tool, args]),
+    [["h.read_many", { reads: [{ path: "a" }, { path: "b", start: 2, end: 3 }] }]],
+  );
 });
 
 test("h.read passes force and fresh on, so a script can get a large file whole", async (t) => {
   const runner = new RunnerHarness(async () => ({ content: "all" }));
   t.after(() => runner.close());
   await runner.ready();
-  const r = await runner.exec("whole", "await h.read('a', { force: true }); await h.read('a', { force_full: true, start: 2 }); await h.read('a', { fresh: true }); return (await h.read('a')).content;");
+  const r = await runner.exec(
+    "whole",
+    "await h.read('a', { force: true }); await h.read('a', { force_full: true, start: 2 }); await h.read('a', { fresh: true }); return (await h.read('a')).content;",
+  );
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.deepEqual(runner.rpcCalls.map(({ args }) => args), [
-    { path: "a", force: true },
-    { path: "a", start: 2, force: true },
-    { path: "a", fresh: true },
-    { path: "a" },
-  ]);
+  assert.deepEqual(
+    runner.rpcCalls.map(({ args }) => args),
+    [{ path: "a", force: true }, { path: "a", start: 2, force: true }, { path: "a", fresh: true }, { path: "a" }],
+  );
 });
 
 test("queueMicrotask throw is isolated and warm worker survives for subsequent execs", async (t) => {
@@ -1694,12 +1772,24 @@ test("h.history and h.ledger forward through host JSON-RPC bridge", async (t) =>
     2000,
   );
   assert.equal(res.ok, true, JSON.stringify(res));
-  assert.deepEqual(res.value.h1, { ok: true, forwarded: "history", args: { action: "search", query: "auth", limit: 5 } });
-  assert.deepEqual(res.value.h2, { ok: true, forwarded: "history", args: { action: "search", query: "shorthand query" } });
+  assert.deepEqual(res.value.h1, {
+    ok: true,
+    forwarded: "history",
+    args: { action: "search", query: "auth", limit: 5 },
+  });
+  assert.deepEqual(res.value.h2, {
+    ok: true,
+    forwarded: "history",
+    args: { action: "search", query: "shorthand query" },
+  });
   assert.deepEqual(res.value.h3, { ok: true, forwarded: "history", args: { action: "read", seq: 42 } });
   assert.deepEqual(res.value.h4, { ok: true, forwarded: "history", args: {} });
   assert.deepEqual(res.value.l1, { ok: true, forwarded: "ledger", args: { action: "get", kind: "fact" } });
-  assert.deepEqual(res.value.l2, { ok: true, forwarded: "ledger", args: { action: "upsert", kind: "plan", content: "step 1", is_pinned: true } });
+  assert.deepEqual(res.value.l2, {
+    ok: true,
+    forwarded: "ledger",
+    args: { action: "upsert", kind: "plan", content: "step 1", is_pinned: true },
+  });
   assert.deepEqual(res.value.l3, { ok: true, forwarded: "ledger", args: {} });
   assert.deepEqual(res.value.denied, { isError: true, code: "PERMISSION_DENIED", action: "delete" });
   assert.deepEqual(
@@ -1792,7 +1882,9 @@ test("a script left running by a timeout or cancel cannot stall the next call", 
   const afterTimeout = await runner.exec("after-timeout", "return 1;", 1000);
   assert.equal(afterTimeout.ok, true, JSON.stringify(afterTimeout));
 
-  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const startedPromise = new Promise((resolve) => {
+    started = resolve;
+  });
   const cancelled = runner.exec("retry-cancel", retryLoop, 5000);
   await startedPromise;
   runner.cancel("retry-cancel");

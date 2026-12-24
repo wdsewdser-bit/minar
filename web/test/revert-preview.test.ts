@@ -20,8 +20,11 @@ test("a reviewed flashback commits the exact displayed mode, message, revision, 
   assert.ok(plan);
   const reviewed = { sessionId: "s", messageId: "m", plan };
   assert.deepEqual(revertReviewedParams(reviewed, "s", "m", "both", "9007199254740994", true), {
-    session_id: "s", before_message_id: "m", mode: "both",
-    expected_seq: raw.expected_seq, reviewed_fingerprint: raw.fingerprint,
+    session_id: "s",
+    before_message_id: "m",
+    mode: "both",
+    expected_seq: raw.expected_seq,
+    reviewed_fingerprint: raw.fingerprint,
   });
   assert.equal(revertReviewedParams(reviewed, "s", "m", "both", "9007199254740996", true), undefined);
   assert.equal(revertReviewedParams(reviewed, "s", "other", "both", raw.expected_seq, true), undefined);
@@ -33,15 +36,25 @@ test("a reviewed flashback commits the exact displayed mode, message, revision, 
 test("incomplete or conflicted flashback plans cannot be confirmed; older backends retain their existing confirmation", () => {
   for (const source of [
     { ...raw, path_count: 2 },
-    { ...raw, conflict_count: 1, conflicts: [{ path: "settings.ts", code: "RESTORE_EXTERNAL_MODIFIED", reason: "external edit" }] },
+    {
+      ...raw,
+      conflict_count: 1,
+      conflicts: [{ path: "settings.ts", code: "RESTORE_EXTERNAL_MODIFIED", reason: "external edit" }],
+    },
   ]) {
     const plan = readRevertPreview(source, "both");
     assert.ok(plan);
-    assert.equal(revertReviewedParams({ sessionId: "s", messageId: "m", plan }, "s", "m", "both", raw.expected_seq, true), undefined);
+    assert.equal(
+      revertReviewedParams({ sessionId: "s", messageId: "m", plan }, "s", "m", "both", raw.expected_seq, true),
+      undefined,
+    );
   }
   assert.equal(readRevertPreview({ ...raw, fingerprint: "bogus" }, "both"), undefined);
   assert.equal(readRevertPreview({ ...raw, paths: [{ path: "a", action: "wreck" }] }, "both"), undefined);
   assert.deepEqual(revertReviewedParams(undefined, "s", "m", "context_only", "9", false), {
-    session_id: "s", before_message_id: "m", mode: "context_only", expected_seq: "9",
+    session_id: "s",
+    before_message_id: "m",
+    mode: "context_only",
+    expected_seq: "9",
   });
 });

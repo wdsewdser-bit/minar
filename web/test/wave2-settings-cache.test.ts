@@ -3,19 +3,14 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { renderToString } from "solid-js/web";
-import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
-import {
-  PRESET_FEATURES,
-  detectPreset,
-  normalizeFeatures,
-  validateHandoffThresholds,
-} from "../src/settingsCore.ts";
+import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/settingsCore.ts";
 import { featurePatch } from "../src/settingsSave.ts";
 import { formatBytes, normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { formatCacheDisplay, resolvePromptCacheState } from "../src/usageCore.ts";
 import { displayAutomationName, fallbackAutomationsFromMakefun } from "../src/workbenchRpc.ts";
+import { createServer } from "./viteServer.ts";
 
 const vite = await createServer({
   configFile: false,
@@ -199,11 +194,31 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
       warning_below_threshold: false,
       fail_closed: false,
       volumes: [
-        { label: "C:", role: "data", free_bytes: 12 * 1024 ** 3, total_bytes: 256 * 1024 ** 3, used_percent: 95.3, status: "ok" },
-        { label: "D:", role: "release+workspace", free_bytes: 180 * 1024 ** 3, total_bytes: 512 * 1024 ** 3, used_percent: 64.8, status: "ok" },
+        {
+          label: "C:",
+          role: "data",
+          free_bytes: 12 * 1024 ** 3,
+          total_bytes: 256 * 1024 ** 3,
+          used_percent: 95.3,
+          status: "ok",
+        },
+        {
+          label: "D:",
+          role: "release+workspace",
+          free_bytes: 180 * 1024 ** 3,
+          total_bytes: 512 * 1024 ** 3,
+          used_percent: 64.8,
+          status: "ok",
+        },
       ],
     },
-    database: { db_bytes: 520 * 1024 ** 2, wal_bytes: 4 * 1024 ** 2, schema_version: 35, read_pool_size: 8, rpc_read_slots_available: 8 },
+    database: {
+      db_bytes: 520 * 1024 ** 2,
+      wal_bytes: 4 * 1024 ** 2,
+      schema_version: 35,
+      read_pool_size: 8,
+      rpc_read_slots_available: 8,
+    },
     hot_deploy_ready: true,
     hot_draining: false,
     hot_deploy_blockers: [],
@@ -214,100 +229,113 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
     active_sessions: 3,
   });
 
-  const inspectorHtml = strip(renderToString(() => WorkbenchInspector({
-    open: true,
-    docked: true,
-    tab: "context",
-    onTab: () => {},
-    onClose: () => {},
-    ready: true,
-    session: {
-      session_id: "s1",
-      title: "Live Turn",
-      baseline_tier: "med",
-      active_tier: "med",
-      events: [],
-      seenGseqs: {},
-      seenEventIds: {},
-      liveBlocks: {},
-      messages: [],
-      activeRunId: "r-live",
-      lastSeq: "10",
-      pendingPermissions: [],
-      ledgerNotes: [],
-      pinnedItems: [],
-      checkpoints: [],
-    } as SessionView,
-    diffFiles: [],
-    contextUsage: {
-      context_tokens: 476_000,
-      context_window: 1_000_000,
-      used_percent: 47.6,
-      source: "reported_canonical",
-      provider_id: "chatgpt",
-      model_id: "gpt-6.3-astra",
-      observed_at_ms: now - 18_000,
-    },
-    currentWindow: { number: 4, fromStart: true },
-    lastRunUsage: {
-      input_tokens: 476_000,
-      uncached_input_tokens: 29_000,
-      output_tokens: 2_900,
-      cache_read_tokens: 447_000,
-      cache_hit_rate: 0.94,
-    },
-    isLiveRunUsage: true,
-    sessionUsage: {
-      input_tokens: 5_000_000,
-      uncached_input_tokens: 1_000_000,
-      output_tokens: 40_000,
-      cache_read_tokens: 4_000_000,
-      cache_hit_rate: 0.8,
-    },
-    cacheMs: 0,
-    cacheState,
-    cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
-    turnRunning: true,
-    activeModelLabel: "gpt-6.3-astra · 中",
-    handoffUrgePercent: 70,
-    handoffForcePercent: 88,
-    systemHealth: health,
-    jobs: [],
-    daemons: [],
-    daemonLogs: null,
-    onCloseDaemonLogs: () => {},
-    jobsLoading: false,
-    onRefreshJobs: () => {},
-    canCancelJob: false,
-    onCancelJob: () => {},
-    canControlDaemon: false,
-    onControlDaemon: () => {},
-    subagentCount: 0,
-    runningSubagents: 0,
-    subagentView: null,
-    ledgerCount: 0,
-    canUpdateLedger: false,
-    onAddLedgerNote: async () => false,
-    ledgerView: null,
-    automations: [],
-    autoLoading: false,
-    canSaveAutomation: false,
-    canDeleteAutomation: false,
-    canRunAutomation: false,
-    onRefreshAutomations: () => {},
-    onSaveAutomation: async () => false,
-    onDeleteAutomation: () => {},
-    onRunAutomation: () => {},
-    onOpenAutomationSettings: () => {},
-    busyAction: "",
-  })));
+  const inspectorHtml = strip(
+    renderToString(() =>
+      WorkbenchInspector({
+        open: true,
+        docked: true,
+        tab: "context",
+        onTab: () => {},
+        onClose: () => {},
+        ready: true,
+        session: {
+          session_id: "s1",
+          title: "Live Turn",
+          baseline_tier: "med",
+          active_tier: "med",
+          events: [],
+          seenGseqs: {},
+          seenEventIds: {},
+          liveBlocks: {},
+          messages: [],
+          activeRunId: "r-live",
+          lastSeq: "10",
+          pendingPermissions: [],
+          ledgerNotes: [],
+          pinnedItems: [],
+          checkpoints: [],
+        } as SessionView,
+        diffFiles: [],
+        contextUsage: {
+          context_tokens: 476_000,
+          context_window: 1_000_000,
+          used_percent: 47.6,
+          source: "reported_canonical",
+          provider_id: "chatgpt",
+          model_id: "gpt-6.3-astra",
+          observed_at_ms: now - 18_000,
+        },
+        currentWindow: { number: 4, fromStart: true },
+        lastRunUsage: {
+          input_tokens: 476_000,
+          uncached_input_tokens: 29_000,
+          output_tokens: 2_900,
+          cache_read_tokens: 447_000,
+          cache_hit_rate: 0.94,
+        },
+        isLiveRunUsage: true,
+        sessionUsage: {
+          input_tokens: 5_000_000,
+          uncached_input_tokens: 1_000_000,
+          output_tokens: 40_000,
+          cache_read_tokens: 4_000_000,
+          cache_hit_rate: 0.8,
+        },
+        cacheMs: 0,
+        cacheState,
+        cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
+        turnRunning: true,
+        activeModelLabel: "gpt-6.3-astra · 中",
+        handoffUrgePercent: 70,
+        handoffForcePercent: 88,
+        systemHealth: health,
+        jobs: [],
+        daemons: [],
+        daemonLogs: null,
+        onCloseDaemonLogs: () => {},
+        jobsLoading: false,
+        onRefreshJobs: () => {},
+        canCancelJob: false,
+        onCancelJob: () => {},
+        canControlDaemon: false,
+        onControlDaemon: () => {},
+        subagentCount: 0,
+        runningSubagents: 0,
+        subagentView: null,
+        ledgerCount: 0,
+        canUpdateLedger: false,
+        onAddLedgerNote: async () => false,
+        ledgerView: null,
+        automations: [],
+        autoLoading: false,
+        canSaveAutomation: false,
+        canDeleteAutomation: false,
+        canRunAutomation: false,
+        onRefreshAutomations: () => {},
+        onSaveAutomation: async () => false,
+        onDeleteAutomation: () => {},
+        onRunAutomation: () => {},
+        onOpenAutomationSettings: () => {},
+        busyAction: "",
+      }),
+    ),
+  );
 
   assert.ok(!inspectorHtml.includes("缓存已过期"), "Context Inspector must NEVER show 缓存已过期 during active turn");
   assert.ok(inspectorHtml.includes("59:42 · 回合维持中"), "Context Inspector must show live countdown + 回合维持中");
-  assert.ok(inspectorHtml.includes("70% 软提醒 · 88% 自动换窗"), "Context Inspector reflects configurable handoff thresholds");
-  assert.ok(inspectorHtml.includes("KV-Cache 命中率 80%（本会话累计）"), "the hit rate covers the whole session, not the running turn");
+  assert.ok(
+    inspectorHtml.includes("70% 软提醒 · 88% 自动换窗"),
+    "Context Inspector reflects configurable handoff thresholds",
+  );
+  assert.ok(
+    inspectorHtml.includes("KV-Cache 命中率 80%（本会话累计）"),
+    "the hit rate covers the whole session, not the running turn",
+  );
   assert.ok(inspectorHtml.includes("缓存读 94%"), "the turn row keeps the running turn's own rate");
-  assert.ok(inspectorHtml.includes("当前回合用量（实时）"), "Context Inspector marks in-flight turn usage as real-time");
+  assert.ok(
+    inspectorHtml.includes("当前回合用量（实时）"),
+    "Context Inspector marks in-flight turn usage as real-time",
+  );
   assert.ok(inspectorHtml.includes("宿主运行与磁盘健康"));
   assert.ok(inspectorHtml.includes("v35"));
   assert.ok(inspectorHtml.includes("热更新就绪"));
@@ -323,10 +351,23 @@ test("system.health normalizes volumes, warning/critical thresholds, SQLite/WAL,
       warning_below_threshold: true,
       fail_closed: true,
       volumes: [
-        { label: "C:", role: "data", free_bytes: 800 * 1024 ** 2, total_bytes: 256 * 1024 ** 3, used_percent: 99.7, status: "critical" },
+        {
+          label: "C:",
+          role: "data",
+          free_bytes: 800 * 1024 ** 2,
+          total_bytes: 256 * 1024 ** 3,
+          used_percent: 99.7,
+          status: "critical",
+        },
       ],
     },
-    database: { db_bytes: 5_400 * 1024 ** 2, wal_bytes: 5 * 1024 ** 2, schema_version: 35, read_pool_size: 8, rpc_read_slots_available: 6 },
+    database: {
+      db_bytes: 5_400 * 1024 ** 2,
+      wal_bytes: 5 * 1024 ** 2,
+      schema_version: 35,
+      read_pool_size: 8,
+      rpc_read_slots_available: 6,
+    },
     hot_deploy_ready: false,
     hot_draining: false,
     hot_deploy_blockers: ["1 foreground bash running"],
@@ -349,7 +390,13 @@ test("Wave-2 HarnessFeatures fields normalize, validate thresholds, and emit exp
   assert.equal(detectPreset(PRESET_FEATURES.ultra_saver), "ultra_saver");
 
   const saved = { ...PRESET_FEATURES.ultra_saver, handoff_soft_remind_percent: 70, handoff_force_percent: 88 };
-  const resetDraft = { ...saved, handoff_soft_remind_percent: null, handoff_force_percent: null, enable_tier2_preflight: true, image_ttl_turns: 5 };
+  const resetDraft = {
+    ...saved,
+    handoff_soft_remind_percent: null,
+    handoff_force_percent: null,
+    enable_tier2_preflight: true,
+    image_ttl_turns: 5,
+  };
   const patch = featurePatch(saved, resetDraft);
   const wire = JSON.stringify(patch);
   assert.ok(wire.includes('"handoff_soft_remind_percent":null'), `expected explicit null in JSON patch, got ${wire}`);
@@ -370,7 +417,14 @@ test("Settings v2 SSR renders redesigned sections, unified automations, and zero
     providers: [],
     availableModels: [],
     unsupportedMethods: {},
-    advertisedMethods: ["features.set", "tier.set", "automation.list", "automation.save", "automation.delete", "automation.run"],
+    advertisedMethods: [
+      "features.set",
+      "tier.set",
+      "automation.list",
+      "automation.save",
+      "automation.delete",
+      "automation.run",
+    ],
     features: PRESET_FEATURES.ultra_saver,
     activePreset: "ultra_saver" as const,
     onSection: () => {},

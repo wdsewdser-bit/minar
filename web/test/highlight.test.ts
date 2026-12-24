@@ -1,9 +1,9 @@
-import { test } from "node:test";
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { fenceLanguage, highlight, MAX_HIGHLIGHT_CHARS, type Token } from "../src/highlightCore.ts";
 
-const kinds = (tokens: Token[], kind: string) => tokens.filter(t => t.kind === kind).map(t => t.text);
-const joined = (tokens: Token[]) => tokens.map(t => t.text).join("");
+const kinds = (tokens: Token[], kind: string) => tokens.filter((t) => t.kind === kind).map((t) => t.text);
+const joined = (tokens: Token[]) => tokens.map((t) => t.text).join("");
 
 test("片段拼回去等于原文，不认识的语言和没有语言都原样返回", () => {
   const samples: [string, string][] = [
@@ -61,7 +61,7 @@ test("JSON 的键和值分开，差异按行分增删", () => {
 test("过长的代码不着色，围栏信息只取第一个词", () => {
   const long = "const x = 1;\n".repeat(Math.ceil(MAX_HIGHLIGHT_CHARS / 13) + 1);
   assert.equal(highlight(long, "ts").length, 1);
-  assert.equal(fenceLanguage(" TypeScript title=\"a.ts\""), "typescript");
+  assert.equal(fenceLanguage(' TypeScript title="a.ts"'), "typescript");
   assert.equal(fenceLanguage("c++"), "c++");
   assert.equal(fenceLanguage("{.python}"), "");
   assert.equal(fenceLanguage(""), "");

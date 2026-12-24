@@ -141,13 +141,14 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
     };
   });
 
-  const warningBelowThreshold = Boolean(raw.disks?.warning_below_threshold || volumes.some((v) => v.severity === "warn"));
+  const warningBelowThreshold = Boolean(
+    raw.disks?.warning_below_threshold || volumes.some((v) => v.severity === "warn"),
+  );
   const failClosed = Boolean(raw.disks?.fail_closed || volumes.some((v) => v.severity === "critical"));
   const dbBytes = typeof raw.database?.db_bytes === "number" ? raw.database.db_bytes : null;
   const walBytes = typeof raw.database?.wal_bytes === "number" ? raw.database.wal_bytes : null;
-  const dbLabel = dbBytes !== null
-    ? `${formatBytes(dbBytes)}${walBytes !== null ? ` · WAL ${formatBytes(walBytes)}` : ""}`
-    : null;
+  const dbLabel =
+    dbBytes !== null ? `${formatBytes(dbBytes)}${walBytes !== null ? ` · WAL ${formatBytes(walBytes)}` : ""}` : null;
   const schemaVersion = typeof raw.database?.schema_version === "number" ? raw.database.schema_version : null;
   const readPoolSize = typeof raw.database?.read_pool_size === "number" ? raw.database.read_pool_size : null;
   const rpcReadSlotsAvailable =

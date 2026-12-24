@@ -1,20 +1,31 @@
-import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { test } from "node:test";
 import { computePopoverStyle, listHighlight, popoverInteractions } from "../src/uiCore.ts";
 
 function setup(explicitDismissal: boolean) {
-  const trigger = new EventTarget(), panel = new EventTarget(), other = new EventTarget(), page = new EventTarget();
-  let open = false, moves = 0;
+  const trigger = new EventTarget(),
+    panel = new EventTarget(),
+    other = new EventTarget(),
+    page = new EventTarget();
+  let open = false,
+    moves = 0;
   const focusRestored: boolean[] = [];
   const actions = popoverInteractions({
     isOpen: () => open,
-    open: () => { open = true; },
-    close: (restore) => { open = false; focusRestored.push(restore); },
+    open: () => {
+      open = true;
+    },
+    close: (restore) => {
+      open = false;
+      focusRestored.push(restore);
+    },
     contains: (target) => target === panel || target === trigger,
     isInPanel: (target) => target === panel,
     movesTrigger: (target) => target === page,
-    reposition: () => { moves++; },
+    reposition: () => {
+      moves++;
+    },
     explicitDismissal: () => explicitDismissal,
   });
   return { trigger, panel, other, page, actions, focusRestored, open: () => open, moves: () => moves };
@@ -110,7 +121,10 @@ test("selected model option uses check/color without permanent background and wi
 
 test("model pool popover with inputs stays open when the mobile keyboard resizes or scrolls the viewport", () => {
   const src = readFileSync(new URL("../src/ModelPool.tsx", import.meta.url), "utf8");
-  const pool = src.slice(src.indexOf('ariaLabel="管理可用模型"'), src.indexOf("label={", src.indexOf('ariaLabel="管理可用模型"')));
+  const pool = src.slice(
+    src.indexOf('ariaLabel="管理可用模型"'),
+    src.indexOf("label={", src.indexOf('ariaLabel="管理可用模型"')),
+  );
   assert.match(pool, /explicitDismissal/);
 });
 

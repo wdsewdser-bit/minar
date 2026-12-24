@@ -1,9 +1,10 @@
 import { PRESET_FEATURES } from "../settingsCore.ts";
-import type { SessionLiveBlock,
+import type {
   AppState,
   ContextUsage,
   DurableEvent,
   QuotaBucketStatus,
+  SessionLiveBlock,
   SessionView,
   Tier,
   UsageResult,
@@ -74,9 +75,13 @@ function isReportedContextUsage(usage?: ContextUsage | null): boolean {
 export function canApplyContextUsage(current: ContextUsage | null | undefined, incoming: ContextUsage): boolean {
   if (incoming.source === "reported_canonical" && !isReportedContextUsage(incoming)) return false;
   if (
-    incoming.settled || !current || !isReportedContextUsage(current) ||
-    current.provider_id !== incoming.provider_id || current.model_id !== incoming.model_id
-  ) return true;
+    incoming.settled ||
+    !current ||
+    !isReportedContextUsage(current) ||
+    current.provider_id !== incoming.provider_id ||
+    current.model_id !== incoming.model_id
+  )
+    return true;
   return isReportedContextUsage(incoming) && incoming.context_tokens! >= current.context_tokens!;
 }
 
@@ -115,21 +120,29 @@ export function wasInterrupted(reason: unknown): boolean {
 
 export function eventNoticeMessage(event: DurableEvent): string | null {
   const data = event.data ?? {};
-  if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return String(data.message ?? `Context handoff: ${data.level}`);
+  if (event.type === "context.handoff_advised" && data.source !== "claude_sdk")
+    return String(data.message ?? `Context handoff: ${data.level}`);
   if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
   if (event.type === "context.bridge_auto_handoff_skipped") return data.message ? String(data.message) : null;
-  if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return String(data.message ?? "Claude 回合内换窗未启用");
+  if (event.type === "context.bridge_handoff_mode" && data.enabled === false)
+    return String(data.message ?? "Claude 回合内换窗未启用");
   if (event.type === "provider.warning") {
     if (
       INFO_PROVIDER_CODES.has(String(data.code ?? "")) ||
       isRewindRecoveredWarning(data) ||
       isContextPrefixRebuildWarning(data)
-    ) return null;
+    )
+      return null;
     if (data.code === "TURN_PERSIST_SKIPPED") return `TURN_PERSIST_SKIPPED: ${String(data.message ?? "")}`;
     return String(data.message ?? data.code ?? "Provider warning");
   }
-  if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || wasInterrupted(data.reason))) {
-    return data.status === "failed" && (blockerSummary(data.reason) || safetyBlockReason(data.reason)) ? null : String(data.reason ?? "Backend request failed");
+  if (
+    event.type === "run.finished" &&
+    (data.status === "failed" || data.status === "uncertain" || wasInterrupted(data.reason))
+  ) {
+    return data.status === "failed" && (blockerSummary(data.reason) || safetyBlockReason(data.reason))
+      ? null
+      : String(data.reason ?? "Backend request failed");
   }
   return null;
 }
@@ -154,7 +167,8 @@ export function backendNotices(events: DurableEvent[]): string[] {
         dirty = true;
       } else if (
         st.pendingAutoHandoff &&
-        (event.type === "run.started" || event.type === "input.enqueued" ||
+        (event.type === "run.started" ||
+          event.type === "input.enqueued" ||
           (event.type === "context.bridge_auto_handoff_cancelled" && event.run_id === st.pendingAutoHandoff.run_id))
       ) {
         st.pendingAutoHandoff = undefined;
@@ -194,7 +208,8 @@ export function runPhaseLabel(
     if (
       event.type === "message.part" ||
       event.type === "tool.state" ||
-      ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user")
+      ((event.type === "message.started" || event.type === "message.finalized") &&
+        String(event.data?.role ?? "assistant") !== "user")
     ) {
       return null;
     }
@@ -252,7 +267,9 @@ export function createEmptySession(sessionId: string, title?: string): SessionVi
   };
 }
 
-export function sessionSortAtMs(s: Pick<SessionView, "lastUserAtMs" | "lastActivityAtMs"> | undefined): number | undefined {
+export function sessionSortAtMs(
+  s: Pick<SessionView, "lastUserAtMs" | "lastActivityAtMs"> | undefined,
+): number | undefined {
   return s?.lastUserAtMs ?? s?.lastActivityAtMs;
 }
 

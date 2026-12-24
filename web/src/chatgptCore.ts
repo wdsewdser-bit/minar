@@ -1,7 +1,8 @@
 export function chatGptAuthorizationUrl(value: unknown): string {
   if (typeof value !== "string") throw new Error("授权地址无效");
   const parsed = new URL(value);
-  if (parsed.origin !== "https://auth.openai.com" || parsed.username || parsed.password) throw new Error("授权地址无效");
+  if (parsed.origin !== "https://auth.openai.com" || parsed.username || parsed.password)
+    throw new Error("授权地址无效");
   return parsed.href;
 }
 
@@ -22,7 +23,7 @@ export interface ChatGptAccount {
 
 export function chatGptWindowLabel(account: ChatGptAccount, minutes: 300 | 10080): string {
   const label = minutes === 300 ? "5 小时" : "周额度";
-  const window = account.quota.windows.find(w => w.limit_id === "codex" && w.window_minutes === minutes);
+  const window = account.quota.windows.find((w) => w.limit_id === "codex" && w.window_minutes === minutes);
   if (!window) return `${label}：暂无数据`;
   const reset = window.reset_at_ms ? `（${new Date(window.reset_at_ms).toLocaleString()} 重置）` : "";
   return `${label}：剩余 ${Math.round(100 - window.used_percent)}%${reset}`;

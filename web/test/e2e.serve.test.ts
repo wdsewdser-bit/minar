@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -18,7 +18,13 @@ import type { DurableEvent, LiveBlock } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 使用当前任务的构建目录，不误测正在使用的旧程序 / Respect the task build directory instead of testing a stale executable.
-const HARNESS_BIN = process.env.HARNESS_TEST_BIN ?? path.join(process.env.CARGO_TARGET_DIR ?? path.resolve(__dirname, "../../target"), "debug", process.platform === "win32" ? "harness.exe" : "harness");
+const HARNESS_BIN =
+  process.env.HARNESS_TEST_BIN ??
+  path.join(
+    process.env.CARGO_TARGET_DIR ?? path.resolve(__dirname, "../../target"),
+    "debug",
+    process.platform === "win32" ? "harness.exe" : "harness",
+  );
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -232,25 +238,19 @@ function startMockProvider(): Promise<MockProviderController> {
   });
 }
 
-function createAuthWebSocketImpl(
-  origin: string,
-  cookie: string,
-  onInstance?: (ws: WebSocket) => void,
-): WsConstructor {
+function createAuthWebSocketImpl(origin: string, cookie: string, onInstance?: (ws: WebSocket) => void): WsConstructor {
   return class NodeAuthWebSocket {
     private inner: WebSocket;
 
     constructor(url: string, protocols?: string | string[]) {
-      const protoList = Array.isArray(protocols)
-        ? protocols
-        : protocols
-          ? [protocols]
-          : [RPC_SUBPROTOCOL];
+      const protoList = Array.isArray(protocols) ? protocols : protocols ? [protocols] : [RPC_SUBPROTOCOL];
       // Node 22/24 built-in undici WebSocket accepts { protocols, headers }
-      this.inner = new (globalThis.WebSocket as unknown as new (
-        u: string,
-        opts: { protocols: string[]; headers: Record<string, string> },
-      ) => WebSocket)(url, {
+      this.inner = new (
+        globalThis.WebSocket as unknown as new (
+          u: string,
+          opts: { protocols: string[]; headers: Record<string, string> },
+        ) => WebSocket
+      )(url, {
         protocols: protoList,
         headers: {
           Origin: origin,
@@ -282,17 +282,11 @@ function createAuthWebSocketImpl(
   } as unknown as WsConstructor;
 }
 
-async function waitForServerReady(
-  child: ChildProcess,
-  port: number,
-  stderrBuf: string[],
-): Promise<void> {
+async function waitForServerReady(child: ChildProcess, port: number, stderrBuf: string[]): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
-      throw new Error(
-        `harness serve exited early with code ${child.exitCode}: ${stderrBuf.join("")}`,
-      );
+      throw new Error(`harness serve exited early with code ${child.exitCode}: ${stderrBuf.join("")}`);
     }
     try {
       const res = await fetch(`http://127.0.0.1:${port}/healthz`);
@@ -314,7 +308,11 @@ async function stopChild(child: ChildProcess): Promise<void> {
       try {
         execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", timeout: 3000 });
       } catch {
-        try { child.kill(); } catch { /* ignore */ }
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
       }
       await Promise.race([exitPromise, sleep(2500)]);
     } else {
@@ -343,10 +341,7 @@ async function removeDirWithRetry(dir: string): Promise<void> {
 }
 
 test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", async (t) => {
-  assert.ok(
-    typeof globalThis.WebSocket === "function",
-    "Node 22+ global WebSocket is required",
-  );
+  assert.ok(typeof globalThis.WebSocket === "function", "Node 22+ global WebSocket is required");
   assert.ok(
     fs.existsSync(HARNESS_BIN),
     `harness binary not found at ${HARNESS_BIN}; run cargo build -p harness-cli first`,
@@ -540,11 +535,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   assert.ok(targetSessionId, "expected session_id");
 
   await client.subscribe([targetSessionId], false);
-  await waitUntil(
-    () => notifications.some((n) => n.type === "baseline.commit"),
-    5000,
-    "baseline.commit",
-  );
+  await waitUntil(() => notifications.some((n) => n.type === "baseline.commit"), 5000, "baseline.commit");
 
   // 4. Turn 1: streaming SSE -> stream.snapshot -> message.finalized
   const expectedTurn1 = "Hello from mock provider!";
@@ -559,17 +550,20 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   await waitUntil(
     () =>
       sessionEvents.some(
-        (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text) && e.data?.text === expectedTurn1,
+        (e) =>
+          e.type === "message.finalized" &&
+          e.data?.role === "assistant" &&
+          Boolean(e.data?.text) &&
+          e.data?.text === expectedTurn1,
       ),
     10_000,
     "turn 1 message.finalized",
   );
 
-  assert.ok(
-    liveBlocks.length >= 1,
-    `expected at least 1 stream.snapshot live block, got ${liveBlocks.length}`,
+  assert.ok(liveBlocks.length >= 1, `expected at least 1 stream.snapshot live block, got ${liveBlocks.length}`);
+  const finalized1 = sessionEvents.filter(
+    (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
   );
-  const finalized1 = sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text));
   assert.equal(finalized1.length, 1);
   assert.equal(finalized1[0].data.text, expectedTurn1);
 
@@ -588,11 +582,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   });
 
   // Wait until at least one stream.snapshot arrives for turn 2, then force-close raw socket
-  await waitUntil(
-    () => liveBlocks.length > liveCountBeforeTurn2,
-    5000,
-    "turn 2 first stream.snapshot",
-  );
+  await waitUntil(() => liveBlocks.length > liveCountBeforeTurn2, 5000, "turn 2 first stream.snapshot");
   assert.ok(activeRawWs, "expected active WebSocket instance");
   activeRawWs.close(4000, "simulated drop");
 
@@ -600,7 +590,9 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   await waitUntil(
     () =>
       resumeSyncedCount >= 1 &&
-      sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length ===
+      sessionEvents.filter(
+        (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
+      ).length ===
         finalizedCountBeforeTurn2 + 1,
     10_000,
     "resume.synced and turn 2 message.finalized",
@@ -618,7 +610,9 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
     );
   }
 
-  const finalized2 = sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text));
+  const finalized2 = sessionEvents.filter(
+    (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
+  );
   assert.equal(finalized2.length, 2, "expected turn 2 finalized exactly once");
   assert.equal(finalized2[1].data.text, expectedTurn2);
 });
@@ -735,7 +729,18 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   const stderrBuf: string[] = [];
   const child = spawn(
     HARNESS_BIN,
-    ["serve", "--no-open", "--port", String(port), "--data-dir", dataDir, "--auth-dir", authDir, "--config", configPath],
+    [
+      "serve",
+      "--no-open",
+      "--port",
+      String(port),
+      "--data-dir",
+      dataDir,
+      "--auth-dir",
+      authDir,
+      "--config",
+      configPath,
+    ],
     {
       cwd: path.resolve(__dirname, "../.."),
       env: { ...process.env, HARNESS_E2E_MOCK_KEY: "e2e-mock-secret" },
@@ -770,7 +775,12 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
     while (!pred()) {
       const rem = deadline - Date.now();
       if (rem <= 0) throw new Error(`Timed out waiting for ${label}`);
-      await Promise.race([new Promise<void>((r) => { wake = r; }), sleep(Math.min(rem, 100))]);
+      await Promise.race([
+        new Promise<void>((r) => {
+          wake = r;
+        }),
+        sleep(Math.min(rem, 100)),
+      ]);
     }
   };
 
@@ -809,7 +819,10 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
     delivery: "queue",
   });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 1,
+    () =>
+      sessionEvents.filter(
+        (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
+      ).length >= 1,
     15_000,
     "turn 1 message.finalized",
   );
@@ -830,17 +843,17 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   const permission = sessionEvents.find((e) => e.type === "permission.requested")!;
   await client.mutate("permission.reply", { permission_id: permission.data.permission_id, decision: "reject" });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 2,
+    () =>
+      sessionEvents.filter(
+        (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
+      ).length >= 2,
     15_000,
     "turn 2 message.finalized",
   );
 
   const outsideRes = capturedToolMessages.find((m) => m.tool_call_id === "call_e2e_read_outside");
   assert.ok(outsideRes, "expected tool result for call_e2e_read_outside");
-  assert.ok(
-    !String(outsideRes.content).includes("FORBIDDEN_OUTSIDE_888"),
-    "outside file must NOT be read",
-  );
+  assert.ok(!String(outsideRes.content).includes("FORBIDDEN_OUTSIDE_888"), "outside file must NOT be read");
 
   const writeRes = capturedToolMessages.find((m) => m.tool_call_id === "call_e2e_write_unapproved");
   assert.ok(writeRes, "expected tool result for call_e2e_write_unapproved");
@@ -901,9 +914,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
         }
       }
     }
-    const isTurn2 = msgs.some(
-      (m) => m.role === "user" && String(m.content).includes("Verify VM isolation"),
-    );
+    const isTurn2 = msgs.some((m) => m.role === "user" && String(m.content).includes("Verify VM isolation"));
     if (!isTurn2) {
       turn1Step += 1;
       if (turn1Step === 1) {
@@ -964,7 +975,18 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
   const stderrBuf: string[] = [];
   const child = spawn(
     HARNESS_BIN,
-    ["serve", "--no-open", "--port", String(port), "--data-dir", dataDir, "--auth-dir", authDir, "--config", configPath],
+    [
+      "serve",
+      "--no-open",
+      "--port",
+      String(port),
+      "--data-dir",
+      dataDir,
+      "--auth-dir",
+      authDir,
+      "--config",
+      configPath,
+    ],
     {
       cwd: path.resolve(__dirname, "../.."),
       env: { ...process.env, HARNESS_E2E_MOCK_KEY: "e2e-mock-secret" },
@@ -999,7 +1021,12 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
     while (!pred()) {
       const rem = deadline - Date.now();
       if (rem <= 0) throw new Error(`Timed out waiting for ${label}`);
-      await Promise.race([new Promise<void>((r) => { wake = r; }), sleep(Math.min(rem, 100))]);
+      await Promise.race([
+        new Promise<void>((r) => {
+          wake = r;
+        }),
+        sleep(Math.min(rem, 100)),
+      ]);
     }
   };
 
@@ -1038,7 +1065,10 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
     delivery: "queue",
   });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 1,
+    () =>
+      sessionEvents.filter(
+        (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
+      ).length >= 1,
     15_000,
     "turn 1 message.finalized",
   );
@@ -1053,7 +1083,9 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
   assert.ok(run1Res, "expected tool result for call_w12_run_1");
   const returnPrefix = "[run_code] return: ";
   const returned = (content: unknown) => {
-    const note = String(content).split("\n").findLast((l) => l.startsWith(returnPrefix));
+    const note = String(content)
+      .split("\n")
+      .findLast((l) => l.startsWith(returnPrefix));
     assert.ok(note, "expected a return note in: " + String(content));
     return note.slice(returnPrefix.length);
   };
@@ -1065,7 +1097,10 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
     delivery: "queue",
   });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 2,
+    () =>
+      sessionEvents.filter(
+        (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
+      ).length >= 2,
     15_000,
     "turn 2 message.finalized",
   );

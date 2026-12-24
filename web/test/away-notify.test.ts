@@ -9,12 +9,7 @@ import {
 import { notifyPref, setNotifyPref } from "../src/prefs.ts";
 import type { DurableEvent } from "../src/types.ts";
 
-function evt(
-  gseq: number,
-  streamId: string,
-  type: string,
-  data: Record<string, unknown> = {},
-): DurableEvent {
+function evt(gseq: number, streamId: string, type: string, data: Record<string, unknown> = {}): DurableEvent {
   return {
     event_id: `evt-${gseq}`,
     stream_id: streamId,
@@ -134,7 +129,9 @@ test("notifyPref defaults to false and persists changes to localStorage", () => 
     configurable: true,
     value: {
       getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => { store.set(k, v); },
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
     },
   });
   try {

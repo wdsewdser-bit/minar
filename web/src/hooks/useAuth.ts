@@ -1,18 +1,7 @@
 import { createSignal } from "solid-js";
 import { AuthGeneration, requireCookie } from "../interactionCore.ts";
-import {
-  PHONE_PAIR_SCOPES,
-  isLanEntry,
-  normalizePairCode,
-  type DeviceRow,
-  type PairInfo,
-} from "../pairingCore.ts";
-import {
-  fetchAuthSession,
-  logoutSession,
-  pairConsume,
-  type HarnessRpcClient,
-} from "../rpc.tsx";
+import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "../pairingCore.ts";
+import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpc.tsx";
 import type { SettingsSection } from "../settings/SettingsNav.tsx";
 import type { AuthSessionInfo } from "../types.ts";
 

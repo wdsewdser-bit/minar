@@ -1,7 +1,13 @@
-import { For, Show, createSignal, onCleanup, type JSX } from "solid-js";
-import { Portal, isServer } from "solid-js/web";
-import { computePopoverStyle, dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR, type PopoverPlacement } from "./uiCore.ts";
+import { createSignal, For, type JSX, onCleanup, Show } from "solid-js";
+import { isServer, Portal } from "solid-js/web";
 import { registerModal, registerPopoverOwner } from "./modalStack.ts";
+import {
+  computePopoverStyle,
+  dialogBackdropInteractions,
+  MENU_NAV_SELECTOR,
+  type PopoverPlacement,
+  popoverInteractions,
+} from "./uiCore.ts";
 
 /** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
 const ICONS: Record<string, string> = {
@@ -37,7 +43,8 @@ const ICONS: Record<string, string> = {
   lock: "M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4",
   sidebar: "M4 5h16v14H4zM9.5 5v14",
   panel: "M4 5h16v14H4zM14.5 5v14",
-  agents: "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20a6.5 6.5 0 0 1 13 0M16 4.3a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8",
+  agents:
+    "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20a6.5 6.5 0 0 1 13 0M16 4.3a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8",
   folder: "M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z",
   clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2",
   chat: "M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H9l-4 4v-4.2A1.5 1.5 0 0 1 4 14.5z",
@@ -51,7 +58,18 @@ const ICONS: Record<string, string> = {
 export function Icon(props: { name: keyof typeof ICONS | string; size?: number; class?: string }) {
   const size = () => props.size ?? 16;
   return (
-    <svg class={`icon ${props.class ?? ""}`} width={size()} height={size()} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <svg
+      class={`icon ${props.class ?? ""}`}
+      width={size()}
+      height={size()}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
       <path d={ICONS[props.name] ?? ""} />
     </svg>
   );
@@ -59,7 +77,8 @@ export function Icon(props: { name: keyof typeof ICONS | string; size?: number; 
 
 type Placement = PopoverPlacement;
 
-const FOCUSABLE = "button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
+const FOCUSABLE =
+  "button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
 
 /**
  * 点击触发的浮层：Esc / 点外面关闭并把焦点还给触发按钮，不依赖悬停，触屏和键盘都可用 /
@@ -90,11 +109,13 @@ export function Popover(props: {
 
   const place = () => {
     if (!trigger) return;
-    setPos(computePopoverStyle(
-      trigger.getBoundingClientRect(),
-      { width: window.innerWidth, height: window.innerHeight },
-      { placement: props.placement, width: props.width },
-    ));
+    setPos(
+      computePopoverStyle(
+        trigger.getBoundingClientRect(),
+        { width: window.innerWidth, height: window.innerHeight },
+        { placement: props.placement, width: props.width },
+      ),
+    );
   };
 
   const close = (restoreFocus = true) => {
@@ -110,7 +131,7 @@ export function Popover(props: {
     close,
     contains: (target) => isInPanel(target) || (target instanceof Node && !!trigger?.contains(target)),
     isInPanel,
-    movesTrigger: (target) => !(target instanceof Node) || !!trigger && target.contains(trigger),
+    movesTrigger: (target) => !(target instanceof Node) || (!!trigger && target.contains(trigger)),
     reposition: place,
     explicitDismissal: () => props.explicitDismissal === true,
     open: () => {
@@ -119,15 +140,24 @@ export function Popover(props: {
       attach();
       queueMicrotask(() => {
         if (!open()) return;
-        const item = panel?.querySelector<HTMLElement>(props.focusSelector ?? FOCUSABLE) ?? panel?.querySelector<HTMLElement>(FOCUSABLE);
-        item?.focus({preventScroll: props.explicitDismissal === true});
+        const item =
+          panel?.querySelector<HTMLElement>(props.focusSelector ?? FOCUSABLE) ??
+          panel?.querySelector<HTMLElement>(FOCUSABLE);
+        item?.focus({ preventScroll: props.explicitDismissal === true });
       });
     },
   });
   const onOutside = (e: Event) => interactions.outside(e.target);
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && interactions.escape()) { e.stopPropagation(); return; }
-    if ((props.role === "menu" || props.role === "listbox") && (e.key === "ArrowDown" || e.key === "ArrowUp") && panel) {
+    if (e.key === "Escape" && interactions.escape()) {
+      e.stopPropagation();
+      return;
+    }
+    if (
+      (props.role === "menu" || props.role === "listbox") &&
+      (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+      panel
+    ) {
       const items = Array.from(panel.querySelectorAll<HTMLElement>(MENU_NAV_SELECTOR));
       if (items.length === 0) return;
       e.preventDefault();
@@ -180,12 +210,22 @@ export function Popover(props: {
         aria-expanded={open()}
         title={props.title}
         disabled={props.disabled}
-        onClick={(e) => { e.stopPropagation(); interactions.toggle(); }}
+        onClick={(e) => {
+          e.stopPropagation();
+          interactions.toggle();
+        }}
       >
         {props.label}
       </button>
       <Show when={!isServer} fallback={<Show when={props.keepMounted}>{panelEl()}</Show>}>
-        <Show when={props.keepMounted} fallback={<Show when={open()}><Portal>{panelEl()}</Portal></Show>}>
+        <Show
+          when={props.keepMounted}
+          fallback={
+            <Show when={open()}>
+              <Portal>{panelEl()}</Portal>
+            </Show>
+          }
+        >
           <Portal>{panelEl()}</Portal>
         </Show>
       </Show>
@@ -203,7 +243,13 @@ export interface MenuItem {
 }
 
 /** ⋯ 菜单：菜单项是真正的按钮，键盘上下键可切换 / Kebab menu with real buttons and arrow-key navigation. */
-export function MoreMenu(props: { items: MenuItem[]; ariaLabel: string; triggerClass?: string; placement?: Placement; label?: JSX.Element }) {
+export function MoreMenu(props: {
+  items: MenuItem[];
+  ariaLabel: string;
+  triggerClass?: string;
+  placement?: Placement;
+  label?: JSX.Element;
+}) {
   return (
     <Popover
       role="menu"
@@ -219,18 +265,27 @@ export function MoreMenu(props: { items: MenuItem[]; ariaLabel: string; triggerC
           <For each={props.items}>
             {(item) => (
               <>
-                <Show when={item.danger}><hr /></Show>
+                <Show when={item.danger}>
+                  <hr />
+                </Show>
                 <button
                   type="button"
                   role="menuitem"
                   class={item.danger ? "menu-item danger" : "menu-item"}
                   disabled={item.disabled}
                   title={item.hint}
-                  onClick={() => { close(); item.onSelect(); }}
+                  onClick={() => {
+                    close();
+                    item.onSelect();
+                  }}
                 >
-                  <Show when={item.icon}><Icon name={item.icon!} size={15} /></Show>
+                  <Show when={item.icon}>
+                    <Icon name={item.icon!} size={15} />
+                  </Show>
                   <span>{item.label}</span>
-                  <Show when={item.hint && item.disabled}><small class="menu-hint">{item.hint}</small></Show>
+                  <Show when={item.hint && item.disabled}>
+                    <small class="menu-hint">{item.hint}</small>
+                  </Show>
                 </button>
               </>
             )}
@@ -242,7 +297,16 @@ export function MoreMenu(props: { items: MenuItem[]; ariaLabel: string; triggerC
 }
 
 /** 模态对话框：由顶层处理焦点与 Esc / The active modal owns focus and Escape. */
-export function Dialog(props: { title: string; onClose: () => void; busy?: boolean; children: JSX.Element; footer?: JSX.Element; wide?: boolean; as?: "form"; onSubmit?: (e: Event) => void }) {
+export function Dialog(props: {
+  title: string;
+  onClose: () => void;
+  busy?: boolean;
+  children: JSX.Element;
+  footer?: JSX.Element;
+  wide?: boolean;
+  as?: "form";
+  onSubmit?: (e: Event) => void;
+}) {
   let card: HTMLElement | undefined;
   const modal = registerModal({ root: () => card, close: () => props.onClose(), busy: () => !!props.busy });
   onCleanup(modal.dispose);
@@ -250,18 +314,51 @@ export function Dialog(props: { title: string; onClose: () => void; busy?: boole
   const titleId = `dlg-${Math.random().toString(36).slice(2, 8)}`;
   const body = (
     <>
-      <h3 id={titleId} class="dialog-title">{props.title}</h3>
+      <h3 id={titleId} class="dialog-title">
+        {props.title}
+      </h3>
       <div class="dialog-body">{props.children}</div>
-      <Show when={props.footer}><div class="dialog-actions">{props.footer}</div></Show>
+      <Show when={props.footer}>
+        <div class="dialog-actions">{props.footer}</div>
+      </Show>
     </>
   );
   return (
-    <div class="modal-backdrop" role="presentation" onPointerDown={backdrop.pointerDown} onPointerCancel={backdrop.pointerCancel} onClick={backdrop.click}>
+    <div
+      class="modal-backdrop"
+      role="presentation"
+      onPointerDown={backdrop.pointerDown}
+      onPointerCancel={backdrop.pointerCancel}
+      onClick={backdrop.click}
+    >
       <Show
         when={props.as === "form"}
-        fallback={<div ref={(el) => (card = el)} class={props.wide ? "dialog wide" : "dialog"} tabindex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(e) => e.stopPropagation()}>{body}</div>}
+        fallback={
+          <div
+            ref={(el) => (card = el)}
+            class={props.wide ? "dialog wide" : "dialog"}
+            tabindex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {body}
+          </div>
+        }
       >
-        <form ref={(el) => (card = el)} class={props.wide ? "dialog wide" : "dialog"} tabindex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(e) => e.stopPropagation()} onSubmit={(e) => props.onSubmit?.(e)}>{body}</form>
+        <form
+          ref={(el) => (card = el)}
+          class={props.wide ? "dialog wide" : "dialog"}
+          tabindex={-1}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+          onClick={(e) => e.stopPropagation()}
+          onSubmit={(e) => props.onSubmit?.(e)}
+        >
+          {body}
+        </form>
       </Show>
     </div>
   );
@@ -274,15 +371,24 @@ export function Sheet(props: { title: string; onClose: () => void; onBack?: () =
   onCleanup(modal.dispose);
   return (
     <div class="sheet-layer">
-      <div class="scrim" onClick={() => { if (modal.isTop()) props.onClose(); }} />
+      <div
+        class="scrim"
+        onClick={() => {
+          if (modal.isTop()) props.onClose();
+        }}
+      />
       <div ref={el} class="sheet" tabindex={-1} role="dialog" aria-modal="true" aria-label={props.title}>
         <div class="grab" aria-hidden="true" />
         <div class="sheet-head">
           <Show when={props.onBack} fallback={<span class="sheet-spacer" />}>
-            <button type="button" class="icon-btn touch" aria-label="返回" onClick={() => props.onBack?.()}><Icon name="back" size={18} /></button>
+            <button type="button" class="icon-btn touch" aria-label="返回" onClick={() => props.onBack?.()}>
+              <Icon name="back" size={18} />
+            </button>
           </Show>
           <strong>{props.title}</strong>
-          <button type="button" class="icon-btn touch" aria-label="关闭" onClick={() => props.onClose()}><Icon name="close" size={18} /></button>
+          <button type="button" class="icon-btn touch" aria-label="关闭" onClick={() => props.onClose()}>
+            <Icon name="close" size={18} />
+          </button>
         </div>
         <div class="sheet-body">{props.children}</div>
       </div>
@@ -342,7 +448,9 @@ export function Select(props: {
       focusSelector="[aria-selected=true]"
       label={
         <>
-          <Show when={props.prefix}><span class="select-k">{props.prefix}</span></Show>
+          <Show when={props.prefix}>
+            <span class="select-k">{props.prefix}</span>
+          </Show>
           <span class="select-v truncate">{current()?.label ?? props.placeholder ?? "请选择"}</span>
           <Icon name="down" size={13} class="select-caret" />
         </>
@@ -353,7 +461,9 @@ export function Select(props: {
           <For each={groups()}>
             {(g) => (
               <>
-                <Show when={g.name}><div class="select-group">{g.name}</div></Show>
+                <Show when={g.name}>
+                  <div class="select-group">{g.name}</div>
+                </Show>
                 <For each={g.items}>
                   {(o) => (
                     <button
@@ -364,11 +474,18 @@ export function Select(props: {
                       disabled={o.disabled}
                       title={o.hint}
                       data-value={o.value}
-                      onClick={() => { close(); if (o.value !== props.value) props.onChange(o.value); }}
+                      onClick={() => {
+                        close();
+                        if (o.value !== props.value) props.onChange(o.value);
+                      }}
                     >
                       <span class="select-label">{o.label}</span>
-                      <Show when={o.hint}><small class="menu-hint">{o.hint}</small></Show>
-                      <Show when={o.value === props.value}><Icon name="check" size={14} class="select-check" /></Show>
+                      <Show when={o.hint}>
+                        <small class="menu-hint">{o.hint}</small>
+                      </Show>
+                      <Show when={o.value === props.value}>
+                        <Icon name="check" size={14} class="select-check" />
+                      </Show>
                     </button>
                   )}
                 </For>
@@ -383,11 +500,25 @@ export function Select(props: {
 
 /** 开关：原生 checkbox 保证键盘和读屏可用；onChange 得到 false 表示没保存成，拨回原位 /
  * Switch built on a native checkbox for keyboard and screen readers; an onChange that yields false saved nothing, so it moves back. */
-export function Toggle(props: { checked: boolean; onChange: (v: boolean) => unknown; label: string; disabled?: boolean }) {
-  const change = async (el: HTMLInputElement) => { if ((await props.onChange(el.checked)) === false) el.checked = props.checked; };
+export function Toggle(props: {
+  checked: boolean;
+  onChange: (v: boolean) => unknown;
+  label: string;
+  disabled?: boolean;
+}) {
+  const change = async (el: HTMLInputElement) => {
+    if ((await props.onChange(el.checked)) === false) el.checked = props.checked;
+  };
   return (
     <label class="switch" title={props.label}>
-      <input type="checkbox" role="switch" aria-label={props.label} checked={props.checked} disabled={props.disabled} onChange={(e) => void change(e.currentTarget)} />
+      <input
+        type="checkbox"
+        role="switch"
+        aria-label={props.label}
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={(e) => void change(e.currentTarget)}
+      />
       <span class="switch-track" aria-hidden="true" />
     </label>
   );

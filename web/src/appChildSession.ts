@@ -1,12 +1,24 @@
 import { createSignal, onCleanup } from "solid-js";
-import { childNearBottom, childScroller, followChildSessionEvents, type ChildTab } from "./SubagentPanel.tsx";
-import { buildChildSessionView, mergeChildEvents, carryLoadedChildContent, childViewOpening, childViewLoadFailed, type ChildViewState } from "./subagentCore.ts";
-import { readSessionEventsSince, readSessionEventsNewestFirst, type HarnessRpcClient } from "./rpc.tsx";
-import type { AppState, SubagentItem } from "./types.ts";
 import type { SafeRpc } from "./appRpc.ts";
+import { type HarnessRpcClient, readSessionEventsNewestFirst, readSessionEventsSince } from "./rpc.tsx";
+import { type ChildTab, childNearBottom, childScroller, followChildSessionEvents } from "./SubagentPanel.tsx";
+import {
+  buildChildSessionView,
+  type ChildViewState,
+  carryLoadedChildContent,
+  childViewLoadFailed,
+  childViewOpening,
+  mergeChildEvents,
+} from "./subagentCore.ts";
+import type { AppState, SubagentItem } from "./types.ts";
 import { visibleTimer } from "./visibility.ts";
 
-export function createChildSession({ client, safeRpc, state, activeSubagents }: {
+export function createChildSession({
+  client,
+  safeRpc,
+  state,
+  activeSubagents,
+}: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   state: () => AppState;
@@ -51,7 +63,7 @@ export function createChildSession({ client, safeRpc, state, activeSubagents }: 
     const current = childView();
     if (!current) return;
     // 父会话显示运行中时继续轮询：续用的新事件可能尚未写入 / Keep polling while the parent reports a (resumed) run.
-    const item = activeSubagents().find(child => child.child_id === id);
+    const item = activeSubagents().find((child) => child.child_id === id);
     if (item?.state !== "running" && (buildChildSessionView(current.events).finished || item?.background)) return;
     childPollTimer = visibleTimer(() => void pollChildSession(id, gen), 800, true);
   };
@@ -62,11 +74,20 @@ export function createChildSession({ client, safeRpc, state, activeSubagents }: 
       const current = childView();
       if (!current) return;
       const lastSeq = buildChildSessionView(current.events).lastSeq;
-      const incoming = await readSessionEventsSince(client, id, lastSeq, () => childPollGen === gen && childView()?.id === id, { view: "child" });
+      const incoming = await readSessionEventsSince(
+        client,
+        id,
+        lastSeq,
+        () => childPollGen === gen && childView()?.id === id,
+        { view: "child" },
+      );
       if (childPollGen !== gen || childView()?.id !== id) return;
       if (incoming.length > 0) {
         followChildSessionEvents(
-          () => setChildView(prev => prev && prev.id === id ? { ...prev, events: mergeChildEvents(prev.events, incoming) } : prev),
+          () =>
+            setChildView((prev) =>
+              prev && prev.id === id ? { ...prev, events: mergeChildEvents(prev.events, incoming) } : prev,
+            ),
           () => childPollGen === gen && childTab() === "log",
           scrollChildBottom,
           () => setChildHasNew(true),
@@ -97,39 +118,55 @@ export function createChildSession({ client, safeRpc, state, activeSubagents }: 
       setChildTab("log");
       setChildHasNew(false);
     }
-    setChildView(prev => childViewOpening(prev, id, parentId));
+    setChildView((prev) => childViewOpening(prev, id, parentId));
     try {
       // 先显示最新一段并滚到底，更早内容往上补，补时保持视口不跳 / Newest window first (scrolled to bottom); older windows prepend without moving the viewport.
       let firstPage = true;
-      const events = await readSessionEventsNewestFirst(client, id, () => childPollGen === gen && childView()?.id === id, {
-        view: "child",
-        onPage: collected => {
-          if (childPollGen !== gen || childView()?.id !== id) return;
-          const scroller = childScroller();
-          const tabAtPage = childTab();
-          const fromBottom = scroller ? scroller.scrollHeight - scroller.scrollTop : 0;
-          const wasFirst = firstPage;
-          firstPage = false;
-          // 刷新时已有的内容留着，新读到的页并进去 / On a refresh the content already shown stays and new pages merge in.
-          setChildView(prev => { const kept = prev?.id === id ? prev.events : []; return { id, parentId, loading: false, loadingMore: true, events: carryLoadedChildContent(kept, mergeChildEvents(kept, collected)) }; });
-          requestAnimationFrame(() => {
-            if (childPollGen !== gen || childTab() !== tabAtPage || tabAtPage !== "log") return;
-            const el = childScroller();
-            if (!el) return;
-            if (wasFirst) scrollChildBottom();
-            else el.scrollTop = el.scrollHeight - fromBottom;
-          });
+      const events = await readSessionEventsNewestFirst(
+        client,
+        id,
+        () => childPollGen === gen && childView()?.id === id,
+        {
+          view: "child",
+          onPage: (collected) => {
+            if (childPollGen !== gen || childView()?.id !== id) return;
+            const scroller = childScroller();
+            const tabAtPage = childTab();
+            const fromBottom = scroller ? scroller.scrollHeight - scroller.scrollTop : 0;
+            const wasFirst = firstPage;
+            firstPage = false;
+            // 刷新时已有的内容留着，新读到的页并进去 / On a refresh the content already shown stays and new pages merge in.
+            setChildView((prev) => {
+              const kept = prev?.id === id ? prev.events : [];
+              return {
+                id,
+                parentId,
+                loading: false,
+                loadingMore: true,
+                events: carryLoadedChildContent(kept, mergeChildEvents(kept, collected)),
+              };
+            });
+            requestAnimationFrame(() => {
+              if (childPollGen !== gen || childTab() !== tabAtPage || tabAtPage !== "log") return;
+              const el = childScroller();
+              if (!el) return;
+              if (wasFirst) scrollChildBottom();
+              else el.scrollTop = el.scrollHeight - fromBottom;
+            });
+          },
         },
-      });
+      );
       if (childPollGen !== gen || childView()?.id !== id) return;
-      setChildView(prev => {
+      setChildView((prev) => {
         const kept = prev?.id === id ? prev.events : [];
         return { id, parentId, loading: false, events: carryLoadedChildContent(kept, mergeChildEvents(kept, events)) };
       });
       scheduleChildPoll(id, gen);
     } catch (error) {
       if (childPollGen === gen && childView()?.id === id) {
-        setChildView(prev => childViewLoadFailed(prev, id, parentId, error instanceof Error ? error.message : String(error)));
+        setChildView((prev) =>
+          childViewLoadFailed(prev, id, parentId, error instanceof Error ? error.message : String(error)),
+        );
         // 已显示的部分仍然有效，继续跟进新事件 / What is shown is still valid; keep following new events.
         if ((childView()?.events.length ?? 0) > 0) scheduleChildPoll(id, gen);
       }
@@ -140,5 +177,18 @@ export function createChildSession({ client, safeRpc, state, activeSubagents }: 
     void pollChildSession(id, childPollGen);
   };
 
-  return { childView, setChildView, childTab, childHasNew, childScrolled, scrollChildBottom, switchChildTab, stoppingChild, restartChildPoll, closeChildSession, stopChildSession, openChildSession };
+  return {
+    childView,
+    setChildView,
+    childTab,
+    childHasNew,
+    childScrolled,
+    scrollChildBottom,
+    switchChildTab,
+    stoppingChild,
+    restartChildPoll,
+    closeChildSession,
+    stopChildSession,
+    openChildSession,
+  };
 }

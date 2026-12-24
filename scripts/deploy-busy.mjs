@@ -1,15 +1,17 @@
 // Node 24+. Read the deployed instance's live SQLite store, including committed WAL.
-import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
+
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 const [home] = process.argv.slice(2);
-if (!home) throw new Error('Expected harness home');
+if (!home) throw new Error("Expected harness home");
 
-const db = new DatabaseSync(join(home, 'data', 'database.sqlite'), { readOnly: true, timeout: 250 });
+const db = new DatabaseSync(join(home, "data", "database.sqlite"), { readOnly: true, timeout: 250 });
 try {
   // One statement gives every count the same SQLite snapshot. Match startup
   // recovery's admission rules rather than treating all historic inputs as pending.
-  const counts = db.prepare(`
+  const counts = db
+    .prepare(`
     SELECT
       (SELECT count(*) FROM run r JOIN session s ON s.id=r.session_id
        WHERE s.parent_session_id IS NULL AND r.state IN ('starting','running','gated','stopping')) AS parent_runs,
@@ -26,13 +28,18 @@ try {
              ELSE json_extract(d.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id')
            END)
       ) AS pending_inputs
-  `).get();
+  `)
+    .get();
   // Name who blocks: a diagnostic only, so a schema without these columns must not fail the probe.
   let blockers = [];
   try {
-    blockers = db.prepare(`SELECT j.session_id, j.id, j.kind FROM job j WHERE j.state='running' ORDER BY j.id LIMIT 5`).all()
-      .map(r => ({ session_id: r.session_id, job_id: r.id, kind: r.kind }));
-  } catch { /* diagnostic only */ }
+    blockers = db
+      .prepare(`SELECT j.session_id, j.id, j.kind FROM job j WHERE j.state='running' ORDER BY j.id LIMIT 5`)
+      .all()
+      .map((r) => ({ session_id: r.session_id, job_id: r.id, kind: r.kind }));
+  } catch {
+    /* diagnostic only */
+  }
   console.log(JSON.stringify({ ...counts, blockers }));
 } finally {
   db.close();

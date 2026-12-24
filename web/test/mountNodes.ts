@@ -1,7 +1,13 @@
 import type { Plugin } from "vite";
 import solid from "vite-plugin-solid";
 
-export type MountedNode = { tag: string; text?: string; props: Record<string, any>; children: MountedNode[]; parent: MountedNode | null };
+export type MountedNode = {
+  tag: string;
+  text?: string;
+  props: Record<string, any>;
+  children: MountedNode[];
+  parent: MountedNode | null;
+};
 
 const NODES = `
 import { createRenderer } from "solid-js/universal";
@@ -25,7 +31,12 @@ export const { render, effect, memo, createComponent, createElement, createTextN
  * which nodes an update keeps. Components that need a document (Portal, layout reads) cannot be mounted.
  */
 export const mountable = (): Plugin[] => [
-  { name: "mount-nodes", enforce: "pre", resolveId: (id) => id === "virtual:nodes" ? "\0nodes" : undefined, load: (id) => id === "\0nodes" ? NODES : undefined },
+  {
+    name: "mount-nodes",
+    enforce: "pre",
+    resolveId: (id) => (id === "virtual:nodes" ? "\0nodes" : undefined),
+    load: (id) => (id === "\0nodes" ? NODES : undefined),
+  },
   solid({ ssr: false, solid: { generate: "universal", moduleName: "virtual:nodes" } }) as Plugin,
 ];
 
@@ -37,5 +48,7 @@ export function mountWith(nodes: any, component: unknown, props: object) {
 }
 
 export const textOf = (node: MountedNode): string => node.text ?? node.children.map(textOf).join("");
-export const findAll = (node: MountedNode, match: (node: MountedNode) => boolean): MountedNode[] =>
-  [...(match(node) ? [node] : []), ...node.children.flatMap((child) => findAll(child, match))];
+export const findAll = (node: MountedNode, match: (node: MountedNode) => boolean): MountedNode[] => [
+  ...(match(node) ? [node] : []),
+  ...node.children.flatMap((child) => findAll(child, match)),
+];

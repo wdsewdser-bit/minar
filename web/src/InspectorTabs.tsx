@@ -46,7 +46,13 @@ export function InspectorTabs(props: InspectorTabsProps) {
           )}
         </For>
       </div>
-      <button type="button" class="icon-btn insp-close" aria-label="收起检查器" title="收起检查器 (Ctrl+J)" onClick={props.onClose}>
+      <button
+        type="button"
+        class="icon-btn insp-close"
+        aria-label="收起检查器"
+        title="收起检查器 (Ctrl+J)"
+        onClick={props.onClose}
+      >
         <Icon name="close" size={15} />
       </button>
     </div>

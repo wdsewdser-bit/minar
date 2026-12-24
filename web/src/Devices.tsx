@@ -1,19 +1,19 @@
-import { visibleClock } from "./visibility.ts";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
-import { qrSvg } from "./qr.ts";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import {
-  PHONE_PAIR_SCOPES,
-  ROOT_DEVICE_ID,
   absolutePairUrl,
+  type DeviceRow,
   describeScopes,
   formatCountdown,
   formatPairCode,
-  isRevoked,
   groupLocalBrowsers,
-  pairRemainingMs,
-  type DeviceRow,
+  isRevoked,
   type PairInfo,
+  PHONE_PAIR_SCOPES,
+  pairRemainingMs,
+  ROOT_DEVICE_ID,
 } from "./pairingCore.ts";
+import { qrSvg } from "./qr.ts";
+import { visibleClock } from "./visibility.ts";
 
 export interface DevicesProps {
   connected: boolean;
@@ -119,9 +119,16 @@ export function Devices(props: DevicesProps) {
   const renderDevice = (device: DeviceRow) => (
     <div class={isRevoked(device) ? "row device-row revoked" : "row device-row"}>
       <div class="row-l">
-        <div><strong>{device.label}</strong> <span class="mono muted">{device.id.slice(0, 8)}</span></div>
-        <div class="row-d">权限：{describeScopes(device.scopes)} · 创建：{formatTime(device.created_at_ms)} · 最近使用：{formatTime(device.last_seen_ms)}</div>
-        <Show when={isRevoked(device)}><span class="tag warn">已撤销</span></Show>
+        <div>
+          <strong>{device.label}</strong> <span class="mono muted">{device.id.slice(0, 8)}</span>
+        </div>
+        <div class="row-d">
+          权限：{describeScopes(device.scopes)} · 创建：{formatTime(device.created_at_ms)} · 最近使用：
+          {formatTime(device.last_seen_ms)}
+        </div>
+        <Show when={isRevoked(device)}>
+          <span class="tag warn">已撤销</span>
+        </Show>
       </div>
       {/* auth.key 对应的根设备不能被撤销 / The root device bound to auth.key cannot be revoked. */}
       <Show when={device.id !== ROOT_DEVICE_ID} fallback={<span class="tag">根设备，不可撤销</span>}>
@@ -137,7 +144,8 @@ export function Devices(props: DevicesProps) {
     </div>
   );
 
-  const lanHint = "手机入口未就绪：未开启 LAN 或网卡尚未就绪。电脑可继续使用；下次启动加 --lan 或 --lan-address 私网IP --save-lan。仅限可信局域网/VPN，勿开放公网端口。";
+  const lanHint =
+    "手机入口未就绪：未开启 LAN 或网卡尚未就绪。电脑可继续使用；下次启动加 --lan 或 --lan-address 私网IP --save-lan。仅限可信局域网/VPN，勿开放公网端口。";
 
   return (
     <div class="device-panel">
@@ -146,30 +154,54 @@ export function Devices(props: DevicesProps) {
         <div class="sec-head">
           <div>
             <strong>一次性配对码</strong>
-            <p class="row-d">手机能访问电脑入口即可（同一局域网或已有 VPN）；扫码自动配对，8 位码两分钟内有效且只能用一次。</p>
+            <p class="row-d">
+              手机能访问电脑入口即可（同一局域网或已有 VPN）；扫码自动配对，8 位码两分钟内有效且只能用一次。
+            </p>
           </div>
-          <button type="button" class="btn-primary btn-sm" disabled={!props.connected || busy() === "pair"} onClick={handleCreate}>
+          <button
+            type="button"
+            class="btn-primary btn-sm"
+            disabled={!props.connected || busy() === "pair"}
+            onClick={handleCreate}
+          >
             {busy() === "pair" ? "生成中…" : pair() ? "重新生成" : "生成配对码"}
           </button>
         </div>
-        <Show when={pair()} fallback={<p class="empty-hint">{props.connected ? "还没有生成配对码" : "未连接，暂时无法生成配对码"}</p>}>
+        <Show
+          when={pair()}
+          fallback={<p class="empty-hint">{props.connected ? "还没有生成配对码" : "未连接，暂时无法生成配对码"}</p>}
+        >
           {(info) => (
             <div class="pair-grid">
               <Show
                 when={qrMarkup()}
-                fallback={<div class="qr-box qr-fallback">{info().phone_entry_ready ? "二维码不可用，请手输短码" : lanHint}</div>}
+                fallback={
+                  <div class="qr-box qr-fallback">
+                    {info().phone_entry_ready ? "二维码不可用，请手输短码" : lanHint}
+                  </div>
+                }
               >
                 <div class="qr-box" innerHTML={qrMarkup()} />
               </Show>
               <div class="pair-details">
-                <div class="pair-code" aria-label="配对码">{formatPairCode(info().code)}</div>
+                <div class="pair-code" aria-label="配对码">
+                  {formatPairCode(info().code)}
+                </div>
                 <div class="muted">权限：{describeScopes([...PHONE_PAIR_SCOPES])}</div>
                 <Show when={!expired()} fallback={<div class="warn-text">已过期，请重新生成</div>}>
-                  <div class="muted">剩余 <span class="mono">{formatCountdown(remaining())}</span></div>
+                  <div class="muted">
+                    剩余 <span class="mono">{formatCountdown(remaining())}</span>
+                  </div>
                 </Show>
-                <div class="muted mono pair-url">{info().phone_entry_ready && info().pair_url ? absolutePairUrl(info().pair_url!, window.location.origin) : ""}</div>
+                <div class="muted mono pair-url">
+                  {info().phone_entry_ready && info().pair_url
+                    ? absolutePairUrl(info().pair_url!, window.location.origin)
+                    : ""}
+                </div>
                 <Show when={info().lan_url} fallback={<div class="inline-alert">{lanHint}</div>}>
-                  <div class="muted">局域网：<span class="mono">{info().lan_url}</span></div>
+                  <div class="muted">
+                    局域网：<span class="mono">{info().lan_url}</span>
+                  </div>
                 </Show>
               </div>
             </div>
@@ -179,11 +211,19 @@ export function Devices(props: DevicesProps) {
 
       <div class="sec-head">
         <h3 class="group-h">已配对设备</h3>
-        <button type="button" class="btn-ghost btn-sm" disabled={!props.connected} onClick={() => void refresh()}>刷新</button>
+        <button type="button" class="btn-ghost btn-sm" disabled={!props.connected} onClick={() => void refresh()}>
+          刷新
+        </button>
       </div>
-      <Show when={result()}><p class="muted" role="status">{result()}</p></Show>
+      <Show when={result()}>
+        <p class="muted" role="status">
+          {result()}
+        </p>
+      </Show>
       <div class="card">
-        <For each={groupedDevices().visible} fallback={<p class="empty-hint pad">暂无设备</p>}>{renderDevice}</For>
+        <For each={groupedDevices().visible} fallback={<p class="empty-hint pad">暂无设备</p>}>
+          {renderDevice}
+        </For>
         <Show when={groupedDevices().older.length > 0}>
           <details>
             <summary class="pad">同名旧本机记录（{groupedDevices().older.length}）</summary>

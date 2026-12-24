@@ -1,9 +1,17 @@
-import { test } from "node:test";
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { formatToolDisplay, formatToolOutput, toolVerb } from "../src/toolOutputCore.ts";
 
 test("read 结果只显示带行号正文", () => {
-  const raw = JSON.stringify({ blake3: "x", bytes: 10, content: "a\r\nb", end_line: 2, start_line: 1, path: "src/a.rs", numbered_content: "1: a\r\n2: b" });
+  const raw = JSON.stringify({
+    blake3: "x",
+    bytes: 10,
+    content: "a\r\nb",
+    end_line: 2,
+    start_line: 1,
+    path: "src/a.rs",
+    numbered_content: "1: a\r\n2: b",
+  });
   const out = formatToolOutput(raw);
   assert.equal(out, "src/a.rs · 第 1–2 行\n\n1: a\n2: b");
   assert.ok(!out.includes("blake3"));
@@ -14,7 +22,7 @@ test("普通 JSON 缩进显示，纯文本原样", () => {
 });
 
 test("截断的读文件 JSON 优先恢复带行号正文，包括未闭合的字符串", () => {
-  const raw = JSON.stringify({content:"plain", numbered_content:'1: a\r\n2: "b"\n3: \\n literal'}).slice(0,-2);
+  const raw = JSON.stringify({ content: "plain", numbered_content: '1: a\r\n2: "b"\n3: \\n literal' }).slice(0, -2);
   assert.equal(formatToolOutput(raw), '1: a\n2: "b"\n3: \\n literal');
   assert.equal(formatToolOutput('{"content":"one\\r\\ntwo","start_line":'), "one\ntwo");
 });
@@ -31,10 +39,7 @@ test("formatToolDisplay 优先渲染服务端下发的摘要与正文，缺失�
     formatToolDisplay({ summary: "src/a.rs · 第 1–2 行", body: "1: a\r\n2: b", kind: "rust" }),
     "src/a.rs · 第 1–2 行\n\n1: a\n2: b",
   );
-  assert.equal(
-    formatToolDisplay({ summary: "hello", body: "hello", kind: "text" }),
-    "hello",
-  );
+  assert.equal(formatToolDisplay({ summary: "hello", body: "hello", kind: "text" }), "hello");
 });
 
 test("MCP 卡片优先展开服务端 display 中的文本块，并美化其中的 JSON", () => {
@@ -44,8 +49,10 @@ test("MCP 卡片优先展开服务端 display 中的文本块，并美化其中�
     { type: "text", text: '{"seat":{"ready":true},"content":"必须保留此 JSON 字段"}' },
   ];
   const body = JSON.stringify({ content }, null, 2);
-  assert.equal(formatToolDisplay({ summary: "{", body, kind: "json" }, "mcp__anode_seat_status"),
-    '座位状态\n当前可用\n\n{\n  "seat": {\n    "ready": true\n  },\n  "content": "必须保留此 JSON 字段"\n}');
+  assert.equal(
+    formatToolDisplay({ summary: "{", body, kind: "json" }, "mcp__anode_seat_status"),
+    '座位状态\n当前可用\n\n{\n  "seat": {\n    "ready": true\n  },\n  "content": "必须保留此 JSON 字段"\n}',
+  );
 });
 
 test("MCP 卡片兼容裸 content 数组、纯文本及无文本块的结果", () => {
@@ -55,8 +62,10 @@ test("MCP 卡片兼容裸 content 数组、纯文本及无文本块的结果", (
   assert.equal(formatToolOutput("plain\r\ntext", tool), "plain\ntext");
   const nonText = [{ type: "resource_link", uri: "example://a" }];
   assert.equal(formatToolOutput(nonText, tool), JSON.stringify(nonText, null, 2));
-  assert.equal(formatToolOutput([{ type: "text", text: "[1,2]" }], "bash"),
-    JSON.stringify([{ type: "text", text: "[1,2]" }], null, 2));
+  assert.equal(
+    formatToolOutput([{ type: "text", text: "[1,2]" }], "bash"),
+    JSON.stringify([{ type: "text", text: "[1,2]" }], null, 2),
+  );
 });
 
 test("activity rows lead with a two-character verb and keep unknown tools generic", () => {

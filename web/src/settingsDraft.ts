@@ -16,36 +16,54 @@ export function createSettingsDraft<T extends object>(options: {
   const [saved, setSaved] = createSignal(false);
   let loading = false;
   const dirty = () => JSON.stringify(draft()) !== JSON.stringify(baseline());
-  const sync = (value: T) => { setBaseline(() => value); setDraft(() => value); };
+  const sync = (value: T) => {
+    setBaseline(() => value);
+    setDraft(() => value);
+  };
   const load = async () => {
     if (loading || baseline()) return;
     loading = true;
     setError("");
-    try { const value = await options.load(); if (value) sync(value); }
-    catch (e) { setError(errorText(e)); }
-    finally { loading = false; }
+    try {
+      const value = await options.load();
+      if (value) sync(value);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      loading = false;
+    }
   };
   const edit = (patch: Partial<T>) => {
-    setDraft(current => current && { ...current, ...patch });
+    setDraft((current) => current && { ...current, ...patch });
     setSaved(false);
   };
-  const discard = () => { setDraft(() => baseline()); setError(""); setSaved(false); };
+  const discard = () => {
+    setDraft(() => baseline());
+    setError("");
+    setSaved(false);
+  };
   const saveItem = (): SaveItem | undefined => {
     const submitted = draft();
     if (!submitted || !dirty() || busy() || !options.canSave()) return;
-    return { key: options.key, label: options.label, run: async () => {
-      setBusy(true);
-      setError("");
-      try {
-        const value = await options.persist(submitted);
-        setBaseline(() => value);
-        setDraft(current => current === submitted ? value : current);
-        setSaved(!dirty());
-      } catch (e) {
-        setError(errorText(e));
-        throw e;
-      } finally { setBusy(false); }
-    } };
+    return {
+      key: options.key,
+      label: options.label,
+      run: async () => {
+        setBusy(true);
+        setError("");
+        try {
+          const value = await options.persist(submitted);
+          setBaseline(() => value);
+          setDraft((current) => (current === submitted ? value : current));
+          setSaved(!dirty());
+        } catch (e) {
+          setError(errorText(e));
+          throw e;
+        } finally {
+          setBusy(false);
+        }
+      },
+    };
   };
   return { draft, dirty, busy, error, saved, load, edit, discard, saveItem, canSave: options.canSave };
 }
@@ -57,15 +75,28 @@ export function createFieldDrafts() {
   const [changes, setChanges] = createSignal<Record<string, SaveItem & { value: Field }>>({});
   const read = <T extends Field>(key: string, saved: T): T => {
     const entry = changes()[key];
-    return entry ? entry.value as T : saved;
+    return entry ? (entry.value as T) : saved;
   };
-  const edit = (key: string, label: string, saved: Field, value: Field, persist: () => Promise<unknown>, describeError?: SaveItem["describeError"]) => {
-    const item = { key, label, value, describeError, run: async () => {
-      await persist();
-      if (changes()[key] !== item) return;
-      const { [key]: _, ...rest } = changes();
-      setChanges(rest);
-    }};
+  const edit = (
+    key: string,
+    label: string,
+    saved: Field,
+    value: Field,
+    persist: () => Promise<unknown>,
+    describeError?: SaveItem["describeError"],
+  ) => {
+    const item = {
+      key,
+      label,
+      value,
+      describeError,
+      run: async () => {
+        await persist();
+        if (changes()[key] !== item) return;
+        const { [key]: _, ...rest } = changes();
+        setChanges(rest);
+      },
+    };
     const next = { ...changes() };
     if (saved === value) delete next[key];
     else next[key] = item;

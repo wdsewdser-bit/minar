@@ -1,4 +1,4 @@
-import { compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
+import { type AppendCacheEntry, compareDecimal, runAppendCache } from "./stateCore.ts";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import type { DurableEvent } from "./types.ts";
 
@@ -19,7 +19,8 @@ export interface RunActivity {
 }
 
 const isChildTool = (d: Record<string, unknown>) =>
-  (typeof d.parent_call_id === "string" && !!d.parent_call_id) || (typeof d.subagent_call_id === "string" && !!d.subagent_call_id);
+  (typeof d.parent_call_id === "string" && !!d.parent_call_id) ||
+  (typeof d.subagent_call_id === "string" && !!d.subagent_call_id);
 
 /**
  * 按 run.started 之后的事件推断回合当前动作。tool.state、job.changed 常不带 run_id，
@@ -44,7 +45,11 @@ const BOOKKEEPING_EVENTS = new Set(["cache.keepalive", "usage.recorded", "contex
 
 function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
   if (st.startSeq === null || compareDecimal(e.seq ?? "0", st.startSeq) <= 0) return;
-  if (typeof e.at_ms === "number" && !BOOKKEEPING_EVENTS.has(e.type) && !(e.type === "provider.warning" && e.data?.code === "PROVIDER_RETRYING")) {
+  if (
+    typeof e.at_ms === "number" &&
+    !BOOKKEEPING_EVENTS.has(e.type) &&
+    !(e.type === "provider.warning" && e.data?.code === "PROVIDER_RETRYING")
+  ) {
     st.lastAt = Math.max(st.lastAt ?? 0, e.at_ms);
   }
   const d = (e.data ?? {}) as Record<string, unknown>;
@@ -57,7 +62,11 @@ function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
   }
 }
 
-export function runActivity(events: readonly DurableEvent[], runId: string | null | undefined, backgroundSubagents = 0): RunActivity {
+export function runActivity(
+  events: readonly DurableEvent[],
+  runId: string | null | undefined,
+  backgroundSubagents = 0,
+): RunActivity {
   if (!runId) return { activity: "等待模型响应", lastOutputAtMs: null };
   let cache = runActivityCaches.get(runId);
   if (!cache) {
@@ -76,7 +85,10 @@ export function runActivity(events: readonly DurableEvent[], runId: string | nul
       let start: DurableEvent | undefined;
       for (let i = events.length - 1; i >= 0; i--) {
         const e = events[i];
-        if (e.type === "run.started" && e.run_id === runId) { start = e; break; }
+        if (e.type === "run.started" && e.run_id === runId) {
+          start = e;
+          break;
+        }
       }
       return {
         startSeq: start ? (start.seq ?? "0") : null,
@@ -138,7 +150,10 @@ export function runActivity(events: readonly DurableEvent[], runId: string | nul
   } else {
     let runningJobs = 0;
     for (const j of st.jobs.values()) if (j.state === "running") runningJobs++;
-    const waits = [backgroundSubagents > 0 ? `${backgroundSubagents} 个子代理` : "", runningJobs > 0 ? `${runningJobs} 个后台作业` : ""].filter(Boolean);
+    const waits = [
+      backgroundSubagents > 0 ? `${backgroundSubagents} 个子代理` : "",
+      runningJobs > 0 ? `${runningJobs} 个后台作业` : "",
+    ].filter(Boolean);
     activity = waits.length > 0 ? `等待${waits.join("、")}` : "思考中";
   }
   return { activity, lastOutputAtMs: st.lastAt };
@@ -150,7 +165,9 @@ export interface LiveThinkingProgress {
 }
 
 /** 提取实时流中的思考 token 估算与最新活跃时间戳 / Extract live thinking token estimate and heartbeat time. */
-export function liveThinkingProgress(liveBlocks: readonly { thinking_tokens?: number; updated_at_ms?: number }[]): LiveThinkingProgress {
+export function liveThinkingProgress(
+  liveBlocks: readonly { thinking_tokens?: number; updated_at_ms?: number }[],
+): LiveThinkingProgress {
   let thinkingTokens: number | null = null;
   let lastLiveAtMs: number | null = null;
   for (const b of liveBlocks) {
@@ -165,7 +182,10 @@ export function liveThinkingProgress(liveBlocks: readonly { thinking_tokens?: nu
 }
 
 /** 格式化状态栏中的实时思考 token 提示 / Format live thinking token hint for the status bar. */
-export function formatThinkingTokensHint(activity: string | undefined, thinkingTokens: number | null | undefined): string {
+export function formatThinkingTokensHint(
+  activity: string | undefined,
+  thinkingTokens: number | null | undefined,
+): string {
   if (activity !== "思考中" || typeof thinkingTokens !== "number" || thinkingTokens <= 0) return "";
   return ` · 约 ${thinkingTokens.toLocaleString("en-US")} tokens`;
 }

@@ -1,15 +1,15 @@
-import { For, Show, createMemo } from "solid-js";
+import { createMemo, For, Show } from "solid-js";
 import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
+import { parseOutputLimitInput } from "../outputLimitCore.ts";
 import {
+  detectPreset,
   FEATURE_CATEGORIES,
   FEATURE_FLAGS_META,
-  detectPreset,
-  validateHandoffThresholds,
   type FeatureCategory,
   type FeatureFlagMeta,
+  validateHandoffThresholds,
 } from "../settingsCore.ts";
 import { parseContextWindowInput } from "../turnCore.ts";
-import { parseOutputLimitInput } from "../outputLimitCore.ts";
 import type { FeaturePreset, HarnessFeatures } from "../types.ts";
 import { Select, Toggle } from "../ui.tsx";
 
@@ -63,46 +63,39 @@ export function FeaturesSection(props: FeaturesSectionProps) {
   const q = () => props.query.trim().toLowerCase();
 
   const flagsByCategory = (cat: FeatureCategory): FeatureFlagMeta[] =>
-    FEATURE_FLAGS_META.filter(
-      (f) => f.category === cat && matchesQuery(q(), f.zh, f.en, f.descZh, f.key),
-    );
+    FEATURE_FLAGS_META.filter((f) => f.category === cat && matchesQuery(q(), f.zh, f.en, f.descZh, f.key));
 
   const handoffError = createMemo(() =>
-    validateHandoffThresholds(
-      props.features.handoff_soft_remind_percent,
-      props.features.handoff_force_percent,
-    ),
+    validateHandoffThresholds(props.features.handoff_soft_remind_percent, props.features.handoff_force_percent),
   );
 
-  const showGlobalWindow = () =>
-    matchesQuery(q(), "全局默认上下文上限", "context_window", "256k", "上下文上限");
+  const showGlobalWindow = () => matchesQuery(q(), "全局默认上下文上限", "context_window", "256k", "上下文上限");
   const showGlobalOutput = () =>
-    props.hasGlobalMaxOutput && matchesQuery(q(), "全局默认最大输出上限", "default_max_output_tokens", "max_output", "输出上限");
+    props.hasGlobalMaxOutput &&
+    matchesQuery(q(), "全局默认最大输出上限", "default_max_output_tokens", "max_output", "输出上限");
   const showHandoffThresholds = () =>
     matchesQuery(q(), "换窗阈值", "软提醒", "自动换窗", "handoff_soft_remind_percent", "handoff_force_percent");
-  const showImageTtl = () =>
-    matchesQuery(q(), "图片跨窗留存轮数", "image_ttl_turns", "图片", "TTL");
+  const showImageTtl = () => matchesQuery(q(), "图片跨窗留存轮数", "image_ttl_turns", "图片", "TTL");
   const showToolSurface = () =>
     matchesQuery(q(), "工具面模式", "tool_surface_mode", "compact_2", "classic_tools", "run_code");
   const showAntiSlumpMode = () =>
     matchesQuery(q(), "防滑坡接手方式", "防滑坡模式", "anti_slump_mode", "subagent", "borrow");
-  const showSessionOverrides = () =>
-    matchesQuery(q(), "当前会话", "允许子代理", "enable_subagents");
+  const showSessionOverrides = () => matchesQuery(q(), "当前会话", "允许子代理", "enable_subagents");
   const showKeepalive = () =>
     props.hasCacheKeepalive && matchesQuery(q(), "提示缓存保活", "cache", "keepalive", "TTL", "空闲保活");
 
   const anyMatched = createMemo(() => {
     if (!q()) return true;
     return (
-      FEATURE_CATEGORIES.some((c) => flagsByCategory(c.id).length > 0)
-      || showGlobalWindow()
-      || showGlobalOutput()
-      || showHandoffThresholds()
-      || showImageTtl()
-      || showToolSurface()
-      || showAntiSlumpMode()
-      || showSessionOverrides()
-      || showKeepalive()
+      FEATURE_CATEGORIES.some((c) => flagsByCategory(c.id).length > 0) ||
+      showGlobalWindow() ||
+      showGlobalOutput() ||
+      showHandoffThresholds() ||
+      showImageTtl() ||
+      showToolSurface() ||
+      showAntiSlumpMode() ||
+      showSessionOverrides() ||
+      showKeepalive()
     );
   });
 
@@ -139,13 +132,19 @@ export function FeaturesSection(props: FeaturesSectionProps) {
       </Show>
 
       <Show when={!anyMatched()}>
-        <div class="sv2-empty-search">
-          未找到与「{props.query.trim()}」匹配的功能或选项。
-        </div>
+        <div class="sv2-empty-search">未找到与「{props.query.trim()}」匹配的功能或选项。</div>
       </Show>
 
       {/* ==================== 1. 上下文与换窗 ==================== */}
-      <Show when={flagsByCategory("context").length > 0 || showGlobalWindow() || showGlobalOutput() || showHandoffThresholds() || showImageTtl()}>
+      <Show
+        when={
+          flagsByCategory("context").length > 0 ||
+          showGlobalWindow() ||
+          showGlobalOutput() ||
+          showHandoffThresholds() ||
+          showImageTtl()
+        }
+      >
         <section class="sv2-card">
           <div class="sv2-card-head">
             <div>
@@ -175,7 +174,9 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     }}
                   />
                   <Show when={props.globalWindowError}>
-                    <div class="inline-alert" role="alert">{props.globalWindowError}</div>
+                    <div class="inline-alert" role="alert">
+                      {props.globalWindowError}
+                    </div>
                   </Show>
                 </div>
               </div>
@@ -202,7 +203,9 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     }}
                   />
                   <Show when={props.globalMaxOutputError}>
-                    <div class="inline-alert" role="alert">{props.globalMaxOutputError}</div>
+                    <div class="inline-alert" role="alert">
+                      {props.globalMaxOutputError}
+                    </div>
                   </Show>
                 </div>
               </div>
@@ -212,7 +215,9 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               <div class="row">
                 <div class="row-l">
                   <div>换窗软提醒阈值（%）</div>
-                  <div class="row-d">上下文用量达到该比例时在回合间隙提示准备换窗（10–95）。留空按通道自动：Claude 75%，其他通道 65%。</div>
+                  <div class="row-d">
+                    上下文用量达到该比例时在回合间隙提示准备换窗（10–95）。留空按通道自动：Claude 75%，其他通道 65%。
+                  </div>
                 </div>
                 <div class="sv2-num-inline">
                   <input
@@ -225,7 +230,11 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     placeholder="自动"
                     disabled={props.featuresUnavailable}
                     value={props.features.handoff_soft_remind_percent ?? ""}
-                    onInput={(e) => props.onPatchFeatures({ handoff_soft_remind_percent: parseOptionalPercent(e.currentTarget.value) })}
+                    onInput={(e) =>
+                      props.onPatchFeatures({
+                        handoff_soft_remind_percent: parseOptionalPercent(e.currentTarget.value),
+                      })
+                    }
                   />
                   <Show when={props.features.handoff_soft_remind_percent !== null}>
                     <button
@@ -243,9 +252,16 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               <div class="row">
                 <div class="row-l">
                   <div>自动换窗阈值（%）</div>
-                  <div class="row-d">上下文用量达到该比例时要求补账并触发换窗（15–99，须高于软提醒阈值）。留空按通道自动：Claude 90%，其他通道 75%。</div>
+                  <div class="row-d">
+                    上下文用量达到该比例时要求补账并触发换窗（15–99，须高于软提醒阈值）。留空按通道自动：Claude
+                    90%，其他通道 75%。
+                  </div>
                   <Show when={handoffError()}>
-                    {(err) => <div class="inline-alert" role="alert">{err()}</div>}
+                    {(err) => (
+                      <div class="inline-alert" role="alert">
+                        {err()}
+                      </div>
+                    )}
                   </Show>
                 </div>
                 <div class="sv2-num-inline">
@@ -259,7 +275,9 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     placeholder="自动"
                     disabled={props.featuresUnavailable}
                     value={props.features.handoff_force_percent ?? ""}
-                    onInput={(e) => props.onPatchFeatures({ handoff_force_percent: parseOptionalPercent(e.currentTarget.value) })}
+                    onInput={(e) =>
+                      props.onPatchFeatures({ handoff_force_percent: parseOptionalPercent(e.currentTarget.value) })
+                    }
                   />
                   <Show when={props.features.handoff_force_percent !== null}>
                     <button
@@ -279,7 +297,10 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               <div class="row">
                 <div class="row-l">
                   <div>历史图片跨窗留存轮数</div>
-                  <div class="row-d">非钉住图片在换窗与历史压缩时最多保留的最近用户轮数（默认 3，0 表示换窗时全部折叠）；不会修改活跃窗口前缀以保护 KV-Cache。</div>
+                  <div class="row-d">
+                    非钉住图片在换窗与历史压缩时最多保留的最近用户轮数（默认 3，0
+                    表示换窗时全部折叠）；不会修改活跃窗口前缀以保护 KV-Cache。
+                  </div>
                 </div>
                 <input
                   class="num"
@@ -319,7 +340,9 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               <div class="row">
                 <div class="row-l">
                   <div>工具面模式</div>
-                  <div class="row-d">精简入口只暴露 run_code 与调档工具以大幅减少工具描述开销；传统工具集逐个展开读写与命令工具。</div>
+                  <div class="row-d">
+                    精简入口只暴露 run_code 与调档工具以大幅减少工具描述开销；传统工具集逐个展开读写与命令工具。
+                  </div>
                 </div>
                 <div title={props.features.tool_surface_mode}>
                   <Select
@@ -327,7 +350,9 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     placement="bottom-end"
                     disabled={props.featuresUnavailable}
                     value={props.features.tool_surface_mode}
-                    onChange={(v) => props.onPatchFeatures({ tool_surface_mode: v as HarnessFeatures["tool_surface_mode"] })}
+                    onChange={(v) =>
+                      props.onPatchFeatures({ tool_surface_mode: v as HarnessFeatures["tool_surface_mode"] })
+                    }
                     options={[
                       { value: "compact_2", label: "精简工具入口 (run_code)" },
                       { value: "classic_tools", label: "传统独立工具集" },
@@ -391,9 +416,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               <div class="sv2-subblock">
                 <div class="sv2-subblock-h">
                   当前会话单独覆盖
-                  <Show when={props.sessionExperiment?.title}>
-                    {(t) => <span class="muted"> · {t()}</span>}
-                  </Show>
+                  <Show when={props.sessionExperiment?.title}>{(t) => <span class="muted"> · {t()}</span>}</Show>
                 </div>
                 <Show
                   when={props.sessionExperiment}
@@ -408,15 +431,29 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                         </div>
                         <Toggle
                           label="当前会话允许子代理"
-                          checked={Boolean(props.currentSessionFlags && props.currentSessionFlags.enable_subagents !== false)}
-                          disabled={props.featuresUnavailable || !session().editable || props.saving || !props.currentSessionFlags}
+                          checked={Boolean(
+                            props.currentSessionFlags && props.currentSessionFlags.enable_subagents !== false,
+                          )}
+                          disabled={
+                            props.featuresUnavailable ||
+                            !session().editable ||
+                            props.saving ||
+                            !props.currentSessionFlags
+                          }
                           onChange={(v) => props.onChangeSessionExperiment({ enable_subagents: v })}
                         />
                       </div>
-                      <Show when={props.sessionFlagsLoading}><p class="row-d" role="status">正在读取会话设置…</p></Show>
+                      <Show when={props.sessionFlagsLoading}>
+                        <p class="row-d" role="status">
+                          正在读取会话设置…
+                        </p>
+                      </Show>
                       <Show when={props.sessionFlagsError}>
                         <p class="inline-alert">
-                          未能读取会话设置。<button type="button" class="btn-link" onClick={props.onRetrySessionFlags}>重试</button>
+                          未能读取会话设置。
+                          <button type="button" class="btn-link" onClick={props.onRetrySessionFlags}>
+                            重试
+                          </button>
                         </p>
                       </Show>
                     </>
@@ -453,13 +490,26 @@ export function FeaturesSection(props: FeaturesSectionProps) {
       <details class="advanced">
         <summary>查看内部特性标志（只读）</summary>
         <dl class="facts mono">
-          <For each={FEATURE_FLAGS_META}>{(flag) => <><dt>{flag.key}</dt><dd>{String(Boolean(props.features[flag.key]))}</dd></>}</For>
-          <dt>anti_slump_mode</dt><dd>{props.features.anti_slump_mode ?? "subagent"}</dd>
-          <dt>tool_surface_mode</dt><dd>{props.features.tool_surface_mode}</dd>
-          <dt>image_ttl_turns</dt><dd>{String(props.features.image_ttl_turns)}</dd>
-          <dt>handoff_soft_remind_percent</dt><dd>{String(props.features.handoff_soft_remind_percent ?? "auto (Claude 75, others 65)")}</dd>
-          <dt>handoff_force_percent</dt><dd>{String(props.features.handoff_force_percent ?? "auto (Claude 90, others 75)")}</dd>
-          <dt>active_preset</dt><dd>{props.activePreset ?? detectPreset(props.savedFeatures) ?? "custom"}</dd>
+          <For each={FEATURE_FLAGS_META}>
+            {(flag) => (
+              <>
+                <dt>{flag.key}</dt>
+                <dd>{String(Boolean(props.features[flag.key]))}</dd>
+              </>
+            )}
+          </For>
+          <dt>anti_slump_mode</dt>
+          <dd>{props.features.anti_slump_mode ?? "subagent"}</dd>
+          <dt>tool_surface_mode</dt>
+          <dd>{props.features.tool_surface_mode}</dd>
+          <dt>image_ttl_turns</dt>
+          <dd>{String(props.features.image_ttl_turns)}</dd>
+          <dt>handoff_soft_remind_percent</dt>
+          <dd>{String(props.features.handoff_soft_remind_percent ?? "auto (Claude 75, others 65)")}</dd>
+          <dt>handoff_force_percent</dt>
+          <dd>{String(props.features.handoff_force_percent ?? "auto (Claude 90, others 75)")}</dd>
+          <dt>active_preset</dt>
+          <dd>{props.activePreset ?? detectPreset(props.savedFeatures) ?? "custom"}</dd>
         </dl>
       </details>
     </div>

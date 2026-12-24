@@ -1,6 +1,6 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import test from "node:test";
 
 // 服务端 CSP 为 script-src 'self'，首页不得有内联脚本 / Server CSP is script-src 'self': no inline scripts in index.html.
 test("index.html has no inline script and loads theme-init.js", () => {

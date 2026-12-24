@@ -1,14 +1,14 @@
-import {For, Show, createEffect, createMemo, createSignal, onCleanup} from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { Portal, render } from "solid-js/web";
 import { registerModal } from "./modalStack.ts";
-import {Portal, render} from "solid-js/web";
-import {toolPreviews, type ToolPreview} from "./toolImageCore.ts";
+import { type ToolPreview, toolPreviews } from "./toolImageCore.ts";
 import "./chat-image-preview.css";
 
 /** 聊天内图片预览开关（来自 enable_chat_image_preview，默认开）/ Chat image preview switch, synced from features. */
 export const [chatImagePreviewOn, setChatImagePreviewOn] = createSignal(true);
 
-type GalleryItem = {key: string; preview: ToolPreview; name: string};
-type Owner = {id: string; items: GalleryItem[]};
+type GalleryItem = { key: string; preview: ToolPreview; name: string };
+type Owner = { id: string; items: GalleryItem[] };
 const [owners, setOwners] = createSignal<Owner[]>([]);
 let seq = 0;
 
@@ -26,7 +26,11 @@ function openedItem(): GalleryItem | undefined {
   if (!cur) return undefined;
   const list = sessionImages();
   // 卡片被折叠或卸载时仍显示打开时的那张，只有用户能关闭 / Only the user closes it, even if the card unmounts.
-  return list.find((x) => x.key === cur.key && x.preview.url === cur.preview.url) ?? list.find((x) => x.preview.url === cur.preview.url) ?? cur;
+  return (
+    list.find((x) => x.key === cur.key && x.preview.url === cur.preview.url) ??
+    list.find((x) => x.preview.url === cur.preview.url) ??
+    cur
+  );
 }
 let lightboxHost: HTMLElement | null = null;
 export function openChatLightbox(key: string) {
@@ -50,21 +54,21 @@ function closeLightbox() {
   setOpened(null);
 }
 
-const baseName = (p: unknown) => (typeof p === "string" ? p.split(/[\\/]/).pop() ?? "" : "");
+const baseName = (p: unknown) => (typeof p === "string" ? (p.split(/[\\/]/).pop() ?? "") : "");
 
 /** 工具卡摘要行右侧的缩略图；悬停预览，点击开灯箱 / Summary-row thumbnails: hover preview, click opens lightbox. */
-export function ChatImageThumbs(props: {name: () => string; images: unknown; grid?: boolean}) {
+export function ChatImageThumbs(props: { name: () => string; images: unknown; grid?: boolean }) {
   const id = String(++seq);
   const previews = () => toolPreviews(props.images);
   const keyOf = (i: number) => id + "#" + i;
-  const [hover, setHover] = createSignal<{key: string; x: number; y: number} | null>(null);
+  const [hover, setHover] = createSignal<{ key: string; x: number; y: number } | null>(null);
   createEffect(() => {
-    const items = previews().map((p, i) => ({key: keyOf(i), preview: p, name: baseName(p.path) || props.name()}));
+    const items = previews().map((p, i) => ({ key: keyOf(i), preview: p, name: baseName(p.path) || props.name() }));
     // 多数工具卡没有图片，不登记，免得每来一条事件就把所有卡片走一遍 / Most cards have no image; registering them would make every event walk all cards.
     setOwners((o) => {
       const rest = o.filter((x) => x.id !== id);
       if (items.length === 0) return rest.length === o.length ? o : rest;
-      return [...rest, {id, items}].sort((a, b) => Number(a.id) - Number(b.id));
+      return [...rest, { id, items }].sort((a, b) => Number(a.id) - Number(b.id));
     });
   });
   // 流式渲染可能替换缩略图按钮，旧按钮收不到 mouseleave；滚动也不会触发它。
@@ -102,21 +106,29 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
             <button
               type="button"
               class="chat-img-thumb"
-              aria-label={"放大预览 " + (baseName(p.path) || props.name()) + "，第 " + (i() + 1) + " 项，共 " + previews().length + " 项"}
+              aria-label={
+                "放大预览 " +
+                (baseName(p.path) || props.name()) +
+                "，第 " +
+                (i() + 1) +
+                " 项，共 " +
+                previews().length +
+                " 项"
+              }
               onClick={(e) => {
                 stopAll(e);
                 openChatLightbox(keyOf(i()));
               }}
               onMouseEnter={(e) => {
                 const r = e.currentTarget.getBoundingClientRect();
-                setHover({key: keyOf(i()), x: r.left, y: r.bottom + 6});
+                setHover({ key: keyOf(i()), x: r.left, y: r.bottom + 6 });
               }}
               onMouseLeave={() => setHover(null)}
               onFocus={(e) => {
                 // 只有键盘焦点才预览；点击或灯箱关闭后归还的焦点不应留下浮层 / Keyboard focus only.
                 if (!e.currentTarget.matches(":focus-visible")) return;
                 const r = e.currentTarget.getBoundingClientRect();
-                setHover({key: keyOf(i()), x: r.left, y: r.bottom + 6});
+                setHover({ key: keyOf(i()), x: r.left, y: r.bottom + 6 });
               }}
               onBlur={() => setHover(null)}
             >
@@ -132,10 +144,15 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
                   <div
                     class="chat-img-hover"
                     role="tooltip"
-                    style={{left: Math.max(8, Math.min(h().x, window.innerWidth - 340)) + "px", top: Math.max(8, Math.min(h().y, window.innerHeight - 280)) + "px"}}
+                    style={{
+                      left: Math.max(8, Math.min(h().x, window.innerWidth - 340)) + "px",
+                      top: Math.max(8, Math.min(h().y, window.innerHeight - 280)) + "px",
+                    }}
                   >
                     <img src={it().preview.url} alt="" />
-                    <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
+                    <span>
+                      {it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}
+                    </span>
                   </div>
                 </Portal>
               )}
@@ -168,14 +185,29 @@ function ChatLightbox() {
   return (
     <Show when={openedItem()}>
       {(it) => (
-        <div ref={root} class="chat-lightbox" tabindex={-1} role="dialog" aria-modal="true" aria-label="会话图片预览" onKeyDown={onKey} onClick={closeLightbox}>
+        <div
+          ref={root}
+          class="chat-lightbox"
+          tabindex={-1}
+          role="dialog"
+          aria-modal="true"
+          aria-label="会话图片预览"
+          onKeyDown={onKey}
+          onClick={closeLightbox}
+        >
           <div class="chat-lightbox-body" onClick={(e) => e.stopPropagation()}>
             <img src={it().preview.url} alt="" />
             <div class="chat-lightbox-bar">
-              <button type="button" aria-label="上一张" onClick={() => stepLightbox(-1)}>&lsaquo;</button>
+              <button type="button" aria-label="上一张" onClick={() => stepLightbox(-1)}>
+                &lsaquo;
+              </button>
               <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
-              <button type="button" aria-label="下一张" onClick={() => stepLightbox(1)}>&rsaquo;</button>
-              <button type="button" aria-label="关闭" onClick={closeLightbox}>&times;</button>
+              <button type="button" aria-label="下一张" onClick={() => stepLightbox(1)}>
+                &rsaquo;
+              </button>
+              <button type="button" aria-label="关闭" onClick={closeLightbox}>
+                &times;
+              </button>
             </div>
           </div>
         </div>

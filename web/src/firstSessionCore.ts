@@ -1,6 +1,6 @@
-import { RpcError, RpcUnconfirmedError, type HarnessRpcClient } from "./rpcCore.ts";
-import { randomUuid } from "./uuid.ts";
+import { type HarnessRpcClient, RpcError, RpcUnconfirmedError } from "./rpcCore.ts";
 import type { Tier } from "./types.ts";
+import { randomUuid } from "./uuid.ts";
 
 type Request = {
   workspace_id: string;
@@ -17,7 +17,9 @@ type Request = {
  */
 export class FirstSession {
   private pending?: { deviceId: string; params: Request; commandId: string };
-  reset() { this.pending = undefined; }
+  reset() {
+    this.pending = undefined;
+  }
 
   async create(client: Pick<HarnessRpcClient, "mutate">, deviceId: string, params: Request) {
     if (this.pending && this.pending.deviceId !== deviceId) this.reset();
@@ -27,9 +29,9 @@ export class FirstSession {
     const attempt = this.pending ?? { deviceId, params, commandId: randomUuid() };
     this.pending = attempt;
     try {
-      const res = await client.mutate<{session_id?: string; seq?: string}>(
-        "session.create", attempt.params, { commandId: attempt.commandId },
-      );
+      const res = await client.mutate<{ session_id?: string; seq?: string }>("session.create", attempt.params, {
+        commandId: attempt.commandId,
+      });
       if (this.pending !== attempt) return;
       if (!res?.session_id) throw new RpcUnconfirmedError("session.create", "未收到会话编号");
       this.reset();

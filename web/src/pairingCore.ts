@@ -43,7 +43,11 @@ export function parsePairFragment(value: string): string | null {
     if (!rawValue) continue;
     if (rawKey === "p" || rawKey === "pair" || rawKey === "code") {
       let decoded: string;
-      try { decoded = decodeURIComponent(rawValue); } catch { continue; }
+      try {
+        decoded = decodeURIComponent(rawValue);
+      } catch {
+        continue;
+      }
       const code = normalizePairCode(decoded);
       if (code) return code;
     }
@@ -93,8 +97,9 @@ export function isRevoked(device: DeviceRow): boolean {
 
 /** 同名旧本机记录只折叠，不删除；展开后仍可逐个撤销 / Collapse, never delete, older local browser records. */
 export function groupLocalBrowsers(devices: DeviceRow[]): { visible: DeviceRow[]; older: DeviceRow[] } {
-  const locals = devices.filter((d) => d.label === "Local browser").sort((a, b) =>
-    (b.last_seen_ms ?? b.created_at_ms) - (a.last_seen_ms ?? a.created_at_ms));
+  const locals = devices
+    .filter((d) => d.label === "Local browser")
+    .sort((a, b) => (b.last_seen_ms ?? b.created_at_ms) - (a.last_seen_ms ?? a.created_at_ms));
   const older = locals.slice(1);
   const hidden = new Set(older.map((d) => d.id));
   return { visible: devices.filter((d) => !hidden.has(d.id)), older };
@@ -127,12 +132,17 @@ export function watchLoginFragments(
     const next = pending.then(async () => {
       const exchanged = await consume(local ?? pair!, !!local).catch(() => false);
       // 失效片段不能遮蔽已有 Cookie；hashchange 也走恢复路径 / Stale fragments must not mask cookies, including on hashchange.
-      return exchanged || await recover();
+      return exchanged || (await recover());
     });
-    pending = next.then(() => {}, () => {});
+    pending = next.then(
+      () => {},
+      () => {},
+    );
     return next.catch(() => false);
   };
-  const changed = () => { void handle(); };
+  const changed = () => {
+    void handle();
+  };
   target.addEventListener("hashchange", changed);
   return { initial: handle(), dispose: () => target.removeEventListener("hashchange", changed) };
 }

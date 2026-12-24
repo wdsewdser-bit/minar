@@ -1,11 +1,11 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { createChildSession } from "../appChildSession.ts";
 import type { SafeRpc } from "../appRpc.ts";
-import { RpcError, type HarnessRpcClient } from "../rpc.tsx";
+import { type HarnessRpcClient, RpcError } from "../rpc.tsx";
 import {
-  SubagentRefreshGate,
   buildChildSessionView,
   mergeSubagentItems,
+  SubagentRefreshGate,
   splitSubagents,
   subagentPanelPoll,
 } from "../subagentCore.ts";
@@ -149,15 +149,40 @@ export function useSubagentSync(opts: {
     }
   }
 
-  createEffect(on(() => opts.boardPanelOpen() && opts.ready() && opts.state().activeSessionId, (sid) => {
-    if (sid) void loadSubagentList();
-  }));
+  createEffect(
+    on(
+      () => opts.boardPanelOpen() && opts.ready() && opts.state().activeSessionId,
+      (sid) => {
+        if (sid) void loadSubagentList();
+      },
+    ),
+  );
 
   const purgeSubagentCaches = (sid: string) => {
-    setSubagentsBySession((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
-    setTeamBoards((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
-    setSubagentCountsBySession((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
-    setSubagentListErrors((prev) => { if (!(sid in prev)) return prev; const next = { ...prev }; delete next[sid]; return next; });
+    setSubagentsBySession((prev) => {
+      if (!(sid in prev)) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+    setTeamBoards((prev) => {
+      if (!(sid in prev)) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+    setSubagentCountsBySession((prev) => {
+      if (!(sid in prev)) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+    setSubagentListErrors((prev) => {
+      if (!(sid in prev)) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
   };
 
   return {

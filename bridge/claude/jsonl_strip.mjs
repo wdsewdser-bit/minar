@@ -1,16 +1,17 @@
 // 安全尾部思考块剥离器：仅在 Idle 边界执行；同目录锁文件互斥、二次 stat 校验、安全还原检查与备份轮转。
 // Safe tail thinking stripper: Idle-only; same-dir lockfile mutex, double stat check, safe restore guard, backup rotation.
-import fs from 'node:fs';
-import path from 'node:path';
-import crypto from 'node:crypto';
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 export const DEFAULT_MAX_BACKUPS = 3;
 
 export class StripForbiddenError extends Error {
   constructor(message, details = {}) {
     super(message);
-    this.name = 'StripForbiddenError';
-    this.code = 'STRIP_FORBIDDEN_IN_STATE';
+    this.name = "StripForbiddenError";
+    this.code = "STRIP_FORBIDDEN_IN_STATE";
     this.details = details;
   }
 }
@@ -18,8 +19,8 @@ export class StripForbiddenError extends Error {
 export class StripVerificationError extends Error {
   constructor(message, details = {}) {
     super(message);
-    this.name = 'StripVerificationError';
-    this.code = 'TAIL_STRIP_VERIFICATION_FAILED';
+    this.name = "StripVerificationError";
+    this.code = "TAIL_STRIP_VERIFICATION_FAILED";
     this.details = details;
   }
 }
@@ -27,40 +28,40 @@ export class StripVerificationError extends Error {
 export class StripConcurrentWriteError extends Error {
   constructor(message, details = {}) {
     super(message);
-    this.name = 'StripConcurrentWriteError';
-    this.code = 'CONCURRENT_TRANSCRIPT_MODIFICATION';
+    this.name = "StripConcurrentWriteError";
+    this.code = "CONCURRENT_TRANSCRIPT_MODIFICATION";
     this.details = details;
   }
 }
 
 export function isRealUserEntry(entry) {
-  if (!entry || entry.type !== 'user' || entry.isMeta === true || entry.toolUseResult !== undefined || !entry.message) {
+  if (!entry || entry.type !== "user" || entry.isMeta === true || entry.toolUseResult !== undefined || !entry.message) {
     return false;
   }
   const content = entry.message.content;
-  if (typeof content === 'string') {
+  if (typeof content === "string") {
     return content.length > 0;
   }
   if (Array.isArray(content)) {
     if (content.length === 0) return false;
-    if (content.some((c) => c && c.type === 'tool_result')) {
+    if (content.some((c) => c && c.type === "tool_result")) {
       return false;
     }
-    return content.some((c) => c && typeof c.type === 'string' && !isThinkingBlock(c));
+    return content.some((c) => c && typeof c.type === "string" && !isThinkingBlock(c));
   }
   return false;
 }
 
 export function parseTranscriptJsonl(rawText, sourceLines) {
-  if (typeof rawText !== 'string') {
-    throw new Error('Transcript content must be a string');
+  if (typeof rawText !== "string") {
+    throw new Error("Transcript content must be a string");
   }
   const lines = rawText.split(/\r?\n/).filter((l) => l.trim().length > 0);
   return lines.map((line, idx) => {
     try {
       const obj = JSON.parse(line);
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-        throw new Error('Entry must be a JSON object');
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+        throw new Error("Entry must be a JSON object");
       }
       sourceLines?.set(obj, line);
       return obj;
@@ -71,22 +72,22 @@ export function parseTranscriptJsonl(rawText, sourceLines) {
 }
 
 function isThinkingBlock(block) {
-  return block && (block.type === 'thinking' || block.type === 'redacted_thinking');
+  return block && (block.type === "thinking" || block.type === "redacted_thinking");
 }
 
 export function findUnclosedTailTools(entries, lastRealUserIdx) {
   const openTools = new Set();
   for (let i = lastRealUserIdx + 1; i < entries.length; i++) {
     const e = entries[i];
-    if (e.type === 'assistant' && Array.isArray(e.message?.content)) {
+    if (e.type === "assistant" && Array.isArray(e.message?.content)) {
       for (const c of e.message.content) {
-        if (c?.type === 'tool_use' && c.id) {
+        if (c?.type === "tool_use" && c.id) {
           openTools.add(c.id);
         }
       }
-    } else if (e.type === 'user' && Array.isArray(e.message?.content)) {
+    } else if (e.type === "user" && Array.isArray(e.message?.content)) {
       for (const c of e.message.content) {
-        if (c?.type === 'tool_result' && c.tool_use_id) {
+        if (c?.type === "tool_result" && c.tool_use_id) {
           openTools.delete(c.tool_use_id);
         }
       }
@@ -123,14 +124,14 @@ export function stripTailFromEntries(entries, options = {}) {
   const unclosedTools = findUnclosedTailTools(cloned, lastRealUserIdx);
   if (unclosedTools.length > 0) {
     throw new StripForbiddenError(
-      `Refusing to strip transcript containing unclosed tool_use in tail: ${unclosedTools.join(', ')}`,
-      { unclosedTools }
+      `Refusing to strip transcript containing unclosed tool_use in tail: ${unclosedTools.join(", ")}`,
+      { unclosedTools },
     );
   }
 
   let lastAssistantIdx = -1;
   for (let i = cloned.length - 1; i > lastRealUserIdx; i--) {
-    if (cloned[i]?.type === 'assistant') {
+    if (cloned[i]?.type === "assistant") {
       lastAssistantIdx = i;
       break;
     }
@@ -143,7 +144,7 @@ export function stripTailFromEntries(entries, options = {}) {
 
   for (let i = 0; i < cloned.length; i++) {
     let entry = cloned[i];
-    if (i > lastRealUserIdx && entry.type === 'assistant' && Array.isArray(entry.message?.content)) {
+    if (i > lastRealUserIdx && entry.type === "assistant" && Array.isArray(entry.message?.content)) {
       const nonThinking = entry.message.content.filter((c) => !isThinkingBlock(c));
       const hasThinking = nonThinking.length < entry.message.content.length;
 
@@ -213,7 +214,7 @@ export function verifyStrippedTranscript({
   preservedUuids = new Set(),
 }) {
   if (!Array.isArray(afterEntries)) {
-    throw new Error('afterEntries must be an array');
+    throw new Error("afterEntries must be an array");
   }
 
   const beforeUuidSet = new Set(beforeEntries.map((e) => e.uuid).filter(Boolean));
@@ -256,7 +257,7 @@ export function verifyStrippedTranscript({
       continue;
     }
 
-    if (b.type === 'assistant' && Array.isArray(b.message?.content)) {
+    if (b.type === "assistant" && Array.isArray(b.message?.content)) {
       if (b.uuid && preservedUuids.has(b.uuid)) {
         const a = afterEntries[afterIdx++];
         const bRelinked = a ? { ...b, parentUuid: a.parentUuid } : b;
@@ -276,7 +277,7 @@ export function verifyStrippedTranscript({
       if (!a) {
         throw new Error(`Missing expected surviving assistant entry at beforeIndex=${i}`);
       }
-      if (a.type !== 'assistant' || !Array.isArray(a.message?.content)) {
+      if (a.type !== "assistant" || !Array.isArray(a.message?.content)) {
         throw new Error(`Corrupted assistant entry structure at beforeIndex=${i}`);
       }
       if (a.message.content.some(isThinkingBlock)) {
@@ -320,7 +321,9 @@ function rotateBackups(dir, baseName, maxBackups, fsOps) {
     try {
       fsOps.unlinkSync(oldestPath);
       removed.push(oldestPath);
-    } catch { /* ignore cleanup error */ }
+    } catch {
+      /* ignore cleanup error */
+    }
   }
   return removed;
 }
@@ -338,7 +341,7 @@ function isUnmodifiedOnDisk(filePath, expectedStat, expectedRaw, fsOps) {
     if (!fsOps.existsSync(filePath)) return false;
     const st = fsOps.statSync(filePath);
     if (!statEquals(st, expectedStat)) return false;
-    const diskRaw = fsOps.readFileSync(filePath, 'utf8');
+    const diskRaw = fsOps.readFileSync(filePath, "utf8");
     return diskRaw === expectedRaw;
   } catch {
     return false;
@@ -352,7 +355,7 @@ function isDeadStripOwner(pid) {
     return false;
   } catch (err) {
     // A suspended process, PID reuse or unknown permissions are not proof of death.
-    return err.code === 'ESRCH';
+    return err.code === "ESRCH";
   }
 }
 
@@ -361,30 +364,34 @@ const STALE_ABANDONED_LOCK_MS = 30 * 60 * 1000;
 function isStaleMtime(targetPath, fsOps, thresholdMs) {
   try {
     const stat = fsOps.statSync(targetPath);
-    return Number.isFinite(stat.mtimeMs) && (Date.now() - stat.mtimeMs) >= thresholdMs;
+    return Number.isFinite(stat.mtimeMs) && Date.now() - stat.mtimeMs >= thresholdMs;
   } catch {
     return false;
   }
 }
 
 function tryReclaimStaleGuard(guardPath, fsOps, staleLockMs) {
-  const ownerFile = path.join(guardPath, 'owner.json');
+  const ownerFile = path.join(guardPath, "owner.json");
   let canReclaim = false;
   try {
-    const raw = fsOps.readFileSync(ownerFile, 'utf8');
+    const raw = fsOps.readFileSync(ownerFile, "utf8");
     const owner = JSON.parse(raw);
     if (isDeadStripOwner(owner?.pid)) {
       canReclaim = true;
     }
   } catch (err) {
-    if (err?.code === 'ENOENT' && isStaleMtime(guardPath, fsOps, staleLockMs)) {
+    if (err?.code === "ENOENT" && isStaleMtime(guardPath, fsOps, staleLockMs)) {
       canReclaim = true;
-    } else if (err?.code !== 'ENOENT' && isStaleMtime(ownerFile, fsOps, staleLockMs)) {
+    } else if (err?.code !== "ENOENT" && isStaleMtime(ownerFile, fsOps, staleLockMs)) {
       canReclaim = true;
     }
   }
   if (!canReclaim) return false;
-  try { fsOps.unlinkSync(ownerFile); } catch { /* may not exist */ }
+  try {
+    fsOps.unlinkSync(ownerFile);
+  } catch {
+    /* may not exist */
+  }
   try {
     fsOps.rmdirSync(guardPath);
     return true;
@@ -395,19 +402,19 @@ function tryReclaimStaleGuard(guardPath, fsOps, staleLockMs) {
 
 function openStripLock(lockPath, fsOps, staleLockMs = STALE_ABANDONED_LOCK_MS) {
   try {
-    return fsOps.openSync(lockPath, 'wx');
+    return fsOps.openSync(lockPath, "wx");
   } catch (busy) {
-    if (busy.code !== 'EEXIST') throw busy;
+    if (busy.code !== "EEXIST") throw busy;
 
     // Only one reclaimer may inspect/remove a dead owner's lock. Read after
     // taking the guard, never steal a live lock on age alone, and always use
     // exclusive create in case a normal opener wins the gap.
     const guardPath = `${lockPath}.reclaim`;
-    const ownerFile = path.join(guardPath, 'owner.json');
+    const ownerFile = path.join(guardPath, "owner.json");
     try {
       fsOps.mkdirSync(guardPath);
     } catch (guardErr) {
-      if (guardErr?.code !== 'EEXIST' || !tryReclaimStaleGuard(guardPath, fsOps, staleLockMs)) {
+      if (guardErr?.code !== "EEXIST" || !tryReclaimStaleGuard(guardPath, fsOps, staleLockMs)) {
         throw busy;
       }
       fsOps.mkdirSync(guardPath);
@@ -415,27 +422,37 @@ function openStripLock(lockPath, fsOps, staleLockMs = STALE_ABANDONED_LOCK_MS) {
     try {
       try {
         fsOps.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, ts: Date.now() }));
-      } catch { /* best-effort owner metadata */ }
-      const raw = fsOps.readFileSync(lockPath, 'utf8');
+      } catch {
+        /* best-effort owner metadata */
+      }
+      const raw = fsOps.readFileSync(lockPath, "utf8");
       if (raw.length === 0) {
         // A 0-byte lock can result from a crash between open('wx') and metadata write.
         // Only reclaim if genuinely abandoned beyond staleLockMs and still 0-byte on recheck.
         if (!isStaleMtime(lockPath, fsOps, staleLockMs)) throw busy;
-        if (fsOps.readFileSync(lockPath, 'utf8') !== '') throw busy;
+        if (fsOps.readFileSync(lockPath, "utf8") !== "") throw busy;
         fsOps.unlinkSync(lockPath);
-        return fsOps.openSync(lockPath, 'wx');
+        return fsOps.openSync(lockPath, "wx");
       }
       const holder = JSON.parse(raw);
       if (!isDeadStripOwner(holder?.pid)) throw busy;
       // The previous owner could have unlocked normally and exited during
       // the PID check. Revalidate its unique claim *after* confirming death.
       // A dead owner cannot release this claim and other reapers are fenced.
-      if (fsOps.readFileSync(lockPath, 'utf8') !== raw) throw busy;
+      if (fsOps.readFileSync(lockPath, "utf8") !== raw) throw busy;
       fsOps.unlinkSync(lockPath);
-      return fsOps.openSync(lockPath, 'wx');
+      return fsOps.openSync(lockPath, "wx");
     } finally {
-      try { fsOps.unlinkSync(ownerFile); } catch { /* may not exist */ }
-      try { fsOps.rmdirSync(guardPath); } catch { /* fail closed */ }
+      try {
+        fsOps.unlinkSync(ownerFile);
+      } catch {
+        /* may not exist */
+      }
+      try {
+        fsOps.rmdirSync(guardPath);
+      } catch {
+        /* fail closed */
+      }
     }
   }
 }
@@ -455,10 +472,15 @@ export function stripTailFile(filePath, options = {}) {
 
   if (guard) {
     const { state, activeProcess, activeQuery, hasOpenTools } = guard;
-    if (state !== 'Idle' || activeProcess || activeQuery || hasOpenTools) {
+    if (state !== "Idle" || activeProcess || activeQuery || hasOpenTools) {
       throw new StripForbiddenError(
         `Refusing to strip transcript in state=${state} (activeProcess=${Boolean(activeProcess)}, activeQuery=${Boolean(activeQuery)}, hasOpenTools=${Boolean(hasOpenTools)})`,
-        { state, activeProcess: Boolean(activeProcess), activeQuery: Boolean(activeQuery), hasOpenTools: Boolean(hasOpenTools) }
+        {
+          state,
+          activeProcess: Boolean(activeProcess),
+          activeQuery: Boolean(activeQuery),
+          hasOpenTools: Boolean(hasOpenTools),
+        },
       );
     }
   }
@@ -482,20 +504,23 @@ export function stripTailFile(filePath, options = {}) {
     }
   } catch (lockErr) {
     if (fd !== undefined) {
-      try { fsOps.unlinkSync(lockPath); } catch { /* best effort for our own incomplete lock */ }
+      try {
+        fsOps.unlinkSync(lockPath);
+      } catch {
+        /* best effort for our own incomplete lock */
+      }
     }
-    throw new StripConcurrentWriteError(
-      `Failed to acquire transcript strip lock (${lockPath}): ${lockErr.message}`,
-      { lockPath }
-    );
+    throw new StripConcurrentWriteError(`Failed to acquire transcript strip lock (${lockPath}): ${lockErr.message}`, {
+      lockPath,
+    });
   }
 
   try {
     const initialStat = fsOps.statSync(filePath);
-    const originalRaw = fsOps.readFileSync(filePath, 'utf8');
+    const originalRaw = fsOps.readFileSync(filePath, "utf8");
     const afterReadStat = fsOps.statSync(filePath);
     if (!statEquals(initialStat, afterReadStat)) {
-      throw new StripConcurrentWriteError('Transcript changed while reading initial snapshot', {
+      throw new StripConcurrentWriteError("Transcript changed while reading initial snapshot", {
         initialStat,
         afterReadStat,
       });
@@ -531,22 +556,22 @@ export function stripTailFile(filePath, options = {}) {
     }
 
     // 1. 写前备份 / Pre-write backup
-    const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const suffix = `bak-${ts}-${crypto.randomBytes(3).toString('hex')}`;
+    const ts = new Date().toISOString().replace(/[:.]/g, "-");
+    const suffix = `bak-${ts}-${crypto.randomBytes(3).toString("hex")}`;
     const actualBackupDir = backupDir || targetDir;
     if (backupDir) {
       fsOps.mkdirSync(backupDir, { recursive: true });
     }
     const backupPath = path.join(actualBackupDir, `${baseName}.${suffix}`);
-    fsOps.writeFileSync(backupPath, originalRaw, 'utf8');
+    fsOps.writeFileSync(backupPath, originalRaw, "utf8");
 
     // 2. 写临时文件 -> rename 前复核 mtimeMs/size -> 原子 rename
-    const newRaw = plan.entries.map((e) => sourceLines.get(e) ?? JSON.stringify(e)).join('\n') + '\n';
-    const tmpPath = path.join(targetDir, `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    const newRaw = plan.entries.map((e) => sourceLines.get(e) ?? JSON.stringify(e)).join("\n") + "\n";
+    const tmpPath = path.join(targetDir, `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
 
     let postRenameStat = null;
     try {
-      fsOps.writeFileSync(tmpPath, newRaw, 'utf8');
+      fsOps.writeFileSync(tmpPath, newRaw, "utf8");
       if (beforeRenameHook) {
         beforeRenameHook({ filePath, tmpPath, backupPath });
       }
@@ -554,7 +579,7 @@ export function stripTailFile(filePath, options = {}) {
       if (!statEquals(preRenameStat, initialStat)) {
         throw new StripConcurrentWriteError(
           `Transcript modified concurrently before rename (mtime ${initialStat.mtimeMs}->${preRenameStat.mtimeMs}, size ${initialStat.size}->${preRenameStat.size})`,
-          { initialStat, preRenameStat, backupPath }
+          { initialStat, preRenameStat, backupPath },
         );
       }
       fsOps.renameSync(tmpPath, filePath);
@@ -562,25 +587,25 @@ export function stripTailFile(filePath, options = {}) {
     } catch (writeErr) {
       try {
         if (fsOps.existsSync(tmpPath)) fsOps.unlinkSync(tmpPath);
-      } catch { /* ignore cleanup failure */ }
+      } catch {
+        /* ignore cleanup failure */
+      }
 
       if (writeErr instanceof StripConcurrentWriteError) {
         throw writeErr;
       }
 
       // 写入/rename 错误后：仅当原文件未发生并发追加且确实受损时才还原，否则保留原文件与备份并告警
-      const diskNow = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, 'utf8') : null;
+      const diskNow = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, "utf8") : null;
       if (diskNow === originalRaw) {
         throw writeErr;
       }
       const concurrentlyAppended =
-        typeof diskNow === 'string' &&
-        diskNow.length > originalRaw.length &&
-        diskNow.startsWith(originalRaw);
+        typeof diskNow === "string" && diskNow.length > originalRaw.length && diskNow.startsWith(originalRaw);
       if (concurrentlyAppended) {
         throw new StripConcurrentWriteError(
           `Write error occurred alongside concurrent append; keeping disk file intact and preserving backup (${writeErr.message})`,
-          { backupPath, skippedRestoreDueToConcurrentAppend: true, cause: writeErr.message }
+          { backupPath, skippedRestoreDueToConcurrentAppend: true, cause: writeErr.message },
         );
       }
       if (isUnmodifiedOnDisk(filePath, initialStat, originalRaw, fsOps)) {
@@ -591,8 +616,8 @@ export function stripTailFile(filePath, options = {}) {
 
     // 3. 写后校验：失败时先确认未被并发追加再从备份还原；若已被并发追加，绝不覆盖，只抛错保留备份
     try {
-      const writtenRaw = fsOps.readFileSync(filePath, 'utf8');
-      if (writtenRaw !== newRaw) throw new Error('Transcript differs from the verified strip plan');
+      const writtenRaw = fsOps.readFileSync(filePath, "utf8");
+      if (writtenRaw !== newRaw) throw new Error("Transcript differs from the verified strip plan");
       const afterEntries = plan.entries;
       verifyStrippedTranscript({
         beforeEntries,
@@ -607,10 +632,11 @@ export function stripTailFile(filePath, options = {}) {
       // 校验结束再二次核对文件未被外部并发修改
       const endStat = fsOps.statSync(filePath);
       if (!statEquals(endStat, postRenameStat)) {
-        throw new StripConcurrentWriteError(
-          'Transcript modified concurrently during post-strip verification',
-          { postRenameStat, endStat, backupPath }
-        );
+        throw new StripConcurrentWriteError("Transcript modified concurrently during post-strip verification", {
+          postRenameStat,
+          endStat,
+          backupPath,
+        });
       }
     } catch (verifyErr) {
       if (verifyErr instanceof StripConcurrentWriteError) {
@@ -619,10 +645,10 @@ export function stripTailFile(filePath, options = {}) {
 
       // 检查自 postRenameStat 之后是否发生并发追加
       const nowStat = fsOps.existsSync(filePath) ? fsOps.statSync(filePath) : null;
-      const nowRaw = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, 'utf8') : null;
+      const nowRaw = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, "utf8") : null;
       const concurrentAppendAfterRename =
         Boolean(nowStat && postRenameStat && !statEquals(nowStat, postRenameStat)) ||
-        (typeof nowRaw === 'string' && nowRaw.length > newRaw.length && nowRaw.startsWith(newRaw));
+        (typeof nowRaw === "string" && nowRaw.length > newRaw.length && nowRaw.startsWith(newRaw));
 
       if (concurrentAppendAfterRename) {
         throw new StripVerificationError(
@@ -632,27 +658,34 @@ export function stripTailFile(filePath, options = {}) {
             skippedRestoreDueToConcurrentAppend: true,
             backupPath,
             reason: verifyErr.message,
-          }
+          },
         );
       }
 
       let restored = false;
-      const restoreTmp = path.join(targetDir, `.${baseName}.restore-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+      const restoreTmp = path.join(
+        targetDir,
+        `.${baseName}.restore-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
+      );
       try {
-        const backupRaw = fsOps.readFileSync(backupPath, 'utf8');
-        fsOps.writeFileSync(restoreTmp, backupRaw, 'utf8');
+        const backupRaw = fsOps.readFileSync(backupPath, "utf8");
+        fsOps.writeFileSync(restoreTmp, backupRaw, "utf8");
         fsOps.renameSync(restoreTmp, filePath);
-        restored = fsOps.readFileSync(filePath, 'utf8') === originalRaw;
+        restored = fsOps.readFileSync(filePath, "utf8") === originalRaw;
       } catch {
         try {
           if (fsOps.existsSync(restoreTmp)) fsOps.unlinkSync(restoreTmp);
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
         restored = false;
       }
-      throw new StripVerificationError(
-        `Post-strip verification failed (${verifyErr.message}); restored=${restored}`,
-        { restored, skippedRestoreDueToConcurrentAppend: false, backupPath, reason: verifyErr.message }
-      );
+      throw new StripVerificationError(`Post-strip verification failed (${verifyErr.message}); restored=${restored}`, {
+        restored,
+        skippedRestoreDueToConcurrentAppend: false,
+        backupPath,
+        reason: verifyErr.message,
+      });
     }
 
     rotateBackups(actualBackupDir, baseName, maxBackups, fsOps);
@@ -667,7 +700,11 @@ export function stripTailFile(filePath, options = {}) {
       restored: false,
     };
   } finally {
-    try { fsOps.unlinkSync(lockPath); } catch { /* ignore unlock failure */ }
+    try {
+      fsOps.unlinkSync(lockPath);
+    } catch {
+      /* ignore unlock failure */
+    }
   }
 }
 
@@ -680,16 +717,15 @@ export function verifyPostStripCacheHit({
   toleranceTokens = 120,
 }) {
   const baseline = prevCacheRead > 0 ? prevCacheRead : prevCacheWrite;
-  const minExpected = baseline >= minCacheableTokens
-    ? Math.max(1, baseline - (fixedDeltaTokens + toleranceTokens))
-    : 0;
-  const incomparable = nextCacheRead === 0
-    ? 'no cache read (full cache miss)'
-    : nextCacheRead < minCacheableTokens
-      ? 'cache_read below min_cacheable_prefix_tokens'
-      : baseline < minCacheableTokens
-        ? 'baseline below min_cacheable_prefix_tokens'
-        : null;
+  const minExpected = baseline >= minCacheableTokens ? Math.max(1, baseline - (fixedDeltaTokens + toleranceTokens)) : 0;
+  const incomparable =
+    nextCacheRead === 0
+      ? "no cache read (full cache miss)"
+      : nextCacheRead < minCacheableTokens
+        ? "cache_read below min_cacheable_prefix_tokens"
+        : baseline < minCacheableTokens
+          ? "baseline below min_cacheable_prefix_tokens"
+          : null;
   if (incomparable) {
     return {
       checked: false,
@@ -711,7 +747,7 @@ export function verifyPostStripCacheHit({
     nextCacheRead,
     minExpected,
     reason: hit
-      ? 'Prefix cache hit after tail strip'
+      ? "Prefix cache hit after tail strip"
       : `Post-strip cache_read (${nextCacheRead}) fell below threshold (${minExpected}, baseline=${baseline})`,
   };
 }

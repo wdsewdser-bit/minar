@@ -19,7 +19,11 @@ function restoreBaselineBodies(events: DurableEvent[]): DurableEvent[] {
   return events.map((event) => {
     const data = event.data;
     const key = (kind: unknown) => JSON.stringify([event.stream_id, data.message_id, kind]);
-    if (event.type === "message.part" && (data.kind === "text" || data.kind === "reasoning") && typeof data.text === "string") {
+    if (
+      event.type === "message.part" &&
+      (data.kind === "text" || data.kind === "reasoning") &&
+      typeof data.text === "string"
+    ) {
       const id = key(data.kind);
       const rows = parts.get(id) ?? [];
       rows.push({ gseq: event.gseq, text: data.text });
@@ -34,7 +38,10 @@ function restoreBaselineBodies(events: DurableEvent[]): DurableEvent[] {
         if (typeof first !== "string") continue;
         const start = rows?.findIndex((row) => row.gseq === first) ?? -1;
         if (!rows || start < 0) throw new IncompleteBaselineError("Missing baseline message parts");
-        rest[field] = rows.slice(start).map((row) => row.text).join("");
+        rest[field] = rows
+          .slice(start)
+          .map((row) => row.text)
+          .join("");
       }
       if (references) return { ...event, data: rest };
     }

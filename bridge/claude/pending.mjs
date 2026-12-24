@@ -1,10 +1,10 @@
 // 待决请求、工具网关与回合跟踪器 / Pending requests, tool-gate, and turn tracker.
-import crypto from 'node:crypto';
+import crypto from "node:crypto";
 
-import { userContent } from './user-content.mjs';
+import { userContent } from "./user-content.mjs";
 
 export class AsyncInputQueue {
-  constructor(initialPrompt = null, sessionId = '') {
+  constructor(initialPrompt = null, sessionId = "") {
     this.initialPrompt = initialPrompt;
     this.#queue = [];
     this.#waiters = [];
@@ -18,15 +18,15 @@ export class AsyncInputQueue {
   #waiters;
   #ended;
 
-  pushUserText(text, sessionId = '') {
+  pushUserText(text, sessionId = "") {
     if (this.#ended) {
-      throw new Error('Cannot push to ended AsyncInputQueue');
+      throw new Error("Cannot push to ended AsyncInputQueue");
     }
     const msg = {
-      type: 'user',
-      message: { role: 'user', content: userContent(text) },
+      type: "user",
+      message: { role: "user", content: userContent(text) },
       parent_tool_use_id: null,
-      session_id: sessionId || '',
+      session_id: sessionId || "",
     };
     if (this.#waiters.length > 0) {
       const resolve = this.#waiters.shift();
@@ -134,7 +134,7 @@ export class ToolGateTracker {
 
   #openTools;
 
-  onToolUse(toolUseId, name = 'unknown') {
+  onToolUse(toolUseId, name = "unknown") {
     if (!toolUseId) return;
     this.#openTools.set(toolUseId, { id: toolUseId, name, openedAt: Date.now() });
   }
@@ -191,7 +191,7 @@ export class TurnTracker {
 
   recordCacheRequest(message) {
     const model = message?.model;
-    if (!message?.id || model === '<synthetic>') return;
+    if (!message?.id || model === "<synthetic>") return;
     const firstSeen = this.#cacheRequests.get(message.id);
     // message_start fixes request order, even when final assistant snapshots arrive later.
     this.#cacheRequests.set(message.id, {
@@ -213,7 +213,7 @@ export class TurnTracker {
     const kinds = content.map((c) => c.type);
 
     for (const c of content) {
-      if (c?.type === 'tool_use' && c.id) {
+      if (c?.type === "tool_use" && c.id) {
         this.#openToolIds.add(c.id);
         this.sawToolUse = true;
       }
@@ -222,8 +222,9 @@ export class TurnTracker {
     // Rewind anchors must be tool-closed AND survive thinking-tail stripping.
     // Keep tool_closed as tool metadata; rewind_safe excludes pure thinking entries.
     const toolClosed = this.#openToolIds.size === 0;
-    const rewindSafe = toolClosed && kinds.some((kind) =>
-      typeof kind === 'string' && kind !== 'thinking' && kind !== 'redacted_thinking');
+    const rewindSafe =
+      toolClosed &&
+      kinds.some((kind) => typeof kind === "string" && kind !== "thinking" && kind !== "redacted_thinking");
     if (ev.uuid) {
       this.lastAssistantUuid = ev.uuid;
       this.assistantUuids.push({ uuid: ev.uuid, kinds, tool_closed: toolClosed, rewind_safe: rewindSafe });
@@ -241,7 +242,7 @@ export class TurnTracker {
     const content = ev?.message?.content;
     if (!Array.isArray(content)) return;
     for (const c of content) {
-      if (c?.type === 'tool_result' && c.tool_use_id) {
+      if (c?.type === "tool_result" && c.tool_use_id) {
         this.#openToolIds.delete(c.tool_use_id);
       }
     }

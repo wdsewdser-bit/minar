@@ -57,7 +57,9 @@ export async function pairConsume(
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     if (body?.error?.message === "MASTER_KEY_LOOPBACK_ONLY") {
-      throw new Error("主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone");
+      throw new Error(
+        "主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone",
+      );
     }
     throw new Error(
       local

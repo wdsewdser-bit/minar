@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { McpSettings, type createMcpDraft } from "../McpSettings.tsx";
+import { type createMcpDraft, McpSettings } from "../McpSettings.tsx";
 import type { McpStateResponse } from "../mcpCore.ts";
 
 export function McpSettingsSection(props: {

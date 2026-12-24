@@ -1,13 +1,13 @@
 import { createSignal } from "solid-js";
-import { trapFocusTarget } from "./uiCore.ts";
 import { createModalHistory } from "./modalHistory.ts";
+import { trapFocusTarget } from "./uiCore.ts";
 import { randomUuid } from "./uuid.ts";
 
 // Listen from startup, even if no new modal is opened after reload.
 function connectHistory() {
   if (typeof window === "undefined" || !window.history?.pushState) return;
   const history = createModalHistory({ history: window.history, token: randomUuid() });
-  window.addEventListener("popstate", event => history.popstate(event.state));
+  window.addEventListener("popstate", (event) => history.popstate(event.state));
   return history;
 }
 const modalHistory = connectHistory();
@@ -21,12 +21,16 @@ interface ModalOptions {
   busy?: () => boolean;
   initial?: string;
 }
-interface Entry extends ModalOptions { previous: HTMLElement | null }
+interface Entry extends ModalOptions {
+  previous: HTMLElement | null;
+}
 
 const stack: Entry[] = [];
 const top = () => stack.at(-1);
 const [hasActiveModal, setHasActiveModal] = createSignal(false);
+
 export { hasActiveModal };
+
 const popoverOwners = new WeakMap<HTMLElement, HTMLElement>();
 /** Record which trigger owns a portaled popover so modal focus trapping allows focus inside it. */
 export function registerPopoverOwner(panel: HTMLElement, trigger: HTMLElement) {
@@ -39,12 +43,18 @@ function isOwnedPopoverTarget(target: EventTarget | null, root: HTMLElement): bo
   const owner = popoverOwners.get(pop);
   return !!owner && root.contains(owner);
 }
-const focusable = 'a[href],button,input:not([type="hidden"]),select,textarea,details > summary:first-child,[tabindex],[contenteditable="true"]';
+const focusable =
+  'a[href],button,input:not([type="hidden"]),select,textarea,details > summary:first-child,[tabindex],[contenteditable="true"]';
 
 function candidates(root: HTMLElement) {
-  return Array.from(root.querySelectorAll<HTMLElement>(focusable)).filter(el =>
-    el.tabIndex >= 0 && !el.matches(":disabled") && !el.closest("[hidden], [inert]") &&
-    el.getClientRects().length > 0 && getComputedStyle(el).visibility === "visible");
+  return Array.from(root.querySelectorAll<HTMLElement>(focusable)).filter(
+    (el) =>
+      el.tabIndex >= 0 &&
+      !el.matches(":disabled") &&
+      !el.closest("[hidden], [inert]") &&
+      el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility === "visible",
+  );
 }
 
 function focusInitial(entry: Entry) {
@@ -52,7 +62,7 @@ function focusInitial(entry: Entry) {
   if (!root?.isConnected) return;
   const items = candidates(root);
   const initial = entry.initial;
-  const target = (initial && items.find(el => el.matches(initial))) || items[0] || root;
+  const target = (initial && items.find((el) => el.matches(initial))) || items[0] || root;
   target.focus({ preventScroll: true });
 }
 
@@ -68,8 +78,13 @@ function onKey(event: KeyboardEvent) {
     const root = entry.root();
     if (!root || isOwnedPopoverTarget(document.activeElement, root)) return;
     const items = candidates(root);
-    const target = items.length ? trapFocusTarget(items, document.activeElement as HTMLElement | null, event.shiftKey) : root;
-    if (target) { event.preventDefault(); target.focus(); }
+    const target = items.length
+      ? trapFocusTarget(items, document.activeElement as HTMLElement | null, event.shiftKey)
+      : root;
+    if (target) {
+      event.preventDefault();
+      target.focus();
+    }
   }
 }
 
@@ -92,30 +107,35 @@ export function registerModal(options: ModalOptions) {
   setHasActiveModal(true);
   const releaseHistory = historyLayer(() => options.close(), options.busy);
   const isTop = () => top() === entry;
-  queueMicrotask(() => { if (isTop()) focusInitial(entry); });
-  return { isTop, dispose() {
-    const index = stack.indexOf(entry);
-    if (index < 0) return;
-    releaseHistory();
-    const wasTop = isTop();
-    const root = entry.root();
-    for (const layer of stack.slice(index + 1)) {
-      if (root?.contains(layer.previous)) layer.previous = entry.previous;
-    }
-    stack.splice(index, 1);
-    if (!stack.length) {
-      setHasActiveModal(false);
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("focusin", onFocus, true);
-    }
-    if (!wasTop) return;
-    const next = top();
-    queueMicrotask(() => {
-      if (top() !== next) return;
-      const previous = entry.previous;
-      const nextRoot = next?.root();
-      if (previous?.isConnected && (!next || nextRoot?.contains(previous))) previous.focus({ preventScroll: true });
-      if (next && !nextRoot?.contains(document.activeElement)) focusInitial(next);
-    });
-  } };
+  queueMicrotask(() => {
+    if (isTop()) focusInitial(entry);
+  });
+  return {
+    isTop,
+    dispose() {
+      const index = stack.indexOf(entry);
+      if (index < 0) return;
+      releaseHistory();
+      const wasTop = isTop();
+      const root = entry.root();
+      for (const layer of stack.slice(index + 1)) {
+        if (root?.contains(layer.previous)) layer.previous = entry.previous;
+      }
+      stack.splice(index, 1);
+      if (!stack.length) {
+        setHasActiveModal(false);
+        document.removeEventListener("keydown", onKey);
+        document.removeEventListener("focusin", onFocus, true);
+      }
+      if (!wasTop) return;
+      const next = top();
+      queueMicrotask(() => {
+        if (top() !== next) return;
+        const previous = entry.previous;
+        const nextRoot = next?.root();
+        if (previous?.isConnected && (!next || nextRoot?.contains(previous))) previous.focus({ preventScroll: true });
+        if (next && !nextRoot?.contains(document.activeElement)) focusInitial(next);
+      });
+    },
+  };
 }

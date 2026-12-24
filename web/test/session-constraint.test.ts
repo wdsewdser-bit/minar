@@ -1,6 +1,12 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { CONSTRAINT_MAX_BYTES, constraintBytes, constraintPatch, readConstraintView, validConstraint } from "../src/sessionConstraintCore.ts";
+import {
+  CONSTRAINT_MAX_BYTES,
+  constraintBytes,
+  constraintPatch,
+  readConstraintView,
+  validConstraint,
+} from "../src/sessionConstraintCore.ts";
 
 const card = {
   text: "只做只读检查",
@@ -20,7 +26,8 @@ test("task constraint form preserves exact text and validates the UTF-8 cap", ()
 });
 
 test("only a valid server revision and explicit capability enable constraint editing", () => {
-  const view = (session_constraint: unknown, view_revision = "47") => readConstraintView({ view_revision, summary: { session_constraint } });
+  const view = (session_constraint: unknown, view_revision = "47") =>
+    readConstraintView({ view_revision, summary: { session_constraint } });
   assert.equal(readConstraintView({ view_revision: "47", summary: {} }), undefined);
   assert.deepEqual(view(null), { revision: "47", constraint: null });
   assert.deepEqual(view(card), { revision: "47", constraint: card });
@@ -30,6 +37,7 @@ test("only a valid server revision and explicit capability enable constraint edi
 });
 
 import { constraintRoute } from "../src/sessionConstraintCore.ts";
+
 test("the selected route, not a provider name, controls whether constraint changes can apply", () => {
   for (const kind of ["anthropic", "responses", "chat_completions", "deepseek", "chatgpt"])
     assert.equal(constraintRoute(kind), "supported");

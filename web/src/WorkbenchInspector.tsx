@@ -1,9 +1,9 @@
-import { For, Show, createEffect, createMemo, createSignal, type JSX } from "solid-js";
-import { cacheKeepaliveText, type CacheKeepaliveStatus } from "./cacheKeepaliveCore.ts";
-import { formatCacheDisplay, type PromptCacheState } from "./usageCore.ts";
+import { createEffect, createMemo, createSignal, For, type JSX, Show } from "solid-js";
+import { type CacheKeepaliveStatus, cacheKeepaliveText } from "./cacheKeepaliveCore.ts";
+import { InspectorTabs } from "./InspectorTabs.tsx";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
-import { InspectorTabs } from "./InspectorTabs.tsx";
+import { formatCacheDisplay, type PromptCacheState } from "./usageCore.ts";
 import { displayAutomationName } from "./workbenchRpc.ts";
 import type {
   AutomationInput,
@@ -83,7 +83,11 @@ export interface WorkbenchInspectorProps {
 }
 
 const kNum = (n: number) =>
-  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n);
+  n >= 1_000_000
+    ? `${(n / 1_000_000).toFixed(1)}M`
+    : n >= 1000
+      ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`
+      : String(n);
 
 const scheduleLabel = (a: AutomationRecord) => {
   if (a.schedule.kind === "hourly") return "每小时整点";
@@ -116,12 +120,10 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
     }
   });
 
-  const activeFile = createMemo(() =>
-    props.diffFiles.find((f) => f.path === selectedFile()) ?? props.diffFiles[0],
-  );
+  const activeFile = createMemo(() => props.diffFiles.find((f) => f.path === selectedFile()) ?? props.diffFiles[0]);
 
-  const runningJobCount = createMemo(() =>
-    props.jobs.filter((j) => j.state === "running" || j.state === "queued").length,
+  const runningJobCount = createMemo(
+    () => props.jobs.filter((j) => j.state === "running" || j.state === "queued").length,
   );
 
   const ctxInfo = createMemo(() => contextRingInfo(props.contextUsage));
@@ -130,18 +132,22 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
     return typeof p === "number" && Number.isFinite(p) ? Math.min(100, Math.max(0, Math.round(p))) : 0;
   });
   const ctxTotal = createMemo(() => {
-    const used = props.contextUsage?.context_tokens ?? null, limit = props.contextUsage?.context_window ?? null;
+    const used = props.contextUsage?.context_tokens ?? null,
+      limit = props.contextUsage?.context_window ?? null;
     if (used !== null) return `${kNum(used)} / ${limit ? kNum(limit) : "未知"} tokens`;
     return limit ? `上限 ${kNum(limit)} tokens` : "还没有用量数据";
   });
-  const lastUsageFmt = createMemo(() => props.lastRunUsage ? formatTurnUsage(props.lastRunUsage) : null);
-  const cacheDisplay = createMemo(() => formatCacheDisplay({
-    cacheMs: props.cacheMs,
-    turnRunning: props.turnRunning,
-    cacheState: props.cacheState,
-    cacheKeepalive: props.cacheKeepalive,
-  }));
-  const revertState = () => !props.revertPreviewAvailable ? "当前服务不支持" : props.session?.checkpoints.length ? "就绪" : "还没有检查点";
+  const lastUsageFmt = createMemo(() => (props.lastRunUsage ? formatTurnUsage(props.lastRunUsage) : null));
+  const cacheDisplay = createMemo(() =>
+    formatCacheDisplay({
+      cacheMs: props.cacheMs,
+      turnRunning: props.turnRunning,
+      cacheState: props.cacheState,
+      cacheKeepalive: props.cacheKeepalive,
+    }),
+  );
+  const revertState = () =>
+    !props.revertPreviewAvailable ? "当前服务不支持" : props.session?.checkpoints.length ? "就绪" : "还没有检查点";
 
   const submitNote = async (e: Event) => {
     e.preventDefault();
@@ -192,10 +198,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
         <Show when={!props.docked}>
           <div class="panel-scrim" aria-hidden="true" onClick={props.onClose} />
         </Show>
-        <aside
-          class={`wb-inspector${props.docked ? " docked" : " drawer"}`}
-          aria-label="工作台检查器"
-        >
+        <aside class={`wb-inspector${props.docked ? " docked" : " drawer"}`} aria-label="工作台检查器">
           <InspectorTabs active={props.tab} counts={tabCounts()} onTab={props.onTab} onClose={props.onClose} />
 
           <div class="insp-body" role="tabpanel">
@@ -204,11 +207,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               <div class="sec-head">
                 <span>BLAKE3 文件快照 ({props.diffFiles.length})</span>
                 <Show when={props.onOpenRevertPreview}>
-                  <button
-                    type="button"
-                    class="usage-link warn"
-                    onClick={() => props.onOpenRevertPreview?.()}
-                  >
+                  <button type="button" class="usage-link warn" onClick={() => props.onOpenRevertPreview?.()}>
                     三向回退预览
                   </button>
                 </Show>
@@ -219,7 +218,8 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                 fallback={
                   <div class="panel-card">
                     <div class="muted" style={{ "font-size": "12.5px" }}>
-                      当前会话尚未产生文件修改快照。助手使用 <code>edit</code> / <code>write</code> 修改文件后，这里会自动展示变更列表与统一 Diff。
+                      当前会话尚未产生文件修改快照。助手使用 <code>edit</code> / <code>write</code>{" "}
+                      修改文件后，这里会自动展示变更列表与统一 Diff。
                     </div>
                   </div>
                 }
@@ -232,7 +232,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                         class={`file-row${activeFile()?.path === file.path ? " active" : ""}`}
                         onClick={() => setSelectedFile(file.path)}
                       >
-                        <span class="mono truncate" title={file.path}>{file.path}</span>
+                        <span class="mono truncate" title={file.path}>
+                          {file.path}
+                        </span>
                         <span class="mono diff-stat">
                           <span class="diff-add-num">+{file.add}</span>
                           <span class="diff-del-num">-{file.del}</span>
@@ -246,12 +248,18 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   {(cur) => (
                     <div class="diff-box mono">
                       <div class="diff-head">
-                        <span class="truncate" title={cur().path}>{cur().path}</span>
-                        <span>{cur().rev ? `rev ${cur().rev}` : cur().status ?? "modified"}</span>
+                        <span class="truncate" title={cur().path}>
+                          {cur().path}
+                        </span>
+                        <span>{cur().rev ? `rev ${cur().rev}` : (cur().status ?? "modified")}</span>
                       </div>
                       <Show
                         when={cur().lines.length > 0}
-                        fallback={<div class="diff-empty">已记录变更（+{cur().add} / -{cur().del} 行）</div>}
+                        fallback={
+                          <div class="diff-empty">
+                            已记录变更（+{cur().add} / -{cur().del} 行）
+                          </div>
+                        }
                       >
                         <div class="diff-lines">
                           <For each={cur().lines}>
@@ -295,7 +303,10 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
             {/* ==================== TAB 2: CONTEXT & CACHE ==================== */}
             <Show when={props.tab === "context"}>
               <div class="sec-head">
-                <span>上下文用量 · 窗 {props.currentWindow.number}{props.currentWindow.fromStart ? "" : "+"}</span>
+                <span>
+                  上下文用量 · 窗 {props.currentWindow.number}
+                  {props.currentWindow.fromStart ? "" : "+"}
+                </span>
                 <span class="mono" style={{ color: "var(--ac-text)" }}>
                   {ctxInfo()?.percent !== null && ctxInfo()?.percent !== undefined ? `${ctxPct()}%` : "—"}
                 </span>
@@ -304,7 +315,14 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               <div class="panel-card">
                 <div class="ctx-donut-row">
                   <svg width="68" height="68" viewBox="0 0 36 36" class="ctx-donut" aria-hidden="true">
-                    <circle cx="18" cy="18" r="15" fill="none" stroke="var(--bg-elevated-2, var(--hover))" stroke-width="3.4" />
+                    <circle
+                      cx="18"
+                      cy="18"
+                      r="15"
+                      fill="none"
+                      stroke="var(--bg-elevated-2, var(--hover))"
+                      stroke-width="3.4"
+                    />
                     <circle
                       cx="18"
                       cy="18"
@@ -321,9 +339,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                     </text>
                   </svg>
                   <div class="ctx-donut-meta">
-                    <div class="ctx-donut-tok mono">
-                      {ctxTotal()}
-                    </div>
+                    <div class="ctx-donut-tok mono">{ctxTotal()}</div>
                     <div class="muted">{`${props.handoffUrgePercent}% 软提醒 · ${props.handoffForcePercent}% 自动换窗`}</div>
                     <Show when={props.sessionUsage}>
                       {(u) => (
@@ -352,13 +368,24 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               <div class="panel-card">
                 <div class="sec-head">
                   <span>保活与缓存守卫</span>
-                  <span class={`micro-badge${cacheDisplay().tone === "ok" ? " ok" : cacheDisplay().tone === "warn" ? " warn" : ""}`}>
-                    {cacheDisplay().status === "active_turn" ? "运行维持" : cacheDisplay().status === "warm" ? "热缓存" : cacheDisplay().status === "expired" ? "已过期" : "待基线"}
+                  <span
+                    class={`micro-badge${cacheDisplay().tone === "ok" ? " ok" : cacheDisplay().tone === "warn" ? " warn" : ""}`}
+                  >
+                    {cacheDisplay().status === "active_turn"
+                      ? "运行维持"
+                      : cacheDisplay().status === "warm"
+                        ? "热缓存"
+                        : cacheDisplay().status === "expired"
+                          ? "已过期"
+                          : "待基线"}
                   </span>
                 </div>
                 <div class="kv-row">
                   <span class="k">提示缓存剩余</span>
-                  <span class={`v mono${cacheDisplay().tone === "ok" ? " ok-text" : cacheDisplay().tone === "warn" ? " warn-text" : " muted"}`} data-cache-remaining>
+                  <span
+                    class={`v mono${cacheDisplay().tone === "ok" ? " ok-text" : cacheDisplay().tone === "warn" ? " warn-text" : " muted"}`}
+                    data-cache-remaining
+                  >
                     {cacheDisplay().detailLabel}
                   </span>
                 </div>
@@ -378,7 +405,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   {(fmt) => (
                     <div class="kv-row">
                       <span class="k">{props.isLiveRunUsage ? "当前回合用量（实时）" : "最近回合用量"}</span>
-                      <span class="v mono" style={{ "font-size": "11.5px" }}>{fmt().text}</span>
+                      <span class="v mono" style={{ "font-size": "11.5px" }}>
+                        {fmt().text}
+                      </span>
                     </div>
                   )}
                 </Show>
@@ -397,8 +426,11 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       {(vol) => (
                         <div class="kv-row">
                           <span class="k">{vol.label}</span>
-                          <span class={`v mono${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}>
-                            剩余 {vol.freeLabel}{vol.totalLabel ? ` / ${vol.totalLabel}` : ""}
+                          <span
+                            class={`v mono${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}
+                          >
+                            剩余 {vol.freeLabel}
+                            {vol.totalLabel ? ` / ${vol.totalLabel}` : ""}
                           </span>
                         </div>
                       )}
@@ -417,7 +449,11 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       </span>
                     </div>
                     <Show when={health().blockingReason}>
-                      {(reason) => <div class="warn-text" style={{ "font-size": "11.5px" }}>{reason()}</div>}
+                      {(reason) => (
+                        <div class="warn-text" style={{ "font-size": "11.5px" }}>
+                          {reason()}
+                        </div>
+                      )}
                     </Show>
                   </div>
                 )}
@@ -438,13 +474,19 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                 </button>
               </div>
 
-              <Show when={props.jobsError}><p class="inline-note" role="alert">作业列表读取失败：{props.jobsError}</p></Show>
+              <Show when={props.jobsError}>
+                <p class="inline-note" role="alert">
+                  作业列表读取失败：{props.jobsError}
+                </p>
+              </Show>
               <Show
                 when={props.jobs.length > 0 || props.daemons.length > 0}
                 fallback={
                   <Show when={!props.jobsError}>
                     <div class="panel-card">
-                      <div class="muted" style={{ "font-size": "12px" }}>当前没有运行中或托管的后台作业与守护进程。</div>
+                      <div class="muted" style={{ "font-size": "12px" }}>
+                        当前没有运行中或托管的后台作业与守护进程。
+                      </div>
                     </div>
                   </Show>
                 }
@@ -467,7 +509,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                           <div class="mono job-cmd">{job.command ?? job.summary}</div>
                         </Show>
                         <div class="kv-row">
-                          <span class="mono muted" style={{ "font-size": "11px" }}>{job.job_id.slice(0, 14)}</span>
+                          <span class="mono muted" style={{ "font-size": "11px" }}>
+                            {job.job_id.slice(0, 14)}
+                          </span>
                           <Show when={active() && props.canCancelJob}>
                             <button
                               type="button"
@@ -492,14 +536,25 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                           <span class={`s-dot${dm.state === "running" ? " run-dot dot-live" : ""}`} />
                           <span>daemon · {dm.daemon_id}</span>
                         </span>
-                        <span class="micro-badge ok">{dm.state}{dm.port ? ` :${dm.port}` : ""}</span>
+                        <span class="micro-badge ok">
+                          {dm.state}
+                          {dm.port ? ` :${dm.port}` : ""}
+                        </span>
                       </div>
                       <div class="mono job-cmd">{dm.cmd}</div>
                       <Show when={props.canControlDaemon}>
                         <div class="daemon-ops">
-                          <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "logs")}>日志</button>
-                          <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "restart")}>重启</button>
-                          <button type="button" class="op-link danger" onClick={() => props.onControlDaemon(dm, dm.state === "running" ? "stop" : "start")}>
+                          <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "logs")}>
+                            日志
+                          </button>
+                          <button type="button" class="op-link" onClick={() => props.onControlDaemon(dm, "restart")}>
+                            重启
+                          </button>
+                          <button
+                            type="button"
+                            class="op-link danger"
+                            onClick={() => props.onControlDaemon(dm, dm.state === "running" ? "stop" : "start")}
+                          >
                             {dm.state === "running" ? "停止" : "启动"}
                           </button>
                         </div>
@@ -514,13 +569,14 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   <div class="panel-card">
                     <div class="sec-head">
                       <span class="mono">日志 · {logs().id}</span>
-                      <button type="button" class="op-link" onClick={props.onCloseDaemonLogs}>关闭</button>
+                      <button type="button" class="op-link" onClick={props.onCloseDaemonLogs}>
+                        关闭
+                      </button>
                     </div>
                     <pre class="trace-pre mono">{logs().lines.join("\n") || "(无输出)"}</pre>
                   </div>
                 )}
               </Show>
-
             </Show>
 
             {/* ==================== TAB 3b: SUBAGENTS & TEAM ==================== */}
@@ -533,7 +589,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       <button type="button" class="usage-link" onClick={props.onBackFromAgentDetail}>
                         ← 返回子代理列表
                       </button>
-                      <span class="truncate" style={{ "font-weight": 600 }}>{props.agentDetailTitle || "子代理详情"}</span>
+                      <span class="truncate" style={{ "font-weight": 600 }}>
+                        {props.agentDetailTitle || "子代理详情"}
+                      </span>
                     </div>
                     {props.subagentView}
                   </div>
@@ -543,9 +601,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   <span>子代理与团队树</span>
                   <span class="mono">{props.subagentCount}</span>
                 </div>
-                <div class="insp-subagents-host">
-                  {props.subagentView}
-                </div>
+                <div class="insp-subagents-host">{props.subagentView}</div>
               </Show>
             </Show>
 
@@ -574,7 +630,11 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       <option value="reasoning">推理 (reasoning)</option>
                     </select>
                     <label class="inline-check">
-                      <input type="checkbox" checked={notePin()} onChange={(e) => setNotePin(e.currentTarget.checked)} />
+                      <input
+                        type="checkbox"
+                        checked={notePin()}
+                        onChange={(e) => setNotePin(e.currentTarget.checked)}
+                      />
                       <span>钉住</span>
                     </label>
                   </div>
@@ -585,17 +645,21 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                     onInput={(e) => setNoteText(e.currentTarget.value)}
                   />
                   <div class="insp-form-actions">
-                    <button type="button" class="btn-secondary btn-sm" onClick={() => setAddingNote(false)}>取消</button>
-                    <button type="submit" class="btn-primary btn-sm" disabled={!noteText().trim() || props.busyAction === "ledger:add"}>
+                    <button type="button" class="btn-secondary btn-sm" onClick={() => setAddingNote(false)}>
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      class="btn-primary btn-sm"
+                      disabled={!noteText().trim() || props.busyAction === "ledger:add"}
+                    >
                       保存记录
                     </button>
                   </div>
                 </form>
               </Show>
 
-              <div class="insp-ledger-host">
-                {props.ledgerView}
-              </div>
+              <div class="insp-ledger-host">{props.ledgerView}</div>
             </Show>
 
             {/* ==================== TAB 5: WORKFLOW AUTOMATIONS ==================== */}
@@ -608,7 +672,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       {addingAuto() ? "收起" : "+ 新建"}
                     </button>
                   </Show>
-                  <button type="button" class="op-link" onClick={props.onOpenAutomationSettings}>设置</button>
+                  <button type="button" class="op-link" onClick={props.onOpenAutomationSettings}>
+                    设置
+                  </button>
                 </div>
               </div>
 
@@ -628,7 +694,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                     <select
                       aria-label="调度类型"
                       value={autoScheduleKind()}
-                      onChange={(e) => setAutoScheduleKind(e.currentTarget.value as "hourly" | "interval" | "cron" | "manual")}
+                      onChange={(e) =>
+                        setAutoScheduleKind(e.currentTarget.value as "hourly" | "interval" | "cron" | "manual")
+                      }
                     >
                       <option value="hourly">每小时整点</option>
                       <option value="interval">固定间隔(分)</option>
@@ -636,12 +704,31 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       <option value="manual">仅手动运行</option>
                     </select>
                     <Show when={autoScheduleKind() === "interval"}>
-                      <input type="number" min="1" style={{ width: "76px" }} value={autoMinutes()} onInput={(e) => setAutoMinutes(e.currentTarget.value)} />
+                      <input
+                        type="number"
+                        min="1"
+                        style={{ width: "76px" }}
+                        value={autoMinutes()}
+                        onInput={(e) => setAutoMinutes(e.currentTarget.value)}
+                      />
                     </Show>
                     <Show when={autoScheduleKind() === "cron"}>
-                      <input type="text" placeholder="0 3 * * *" value={autoExpr()} onInput={(e) => setAutoExpr(e.currentTarget.value)} />
+                      <input
+                        type="text"
+                        placeholder="0 3 * * *"
+                        value={autoExpr()}
+                        onInput={(e) => setAutoExpr(e.currentTarget.value)}
+                      />
                     </Show>
-                    <input type="number" min="1" max="10" style={{ width: "64px" }} title="并发上限" value={autoLimit()} onInput={(e) => setAutoLimit(e.currentTarget.value)} />
+                    <input
+                      type="number"
+                      min="1"
+                      max="10"
+                      style={{ width: "64px" }}
+                      title="并发上限"
+                      value={autoLimit()}
+                      onInput={(e) => setAutoLimit(e.currentTarget.value)}
+                    />
                   </div>
                   <input
                     type="text"
@@ -656,15 +743,25 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                     onInput={(e) => setAutoPrompt(e.currentTarget.value)}
                   />
                   <div class="insp-form-actions">
-                    <button type="button" class="btn-secondary btn-sm" onClick={() => setAddingAuto(false)}>取消</button>
-                    <button type="submit" class="btn-primary btn-sm" disabled={!autoName().trim() || !autoPrompt().trim()}>
+                    <button type="button" class="btn-secondary btn-sm" onClick={() => setAddingAuto(false)}>
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      class="btn-primary btn-sm"
+                      disabled={!autoName().trim() || !autoPrompt().trim()}
+                    >
                       保存模板
                     </button>
                   </div>
                 </form>
               </Show>
 
-              <Show when={props.autoError}><p class="inline-note" role="alert">自动化任务读取失败：{props.autoError}</p></Show>
+              <Show when={props.autoError}>
+                <p class="inline-note" role="alert">
+                  自动化任务读取失败：{props.autoError}
+                </p>
+              </Show>
               <Show
                 when={props.automations.length > 0}
                 fallback={
@@ -703,7 +800,9 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                         </div>
                       </Show>
                       <Show when={auto.status?.last_error}>
-                        <div class="warn-text" style={{ "font-size": "11.5px" }}>{auto.status!.last_error}</div>
+                        <div class="warn-text" style={{ "font-size": "11.5px" }}>
+                          {auto.status!.last_error}
+                        </div>
                       </Show>
                       <div class="kv-row">
                         <span class="mono muted" style={{ "font-size": "11px" }}>

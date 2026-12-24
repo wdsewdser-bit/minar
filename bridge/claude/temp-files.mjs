@@ -1,7 +1,7 @@
 // 启动时清掉上次异常退出留下的令牌临时文件 / On start, remove token temp files left by a run that died before its own cleanup.
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 // harness-claude-pty-<bridge pid>-XXXXXX/ is ours; harness-claude-mcp-<host pid>-<session>.json is written by the Rust host.
 const OWNED = /^harness-claude-(?:pty-(\d+)-[^-]+|mcp-(\d+)-.+\.json)$/;
@@ -13,7 +13,7 @@ function exited(pid) {
     process.kill(pid, 0);
     return false;
   } catch (error) {
-    return error.code === 'ESRCH'; // EPERM means it is running under another account.
+    return error.code === "ESRCH"; // EPERM means it is running under another account.
   }
 }
 
@@ -26,10 +26,17 @@ export async function sweepTokenFiles(dir = os.tmpdir()) {
     try {
       const file = path.join(dir, name);
       const stat = await fs.lstat(file);
-      if (!(pty ? stat.isDirectory() : stat.isFile()) || Date.now() - stat.mtimeMs < MIN_AGE_MS || !exited(Number(pty ?? mcp))) continue;
+      if (
+        !(pty ? stat.isDirectory() : stat.isFile()) ||
+        Date.now() - stat.mtimeMs < MIN_AGE_MS ||
+        !exited(Number(pty ?? mcp))
+      )
+        continue;
       await fs.rm(file, { recursive: Boolean(pty) });
       removed.push(name);
-    } catch { /* Another bridge may be sweeping too; the next start retries. */ }
+    } catch {
+      /* Another bridge may be sweeping too; the next start retries. */
+    }
   }
   return removed;
 }

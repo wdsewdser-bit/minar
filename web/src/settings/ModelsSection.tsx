@@ -3,7 +3,7 @@ import type { createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
 import { ModelChoice, thinkingLabel } from "../ModelChoice.tsx";
 import { ModelPoolDropdown } from "../ModelPool.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
-import { TIER_LABELS, TIER_ORDER, ULTRA_ROLES, setUltraRoleTier } from "../settingsCore.ts";
+import { setUltraRoleTier, TIER_LABELS, TIER_ORDER, ULTRA_ROLES } from "../settingsCore.ts";
 import type { createFieldDrafts } from "../settingsDraft.ts";
 import type {
   ModelListResponse,
@@ -69,7 +69,13 @@ export function ModelsSection(props: ModelsSectionProps) {
                 keepalive={props.keepalive}
                 fields={props.fields}
                 saving={props.saving}
-                bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))}
+                bound={
+                  new Set(
+                    props.tiers.flatMap((t) =>
+                      [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`),
+                    ),
+                  )
+                }
               />
             </div>
           </div>
@@ -89,7 +95,12 @@ export function ModelsSection(props: ModelsSectionProps) {
             onChange={(v) => props.onScope(v as "machine" | "project")}
             options={[
               { value: "machine", label: "本机（所有项目）" },
-              { value: "project", label: "当前项目", disabled: !props.workspaceId, hint: props.workspaceId ? undefined : "请先打开一个项目会话" },
+              {
+                value: "project",
+                label: "当前项目",
+                disabled: !props.workspaceId,
+                hint: props.workspaceId ? undefined : "请先打开一个项目会话",
+              },
             ]}
           />
         </div>
@@ -98,11 +109,16 @@ export function ModelsSection(props: ModelsSectionProps) {
           <p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p>
         </Show>
         <Show when={props.scope === "project" && props.projectTierStatus === "loading"}>
-          <p class="muted" role="status">正在读取项目档位…</p>
+          <p class="muted" role="status">
+            正在读取项目档位…
+          </p>
         </Show>
         <Show when={props.scope === "project" && props.projectTierStatus === "error"}>
           <p class="inline-alert">
-            无法读取项目档位。<button type="button" class="btn-link" onClick={props.onRetryProjectTiers}>重试</button>
+            无法读取项目档位。
+            <button type="button" class="btn-link" onClick={props.onRetryProjectTiers}>
+              重试
+            </button>
           </p>
         </Show>
 
@@ -142,7 +158,10 @@ export function ModelsSection(props: ModelsSectionProps) {
                             if (p) {
                               props.onEditTier(tier, "fallback", {
                                 provider_id: p.provider_id,
-                                model_id: (props.pool?.find((m) => m.provider_id === p.provider_id)?.model_id) ?? p.models[0] ?? "",
+                                model_id:
+                                  props.pool?.find((m) => m.provider_id === p.provider_id)?.model_id ??
+                                  p.models[0] ??
+                                  "",
                                 default_thinking: "off",
                               });
                             }
@@ -188,7 +207,10 @@ export function ModelsSection(props: ModelsSectionProps) {
             <div class="sv2-card-head">
               <div>
                 <h3 class="sv2-card-title">Ultra 协作角色默认档位</h3>
-                <p class="sv2-card-sub">默认档位保存在本机，按上方选定范围预览生效模型。新建 Ultra 主会话或新成员未显式指定档位时使用此处配置。</p>
+                <p class="sv2-card-sub">
+                  默认档位保存在本机，按上方选定范围预览生效模型。新建 Ultra
+                  主会话或新成员未显式指定档位时使用此处配置。
+                </p>
               </div>
             </div>
             <div class="sv2-card-body">

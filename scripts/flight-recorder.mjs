@@ -1,12 +1,12 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 /**
  * Context Flight Recorder (Offline Read-Only)
  * 只读分析 Harness SQLite 数据库中的 usage、run 与 event 数据。
  */
 import { DatabaseSync } from "node:sqlite";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const DEFAULT_DB_PATH = path.join(os.homedir(), ".harness/data/database.sqlite");
@@ -105,11 +105,7 @@ function accumulateBucket(bucket, row) {
   bucket.output_total += num(row.output_total);
   bucket.reasoning_output_subset += num(row.reasoning_output_subset);
   bucket.tokens_saved_by_squash += num(row.tokens_saved_by_squash);
-  bucket.cache_hit_rate = calcCacheHitRate(
-    bucket.cache_read,
-    bucket.input_uncached,
-    bucket.cache_write_total
-  );
+  bucket.cache_hit_rate = calcCacheHitRate(bucket.cache_read, bucket.input_uncached, bucket.cache_write_total);
 }
 
 function emptyEventStats() {
@@ -221,11 +217,7 @@ function classifyAndAccumulateEvent(ev, stats, unclassifiedCounts) {
   }
 }
 
-export function generateFlightReport({
-  dbPath = DEFAULT_DB_PATH,
-  sessionId = null,
-  sinceMs = null,
-} = {}) {
+export function generateFlightReport({ dbPath = DEFAULT_DB_PATH, sessionId = null, sinceMs = null } = {}) {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const usageWhere = [];
@@ -269,7 +261,7 @@ export function generateFlightReport({
         FROM usage u
         LEFT JOIN run r ON u.run_id = r.id
         ${usageWhereSql}
-        ORDER BY u.finalized_at_ms ASC, u.id ASC`
+        ORDER BY u.finalized_at_ms ASC, u.id ASC`,
       )
       .all(...usageParams);
 
@@ -280,11 +272,7 @@ export function generateFlightReport({
           ? row.cache_write_total
           : (row.cache_write_5m ?? 0) + (row.cache_write_1h ?? 0);
       const prefixHash =
-        native.prefix_hash ??
-        native.prefixHash ??
-        native.prefix?.hash ??
-        native.usage?.prefix_hash ??
-        null;
+        native.prefix_hash ?? native.prefixHash ?? native.prefix?.hash ?? native.usage?.prefix_hash ?? null;
 
       return {
         usage_id: row.usage_id,
@@ -306,11 +294,7 @@ export function generateFlightReport({
         output_total: num(row.output_total),
         reasoning_output_subset: num(row.reasoning_output_subset),
         tokens_saved_by_squash: num(row.tokens_saved_by_squash),
-        cache_hit_rate: calcCacheHitRate(
-          row.cache_read,
-          row.input_uncached,
-          cacheWriteTotal
-        ),
+        cache_hit_rate: calcCacheHitRate(row.cache_read, row.input_uncached, cacheWriteTotal),
         prefix_hash: prefixHash,
       };
     });
@@ -334,7 +318,7 @@ export function generateFlightReport({
         `SELECT gseq, stream_id, type, at_ms, run_id, payload_json
         FROM event
         ${eventWhereSql}
-        ORDER BY gseq ASC`
+        ORDER BY gseq ASC`,
       )
       .all(...eventParams);
 
@@ -430,7 +414,9 @@ export function formatMarkdown(report) {
   lines.push("");
   lines.push(`- 数据库: \`${meta.db_path}\``);
   lines.push(`- 会话过滤: ${meta.session_filter ? `\`${meta.session_filter}\`` : "全部"}`);
-  lines.push(`- 起始时间 (since-ms): ${meta.since_ms !== null && meta.since_ms !== undefined ? `${meta.since_ms} (${new Date(meta.since_ms).toISOString()})` : "不限"}`);
+  lines.push(
+    `- 起始时间 (since-ms): ${meta.since_ms !== null && meta.since_ms !== undefined ? `${meta.since_ms} (${new Date(meta.since_ms).toISOString()})` : "不限"}`,
+  );
   lines.push(`- 请求总数: ${meta.total_requests}`);
   lines.push(`- 事件总数: ${meta.total_events}`);
   lines.push("");
@@ -438,10 +424,14 @@ export function formatMarkdown(report) {
   lines.push("## 全局观测汇总");
   lines.push("");
   const ou = overall.usage;
-  lines.push(`- Token 合计: input_uncached=${ou.input_uncached}, cache_read=${ou.cache_read}, cache_write(5m/1h/total)=${ou.cache_write_5m}/${ou.cache_write_1h}/${ou.cache_write_total}, output=${ou.output_total}, reasoning=${ou.reasoning_output_subset}, squash_saved=${ou.tokens_saved_by_squash}`);
+  lines.push(
+    `- Token 合计: input_uncached=${ou.input_uncached}, cache_read=${ou.cache_read}, cache_write(5m/1h/total)=${ou.cache_write_5m}/${ou.cache_write_1h}/${ou.cache_write_total}, output=${ou.output_total}, reasoning=${ou.reasoning_output_subset}, squash_saved=${ou.tokens_saved_by_squash}`,
+  );
   lines.push(`- 整体缓存命中率: ${fmtRate(ou.cache_hit_rate)}`);
   const oe = overall.events;
-  lines.push(`- 事件观测计数: 换窗=${oe.window_switch_count}, 回退=${oe.rewind_count}, 保活=${oe.keepalive_count}, 模型/档位切换=${oe.model_or_tier_switch_count}, 重试=${oe.retry_count}, 错误=${oe.error_count}, run(成功/失败/取消)=${oe.run_succeeded_count}/${oe.run_failed_count}/${oe.run_cancelled_count}, 工具结果字符数=${oe.tool_result_chars} (含body事件=${oe.tool_result_events_with_body})`);
+  lines.push(
+    `- 事件观测计数: 换窗=${oe.window_switch_count}, 回退=${oe.rewind_count}, 保活=${oe.keepalive_count}, 模型/档位切换=${oe.model_or_tier_switch_count}, 重试=${oe.retry_count}, 错误=${oe.error_count}, run(成功/失败/取消)=${oe.run_succeeded_count}/${oe.run_failed_count}/${oe.run_cancelled_count}, 工具结果字符数=${oe.tool_result_chars} (含body事件=${oe.tool_result_events_with_body})`,
+  );
   lines.push("");
 
   lines.push("## 按会话汇总");
@@ -452,14 +442,20 @@ export function formatMarkdown(report) {
     lines.push(`### 会话 \`${s.session_id}\``);
     lines.push("");
     lines.push(`- 请求数: ${u.request_count} | 整体命中率: ${fmtRate(u.cache_hit_rate)}`);
-    lines.push(`- Token 合计: input_uncached=${u.input_uncached}, cache_read=${u.cache_read}, cache_write(5m/1h/total)=${u.cache_write_5m}/${u.cache_write_1h}/${u.cache_write_total}, output=${u.output_total}, reasoning=${u.reasoning_output_subset}`);
-    lines.push(`- 事件计数: 换窗=${e.window_switch_count}, 回退=${e.rewind_count}, 保活=${e.keepalive_count}, 模型/档位切换=${e.model_or_tier_switch_count}, 重试=${e.retry_count}, 错误=${e.error_count}, run(成功/失败/取消)=${e.run_succeeded_count}/${e.run_failed_count}/${e.run_cancelled_count}, 工具结果字符数=${e.tool_result_chars}`);
+    lines.push(
+      `- Token 合计: input_uncached=${u.input_uncached}, cache_read=${u.cache_read}, cache_write(5m/1h/total)=${u.cache_write_5m}/${u.cache_write_1h}/${u.cache_write_total}, output=${u.output_total}, reasoning=${u.reasoning_output_subset}`,
+    );
+    lines.push(
+      `- 事件计数: 换窗=${e.window_switch_count}, 回退=${e.rewind_count}, 保活=${e.keepalive_count}, 模型/档位切换=${e.model_or_tier_switch_count}, 重试=${e.retry_count}, 错误=${e.error_count}, run(成功/失败/取消)=${e.run_succeeded_count}/${e.run_failed_count}/${e.run_cancelled_count}, 工具结果字符数=${e.tool_result_chars}`,
+    );
 
     const purposes = Object.entries(u ? s.by_purpose : {});
     if (purposes.length > 0) {
       lines.push("- 按 purpose 分组:");
       for (const [p, b] of purposes) {
-        lines.push(`  - ${p}: req=${b.request_count}, in=${b.input_uncached}, cache_read=${b.cache_read}, cache_write=${b.cache_write_total}, out=${b.output_total}, 命中率=${fmtRate(b.cache_hit_rate)}`);
+        lines.push(
+          `  - ${p}: req=${b.request_count}, in=${b.input_uncached}, cache_read=${b.cache_read}, cache_write=${b.cache_write_total}, out=${b.output_total}, 命中率=${fmtRate(b.cache_hit_rate)}`,
+        );
       }
     }
 
@@ -467,7 +463,9 @@ export function formatMarkdown(report) {
     if (models.length > 0) {
       lines.push("- 按模型分组:");
       for (const [m, b] of models) {
-        lines.push(`  - ${m}: req=${b.request_count}, in=${b.input_uncached}, cache_read=${b.cache_read}, cache_write=${b.cache_write_total}, out=${b.output_total}, 命中率=${fmtRate(b.cache_hit_rate)}`);
+        lines.push(
+          `  - ${m}: req=${b.request_count}, in=${b.input_uncached}, cache_read=${b.cache_read}, cache_write=${b.cache_write_total}, out=${b.output_total}, 命中率=${fmtRate(b.cache_hit_rate)}`,
+        );
       }
     }
     lines.push("");
@@ -559,7 +557,9 @@ function parseCliArgs(argv) {
     } else if (arg === "--json") {
       opts.json = true;
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: node scripts/flight-recorder.mjs [--db <path>] [--session <id>] [--since-ms <n>] [--out <path>] [--json]");
+      console.log(
+        "Usage: node scripts/flight-recorder.mjs [--db <path>] [--session <id>] [--since-ms <n>] [--out <path>] [--json]",
+      );
       process.exit(0);
     } else {
       throw new Error(`未知参数: ${arg}`);

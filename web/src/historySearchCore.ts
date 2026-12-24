@@ -37,11 +37,19 @@ export function historyHitText(hit: HistorySearchHit): [string, string, string] 
   return [snippet.slice(0, start), snippet.slice(start, end), snippet.slice(end)];
 }
 
-export function searchSessionHistory(client: HistoryClient, sessionId: string, raw: string, cursor?: string): Promise<HistorySearchResult> {
+export function searchSessionHistory(
+  client: HistoryClient,
+  sessionId: string,
+  raw: string,
+  cursor?: string,
+): Promise<HistorySearchResult> {
   const query = historyQuery(raw);
   if (!query) return Promise.reject(new Error("请输入 2–128 个字符"));
   return client.call<HistorySearchResult>("history.search", {
-    session_id: sessionId, query, limit: 20, ...(cursor ? { cursor } : {}),
+    session_id: sessionId,
+    query,
+    limit: 20,
+    ...(cursor ? { cursor } : {}),
   });
 }
 
@@ -50,29 +58,50 @@ export interface HistoryTextPage {
   next_offset: number | null;
 }
 
-export async function readHistoryText(client: HistoryClient, sessionId: string, hit: HistorySearchHit, offset: number): Promise<HistoryTextPage> {
+export async function readHistoryText(
+  client: HistoryClient,
+  sessionId: string,
+  hit: HistorySearchHit,
+  offset: number,
+): Promise<HistoryTextPage> {
   const result = await client.call<HistoryTextPage>("message.content", {
-    session_id: sessionId, message_id: hit.message_id, offset, limit: 8192,
+    session_id: sessionId,
+    message_id: hit.message_id,
+    offset,
+    limit: 8192,
   });
-  if (typeof result.text !== "string" || (result.next_offset !== null &&
-    (!Number.isSafeInteger(result.next_offset) || result.next_offset <= offset))) {
+  if (
+    typeof result.text !== "string" ||
+    (result.next_offset !== null && (!Number.isSafeInteger(result.next_offset) || result.next_offset <= offset))
+  ) {
     throw new Error("正文分页无效");
   }
   return result;
 }
 
-export async function readHistoryAnchor(client: HistoryClient, sessionId: string, hit: HistorySearchHit): Promise<HistoryTextPage> {
+export async function readHistoryAnchor(
+  client: HistoryClient,
+  sessionId: string,
+  hit: HistorySearchHit,
+): Promise<HistoryTextPage> {
   if (!/^[1-9]\d*$/.test(hit.seq)) throw new Error("历史位置无效");
   const seq = BigInt(hit.seq);
   const page = await client.call<{ events: DurableEvent[] }>("session.events", {
-    session_id: sessionId, after_seq: (seq - 1n).toString(), before_seq: (seq + 1n).toString(),
-    limit: 1, bounded: true, timeline_v1: true,
+    session_id: sessionId,
+    after_seq: (seq - 1n).toString(),
+    before_seq: (seq + 1n).toString(),
+    limit: 1,
+    bounded: true,
+    timeline_v1: true,
   });
-  const found = page.events.find(e => e.stream_id === sessionId && e.seq === hit.seq &&
-    e.data.message_id === hit.message_id && (
-      (e.type === "input.enqueued" && hit.role === "user" && (e.data.role === "user" || e.data.role == null)) ||
-      (e.type === "message.finalized" && e.data.role === hit.role)
-    ));
+  const found = page.events.find(
+    (e) =>
+      e.stream_id === sessionId &&
+      e.seq === hit.seq &&
+      e.data.message_id === hit.message_id &&
+      ((e.type === "input.enqueued" && hit.role === "user" && (e.data.role === "user" || e.data.role == null)) ||
+        (e.type === "message.finalized" && e.data.role === hit.role)),
+  );
   // Do not turn a stale/deleted hit into a read of whichever message is nearby.
   if (!found) throw new Error("找不到这条历史消息，可能已被删除。请重新搜索。");
   if (typeof found.data.text !== "string" || found.data.content_deferred === true) {
@@ -81,7 +110,11 @@ export async function readHistoryAnchor(client: HistoryClient, sessionId: string
   return { text: found.data.text, next_offset: null };
 }
 
-export interface HistoryTarget { session_id: string; title: string; cursor?: string }
+export interface HistoryTarget {
+  session_id: string;
+  title: string;
+  cursor?: string;
+}
 export type ScopedHit = HistorySearchHit & { target: HistoryTarget };
 /**
  * No global query on the server. A user-selected cross-session search walks
@@ -89,7 +122,10 @@ export type ScopedHit = HistorySearchHit & { target: HistoryTarget };
  * A sparse page is not EOF. Cursors never leave their original session.
  */
 export async function searchHistoryBatch(
-  client: HistoryClient, text: string, targets: readonly HistoryTarget[], current: () => boolean,
+  client: HistoryClient,
+  text: string,
+  targets: readonly HistoryTarget[],
+  current: () => boolean,
 ) {
   const remaining = [...targets];
   const hits: ScopedHit[] = [];
@@ -103,8 +139,8 @@ export async function searchHistoryBatch(
       if (!current()) return;
       if (target.cursor && page.next_cursor === target.cursor) throw new Error("搜索游标没有前进，请重新搜索。");
       skipped += page.skipped_messages;
-      for (const hit of page.hits) hits.push({...hit, target});
-      if (page.next_cursor) remaining.push({...target, cursor:page.next_cursor});
+      for (const hit of page.hits) hits.push({ ...hit, target });
+      if (page.next_cursor) remaining.push({ ...target, cursor: page.next_cursor });
       if (targets.length === 1 && hits.length) break;
     } catch (e) {
       if (!current()) return;
@@ -112,5 +148,5 @@ export async function searchHistoryBatch(
       failed.push(target);
     }
   }
-  return {remaining, hits, skipped, failed};
+  return { remaining, hits, skipped, failed };
 }

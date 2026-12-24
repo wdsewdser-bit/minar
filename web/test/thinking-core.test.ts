@@ -1,5 +1,5 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 import { normalizeThinking, thinkingBlocks, thinkingPreview } from "../src/thinkingCore.ts";
 
 // 线上：推理摘要各段首尾相连，标题挤成一行且粗体标记原样露出 / Live bug: summary parts ran together with raw bold markers.
@@ -47,6 +47,9 @@ test("an unfinished streaming title does not break and the preview drops the mar
 test("preview shows the first title when done and the latest title while streaming", () => {
   assert.equal(thinkingPreview(glued), "正在检查工作区");
   assert.equal(thinkingPreview(glued, true), "Removing key");
-  assert.equal(thinkingPreview("After second tool: streaming reasoning.", true), "After second tool: streaming reasoning.");
+  assert.equal(
+    thinkingPreview("After second tool: streaming reasoning.", true),
+    "After second tool: streaming reasoning.",
+  );
   assert.equal(thinkingPreview("x".repeat(100)).length, 81);
 });

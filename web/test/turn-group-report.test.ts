@@ -1,14 +1,24 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "./viteServer.ts";
-import solidPlugin from "vite-plugin-solid";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
+import solidPlugin from "vite-plugin-solid";
 import { turnFlow } from "../src/turnCore.ts";
-import { isFoldOpen, setFoldOpen } from "../src/uiCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
+import { isFoldOpen, setFoldOpen } from "../src/uiCore.ts";
+import { createServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
-  ({ event_id: String(seq), gseq: String(seq), seq: String(seq), stream_id: "s1", run_id, event_version: 1, at_ms: seq, type, data }) as unknown as DurableEvent;
+  ({
+    event_id: String(seq),
+    gseq: String(seq),
+    seq: String(seq),
+    stream_id: "s1",
+    run_id,
+    event_version: 1,
+    at_ms: seq,
+    type,
+    data,
+  }) as unknown as DurableEvent;
 
 const vite = await createServer({
   configFile: false,
@@ -20,7 +30,9 @@ const vite = await createServer({
   server: { middlewareMode: true, ws: false, watch: null },
 });
 
-test.after(async () => { await vite.close(); });
+test.after(async () => {
+  await vite.close();
+});
 
 const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
 
@@ -44,15 +56,29 @@ test("turnFlow groups consecutive tool+reasoning and separates on report and tex
     ev(3, "message.part", { message_id: "m1", kind: "reasoning", text: "先定位文件" }),
     ev(4, "tool.state", { call_id: "c1", name: "glob", state: "completed", rationale: "搜索相关源码" }),
     ev(5, "tool.state", { call_id: "c2", name: "read", state: "completed", rationale: "读取核心逻辑" }),
-    ev(6, "tool.state", { call_id: "rep1", name: "report", state: "running", arguments: { text: "已完成定位，准备修改。" } }),
-    ev(7, "tool.state", { call_id: "rep1", name: "report", state: "completed", arguments: { text: "已完成定位，准备修改。" }, output: "ok" }),
+    ev(6, "tool.state", {
+      call_id: "rep1",
+      name: "report",
+      state: "running",
+      arguments: { text: "已完成定位，准备修改。" },
+    }),
+    ev(7, "tool.state", {
+      call_id: "rep1",
+      name: "report",
+      state: "completed",
+      arguments: { text: "已完成定位，准备修改。" },
+      output: "ok",
+    }),
     ev(8, "tool.state", { call_id: "c3", name: "edit", state: "completed", rationale: "修复边界条件" }),
     ev(9, "tool.state", { call_id: "c4", name: "bash", state: "completed", rationale: "运行单元测试" }),
     ev(10, "message.part", { message_id: "m1", kind: "text", text: "全部完成。" }),
   ];
 
   const flow = turnFlow(events);
-  assert.deepEqual(flow.map((s) => s.kind), ["group", "report", "group", "text"]);
+  assert.deepEqual(
+    flow.map((s) => s.kind),
+    ["group", "report", "group", "text"],
+  );
   assert.equal((flow[0] as { callId: string }).callId, "c1");
   assert.equal((flow[0] as { items: unknown[] }).items.length, 3);
   assert.equal((flow[1] as { text: string }).text, "已完成定位，准备修改。");
@@ -91,7 +117,13 @@ test("renders report outside group as progress text (not tool card), and old ses
     ev(3, "message.part", { message_id: "m1", kind: "reasoning", text: "思考中" }),
     ev(4, "tool.state", { call_id: "c1", name: "read", state: "completed", rationale: "读取文件 A" }),
     ev(5, "tool.state", { call_id: "c2", name: "grep", state: "completed", rationale: "搜索符号 B" }),
-    ev(6, "tool.state", { call_id: "rep1", name: "report", state: "completed", arguments: { text: "已找到问题根因，接下来运行测试。" }, output: "ok" }),
+    ev(6, "tool.state", {
+      call_id: "rep1",
+      name: "report",
+      state: "completed",
+      arguments: { text: "已找到问题根因，接下来运行测试。" },
+      output: "ok",
+    }),
     ev(7, "message.part", { message_id: "m1", kind: "text", text: "已修复。" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: makeSession(eventsWithReport) }));
@@ -161,7 +193,10 @@ test("turnFlow with isPinnedOutside keeps standalone-expanded item outside group
   const flow = turnFlow(events, {
     isPinnedOutside: (seg) => seg.kind === "reasoning" && pinned.has(seg.key),
   });
-  assert.deepEqual(flow.map((s) => s.kind), ["reasoning", "group"]);
+  assert.deepEqual(
+    flow.map((s) => s.kind),
+    ["reasoning", "group"],
+  );
   assert.equal((flow[0] as { text: string }).text, "独立思考");
   assert.equal((flow[1] as { items: unknown[] }).items.length, 4);
 });

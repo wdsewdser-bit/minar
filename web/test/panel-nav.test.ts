@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allAgentsStep, backLabel, createPanelNav, openStep, panelHistoryState, panelTab, readPanelStack, selectTabStep, sessionSwitchStep, type PanelStack, type PanelView } from "../src/panelNav.ts";
+import {
+  allAgentsStep,
+  backLabel,
+  createPanelNav,
+  openStep,
+  type PanelStack,
+  type PanelView,
+  panelHistoryState,
+  panelTab,
+  readPanelStack,
+  selectTabStep,
+  sessionSwitchStep,
+} from "../src/panelNav.ts";
 
 const ledger: PanelView = { kind: "ledger" };
 const agents: PanelView = { kind: "agents" };
@@ -13,15 +25,33 @@ function fakeHistory() {
   const queued: number[] = [];
   return {
     entries,
-    get index() { return index; },
-    get state() { return entries[index]; },
-    pushState(data: unknown) { entries.splice(index + 1); entries.push(structuredClone(data)); index += 1; },
-    replaceState(data: unknown) { entries[index] = structuredClone(data); },
-    go(delta: number) { queued.push(delta); },
-    flush(popstate: (state: unknown) => void) {
-      for (const delta of queued.splice(0)) { index = Math.max(0, Math.min(entries.length - 1, index + delta)); popstate(entries[index]); }
+    get index() {
+      return index;
     },
-    userBack(popstate: (state: unknown) => void) { index = Math.max(0, index - 1); popstate(entries[index]); },
+    get state() {
+      return entries[index];
+    },
+    pushState(data: unknown) {
+      entries.splice(index + 1);
+      entries.push(structuredClone(data));
+      index += 1;
+    },
+    replaceState(data: unknown) {
+      entries[index] = structuredClone(data);
+    },
+    go(delta: number) {
+      queued.push(delta);
+    },
+    flush(popstate: (state: unknown) => void) {
+      for (const delta of queued.splice(0)) {
+        index = Math.max(0, Math.min(entries.length - 1, index + delta));
+        popstate(entries[index]);
+      }
+    },
+    userBack(popstate: (state: unknown) => void) {
+      index = Math.max(0, index - 1);
+      popstate(entries[index]);
+    },
     queued,
   };
 }
@@ -30,7 +60,13 @@ function setup() {
   const history = fakeHistory();
   const changes: Array<{ stack: PanelStack; how: string }> = [];
   const timers: Array<() => void> = [];
-  const nav = createPanelNav({ history, token: "t1", onChange: (stack, _previous, how) => changes.push({ stack, how }), setTimer: (fn) => timers.push(fn), clearTimer: () => {} });
+  const nav = createPanelNav({
+    history,
+    token: "t1",
+    onChange: (stack, _previous, how) => changes.push({ stack, how }),
+    setTimer: (fn) => timers.push(fn),
+    clearTimer: () => {},
+  });
   const flush = () => history.flush((state) => nav.popstate(state));
   return { history, nav, changes, timers, flush };
 }
@@ -40,10 +76,17 @@ test("list to detail and back keeps one history entry per level", () => {
   assert.equal(nav.open(agents), true);
   assert.equal(nav.open(child("c1")), true);
   assert.equal(history.index, 2);
-  assert.deepEqual(nav.stack().map((v) => v.kind), ["agents", "agent"]);
+  assert.deepEqual(
+    nav.stack().map((v) => v.kind),
+    ["agents", "agent"],
+  );
   assert.equal(backLabel(nav.stack()), "返回列表");
   nav.back();
-  assert.deepEqual(nav.stack().map((v) => v.kind), ["agents", "agent"], "state only changes on popstate");
+  assert.deepEqual(
+    nav.stack().map((v) => v.kind),
+    ["agents", "agent"],
+    "state only changes on popstate",
+  );
   flush();
   assert.deepEqual(nav.stack(), [agents]);
   assert.equal(history.index, 1);

@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { renderToString } from "solid-js/web";
-import { createServer } from "./viteServer.ts";
 import solid from "vite-plugin-solid";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { FirstSession } from "../src/firstSessionCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient } from "../src/rpcCore.ts";
 import type { SessionView } from "../src/types.ts";
+import { createServer } from "./viteServer.ts";
 
 // 1) SSR Vite server: compiles and renders the real <App /> component.
 const ssrVite = await createServer({
@@ -42,7 +42,8 @@ after(async () => {
 const { App } = await ssrVite.ssrLoadModule("/src/App.tsx");
 
 const solidReactive = await reactiveVite.ssrLoadModule("solid-js");
-const { createAppStore, createLogMemo, isMethodUnsupported, partitionSessions } = await reactiveVite.ssrLoadModule("/src/state.tsx");
+const { createAppStore, createLogMemo, isMethodUnsupported, partitionSessions } =
+  await reactiveVite.ssrLoadModule("/src/state.tsx");
 const { createSafeRpc } = await reactiveVite.ssrLoadModule("/src/appRpc.ts");
 const { useAuth } = await reactiveVite.ssrLoadModule("/src/hooks/useAuth.ts");
 const { useRpcBootstrap } = await reactiveVite.ssrLoadModule("/src/hooks/useRpcBootstrap.ts");
@@ -99,10 +100,9 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
         const { state, dispatch } = createAppStore();
         const safeRpc = createSafeRpc(dispatch);
         const client = new HarnessRpcClient({ url: "ws://127.0.0.1:8787/rpc" });
-        (client as unknown as { mutate: (method: string, params: Record<string, unknown>) => Promise<{ seq: string }> }).mutate = async (
-          method,
-          params,
-        ) => {
+        (
+          client as unknown as { mutate: (method: string, params: Record<string, unknown>) => Promise<{ seq: string }> }
+        ).mutate = async (method, params) => {
           mutateCalls.push({ method, params });
           return { seq: "2" };
         };
@@ -131,7 +131,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
         const ready = createMemo(() => !!auth.authSession() && state().connection.status === "connected");
         const activeSession = createMemo(() => {
           const sid = state().activeSessionId;
-          return sid ? state().sessions[sid] ?? null : null;
+          return sid ? (state().sessions[sid] ?? null) : null;
         });
         const activeSessionId = createMemo(() => activeSession()?.session_id ?? null);
         const activeEvents = createLogMemo(() => activeSession()?.events ?? []);
@@ -140,7 +140,9 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
         const running = () => !!activeSession()?.activeRunId;
         const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
         const activeSessions = createMemo(() => partitionedSessions().active);
-        const canManage = createMemo(() => (state().connection.device?.scopes ?? auth.authSession()?.scopes ?? []).includes("manage"));
+        const canManage = createMemo(() =>
+          (state().connection.device?.scopes ?? auth.authSession()?.scopes ?? []).includes("manage"),
+        );
         const isUnsupported = (method: string) =>
           isMethodUnsupported(state().connection.advertisedMethods, state().connection.unsupportedMethods, method);
 
@@ -173,7 +175,10 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           refreshSessionDirectory: async () => true,
           purgeSessionCaches: () => {},
           setSessionFilter,
-          leaveSettings: () => { setView("chat"); return true; },
+          leaveSettings: () => {
+            setView("chat");
+            return true;
+          },
           setSheet,
           setUsageRefreshPending: (pending: boolean) => {
             if (!initialized) setUsageRefreshCallsDuringInit += 1;
@@ -182,7 +187,11 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           setActionFeedback,
         });
 
-        assert.equal(setUsageRefreshCallsDuringInit, 0, "useSessionCrud must never call setUsageRefreshPending synchronously during init");
+        assert.equal(
+          setUsageRefreshCallsDuringInit,
+          0,
+          "useSessionCrud must never call setUsageRefreshPending synchronously during init",
+        );
 
         const usage = useUsagePolling({
           client,
@@ -245,7 +254,10 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
 
         // Synchronous memos must be immediately valid (never undefined).
         const cacheState = usage.promptCacheState();
-        assert.ok(cacheState && typeof cacheState === "object", "promptCacheState() must be defined immediately after init");
+        assert.ok(
+          cacheState && typeof cacheState === "object",
+          "promptCacheState() must be defined immediately after init",
+        );
         assert.equal(cacheState.status, "unknown");
         assert.equal(cacheState.remainingMs, null);
         assert.equal(usage.contextUsage(), undefined);
@@ -407,11 +419,12 @@ test("refreshing the quota asks for a new reading once and stays busy until it a
       try {
         const { state, dispatch } = createAppStore();
         const client = new HarnessRpcClient({ url: "ws://127.0.0.1:8787/rpc" });
-        (client as unknown as { call: (method: string, params: Record<string, unknown>) => Promise<unknown> }).call = async (method, params) => {
-          assert.equal(method, "usage.get");
-          calls.push(params);
-          return replies[calls.length - 1] ?? {};
-        };
+        (client as unknown as { call: (method: string, params: Record<string, unknown>) => Promise<unknown> }).call =
+          async (method, params) => {
+            assert.equal(method, "usage.get");
+            calls.push(params);
+            return replies[calls.length - 1] ?? {};
+          };
         const usage = useUsagePolling({
           client,
           safeRpc: createSafeRpc(dispatch),
@@ -440,7 +453,13 @@ test("refreshing the quota asks for a new reading once and stays busy until it a
 
 test("the session cache totals come from usage.get and are dropped when another session opens", async () => {
   const { createRoot } = solidReactive;
-  const totals = { input_tokens: 1_000, uncached_input_tokens: 200, output_tokens: 50, cache_read_tokens: 800, cache_hit_rate: 0.8 };
+  const totals = {
+    input_tokens: 1_000,
+    uncached_input_tokens: 200,
+    output_tokens: 50,
+    cache_read_tokens: 800,
+    cache_hit_rate: 0.8,
+  };
   await withStubDocument(() =>
     createRoot(async (dispose: () => void) => {
       try {

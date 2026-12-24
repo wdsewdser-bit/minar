@@ -1,8 +1,8 @@
-import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "./viteServer.ts";
-import solid from "vite-plugin-solid";
+import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
+import solid from "vite-plugin-solid";
+import { visionNotice } from "../src/attachmentsCore.ts";
 import {
   displayTarget,
   foldProviderModels,
@@ -10,11 +10,11 @@ import {
   modelLabel,
   modelVisionSupport,
   normalizeTarget,
-  thinkingChoices,
   type ProviderStatus,
+  thinkingChoices,
 } from "../src/providerCore.ts";
-import { visionNotice } from "../src/attachmentsCore.ts";
 import type { ModelPoolItem } from "../src/types.ts";
+import { createServer } from "./viteServer.ts";
 
 const vite = await createServer({
   configFile: false,
@@ -60,8 +60,14 @@ test("web folds -high/-low/-medium variants across providers and keeps non-varia
   };
   assert.deepEqual(modelChoices(resolved), resolved.folded_models);
   assert.deepEqual(thinkingChoices(resolved, "gemini-4-argon"), ["low", "high"]);
-  assert.equal(normalizeTarget({ provider_id: "custom", model_id: "model-low", default_thinking: "off" }, resolved).model_id, "model-low");
-  assert.deepEqual(displayTarget({ provider_id: "custom", model_id: "gemini-4-argon-high", default_thinking: "off" }, resolved), { provider_id: "custom", model_id: "gemini-4-argon", default_thinking: "high" });
+  assert.equal(
+    normalizeTarget({ provider_id: "custom", model_id: "model-low", default_thinking: "off" }, resolved).model_id,
+    "model-low",
+  );
+  assert.deepEqual(
+    displayTarget({ provider_id: "custom", model_id: "gemini-4-argon-high", default_thinking: "off" }, resolved),
+    { provider_id: "custom", model_id: "gemini-4-argon", default_thinking: "high" },
+  );
 });
 
 test("web uses server unified pool capabilities for display name, thinking levels, and vision", () => {

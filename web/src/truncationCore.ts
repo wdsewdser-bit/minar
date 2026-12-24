@@ -5,12 +5,23 @@
 import type { DurableEvent } from "./types.ts";
 
 /** 表示“输出到上限被截断”的结束原因 / Finish reasons that mean the answer hit an output limit. */
-const TRUNCATED_REASONS = new Set(["max_tokens", "max_output_tokens", "length", "truncated", "output_limit", "token_limit", "max_turn_tokens"]);
+const TRUNCATED_REASONS = new Set([
+  "max_tokens",
+  "max_output_tokens",
+  "length",
+  "truncated",
+  "output_limit",
+  "token_limit",
+  "max_turn_tokens",
+]);
 const REASON_FIELDS = ["truncation", "reason", "stop_reason", "finish_reason", "truncation_reason"] as const;
 
 export const CONTINUE_TEXT = "继续";
 
-export interface TruncationInfo { runId: string; reason: string }
+export interface TruncationInfo {
+  runId: string;
+  reason: string;
+}
 
 /** 单条 run.finished 是否截断；返回原因（可读文字由调用方决定）/ Whether one run.finished payload reports truncation. */
 export function runTruncationReason(data: Record<string, unknown> | undefined): string | null {
@@ -38,5 +49,7 @@ export function turnTruncation(events: readonly DurableEvent[]): TruncationInfo 
 }
 
 export function truncationLabel(reason: string): string {
-  return /max_tokens|max_output_tokens|length|output_limit|token_limit/i.test(reason) ? "回答到达输出上限被截断" : "回答被截断";
+  return /max_tokens|max_output_tokens|length|output_limit|token_limit/i.test(reason)
+    ? "回答到达输出上限被截断"
+    : "回答被截断";
 }

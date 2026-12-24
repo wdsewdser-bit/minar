@@ -4,6 +4,7 @@ import type { CacheKeepaliveStatus } from "../cacheKeepaliveCore.ts";
 import type { HarnessRpcClient } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
 import { fetchSystemHealthRpc, normalizeSystemHealth, type SystemHealthInfo } from "../systemHealth.ts";
+import { parseTurnUsage, selectContextUsage } from "../turnCore.ts";
 import type {
   AppState,
   ContextUsage,
@@ -16,8 +17,7 @@ import type {
   TurnUsageSummary,
   UsageResult,
 } from "../types.ts";
-import { parseTurnUsage, selectContextUsage } from "../turnCore.ts";
-import { resolvePromptCacheState, type PromptCacheState } from "../usageCore.ts";
+import { type PromptCacheState, resolvePromptCacheState } from "../usageCore.ts";
 import { visibleClock, visibleTimer } from "../visibility.ts";
 import { supportsRpcMethod } from "../workbenchRpc.ts";
 
@@ -76,7 +76,12 @@ export function useUsagePolling(opts: {
     const ka = res.cache_keepalive ?? null;
     setCacheKeepalive(ka);
     setServerCacheMeta({
-      cacheStatus: typeof res.cache_status === "string" ? res.cache_status : typeof ka?.cache_status === "string" ? ka.cache_status : null,
+      cacheStatus:
+        typeof res.cache_status === "string"
+          ? res.cache_status
+          : typeof ka?.cache_status === "string"
+            ? ka.cache_status
+            : null,
       lastActivityMs:
         typeof res.cache_last_activity_ms === "number"
           ? res.cache_last_activity_ms
@@ -116,10 +121,12 @@ export function useUsagePolling(opts: {
 
   const fetchUsageOnce = async (connection = opts.client.initResult, refresh = false) => {
     const usageSession = opts.state().activeSessionId;
-    const res = await opts.client.call<Partial<UsageResult> & {
-      quota_buckets?: QuotaBucketStatus[];
-      refreshing?: boolean;
-    }>("usage.get", { session_id: usageSession ?? undefined, ...(refresh ? { refresh: true } : {}) });
+    const res = await opts.client.call<
+      Partial<UsageResult> & {
+        quota_buckets?: QuotaBucketStatus[];
+        refreshing?: boolean;
+      }
+    >("usage.get", { session_id: usageSession ?? undefined, ...(refresh ? { refresh: true } : {}) });
     if (connection !== opts.client.initResult || usageSession !== opts.state().activeSessionId) return;
     if (res?.refreshing || res?.turn_quota?.pending) setUsageRefreshPending(true);
     if (res) {
@@ -189,15 +196,22 @@ export function useUsagePolling(opts: {
     onCleanup(visibleClock(() => setSidebarNowMs(Date.now()), 30_000));
     const timer = visibleTimer(() => {
       const pollIntervalMs = opts.running() ? 3_000 : 15_000;
-      if (opts.client.isConnected && (usageRefreshPending() || Date.now() - lastUsagePoll > pollIntervalMs) && !usageBusy) {
+      if (
+        opts.client.isConnected &&
+        (usageRefreshPending() || Date.now() - lastUsagePoll > pollIntervalMs) &&
+        !usageBusy
+      ) {
         usageBusy = true;
         lastUsagePoll = Date.now();
         const usageSession = opts.state().activeSessionId;
         const usageConnection = opts.client.initResult;
-        void opts.client.call<Partial<UsageResult> & {
-          quota_buckets?: QuotaBucketStatus[];
-          refreshing?: boolean;
-        }>("usage.get", { session_id: usageSession ?? undefined })
+        void opts.client
+          .call<
+            Partial<UsageResult> & {
+              quota_buckets?: QuotaBucketStatus[];
+              refreshing?: boolean;
+            }
+          >("usage.get", { session_id: usageSession ?? undefined })
           .then((res) => {
             if (usageConnection !== opts.client.initResult || usageSession !== opts.state().activeSessionId) return;
             applyUsage(res);
@@ -218,7 +232,9 @@ export function useUsagePolling(opts: {
             setUsageRefreshPending(!!(res.refreshing || res.turn_quota?.pending));
           })
           .catch(() => setUsageRefreshPending(false))
-          .finally(() => { usageBusy = false; });
+          .finally(() => {
+            usageBusy = false;
+          });
       }
     }, 1000);
     onCleanup(timer);
@@ -261,20 +277,14 @@ export function useUsagePolling(opts: {
   const modelDefaultTtlSecs = createMemo(() => {
     const t = opts.currentTarget();
     if (!t.provider_id || !t.model_id) return null;
-    const item = opts.state().availableModels.find(
-      (m) => m.provider_id === t.provider_id && m.model_id === t.model_id,
-    );
+    const item = opts.state().availableModels.find((m) => m.provider_id === t.provider_id && m.model_id === t.model_id);
     return typeof item?.default_cache_ttl_secs === "number" && item.default_cache_ttl_secs > 0
       ? item.default_cache_ttl_secs
       : null;
   });
 
   const contextUsage = createMemo(() =>
-    selectContextUsage(
-      opts.activeSession()?.contextUsage,
-      opts.activeSession()?.contextUsageSeq,
-      usageContext(),
-    ),
+    selectContextUsage(opts.activeSession()?.contextUsage, opts.activeSession()?.contextUsageSeq, usageContext()),
   );
 
   const promptCacheState = createMemo<PromptCacheState>(() => {

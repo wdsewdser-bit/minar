@@ -16,7 +16,10 @@
   font-size: 11px;
   color: var(--sub);
   text-align: left;
-  transition: border-color 0.14s, background 0.14s, color 0.14s;
+  transition:
+    border-color 0.14s,
+    background 0.14s,
+    color 0.14s;
 }
 .health-dock:hover {
   border-color: var(--line-strong);
@@ -40,8 +43,12 @@
   flex: none;
   background: var(--ok);
 }
-.health-dot.warn { background: var(--attn); }
-.health-dot.critical { background: var(--danger); }
+.health-dot.warn {
+  background: var(--attn);
+}
+.health-dot.critical {
+  background: var(--danger);
+}
 
 .origin-tag {
   color: var(--ac-text);
@@ -99,7 +106,9 @@
   color: var(--mute);
   flex: 0 1 268px;
   min-width: 210px;
-  transition: border-color 0.14s, box-shadow 0.14s;
+  transition:
+    border-color 0.14s,
+    box-shadow 0.14s;
 }
 .sv2-search:focus-within {
   border-color: var(--ac-border);
@@ -117,7 +126,9 @@
   font-size: 12.5px;
   color: var(--text);
 }
-.sv2-search input::placeholder { color: var(--mute); }
+.sv2-search input::placeholder {
+  color: var(--mute);
+}
 .sv2-search-clear {
   width: 22px;
   height: 22px;
@@ -279,7 +290,10 @@
   border: 1px solid var(--line);
   text-align: left;
   color: var(--text);
-  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+  transition:
+    border-color 0.14s,
+    background 0.14s,
+    box-shadow 0.14s;
 }
 .sv2-preset-card:hover:not(:disabled) {
   border-color: var(--line-strong);
@@ -346,9 +360,18 @@
   gap: 8px;
   font-size: 12px;
 }
-.sv2-metric-k { color: var(--sub); font-weight: 550; }
-.sv2-metric-v { color: var(--text); font-weight: 600; }
-.sv2-metric-sub { font-size: 11px; color: var(--mute); }
+.sv2-metric-k {
+  color: var(--sub);
+  font-weight: 550;
+}
+.sv2-metric-v {
+  color: var(--text);
+  font-weight: 600;
+}
+.sv2-metric-sub {
+  font-size: 11px;
+  color: var(--mute);
+}
 .sv2-bar {
   height: 5px;
   border-radius: 99px;
@@ -361,8 +384,12 @@
   border-radius: 99px;
   background: var(--ac);
 }
-.sv2-bar > i.sev-warn { background: var(--attn); }
-.sv2-bar > i.sev-critical { background: var(--danger); }
+.sv2-bar > i.sev-warn {
+  background: var(--attn);
+}
+.sv2-bar > i.sev-critical {
+  background: var(--danger);
+}
 
 /* ---------- Models & 4-Tier 2x2 Grid ---------- */
 .sv2-tier-grid {
@@ -473,7 +500,9 @@
   border: 1px solid var(--line);
   text-align: left;
   color: var(--text);
-  transition: border-color 0.14s, box-shadow 0.14s;
+  transition:
+    border-color 0.14s,
+    box-shadow 0.14s;
 }
 .sv2-theme-card:hover {
   border-color: var(--line-strong);
@@ -507,8 +536,14 @@
   flex-direction: column;
   gap: 1px;
 }
-.sv2-theme-label strong { font-size: 13px; font-weight: 600; }
-.sv2-theme-label small { font-size: 11px; color: var(--mute); }
+.sv2-theme-label strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.sv2-theme-label small {
+  font-size: 11px;
+  color: var(--mute);
+}
 
 /* ---------- Sticky Glassmorphic Savebar ---------- */
 .sv2-savebar {
@@ -519,15 +554,35 @@
 }
 
 @media (max-width: 960px) {
-  .sv2-preset-grid { grid-template-columns: 1fr; }
-  .sv2-health-grid { grid-template-columns: 1fr; }
-  .sv2-tier-grid { grid-template-columns: 1fr; }
-  .sv2-form-grid { grid-template-columns: 1fr; }
-  .sv2-theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sv2-preset-grid {
+    grid-template-columns: 1fr;
+  }
+  .sv2-health-grid {
+    grid-template-columns: 1fr;
+  }
+  .sv2-tier-grid {
+    grid-template-columns: 1fr;
+  }
+  .sv2-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .sv2-theme-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 @media (max-width: 767px) {
-  .settings-v2 .sv2-inner { padding: 16px 12px 32px; }
-  .sv2-card { padding: 14px; border-radius: 12px; }
-  .sv2-search { flex: 1 1 100%; min-width: 0; }
-  .sv2-savebar { width: calc(100% - 2 * var(--s3)); }
+  .settings-v2 .sv2-inner {
+    padding: 16px 12px 32px;
+  }
+  .sv2-card {
+    padding: 14px;
+    border-radius: 12px;
+  }
+  .sv2-search {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .sv2-savebar {
+    width: calc(100% - 2 * var(--s3));
+  }
 }

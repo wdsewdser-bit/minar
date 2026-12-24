@@ -1,12 +1,12 @@
-import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
-import type { Plugin } from "vite";
-import { createServer } from "./viteServer.ts";
-import solid from "vite-plugin-solid";
+import { readdirSync, readFileSync } from "node:fs";
+import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
-import { replaySession, type ReplayFixture } from "./replay/replay.ts";
+import type { Plugin } from "vite";
+import solid from "vite-plugin-solid";
 import { eventsByTurn, turnFlow } from "../src/turnCore.ts";
+import { type ReplayFixture, replaySession } from "./replay/replay.ts";
+import { createServer } from "./viteServer.ts";
 
 // Opt-in negative control, scoped to this Vite module graph. Deliberately bypass
 // formatting at the actual card call site without editing a production file.
@@ -15,9 +15,10 @@ const rawReadMutation: Plugin = {
   enforce: "pre",
   transform(source, id) {
     if (!id.replaceAll("\\", "/").endsWith("/src/ToolActivity.tsx")) return;
-    const call = 'formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))';
+    const call =
+      'formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))';
     assert.ok(source.includes(call), "Update the negative control for the current tool card call site");
-    return source.replace(call, '(tool().name === "read" ? String(tool().output) : (' + call + '))');
+    return source.replace(call, '(tool().name === "read" ? String(tool().output) : (' + call + "))");
   },
 };
 const vite = await createServer({
@@ -35,42 +36,58 @@ test("MCP card renders the text of tool.state display and legacy output", () => 
   const name = "mcp__anode_seat_status";
   const raw = JSON.stringify({ content: [{ type: "text", text: '{"ready":true}' }] });
   for (const display of [{ kind: "json", summary: "{", body: raw }, undefined]) {
-    const html = renderToString(() => ToolCard({
-      now: 0,
-      tool: { name, call_id: "mcp-fixture", state: "completed", output: raw, display },
-    }));
+    const html = renderToString(() =>
+      ToolCard({
+        now: 0,
+        tool: { name, call_id: "mcp-fixture", state: "completed", output: raw, display },
+      }),
+    );
     const body = html.match(/<pre[^>]*>([\s\S]*?)<\/pre>/)?.[1]?.replace(/<!--[\s\S]*?-->/g, "");
     assert.equal(body, '{\n  "ready": true\n}');
   }
 });
 
 test("legacy and current MCP tool events render the same canonical card label", () => {
-  for (const name of ["mcp__anode__seat_status", "mcp__anode_seat_status", "mcp_harness_mcp__anode__seat_status", "mcp__harness__mcp__anode__seat_status"]) {
+  for (const name of [
+    "mcp__anode__seat_status",
+    "mcp__anode_seat_status",
+    "mcp_harness_mcp__anode__seat_status",
+    "mcp__harness__mcp__anode__seat_status",
+  ]) {
     const html = renderToString(() => ToolCard({ now: 0, tool: { name, call_id: "legacy", state: "completed" } }));
     assert.match(html, /class="k" title="mcp__anode__seat_status">工具<\/span>/, name);
   }
 });
 
 const fixtureDir = new URL("./fixtures/replay/", import.meta.url);
-const sessions = new Map(readdirSync(fixtureDir).filter((name) => name.endsWith(".json")).map((file) => {
-  const fixture = JSON.parse(readFileSync(new URL(file, fixtureDir), "utf8")) as ReplayFixture;
-  return [file.slice(0, -5), { fixture, session: replaySession(fixture) }];
-}));
+const sessions = new Map(
+  readdirSync(fixtureDir)
+    .filter((name) => name.endsWith(".json"))
+    .map((file) => {
+      const fixture = JSON.parse(readFileSync(new URL(file, fixtureDir), "utf8")) as ReplayFixture;
+      return [file.slice(0, -5), { fixture, session: replaySession(fixture) }];
+    }),
+);
 const get = (name: string) => {
   const entry = sessions.get(name);
   assert.ok(entry, "Missing " + name);
   return entry;
 };
-const render = (name: string) => renderToString(() => ReplayTimeline({ session: get(name).session }))
-  .replace(/<!--[\s\S]*?-->/g, "");
-const cards = (html: string, cls: string) => [...html.matchAll(/<details\b[^>]*class="([^"]*)"[^>]*>[\s\S]*?<\/details>/g)]
-  .filter((match) => match[1].split(/\s+/).includes(cls)).map((match) => match[0]);
+const render = (name: string) =>
+  renderToString(() => ReplayTimeline({ session: get(name).session })).replace(/<!--[\s\S]*?-->/g, "");
+const cards = (html: string, cls: string) =>
+  [...html.matchAll(/<details\b[^>]*class="([^"]*)"[^>]*>[\s\S]*?<\/details>/g)]
+    .filter((match) => match[1].split(/\s+/).includes(cls))
+    .map((match) => match[0]);
 const visible = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 for (const [name, { fixture, session }] of sessions) {
   test(name + ": replays the whole stream through the reducer and renders messages", () => {
     assert.equal(session.session_id, fixture.stream_id);
-    assert.deepEqual(session.events.map((e) => e.event_id), fixture.events.map((e) => e.event_id));
+    assert.deepEqual(
+      session.events.map((e) => e.event_id),
+      fixture.events.map((e) => e.event_id),
+    );
     assert.equal(session.lastEventGseq, fixture.events.at(-1)?.gseq);
     assert.match(render(name), /class="msg msg-user/);
   });
@@ -85,14 +102,19 @@ test("job-notification: the unique system card owns its model reply and per-turn
   assert.equal(messages[0].notification?.exit_code, 0);
   assert.equal(turnFlow(eventsByTurn(session.events).get(id) ?? [])[0]?.kind, "text");
   const html = render("job-notification");
-  assert.match(html, /<article\b[^>]*class="msg job-notification"[^>]*>[\s\S]*?系统通知[\s\S]*?后台作业 build 已结束。<\/div><\/article>[\s\S]*?构建成功。/);
+  assert.match(
+    html,
+    /<article\b[^>]*class="msg job-notification"[^>]*>[\s\S]*?系统通知[\s\S]*?后台作业 build 已结束。<\/div><\/article>[\s\S]*?构建成功。/,
+  );
   assert.equal(html.match(/class="msg msg-user/g)?.length, 1);
   assert.equal(html.match(/class="msg job-notification/g)?.length, 1);
 
   // Usage belongs to the assistant footer, or to the notification turn if no reply is visible.
-  const withoutAssistant = renderToString(() => ReplayTimeline({
-    session: { ...session, messages: session.messages.filter((m) => m.role !== "assistant") },
-  }));
+  const withoutAssistant = renderToString(() =>
+    ReplayTimeline({
+      session: { ...session, messages: session.messages.filter((m) => m.role !== "assistant") },
+    }),
+  );
   for (const view of [html, withoutAssistant]) {
     assert.equal(view.match(/class="turn-usage/g)?.length, 1);
     assert.equal(view.match(/class="msg msg-user/g)?.length, 1);
@@ -103,10 +125,15 @@ test("job-notification: the unique system card owns its model reply and per-turn
 test("read-rpc: renders numbered source, not raw JSON", () => {
   const { fixture, session } = get("read-rpc");
   assert.ok(fixture.stream_id.startsWith("ses_f97b500e"));
-  const raw = String(session.events.find((e) => e.type === "tool.state" && e.data.state === "completed" && e.data.name === "read")?.data.output);
+  const raw = String(
+    session.events.find((e) => e.type === "tool.state" && e.data.state === "completed" && e.data.name === "read")?.data
+      .output,
+  );
   // Protect the negative control from a fixture edited into already-formatted text.
   assert.ok(raw.includes("blake3") && raw.includes("\\r\\n"), "expected the real JSON wire shape");
-  const read = cards(render("read-rpc"), "tool-card").find((card) => /<span class="k" title="read">读取<\/span>/.test(card));
+  const read = cards(render("read-rpc"), "tool-card").find((card) =>
+    /<span class="k" title="read">读取<\/span>/.test(card),
+  );
   assert.ok(read, "read card not rendered");
   const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
   assert.ok(pre, "no expanded-body output in read card");
@@ -124,14 +151,20 @@ test("read-rpc: first durable tool occupies its seq slot in the reply", () => {
   const events = eventsByTurn(session.events).get(firstUser.message_id);
   assert.ok(events);
   const flow = turnFlow(events);
-  assert.deepEqual(flow.slice(0, 3).map((segment) => segment.kind), ["tool", "reasoning", "text"]);
+  assert.deepEqual(
+    flow.slice(0, 3).map((segment) => segment.kind),
+    ["tool", "reasoning", "text"],
+  );
   assert.equal(flow[0].key, "12"); // first read state; completion at seq 13 must not add another row
   assert.equal(flow[1].key, "14");
   const first = render("read-rpc").split('class="msg msg-assistant turn-flow"')[1].split("</article>")[0];
   const tool = first.indexOf('class="flow-tool"');
   const thinking = first.indexOf('class="fold act thinking-fold"');
   const text = first.indexOf('class="msg-body"');
-  assert.ok(tool >= 0 && tool < thinking && thinking < text, "read → thinking → text must appear in seq order in the reply");
+  assert.ok(
+    tool >= 0 && tool < thinking && thinking < text,
+    "read → thinking → text must appear in seq order in the reply",
+  );
   assert.equal(first.match(/class="flow-tool"/g)?.length, 1);
 });
 
@@ -144,7 +177,11 @@ test("prefetch-local: one card retains outcome, timings and each source slice", 
   assert.match(text, /结论 已注入 2 段代码/);
   // Legacy timing events lack input_id/call_id. Don't invent an association:
   // current cards show total runtime, not the unlinked historical API timing.
-  assert.ok(get("prefetch-local").session.events.some((e) => e.type === "prefetch.timing" && e.data.decision_api_ms === 885 && !e.data.input_id));
+  assert.ok(
+    get("prefetch-local").session.events.some(
+      (e) => e.type === "prefetch.timing" && e.data.decision_api_ms === 885 && !e.data.input_id,
+    ),
+  );
   assert.match(text, /scheduler\.rs 第 440–520 行/);
   assert.match(text, /scheduler\.rs 第 1–99 行/);
 });
@@ -171,7 +208,9 @@ test("prefetch-subagent: renders the actual subagent and its injected slice", ()
 });
 
 test("bash-failure: two failed calls retain diagnostic output and the last call succeeds", () => {
-  const bash = cards(render("bash-failure"), "tool-card").filter((card) => /<span class="k" title="bash">运行<\/span>/.test(card));
+  const bash = cards(render("bash-failure"), "tool-card").filter((card) =>
+    /<span class="k" title="bash">运行<\/span>/.test(card),
+  );
   assert.equal(bash.length, 3);
   assert.ok(bash.slice(0, 2).every((card) => /is-failed/.test(card) && /<pre\b[^>]*>[^<]+/.test(card)));
   assert.match(visible(bash[2]), /运行 完成/);
@@ -216,7 +255,7 @@ test("read-rpc and prefetch-subagent: render per-turn usage lines and server-for
 });
 
 test("job.bridge: render a typed, collapsed result, without changing delivery or quota text", () => {
-  const {fixture} = get("job-notification");
+  const { fixture } = get("job-notification");
   for (const [kind, job_kind, status, label] of [
     ["job.bridge", "run_code", "succeeded", "执行成功"],
     ["job.bridge", "exec", "failed", "执行失败"],
@@ -233,8 +272,8 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
       else delete e.data.notification;
     }
     const session = replaySession(copy);
-    const html = renderToString(() => ReplayTimeline({session})).replace(/<!--[\s\S]*?-->/g, "");
-    assert.equal(session.messages.filter(m => m.text === raw).length, 1);
+    const html = renderToString(() => ReplayTimeline({ session })).replace(/<!--[\s\S]*?-->/g, "");
+    assert.equal(session.messages.filter((m) => m.text === raw).length, 1);
     assert.equal(html.match(/class="msg job-notification/g)?.length, 1);
     assert.equal(html.match(/class="turn-usage/g)?.length, 1);
     if (label) {
@@ -253,15 +292,29 @@ test("failed plain input may be restored, not resent; uncertain, attached, parti
   const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
   const base = get("job-notification").session;
   for (const variant of ["failed", "uncertain", "partial", "attachment", "busy", "deferred"]) {
-    const message = {...base.messages[0],status:variant === "uncertain" || variant === "partial" ? variant : "failed",failureReason:"error",
-      contentDeferred:variant === "deferred", attachments:variant === "attachment" ? [{name:"file",id:"a",session_id:"s",blob:{bytes:10,media_type:"text/plain",blake3:"x"}}] : []};
-    let restored=0;
-    const html=renderToString(() => MessageList({
-      session:{...base,messages:[message],activeRunId:variant === "busy"?"run":null,events:[]},live:[],waiting:null,noProvider:false,
-      unsupported:()=>true,onRestoreFailed:()=>restored++,
-    }));
-    assert.equal(html.includes("恢复到草稿后重试"),variant === "failed", variant);
-    assert.doesNotMatch(html,/钉住/);
-    assert.equal(restored,0);
+    const message = {
+      ...base.messages[0],
+      status: variant === "uncertain" || variant === "partial" ? variant : "failed",
+      failureReason: "error",
+      contentDeferred: variant === "deferred",
+      attachments:
+        variant === "attachment"
+          ? [{ name: "file", id: "a", session_id: "s", blob: { bytes: 10, media_type: "text/plain", blake3: "x" } }]
+          : [],
+    };
+    let restored = 0;
+    const html = renderToString(() =>
+      MessageList({
+        session: { ...base, messages: [message], activeRunId: variant === "busy" ? "run" : null, events: [] },
+        live: [],
+        waiting: null,
+        noProvider: false,
+        unsupported: () => true,
+        onRestoreFailed: () => restored++,
+      }),
+    );
+    assert.equal(html.includes("恢复到草稿后重试"), variant === "failed", variant);
+    assert.doesNotMatch(html, /钉住/);
+    assert.equal(restored, 0);
   }
 });

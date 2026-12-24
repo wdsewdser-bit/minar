@@ -19,10 +19,42 @@ const THEME_CARDS: ReadonlyArray<{
   text: string;
   dot: string;
 }> = [
-  { id: "dark", label: "曜石暗", sub: "Obsidian Dark", bg: "#0b0d12", surface: "#161a23", text: "#eef1f7", dot: "#2dd4bf" },
-  { id: "light", label: "纸白亮", sub: "Ivory Light", bg: "#faf9f5", surface: "#ffffff", text: "#18181b", dot: "#0f766e" },
-  { id: "charcoal", label: "暖炭暗", sub: "Charcoal Dark", bg: "#171614", surface: "#22201d", text: "#f2efe9", dot: "#e08a5f" },
-  { id: "system", label: "跟随系统", sub: "Auto", bg: "linear-gradient(135deg,#0b0d12 50%,#faf9f5 50%)", surface: "#8b93f8", text: "#888", dot: "#8b93f8" },
+  {
+    id: "dark",
+    label: "曜石暗",
+    sub: "Obsidian Dark",
+    bg: "#0b0d12",
+    surface: "#161a23",
+    text: "#eef1f7",
+    dot: "#2dd4bf",
+  },
+  {
+    id: "light",
+    label: "纸白亮",
+    sub: "Ivory Light",
+    bg: "#faf9f5",
+    surface: "#ffffff",
+    text: "#18181b",
+    dot: "#0f766e",
+  },
+  {
+    id: "charcoal",
+    label: "暖炭暗",
+    sub: "Charcoal Dark",
+    bg: "#171614",
+    surface: "#22201d",
+    text: "#f2efe9",
+    dot: "#e08a5f",
+  },
+  {
+    id: "system",
+    label: "跟随系统",
+    sub: "Auto",
+    bg: "linear-gradient(135deg,#0b0d12 50%,#faf9f5 50%)",
+    surface: "#8b93f8",
+    text: "#888",
+    dot: "#8b93f8",
+  },
 ];
 
 export function AppearanceSection(props: {
@@ -103,9 +135,15 @@ export function AppearanceSection(props: {
             <div class="row">
               <div class="row-l">
                 <div>本机保存文字草稿</div>
-                <div class="row-d">仅在此浏览器保存最近 12 个会话的输入草稿（7 天内可恢复，不存附件）；关闭或注销时自动清除。</div>
+                <div class="row-d">
+                  仅在此浏览器保存最近 12 个会话的输入草稿（7 天内可恢复，不存附件）；关闭或注销时自动清除。
+                </div>
               </div>
-              <Toggle label="本机保存文字草稿" checked={props.appearance.local} onChange={(local) => props.onEdit({ local })} />
+              <Toggle
+                label="本机保存文字草稿"
+                checked={props.appearance.local}
+                onChange={(local) => props.onEdit({ local })}
+              />
             </div>
           </Show>
           <div class="row">
@@ -126,7 +164,11 @@ export function AppearanceSection(props: {
                 <div class="row-d">当前浏览器环境不支持桌面通知。</div>
               </Show>
             </div>
-            <Toggle label="完成通知" checked={props.appearance.notify} onChange={(notify) => props.onEdit({ notify })} />
+            <Toggle
+              label="完成通知"
+              checked={props.appearance.notify}
+              onChange={(notify) => props.onEdit({ notify })}
+            />
           </div>
         </div>
       </section>

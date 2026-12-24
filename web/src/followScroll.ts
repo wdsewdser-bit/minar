@@ -1,4 +1,8 @@
-export interface ScrollView { scrollTop: number; scrollHeight: number; clientHeight: number; }
+export interface ScrollView {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}
 
 /** Keep the pre-growth follow intent, never infer it from the new height. */
 export class TimelineFollow {
@@ -77,11 +81,7 @@ export function isTimelineFollowing(container: HTMLElement): boolean {
   return containerFollows.get(container)?.follow.following ?? true;
 }
 
-export function adjustTimelineScroll(
-  container: HTMLElement,
-  nextTop: number,
-  options?: { unfollow?: boolean },
-): void {
+export function adjustTimelineScroll(container: HTMLElement, nextTop: number, options?: { unfollow?: boolean }): void {
   const handle = containerFollows.get(container);
   if (!handle) {
     if (options?.unfollow) container.dispatchEvent(new Event(TIMELINE_UNFOLLOW_EVENT));
@@ -95,10 +95,7 @@ export function adjustTimelineScroll(
   }
 }
 
-export function resetTimelineFollow(
-  container: HTMLElement,
-  options?: { scrollToBottom?: boolean },
-): void {
+export function resetTimelineFollow(container: HTMLElement, options?: { scrollToBottom?: boolean }): void {
   const handle = containerFollows.get(container);
   if (!handle) return;
   handle.programmaticTop = null;

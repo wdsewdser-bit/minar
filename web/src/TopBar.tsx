@@ -1,9 +1,9 @@
+import { For, type JSX, Show } from "solid-js";
 import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepaliveCore.ts";
-import { For, Show, type JSX } from "solid-js";
-import { formatCacheDisplay, formatQuotaPool, quotaWindowLabel, type PromptCacheState } from "./usageCore.ts";
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "./types.ts";
-import { worstQuotaPercent } from "./uiCore.ts";
 import { Icon, Popover } from "./ui.tsx";
+import { worstQuotaPercent } from "./uiCore.ts";
+import { formatCacheDisplay, formatQuotaPool, type PromptCacheState, quotaWindowLabel } from "./usageCore.ts";
 
 export const CONNECTION_LABELS: Record<string, string> = {
   connected: "已连接",
@@ -34,7 +34,12 @@ export interface QuotaProps {
   refreshing?: boolean;
 }
 
-const CLASS_LABELS: Record<string, string> = { "claude-bridge": "Claude 订阅", gpt: "GPT 订阅", agy: "AGY", custom_api: "自定义 API" };
+const CLASS_LABELS: Record<string, string> = {
+  "claude-bridge": "Claude 订阅",
+  gpt: "GPT 订阅",
+  agy: "AGY",
+  custom_api: "自定义 API",
+};
 
 /** 当前供应商的额度桶：只按 quota_bucket_ids 选，不猜 / Buckets of the current provider, chosen by id only. */
 export function currentBucketIds(props: QuotaProps): string[] | null {
@@ -44,20 +49,60 @@ export function currentBucketIds(props: QuotaProps): string[] | null {
 
 function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
   return (
-    <Show when={props.qb?.windows.length} fallback={<div class="kv"><span>{props.qb?.label ?? props.id}</span><small class="muted">{props.qb ? formatQuotaPool(props.qb) : "暂不可用：尚未取得额度数据"}</small></div>}>
-      <For each={props.qb?.windows ?? []}>{(window) => (
+    <Show
+      when={props.qb?.windows.length}
+      fallback={
         <div class="kv">
-          <span>{props.qb?.label ?? props.id} · {quotaWindowLabel(window)}</span>
-          <span class="kv-v">
-            <Show when={typeof window.used_percent === "number" && Number.isFinite(window.used_percent)} fallback={<small class="muted">已用额度未知</small>}>
-              <span class="meter" aria-hidden="true"><i style={{ width: `${Math.min(100, Math.max(0, window.used_percent!))}%` }} /></span>
-              <b>{Math.round(window.used_percent!)}%</b>
-            </Show>
-            <Show when={window.reset_at_ms != null}><small class="muted">{new Date(window.reset_at_ms!).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 重置</small></Show>
-          </span>
+          <span>{props.qb?.label ?? props.id}</span>
+          <small class="muted">{props.qb ? formatQuotaPool(props.qb) : "暂不可用：尚未取得额度数据"}</small>
         </div>
-      )}</For>
-      <Show when={props.qb?.stale && props.qb?.observed_at_ms}><div class="kv"><small class="muted">更新于 {new Date(props.qb!.observed_at_ms!).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}，可能已过时</small></div></Show>
+      }
+    >
+      <For each={props.qb?.windows ?? []}>
+        {(window) => (
+          <div class="kv">
+            <span>
+              {props.qb?.label ?? props.id} · {quotaWindowLabel(window)}
+            </span>
+            <span class="kv-v">
+              <Show
+                when={typeof window.used_percent === "number" && Number.isFinite(window.used_percent)}
+                fallback={<small class="muted">已用额度未知</small>}
+              >
+                <span class="meter" aria-hidden="true">
+                  <i style={{ width: `${Math.min(100, Math.max(0, window.used_percent!))}%` }} />
+                </span>
+                <b>{Math.round(window.used_percent!)}%</b>
+              </Show>
+              <Show when={window.reset_at_ms != null}>
+                <small class="muted">
+                  {new Date(window.reset_at_ms!).toLocaleString("zh-CN", {
+                    month: "numeric",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}{" "}
+                  重置
+                </small>
+              </Show>
+            </span>
+          </div>
+        )}
+      </For>
+      <Show when={props.qb?.stale && props.qb?.observed_at_ms}>
+        <div class="kv">
+          <small class="muted">
+            更新于{" "}
+            {new Date(props.qb!.observed_at_ms!).toLocaleString("zh-CN", {
+              month: "numeric",
+              day: "numeric",
+              hour: "2-digit",
+              minute: "2-digit",
+            })}
+            ，可能已过时
+          </small>
+        </div>
+      </Show>
     </Show>
   );
 }
@@ -66,23 +111,57 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
 export function QuotaDetails(props: QuotaProps) {
   const ids = () => currentBucketIds(props);
   const others = () => props.order.filter((id) => !(ids() ?? []).includes(id));
-  const cacheDisplay = () => formatCacheDisplay({
-    cacheMs: props.cacheMs,
-    turnRunning: props.turnRunning,
-    cacheState: props.cacheState,
-    cacheKeepalive: props.cacheKeepalive,
-  });
+  const cacheDisplay = () =>
+    formatCacheDisplay({
+      cacheMs: props.cacheMs,
+      turnRunning: props.turnRunning,
+      cacheState: props.cacheState,
+      cacheKeepalive: props.cacheKeepalive,
+    });
   return (
     <div class="quota-details">
-      <Show when={props.current} fallback={<><div class="pop-h">额度</div><For each={props.order}>{(id) => <BucketRows id={id} qb={props.buckets[id]} />}</For></>}>
+      <Show
+        when={props.current}
+        fallback={
+          <>
+            <div class="pop-h">额度</div>
+            <For each={props.order}>{(id) => <BucketRows id={id} qb={props.buckets[id]} />}</For>
+          </>
+        }
+      >
         {(cur) => (
           <>
-            <div class="pop-h">当前供应商 · {cur().provider_id}<Show when={cur().selection_status === "provider_deleted"}> · 已失效</Show></div>
-            <Show when={!cur().cache_only} fallback={<div class="kv"><small class="muted">{CLASS_LABELS[cur().provider_class] ?? "自定义 API"}不提供订阅额度，只显示缓存状态</small></div>}>
-              <For each={ids() ?? []} fallback={<div class="kv"><small class="muted">尚未取得 {CLASS_LABELS[cur().provider_class] ?? cur().provider_id} 额度</small></div>}>{(id) => <BucketRows id={id} qb={props.buckets[id]} />}</For>
+            <div class="pop-h">
+              当前供应商 · {cur().provider_id}
+              <Show when={cur().selection_status === "provider_deleted"}> · 已失效</Show>
+            </div>
+            <Show
+              when={!cur().cache_only}
+              fallback={
+                <div class="kv">
+                  <small class="muted">
+                    {CLASS_LABELS[cur().provider_class] ?? "自定义 API"}不提供订阅额度，只显示缓存状态
+                  </small>
+                </div>
+              }
+            >
+              <For
+                each={ids() ?? []}
+                fallback={
+                  <div class="kv">
+                    <small class="muted">尚未取得 {CLASS_LABELS[cur().provider_class] ?? cur().provider_id} 额度</small>
+                  </div>
+                }
+              >
+                {(id) => <BucketRows id={id} qb={props.buckets[id]} />}
+              </For>
             </Show>
             <Show when={props.onRefresh && cur().provider_class === "agy"}>
-              <div class="kv"><button type="button" class="btn-link" disabled={props.refreshing} onClick={() => props.onRefresh!()}>{props.refreshing ? "正在读取…" : "刷新额度"}</button></div>
+              <div class="kv">
+                <button type="button" class="btn-link" disabled={props.refreshing} onClick={() => props.onRefresh!()}>
+                  {props.refreshing ? "正在读取…" : "刷新额度"}
+                </button>
+              </div>
             </Show>
             <Show when={others().length > 0}>
               <details class="quota-all">
@@ -96,18 +175,32 @@ export function QuotaDetails(props: QuotaProps) {
       <div class="pop-h">缓存</div>
       <div class="kv">
         <span>提示缓存剩余</span>
-        <b class={`mono${cacheDisplay().tone === "ok" ? " ok-text" : cacheDisplay().tone === "warn" ? " warn-text" : " muted"}`}>
+        <b
+          class={`mono${cacheDisplay().tone === "ok" ? " ok-text" : cacheDisplay().tone === "warn" ? " warn-text" : " muted"}`}
+        >
           {cacheDisplay().detailLabel}
         </b>
       </div>
-      <div class="kv"><span class="wrap">{cacheKeepaliveText(props.cacheKeepalive, { turnRunning: props.turnRunning })}</span></div>
+      <div class="kv">
+        <span class="wrap">{cacheKeepaliveText(props.cacheKeepalive, { turnRunning: props.turnRunning })}</span>
+      </div>
       <Show when={!props.turnRunning && latestCacheKeepaliveText(props.cacheEvents ?? [])}>
-        {(label) => <div class="kv"><small class="muted wrap">{label()}</small></div>}
+        {(label) => (
+          <div class="kv">
+            <small class="muted wrap">{label()}</small>
+          </div>
+        )}
       </Show>
       <div class="pop-h">连接</div>
       <div class="kv">
         <span>服务端</span>
-        <b>{connectionLabel(props.connection)}<Show when={props.deviceId}> · <span class="mono">{props.deviceId!.slice(0, 8)}</span></Show></b>
+        <b>
+          {connectionLabel(props.connection)}
+          <Show when={props.deviceId}>
+            {" "}
+            · <span class="mono">{props.deviceId!.slice(0, 8)}</span>
+          </Show>
+        </b>
       </div>
     </div>
   );
@@ -124,12 +217,13 @@ export function QuotaIndicator(props: QuotaProps) {
     const first = cur.quota_bucket_ids.map((id) => props.buckets[id]?.label).find(Boolean);
     return first ?? CLASS_LABELS[cur.provider_class] ?? "额度";
   };
-  const cacheDisplay = () => formatCacheDisplay({
-    cacheMs: props.cacheMs,
-    turnRunning: props.turnRunning,
-    cacheState: props.cacheState,
-    cacheKeepalive: props.cacheKeepalive,
-  });
+  const cacheDisplay = () =>
+    formatCacheDisplay({
+      cacheMs: props.cacheMs,
+      turnRunning: props.turnRunning,
+      cacheState: props.cacheState,
+      cacheKeepalive: props.cacheKeepalive,
+    });
   const cacheShort = () => cacheDisplay().shortLabel;
   return (
     <Popover
@@ -143,8 +237,12 @@ export function QuotaIndicator(props: QuotaProps) {
           <span class={`status-dot status-${props.connection}`} aria-label={connectionLabel(props.connection)} />
           <Show when={showQuota()}>
             <span>{label()}</span>
-            <Show when={props.current?.provider_id === "chatgpt" && props.chatGptFast}><small>Fast</small></Show>
-            <span class="meter" aria-hidden="true"><i style={{ width: `${worst() ?? 0}%` }} /></span>
+            <Show when={props.current?.provider_id === "chatgpt" && props.chatGptFast}>
+              <small>Fast</small>
+            </Show>
+            <span class="meter" aria-hidden="true">
+              <i style={{ width: `${worst() ?? 0}%` }} />
+            </span>
             <span class="mono">{worst() === null ? "—" : `${Math.round(worst()!)}%`}</span>
             <span class="sep" aria-hidden="true" />
           </Show>
@@ -162,11 +260,30 @@ export function QuotaIndicator(props: QuotaProps) {
 export function TitleButton(props: { title: string; details?: Array<[string, JSX.Element]>; workspace?: string }) {
   return (
     <Show when={props.details && props.details.length > 0} fallback={<span class="top-title">{props.title}</span>}>
-      <Popover ariaLabel="会话详情" title="会话详情" triggerClass="top-title as-button" placement="bottom-start" width={340} label={<><span class="truncate">{props.title}</span><Icon name="down" size={13} class="muted" /></>}>
+      <Popover
+        ariaLabel="会话详情"
+        title="会话详情"
+        triggerClass="top-title as-button"
+        placement="bottom-start"
+        width={340}
+        label={
+          <>
+            <span class="truncate">{props.title}</span>
+            <Icon name="down" size={13} class="muted" />
+          </>
+        }
+      >
         {() => (
           <div class="quota-details">
             <div class="pop-h">会话详情</div>
-            <For each={props.details}>{([k, v]) => <div class="kv"><span>{k}</span><b class="kv-v wrap">{v}</b></div>}</For>
+            <For each={props.details}>
+              {([k, v]) => (
+                <div class="kv">
+                  <span>{k}</span>
+                  <b class="kv-v wrap">{v}</b>
+                </div>
+              )}
+            </For>
           </div>
         )}
       </Popover>

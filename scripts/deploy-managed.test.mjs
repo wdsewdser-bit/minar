@@ -1,39 +1,44 @@
 // Synthetic PowerShell tests; no real deployment, CIM calls, or installed CLI.
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import path from 'node:path';
-import {fileURLToPath} from 'node:url';
 
-const repo = fileURLToPath(new URL('../', import.meta.url));
-const deploy = path.join(repo, 'scripts', 'deploy.ps1');
-const pwsh = process.env.PWSH || (process.platform === 'win32' ? 'powershell.exe' : 'pwsh');
-const root = mkdtempSync(path.join(tmpdir(), 'minar-managed-test-'));
-const q = s => "'" + s.replaceAll("'", "''") + "'";
-test.after(() => rmSync(root, {recursive:true, force:true}));
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const repo = fileURLToPath(new URL("../", import.meta.url));
+const deploy = path.join(repo, "scripts", "deploy.ps1");
+const pwsh = process.env.PWSH || (process.platform === "win32" ? "powershell.exe" : "pwsh");
+const root = mkdtempSync(path.join(tmpdir(), "minar-managed-test-"));
+const q = (s) => "'" + s.replaceAll("'", "''") + "'";
+test.after(() => rmSync(root, { recursive: true, force: true }));
 
 function shell(commands, fns = []) {
   const code = `$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
-    . ${q(path.join(repo, 'scripts', 'instance-tools.ps1'))}
-    $Force=$false; $ReleaseRoot=${q(path.join(root,'releases'))}; $Port=18899; $HarnessHome=${q(path.join(root,'profile with spaces'))}; $LanAddress=@('none')
+    . ${q(path.join(repo, "scripts", "instance-tools.ps1"))}
+    $Force=$false; $ReleaseRoot=${q(path.join(root, "releases"))}; $Port=18899; $HarnessHome=${q(path.join(root, "profile with spaces"))}; $LanAddress=@('none')
     $Utf8=[Text.UTF8Encoding]::new($false)
     $ast=[Management.Automation.Language.Parser]::ParseFile(${q(deploy)},[ref]$null,[ref]$null)
-    foreach ($name in @(${fns.map(q).join(',')})) {
+    foreach ($name in @(${fns.map(q).join(",")})) {
       $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
       Invoke-Expression $fn.Extent.Text
     }
     ${commands}`;
-  const run = spawnSync(pwsh,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(code,'utf16le').toString('base64')],
-    {cwd:repo, encoding:'utf8',windowsHide:true,timeout:30000});
+  const run = spawnSync(
+    pwsh,
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(code, "utf16le").toString("base64")],
+    { cwd: repo, encoding: "utf8", windowsHide: true, timeout: 30000 },
+  );
   assert.ifError(run.error);
-  assert.equal(run.status,0,run.stdout+run.stderr);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
   return run.stdout;
 }
 
-test('managed launch passes flags rather than a nested serve command, with stable per-home pipe', () => {
-  const result = shell(`
+test("managed launch passes flags rather than a nested serve command, with stable per-home pipe", () => {
+  const result = shell(
+    `
     $a=NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'release one')
     $endpoint=KeeperEndpoint
     $launch=KeeperLaunchDescriptor $a $endpoint (Join-Path $HarnessHome 'deploy-state-18899.json')
@@ -46,17 +51,24 @@ test('managed launch passes flags rather than a nested serve command, with stabl
     $Port++
     if ($endpoint -eq (KeeperEndpoint)) {throw 'endpoint collision'}
     Write-Output 'LAUNCH_OK'
-  `, ['NewReleaseDescriptor','KeeperEndpoint','KeeperLaunchDescriptor']);
-  assert.match(result,/LAUNCH_OK/);
+  `,
+    ["NewReleaseDescriptor", "KeeperEndpoint", "KeeperLaunchDescriptor"],
+  );
+  assert.match(result, /LAUNCH_OK/);
 });
 
-test('managed inspection reconciles stale disk state, then stops the keeper rather than the brain', () => {
-  const brainDir = path.join(root,'release-b'), priorDir = path.join(root,'release-c');
-  for (const [dir, char] of [[brainDir,'b'],[priorDir,'c']]) {
-    mkdirSync(dir, {recursive:true});
-    writeFileSync(path.join(dir,'deploy-release.json'), JSON.stringify({commit:char.repeat(40),hot_protocol:1}));
+test("managed inspection reconciles stale disk state, then stops the keeper rather than the brain", () => {
+  const brainDir = path.join(root, "release-b"),
+    priorDir = path.join(root, "release-c");
+  for (const [dir, char] of [
+    [brainDir, "b"],
+    [priorDir, "c"],
+  ]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "deploy-release.json"), JSON.stringify({ commit: char.repeat(40), hot_protocol: 1 }));
   }
-  const result = shell(`
+  const result = shell(
+    `
     $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
     $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
     $state=[pscustomobject]@{current=(NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a'));previous=$null;keeper=$keeper}
@@ -101,16 +113,29 @@ test('managed inspection reconciles stale disk state, then stops the keeper rath
     if ($script:active) {throw 'failed to stop'}
     Write-Output 'OWNERSHIP_OK'
   `,
-  ['NewReleaseDescriptor','OptionValue','ResolveKeeperRelease','InspectManaged','InspectCurrent','RunningKeeper','StopOwned']);
-  assert.match(result,/OWNERSHIP_OK/);
+    [
+      "NewReleaseDescriptor",
+      "OptionValue",
+      "ResolveKeeperRelease",
+      "InspectManaged",
+      "InspectCurrent",
+      "RunningKeeper",
+      "StopOwned",
+    ],
+  );
+  assert.match(result, /OWNERSHIP_OK/);
 });
 
-test('-Force takes over a stuck hot deployment or a dead release listener; a healthy service keeps every guard', () => {
-  const releases = path.join(root, 'releases');
-  const brainDir = path.join(releases, 'bbbbbbbbbbbb');
-  mkdirSync(brainDir, {recursive:true});
-  writeFileSync(path.join(brainDir,'deploy-release.json'), JSON.stringify({commit:'b'.repeat(40),hot_protocol:1}));
-  const result = shell(String.raw`
+test("-Force takes over a stuck hot deployment or a dead release listener; a healthy service keeps every guard", () => {
+  const releases = path.join(root, "releases");
+  const brainDir = path.join(releases, "bbbbbbbbbbbb");
+  mkdirSync(brainDir, { recursive: true });
+  writeFileSync(
+    path.join(brainDir, "deploy-release.json"),
+    JSON.stringify({ commit: "b".repeat(40), hot_protocol: 1 }),
+  );
+  const result = shell(
+    String.raw`
     $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
     $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
     $state=[pscustomobject]@{current=(NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a'));previous=$null;keeper=$keeper}
@@ -169,16 +194,27 @@ test('-Force takes over a stuck hot deployment or a dead release listener; a hea
     StopOwned $owner
     if (($script:killed -join ',') -ne '101,303') {throw "kill order: $($script:killed)"}
     Write-Output 'TAKEOVER_OK'
-  `, ['NewReleaseDescriptor','OptionValue','ResolveKeeperRelease','InspectManaged','InspectCurrent','RunningKeeper','StopOwned']);
-  assert.match(result,/TAKEOVER_OK/);
+  `,
+    [
+      "NewReleaseDescriptor",
+      "OptionValue",
+      "ResolveKeeperRelease",
+      "InspectManaged",
+      "InspectCurrent",
+      "RunningKeeper",
+      "StopOwned",
+    ],
+  );
+  assert.match(result, /TAKEOVER_OK/);
 });
 
-test('hot verdict polling accepts rolled_back as a terminal verdict', () => {
-  assert.match(readFileSync(deploy, 'utf8'), /'rolled_back' \{ return \$status \}/);
+test("hot verdict polling accepts rolled_back as a terminal verdict", () => {
+  assert.match(readFileSync(deploy, "utf8"), /'rolled_back' \{ return \$status \}/);
 });
 
-test('explicit same-release managed cold restart keeps the real prior release available for rollback', () => {
-  const result = shell(`
+test("explicit same-release managed cold restart keeps the real prior release available for rollback", () => {
+  const result = shell(
+    `
     $b=NewReleaseDescriptor ('b'*40) (Join-Path $HarnessHome 'b')
     $a=NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a')
     $state=[pscustomobject]@{current=$a;previous=$null}
@@ -191,12 +227,15 @@ test('explicit same-release managed cold restart keeps the real prior release av
     $older=PlanColdSlots $owner $state $a $true $false
     if ($older.previous.commit -ne $b.commit) {throw 'older target erased the running release'}
     Write-Output 'RESTART_OK'
-  `, ['NewReleaseDescriptor','RunningKeeper','PlanColdSlots']);
-  assert.match(result,/RESTART_OK/);
+  `,
+    ["NewReleaseDescriptor", "RunningKeeper", "PlanColdSlots"],
+  );
+  assert.match(result, /RESTART_OK/);
 });
 
-test('exact external-hot verdict follows the queued id; no fallback on refusal or a mismatched keeper', () => {
-  const result = shell(`
+test("exact external-hot verdict follows the queued id; no fallback on refusal or a mismatched keeper", () => {
+  const result = shell(
+    `
     $keeper=[pscustomobject]@{id=101;exe='keeper.exe';endpoint='test-endpoint'}
     function Start-Sleep([int]$Milliseconds){}
     function InvokeKeeper($exe,$argv){
@@ -218,51 +257,73 @@ test('exact external-hot verdict follows the queued id; no fallback on refusal o
     try { WaitHotResult $keeper 17; throw 'expected rejection' }
     catch { if ($_.Exception.Message -notlike '*lost its keeper identity*no cold fallback*') {throw} }
     Write-Output 'VERDICT_OK'
-  `, ['WaitHotResult']);
-  assert.match(result,/VERDICT_OK/);
+  `,
+    ["WaitHotResult"],
+  );
+  assert.match(result, /VERDICT_OK/);
 });
 
-test('hot release identity matches the keeper canonical path through a junction', {skip: process.platform !== 'win32'}, () => {
-  const real = path.join(root, 'releases-real'), link = path.join(root, 'releases-link');
-  mkdirSync(path.join(real, 'aaaaaaaaaaaa'), {recursive:true});
-  mkdirSync(path.join(real, 'bbbbbbbbbbbb'), {recursive:true});
-  symlinkSync(real, link, 'junction');
-  const result = shell(`
-    $target=NewReleaseDescriptor ('a'*40) ${q(path.join(link, 'aaaaaaaaaaaa'))}
-    $served=NewReleaseDescriptor ('a'*40) ${q(path.join(real, 'aaaaaaaaaaaa'))}
-    $other=NewReleaseDescriptor ('a'*40) ${q(path.join(real, 'bbbbbbbbbbbb'))}
+test("hot release identity matches the keeper canonical path through a junction", {
+  skip: process.platform !== "win32",
+}, () => {
+  const real = path.join(root, "releases-real"),
+    link = path.join(root, "releases-link");
+  mkdirSync(path.join(real, "aaaaaaaaaaaa"), { recursive: true });
+  mkdirSync(path.join(real, "bbbbbbbbbbbb"), { recursive: true });
+  symlinkSync(real, link, "junction");
+  const result = shell(
+    `
+    $target=NewReleaseDescriptor ('a'*40) ${q(path.join(link, "aaaaaaaaaaaa"))}
+    $served=NewReleaseDescriptor ('a'*40) ${q(path.join(real, "aaaaaaaaaaaa"))}
+    $other=NewReleaseDescriptor ('a'*40) ${q(path.join(real, "bbbbbbbbbbbb"))}
     if (!(SameRelease $served ('a'*40) $target)) {throw 'junction release was not recognized'}
     if (SameRelease $served ('b'*40) $target) {throw 'commit mismatch accepted'}
     if (SameRelease $other ('a'*40) $target) {throw 'different release accepted'}
     Write-Output 'CANONICAL_OK'
-  `, ['NewReleaseDescriptor','CanonicalPath','SameRelease']);
-  assert.match(result,/CANONICAL_OK/);
+  `,
+    ["NewReleaseDescriptor", "CanonicalPath", "SameRelease"],
+  );
+  assert.match(result, /CANONICAL_OK/);
 });
 
-test('hot verdict polling outlasts the keeper worst-case rollback path', () => {
-  const managed = readFileSync(path.join(repo, 'crates', 'cli', 'src', 'hot_managed.rs'), 'utf8');
-  const handoff = readFileSync(path.join(repo, 'crates', 'cli', 'src', 'hot_switch.rs'), 'utf8');
+test("hot verdict polling outlasts the keeper worst-case rollback path", () => {
+  const managed = readFileSync(path.join(repo, "crates", "cli", "src", "hot_managed.rs"), "utf8");
+  const handoff = readFileSync(path.join(repo, "crates", "cli", "src", "hot_switch.rs"), "utf8");
   const secs = (source, pattern) => Number(source.match(pattern)[1]);
-  const cutover = name => secs(managed, new RegExp(`${name}: Duration::from_secs\\((\\d+)\\)`));
+  const cutover = (name) => secs(managed, new RegExp(`${name}: Duration::from_secs\\((\\d+)\\)`));
   const prepare = secs(handoff, /until\((\d+), "prepare"/);
   const attach = secs(handoff, /until\((\d+), phase, p\.attach/);
   const reap = secs(managed, /BRAIN_REAP: Duration = Duration::from_secs\((\d+)\)/);
   // prepare, fence, validate, detach, candidate attach + reap, previous attach,
   // confirmation + grace after GO, then the 1 s confirmed-exit probe.
-  const worst = prepare + cutover('fence') + cutover('validate') + cutover('detach') + attach + reap + attach +
-    cutover('confirmation') + cutover('grace') + cutover('health_grace') + 1;
-  const bound = secs(readFileSync(deploy, 'utf8'), /function WaitHotResult[\s\S]*?TotalSeconds -lt (\d+)\)/);
+  const worst =
+    prepare +
+    cutover("fence") +
+    cutover("validate") +
+    cutover("detach") +
+    attach +
+    reap +
+    attach +
+    cutover("confirmation") +
+    cutover("grace") +
+    cutover("health_grace") +
+    1;
+  const bound = secs(readFileSync(deploy, "utf8"), /function WaitHotResult[\s\S]*?TotalSeconds -lt (\d+)\)/);
   assert.ok(bound > worst, `WaitHotResult polls ${bound}s; keeper may need ${worst}s`);
 });
 
-test('hot verification reads the keeper state and rejects a stale PID without rewriting it', () => {
-  const file = path.join(root,'state-verification.json');
-  const make = pid => JSON.stringify({
-    current:{commit:'new',release:'release-new'},previous:{commit:'old',release:'release-old'},
-    process_id:pid,keeper:{id:1}
-  });
+test("hot verification reads the keeper state and rejects a stale PID without rewriting it", () => {
+  const file = path.join(root, "state-verification.json");
+  const make = (pid) =>
+    JSON.stringify({
+      current: { commit: "new", release: "release-new" },
+      previous: { commit: "old", release: "release-old" },
+      process_id: pid,
+      keeper: { id: 1 },
+    });
   writeFileSync(file, make(2));
-  const result = shell(`
+  const result = shell(
+    `
     $StatePath=${q(file)}
     $current=@{commit='new';release='release-new'}; $previous=@{commit='old';release='release-old'}
     $brain=@{id=2;keeper=@{id=1}}
@@ -271,17 +332,22 @@ test('hot verification reads the keeper state and rejects a stale PID without re
     try { AssertHotDeploymentState $current $previous $brain; throw 'accepted stale state' }
     catch { if ($_.Exception.Message -notlike '*keeper deploy state does not match*') {throw} }
     Write-Output 'STATE_OK'
-  `, ['AssertHotDeploymentState']);
-  assert.match(result,/STATE_OK/);
-  const hot = readFileSync(deploy,'utf8').split('    $owner = InspectCurrent $state')[1].split('    $CliStartLease =')[0];
-  assert.match(hot,/AssertHotDeploymentState/);
-  assert.doesNotMatch(hot,/SaveDeployment/);
-  assert.equal(readFileSync(file,'utf8'),make(2));
+  `,
+    ["AssertHotDeploymentState"],
+  );
+  assert.match(result, /STATE_OK/);
+  const hot = readFileSync(deploy, "utf8")
+    .split("    $owner = InspectCurrent $state")[1]
+    .split("    $CliStartLease =")[0];
+  assert.match(hot, /AssertHotDeploymentState/);
+  assert.doesNotMatch(hot, /SaveDeployment/);
+  assert.equal(readFileSync(file, "utf8"), make(2));
 });
 
-test('SkipCliInstall leaves a spare rehearsal without CLI files or user PATH writes', () => {
-  const bin = path.join(root,'must-not-install');
-  const result = shell(`
+test("SkipCliInstall leaves a spare rehearsal without CLI files or user PATH writes", () => {
+  const bin = path.join(root, "must-not-install");
+  const result = shell(
+    `
     $SkipCliInstall=$true
     $DryRun=$false
     function Log($text){Write-Host $text}
@@ -291,21 +357,42 @@ test('SkipCliInstall leaves a spare rehearsal without CLI files or user PATH wri
     function PrunePreviousCopies($file) { if ($file -ne $StatePath) {throw 'should not prune installed CLI copies'} }
     InstallCli ([pscustomobject]@{exe='file-must-not-be-opened.exe'}) ${q(bin)}
     PruneDeploymentCopies
-  `, ['InstallCli','PruneDeploymentCopies']);
-  assert.match(result,/Skipped CLI install and User PATH update/);
-  assert.equal(existsSync(bin),false);
+  `,
+    ["InstallCli", "PruneDeploymentCopies"],
+  );
+  assert.match(result, /Skipped CLI install and User PATH update/);
+  assert.equal(existsSync(bin), false);
 });
 
-test('hot DryRun does not create home or release directories and has no cold fallback', () => {
-  const home = path.join(root,'dry-home'), releases = path.join(root,'dry-releases');
-  const commit = spawnSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8'}).stdout.trim();
-  assert.match(commit,/^[a-f\d]{40}$/);
-  const result = spawnSync(pwsh,['-NoProfile','-NonInteractive','-File',deploy,commit,'-Port','18899',
-    '-HarnessHome',home,'-ReleaseRoot',releases,'-LanAddress','none','-Hot','-DryRun'],
-    {cwd:repo,encoding:'utf8',windowsHide:true,timeout:30000,env:{...process.env,USERPROFILE:root}});
+test("hot DryRun does not create home or release directories and has no cold fallback", () => {
+  const home = path.join(root, "dry-home"),
+    releases = path.join(root, "dry-releases");
+  const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim();
+  assert.match(commit, /^[a-f\d]{40}$/);
+  const result = spawnSync(
+    pwsh,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-File",
+      deploy,
+      commit,
+      "-Port",
+      "18899",
+      "-HarnessHome",
+      home,
+      "-ReleaseRoot",
+      releases,
+      "-LanAddress",
+      "none",
+      "-Hot",
+      "-DryRun",
+    ],
+    { cwd: repo, encoding: "utf8", windowsHide: true, timeout: 30000, env: { ...process.env, USERPROFILE: root } },
+  );
   assert.ifError(result.error);
-  assert.equal(result.status,0,result.stdout+result.stderr);
-  assert.match(result.stdout,/DRY RUN HOT:.*never cold-stop or fall back/);
-  assert.equal(existsSync(home),false);
-  assert.equal(existsSync(releases),false);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /DRY RUN HOT:.*never cold-stop or fall back/);
+  assert.equal(existsSync(home), false);
+  assert.equal(existsSync(releases), false);
 });

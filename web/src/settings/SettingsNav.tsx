@@ -1,6 +1,7 @@
-import { For, Show, createEffect } from "solid-js";
+import { createEffect, For, Show } from "solid-js";
 
-export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
+export type SettingsSection =
+  "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
 
 /**
  * 两层：基础层放预设、模型、供应商、设备和外观；其余进“高级”。分区 id 保持稳定以兼容所有深链 /
@@ -16,10 +17,18 @@ export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
   ["decision", "自动化"],
   ["mcp", "MCP 服务器"],
 ];
-export const ADVANCED_SECTIONS: ReadonlySet<SettingsSection> = new Set<SettingsSection>(["advanced", "decision", "mcp"]);
+export const ADVANCED_SECTIONS: ReadonlySet<SettingsSection> = new Set<SettingsSection>([
+  "advanced",
+  "decision",
+  "mcp",
+]);
 export const isAdvancedSection = (section: SettingsSection) => ADVANCED_SECTIONS.has(section);
 
-export function SettingsNav(props: { section: SettingsSection; onSection: (section: SettingsSection) => void; mobile?: boolean }) {
+export function SettingsNav(props: {
+  section: SettingsSection;
+  onSection: (section: SettingsSection) => void;
+  mobile?: boolean;
+}) {
   return (
     <nav
       class={props.mobile ? "settings-nav settings-nav-mobile" : "settings-nav"}
@@ -39,7 +48,11 @@ export function SettingsNav(props: { section: SettingsSection; onSection: (secti
       <For each={SETTINGS_SECTIONS}>
         {([id, label]) => (
           <>
-            <Show when={id === "advanced"}><span class="nav-group-label" role="presentation">高级</span></Show>
+            <Show when={id === "advanced"}>
+              <span class="nav-group-label" role="presentation">
+                高级
+              </span>
+            </Show>
             <button
               type="button"
               data-section={id}

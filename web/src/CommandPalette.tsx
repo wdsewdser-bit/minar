@@ -1,13 +1,9 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { registerModal } from "./modalStack.ts";
 import { Icon } from "./ui.tsx";
 import type { CommandPaletteItem } from "./workbenchTypes.ts";
 
-export function CommandPalette(props: {
-  open: boolean;
-  items: CommandPaletteItem[];
-  onClose: () => void;
-}) {
+export function CommandPalette(props: { open: boolean; items: CommandPaletteItem[]; onClose: () => void }) {
   const [query, setQuery] = createSignal("");
   const [cursor, setCursor] = createSignal(0);
   let dialogEl!: HTMLDivElement;
@@ -75,7 +71,9 @@ export function CommandPalette(props: {
     <Show when={props.open}>
       <div
         class="cmd-modal-bg open"
-        onClick={(e) => { if (e.target === e.currentTarget) props.onClose(); }}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) props.onClose();
+        }}
       >
         <div
           ref={dialogEl}
@@ -93,15 +91,15 @@ export function CommandPalette(props: {
               aria-label="搜索命令或会话"
               placeholder="搜索命令、切换会话、检查器视图、Fork 分支或切主题…"
               value={query()}
-              onInput={(e) => { setQuery(e.currentTarget.value); setCursor(0); }}
+              onInput={(e) => {
+                setQuery(e.currentTarget.value);
+                setCursor(0);
+              }}
             />
             <span class="kbd mono">ESC</span>
           </div>
           <div ref={listEl} class="cmd-list" role="listbox" aria-label="命令列表">
-            <For
-              each={filtered()}
-              fallback={<div class="cmd-empty">没有匹配的命令或会话</div>}
-            >
+            <For each={filtered()} fallback={<div class="cmd-empty">没有匹配的命令或会话</div>}>
               {(item, idx) => (
                 <button
                   type="button"

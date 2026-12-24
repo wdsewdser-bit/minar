@@ -104,10 +104,7 @@ export function saveAutomationRpc(
   return client.mutate<AutomationSaveResponse>("automation.save", { automation });
 }
 
-export function deleteAutomationRpc(
-  client: HarnessRpcClient,
-  id: string,
-): Promise<AutomationDeleteResponse> {
+export function deleteAutomationRpc(client: HarnessRpcClient, id: string): Promise<AutomationDeleteResponse> {
   return client.mutate<AutomationDeleteResponse>("automation.delete", { id });
 }
 
@@ -147,28 +144,30 @@ export function fallbackAutomationsFromMakefun(settings?: AutoMakefunSettings): 
     next_hour_ms?: number;
     latest?: { id: string; title: string; at: number };
   };
-  return [{
-    id: "auto_makefun",
-    name: "定时自动化任务",
-    template: "auto_makefun",
-    enabled: Boolean(settings.enabled),
-    schedule: { kind: "hourly" },
-    concurrency_limit: settings.limit ?? 3,
-    workspace_root: settings.root ?? null,
-    effective_root: settings.effective_root ?? settings.root ?? null,
-    prompt_template: ".auto/prompt.md",
-    completion_markers: [],
-    main_model: settings.main_model ?? null,
-    main_effort: settings.main_effort ?? null,
-    subagent_model: settings.subagent_model ?? null,
-    subagent_effort: settings.subagent_effort ?? null,
-    status: {
-      running: ext.running ?? 0,
-      next_run_at_ms: ext.next_hour_ms ?? null,
-      latest_session: ext.latest ?? null,
-      last_error: settings.last_skip ?? null,
+  return [
+    {
+      id: "auto_makefun",
+      name: "定时自动化任务",
+      template: "auto_makefun",
+      enabled: Boolean(settings.enabled),
+      schedule: { kind: "hourly" },
+      concurrency_limit: settings.limit ?? 3,
+      workspace_root: settings.root ?? null,
+      effective_root: settings.effective_root ?? settings.root ?? null,
+      prompt_template: ".auto/prompt.md",
+      completion_markers: [],
+      main_model: settings.main_model ?? null,
+      main_effort: settings.main_effort ?? null,
+      subagent_model: settings.subagent_model ?? null,
+      subagent_effort: settings.subagent_effort ?? null,
+      status: {
+        running: ext.running ?? 0,
+        next_run_at_ms: ext.next_hour_ms ?? null,
+        latest_session: ext.latest ?? null,
+        last_error: settings.last_skip ?? null,
+      },
     },
-  }];
+  ];
 }
 
 function parseUnifiedDiffLines(diffText: string): { add: number; del: number; lines: DiffLine[] } {
@@ -207,10 +206,7 @@ function parseRunCodeAppliedChanges(d: Record<string, unknown>): Record<string, 
     if (Array.isArray(ac)) return ac.filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
   }
   const display = d.display && typeof d.display === "object" ? (d.display as Record<string, unknown>) : null;
-  const candidates = [
-    typeof out === "string" ? out : "",
-    typeof display?.body === "string" ? display.body : "",
-  ];
+  const candidates = [typeof out === "string" ? out : "", typeof display?.body === "string" ? display.body : ""];
   for (const raw of candidates) {
     if (!raw || !raw.includes("applied_changes")) continue;
     try {
@@ -245,7 +241,13 @@ function setDiffFile(scan: DiffScan, file: DiffFileSummary) {
 }
 
 export function extractDiffFilesFromEvents(events: readonly DurableEvent[]): DiffFileSummary[] {
-  const scan = runWeakAppendCache(diffScanCache, events, 4, () => ({ byPath: new Map(), seenDiffChangeIds: new Set<string>(), files: null }), scanDiffEvent);
+  const scan = runWeakAppendCache(
+    diffScanCache,
+    events,
+    4,
+    () => ({ byPath: new Map(), seenDiffChangeIds: new Set<string>(), files: null }),
+    scanDiffEvent,
+  );
   return (scan.files ??= [...scan.byPath.values()]);
 }
 
@@ -264,13 +266,22 @@ function scanDiffEvent(scan: DiffScan, ev: DurableEvent) {
       if (seenDiffChangeIds.has(changeId)) return;
       seenDiffChangeIds.add(changeId);
     }
-    const parsed = diffText ? parseUnifiedDiffLines(diffText) : { add: Number(d.lines_added ?? 0) || 0, del: Number(d.lines_removed ?? 0) || 0, lines: [] };
-    const rev = typeof d.after_blake3 === "string" ? d.after_blake3.slice(0, 8) : typeof d.rev_short === "string" ? d.rev_short : undefined;
+    const parsed = diffText
+      ? parseUnifiedDiffLines(diffText)
+      : { add: Number(d.lines_added ?? 0) || 0, del: Number(d.lines_removed ?? 0) || 0, lines: [] };
+    const rev =
+      typeof d.after_blake3 === "string"
+        ? d.after_blake3.slice(0, 8)
+        : typeof d.rev_short === "string"
+          ? d.rev_short
+          : undefined;
     const prev = byPath.get(path);
     const status: DiffFileSummary["status"] =
-      d.deleted || (d.after_blake3 === null && !!d.before_blake3) ? "deleted"
-      : d.created || (ev.type === "file.change" && d.before_blake3 === null && !!d.after_blake3) ? "added"
-      : prev?.status ?? "modified";
+      d.deleted || (d.after_blake3 === null && !!d.before_blake3)
+        ? "deleted"
+        : d.created || (ev.type === "file.change" && d.before_blake3 === null && !!d.after_blake3)
+          ? "added"
+          : (prev?.status ?? "modified");
     setDiffFile(scan, {
       path,
       add: (prev?.add ?? 0) + parsed.add,
@@ -291,20 +302,27 @@ function scanDiffEvent(scan: DiffScan, ev: DurableEvent) {
         const changeId = typeof ch.change_id === "string" ? ch.change_id : "";
         if (changeId && seenDiffChangeIds.has(changeId)) continue;
         if (changeId) seenDiffChangeIds.add(changeId);
-        const diffText = typeof ch.unified_diff === "string" ? ch.unified_diff : typeof ch.diff === "string" ? ch.diff : "";
+        const diffText =
+          typeof ch.unified_diff === "string" ? ch.unified_diff : typeof ch.diff === "string" ? ch.diff : "";
         const parsed = diffText
           ? parseUnifiedDiffLines(diffText)
           : { add: Number(ch.lines_added ?? 0) || 0, del: Number(ch.lines_removed ?? 0) || 0, lines: [] };
         const rev =
-          typeof ch.after_rev_short === "string" ? ch.after_rev_short
-          : typeof ch.after_blake3 === "string" ? ch.after_blake3.slice(0, 8)
-          : undefined;
+          typeof ch.after_rev_short === "string"
+            ? ch.after_rev_short
+            : typeof ch.after_blake3 === "string"
+              ? ch.after_blake3.slice(0, 8)
+              : undefined;
         const op = String(ch.operation ?? "");
         const prev = byPath.get(path);
         const status: DiffFileSummary["status"] =
-          op === "delete" ? "deleted"
-          : op === "create" || op === "add" ? (prev && prev.status !== "added" ? "modified" : "added")
-          : prev?.status ?? "modified";
+          op === "delete"
+            ? "deleted"
+            : op === "create" || op === "add"
+              ? prev && prev.status !== "added"
+                ? "modified"
+                : "added"
+              : (prev?.status ?? "modified");
         setDiffFile(scan, {
           path,
           add: (prev?.add ?? 0) + parsed.add,
@@ -320,8 +338,16 @@ function scanDiffEvent(scan: DiffScan, ev: DurableEvent) {
     const args = (d.arguments ?? d.input ?? {}) as Record<string, unknown>;
     const path = String(args.path ?? args.file_path ?? d.path ?? "").trim();
     if (!path) return;
-    const oldStr = typeof args.old_string === "string" ? args.old_string : typeof args.old_text === "string" ? args.old_text : "";
-    const newStr = typeof args.new_string === "string" ? args.new_string : typeof args.new_text === "string" ? args.new_text : typeof args.content === "string" ? args.content : "";
+    const oldStr =
+      typeof args.old_string === "string" ? args.old_string : typeof args.old_text === "string" ? args.old_text : "";
+    const newStr =
+      typeof args.new_string === "string"
+        ? args.new_string
+        : typeof args.new_text === "string"
+          ? args.new_text
+          : typeof args.content === "string"
+            ? args.content
+            : "";
     const output = typeof d.output === "string" ? d.output : "";
     let parsed: { add: number; del: number; lines: DiffLine[] };
     if (output.includes("@@ ") && (output.includes("\n+") || output.includes("\n-"))) {

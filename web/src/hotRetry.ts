@@ -5,7 +5,10 @@ export const DRAINING_NOTICE = "服务更新中，稍后自动重试";
 
 export class HotDrainingError extends Error {
   readonly draining = true;
-  constructor(message = HOT_DRAINING_CODE) { super(message); this.name = "HotDrainingError"; }
+  constructor(message = HOT_DRAINING_CODE) {
+    super(message);
+    this.name = "HotDrainingError";
+  }
 }
 /** 503 或正文带 HOT_DEPLOY_DRAINING 即视为排空 / A 503, or a body naming HOT_DEPLOY_DRAINING, means draining. */
 export function isDrainingStatus(status: number, body: string): boolean {
@@ -13,10 +16,12 @@ export function isDrainingStatus(status: number, body: string): boolean {
 }
 export function isDrainingError(err: unknown): boolean {
   if (err instanceof HotDrainingError) return true;
-  const e = err as {codeName?: unknown} | null;
+  const e = err as { codeName?: unknown } | null;
   return typeof e === "object" && e !== null && e.codeName === HOT_DRAINING_CODE;
 }
-export function drainDelay(attempt: number): number { return Math.min(1000 * 2 ** attempt, 10_000); }
+export function drainDelay(attempt: number): number {
+  return Math.min(1000 * 2 ** attempt, 10_000);
+}
 
 export interface DrainRetryOptions {
   maxMs?: number;
@@ -30,10 +35,12 @@ export interface DrainRetryOptions {
 
 /** 只重试“排空”类错误，总等待不超过 maxMs；其它错误原样抛出 / Retries only draining errors within maxMs. */
 export async function retryWhileDraining<T>(
-  run: () => Promise<T>, isDraining: (err: unknown) => boolean = isDrainingError, opts: DrainRetryOptions = {},
+  run: () => Promise<T>,
+  isDraining: (err: unknown) => boolean = isDrainingError,
+  opts: DrainRetryOptions = {},
 ): Promise<T> {
   const now = opts.now ?? Date.now;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)));
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const maxMs = opts.maxMs ?? HOT_RETRY_MAX_MS;
   const started = now();
   try {

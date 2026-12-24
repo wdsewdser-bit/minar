@@ -1,4 +1,4 @@
-import { Show, type JSX } from "solid-js";
+import { type JSX, Show } from "solid-js";
 import { Devices, type DevicesProps } from "../Devices.tsx";
 import { describeScopes } from "../pairingCore.ts";
 
@@ -20,11 +20,15 @@ export function DevicesSection(props: {
         </div>
         <div class="sv2-card-body">
           <div class="row">
-            <div class="row-l"><div>设备 ID</div></div>
+            <div class="row-l">
+              <div>设备 ID</div>
+            </div>
             <span class="mono">{props.devices.deviceId ? props.devices.deviceId.slice(0, 8) : "—"}</span>
           </div>
           <div class="row">
-            <div class="row-l"><div>授权范围</div></div>
+            <div class="row-l">
+              <div>授权范围</div>
+            </div>
             <span>{describeScopes(props.devices.scopes)}</span>
           </div>
           {props.logoutSlot}

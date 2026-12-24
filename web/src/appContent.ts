@@ -1,11 +1,17 @@
 import type { Setter } from "solid-js";
-import { applyChildMessageContent, applyChildToolContent, type ChildViewState } from "./subagentCore.ts";
-import { readToolContent, type HarnessRpcClient } from "./rpc.tsx";
-import type { AppState } from "./types.ts";
-import type { StateAction } from "./stateCore.ts";
 import type { SafeRpc } from "./appRpc.ts";
+import { type HarnessRpcClient, readToolContent } from "./rpc.tsx";
+import type { StateAction } from "./stateCore.ts";
+import { applyChildMessageContent, applyChildToolContent, type ChildViewState } from "./subagentCore.ts";
+import type { AppState } from "./types.ts";
 
-export function createContentReaders({ client, safeRpc, state, dispatch, setChildView }: {
+export function createContentReaders({
+  client,
+  safeRpc,
+  state,
+  dispatch,
+  setChildView,
+}: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   state: () => AppState;
@@ -18,9 +24,11 @@ export function createContentReaders({ client, safeRpc, state, dispatch, setChil
     const existing = toolReads.get(key);
     if (existing) return existing;
     const connection = client.initResult;
-    const request = readToolContent(client, sessionId, seq).then(fields => {
-      if (connection === client.initResult) dispatch({ type: "tool.content.loaded", sessionId, seq, fields });
-    }).finally(() => toolReads.delete(key));
+    const request = readToolContent(client, sessionId, seq)
+      .then((fields) => {
+        if (connection === client.initResult) dispatch({ type: "tool.content.loaded", sessionId, seq, fields });
+      })
+      .finally(() => toolReads.delete(key));
     toolReads.set(key, request);
     return request;
   };
@@ -30,9 +38,13 @@ export function createContentReaders({ client, safeRpc, state, dispatch, setChil
     const key = JSON.stringify(["child", sessionId, seq]);
     const existing = toolReads.get(key);
     if (existing) return existing;
-    const request = readToolContent(client, sessionId, seq).then(fields => {
-      setChildView(prev => prev && prev.id === sessionId ? { ...prev, events: applyChildToolContent(prev.events, seq, fields) } : prev);
-    }).finally(() => toolReads.delete(key));
+    const request = readToolContent(client, sessionId, seq)
+      .then((fields) => {
+        setChildView((prev) =>
+          prev && prev.id === sessionId ? { ...prev, events: applyChildToolContent(prev.events, seq, fields) } : prev,
+        );
+      })
+      .finally(() => toolReads.delete(key));
     toolReads.set(key, request);
     return request;
   };
@@ -56,25 +68,30 @@ export function createContentReaders({ client, safeRpc, state, dispatch, setChil
     let offset: number | null = 0;
     let text = "";
     while (offset !== null) {
-      const params = field === "reasoning"
-        ? { session_id: sessionId, message_id: messageId, offset, field: "reasoning" }
-        : { session_id: sessionId, message_id: messageId, offset };
+      const params =
+        field === "reasoning"
+          ? { session_id: sessionId, message_id: messageId, offset, field: "reasoning" }
+          : { session_id: sessionId, message_id: messageId, offset };
       const chunk: { text: string; next_offset: number | null } = await client.call("message.content", params);
-      text += chunk.text; offset = chunk.next_offset;
+      text += chunk.text;
+      offset = chunk.next_offset;
     }
     return text;
   };
-  const loadMessageContent = (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") => safeRpc(async () => {
-    const connection = client.initResult;
-    const text = await readMessageContent(sessionId, messageId, field);
-    if (connection === client.initResult) dispatch({ type: "message.content.loaded", sessionId, messageId, text, field });
-  });
+  const loadMessageContent = (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") =>
+    safeRpc(async () => {
+      const connection = client.initResult;
+      const text = await readMessageContent(sessionId, messageId, field);
+      if (connection === client.initResult)
+        dispatch({ type: "message.content.loaded", sessionId, messageId, text, field });
+    });
   const loadChildMessageContent = async (sessionId: string, messageId: string) => {
     const connection = client.initResult;
     const text = await readMessageContent(sessionId, messageId);
     if (connection !== client.initResult) throw new Error("连接已变更，请重试。");
-    setChildView(prev => prev?.id === sessionId
-      ? { ...prev, events: applyChildMessageContent(prev.events, messageId, text) } : prev);
+    setChildView((prev) =>
+      prev?.id === sessionId ? { ...prev, events: applyChildMessageContent(prev.events, messageId, text) } : prev,
+    );
   };
 
   const fullMessageText = async (sessionId: string, messageId: string) => {
@@ -83,7 +100,6 @@ export function createContentReaders({ client, safeRpc, state, dispatch, setChil
     const message = find();
     return message?.contentDeferred ? undefined : message?.text;
   };
-
 
   return { loadToolContent, loadChildToolContent, loadMessageContent, loadChildMessageContent, fullMessageText };
 }

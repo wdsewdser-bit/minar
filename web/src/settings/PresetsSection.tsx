@@ -1,5 +1,5 @@
 import { For, Show } from "solid-js";
-import { PRESET_META, applyPreset } from "../settingsCore.ts";
+import { applyPreset, PRESET_META } from "../settingsCore.ts";
 import type { SystemHealthInfo } from "../systemHealth.ts";
 import type { FeaturePreset, HarnessFeatures } from "../types.ts";
 import { Icon } from "../ui.tsx";
@@ -55,9 +55,7 @@ export function PresetsSection(props: {
                   </div>
                   <p class="sv2-preset-desc">{preset.descZh}</p>
                   <div class="sv2-chip-row">
-                    <For each={preset.highlights}>
-                      {(tag) => <span class="micro-badge">{tag}</span>}
-                    </For>
+                    <For each={preset.highlights}>{(tag) => <span class="micro-badge">{tag}</span>}</For>
                   </div>
                 </button>
               );
@@ -99,7 +97,9 @@ export function PresetsSection(props: {
                   <div class="sv2-metric">
                     <div class="sv2-metric-top">
                       <span class="sv2-metric-k">{vol.label}</span>
-                      <span class={`mono sv2-metric-v${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}>
+                      <span
+                        class={`mono sv2-metric-v${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}
+                      >
                         剩余 {vol.freeLabel}
                       </span>
                     </div>
@@ -112,7 +112,8 @@ export function PresetsSection(props: {
                       </div>
                     </Show>
                     <div class="sv2-metric-sub mono">
-                      {vol.totalLabel ? `总容量 ${vol.totalLabel}` : ""}{vol.usedPercent !== null ? ` · 已用 ${vol.usedPercent}%` : ""}
+                      {vol.totalLabel ? `总容量 ${vol.totalLabel}` : ""}
+                      {vol.usedPercent !== null ? ` · 已用 ${vol.usedPercent}%` : ""}
                     </div>
                   </div>
                 )}
@@ -125,7 +126,9 @@ export function PresetsSection(props: {
                 </div>
                 <div class="sv2-metric-sub mono">
                   Schema {health().schemaVersion ? `v${health().schemaVersion}` : "—"}
-                  {health().readPoolSize ? ` · 读池 ${health().rpcReadSlotsAvailable ?? health().readPoolSize}/${health().readPoolSize}` : ""}
+                  {health().readPoolSize
+                    ? ` · 读池 ${health().rpcReadSlotsAvailable ?? health().readPoolSize}/${health().readPoolSize}`
+                    : ""}
                 </div>
               </div>
 
@@ -143,9 +146,7 @@ export function PresetsSection(props: {
               </div>
             </div>
 
-            <Show when={health().blockingReason}>
-              {(reason) => <p class="inline-alert">{reason()}</p>}
-            </Show>
+            <Show when={health().blockingReason}>{(reason) => <p class="inline-alert">{reason()}</p>}</Show>
           </section>
         )}
       </Show>

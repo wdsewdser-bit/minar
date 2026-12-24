@@ -1,4 +1,4 @@
-import { For, Show, createSignal } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { ModelChoice } from "../ModelChoice.tsx";
 import type { ProviderStatus } from "../providerCore.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../types.ts";
@@ -261,7 +261,10 @@ export function AutomationsSection(props: AutomationsSectionProps) {
                 <Select
                   ariaLabel="并发上限"
                   value={String(draft().concurrencyLimit)}
-                  options={Array.from({ length: 10 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} 个并发会话` }))}
+                  options={Array.from({ length: 10 }, (_, i) => ({
+                    value: String(i + 1),
+                    label: `${i + 1} 个并发会话`,
+                  }))}
                   onChange={(v) => patchDraft({ concurrencyLimit: Number(v) })}
                 />
               </label>
@@ -363,11 +366,15 @@ export function AutomationsSection(props: AutomationsSectionProps) {
             </label>
 
             <Show when={formError()}>
-              <p class="inline-alert" role="alert">{formError()}</p>
+              <p class="inline-alert" role="alert">
+                {formError()}
+              </p>
             </Show>
 
             <div class="sv2-editor-actions">
-              <button type="button" class="btn-secondary btn-sm" onClick={() => setEditing(null)}>取消</button>
+              <button type="button" class="btn-secondary btn-sm" onClick={() => setEditing(null)}>
+                取消
+              </button>
               <button type="submit" class="btn-primary btn-sm" disabled={props.busyAction.startsWith("auto:save:")}>
                 {props.busyAction.startsWith("auto:save:") ? "保存中…" : "保存任务"}
               </button>
@@ -381,7 +388,11 @@ export function AutomationsSection(props: AutomationsSectionProps) {
           when={props.automations.length > 0}
           fallback={
             <div class="sv2-empty-hint">
-              {props.loading ? "正在读取自动化任务列表…" : props.loadError ? `自动化任务读取失败：${props.loadError}` : "暂无定时自动化任务，点右上角「新建任务」即可创建。"}
+              {props.loading
+                ? "正在读取自动化任务列表…"
+                : props.loadError
+                  ? `自动化任务读取失败：${props.loadError}`
+                  : "暂无定时自动化任务，点右上角「新建任务」即可创建。"}
             </div>
           }
         >
@@ -416,16 +427,18 @@ export function AutomationsSection(props: AutomationsSectionProps) {
                       <span>主模型 {auto.main_model}</span>
                     </Show>
                     <Show when={auto.effective_root ?? auto.workspace_root}>
-                      {(root) => <span class="truncate" title={root()}>目录 {root()}</span>}
+                      {(root) => (
+                        <span class="truncate" title={root()}>
+                          目录 {root()}
+                        </span>
+                      )}
                     </Show>
                     <Show when={auto.enabled && auto.status?.next_run_at_ms}>
                       {(next) => <span>下次 {new Date(next()).toLocaleString("zh-CN")}</span>}
                     </Show>
                   </div>
 
-                  <Show when={auto.status?.last_error}>
-                    {(err) => <p class="inline-alert">{err()}</p>}
-                  </Show>
+                  <Show when={auto.status?.last_error}>{(err) => <p class="inline-alert">{err()}</p>}</Show>
 
                   <div class="sv2-auto-ops">
                     <Show when={props.canRun}>

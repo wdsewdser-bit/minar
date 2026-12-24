@@ -1,11 +1,27 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import { addCustomModel, customDraftFields, isValidModelId, parseExtraBody, parseModelExtraBody, providerPayload, validateProviderDraft } from "../src/settingsSave.ts";
+import test from "node:test";
+import {
+  addCustomModel,
+  customDraftFields,
+  isValidModelId,
+  parseExtraBody,
+  parseModelExtraBody,
+  providerPayload,
+  validateProviderDraft,
+} from "../src/settingsSave.ts";
 
-const base = { id: "or", url: "https://openrouter.ai/api/v1", keyEnv: "", keyMode: "direct" as const, key: "k", kind: "chat_completions" };
+const base = {
+  id: "or",
+  url: "https://openrouter.ai/api/v1",
+  keyEnv: "",
+  keyMode: "direct" as const,
+  key: "k",
+  kind: "chat_completions",
+};
 
 test("model ids allow @ / : . and reject whitespace, control chars and over-long ids", () => {
-  for (const ok of ["@preset/dsk", "deepseek/deepseek-v4:floor", "a.b-c_d", "x".repeat(200)]) assert.equal(isValidModelId(ok), true, ok);
+  for (const ok of ["@preset/dsk", "deepseek/deepseek-v4:floor", "a.b-c_d", "x".repeat(200)])
+    assert.equal(isValidModelId(ok), true, ok);
   for (const bad of ["", "a b", "a\tb", "a\u0000b", "x".repeat(201)]) assert.equal(isValidModelId(bad), false);
 });
 
@@ -18,17 +34,30 @@ test("addCustomModel trims, de-duplicates and reports errors", () => {
 
 test("channel JSON must be an object without protected keys", () => {
   assert.deepEqual(parseExtraBody("  "), { ok: true, value: undefined });
-  assert.deepEqual(parseExtraBody('{"provider":{"order":["fireworks"]},"service_tier":"flex"}'), { ok: true, value: { provider: { order: ["fireworks"] }, service_tier: "flex" } });
-  for (const bad of ["{", "[1]", "3", '{"tools":[]}', '{"stream":false}']) assert.equal(parseExtraBody(bad).ok, false, bad);
+  assert.deepEqual(parseExtraBody('{"provider":{"order":["fireworks"]},"service_tier":"flex"}'), {
+    ok: true,
+    value: { provider: { order: ["fireworks"] }, service_tier: "flex" },
+  });
+  for (const bad of ["{", "[1]", "3", '{"tools":[]}', '{"stream":false}'])
+    assert.equal(parseExtraBody(bad).ok, false, bad);
 });
 
 test("per-model JSON maps model ids to objects", () => {
   assert.equal(parseModelExtraBody('{"@preset/dsk":{"service_tier":"flex"}}').ok, true);
-  for (const bad of ['{"m":1}', '{"m":{"messages":[]}}', '{"a b":{}}', "[]", "{"]) assert.equal(parseModelExtraBody(bad).ok, false, bad);
+  for (const bad of ['{"m":1}', '{"m":{"messages":[]}}', '{"a b":{}}', "[]", "{"])
+    assert.equal(parseModelExtraBody(bad).ok, false, bad);
 });
 
 test("payload carries custom fields; invalid JSON blocks save; empty fields are omitted", () => {
-  const p = providerPayload({ ...base, customModels: ["@preset/dsk"], extraBodyText: '{"service_tier":"flex"}', modelExtraText: '{"@preset/dsk":{"temperature":0.2}}' }, ["api-a"]);
+  const p = providerPayload(
+    {
+      ...base,
+      customModels: ["@preset/dsk"],
+      extraBodyText: '{"service_tier":"flex"}',
+      modelExtraText: '{"@preset/dsk":{"temperature":0.2}}',
+    },
+    ["api-a"],
+  );
   assert.deepEqual(p.custom_models, ["@preset/dsk"]);
   assert.deepEqual((p as any).extra_body, { service_tier: "flex" });
   assert.deepEqual((p as any).model_extra_body, { "@preset/dsk": { temperature: 0.2 } });

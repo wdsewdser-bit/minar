@@ -21,12 +21,19 @@ export interface ModalHistoryOptions {
   defer?: (fn: () => void) => void;
 }
 
-interface Layer { serial: number; close: () => void; busy?: () => boolean; popped: boolean }
+interface Layer {
+  serial: number;
+  close: () => void;
+  busy?: () => boolean;
+  popped: boolean;
+}
 
 /** 历史条目里的弹层序号；别的页面加载（令牌不同）或没有弹层时为 0 / Serial of the modal owning an entry, 0 if none or foreign. */
 export function modalSerial(state: unknown, token?: string): number {
   if (!state || typeof state !== "object") return 0;
-  const saved = (state as Record<string, unknown>)[MODAL_STATE_KEY] as { token?: unknown; serial?: unknown } | undefined;
+  const saved = (state as Record<string, unknown>)[MODAL_STATE_KEY] as
+    | { token?: unknown; serial?: unknown }
+    | undefined;
   return saved && (token === undefined || saved.token === token) && typeof saved.serial === "number" ? saved.serial : 0;
 }
 
@@ -46,7 +53,11 @@ export function withoutModalMarker(state: unknown): unknown {
 }
 
 export function createModalHistory(options: ModalHistoryOptions) {
-  const defer = options.defer ?? ((fn: () => void) => { setTimeout(fn, 0); });
+  const defer =
+    options.defer ??
+    ((fn: () => void) => {
+      setTimeout(fn, 0);
+    });
   const layers: Layer[] = [];
   const closed = new Set<number>();
   let next = 0;
@@ -55,7 +66,8 @@ export function createModalHistory(options: ModalHistoryOptions) {
   const stale = (state: unknown) => modalSerial(state) !== 0 && !modalSerial(state, options.token);
   if (stale(options.history.state)) options.history.back();
 
-  const push = (serial: number) => options.history.pushState(modalHistoryState(options.history.state, options.token, serial), "");
+  const push = (serial: number) =>
+    options.history.pushState(modalHistoryState(options.history.state, options.token, serial), "");
 
   return {
     /** 打开一层，返回释放函数（弹层卸载时调用）/ Open a layer; call the returned release when the layer unmounts. */
@@ -80,12 +92,18 @@ export function createModalHistory(options: ModalHistoryOptions) {
       for (let i = layers.length - 1; i >= 0; i--) {
         const layer = layers[i];
         if (layer.serial <= serial) break;
-        if (layer.busy?.()) { push(layer.serial); return; }
+        if (layer.busy?.()) {
+          push(layer.serial);
+          return;
+        }
         layer.popped = true;
         layer.close();
         // close() 通常会同步卸载并释放；没有释放的也从栈里拿掉 / Drop it even if close() did not release synchronously.
         const still = layers.indexOf(layer);
-        if (still >= 0) { layers.splice(still, 1); closed.add(layer.serial); }
+        if (still >= 0) {
+          layers.splice(still, 1);
+          closed.add(layer.serial);
+        }
       }
       if (stale(state) || (serial && closed.has(serial))) options.history.back();
     },

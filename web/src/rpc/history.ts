@@ -25,10 +25,13 @@ export type CatalogTargets = {
 };
 
 type CatalogLane = "providers" | "tiers" | "settled";
-const catalogReads = new WeakMap<HarnessRpcClient, {
-  next: number;
-  applied: Partial<Record<CatalogLane, number>>;
-}>();
+const catalogReads = new WeakMap<
+  HarnessRpcClient,
+  {
+    next: number;
+    applied: Partial<Record<CatalogLane, number>>;
+  }
+>();
 
 export async function refreshProviderCatalog(client: HarnessRpcClient, targets: CatalogTargets) {
   const connection = client.initResult;
@@ -37,7 +40,8 @@ export async function refreshProviderCatalog(client: HarnessRpcClient, targets: 
     history = { next: 0, applied: {} };
     catalogReads.set(client, history);
   }
-  const current = history, request = ++current.next;
+  const current = history,
+    request = ++current.next;
   const apply = (lane: CatalogLane, fn: () => void) => {
     if (connection !== client.initResult || request < (current.applied[lane] ?? 0)) return;
     current.applied[lane] = request;
@@ -59,17 +63,25 @@ export async function refreshProviderCatalog(client: HarnessRpcClient, targets: 
 /** 目录一次取的会话数，取服务端允许的上限。 */
 export const SESSION_DIRECTORY_LIMIT = 500;
 
-export async function bootstrapSessionSubscription(client: HarnessRpcClient, options: CatalogTargets & {
-  applyDirectory: (directory: SessionDirectory) => void;
-  activeSession: () => string | null;
-  onError?: (err: unknown) => void;
-}): Promise<{ count: number; listSupported: boolean }> {
+export async function bootstrapSessionSubscription(
+  client: HarnessRpcClient,
+  options: CatalogTargets & {
+    applyDirectory: (directory: SessionDirectory) => void;
+    activeSession: () => string | null;
+    onError?: (err: unknown) => void;
+  },
+): Promise<{ count: number; listSupported: boolean }> {
   const connection = client.initResult;
   const report = (err: unknown) => {
-    if (connection === client.initResult && !(err instanceof RpcError && err.isCapabilityUnsupported)) options.onError?.(err);
+    if (connection === client.initResult && !(err instanceof RpcError && err.isCapabilityUnsupported))
+      options.onError?.(err);
   };
-  const directoryRead = client.call<SessionDirectory>("session.list", { limit: SESSION_DIRECTORY_LIMIT })
-    .catch((err) => { report(err); return undefined; });
+  const directoryRead = client
+    .call<SessionDirectory>("session.list", { limit: SESSION_DIRECTORY_LIMIT })
+    .catch((err) => {
+      report(err);
+      return undefined;
+    });
   void refreshProviderCatalog(client, options).catch(report);
   const directory = await directoryRead;
   if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
@@ -79,27 +91,46 @@ export async function bootstrapSessionSubscription(client: HarnessRpcClient, opt
     try {
       options.applyDirectory(directory);
       listSupported = true;
-    } catch (err) { report(err); }
+    } catch (err) {
+      report(err);
+    }
   }
   const active = options.activeSession();
   const selected = items.find((item) => item.session_id === active);
   const isOpen = (item: SessionDirectoryItem) => item.session_id && !item.archived && item.state !== "archived";
-  const timeline = selected ? (isOpen(selected) ? selected.session_id : null) : items.find(isOpen)?.session_id ?? null;
+  const timeline = selected
+    ? isOpen(selected)
+      ? selected.session_id
+      : null
+    : (items.find(isOpen)?.session_id ?? null);
   await client.setTimelineSession(timeline);
   return { count: items.length, listSupported };
 }
 
 /** Read one older turn window at a fixed exclusive revision. It commits atomically. */
-export async function readOlderTimeline(client: Pick<HarnessRpcClient, "call">, id: string, before: string,
-  stillOpen: () => boolean): Promise<{ events: DurableEvent[]; earlier?: string } | undefined> {
+export async function readOlderTimeline(
+  client: Pick<HarnessRpcClient, "call">,
+  id: string,
+  before: string,
+  stillOpen: () => boolean,
+): Promise<{ events: DurableEvent[]; earlier?: string } | undefined> {
   let after = "0";
   let earlier: string | undefined;
   let first = true;
   const events: DurableEvent[] = [];
   while (stillOpen()) {
-    const page = await client.call<{ events: DurableEvent[]; next_cursor: string | null; history_before_seq?: string | null }>(
-      "session.events", { session_id: id, after_seq: after, before_seq: before, bounded: true, timeline_v1: true,
-        ...(first ? { recent: true } : {}) });
+    const page = await client.call<{
+      events: DurableEvent[];
+      next_cursor: string | null;
+      history_before_seq?: string | null;
+    }>("session.events", {
+      session_id: id,
+      after_seq: after,
+      before_seq: before,
+      bounded: true,
+      timeline_v1: true,
+      ...(first ? { recent: true } : {}),
+    });
     if (!stillOpen()) return;
     if (first) earlier = page.history_before_seq ?? undefined;
     first = false;
@@ -112,14 +143,23 @@ export async function readOlderTimeline(client: Pick<HarnessRpcClient, "call">, 
   }
 }
 
-export async function readToolContent(client: Pick<HarnessRpcClient, "call">, sessionId: string, seq: string): Promise<Record<string, unknown>> {
+export async function readToolContent(
+  client: Pick<HarnessRpcClient, "call">,
+  sessionId: string,
+  seq: string,
+): Promise<Record<string, unknown>> {
   let offset = 0;
   let text = "";
   for (;;) {
-    const chunk = await client.call<{ text: string; next_offset: number | null }>("tool.content", { session_id: sessionId, seq, offset });
+    const chunk = await client.call<{ text: string; next_offset: number | null }>("tool.content", {
+      session_id: sessionId,
+      seq,
+      offset,
+    });
     text += chunk.text;
     if (chunk.next_offset === null) return JSON.parse(text);
-    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset) throw new Error("Invalid tool content offset");
+    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset)
+      throw new Error("Invalid tool content offset");
     offset = chunk.next_offset;
   }
 }
@@ -144,8 +184,14 @@ export async function readSessionEventsNewestFirst(
     const chunk: DurableEvent[] = [];
     let after = lower;
     for (;;) {
-      const page = await client.call<Page>("session.events",
-        { session_id: id, after_seq: after.toString(), before_seq: upper.toString(), limit: 500, bounded: true, ...view });
+      const page = await client.call<Page>("session.events", {
+        session_id: id,
+        after_seq: after.toString(),
+        before_seq: upper.toString(),
+        limit: 500,
+        bounded: true,
+        ...view,
+      });
       if (!stillOpen()) return collected;
       chunk.push(...page.events);
       if (!page.next_cursor) break;
@@ -190,15 +236,26 @@ export async function readSessionEventsSince(
 }
 
 /** Read-only history for an explicitly opened archive, independent of the live subscription cursor. */
-export async function readArchivedSession(client: HarnessRpcClient, id: string, stillOpen: () => boolean,
-  apply: (events: DurableEvent[]) => void): Promise<void> {
+export async function readArchivedSession(
+  client: HarnessRpcClient,
+  id: string,
+  stillOpen: () => boolean,
+  apply: (events: DurableEvent[]) => void,
+): Promise<void> {
   let after = "0";
   let through: string | undefined;
   const history: DurableEvent[] = [];
   while (stillOpen()) {
     const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
-      "session.events", { session_id: id, after_seq: after, limit: 100, bounded: true,
-        ...(through === undefined ? {} : { before_seq: (BigInt(through) + 1n).toString() }) });
+      "session.events",
+      {
+        session_id: id,
+        after_seq: after,
+        limit: 100,
+        bounded: true,
+        ...(through === undefined ? {} : { before_seq: (BigInt(through) + 1n).toString() }),
+      },
+    );
     if (!stillOpen()) return;
     through ??= page.through_seq;
     history.push(...page.events);

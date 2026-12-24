@@ -1,11 +1,12 @@
 // Evaluate isolated script fragments; no deployment, process inspection or deletion.
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
-test('disk-check defaults to the release build cache and continues after one failed removal', () => {
-  const script = fileURLToPath(new URL('./disk-check.ps1', import.meta.url));
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+test("disk-check defaults to the release build cache and continues after one failed removal", () => {
+  const script = fileURLToPath(new URL("./disk-check.ps1", import.meta.url));
   const code = `$ErrorActionPreference = 'Stop'
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($env:PLAN_SCRIPT,[ref]$null,[ref]$errors)
@@ -39,15 +40,17 @@ function Invoke-MockCleanup {
 Invoke-MockCleanup -WarningVariable warnings
 if (($seen -join ',') -ne 'busy,next' -or "$warnings" -notmatch 'in use') { throw 'expected warning and continuation' }
 `;
-  const result = spawnSync(process.platform === 'win32' ? 'powershell.exe' : 'pwsh',
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(code, 'utf16le').toString('base64')],
-    { env: { ...process.env, PLAN_SCRIPT: script }, encoding: 'utf8' });
+  const result = spawnSync(
+    process.platform === "win32" ? "powershell.exe" : "pwsh",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(code, "utf16le").toString("base64")],
+    { env: { ...process.env, PLAN_SCRIPT: script }, encoding: "utf8" },
+  );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('cleanup excludes recorded rollback, current, keeper and newest N', () => {
-  const script = fileURLToPath(new URL('./disk-check.ps1', import.meta.url));
+test("cleanup excludes recorded rollback, current, keeper and newest N", () => {
+  const script = fileURLToPath(new URL("./disk-check.ps1", import.meta.url));
   const code = `$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $ast = [Management.Automation.Language.Parser]::ParseFile($env:PLAN_SCRIPT,[ref]$null,[ref]$null)
@@ -60,9 +63,11 @@ $plan = @(Get-ReleasePlan $rows $refs 2)
 $eligible = @($plan | Where-Object Eligible)
 if ($plan.Count -ne 6 -or $eligible.Count -ne 1 -or $eligible[0].Path -ne $rows[3].FullName) { throw ($plan | ConvertTo-Json) }
 `;
-  const result = spawnSync(process.platform === 'win32' ? 'powershell.exe' : 'pwsh',
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(code, 'utf16le').toString('base64')],
-    { env: { ...process.env, PLAN_SCRIPT: script }, encoding: 'utf8' });
+  const result = spawnSync(
+    process.platform === "win32" ? "powershell.exe" : "pwsh",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(code, "utf16le").toString("base64")],
+    { env: { ...process.env, PLAN_SCRIPT: script }, encoding: "utf8" },
+  );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });

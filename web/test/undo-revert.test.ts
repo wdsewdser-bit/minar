@@ -1,9 +1,10 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 import { undoableRevert } from "../src/interactionCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 
-const ev = (type: string, operation_id?: string, data: Record<string, unknown> = {}) => ({ type, operation_id, data }) as unknown as DurableEvent;
+const ev = (type: string, operation_id?: string, data: Record<string, unknown> = {}) =>
+  ({ type, operation_id, data }) as unknown as DurableEvent;
 const revert = ev("context.activated", "op-a", { reason: "revert" });
 
 test("未发消息的上下文回退可撤销 / an unsent context revert is undoable", () => {

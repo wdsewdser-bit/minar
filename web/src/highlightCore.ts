@@ -35,56 +35,117 @@ const words = (list: string) => new Set(list.split(" "));
 const C_COMMENTS = { line: ["//"], block: [["/*", "*/"]] as [string, string][] };
 
 const JS: Grammar = {
-  ...C_COMMENTS, quotes: "\"'`", multiline: "`",
-  keywords: words("abstract as async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let namespace new null of private protected public readonly return satisfies set static super switch this throw true try type typeof undefined var void while yield"),
+  ...C_COMMENTS,
+  quotes: "\"'`",
+  multiline: "`",
+  keywords: words(
+    "abstract as async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let namespace new null of private protected public readonly return satisfies set static super switch this throw true try type typeof undefined var void while yield",
+  ),
 };
 const PYTHON: Grammar = {
-  line: ["#"], quotes: "\"'", triple: true,
-  keywords: words("False None True and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return self try while with yield"),
+  line: ["#"],
+  quotes: "\"'",
+  triple: true,
+  keywords: words(
+    "False None True and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return self try while with yield",
+  ),
 };
 const RUST: Grammar = {
-  ...C_COMMENTS, quotes: "\"'", multiline: "\"", charLiteral: true,
-  keywords: words("Self as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while"),
+  ...C_COMMENTS,
+  quotes: "\"'",
+  multiline: '"',
+  charLiteral: true,
+  keywords: words(
+    "Self as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while",
+  ),
 };
 const GO: Grammar = {
-  ...C_COMMENTS, quotes: "\"'`", multiline: "`", charLiteral: true,
-  keywords: words("break case chan const continue default defer else fallthrough false for func go goto if import interface map nil package range return select struct switch true type var"),
+  ...C_COMMENTS,
+  quotes: "\"'`",
+  multiline: "`",
+  charLiteral: true,
+  keywords: words(
+    "break case chan const continue default defer else fallthrough false for func go goto if import interface map nil package range return select struct switch true type var",
+  ),
 };
-const C_WORDS = words("abstract auto bool boolean break case catch char class const continue default delete do double else enum extends extern false final finally float for fun func if implements import in inline int interface internal let long namespace new nil null nullptr operator override package private protected public return short signed sizeof static struct super switch template this throw throws true try typedef typename union unsigned using val var virtual void volatile when while");
+const C_WORDS = words(
+  "abstract auto bool boolean break case catch char class const continue default delete do double else enum extends extern false final finally float for fun func if implements import in inline int interface internal let long namespace new nil null nullptr operator override package private protected public return short signed sizeof static struct super switch template this throw throws true try typedef typename union unsigned using val var virtual void volatile when while",
+);
 const C_FAMILY: Grammar = { ...C_COMMENTS, quotes: "\"'", charLiteral: true, keywords: C_WORDS };
 const C_STRINGS: Grammar = { ...C_COMMENTS, quotes: "\"'", keywords: C_WORDS };
 const SHELL: Grammar = {
-  line: ["#"], commentNeedsSpace: true, quotes: "\"'", multiline: "\"'",
-  keywords: words("case do done elif else esac exit export fi for function if in local readonly return set then unset until while"),
+  line: ["#"],
+  commentNeedsSpace: true,
+  quotes: "\"'",
+  multiline: "\"'",
+  keywords: words(
+    "case do done elif else esac exit export fi for function if in local readonly return set then unset until while",
+  ),
 };
 const POWERSHELL: Grammar = {
-  line: ["#"], block: [["<#", "#>"]], commentNeedsSpace: true, quotes: "\"'", ignoreCase: true,
-  keywords: words("begin break catch class continue do else elseif end exit filter finally for foreach function if in param process return switch throw trap try until using while"),
+  line: ["#"],
+  block: [["<#", "#>"]],
+  commentNeedsSpace: true,
+  quotes: "\"'",
+  ignoreCase: true,
+  keywords: words(
+    "begin break catch class continue do else elseif end exit filter finally for foreach function if in param process return switch throw trap try until using while",
+  ),
 };
 const SQL: Grammar = {
-  line: ["--"], block: [["/*", "*/"]], quotes: "'\"", multiline: "'", ignoreCase: true,
-  keywords: words("add all alter and as asc begin between by case check column commit constraint create cross default delete desc distinct drop else end exists explain foreign from full group having if in index inner insert into is join key left like limit not null offset on or order outer pragma primary references right rollback select set table then transaction union unique update values view when where with"),
+  line: ["--"],
+  block: [["/*", "*/"]],
+  quotes: "'\"",
+  multiline: "'",
+  ignoreCase: true,
+  keywords: words(
+    "add all alter and as asc begin between by case check column commit constraint create cross default delete desc distinct drop else end exists explain foreign from full group having if in index inner insert into is join key left like limit not null offset on or order outer pragma primary references right rollback select set table then transaction union unique update values view when where with",
+  ),
 };
-const JSON_LIKE: Grammar = { ...C_COMMENTS, quotes: "\"", keyStrings: true, keywords: words("false null true") };
-const YAML: Grammar = { line: ["#"], commentNeedsSpace: true, quotes: "\"'", keywords: words("false no null off on true yes") };
-const TOML: Grammar = { line: ["#"], commentNeedsSpace: true, quotes: "\"'", triple: true, keywords: words("false true") };
+const JSON_LIKE: Grammar = { ...C_COMMENTS, quotes: '"', keyStrings: true, keywords: words("false null true") };
+const YAML: Grammar = {
+  line: ["#"],
+  commentNeedsSpace: true,
+  quotes: "\"'",
+  keywords: words("false no null off on true yes"),
+};
+const TOML: Grammar = {
+  line: ["#"],
+  commentNeedsSpace: true,
+  quotes: "\"'",
+  triple: true,
+  keywords: words("false true"),
+};
 const INI: Grammar = { line: ["#", ";"], commentNeedsSpace: true, quotes: "\"'" };
 const CSS: Grammar = { block: [["/*", "*/"]], quotes: "\"'" };
 const DOCKERFILE: Grammar = {
-  line: ["#"], commentNeedsSpace: true, quotes: "\"'",
-  keywords: words("ADD ARG AS CMD COPY ENTRYPOINT ENV EXPOSE FROM HEALTHCHECK LABEL ONBUILD RUN SHELL STOPSIGNAL USER VOLUME WORKDIR"),
+  line: ["#"],
+  commentNeedsSpace: true,
+  quotes: "\"'",
+  keywords: words(
+    "ADD ARG AS CMD COPY ENTRYPOINT ENV EXPOSE FROM HEALTHCHECK LABEL ONBUILD RUN SHELL STOPSIGNAL USER VOLUME WORKDIR",
+  ),
 };
 const RUBY: Grammar = {
-  line: ["#"], quotes: "\"'",
-  keywords: words("alias and begin break case class def do else elsif end ensure false for if in module next nil not or redo require rescue retry return self super then true undef unless until when while yield"),
+  line: ["#"],
+  quotes: "\"'",
+  keywords: words(
+    "alias and begin break case class def do else elsif end ensure false for if in module next nil not or redo require rescue retry return self super then true undef unless until when while yield",
+  ),
 };
 const LUA: Grammar = {
-  line: ["--"], block: [["--[[", "]]"]], quotes: "\"'",
-  keywords: words("and break do else elseif end false for function goto if in local nil not or repeat return then true until while"),
+  line: ["--"],
+  block: [["--[[", "]]"]],
+  quotes: "\"'",
+  keywords: words(
+    "and break do else elseif end false for function goto if in local nil not or repeat return then true until while",
+  ),
 };
 
 const GRAMMARS = new Map<string, Grammar>();
-const register = (grammar: Grammar, names: string) => { for (const name of names.split(" ")) GRAMMARS.set(name, grammar); };
+const register = (grammar: Grammar, names: string) => {
+  for (const name of names.split(" ")) GRAMMARS.set(name, grammar);
+};
 register(JS, "js javascript jsx mjs cjs ts typescript tsx mts cts");
 register(PYTHON, "py python python3 pyi");
 register(RUST, "rs rust");
@@ -105,7 +166,8 @@ register(LUA, "lua");
 const MARKUP = words("html htm xhtml xml svg vue");
 const DIFF = words("diff patch");
 
-const isWord = (c: string) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c === "_" || c === "$";
+const isWord = (c: string) =>
+  (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c === "_" || c === "$";
 const isDigit = (c: string) => c >= "0" && c <= "9";
 const isSpace = (c: string) => c === " " || c === "\t" || c === "\n" || c === "\r";
 
@@ -115,7 +177,10 @@ function scan(code: string, g: Grammar): Token[] {
   let plain = "";
   let i = 0;
   const push = (kind: TokenKind, text: string) => {
-    if (plain) { out.push({ text: plain }); plain = ""; }
+    if (plain) {
+      out.push({ text: plain });
+      plain = "";
+    }
     out.push({ kind, text });
   };
   outer: while (i < n) {
@@ -147,7 +212,13 @@ function scan(code: string, g: Grammar): Token[] {
       }
       if (c === "'" && g.charLiteral) {
         const literal = /^'(?:\\[^\n][^'\n]{0,8}|[^'\\\n])'/.exec(code.slice(i, i + 12));
-        if (literal) { push("str", literal[0]); i += literal[0].length; } else { plain += c; i++; }
+        if (literal) {
+          push("str", literal[0]);
+          i += literal[0].length;
+        } else {
+          plain += c;
+          i++;
+        }
         continue;
       }
       const spans = !!g.multiline?.includes(c);
@@ -159,7 +230,11 @@ function scan(code: string, g: Grammar): Token[] {
       }
       // 可跨行的引号没找到另一半时只当普通字符，否则一个撇号会把后面整块染成字符串。
       // An unmatched quote that may span lines stays plain, or one apostrophe would colour the rest of the block.
-      if (spans && j >= n) { plain += c; i++; continue; }
+      if (spans && j >= n) {
+        plain += c;
+        i++;
+        continue;
+      }
       const stop = Math.min(n, j < n && code[j] === c ? j + 1 : j);
       const key = g.keyStrings && /^\s*:/.test(code.slice(stop, stop + 8));
       push(key ? "kw" : "str", code.slice(i, stop));
@@ -199,9 +274,13 @@ function markup(code: string): Token[] {
     const index = match.index ?? 0;
     let kind: TokenKind | undefined;
     if (text.startsWith("<!--")) kind = inTag ? undefined : "com";
-    else if (text.startsWith("<")) { kind = "kw"; inTag = true; }
-    else if (text.endsWith(">")) { kind = inTag ? "kw" : undefined; inTag = false; }
-    else kind = inTag ? "str" : undefined;
+    else if (text.startsWith("<")) {
+      kind = "kw";
+      inTag = true;
+    } else if (text.endsWith(">")) {
+      kind = inTag ? "kw" : undefined;
+      inTag = false;
+    } else kind = inTag ? "str" : undefined;
     if (!kind) continue;
     if (index > at) out.push({ text: code.slice(at, index) });
     out.push({ kind, text });
@@ -218,8 +297,13 @@ function diff(code: string): Token[] {
     const end = code.indexOf("\n", at);
     const stop = end < 0 ? code.length : end + 1;
     const line = code.slice(at, stop);
-    const kind: TokenKind | undefined = /^(?:@@|diff |index |\+\+\+(?: |$)|---(?: |$))/m.test(line) ? "meta"
-      : line[0] === "+" ? "add" : line[0] === "-" ? "del" : undefined;
+    const kind: TokenKind | undefined = /^(?:@@|diff |index |\+\+\+(?: |$)|---(?: |$))/m.test(line)
+      ? "meta"
+      : line[0] === "+"
+        ? "add"
+        : line[0] === "-"
+          ? "del"
+          : undefined;
     out.push(kind ? { kind, text: line } : { text: line });
     at = stop;
   }

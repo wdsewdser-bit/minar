@@ -1,16 +1,11 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  ANODE_DEFAULT_SERVER,
-  isMcpDraftDirty,
-  validateAndBuildMcpConfig,
-  type McpConfig,
-} from "../src/mcpCore.ts";
+import test from "node:test";
 import { acquireSendSlot, isSendSlotActive, releaseSendSlot } from "../src/interactionCore.ts";
-import { trapFocusTarget } from "../src/uiCore.ts";
+import { ANODE_DEFAULT_SERVER, isMcpDraftDirty, type McpConfig, validateAndBuildMcpConfig } from "../src/mcpCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { buildChildSessionView } from "../src/subagentCore.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { trapFocusTarget } from "../src/uiCore.ts";
 
 test("1. MCP validation rejects invalid raw env/args instead of sending stale draft, and dirty check detects edits", () => {
   const saved: McpConfig = { servers: { anode: { ...ANODE_DEFAULT_SERVER } } };
@@ -116,7 +111,9 @@ test("6a. stateCore tracks reasoningDeferred independently and preserves loaded 
     type: "session.replay",
     baseline: {
       sessionIds: ["s1"],
-      sessions: [{ session_id: "s1", title: "S1", last_seq: "2", active_run_id: null, created_at_ms: 1000, updated_at_ms: 1000 }],
+      sessions: [
+        { session_id: "s1", title: "S1", last_seq: "2", active_run_id: null, created_at_ms: 1000, updated_at_ms: 1000 },
+      ],
       timeline: [finalized],
       liveBlocks: [],
     },
@@ -148,7 +145,6 @@ test("6b. subagentCore propagates reasoningDeferred on child assistant message.f
   assert.equal(v1.reasoningText, "preview reasoning...");
   assert.equal(v1.reasoningDeferred, true);
 });
-
 
 import { copyMessageText } from "../src/interactionCore.ts";
 import { logoutSession } from "../src/rpcCore.ts";
@@ -231,8 +227,8 @@ test("6c. contentDeferred copy path remains intact and independent of reasoningD
   assert.equal(msg?.reasoning, "full reasoning");
 });
 
-import { reconcilePendingSends } from "../src/interactionCore.ts";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
+import { reconcilePendingSends } from "../src/interactionCore.ts";
 
 test("3. Reconcile unconfirmedSends via (device_id, command_id) on replay and live events without clobbering newer drafts", () => {
   const drafts = new ComposerDrafts();

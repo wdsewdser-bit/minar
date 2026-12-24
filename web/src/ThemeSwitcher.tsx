@@ -1,5 +1,5 @@
 import { For } from "solid-js";
-import { setThemePref, themePref, type ThemePref } from "./prefs.ts";
+import { setThemePref, type ThemePref, themePref } from "./prefs.ts";
 
 const STUDIO_THEMES: ReadonlyArray<{ id: ThemePref; label: string; bg: string; dot: string }> = [
   { id: "dark", label: "曜石暗 (Obsidian)", bg: "#0f1117", dot: "#2dd4bf" },
