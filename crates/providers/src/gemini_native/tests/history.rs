@@ -164,8 +164,13 @@ fn synthetic_cancellation_keeps_earlier_gemini_native_parts() {
             sample_message("cancel-assistant", 3, Role::Assistant, vec![Block::Text { text: text.into() }], vec![]);
         closing.source = Provenance::CoreSynthetic;
         closing.complete = false;
-        let (_, contents, stats) =
-            convert_gemini_messages(&[], &[native.clone(), user.clone(), closing], None).unwrap();
+        let (_, contents, stats) = convert_gemini_messages(
+            &[],
+            &[native.clone(), user.clone(), closing],
+            None,
+            ForeignItemLimits::for_window(None),
+        )
+        .unwrap();
         assert_eq!(stats, HistoryConversionStats::default());
         assert_eq!(contents[0]["parts"], json!([native_part]));
         assert_eq!(contents[2]["parts"], json!([{ "text": text }]));

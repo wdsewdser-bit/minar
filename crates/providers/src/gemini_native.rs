@@ -29,7 +29,7 @@ use crate::{
     ModelStream, PreparedBucketStore, RequestProvider,
 };
 use errors::{classify_account_refusal, classify_gemini_refusal};
-use history::{convert_gemini_messages, maybe_log_route_switch_once};
+use history::{convert_gemini_messages, maybe_log_route_switch_once, ForeignItemLimits};
 
 pub use decoder::{parse_gemini_usage, GeminiNativeStreamDecoder};
 pub use errors::{classify_gemini_http_failure, extract_gemini_error_info, GeminiErrorInfo};
@@ -346,8 +346,12 @@ pub fn build_gemini_native_payload_with_options(
 ) -> Result<Value, ProviderError> {
     let mut payload = Map::new();
 
-    let (system_parts, contents, conv_stats) =
-        convert_gemini_messages(&req.system_layers, &req.messages, image_resolver)?;
+    let (system_parts, contents, conv_stats) = convert_gemini_messages(
+        &req.system_layers,
+        &req.messages,
+        image_resolver,
+        ForeignItemLimits::for_window(None),
+    )?;
 
     if conv_stats.converted_legacy_messages > 0 || conv_stats.unmatched_tool_results > 0 {
         maybe_log_route_switch_once(req.session_id.as_str(), &conv_stats);
