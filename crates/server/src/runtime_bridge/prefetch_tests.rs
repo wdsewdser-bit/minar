@@ -508,7 +508,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         verbatim_lines: "fn budget_guard() {}".into(),
         reason: "test".into(),
     }];
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_1",
@@ -517,9 +517,10 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &[],
         &[read("source.rs", Some(1), Some(2))],
         signals,
+        None,
     );
     assert!(f.events(&sid, "prefetch.outcome").is_empty(), "no injection means no event");
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_1",
@@ -528,6 +529,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &slices,
         &[read("source.rs", Some(5), Some(9)), read("other.rs", None, None)],
         signals,
+        None,
     );
     let events = f.events(&sid, "prefetch.outcome");
     assert_eq!(events.len(), 1);
@@ -543,7 +545,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     assert!(!event["notes"].as_array().unwrap().is_empty());
     // 没读、回答引用了切片行号：记 covered_used；什么都没读也没引用：只记 unused。
     // No re-read but the answer cites a slice line → covered_used; otherwise unused.
-    write_prefetch_outcome(
+    write_prefetch_outcome_with_meta(
         &f.service.dispatcher,
         &sid,
         "inp_2",
@@ -552,8 +554,19 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
         &slices,
         &[],
         crate::prefetch_outcome::TurnSignals { final_text: "see source.rs:12", tool_inputs: "" },
+        None,
     );
-    write_prefetch_outcome(&f.service.dispatcher, &sid, "inp_3", "run_3", "failed", &slices, &[], signals);
+    write_prefetch_outcome_with_meta(
+        &f.service.dispatcher,
+        &sid,
+        "inp_3",
+        "run_3",
+        "failed",
+        &slices,
+        &[],
+        signals,
+        None,
+    );
     let events = f.events(&sid, "prefetch.outcome");
     assert_eq!(events.len(), 3);
     assert_eq!(events[1]["counts"]["covered_used"], 1);

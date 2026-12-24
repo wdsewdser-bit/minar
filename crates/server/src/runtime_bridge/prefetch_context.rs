@@ -68,8 +68,8 @@ fn collect_tracked_paths(workspace_root: &Path) -> Vec<String> {
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn collect_prefetch_candidates(
+#[cfg(test)]
+pub(super) fn collect_prefetch_candidates(
     workspace_root: &Path,
     session_files: &[String],
     limit: usize,
@@ -353,22 +353,7 @@ fn collect_prefetch_db(store: &Store, session_id: &str) -> ((String, Vec<String>
     ((ledger_text, db_files, tool_logs), db_ms)
 }
 
-/// 回合结束写入预取效果事件；本回合没有注入切片时不写。
-/// Write the prefetch outcome event at turn end; never write when nothing was injected.
-#[allow(dead_code)]
-pub(super) fn write_prefetch_outcome(
-    dispatcher: &Dispatcher,
-    stream_id: &str,
-    input_id: &str,
-    run_id: &str,
-    status: &str,
-    slices: &[harness_types::PrefetchedSlice],
-    reads: &[crate::prefetch_outcome::ObservedRead],
-    signals: crate::prefetch_outcome::TurnSignals<'_>,
-) {
-    write_prefetch_outcome_with_meta(dispatcher, stream_id, input_id, run_id, status, slices, reads, signals, None);
-}
-
+/// Writes the prefetch outcome event at the end of a turn. A turn that got nothing injected has none.
 pub(super) fn write_prefetch_outcome_with_meta(
     dispatcher: &Dispatcher,
     stream_id: &str,
