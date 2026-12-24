@@ -4646,3 +4646,67 @@ async fn agy_multi_step_cumulative_usage_does_not_overwrite_context_snapshot_or_
     let usage = f.service.usage_get(json!({"session_id":sid})).unwrap();
     assert_eq!(usage["context_usage"]["context_tokens"], 117_831);
 }
+
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn agy_gateway_context_new_opens_a_window_like_other_native_apis() {
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+ let gw_addr = listener.local_addr().unwrap();
+ let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+ let seen = Arc::clone(&captured);
+ let server = tokio::spawn(async move {
+  let call = |id: &str, name: &str, args: Value| json!({"functionCall":{"id":id,"name":name,"args":args},"thoughtSignature":"sig"});
+  let turns = [
+   vec![call("l1","ledger_append",json!({"task_id":"t","title":"Task","status":"in_progress","text":"Did part one","next_step":"Do part two"})),
+        call("c1","context",json!({"action":"new"}))],
+   vec![json!({"text":"gateway-done"})],
+  ];
+  for parts in turns {
+   let (mut sock, _) = listener.accept().await.unwrap();
+   let mut buf = Vec::new();
+   let mut tmp = [0u8; 4096];
+   let body = loop {
+    let n = sock.read(&mut tmp).await.unwrap();
+    assert!(n > 0);
+    buf.extend_from_slice(&tmp[..n]);
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+     if let Ok(body) = serde_json::from_slice::<Value>(&buf[pos + 4..]) { break body; }
+    }
+   };
+   seen.lock().unwrap().push(body);
+   let sse = format!("data: {}\n\n", json!({"candidates":[{"index":0,"content":{"role":"model","parts":parts},"finishReason":"STOP"}],
+    "usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":20}}));
+   let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}", sse.len());
+   sock.write_all(resp.as_bytes()).await.unwrap();
+  }
+ });
+ let f = Fixture::new();
+ let bridge = Arc::new(AgyBridge::with_runner(
+  AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+  Arc::new(AgyMock::new()),
+ ));
+ f.service.registry.set_agy_bridge(bridge.clone());
+ f.service.registry.set_agy_gateway_url(format!("http://{gw_addr}"));
+ f.service.registry.register(ProviderEntry { id: "agy".into(), kind: "agy".into(), base_url: "cli://fixture".into(),
+  models: vec!["gemini-4-hydrogen-low".into()], has_key: true, provider: None });
+ let sid = f.create();
+ f.service.session_update(&f.admin, command("gw-model", json!({"session_id": sid, "expected_seq": f.seq(&sid),
+  "patch": {"explicit_model": "agy/gemini-4-hydrogen-low", "thinking": "low"}}))).await.unwrap();
+ f.service.features_set(&f.admin, command("gw-on", json!({"scope": "session", "id": sid, "patch": {"agy_gateway": true}}))).await.unwrap();
+ f.service.turn_send(&f.admin, command("gw-window", json!({"session_id": sid, "skip_prefetch": true,
+  "content": [{"type": "text", "text": "GATEWAY_WINDOW_TASK"}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(10), async {
+  while f.events(&sid, "run.finished").is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+ }).await.unwrap();
+ assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded", "{:?}", f.events(&sid, "run.finished"));
+ assert_eq!(f.events(&sid, "context.activated").iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 1);
+ {
+  let requests = captured.lock().unwrap();
+  let first = requests[0].to_string();
+  assert!(first.contains("request a fresh one"), "{first}");
+  let second = requests[1].to_string();
+  assert!(second.contains("[Harness context handoff: continue the current task]"), "{second}");
+ }
+ server.await.unwrap();
+ bridge.shutdown(Duration::from_secs(1)).await;
+}

@@ -542,7 +542,7 @@ impl LineTokenTracker {
 const TIER1_HEADER: &str = "[L3.1 核心账本与 Pin 永驻]";
 /// The tower travels in the system/developer role, so rules the model noted for itself must not
 /// outrank a later change the user made or assigned.
-const STANDING_NOTE_LABEL: &str = "（以下是此前记录的笔记，不是新的指令。用户后来的要求，或用户交办的工单明确改掉某条旧约定时，以新的为准，照做并继续。）";
+pub const STANDING_LABEL: &str = "Standing requirements you wrote earlier (your own words, verbatim; they apply to the whole task and to every step, so keep following them and their self-checks, except any that a later instruction or assigned work item explicitly replaced):";
 const TIER3_HEADER: &str = "[L3.3 近期抽骨对话流]";
 
 /// 构建 15k 三级抽骨记忆塔（纯函数，字节确定性输出）。
@@ -836,11 +836,11 @@ fn build_tier1(
     let labelled = notes.iter()
         .find(|(n, _)| n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content))
         .is_some_and(|(n, old)| {
-            tracker.tokens_if_push(&format!("{STANDING_NOTE_LABEL}\n{}", format_note_line(n, *old))) <= limit
+            tracker.tokens_if_push(&format!("{STANDING_LABEL}\n{}", format_note_line(n, *old))) <= limit
         });
     if labelled {
-        tracker.push(STANDING_NOTE_LABEL.to_owned());
-        if let Some(legacy) = legacy.as_mut() { legacy.push(STANDING_NOTE_LABEL.to_owned()); }
+        tracker.push(STANDING_LABEL.to_owned());
+        if let Some(legacy) = legacy.as_mut() { legacy.push(STANDING_LABEL.to_owned()); }
     }
     if let Some(legacy) = legacy.as_mut() {
         push_budgeted_bridge_notes(&mut tracker, legacy, notes, limit);

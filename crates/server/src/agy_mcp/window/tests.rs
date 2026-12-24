@@ -1790,11 +1790,88 @@ async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
     assert_eq!(saved, vec![("reasoning".to_owned(), format!("[mistake_note] {note}"))]);
     // Verify extend_automatic includes mistake_note when enabled and excludes when disabled.
     let mut tools_on = Vec::new();
-    extend_automatic(&mut tools_on, "parameters", true);
+    extend_automatic(&mut tools_on, "parameters", true, false);
     assert!(tools_on.iter().any(|t| t["name"] == MISTAKE_TOOL && t["parameters"]["type"] == "object"));
     let mut tools_off = Vec::new();
-    extend_automatic(&mut tools_off, "parameters", false);
+    extend_automatic(&mut tools_off, "parameters", false, false);
     assert!(tools_off.iter().all(|t| t["name"] != MISTAKE_TOOL));
     let _ = (base, &mut reg);
     finish.await;
+}
+
+fn api_turn(claude: &WindowTurn) -> WindowTurn {
+    let mut turn = WindowTurn::automatic(String::new(), claude.session.clone(), claude.run.clone(),
+        claude.store.clone(), claude.dispatcher.clone(), Some(claude.limit)).with_in_turn(None, false);
+    turn.thresholds = ContextThresholds::default();
+    turn
+}
+
+fn progress_entry() -> Value {
+    json!({"task_id":"t","title":"Task","status":"in_progress","text":"Did part one","next_step":"Do part two",
+        "standing":"Always run the self check."})
+}
+
+#[tokio::test]
+async fn native_and_claude_handoffs_carry_the_same_ledger_standing_actions_and_next_step() {
+    let (_dir, claude, reg, finish) = active_window_fixture().await;
+    claude.observe(&json!({"native":"old","request":"m","tokens":10})).await.unwrap();
+    claude.finish_tool("run_code", json!({"code":"one"}), &ToolExecResult::ok_readonly("done one"), false).await;
+    claude.execute_tool(&reg, "ledger_append", progress_entry()).await.unwrap();
+    claude.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap();
+    let plan = claude.control(&reg, json!({"op":"prepare","native":"old"})).await.unwrap();
+    let expected = plan["prompt"].as_str().unwrap();
+    let native = api_turn(&claude);
+    let prompt = native.switched(&reg, &[]).await;
+    let tail = |text: &str| text.split_once("\n\nStanding requirements").unwrap().1.to_owned();
+    assert_eq!(tail(&prompt), tail(expected));
+    let intro = |text: &str| text.split_once("\n\nContinuation request:").unwrap().0.to_owned();
+    assert_eq!(intro(&prompt), intro(expected));
+    assert_eq!(prompt.matches("Always run the self check.").count(), 1);
+    assert!(prompt.contains("done one") && prompt.ends_with(HANDOFF_NEXT), "{prompt}");
+    finish.await;
+}
+
+#[tokio::test]
+async fn native_context_new_uses_the_claude_checks_and_the_next_window_needs_its_own_ledger() {
+    let (_dir, claude, reg, finish) = active_window_fixture().await;
+    let turn = api_turn(&claude);
+    let batch = |tokens| WindowBoundary { input_tokens: tokens, ..Default::default() };
+    let new = json!({"action":"new"});
+    assert!(turn.execute_tool(&reg, "context", new.clone()).await.unwrap_err().contains("Ledger is stale"));
+    assert_eq!(turn.boundary(&reg, &batch(10)).await, WindowVerdict::Stay(None));
+    turn.execute_tool(&reg, "ledger_append", progress_entry()).await.unwrap();
+    turn.execute_tool(&reg, "ledger_append", json!({"task_id":"bad"})).await.unwrap_err();
+    assert_eq!(turn.execute_tool(&reg, "context", new.clone()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    assert_eq!(turn.boundary(&reg, &batch(10)).await, WindowVerdict::Stay(None));
+    assert_eq!(turn.execute_tool(&reg, "context", new.clone()).await.unwrap()["requested"], true);
+    assert_eq!(turn.boundary(&reg, &batch(10)).await, WindowVerdict::Switch);
+    turn.switched(&reg, &[]).await;
+    let status = turn.execute_tool(&reg, "context", json!({"action":"status"})).await.unwrap();
+    assert_eq!((status["ledger_fresh"].as_bool(), status["requests_in_window"].as_u64(), status["input_tokens"].as_u64()),
+        (Some(false), Some(0), Some(0)));
+    assert!(turn.execute_tool(&reg, "context", new).await.unwrap_err().contains("Ledger is stale"));
+    // A rebuilt controller still knows that this is the second window.
+    assert_eq!(api_turn(&claude).state.lock().await.window.native, turn.state.lock().await.window.native);
+    finish.await;
+}
+
+#[tokio::test]
+async fn native_and_claude_windows_give_the_same_reminders_once_per_level() {
+    let (_dir, mut claude) = fixture();
+    claude.run = "r".into();
+    let native = api_turn(&claude);
+    let ok = ToolExecResult::ok_readonly("x");
+    for (request, tokens) in [("a", 50), ("b", 80), ("c", 95)] {
+        claude.observe(&json!({"native":"old","request":request,"tokens":tokens})).await.unwrap();
+        native.event("context.usage", json!({"context_tokens":tokens})).unwrap();
+        for repeat in [1, 0] {
+            let strip = |lines: Vec<String>| lines.into_iter().filter(|line| !line.starts_with("[#")).collect::<Vec<_>>();
+            let a = strip(claude.finish_tool("run_code", json!({}), &ok, false).await);
+            let b = strip(native.finish_tool("run_code", json!({}), &ok, false).await);
+            assert_eq!(a, b);
+            assert_eq!(a.len(), repeat, "{a:?}");
+        }
+    }
+    let need = include_str!("../../../../../bridge/claude/session.mjs");
+    assert!(need.contains(NEED_LEDGER));
 }

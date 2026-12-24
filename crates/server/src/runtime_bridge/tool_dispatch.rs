@@ -434,6 +434,20 @@ impl ToolRunner for SessionToolRunner {
         self.execute_owned_turn(run, call_id, name, input, cancel, None)
     }
 
+    fn window_boundary(&self, run: &RunId, boundary: harness_runtime::WindowBoundary) -> BoxFuture<Option<harness_runtime::WindowVerdict>> {
+        match self.window_server.upgrade() {
+            Some(server) => server.api_boundary(&self.session_id, run.as_str(), boundary),
+            None => Box::pin(async { None }),
+        }
+    }
+
+    fn window_switched(&self, run: &RunId, retained: Vec<(String, Value)>) -> BoxFuture<Option<String>> {
+        match self.window_server.upgrade() {
+            Some(server) => server.api_switched(&self.session_id, run.as_str(), retained),
+            None => Box::pin(async { None }),
+        }
+    }
+
     fn execute_in_turn_controlled(&self, run: &RunId, call_id: CallId, name: String, input: Value,
         cancel: CancellationToken, control: Arc<harness_runtime::TurnInputControl>) -> BoxFuture<ToolExecResult> {
         let Some(server) = self.window_server.upgrade() else {

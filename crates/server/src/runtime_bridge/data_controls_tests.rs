@@ -219,6 +219,8 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
     ];
     f.model.scripts.lock().unwrap().extend([
         step("before", 191_999), step("at-limit", 192_000),
+        // Without a ledger the force line first asks for one; the next boundary switches.
+        step("after-ask", 192_000),
         vec![ModelEvent::ContextSnapshot { input_tokens: 1234 }, ModelEvent::TextDelta { text:"done".into() }],
     ]);
     f.service.turn_send(&f.admin, ui2_command("cross-limit", json!({
@@ -237,16 +239,16 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
     assert_eq!(activated[0]["reason"], "skeletal_handoff");
     assert_eq!(f.service.usage_get(json!({"session_id":sid})).unwrap()["context_usage"]["context_tokens"], 1234);
     let requests = f.model.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(requests.iter().all(|r| r.model_id == "deepseek-flash" && r.provider_id.as_str() == "ds"));
-    let last = &requests[2].messages;
+    let last = &requests[3].messages;
     assert!(last.iter().any(|m| m.is_real_user_input()));
     let calls: Vec<_> = last.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
         Block::ToolUse { call_id, .. } => Some(("use", call_id.as_str())),
         Block::ToolResult { call_id, .. } => Some(("result", call_id.as_str())),
         _ => None,
     }).collect();
-    assert_eq!(calls, [("use", "at-limit"), ("result", "at-limit")]);
+    assert_eq!(calls, [("use", "after-ask"), ("result", "after-ask")]);
 }
 
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]

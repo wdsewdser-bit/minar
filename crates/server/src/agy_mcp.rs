@@ -555,18 +555,47 @@ impl AgyMcpServer {
     }
 
     /// The native codecs consume parameters; AGY pins the same tools as MCP inputSchema.
-    pub(crate) fn bind_api_window(&self, sid: &str, schema: &mut Value, turn: window::WindowTurn) {
+    pub(crate) fn bind_api_window(&self, sid: &str, schema: &mut Value, turn: window::WindowTurn,
+        features: Option<&harness_types::HarnessFeatures>) {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let Some(reg) = sessions.get_mut(sid) else { return };
         reg.window = None;
         let previous = reg.api_window.take();
         if !reg.automatic_window_access() || reg.actor.is_none() { return; }
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
-        let turn = turn.with_mistake_trial(mistake_trial);
+        let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.is_subagent);
         if let Some(tools) = schema["tools"].as_array_mut() {
-            window::extend_automatic(tools, "parameters", mistake_trial);
-            reg.api_window = Some(previous.filter(|w| w.same_api_turn(&turn)).unwrap_or_else(|| Arc::new(turn)));
+            window::extend_automatic(tools, "parameters", mistake_trial, true);
+            reg.api_window = Some(match previous {
+                Some(w) if w.same_api_turn(&turn) => w,
+                Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),
+                _ => Arc::new(turn),
+            });
         }
+    }
+
+    fn api_window_of(&self, sid: &str, run: &str) -> Option<(SessionMcpRegistration, Arc<window::WindowTurn>)> {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let reg = sessions.get(sid)?;
+        let turn = reg.api_window.as_ref().filter(|w| w.api_run(run))?;
+        Some((reg.clone(), Arc::clone(turn)))
+    }
+
+    pub(crate) fn api_boundary(&self, sid: &str, run: &str, boundary: harness_runtime::WindowBoundary)
+        -> BoxFuture<Option<harness_runtime::WindowVerdict>> {
+        let active = self.api_window_of(sid, run);
+        Box::pin(async move {
+            let (reg, turn) = active?;
+            Some(turn.boundary(&reg, &boundary).await)
+        })
+    }
+
+    pub(crate) fn api_switched(&self, sid: &str, run: &str, retained: Vec<(String, Value)>) -> BoxFuture<Option<String>> {
+        let active = self.api_window_of(sid, run);
+        Box::pin(async move {
+            let (reg, turn) = active?;
+            Some(turn.switched(&reg, &retained).await)
+        })
     }
 
     pub(crate) fn api_tool(&self, sid: &str, run: &str, name: String, input: Value,
@@ -600,7 +629,7 @@ impl AgyMcpServer {
             else { return (base, None) };
         let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
         let mut tools = base.tools.to_vec();
-        window::extend_automatic(&mut tools, "inputSchema", mistake_trial);
+        window::extend_automatic(&mut tools, "inputSchema", mistake_trial, false);
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
         let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
         let turn = window::WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit)

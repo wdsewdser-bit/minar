@@ -29,7 +29,7 @@ pub mod tower;
 pub use actor::{
     ActorCompactRequest, ActorRevertRequest, CompactOutcome, ContextStateSnapshot, RuntimeBackend,
     RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot, SessionActorState,
-    AcceptedInputChannels, InputBoundary, InputDisposition, InputPolicy, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest, WindowUsageSource,
+    AcceptedInputChannels, InputBoundary, InputDisposition, InputPolicy, ToolExecResult, ToolRunner, WindowBoundary, WindowVerdict, TurnOutcome, TurnRequest, WindowUsageSource,
     DEFAULT_MAX_PENDING_TURNS,
     RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX, MAX_SAFETY_RETRIES, RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
     RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SUCCEEDED, RUN_FINISHED_REASON_TRUNCATED,

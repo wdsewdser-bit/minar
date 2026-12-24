@@ -8,12 +8,19 @@ use harness_store::Store;
 use harness_types::features::ContextThresholds;
 use serde::Serialize;
 
+use harness_context::STANDING_LABEL;
+use harness_runtime::{WindowBoundary, WindowVerdict};
+
 const ACTION: &str = "context.bridge_action";
 pub(super) const MISTAKE_TOOL: &str = "mistake_note";
 const MISTAKE_EVENT: &str = "context.bridge_mistake_note";
 const MISTAKE_MAX_BYTES: usize = 300;
 const MISTAKE_MAX_NOTES: u32 = 4;
 const SWITCH: &str = "context.bridge_handoff";
+/// A native API channel opened a fresh window inside a run.
+const API_WINDOW: &str = "context.api_window";
+/// Same words the Claude host gives for `need_ledger` (bridge/claude/session.mjs).
+const NEED_LEDGER: &str = "Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.";
 const FRESH_TAIL: u64 = 5;
 const HISTORY_SCAN_LIMIT: usize = 1000;
 const HISTORY_MATCH_LIMIT: usize = 20;
@@ -147,17 +154,20 @@ fn dedupe_tower(text: &str) -> String {
 }
 
 // Automatic windows are switched by the actor/provider, never by the SDK nonce protocol.
-pub(super) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str, include_mistake: bool) {
+/// `in_turn`: the actor owns the tool loop (native API), so `context` keeps the Claude definition.
+pub(super) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str, include_mistake: bool, in_turn: bool) {
     tools.retain(|t| !t["name"].as_str().is_some_and(tool));
     let mut defs = definitions();
     if include_mistake {
         defs.push(mistake_definition());
     }
     for mut def in defs {
-        if def["name"] == "context" {
+        if def["name"] == "context" && !in_turn {
+            // Switching from the tool is not implemented for the CLI-owned loop.
             def["description"] = json!("Inspect context usage. Window switches are automatic. Keep ledger_append up to date with progress and next_step before the window fills; use ledger_read and history after a switch.");
             def["inputSchema"]["properties"]["action"]["enum"] = json!(["status"]);
-        } else if def["name"] == "ledger_append" {
+        }
+        if def["name"] == "ledger_append" {
             def["inputSchema"]["properties"].as_object_mut().unwrap().remove("continue_after_turn");
         }
         // OpenAI-compatible validators require a type even for string enums.
@@ -316,8 +326,7 @@ fn prepare_prompt(sections: [&str; 5], history: Option<&str>, switch_mode: u8)
 fn prepare_prompt_with_standing(sections: [&str; 5], standing: &str, history: Option<&str>, switch_mode: u8)
     -> (String, Option<BridgeFirstRequestMetrics>)
 {
-    const STANDING_LABEL: &str = "\n\nStanding requirements you wrote earlier (your own words, verbatim; they apply to the whole task and to every step, so keep following them and their self-checks, except any that a later instruction or assigned work item explicitly replaced):\n";
-    let standing_block = if standing.trim().is_empty() { String::new() } else { format!("{STANDING_LABEL}{standing}") };
+    let standing_block = if standing.trim().is_empty() { String::new() } else { format!("\n\n{STANDING_LABEL}\n{standing}") };
     let [request, tower, ledger, anchors, actions] = sections;
     // Reserve framing and protected material before optional history.
     let left = HANDOFF_BYTES.saturating_sub(1536 + request.len() + tower.len() + standing_block.len() + ledger.len() + anchors.len());
@@ -613,6 +622,9 @@ pub(crate) struct WindowTurn {
     cooldown_tokens: u64,
     cost_hint_tokens: u64,
     rollover_budget: Option<u64>,
+    /// Native API channel: the actor asks this controller at each tool boundary.
+    in_turn: bool,
+    child: bool,
     budget_exhausted: std::sync::atomic::AtomicBool,
     exhausted_rollovers: std::sync::atomic::AtomicU64,
     state: tokio::sync::Mutex<State>,
@@ -637,6 +649,10 @@ pub(super) struct HotWindowTurn {
     #[serde(default)]
     cost_hint_tokens: u64,
     rollover_budget: Option<u64>,
+    #[serde(default)]
+    in_turn: bool,
+    #[serde(default)]
+    child: bool,
     budget_exhausted: bool,
     exhausted_rollovers: u64,
     state: State,
@@ -657,6 +673,7 @@ impl WindowTurn {
             limit: self.limit, thresholds: self.thresholds.clone(), cooldown: self.cooldown,
             cooldown_tokens: self.cooldown_tokens, cost_hint_tokens: self.cost_hint_tokens,
             rollover_budget: self.rollover_budget,
+            in_turn: self.in_turn, child: self.child,
             budget_exhausted: self.budget_exhausted.load(Relaxed),
             exhausted_rollovers: self.exhausted_rollovers.load(Relaxed),
             state: state.clone(),
@@ -671,6 +688,7 @@ impl WindowTurn {
             store, dispatcher, limit: saved.limit, thresholds: saved.thresholds,
             cooldown: saved.cooldown, cooldown_tokens: saved.cooldown_tokens, cost_hint_tokens: saved.cost_hint_tokens,
             rollover_budget: saved.rollover_budget,
+            in_turn: saved.in_turn, child: saved.child,
             budget_exhausted: saved.budget_exhausted.into(),
             exhausted_rollovers: saved.exhausted_rollovers.into(),
             state: tokio::sync::Mutex::new(saved.state),
@@ -679,6 +697,33 @@ impl WindowTurn {
 }
 
 fn default_growth_tokens() -> u64 { DEFAULT_GROWTH_TOKENS }
+
+fn configured_thresholds() -> ContextThresholds {
+    let mut limits = harness_types::features::ContextLimits::default();
+    if let Some(thresholds) = std::env::var("HARNESS_CLAUDE_HANDOFF_THRESHOLDS")
+        .ok()
+        .and_then(|v| serde_json::from_str::<ContextThresholds>(&v).ok())
+    {
+        let mut proposed = limits.clone();
+        proposed.thresholds = thresholds;
+        if proposed.validate().is_ok() {
+            limits = proposed;
+        }
+    }
+    limits.thresholds
+}
+
+/// Shared reminder text. `can_switch` is false where the model cannot request a window itself.
+fn reminder(level: u8, tokens: u64, limit: u64, can_switch: bool) -> String {
+    if level == 3 {
+        let next = if can_switch { CALL_NEW } else { "Windows switch automatically; use ledger_read and history after a switch." };
+        return format!("Context force: {tokens}/{limit} input tokens. Record progress and next_step with ledger_append now; do not start more work in this window. {next}");
+    }
+    let advice = if level == 1 { "Keep the task ledger current." } else {
+        "Record progress, settled decisions, next_step and pending edit anchors before continuing."
+    };
+    format!("Context {}% ({tokens}/{limit} input tokens). {advice}", tokens.saturating_mul(100) / limit.max(1))
+}
 
 fn number(key: &str, default: u64) -> u64 {
     std::env::var(key)
@@ -696,7 +741,7 @@ impl WindowTurn {
             catalog, nonce: String::new(), session, run, backend: "automatic".into(),
             route: None, after_turn: None, mistake_trial: false, store, dispatcher,
             limit: limit.unwrap_or(FALLBACK_LIMIT).max(1), thresholds: ContextThresholds::default(),
-            cooldown: 0, cooldown_tokens: 0, cost_hint_tokens: 0, rollover_budget: None,
+            cooldown: 0, cooldown_tokens: 0, cost_hint_tokens: 0, rollover_budget: None, in_turn: false, child: false,
             budget_exhausted: false.into(), exhausted_rollovers: 0.into(), state: tokio::sync::Mutex::new(state),
         }
     }
@@ -704,6 +749,8 @@ impl WindowTurn {
     pub(super) fn is_automatic(&self) -> bool { self.backend == "automatic" }
 
     pub(super) fn api_run(&self, run: &str) -> bool { self.run == run }
+
+    pub(super) fn run(&self) -> &str { &self.run }
 
     pub(super) fn same_api_turn(&self, next: &Self) -> bool {
         self.run == next.run && self.limit == next.limit && self.mistake_trial == next.mistake_trial
@@ -727,17 +774,6 @@ impl WindowTurn {
         dispatcher: Dispatcher,
         limit: Option<u64>,
     ) -> Result<Self, String> {
-        let mut limits = harness_types::features::ContextLimits::default();
-        let configured = std::env::var("HARNESS_CLAUDE_HANDOFF_THRESHOLDS")
-            .ok()
-            .and_then(|v| serde_json::from_str::<ContextThresholds>(&v).ok());
-        if let Some(thresholds) = configured {
-            let mut proposed = limits.clone();
-            proposed.thresholds = thresholds;
-            if proposed.validate().is_ok() {
-                limits = proposed;
-            }
-        }
         let limit = number(
             "HARNESS_CLAUDE_HANDOFF_LIMIT_TOKENS",
             limit.unwrap_or(FALLBACK_LIMIT),
@@ -774,7 +810,9 @@ impl WindowTurn {
             store,
             dispatcher,
             limit,
-            thresholds: limits.thresholds,
+            thresholds: configured_thresholds(),
+            in_turn: false,
+            child: false,
             cooldown: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30),
             cooldown_tokens: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS),
             // Opt-in experiment, independent of the mandatory context safety limits.
@@ -787,6 +825,139 @@ impl WindowTurn {
                 ..State::default()
             }),
         })
+    }
+
+    /// Give a native API window the same thresholds, cooldown and window state as a Claude one.
+    pub(crate) fn with_in_turn(mut self, features: Option<&harness_types::HarnessFeatures>, child: bool) -> Self {
+        self.in_turn = true;
+        self.child = child;
+        self.thresholds = configured_thresholds();
+        if let Some(features) = features { self.thresholds = features.apply_handoff_thresholds(self.thresholds); }
+        self.cooldown = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30);
+        self.cooldown_tokens = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
+        self.cost_hint_tokens = number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0);
+        // A rebuilt controller must not treat the first window's ledger as fresh.
+        if let Ok(Some(native)) = self.store.read_with(|c| Ok(c.query_row(
+            "SELECT json_extract(payload_json,'$.new_native_session') FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3 ORDER BY seq DESC LIMIT 1",
+            (&self.session,&self.run,API_WINDOW), |r| r.get::<_, String>(0)).ok())) {
+            self.state.get_mut().window.native = native;
+        }
+        self
+    }
+
+    /// Keep counters when the controller is rebuilt within one run (for example a new model limit).
+    pub(super) fn inherit(mut self, previous: &Self) -> Self {
+        if let Ok(state) = previous.state.try_lock() { *self.state.get_mut() = state.clone(); }
+        self
+    }
+
+    /// Latest reported input size in the current native API window.
+    fn api_tokens(&self) -> Result<u64, String> {
+        self.store.read_with(|c| Ok(c.query_row(
+            "SELECT COALESCE((SELECT json_extract(payload_json,'$.context_tokens') FROM event
+                WHERE stream_id=?1 AND run_id=?2 AND type='context.usage' AND seq>COALESCE((SELECT MAX(seq) FROM event
+                    WHERE stream_id=?1 AND run_id=?2 AND type=?3),0) ORDER BY seq DESC LIMIT 1),0)",
+            (&self.session,&self.run,API_WINDOW), |r| r.get(0))?)).map_err(|e| e.to_string())
+    }
+
+    fn refresh_api(&self, window: &mut Window) {
+        if let Ok(tokens) = self.api_tokens() {
+            if tokens > 0 { window.tokens = tokens; }
+        }
+    }
+
+    /// The end of one complete tool batch on a native API window.
+    pub(super) async fn boundary(&self, reg: &SessionMcpRegistration, boundary: &WindowBoundary) -> WindowVerdict {
+        let mut state = self.state.lock().await;
+        state.window.tokens = boundary.input_tokens;
+        if state.window.requests == 0 && boundary.input_tokens > 0 {
+            state.window.opening_tokens = Some(boundary.input_tokens);
+        }
+        state.window.requests = state.window.requests.saturating_add(1);
+        state.high_context_hint_sent = false;
+        // A request belongs to one tool batch.
+        let requested = std::mem::take(&mut state.requested);
+        let ledger_failed = std::mem::take(&mut state.batch_ledger_failed);
+        state.model_requested = false;
+        if boundary.hard { return WindowVerdict::Switch; }
+        let mut notice = None;
+        if requested && ledger_failed {
+            notice = Some(LEDGER_BATCH_FAILED.to_owned());
+        } else if requested {
+            let reason = boundary.blocked.clone()
+                .or_else(|| boundary.has_steer.then(|| "a new user instruction is pending".to_owned()))
+                .or_else(|| unsafe_boundary_reason(reg))
+                .or_else(|| self.voluntary(&state.window, true).unwrap_or_else(Some));
+            match reason {
+                None => return WindowVerdict::Switch,
+                Some(reason) => notice = self.reject_at_boundary(&state.window.native, &reason).ok()
+                    .and_then(|v| v["switch_rejected"].as_str().map(str::to_owned)),
+            }
+        }
+        if boundary.forced || state.window.force_asked {
+            if !state.window.force_asked && !self.fresh(&state.window.native).unwrap_or(false) {
+                state.window.force_asked = true;
+                return WindowVerdict::Stay(Some(NEED_LEDGER.to_owned()));
+            }
+            return WindowVerdict::Switch;
+        }
+        WindowVerdict::Stay(notice)
+    }
+
+    /// Open the next window's state and build its first message from the same sources as Claude's.
+    pub(super) async fn switched(&self, reg: &SessionMcpRegistration, retained: &[(String, Value)]) -> String {
+        let mut state = self.state.lock().await;
+        let old = state.window.native.clone();
+        let rollovers = state.rollovers.saturating_add(1);
+        let native = format!("{}#{}", self.run, auth::random_secret().unwrap_or_else(|_| rollovers.to_string()));
+        if let Err(error) = self.event(API_WINDOW, json!({"native":old,"new_native_session":native})) {
+            eprintln!("could not record the native window switch: {error}");
+        }
+        *state = State {
+            rollovers,
+            degraded: state.degraded,
+            window: Window { native, run: self.run.clone(), ..Window::default() },
+            ..State::default()
+        };
+        drop(state);
+        match self.handoff_prompt(reg, retained).await {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                eprintln!("native handoff prompt unavailable: {error}");
+                format!("[Harness context handoff: continue the current task]\nRead ledger_read before continuing.{HANDOFF_NEXT}")
+            }
+        }
+    }
+
+    async fn handoff_prompt(&self, reg: &SessionMcpRegistration, retained: &[(String, Value)]) -> Result<String, String> {
+        let entries = self.entries(None)?;
+        let workspace = reg.workspace_root.clone();
+        let snapshot = entries.clone();
+        let snippets = tokio::task::spawn_blocking(move || snippets(&workspace, &snapshot))
+            .await.map_err(|e| e.to_string())?;
+        let progress_seq = entries.first().filter(|entry| entry["status"] == "in_progress")
+            .and_then(|entry| entry["progress_seq"].as_u64());
+        let mut actions = self.recent_actions(&self.run, progress_seq)?;
+        // Calls still present as retained messages are not sent twice.
+        if let Some(actions) = actions.as_array_mut() {
+            actions.retain(|action| !retained.iter().any(|(name, input)| action["name"] == name.as_str()
+                && action["input"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).as_ref() == Some(input)));
+        }
+        let mut standing = standing_text(&entries);
+        if !standing.is_empty() && retained.iter().any(|(name, input)| name.ends_with("ledger_append")
+            && input["standing"].as_str() == Some(standing.as_str())) {
+            standing = "(the standing field of your ledger_append call above)".into();
+        }
+        let entries: Vec<Value> = entries.into_iter().map(|mut e| {
+            if let Some(o) = e.as_object_mut() { o.remove("standing"); }
+            e
+        }).collect();
+        // Mistake notes already travel in the system memory tower.
+        let ledger = self.handoff_ledger(entries, false)?;
+        Ok(prepare_prompt_with_standing(
+            ["(the request kept in the messages above)", "(carried in the system memory tower)", &ledger, &snippets, &actions.to_string()],
+            &standing, None, 1,
+        ).0)
     }
 
     /// 设置里配了换窗阈值就以它为准，没配才用默认值或环境变量 / Configured thresholds win over the default and the env override.
@@ -999,6 +1170,8 @@ impl WindowTurn {
     }
 
     fn persist(&self, window: &Window) -> Result<(), String> {
+        // Never write native window state into Claude's resume slot.
+        if self.is_automatic() { return Ok(()); }
         let key = format!("claude_window:{}", self.session);
         let value = serde_json::to_string(window).map_err(|e| e.to_string())?;
         self.store.write_with(move |tx,_| {
@@ -1062,8 +1235,8 @@ impl WindowTurn {
 
     fn was_switched(&self, native: &str) -> Result<bool, String> {
         self.store.read_with(|c| Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type=?3 AND json_extract(payload_json,'$.new_native_session')=?2)",
-            (&self.session,native,SWITCH), |r| r.get(0))?)).map_err(|e| e.to_string())
+            "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type IN (?3,?4) AND json_extract(payload_json,'$.new_native_session')=?2)",
+            (&self.session,native,SWITCH,API_WINDOW), |r| r.get(0))?)).map_err(|e| e.to_string())
     }
 
     fn fresh(&self, native: &str) -> Result<bool, String> {
@@ -1100,7 +1273,7 @@ impl WindowTurn {
         }
         // Never tell the model to switch now and then reject its request for cooldown.
         // The completed-turn auto-wake is not a model request and keeps its original guard.
-        if self.rollover_budget.is_some() || (model_requested && self.level(window.tokens) == 3) {
+        if self.child || self.rollover_budget.is_some() || (model_requested && self.level(window.tokens) == 3) {
             return Ok(None);
         }
         let was_switched = self.was_switched(&window.native)?;
@@ -1208,34 +1381,28 @@ impl WindowTurn {
                 Err(err) => lines.push(format!("History record unavailable: {err}")),
             }
         }
+        if self.in_turn { self.refresh_api(window); }
         let level = self.level(window.tokens);
-        if self.is_automatic() {
-            // The actor may seal immediately after this batch. Warn at the first hint,
-            // not only at force; never write automatic state into Claude's resume slot.
+        if self.is_automatic() && !self.in_turn {
+            // The CLI owns this loop: in-turn switching is not implemented for the CLI-owned loop.
             if let Ok(tokens) = self.last_context_tokens() {
                 let current = self.level(tokens);
                 if current > window.notified && ledger_task.is_none() {
-                    lines.push(format!("Context {tokens}/{} tokens. Windows switch automatically. Record progress and next_step now with ledger_append; use ledger_read and history after a switch.", self.limit));
+                    lines.push(reminder(current, tokens, self.limit, false));
                 }
                 if current == 0 || current > window.notified { window.notified = current; }
             }
         } else if level > window.notified {
             if level == 3 {
-                let message = format!(
-                    "Context force: {}/{} input tokens. Record progress and next_step with ledger_append now; do not start more work in this window. {CALL_NEW}",
-                    window.tokens, self.limit,
-                );
-                if self.event("context.handoff_advised",json!({"level":"force","source":"claude_sdk","native":window.native,
+                let message = reminder(level, window.tokens, self.limit, true);
+                let source = if self.in_turn { "api" } else { "claude_sdk" };
+                if self.event("context.handoff_advised",json!({"level":"force","source":source,"native":window.native,
                     "current_usage_tokens":window.tokens,"effective_limit":self.limit,"message":message})).is_ok() {
                     window.notified = level;
                     lines.push(message);
                 }
             } else {
-                let advice = if level == 1 { "Keep the task ledger current." } else {
-                    "Record progress, settled decisions, next_step and pending edit anchors before continuing."
-                };
-                lines.push(format!("Context {}% ({}/{} input tokens). {advice}",
-                    window.tokens.saturating_mul(100) / self.limit.max(1), window.tokens, self.limit));
+                lines.push(reminder(level, window.tokens, self.limit, true));
                 window.notified = level;
             }
             lines.extend(self.child_rollover_warning(rollovers, window));
@@ -1285,10 +1452,11 @@ impl WindowTurn {
         if state.degraded || reg.turn_cancel.lock().expect("turn_cancel").is_cancelled() {
             return Err(if self.is_automatic() { "No active context window" } else { "No active Claude SDK window" }.into());
         }
+        if self.in_turn { self.refresh_api(&mut state.window); }
         match name {
             "context" => {
                 let action = required(&input, "action", 10)?;
-                if self.is_automatic() {
+                if self.is_automatic() && !self.in_turn {
                     if action != "status" { return Err("Window switches are automatic; use context(action:status)".into()); }
                     let tokens = self.last_context_tokens()?;
                     return Ok(json!({"enabled":true,"automatic":true,"input_tokens":tokens,

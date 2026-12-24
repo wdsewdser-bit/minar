@@ -1834,7 +1834,7 @@ where
     pub(super) async fn continue_after_tools(&mut self, mut turn: ActiveTurn) {
         {
             {
-                if let Err(error) = self.maybe_roll_over(&mut turn, false) {
+                if let Err(error) = self.maybe_roll_over(&mut turn, false).await {
                     self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
                     return;
                 }
@@ -1948,14 +1948,14 @@ where
         Ok(())
     }
 
-    pub(super) fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
+    pub(super) async fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
         let limit = self.in_turn_rollover_limit;
         // The completed step owns the usage sample, even when an effort tool
         // has already changed the router's target for the next step.
         let provider = &turn.step_provider_id;
         if self.is_claude_window(provider) { return Ok(false); }
         let Some(engine) = self.tower_engine.as_ref() else { return Ok(false); };
-        if limit.is_none() && (!engine.config().auto_handoff_on_force || turn.cancel.is_cancelled()
+        if limit.is_none() && (turn.cancel.is_cancelled()
             // Capability, not a kind list: only routes where the actor owns the tool loop (Api)
             // can be cut mid-turn; agy native (NextTurn) and Claude bridges cannot.
             || self.backend.input_boundary(&self.session_id, provider, &turn.run_id) != InputBoundary::Api) {
@@ -1968,11 +1968,58 @@ where
                 .or_else(|| turn.estimated_prepared_input_tokens()).unwrap_or(0)
         };
         let decision = engine.evaluate_handoff(input, &self.features, &caps, None);
+        let auto_force = limit.is_some() || engine.config().auto_handoff_on_force;
         let reason = match decision.action {
-            HandoffAction::ForceHandoff { reason } => reason,
-            HandoffAction::MicroWindowRebuild => HandoffReason::AgyMicroWindow,
-            HandoffAction::Urge if has_notes && limit.is_some_and(|n| turn.rollovers < n) => HandoffReason::UrgeThreshold,
-            _ => return Ok(false),
+            HandoffAction::ForceHandoff { reason } if auto_force => Some(reason),
+            HandoffAction::MicroWindowRebuild if auto_force => Some(HandoffReason::AgyMicroWindow),
+            HandoffAction::Urge if has_notes && limit.is_some_and(|n| turn.rollovers < n) => Some(HandoffReason::UrgeThreshold),
+            _ => None,
+        };
+        let effective_limit = decision.effective_limit;
+        let reserve = engine.config().max_output_reserve.min(effective_limit / 20);
+        // Ask the window controller only at a tool boundary on a route the actor can cut.
+        let mut managed = false;
+        if !has_notes && self.features.enable_skeletal_handoff
+            && self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api
+        {
+            let forced = reason.is_some();
+            // What the finished batch adds to the next request.
+            let batch: u64 = turn.messages.iter().rev().take_while(|m| m.role == Role::Tool)
+                .map(|m| serde_json::to_string(m).map_or(0, |s| (s.len() as u64).div_ceil(4))).sum();
+            let spent = limit.map(|limit| {
+                let progressed = turn.applied_file_changes > turn.window_start_changes
+                    || self.distinct_note_count() > turn.window_start_notes;
+                turn.rollovers >= limit
+                    || (!progressed && turn.stalled_windows + 1 >= crate::rollover::ROLLOVER_STALL_WINDOWS)
+            }).unwrap_or(false);
+            // A child at its budget keeps the existing interrupt below.
+            if !(forced && spent) {
+                let hard = forced && (limit.is_some()
+                    || !matches!(reason, Some(HandoffReason::ForceThreshold | HandoffReason::AgyMicroWindow))
+                    || input.saturating_add(batch).saturating_add(reserve) >= effective_limit);
+                let boundary = WindowBoundary {
+                    input_tokens: input, forced, hard,
+                    has_steer: !turn.request.user_steer_notes.is_empty(),
+                    blocked: spent.then(|| "the rollover budget is used up or recent windows recorded no progress".into()),
+                };
+                match self.tools.window_boundary(&turn.run_id, boundary).await {
+                    Some(WindowVerdict::Switch) => managed = true,
+                    Some(WindowVerdict::Stay(notice)) => {
+                        if let Some(text) = notice {
+                            turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                                source: "context_window".into(), text,
+                            }], Provenance::CoreSynthetic));
+                        }
+                        return Ok(false);
+                    }
+                    None => {}
+                }
+            }
+        }
+        let reason = match reason {
+            Some(reason) => reason,
+            None if managed => HandoffReason::UrgeThreshold,
+            None => return Ok(false),
         };
         if let Some(limit) = limit {
             self.persist_delegation_segment(turn)?;
@@ -1993,9 +2040,13 @@ where
             self.window_messages.append(&mut turn.messages);
         }
         let engine = self.tower_engine.as_mut().expect("checked above");
+        // The new window's first message carries the standing rules.
+        engine.set_omit_standing_notes(managed);
         let handoff = if let Some(store) = &self.store {
             let outcome = crate::rewind::execute_store_api_delegation_handoff(store, &self.session_id,
-                engine, &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
+                engine, &self.features, &self.window_messages, reason, self.last_file_change_cut);
+            if outcome.is_err() { engine.set_omit_standing_notes(false); }
+            let outcome = outcome?;
             turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
             apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint,
                 &mut self.tx_start_checkpoint, outcome.sealed_checkpoint);
@@ -2003,6 +2054,7 @@ where
         } else {
             engine.execute_api_delegation_handoff(&self.features, &self.window_messages, reason)
         };
+        self.tower_engine.as_mut().expect("checked above").set_omit_standing_notes(false);
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
         self.window_messages = handoff.retained_messages;
@@ -2023,6 +2075,17 @@ where
         turn.last_usage = None;
         self.tier_router.notify_all_context_compacted();
         self.hot_cache_preserved = false;
+        if managed {
+            let retained = self.window_messages.iter().flat_map(|m| &m.blocks).filter_map(|block| match block {
+                Block::ToolUse { name, input, .. } => Some((name.clone(), input.clone())),
+                _ => None,
+            }).collect();
+            if let Some(text) = self.tools.window_switched(&turn.run_id, retained).await {
+                turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                    source: "context_window".into(), text,
+                }], Provenance::CoreSynthetic));
+            }
+        }
         Ok(true)
     }
 
@@ -2316,7 +2379,7 @@ where
             // Notes on a no-tool response can mark a rollover even when the model also wrote prose.
             // A report without notes is terminal regardless of context usage.
             if has_notes {
-                let rolled_over = match self.maybe_roll_over(&mut turn, true) {
+                let rolled_over = match self.maybe_roll_over(&mut turn, true).await {
                     Ok(rolled_over) => rolled_over,
                     Err(error) => {
                         self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;

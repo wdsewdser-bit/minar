@@ -1384,7 +1384,10 @@ impl ProviderRegistry {
                     let turn = crate::agy_mcp::window::WindowTurn::automatic(String::new(), session_id.clone(),
                         run_id_ev.clone(), store.clone(), dispatcher.clone(), context_window)
                         .with_mistake_trial(machine_mistake_notes_enabled(store));
-                    agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn);
+                    let features: Option<HarnessFeatures> = store.read_with(|c| Ok(c.query_row(
+                        "SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_, String>(0))?))
+                        .ok().and_then(|s| serde_json::from_str(&s).ok());
+                    agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn, features.as_ref());
                 }
                 if !api_child {
                     sync_native_tool_surface(&mut request, &mut stable_prefix);

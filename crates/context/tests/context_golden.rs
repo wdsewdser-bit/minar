@@ -2101,10 +2101,10 @@ fn standing_rules_in_a_ledger_note_are_labelled_as_replaceable() {
     ).tier1_text;
     let rules = r#"{"task_id":"queue","standing":"User's 8 rules apply"}"#;
     let text = render(rules, 2000);
-    let label = text.find("以新的为准").expect("label");
+    let label = text.find(harness_context::STANDING_LABEL).expect("label");
     assert!(label < text.find("User's 8 rules apply").unwrap());
-    assert!(!render(r#"{"task_id":"queue","text":"done"}"#, 2000).contains("以新的为准"));
+    assert!(!render(r#"{"task_id":"queue","text":"done"}"#, 2000).contains(harness_context::STANDING_LABEL));
     // A tight budget drops the label, never the note.
     let tight = render(rules, 60);
-    assert!(tight.contains("User's 8 rules apply") && !tight.contains("以新的为准"));
+    assert!(tight.contains("User's 8 rules apply") && !tight.contains(harness_context::STANDING_LABEL));
 }

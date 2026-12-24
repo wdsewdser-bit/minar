@@ -33,7 +33,7 @@ pub use sandwich::{
     AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
-    build_skeletal_tower, compress_messages_to_chapter_card, compute_handoff_input_usage,
+    build_skeletal_tower, STANDING_LABEL, compress_messages_to_chapter_card, compute_handoff_input_usage,
     dehydrate_long_code_blocks, effective_context_limit, evaluate_handoff, fold_expired_images,
     ChapterCard, HandoffAction, HandoffDecision, HandoffInputUsage, HandoffReason, HotFileEntry,
     LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput, TowerBudget,

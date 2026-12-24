@@ -91,6 +91,7 @@ fn model_tool_text(name: &str, output: String) -> String {
 }
 
 pub use contracts::{
+    WindowBoundary, WindowVerdict,
     AcceptedInputChannels, ActorCompactRequest, ActorRevertRequest, BoxFuture, CompactOutcome,
     ContextStateSnapshot, InputBoundary, InputDisposition, InputPolicy, ModelStream,
     RuntimeBackend, RuntimeError, SessionActorConfig, SessionActorSnapshot, SessionActorState,

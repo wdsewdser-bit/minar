@@ -425,6 +425,8 @@ pub struct TowerEngine {
     // request restores this cache after restart without a second copy in snapshots.
     epoch_prefix: Option<EpochPrefixCache>,
     delegation_tools_schema: Option<serde_json::Value>,
+    /// Set for a handoff whose first message already carries the ledger's standing rules.
+    omit_standing_notes: bool,
     state: TowerStateSnapshot,
 }
 
@@ -442,6 +444,7 @@ impl TowerEngine {
             allow_canonical_prefix_hydration: true,
             epoch_prefix: None,
             delegation_tools_schema: None,
+            omit_standing_notes: false,
             state: TowerStateSnapshot::default(),
         }
     }
@@ -463,6 +466,7 @@ impl TowerEngine {
             state,
             epoch_prefix: None,
             delegation_tools_schema: None,
+            omit_standing_notes: false,
         }
     }
 
@@ -1292,6 +1296,10 @@ impl TowerEngine {
         BlobRef::from_bytes(&bytes, "application/json")
     }
 
+    pub(crate) fn set_omit_standing_notes(&mut self, omit: bool) {
+        self.omit_standing_notes = omit;
+    }
+
     fn build_tower_input(
         &self,
         budget: TowerBudget,
@@ -1302,7 +1310,18 @@ impl TowerEngine {
             budget,
             core_ledger_summary: self.state.core_ledger_summary.clone(),
             pinned_items: self.state.pinned_items.clone(),
-            notes: self.state.notes.clone(),
+            notes: self.state.notes.iter().cloned().map(|mut note| {
+                // Only open tasks: the handoff message carries theirs, not a finished task's.
+                let open = self.state.notes.iter().rev().find(|n| n.task_key == note.task_key)
+                    .is_some_and(|n| matches!(n.status.as_deref(), Some("active" | "blocked")));
+                if self.omit_standing_notes && open && note.id.starts_with("bridge-ledger-") {
+                    if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&note.content) {
+                        entry.remove("standing");
+                        note.content = serde_json::Value::Object(entry).to_string();
+                    }
+                }
+                note
+            }).collect(),
             hot_files: self.state.hot_files.clone(),
             chapter_cards: self.state.chapter_cards.clone(),
             messages: window_messages.to_vec(),

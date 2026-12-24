@@ -66,7 +66,8 @@ async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
         serde_json::from_str::<Value>(&tool.output).unwrap()
     };
     assert_eq!(result("ledger_append")["recorded"], true);
-    assert_eq!(result("context")["automatic"], true);
+    assert_eq!(result("context")["enabled"], true);
+    assert_eq!(result("context")["input_tokens"], 192_000);
     assert_eq!(result("ledger_read")["entries"][0]["next_step"], "CHECK_NEXT_WINDOW");
     assert!(result("history")["records"].as_array().is_some_and(|r| !r.is_empty()));
     let panel = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
@@ -185,7 +186,7 @@ async fn native_window_responses_history_receipt_can_complete_a_task() {
     let notes = request.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
         Block::HarnessNote { text, .. } => Some(text.as_str()), _ => None,
     }).collect::<Vec<_>>().join("\n");
-    assert!(notes.contains(&format!("[#{seq}]")) && notes.contains("ledger_append"), "{notes}");
+    assert!(notes.contains(&format!("[#{seq}]")) && notes.contains("Keep the task ledger current."), "{notes}");
     f.model.scripts.lock().unwrap().extend([
         vec![call("ledger_append", json!({"task_id":"proof","title":"Check","text":"verified","status":"done","evidence":[seq]}))],
         vec![ModelEvent::TextDelta {text:"done".into()}],

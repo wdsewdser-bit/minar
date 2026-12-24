@@ -258,6 +258,26 @@ pub fn is_builtin_read_only_tool(name: &str) -> bool {
     )
 }
 
+/// State of one tool boundary, measured by the actor.
+#[derive(Clone, Debug, Default)]
+pub struct WindowBoundary {
+    pub input_tokens: u64,
+    /// The force line (or another mandatory trigger) was reached.
+    pub forced: bool,
+    /// No room to wait for another step.
+    pub hard: bool,
+    pub has_steer: bool,
+    /// Why a voluntary switch cannot be taken now.
+    pub blocked: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowVerdict {
+    /// Keep the window, optionally telling the model why.
+    Stay(Option<String>),
+    Switch,
+}
+
 /// 工具执行器抽象（无 `'a` 生命周期）/ Host tool runner trait (lifetime-free).
 pub trait ToolRunner: Send + Sync + 'static {
     /// Reset per-logical-call parameter repair budgets at a complete turn boundary.
@@ -279,6 +299,15 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn window_handoff_block_reason(&self) -> Option<String> {
         self.blocks_window_handoff()
             .then(|| "background work is still active".to_owned())
+    }
+    /// Asked after each complete tool batch on a route where the actor owns the loop.
+    /// `None`: this runner has no window controller for the run.
+    fn window_boundary(&self, _run: &RunId, _boundary: WindowBoundary) -> BoxFuture<Option<WindowVerdict>> {
+        Box::pin(async { None })
+    }
+    /// The window was sealed; returns the first message of the new one.
+    fn window_switched(&self, _run: &RunId, _retained_calls: Vec<(String, Value)>) -> BoxFuture<Option<String>> {
+        Box::pin(async { None })
     }
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
