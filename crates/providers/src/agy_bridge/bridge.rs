@@ -145,11 +145,6 @@ impl AgyBridge {
         &self.config
     }
 
-    /// 兼容旧调用：未知会话存活状态时不清理。/ Legacy call: never clean without session-liveness evidence.
-    pub fn cleanup_stale_agents(&self) -> std::io::Result<usize> {
-        Ok(0)
-    }
-
     /// 仅回收已证明属于本数据库且会话已不存在的 agent。/ Reclaim only agents owned by this database whose session is gone.
     pub fn cleanup_stale_agents_for_sessions(
         &self,
@@ -757,7 +752,7 @@ impl AgyBridge {
                 &default_tools
             };
             if let Some(agents_dir) = config.agents_dir.as_deref() {
-                let md = build_agent_markdown_with_tools(&agent_name, &system_layers, &workspace_root, tools);
+                let md = build_agent_markdown(&agent_name, &system_layers, &workspace_root, tools);
                 write_owned_session_agent(agents_dir, &session_id, &md, config.agent_owner.as_deref())?;
             }
 
@@ -778,7 +773,7 @@ impl AgyBridge {
                 }
                 (g.conversation_id.clone(), prompt, rules)
             };
-            let settings_json = build_turn_settings_with_tools(tools, &allow_rules);
+            let settings_json = build_turn_settings(tools, &allow_rules);
             let stdin_payload = encode_stdin_user_message(&effective_prompt);
 
             let mut env_vars = Vec::from_iter(without_browser());
@@ -927,7 +922,6 @@ impl AgyBridge {
                         AgyStreamParser::new(model_id.clone(), agy_version.clone(), config.brain_dir.clone());
                     parser.conversation_id = current_conv.clone();
                     parser.scoped_usage = scoped_usage;
-                    parser.defer_sync_thinking_poll = true;
                     // Resumed transcripts contain earlier turns: never replay their thinking as new output.
                     let _ = parser.poll_thinking_async().await;
                     let host_generation = activity.generation();

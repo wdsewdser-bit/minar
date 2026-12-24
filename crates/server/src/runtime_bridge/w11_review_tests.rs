@@ -1935,7 +1935,6 @@ async fn assert_direct_agy_subagent_usage(
             agy_bin: Some(f._dir.path().join("fake-agy")),
             agents_dir: None,
             brain_dir: None,
-            settings_path: None,
             auto_register_mcp: false,
             rate_limit_max_retries: 0,
             ..Default::default()
@@ -3295,7 +3294,7 @@ async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallb
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
     let bridge = Arc::new(AgyBridge::with_runner(
-        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..Default::default() },
         mock.clone(),
     ));
     f.service.registry.set_agy_bridge(bridge.clone());
@@ -3458,7 +3457,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
     let bridge = Arc::new(AgyBridge::with_runner(
-        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..Default::default() },
         mock.clone(),
     ));
     f.service.registry.set_agy_bridge(bridge.clone());
@@ -3596,7 +3595,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
     let bridge = Arc::new(AgyBridge::with_runner(
-        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..Default::default() },
         mock.clone(),
     ));
     f.service.registry.set_agy_bridge(bridge.clone());
@@ -3800,7 +3799,7 @@ async fn agy_native_gets_the_turns_another_backend_answered() {
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
     let bridge = Arc::new(AgyBridge::with_runner(
-        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..Default::default() },
         mock.clone(),
     ));
     f.service.registry.set_agy_bridge(bridge.clone());
@@ -5698,7 +5697,7 @@ async fn agy_gateway_context_new_opens_a_window_like_other_native_apis() {
     });
     let f = Fixture::new();
     let bridge = Arc::new(AgyBridge::with_runner(
-        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..Default::default() },
         Arc::new(AgyMock::new()),
     ));
     f.service.registry.set_agy_bridge(bridge.clone());

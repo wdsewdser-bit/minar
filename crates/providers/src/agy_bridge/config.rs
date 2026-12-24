@@ -7,11 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::resident::{
-    default_agy_settings_path, default_pty_script, DEFAULT_ESC_INTERRUPT_TIMEOUT,
-    DEFAULT_INTERACTIVE_ERROR_STALL_TIMEOUT, DEFAULT_INTERACTIVE_QUIET_PERIOD, DEFAULT_MODEL_SWITCH_TIMEOUT,
-    DEFAULT_RESUME_READY_TIMEOUT, DEFAULT_TRANSCRIPT_POLL_INTERVAL, DEFAULT_TRANSCRIPT_STALL_TIMEOUT,
-};
+use super::resident::{DEFAULT_TRANSCRIPT_POLL_INTERVAL, DEFAULT_TRANSCRIPT_STALL_TIMEOUT};
 use crate::resolve_quota_bucket;
 /// 默认并发回合上限 / Default max concurrent agy turn processes.
 pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
@@ -47,27 +43,9 @@ pub struct AgyBridgeConfig {
     pub rate_limit_initial_backoff: Duration,
     pub auto_register_mcp: bool,
     pub extra_allow_rules: Vec<String>,
-    /// 常驻交互模式 ConPTY 宿主脚本路径（默认 `bridge/agy/agy-pty.py`）。
-    pub pty_script: Option<PathBuf>,
-    /// Python 解释器路径（默认 `HARNESS_PYTHON_BIN` 或 `python`）。
-    pub python_bin: Option<PathBuf>,
-    /// `~/.gemini/antigravity-cli/settings.json` 路径（用于维护 `trustedWorkspaces`；设为 `None` 时跳过）。
-    pub settings_path: Option<PathBuf>,
-    /// 常驻交互模式 `--log-file` 存放目录（默认系统临时目录）。
-    pub log_dir: Option<PathBuf>,
-    /// 交互回合静默收尾窗口（默认 1.5s）。
-    pub interactive_quiet_period: Duration,
-    /// 交互错误步骤停滞超时（默认 15s）。
-    pub interactive_error_stall_timeout: Duration,
-    /// 常驻交互转录无进展回退超时（默认 45s）。
+    /// How long a resident process may take to confirm the message of the user.
     pub transcript_stall_timeout: Duration,
-    /// `/model <id>` 切换确认等待超时（默认 2s）。
-    pub model_switch_timeout: Duration,
-    /// `--conversation` 续跑日志就绪等待上限（默认 5s）。
-    pub resume_ready_timeout: Duration,
-    /// `Esc` 中断确认等待超时（默认 1.5s）。
-    pub esc_interrupt_timeout: Duration,
-    /// `transcript_full.jsonl` 轮询间隔（默认 80ms）。
+    /// How often `transcript_full.jsonl` is read for reasoning.
     pub transcript_poll_interval: Duration,
 }
 
@@ -93,16 +71,7 @@ impl Default for AgyBridgeConfig {
             rate_limit_initial_backoff: Duration::from_millis(500),
             auto_register_mcp: true,
             extra_allow_rules: Vec::new(),
-            pty_script: default_pty_script(),
-            python_bin: None,
-            settings_path: default_agy_settings_path(),
-            log_dir: None,
-            interactive_quiet_period: DEFAULT_INTERACTIVE_QUIET_PERIOD,
-            interactive_error_stall_timeout: DEFAULT_INTERACTIVE_ERROR_STALL_TIMEOUT,
             transcript_stall_timeout: DEFAULT_TRANSCRIPT_STALL_TIMEOUT,
-            model_switch_timeout: DEFAULT_MODEL_SWITCH_TIMEOUT,
-            resume_ready_timeout: DEFAULT_RESUME_READY_TIMEOUT,
-            esc_interrupt_timeout: DEFAULT_ESC_INTERRUPT_TIMEOUT,
             transcript_poll_interval: DEFAULT_TRANSCRIPT_POLL_INTERVAL,
         }
     }
@@ -318,11 +287,6 @@ pub fn agent_name_for_session(session_id: &str) -> String {
     }
 }
 
-/// 生成精简 `agent.md`（frontmatter 含 `excludeDefaultComponents: true`，绝不写 tools 白名单与 mcpServers）。
-pub fn build_agent_markdown(agent_name: &str, system_layers: &[String], workspace_root: &str) -> String {
-    build_agent_markdown_with_tools(agent_name, system_layers, workspace_root, &default_harness_tools())
-}
-
 pub(super) fn default_harness_tools() -> Vec<Value> {
     harness_types::features::bridge_tool_definitions(false, true, false, false)
         .iter()
@@ -366,38 +330,9 @@ fn signature_type(schema: &Value) -> String {
     }
 }
 
-#[cfg(test)]
-mod signature_tests {
-    use super::*;
-
-    #[test]
-    fn agent_parameter_table_uses_compact_schema_signatures() {
-        let tools = default_harness_tools();
-        let md = build_agent_markdown_with_tools("fixture", &[], ".", &tools);
-        let table: String =
-            md.lines().filter(|line| line.starts_with("  - `")).map(|line| format!("{line}\n")).collect();
-        let read = table.lines().find(|line| line.starts_with("  - `read(")).unwrap();
-        assert!(read.contains("path: string") && read.contains("start?: integer"));
-        let nested = json!({"type":"object", "properties":{
-            "modes":{"type":"array","items":{"type":"object","properties":{
-                "label":{"type":"string"}, "state":{"type":"string","enum":["a","b","c"]}
-            },"required":["state"]}}
-        },"required":["modes"]});
-        assert_eq!(signature_fields(&nested, true), "modes: [{label?, state: a|b|c}]");
-        let old_chars: usize = tools
-            .iter()
-            .map(|tool| {
-                let name = tool["name"].as_str().unwrap();
-                format!("  - `{name}`: `{}`\n", tool["inputSchema"]).chars().count()
-            })
-            .sum();
-        let new_chars = table.chars().count();
-        println!("AGY tool parameter table: {old_chars} -> {new_chars} characters");
-        assert!(new_chars * 3 < old_chars, "signature table must stay compact");
-    }
-}
-
-pub(super) fn build_agent_markdown_with_tools(
+/// The `agent.md` of a session: no built-in components, the harness tools as signatures. It never lists `tools` or
+/// `mcpServers`, those would override the global registration.
+pub(super) fn build_agent_markdown(
     agent_name: &str,
     system_layers: &[String],
     workspace_root: &str,
@@ -465,11 +400,6 @@ pub fn remove_session_agent(agents_dir: &Path, session_id: &str) -> std::io::Res
         std::fs::remove_dir_all(dir)?;
     }
     Ok(())
-}
-
-/// 旧接口无法证明归属，保守保留所有目录。/ Legacy callers cannot prove ownership, so preserve all directories.
-pub fn cleanup_stale_harness_agents(_agents_dir: &Path) -> std::io::Result<usize> {
-    Ok(0)
 }
 
 /// 写入可验证归属；只有同数据目录且数据库已无该会话才允许启动清理。/ Record ownership; cleanup requires the same data directory and a missing DB session.
@@ -587,12 +517,8 @@ where
     Ok(true)
 }
 
-/// 生成每回合 `--settings` JSON：逐个放行 `mcp(harness/<tool>)`，绝不用 `--dangerously-skip-permissions`。
-pub fn build_turn_settings_json(extra_allow_rules: &[String]) -> String {
-    build_turn_settings_with_tools(&default_harness_tools(), extra_allow_rules)
-}
-
-pub(super) fn build_turn_settings_with_tools(tools: &[Value], extra_allow_rules: &[String]) -> String {
+/// The `--settings` of one turn: every harness tool is allowed by name, never `--dangerously-skip-permissions`.
+pub(super) fn build_turn_settings(tools: &[Value], extra_allow_rules: &[String]) -> String {
     let mut allow: Vec<String> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -788,3 +714,6 @@ mod resolve_agy_bin_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod tests;
