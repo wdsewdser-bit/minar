@@ -362,8 +362,8 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       if (!bucketList) bucket.set(noticeAnchor, [notice]);
       else if (!bucketList.includes(notice)) bucketList.push(notice);
     } else if (!st.orphanNotices.includes(notice)) {
-      st.orphanNotices.push(notice);
-      if (st.orphanNotices.length > NOTICE_LIMIT) st.orphanNotices.splice(0, st.orphanNotices.length - NOTICE_LIMIT);
+      // A new array: the page reads this one through a memo, which compares by identity.
+      st.orphanNotices = [...st.orphanNotices, notice].slice(-NOTICE_LIMIT);
     }
   }
   if (e.type === "run.finished" && explicitRun === st.openRun) {

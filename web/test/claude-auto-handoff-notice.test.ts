@@ -52,3 +52,25 @@ test("a requested continuation that did not start, and a turn that was not store
   assert.match(shown[0], /没存进数据库.*重启后/);
   assert.equal(shown[1], skipped);
 });
+
+test("a session notice that arrives while the session is open reaches the page", () => {
+  const warning = (seq: number, message: string) =>
+    ({
+      event_id: `e${seq}`,
+      stream_id: "s",
+      gseq: String(seq),
+      seq: String(seq),
+      event_version: 1,
+      at_ms: seq,
+      type: "provider.warning",
+      data: { code: "MODEL_FALLBACK", message },
+    }) as Parameters<typeof backendNotices>[0][number];
+  const log = [warning(1, "first")];
+  const shown = getSessionTimelineProjection(log).orphanNotices;
+  assert.equal(shown.length, 1);
+  log.push(warning(2, "second"));
+  // The page reads the list through a memo: the same array would count as "nothing changed".
+  const next = getSessionTimelineProjection(log).orphanNotices;
+  assert.notEqual(next, shown);
+  assert.deepEqual([shown.length, next.length], [1, 2]);
+});
