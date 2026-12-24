@@ -2,10 +2,13 @@ import type { CacheKeepaliveConfig } from "../../../rpc/wire.ts";
 import { formatDurationInput, mergeKeepalive, parseDurationInput } from "../../usage/cacheKeepalive.ts";
 import { createSettingsDraft } from "./createSettingsDraft.ts";
 
-export function createKeepaliveDraft(
-  load: () => (() => Promise<CacheKeepaliveConfig>) | undefined,
-  save: () => ((config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>) | undefined,
-) {
+export interface KeepaliveSource {
+  loadCacheKeepalive?: () => Promise<CacheKeepaliveConfig>;
+  saveCacheKeepalive?: (config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>;
+}
+
+/** How long an idle session keeps its prompt cache alive. */
+export function createKeepaliveDraft(props: KeepaliveSource) {
   const fromConfig = (c: CacheKeepaliveConfig) => ({
     config: c,
     interval: formatDurationInput(c.keepalive_interval_secs),
@@ -25,7 +28,7 @@ export function createKeepaliveDraft(
   const state = createSettingsDraft({
     key: "keepalive",
     label: "提示缓存保活",
-    canSave: () => !!save(),
+    canSave: () => !!props.saveCacheKeepalive,
     fields: [
       ["开启空闲保活", (d) => d.config.enabled],
       ["主会话次数上限", (d) => d.config.max_idle_keepalives],
@@ -33,11 +36,11 @@ export function createKeepaliveDraft(
       ["全局保活间隔", (d) => d.interval],
       ["供应商 / 模型 TTL、间隔与次数覆盖（JSON）", (d) => d.overrides],
     ],
-    load: () => load()?.().then(fromConfig),
+    load: () => props.loadCacheKeepalive?.().then(fromConfig),
     persist: async (draft, saved) => {
       const parsed = parseDurationInput(draft.interval, { min: 30, max: 604799 });
       if (!parsed.ok) throw new Error(parsed.error);
-      const latest = await load()!();
+      const latest = await props.loadCacheKeepalive!();
       const config = mergeKeepalive(
         latest,
         saved.config,
@@ -45,7 +48,7 @@ export function createKeepaliveDraft(
         draft.overrides === saved.overrides ? undefined : draft.overrides,
       );
       if (draft.interval !== saved.interval) config.keepalive_interval_secs = parsed.value;
-      return fromConfig(await save()!(config));
+      return fromConfig(await props.saveCacheKeepalive!(config));
     },
   });
   // The model pool and the JSON editor edit the same override maps.
@@ -59,5 +62,7 @@ export function createKeepaliveDraft(
     } // Invalid JSON is reported by the form on save.
   };
   const editOverrides = (config: CacheKeepaliveConfig) => state.edit({ overrides: fromConfig(config).overrides });
-  return { ...state, preview, editOverrides };
+  return { ...state, available: () => !!props.loadCacheKeepalive, preview, editOverrides };
 }
+
+export type KeepaliveDraft = ReturnType<typeof createKeepaliveDraft>;

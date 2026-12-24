@@ -49,10 +49,10 @@ export function createSettingsDraft<T extends object>(options: {
     setDraft(() => baseline());
     setError("");
   };
-  const saveItem = (): SaveItem | undefined => {
+  const saveItems = (): SaveItem[] => {
     const [submitted, before] = [draft(), baseline()];
-    if (!submitted || !before || !dirty() || busy() || !options.canSave()) return;
-    return {
+    if (!submitted || !before || !dirty() || busy() || !options.canSave()) return [];
+    const item = {
       key: options.key,
       label: dirtyLabels().join("、"),
       run: async () => {
@@ -70,6 +70,7 @@ export function createSettingsDraft<T extends object>(options: {
         }
       },
     };
+    return [item];
   };
-  return { baseline, draft, dirty, dirtyLabels, busy, error, load, edit, discard, saveItem, canSave: options.canSave };
+  return { baseline, draft, dirty, dirtyLabels, busy, error, load, edit, discard, saveItems, canSave: options.canSave };
 }

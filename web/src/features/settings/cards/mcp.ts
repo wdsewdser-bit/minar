@@ -38,17 +38,6 @@ export function validateMcpServerName(name: string): string | null {
   return null;
 }
 
-export function toggleMcpServer(config: McpConfig, name: string, enabled: boolean): McpConfig {
-  const existing = config.servers[name];
-  if (!existing) return config;
-  return {
-    servers: {
-      ...config.servers,
-      [name]: { ...existing, enabled },
-    },
-  };
-}
-
 export function upsertMcpServer(config: McpConfig, name: string, server: McpServerConfig): McpConfig {
   return {
     servers: {
@@ -100,9 +89,45 @@ export function parseEnvJson(raw: string): Record<string, string> {
   return out;
 }
 
+/** The arguments and variables of a server as they were typed. */
 export interface McpRawServerDraft {
   args?: string;
   env?: string;
+}
+
+/** The form for one more server, as it was typed. */
+export interface NewMcpServer {
+  name: string;
+  command: string;
+  args: string;
+  env: string;
+  allow: string;
+}
+
+export const EMPTY_NEW_SERVER: NewMcpServer = { name: "", command: "", args: "", env: "{}", allow: "" };
+
+export function isNewServerStarted(form: NewMcpServer): boolean {
+  const { env, ...texts } = form;
+  return Object.values(texts).some((text) => !!text.trim()) || !["", "{}"].includes(env.trim());
+}
+
+/** Reads the form for one more server, or throws what is wrong with it. */
+export function readNewServer(form: NewMcpServer, config: McpConfig): { name: string; server: McpServerConfig } {
+  const name = form.name.trim();
+  const invalid = validateMcpServerName(name);
+  if (invalid) throw new Error(invalid);
+  if (config.servers[name]) throw new Error(`MCP 服务器 '${name}' 已存在`);
+  const server: McpServerConfig = {
+    enabled: true,
+    command: form.command.trim(),
+    args: parseArgsText(form.args),
+    env: parseEnvJson(form.env),
+    timeout_secs: 120,
+    allowed_tools: parseCommaList(form.allow),
+    blocked_tools: [],
+  };
+  if (!server.command) throw new Error("启动命令不能为空");
+  return { name, server };
 }
 
 export function validateAndBuildMcpConfig(
@@ -141,25 +166,14 @@ export function isMcpDraftDirty(
   saved: McpConfig | undefined,
   draft: McpConfig,
   rawDrafts: Record<string, McpRawServerDraft>,
-  addDraft?: { name: string; command: string; args: string; env: string; allow: string },
+  newServer: NewMcpServer = EMPTY_NEW_SERVER,
 ): boolean {
   if (!saved) return false;
   for (const [name, raw] of Object.entries(rawDrafts)) {
     if (!(name in draft.servers)) continue;
     if (raw?.args !== undefined || raw?.env !== undefined) return true;
   }
-  if (JSON.stringify(saved) !== JSON.stringify(draft)) return true;
-  if (
-    addDraft &&
-    (addDraft.name.trim() ||
-      addDraft.command.trim() ||
-      addDraft.args.trim() ||
-      (addDraft.env.trim() && addDraft.env.trim() !== "{}") ||
-      addDraft.allow.trim())
-  ) {
-    return true;
-  }
-  return false;
+  return JSON.stringify(saved) !== JSON.stringify(draft) || isNewServerStarted(newServer);
 }
 
 export function formatMcpStatusText(status?: McpServerStatus): string {

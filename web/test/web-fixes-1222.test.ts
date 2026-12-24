@@ -760,10 +760,13 @@ test("B10. empty handoff thresholds are described and shown per channel, as the 
   assert.deepEqual(effectiveHandoffPercent(null, 15, true), { urge: 10, force: 15 });
   const { root, dispose } = mountWith(nodes, FeaturesSection, {
     query: "换窗阈值",
-    features: applyPreset("balanced"),
-    savedFeatures: applyPreset("balanced"),
-    featuresUnavailable: false,
-    onPatchFeatures: () => {},
+    features: {
+      current: () => applyPreset("balanced"),
+      activePreset: () => "balanced",
+      unsupported: () => false,
+    },
+    maxOutput: { available: () => false },
+    keepalive: { available: () => false },
   });
   const text = textOf(root);
   assert.match(text, /Claude 75%，其他通道 65%/);

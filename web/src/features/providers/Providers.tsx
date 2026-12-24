@@ -321,14 +321,19 @@ export function ProvidersSection(props: {
   canManage: boolean;
   onSave: (provider: ProviderSave) => Promise<string>;
   onDelete?: (id: string, force: boolean) => Promise<ProviderDeleteResult>;
-  onDirtyChange?: (dirty: boolean) => void;
+  /** Called with the way to close the forms while one of them has changes that are not saved. */
+  onUnsavedForm?: (form?: { close: () => void }) => void;
 }) {
   const [editing, setEditing] = createSignal("");
   const [adding, setAdding] = createSignal(false);
   const [editDirty, setEditDirty] = createSignal(false);
   const [addDirty, setAddDirty] = createSignal(false);
-  createEffect(() => props.onDirtyChange?.(editDirty() || addDirty()));
-  onCleanup(() => props.onDirtyChange?.(false));
+  const close = () => {
+    setEditing("");
+    setAdding(false);
+  };
+  createEffect(() => props.onUnsavedForm?.(editDirty() || addDirty() ? { close } : undefined));
+  onCleanup(() => props.onUnsavedForm?.());
   const [del, setDel] = createSignal<{
     id: string;
     refs: ProviderDeleteResult["references"] | null;

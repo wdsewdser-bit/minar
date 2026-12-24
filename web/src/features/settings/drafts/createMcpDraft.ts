@@ -1,207 +1,171 @@
-import { createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { errorText } from "../../../lib/errors.ts";
-import type { SaveItem } from "../../../lib/fieldDrafts.ts";
-import type { McpConfig, McpServerConfig, McpServerStatus, McpStateResponse } from "../../../rpc/wire.ts";
+import { omitKey } from "../../../lib/record.ts";
+import { visibleTimer } from "../../../lib/visibility.ts";
+import type { McpConfig, McpServerConfig, McpStateResponse } from "../../../rpc/wire.ts";
 import {
+  ANODE_DEFAULT_SERVER,
+  EMPTY_NEW_SERVER,
   isMcpDraftDirty,
+  isNewServerStarted,
   type McpRawServerDraft,
+  type NewMcpServer,
   parseArgsText,
-  parseCommaList,
   parseEnvJson,
+  readNewServer,
+  removeMcpServer,
   upsertMcpServer,
   validateAndBuildMcpConfig,
-  validateMcpServerName,
 } from "../cards/mcp.ts";
 
-interface McpDraftOptions {
-  saving: boolean;
-  load?: () => Promise<McpStateResponse>;
-  save?: (config: McpConfig) => Promise<McpStateResponse>;
-  reconnect?: (server?: string) => Promise<McpStateResponse>;
+export interface McpSource {
+  loadMcp?: () => Promise<McpStateResponse>;
+  saveMcp?: (config: McpConfig) => Promise<McpStateResponse>;
+  reconnectMcp?: (server?: string) => Promise<McpStateResponse>;
   canManage?: boolean;
 }
 
-/** Owned by the settings shell so navigation cannot drop an unfinished form. */
-export function createMcpDraft(props: McpDraftOptions) {
+const LABEL = "MCP 服务器";
+const CHANGED = "MCP 草稿已修改，保存后生效";
+
+/** The MCP servers as they run, and their settings as they are edited. */
+export function createMcpDraft(props: McpSource) {
   const [state, setState] = createSignal<McpStateResponse>();
   const [draft, setDraft] = createSignal<McpConfig>({ servers: {} });
-  const [rawDrafts, setRawDrafts] = createSignal<Record<string, McpRawServerDraft>>({});
+  const [typed, setTyped] = createSignal<Record<string, McpRawServerDraft>>({});
+  const [newServer, setNewServer] = createSignal(EMPTY_NEW_SERVER);
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
-  const [pending, setBusy] = createSignal(false);
-  const busy = () => pending() || props.saving;
+  const [pending, setPending] = createSignal(false);
+  const dirty = createMemo(() => isMcpDraftDirty(state()?.config, draft(), typed(), newServer()));
 
-  const [newName, setNewName] = createSignal("");
-  const [newCmd, setNewCmd] = createSignal("");
-  const [newArgs, setNewArgs] = createSignal("");
-  const [newEnv, setNewEnv] = createSignal("{}");
-  const [newAllow, setNewAllow] = createSignal("");
-
-  const dirty = createMemo(() =>
-    isMcpDraftDirty(state()?.config, draft(), rawDrafts(), {
-      name: newName(),
-      command: newCmd(),
-      args: newArgs(),
-      env: newEnv(),
-      allow: newAllow(),
-    }),
-  );
-
-  const applyResponse = (res: McpStateResponse) => {
-    setState(res);
-    setDraft(structuredClone(res.config));
-    setRawDrafts({});
+  const apply = (next: McpStateResponse) => {
+    setState(next);
+    setDraft(structuredClone(next.config));
+    setTyped({});
   };
-
-  const refresh = async () => {
-    if (!props.load) return;
-    setBusy(true);
-    setError("");
-    try {
-      applyResponse(await props.load());
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const saveItem = (): SaveItem => ({
-    key: "mcp",
-    label: "MCP 服务器",
-    run: async () => {
-      setBusy(true);
-      setError("");
-      setNotice("");
-      try {
-        if (!props.save || props.canManage === false) throw new Error("当前连接不能保存 MCP 配置");
-        if (
-          newName().trim() ||
-          newCmd().trim() ||
-          newArgs().trim() ||
-          newAllow().trim() ||
-          (newEnv().trim() && newEnv().trim() !== "{}")
-        ) {
-          throw new Error("请先添加或清空正在填写的 MCP 服务器");
-        }
-        const validated = validateAndBuildMcpConfig(draft(), rawDrafts());
-        if (!validated.ok) throw new Error(validated.error);
-        applyResponse(await props.save(validated.config));
-        setNotice("已保存并应用 MCP 配置");
-      } catch (e) {
-        setError(errorText(e));
-        throw e;
-      } finally {
-        setBusy(false);
-      }
-    },
-  });
-  const discard = () => {
-    const current = state();
-    if (current) applyResponse(current);
-    setNewName("");
-    setNewCmd("");
-    setNewArgs("");
-    setNewEnv("{}");
-    setNewAllow("");
+  const request = async (run: () => Promise<void>) => {
+    setPending(true);
     setError("");
     setNotice("");
+    try {
+      await run();
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setPending(false);
+    }
+  };
+  const refresh = async () => {
+    const load = props.loadMcp;
+    if (load) await request(async () => apply(await load()));
   };
   const reconnect = async (server?: string) => {
-    if (!props.reconnect) return;
-    setBusy(true);
+    const send = props.reconnectMcp;
+    if (!send) return;
+    await request(async () => {
+      const { runtime } = await send(server);
+      setState((now) => now && { ...now, runtime });
+      setNotice(server ? `已请求重连 ${server}` : "已请求重连全部已启用 MCP 服务器");
+    });
+  };
+  const save = async () => {
+    await request(async () => {
+      if (!props.saveMcp || props.canManage === false) throw new Error("当前连接不能保存 MCP 配置");
+      if (isNewServerStarted(newServer())) throw new Error("请先添加或清空正在填写的 MCP 服务器");
+      const checked = validateAndBuildMcpConfig(draft(), typed());
+      if (!checked.ok) throw new Error(checked.error);
+      apply(await props.saveMcp(checked.config));
+      setNotice("已保存并应用 MCP 配置");
+    });
+    if (error()) throw new Error(error());
+  };
+
+  /** A change of the form can fail, because it reads what was typed. */
+  const attempt = (change: () => void) => {
     setError("");
-    setNotice("");
     try {
-      const res = await props.reconnect(server);
-      setState((prev) => (prev ? { ...prev, runtime: res.runtime } : res));
-      setNotice(server ? "已请求重连 " + server : "已请求重连全部已启用 MCP 服务器");
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
+      change();
+    } catch (reason) {
+      setError(errorText(reason));
     }
   };
-
-  const patchServer = (name: string, patch: Partial<McpServerConfig>) => {
-    const cur = draft().servers[name];
-    if (!cur) return;
-    setDraft(upsertMcpServer(draft(), name, { ...cur, ...patch }));
+  const edit = (name: string, patch: Partial<McpServerConfig>) => {
+    const server = draft().servers[name];
+    if (server) setDraft(upsertMcpServer(draft(), name, { ...server, ...patch }));
   };
-
-  const addServer = () => {
-    setError("");
-    const name = newName().trim();
-    const nameErr = validateMcpServerName(name);
-    if (nameErr) {
-      setError(nameErr);
-      return;
-    }
-    if (draft().servers[name]) {
-      setError("MCP 服务器 '" + name + "' 已存在");
-      return;
-    }
-    try {
-      const srv: McpServerConfig = {
-        enabled: true,
-        command: newCmd().trim(),
-        args: parseArgsText(newArgs()),
-        env: parseEnvJson(newEnv()),
-        timeout_secs: 120,
-        allowed_tools: parseCommaList(newAllow()),
-        blocked_tools: [],
-      };
-      if (!srv.command) {
-        setError("启动命令不能为空");
-        return;
-      }
-      const next = upsertMcpServer(draft(), name, srv);
-      setDraft(next);
-      setNewName("");
-      setNewCmd("");
-      setNewArgs("");
-      setNewEnv("{}");
-      setNewAllow("");
-      setNotice("MCP 草稿已修改，保存后生效");
-    } catch (e) {
-      setError(errorText(e));
-    }
-  };
-
-  const statusOf = (name: string): McpServerStatus | undefined => state()?.runtime.servers.find((s) => s.name === name);
-
-  const serverNames = () => Object.keys(draft().servers).sort();
   return {
-    dirty,
-    discard,
-    saveItem,
+    available: () => !!props.loadMcp,
+    state,
+    draft,
+    typed,
+    error,
+    notice,
     pending,
-    busy,
     refresh,
     reconnect,
-    patchServer,
-    addServer,
-    statusOf,
-    serverNames,
-    state,
-    setState,
-    draft,
-    setDraft,
-    rawDrafts,
-    setRawDrafts,
-    error,
-    setError,
-    notice,
-    setNotice,
-    newName,
-    setNewName,
-    newCmd,
-    setNewCmd,
-    newArgs,
-    setNewArgs,
-    newEnv,
-    setNewEnv,
-    newAllow,
-    setNewAllow,
+    /** Reads the status until no server is connecting any more, for as long as the calling component is shown. */
+    followStatus: () =>
+      createEffect(() => {
+        const load = props.loadMcp;
+        if (pending() || !load || !state()?.runtime.servers.some((server) => server.state === "connecting")) return;
+        let stale = false;
+        const poll = async () => {
+          try {
+            const { runtime } = await load();
+            if (!stale) setState((now) => now && { ...now, runtime });
+          } catch {
+            if (!stale) stop = visibleTimer(poll, 1000, true);
+          }
+        };
+        let stop = visibleTimer(poll, 500, true);
+        onCleanup(() => {
+          stale = true;
+          stop();
+        });
+      }),
+    edit,
+    /** Keeps the text as it was typed, and takes it over once it can be read. */
+    editText: (name: string, field: keyof McpRawServerDraft, text: string) => {
+      setTyped((all) => ({ ...all, [name]: { ...all[name], [field]: text } }));
+      attempt(() => edit(name, field === "args" ? { args: parseArgsText(text) } : { env: parseEnvJson(text) }));
+    },
+    enable: (name: string, enabled: boolean) => {
+      edit(name, { enabled });
+      setNotice(CHANGED);
+    },
+    remove: (name: string) => {
+      setTyped((all) => omitKey(all, name));
+      setDraft(removeMcpServer(draft(), name));
+      setNotice(CHANGED);
+    },
+    /** Adds the example, or puts it back to what it was. */
+    useExample: () => {
+      setTyped((all) => omitKey(all, "anode"));
+      setDraft(upsertMcpServer(draft(), "anode", structuredClone(ANODE_DEFAULT_SERVER)));
+    },
+    newServer,
+    editNewServer: (patch: Partial<NewMcpServer>) => setNewServer((form) => ({ ...form, ...patch })),
+    addServer: () =>
+      attempt(() => {
+        const { name, server } = readNewServer(newServer(), draft());
+        setDraft(upsertMcpServer(draft(), name, server));
+        setNewServer(EMPTY_NEW_SERVER);
+        setNotice(CHANGED);
+      }),
+    dirty,
+    dirtyLabels: () => (dirty() ? [LABEL] : []),
+    saveItems: () => (dirty() ? [{ key: "mcp", label: LABEL, run: save }] : []),
+    discard: () => {
+      const saved = state();
+      if (saved) apply(saved);
+      setNewServer(EMPTY_NEW_SERVER);
+      setError("");
+      setNotice("");
+    },
+    /** Saving now would mix with the request that is on its way. */
+    busy: () => dirty() && pending(),
   };
 }
+
+export type McpDraft = ReturnType<typeof createMcpDraft>;

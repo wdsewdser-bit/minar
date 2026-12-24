@@ -53,6 +53,7 @@ render(
             section={section()}
             onSection={setSection}
             workspaceId={workspaceId()}
+            canManage
             providers={[
               {
                 provider_id: "mock",
