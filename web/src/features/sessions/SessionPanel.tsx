@@ -1,152 +1,28 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { For, Show } from "solid-js";
 import { Choices } from "../../components/Choices.tsx";
 import { Icon } from "../../components/Icon.tsx";
-import { type MenuItem, MoreMenu } from "../../components/MoreMenu.tsx";
-import { StatusDot } from "../../components/StatusDot.tsx";
-import { formatExactTime, relativeTime } from "../../lib/format/time.ts";
 import { sessionGroupPref, setSessionGroupPref } from "../../lib/prefs.ts";
-import { sameList } from "../../lib/sameList.ts";
 import { shortcut } from "../../lib/shortcut.ts";
-import { sessionSortAtMs, shortWorkspaceLabel } from "../../state/selectors.ts";
-import type { SessionView } from "../../types.ts";
-import { activityGroup, filterSessions, type SessionFilter } from "./sessionFilter.ts";
+import { createSessionList, PILL_IDS, type SessionListSource } from "./createSessionList.ts";
+import { OFFLINE_HINT, SessionRow, type SessionRowActions } from "./SessionRow.tsx";
+import type { SessionFilter } from "./sessionFilter.ts";
 
-export interface SessionPanelProps {
-  parts: { active: SessionView[]; archived: SessionView[] };
+export interface SessionPanelProps extends SessionListSource, SessionRowActions {
   activeSessionId: string | null;
-  nowMs: number;
   creating: boolean;
-  /** 断线：列表照常可翻，新建、改名、归档、删除这些要连接的操作禁用 / Offline: browsing works; mutations are disabled. */
+  /** The list can still be read, but nothing can be changed. */
   offline?: boolean;
   createUnsupported: boolean;
   canManage: boolean;
   archivingId: string | null;
   deleting: boolean;
-  filter: SessionFilter;
   onFilter: (f: SessionFilter) => void;
   onCreate: () => void;
-  onSelect: (s: SessionView) => void;
-  onArchive: (s: SessionView, archive: boolean) => void;
-  onRename: (s: SessionView) => void;
-  onDelete: (s: SessionView) => void;
 }
 
-/**
- * 会话列表：新建、搜索、按时间或按项目分组；已归档收成列表末尾的一行；行内次要操作收进 ⋯ 菜单 /
- * Session list: new, search, grouping by time or project; archived sessions sit behind one row at the end.
- * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
- */
-const OFFLINE_HINT = "连接已断开：已加载的会话仍可浏览，恢复连接后再操作";
-
-const projectOf = (s: SessionView | undefined) =>
-  s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
-
-const PILL_EMPTY = {
-  all: "还没有会话，点上方“新建会话”开始",
-  running: "没有运行中的会话",
-  attn: "没有等你批准的会话",
-  auto: "没有自动化创建的会话",
-};
-
-type Pill = keyof typeof PILL_EMPTY;
-
-const PILLS = Object.keys(PILL_EMPTY) as Pill[];
-
-const META_ATTN = "等你批准";
-
-const META_RUN = "运行中";
-
-const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
-
+/** The list of sessions: new, search, grouping by time or project; the archived ones sit behind one row at the end. */
 export function SessionPanel(props: SessionPanelProps) {
-  const [query, setQuery] = createSignal("");
-  const [pillFilter, setPillFilter] = createSignal<Pill>("all");
-  const archivedView = () => props.filter === "archived";
-  const runningCount = createMemo(() => props.parts.active.filter((s) => !!s.activeRunId).length);
-  const attnCount = createMemo(() => props.parts.active.filter((s) => s.pendingPermissions.length > 0).length);
-  const pillText: Record<Pill, () => string> = {
-    all: () => "全部",
-    running: () => `运行${runningCount() ? ` ${runningCount()}` : ""}`,
-    attn: () => `待批${attnCount() ? ` ${attnCount()}` : ""}`,
-    auto: () => "自动",
-  };
-  const list = createMemo(() => {
-    const base = filterSessions(props.parts, props.filter, query()).filter((s) => {
-      if (archivedView()) return true;
-      const pf = pillFilter();
-      if (pf === "running") return !!s.activeRunId;
-      if (pf === "attn") return s.pendingPermissions.length > 0;
-      if (pf === "auto") return s.origin === "auto_makefun" || s.origin === "automation";
-      return true;
-    });
-    if (sessionGroupPref() !== "project") return base;
-    // 项目按最近活跃的会话排序，组内保持原有的时间顺序 / Projects by most recent session; time order inside.
-    const order = new Map<string, number>();
-    for (const s of base) if (!order.has(projectOf(s))) order.set(projectOf(s), order.size);
-    return [...base].sort((x, y) => order.get(projectOf(x))! - order.get(projectOf(y))!);
-  });
-  const byId = createMemo(() => new Map(list().map((s) => [s.session_id, s])));
-  const ids = createMemo(() => list().map((s) => s.session_id), [], {
-    equals: sameList,
-  });
-  const groupOf = (id: string) =>
-    sessionGroupPref() === "project"
-      ? projectOf(byId().get(id))
-      : activityGroup(sessionSortAtMs(byId().get(id)), props.nowMs);
-  const emptyText = () =>
-    query().trim()
-      ? `没有匹配“${query().trim()}”的会话`
-      : archivedView()
-        ? "没有已归档的会话"
-        : PILL_EMPTY[pillFilter()];
-
-  const menuFor = (s: SessionView): MenuItem[] => {
-    const items: MenuItem[] = [
-      {
-        label: "重命名",
-        icon: "edit",
-        disabled: props.offline,
-        hint: props.offline ? OFFLINE_HINT : undefined,
-        onSelect: () => props.onRename(s),
-      },
-      {
-        label: s.archived ? "取消归档" : "归档",
-        icon: "archive",
-        disabled: props.offline || props.archivingId === s.session_id || (!s.archived && !!s.activeRunId),
-        hint: props.offline ? OFFLINE_HINT : !s.archived && s.activeRunId ? "运行中的会话请先停止再归档" : undefined,
-        onSelect: () => props.onArchive(s, !s.archived),
-      },
-    ];
-    if (props.canManage) {
-      items.push({
-        label: "删除…",
-        icon: "trash",
-        danger: true,
-        disabled: props.offline || props.deleting || !!s.activeRunId,
-        hint: props.offline ? OFFLINE_HINT : s.activeRunId ? "运行中的会话请先停止再删除" : undefined,
-        onSelect: () => props.onDelete(s),
-      });
-    }
-    return items;
-  };
-  /** 状态点：琥珀 = 等你批准，青 = 运行中，空心 = 其余 / Amber waits on you, teal is running, hollow otherwise. */
-  const dot = (s: SessionView): [string, string] =>
-    s.pendingPermissions.length > 0
-      ? ["s-dot attn", "等你批准"]
-      : s.activeRunId
-        ? ["s-dot run-dot", "运行中"]
-        : ["s-dot", ""];
-  // 固定结构：状态一个 span，其余合成一段文本；值不变时 Solid 不动 DOM，流式期间会话对象频繁更新也不重建。
-  // Fixed shape: one status span plus one joined text node, so unchanged values leave the DOM alone while streaming.
-  const metaStatus = (s: SessionView) => (s.pendingPermissions.length > 0 ? META_ATTN : s.activeRunId ? META_RUN : "");
-  const metaRest = (s: SessionView) => {
-    const parts: string[] = [];
-    if (s.archived) parts.push("已归档");
-    if (sessionGroupPref() !== "project" && s.workspaceId && s.workspaceId !== "default") parts.push(projectOf(s));
-    if (s.subagentCount) parts.push(`${s.subagentCount} 个子代理`);
-    return parts.join(" · ");
-  };
-
+  const list = createSessionList(props);
   return (
     <div class="session-panel">
       <button
@@ -179,25 +55,25 @@ export function SessionPanel(props: SessionPanelProps) {
           aria-label="搜索会话"
           placeholder="搜索会话、目录或分支…"
           title="搜索会话"
-          value={query()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
+          value={list.query()}
+          onInput={(e) => list.setQuery(e.currentTarget.value)}
         />
       </label>
-      <Show when={!archivedView()}>
+      <Show when={!list.archived()}>
         <Choices
           label="会话筛选"
           class="filter-strip"
           optionClass="filter-pill"
           onClass="active"
-          options={PILLS}
-          value={pillFilter()}
-          onChange={setPillFilter}
+          options={PILL_IDS}
+          value={list.pill()}
+          onChange={list.setPill}
         >
-          {(id) => pillText[id]()}
+          {(id) => list.pillText(id)}
         </Choices>
       </Show>
       <div class="side-head">
-        <Show when={archivedView()} fallback={<span>会话</span>}>
+        <Show when={list.archived()} fallback={<span>会话</span>}>
           <button type="button" class="archived-back" onClick={() => props.onFilter("active")}>
             <Icon name="back" size={13} />
             <span>已归档</span>
@@ -214,57 +90,32 @@ export function SessionPanel(props: SessionPanelProps) {
         </Choices>
       </div>
       <div class="session-list" role="navigation" aria-label="会话列表">
-        <For each={ids()} fallback={<p class="empty-hint">{emptyText()}</p>}>
-          {(id, i) => {
-            const s = () => byId().get(id);
-            return (
-              <Show when={s()}>
-                {(sess) => (
-                  <>
-                    <Show when={i() === 0 || groupOf(ids()[i() - 1]) !== groupOf(id)}>
-                      <div class="group-label">{groupOf(id)}</div>
-                    </Show>
-                    <div class={id === props.activeSessionId ? "session-row on" : "session-row"} data-session-id={id}>
-                      <button
-                        type="button"
-                        class="session-main"
-                        aria-current={id === props.activeSessionId ? "true" : undefined}
-                        title={
-                          sess().lastActivityAtMs ? `最近活跃：${formatExactTime(sess().lastActivityAtMs!)}` : undefined
-                        }
-                        onClick={() => props.onSelect(sess())}
-                      >
-                        <StatusDot class={dot(sess())[0]} label={dot(sess())[1]} />
-                        <span class="session-title">
-                          <Show when={sess().origin === "auto_makefun" || sess().origin === "automation"}>
-                            <small class="origin-tag" title="定时自动化会话">
-                              自动 ·{" "}
-                            </small>
-                          </Show>
-                          {sess().title || "未命名会话"}
-                        </span>
-                        <span class="session-when">{relativeTime(sess().lastActivityAtMs, props.nowMs)}</span>
-                        <Show when={metaStatus(sess()) || metaRest(sess())}>
-                          <span class="session-meta">
-                            <Show when={metaStatus(sess())}>{(st) => <span class={metaClass(st())}>{st()}</span>}</Show>
-                            {metaStatus(sess()) && metaRest(sess()) ? " · " : ""}
-                            {metaRest(sess())}
-                          </span>
-                        </Show>
-                      </button>
-                      <MoreMenu
-                        ariaLabel={`会话操作：${sess().title || "未命名会话"}`}
-                        triggerClass="icon-btn more-btn row-more"
-                        items={menuFor(sess())}
-                      />
-                    </div>
-                  </>
-                )}
-              </Show>
-            );
-          }}
+        <For each={list.ids()} fallback={<p class="empty-hint">{list.emptyText()}</p>}>
+          {(id, i) => (
+            <Show when={list.session(id)}>
+              {(session) => (
+                <>
+                  <Show when={list.heading(id, i())}>{(text) => <div class="group-label">{text()}</div>}</Show>
+                  <SessionRow
+                    session={session()}
+                    active={id === props.activeSessionId}
+                    showProject={!list.grouped()}
+                    nowMs={props.nowMs}
+                    offline={props.offline}
+                    archiving={props.archivingId === id}
+                    deleting={props.deleting}
+                    canManage={props.canManage}
+                    onSelect={props.onSelect}
+                    onArchive={props.onArchive}
+                    onRename={props.onRename}
+                    onDelete={props.onDelete}
+                  />
+                </>
+              )}
+            </Show>
+          )}
         </For>
-        <Show when={!archivedView() && props.parts.archived.length > 0 && !query().trim()}>
+        <Show when={!list.archived() && props.parts.archived.length > 0 && !list.query().trim()}>
           <button type="button" class="archived-toggle" onClick={() => props.onFilter("archived")}>
             <Icon name="archive" size={15} />
             <span>已归档</span>
