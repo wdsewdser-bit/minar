@@ -13,12 +13,15 @@ const { App } = await loadHtml("/src/app/App.tsx");
 
 const { load } = await reactiveServer();
 const solidReactive = await load("solid-js");
-const { createAppStore, createLogMemo } = await load("/src/state/store.ts");
-const { isMethodUnsupported, partitionSessions } = await load("/src/state/selectors.ts");
+const { createAppStore } = await load("/src/state/store.ts");
 const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
 const { createAuth } = await load("/src/features/auth/createAuth.ts");
+const { createAccess } = await load("/src/app/createAccess.ts");
+const { createActiveSession } = await load("/src/app/createActiveSession.ts");
 const { createRpcBootstrap } = await load("/src/app/createRpcBootstrap.ts");
-const { createSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
+const { createSessionChoice } = await load("/src/features/sessions/createSessionChoice.ts");
+const { createNewSession } = await load("/src/features/sessions/createNewSession.ts");
+const { sessionUpdater } = await load("/src/features/sessions/sessionUpdate.ts");
 const { createUsagePolling } = await load("/src/features/usage/createUsagePolling.ts");
 const { createComposerSubmit } = await load("/src/features/composer/createComposerSubmit.ts");
 const { createSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
@@ -59,8 +62,8 @@ test("App renders cleanly without TDZ errors or ErrorBoundary fallback on initia
   assert.ok(html.includes("今天做点什么？"), "App should render home prompt without crashing");
 });
 
-test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> createComposerSubmit -> createSubagentSync) initializes cleanly in browser createRoot", async () => {
-  const { createMemo, createRoot, createSignal } = solidReactive;
+test("controllers that refer to later ones start without calling them", async () => {
+  const { createRoot, createSignal } = solidReactive;
   let setUsageRefreshCallsDuringInit = 0;
   let initialized = false;
   const mutateCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -101,23 +104,9 @@ test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> 
           setActionFeedback,
         });
 
-        const ready = createMemo(() => !!auth.authSession() && state().connection.status === "connected");
-        const activeSession = createMemo(() => {
-          const sid = state().activeSessionId;
-          return sid ? (state().sessions[sid] ?? null) : null;
-        });
-        const activeSessionId = createMemo(() => activeSession()?.session_id ?? null);
-        const activeEvents = createLogMemo(() => activeSession()?.events ?? []);
-        const activeRunId = createMemo(() => activeSession()?.activeRunId ?? null);
-        const activeArchived = createMemo(() => Boolean(activeSession()?.archived));
-        const running = () => !!activeSession()?.activeRunId;
-        const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
-        const activeSessions = createMemo(() => partitionedSessions().active);
-        const canManage = createMemo(() =>
-          (state().connection.device?.scopes ?? auth.authSession()?.scopes ?? []).includes("manage"),
-        );
-        const isUnsupported = (method: string) =>
-          isMethodUnsupported(state().connection.advertisedMethods, state().connection.unsupportedMethods, method);
+        const { ready, isUnsupported } = createAccess(state, auth.authSession);
+        const { activeSession, activeSessionId, activeEvents, activeRunId, activeArchived, running } =
+          createActiveSession(state);
 
         const bootstrap = createRpcBootstrap({
           client,
@@ -129,43 +118,34 @@ test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> 
           timelineContainer,
         });
 
-        const sessionCrud = createSessionCrud({
-          client,
-          safeRpc,
+        const choice = createSessionChoice({
           state,
-          dispatch,
-          ready,
-          can: (method: string) => state().connection.advertisedMethods.includes(method),
-          canManage,
           activeSession,
-          activeSessions,
-          draftSession: () => state().activeSessionId ?? undefined,
-          composerDrafts,
-          firstSession,
-          sessionRevisions,
           tierReady: bootstrap.tierReady,
           providerReady: bootstrap.providerReady,
           providerUnavailable: bootstrap.providerUnavailable,
-          refreshSessionDirectory: async () => true,
-          purgeSessionCaches: () => {},
-          setSessionFilter,
-          leaveSettings: () => {
-            setView("chat");
-            return true;
-          },
-          setSheet,
+          updateSession: sessionUpdater({ client, safeRpc, sessionRevisions }),
           setUsageRefreshPending: (pending: boolean) => {
             if (!initialized) setUsageRefreshCallsDuringInit += 1;
             usage.setUsageRefreshPending(pending);
           },
           setActionFeedback,
         });
-
-        assert.equal(
-          setUsageRefreshCallsDuringInit,
-          0,
-          "createSessionCrud must never call setUsageRefreshPending synchronously during init",
-        );
+        assert.equal(setUsageRefreshCallsDuringInit, 0, "the usage controller does not exist yet");
+        const newSession = createNewSession({
+          client,
+          state,
+          dispatch,
+          activeSession,
+          defaultBaselineTier: choice.defaultBaselineTier,
+          composerDrafts,
+          firstSession,
+          refreshSessionDirectory: async () => true,
+          setSessionFilter,
+          leaveSettings: () => setView("chat"),
+          setSheet,
+          setActionFeedback,
+        });
 
         const usage = createUsagePolling({
           client,
@@ -177,7 +157,7 @@ test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> 
           running,
           activeSession,
           activeEvents,
-          currentTarget: sessionCrud.currentTarget,
+          currentTarget: choice.currentTarget,
         });
         initialized = true;
 
@@ -193,18 +173,18 @@ test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> 
           activeSession,
           activeSessionId,
           activeArchived,
-          creating: sessionCrud.creating,
+          creating: newSession.creating,
           providers: bootstrap.providers,
           catalogState: bootstrap.catalogState,
           checkWaitExpired: bootstrap.checkWaitExpired,
           providerStatus: bootstrap.providerStatus,
-          currentTarget: sessionCrud.currentTarget,
+          currentTarget: choice.currentTarget,
           isUnsupported,
           firstSession,
           composerDrafts,
           sessionRevisions,
-          homeWorkspace: sessionCrud.homeWorkspace,
-          createDefaultSession: sessionCrud.createDefaultSession,
+          homeWorkspace: newSession.homeWorkspace,
+          createDefaultSession: newSession.createDefaultSession,
           refreshSessionDirectory: async () => true,
           setSessionFilter,
           setSheet,
@@ -234,7 +214,7 @@ test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> 
         assert.equal(cacheState.status, "unknown");
         assert.equal(cacheState.remainingMs, null);
         assert.equal(usage.contextUsage(), undefined);
-        assert.deepEqual(sessionCrud.currentTarget(), {
+        assert.deepEqual(choice.currentTarget(), {
           provider_id: "",
           model_id: "",
           default_thinking: "off",
@@ -265,7 +245,7 @@ test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> 
         // Async handler: changeSession invokes setUsageRefreshPending(true) only after RPC mutation resolves.
         usage.setUsageRefreshPending(false);
         dispatch({ type: "session.select", sessionId: "s-1", title: "Session 1" });
-        await sessionCrud.changeSession({ baseline_tier: "high" });
+        await choice.changeSession({ baseline_tier: "high" });
         assert.equal(mutateCalls.length, 1);
         assert.equal(mutateCalls[0].method, "session.update");
         assert.equal(usage.usageRefreshPending(), true);
@@ -333,28 +313,13 @@ test("createUsagePolling computes contextUsage and promptCacheState from activeS
           ],
         });
 
-        const sessionCrud = createSessionCrud({
-          client,
-          safeRpc,
+        const choice = createSessionChoice({
           state,
-          dispatch,
-          ready: () => true,
-          can: (method: string) => state().connection.advertisedMethods.includes(method),
-          canManage: () => true,
           activeSession: () => active,
-          activeSessions: () => [active],
-          draftSession: () => active.session_id,
-          composerDrafts: new ComposerDrafts(),
-          firstSession: new FirstSession(),
-          sessionRevisions: new SessionRevisions(),
           tierReady: () => true,
           providerReady: () => true,
           providerUnavailable: () => false,
-          refreshSessionDirectory: async () => true,
-          purgeSessionCaches: () => {},
-          setSessionFilter: () => {},
-          leaveSettings: () => true,
-          setSheet: () => {},
+          updateSession: async () => ({ ok: false }),
           setUsageRefreshPending: () => {},
           setActionFeedback: () => {},
         });
@@ -369,7 +334,7 @@ test("createUsagePolling computes contextUsage and promptCacheState from activeS
           running: () => false,
           activeSession: () => active,
           activeEvents: () => active.events,
-          currentTarget: sessionCrud.currentTarget,
+          currentTarget: choice.currentTarget,
         });
 
         assert.equal(usage.contextUsage()?.context_tokens, 120_000);

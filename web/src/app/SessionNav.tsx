@@ -14,7 +14,10 @@ export function SessionNav() {
     quotaProps,
     ready,
     selectSession,
-    sessionCrud,
+    newSession,
+    sessionActions,
+    sessionDeletion,
+    sessionRename,
     sessionFilter,
     setSessionFilter,
     showInspectorTab,
@@ -28,19 +31,19 @@ export function SessionNav() {
         parts={partitionedSessions()}
         activeSessionId={state().activeSessionId}
         nowMs={usage.sidebarNowMs()}
-        creating={sessionCrud.creating()}
+        creating={newSession.creating()}
         offline={!ready()}
         createUnsupported={isUnsupported("session.create")}
         canManage={canManage()}
-        archivingId={sessionCrud.archivingId()}
-        deleting={sessionCrud.deletingSession()}
+        archivingId={sessionActions.archivingId()}
+        deleting={sessionDeletion.deleting()}
         filter={sessionFilter()}
         onFilter={setSessionFilter}
-        onCreate={() => leaveSettings(sessionCrud.openCreateModal)}
+        onCreate={() => leaveSettings(newSession.openDialog)}
         onSelect={(s) => leaveSettings(() => selectSession(s))}
-        onArchive={(s, archive) => void sessionCrud.handleArchiveToggle(s, archive)}
-        onRename={sessionCrud.requestRename}
-        onDelete={sessionCrud.requestDeleteSession}
+        onArchive={(s, archive) => void sessionActions.archive(s, archive)}
+        onRename={sessionRename.open}
+        onDelete={sessionDeletion.open}
       />
       <GlobalActions
         health={usage.systemHealth()}

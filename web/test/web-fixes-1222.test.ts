@@ -18,7 +18,9 @@ const { unwrap } = await load("solid-js/store");
 const { createAppStore, createLogMemo } = await load("/src/state/store.ts");
 const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
 const { createSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
-const { createSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
+const { createNewSession } = await load("/src/features/sessions/createNewSession.ts");
+const { createSessionActions } = await load("/src/features/sessions/createSessionActions.ts");
+const { createPermissionReplies } = await load("/src/features/approvals/createPermissionReplies.ts");
 const { createComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/features/composer/createComposerSubmit.ts");
 const { createInspectorData } = await load("/src/features/inspector/createInspectorData.ts");
 const { Markdown } = await load("/src/components/Markdown.tsx");
@@ -308,47 +310,40 @@ test("A3. ledger note buttons work while idle and pause only during an action", 
   });
 });
 
-/** Session actions against a stub server; a test overrides only what it observes. */
-const sessionCrud = (overrides: Record<string, unknown>, state = createInitialState()) => {
-  return createSessionCrud({
-    client: {},
-    safeRpc: createSafeRpc(() => {}),
-    state: () => state,
-    dispatch: () => {},
-    ready: () => true,
-    can: () => true,
-    canManage: () => true,
-    activeSession: () => ({ session_id: "s1", title: "原会话" }),
-    activeSessions: () => [],
-    draftSession: () => "s1",
-    composerDrafts: {},
-    firstSession: {},
-    sessionRevisions: new SessionRevisions(),
-    tierReady: () => true,
-    providerReady: () => true,
-    providerUnavailable: () => false,
-    refreshSessionDirectory: async () => true,
-    purgeSessionCaches: () => {},
-    setSessionFilter: () => {},
-    leaveSettings: () => true,
-    setSheet: () => {},
-    setUsageRefreshPending: () => {},
-    setActionFeedback: () => {},
-    ...overrides,
-  });
-};
+/** What the controllers of the sessions read, with a stub server; a test overrides only what it observes. */
+const sessionDeps = (overrides: Record<string, unknown>, state = createInitialState()) => ({
+  client: {},
+  safeRpc: createSafeRpc(() => {}),
+  state: () => state,
+  dispatch: () => {},
+  ready: () => true,
+  can: () => true,
+  activeSession: () => ({ session_id: "s1", title: "原会话" }),
+  activeSessions: () => [],
+  defaultBaselineTier: () => "med",
+  composerDrafts: { moveUnassigned: () => false },
+  firstSession: {},
+  updateSession: async () => ({ ok: false }),
+  refreshSessionDirectory: async () => true,
+  setSessionFilter: () => {},
+  leaveSettings: () => {},
+  setSheet: () => {},
+  setActionFeedback: () => {},
+  ...overrides,
+});
 
 test("A4. every way out of settings asks about unsaved edits", async () => {
   await inRoot(async () => {
     let asked = 0;
-    const crud = sessionCrud({
-      client: { mutate: async () => ({ session_id: "s2" }) },
-      leaveSettings: () => {
-        asked += 1;
-        return false;
-      },
-    });
-    await crud.handleForkSession();
+    const { fork } = createSessionActions(
+      sessionDeps({
+        client: { mutate: async () => ({ session_id: "s2" }) },
+        leaveSettings: () => {
+          asked += 1;
+        },
+      }),
+    );
+    await fork();
     assert.equal(asked, 1);
   });
 });
@@ -360,28 +355,30 @@ test("B13. a second click after a lost create receipt confirms the same session 
       throw new PageUnconfirmedError("session.create", "连接已断开");
     };
     const state = createInitialState();
-    const crud = sessionCrud(
-      {
-        client: {
-          mutate: async (_method: string, params: Record<string, unknown>, options?: { commandId?: string }) => {
-            calls.push({ params, commandId: options?.commandId });
-            return answer();
+    const form = createNewSession(
+      sessionDeps(
+        {
+          client: {
+            mutate: async (_method: string, params: Record<string, unknown>, options?: { commandId?: string }) => {
+              calls.push({ params, commandId: options?.commandId });
+              return answer();
+            },
           },
         },
-      },
-      state,
+        state,
+      ),
     );
-    const submit = () => crud.handleConfirmCreateSession({ preventDefault() {} } as Event);
-    crud.openCreateModal();
+    const submit = () => form.submit({ preventDefault() {} } as Event);
+    form.openDialog();
     await submit();
-    assert.ok(crud.createError(), "the dialog explains the lost receipt");
+    assert.ok(form.error(), "the dialog explains the lost receipt");
     // The directory caught up meanwhile, so a fresh request would carry another default title.
     state.sessions.s9 = { session_id: "s9" } as never;
     await submit();
     assert.ok(calls[0].commandId);
     assert.deepEqual(calls[1], calls[0]);
 
-    crud.setCreateTitle("换个标题");
+    form.setTitle("换个标题");
     await submit();
     assert.notEqual(calls[2].commandId, calls[0].commandId, "an edited form is a new request");
     answer = () => {
@@ -391,7 +388,7 @@ test("B13. a second click after a lost create receipt confirms the same session 
     answer = () => ({ session_id: "s2" });
     await submit();
     assert.notEqual(calls[4].commandId, calls[3].commandId, "a definite refusal ends the old request");
-    assert.equal(crud.createModalOpen(), false);
+    assert.equal(form.dialogOpen(), false);
   });
 });
 
@@ -697,16 +694,18 @@ test("a suggested rule travels from the request to the reply unchanged", async (
 
   await inRoot(async () => {
     const sent: unknown[] = [];
-    const crud = sessionCrud({
-      client: {
-        mutate: async (method: string, params: object) => {
-          sent.push([method, params]);
-          return {};
+    const { replyPermission } = createPermissionReplies(
+      sessionDeps({
+        client: {
+          mutate: async (method: string, params: object) => {
+            sent.push([method, params]);
+            return {};
+          },
         },
-      },
-    });
-    await crud.handlePermissionReply("p1", "always", { command_prefix: "cargo test" });
-    await crud.handlePermissionReply("p2", "always");
+      }),
+    );
+    await replyPermission("p1", "always", { command_prefix: "cargo test" });
+    await replyPermission("p2", "always");
     assert.deepEqual(sent, [
       ["permission.reply", { permission_id: "p1", decision: "always", rule: { command_prefix: "cargo test" } }],
       ["permission.reply", { permission_id: "p2", decision: "always" }],

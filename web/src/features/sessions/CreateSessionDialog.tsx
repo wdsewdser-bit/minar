@@ -5,41 +5,28 @@ import { Select } from "../../components/Select.tsx";
 import { zhOnly } from "../../lib/text.ts";
 import { workspaceOptionLabel } from "../../state/selectors.ts";
 import type { WorkspaceInfo } from "../../types.ts";
+import type { createNewSession } from "./createNewSession.ts";
 
 export function CreateSessionDialog(props: {
-  open: boolean;
-  creating: boolean;
-  title: string;
-  onTitle: (v: string) => void;
-  wsMode: "existing" | "custom";
-  onWsMode: (mode: "existing" | "custom") => void;
-  wsSelected: string;
-  onWsSelected: (v: string) => void;
-  wsCustom: string;
-  onWsCustom: (v: string) => void;
+  newSession: ReturnType<typeof createNewSession>;
   workspaces: WorkspaceInfo[];
-  ultra: boolean;
-  onUltra: (v: boolean) => void;
-  error: string;
-  onClearError: () => void;
-  onClose: () => void;
-  onSubmit: (e: Event) => void;
 }) {
+  const form = props.newSession;
   return (
-    <Show when={props.open}>
+    <Show when={form.dialogOpen()}>
       <Dialog
         title="新建会话"
         as="form"
-        busy={props.creating}
-        onClose={props.onClose}
-        onSubmit={props.onSubmit}
+        busy={form.creating()}
+        onClose={form.closeDialog}
+        onSubmit={(e) => void form.submit(e)}
         footer={
           <>
-            <button type="button" class="btn-secondary" disabled={props.creating} onClick={props.onClose}>
+            <button type="button" class="btn-secondary" disabled={form.creating()} onClick={form.closeDialog}>
               取消
             </button>
-            <button type="submit" class="btn-primary" disabled={props.creating}>
-              {props.creating ? "创建中…" : "确认创建"}
+            <button type="submit" class="btn-primary" disabled={form.creating()}>
+              {form.creating() ? "创建中…" : "确认创建"}
             </button>
           </>
         }
@@ -49,8 +36,8 @@ export function CreateSessionDialog(props: {
           <input
             type="text"
             placeholder="留空将使用默认标题"
-            value={props.title}
-            onInput={(e) => props.onTitle(e.currentTarget.value)}
+            value={form.title()}
+            onInput={(e) => form.setTitle(e.currentTarget.value)}
           />
         </label>
         <div class="field">
@@ -59,24 +46,24 @@ export function CreateSessionDialog(props: {
             label="工作目录选择方式"
             class="segmented"
             options={["existing", "custom"]}
-            value={props.wsMode}
+            value={form.workspaceMode()}
             onChange={(mode) => {
-              props.onWsMode(mode);
-              props.onClearError();
+              form.setWorkspaceMode(mode);
+              form.clearError();
             }}
           >
             {(mode) => (mode === "existing" ? "已有工作区" : "手动输入路径")}
           </Choices>
           <Show
-            when={props.wsMode === "existing"}
+            when={form.workspaceMode() === "existing"}
             fallback={
               <>
                 <input
                   type="text"
                   aria-label="手动输入工作目录路径"
                   placeholder="例如 D:\Projects\my-repo"
-                  value={props.wsCustom}
-                  onInput={(e) => props.onWsCustom(e.currentTarget.value)}
+                  value={form.workspacePath()}
+                  onInput={(e) => form.setWorkspacePath(e.currentTarget.value)}
                 />
                 <span class="row-d">提交后由服务端校验该目录是否存在</span>
               </>
@@ -86,8 +73,8 @@ export function CreateSessionDialog(props: {
               ariaLabel="选择已有工作区"
               class="full"
               width={400}
-              value={props.wsSelected}
-              onChange={props.onWsSelected}
+              value={form.workspaceId()}
+              onChange={form.setWorkspaceId}
               options={props.workspaces.map((ws) => ({
                 value: ws.workspace_id,
                 label: workspaceOptionLabel(ws),
@@ -98,12 +85,12 @@ export function CreateSessionDialog(props: {
           </Show>
         </div>
         <label class="inline-field">
-          <input type="checkbox" checked={props.ultra} onChange={(e) => props.onUltra(e.currentTarget.checked)} />以
+          <input type="checkbox" checked={form.ultra()} onChange={(e) => form.setUltra(e.currentTarget.checked)} />以
           Ultra 模式创建（使用主会话默认档位）
         </label>
-        <Show when={props.error}>
+        <Show when={form.error()}>
           <p class="inline-alert" role="alert">
-            {zhOnly(props.error)}
+            {zhOnly(form.error())}
           </p>
         </Show>
       </Dialog>

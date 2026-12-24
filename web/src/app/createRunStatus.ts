@@ -6,11 +6,10 @@ import {
 } from "../features/composer/createComposerSubmit.ts";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { liveThinkingProgress, runActivity, waitingSinceMs } from "../features/runs/runStatus.ts";
-import type { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import { formatElapsed } from "../lib/format/time.ts";
 import { zhOnly } from "../lib/text.ts";
 import { latestLiveBlockSeq, runPhaseLabel } from "../state/selectors.ts";
-import type { AppState, DurableEvent, LiveBlock, SessionView } from "../types.ts";
+import type { AppState, DurableEvent, LiveBlock, SessionView, TierBindingTarget } from "../types.ts";
 import type { createRpcBootstrap } from "./createRpcBootstrap.ts";
 
 /** What the status line says: about the running turn, or why nothing can be sent. */
@@ -31,7 +30,7 @@ export function createRunStatus(deps: {
     "sending" | "sendingSince" | "currentUnconfirmedSend" | "routeChecking"
   >;
   bootstrap: Pick<ReturnType<typeof createRpcBootstrap>, "checkWaitExpired" | "providerStatus">;
-  currentTarget: ReturnType<typeof createSessionCrud>["currentTarget"];
+  currentTarget: () => TierBindingTarget;
   runningSubagents: () => number;
   nowMs: () => number;
 }) {

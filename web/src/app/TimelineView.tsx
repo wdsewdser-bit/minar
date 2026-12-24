@@ -34,7 +34,8 @@ export function TimelineView() {
     running,
     runningBackgroundJobs,
     safeRpc,
-    sessionCrud,
+    newSession,
+    sessionActions,
     setActionFeedback,
     setTimelineContainer,
     setTimelineContent,
@@ -71,8 +72,8 @@ export function TimelineView() {
                       <Select
                         ariaLabel="工作目录"
                         width={360}
-                        value={sessionCrud.homeWorkspace()}
-                        onChange={sessionCrud.setHomeWorkspacePick}
+                        value={newSession.homeWorkspace()}
+                        onChange={newSession.setHomeWorkspacePick}
                         options={state().workspaces.map((ws) => ({
                           value: ws.workspace_id,
                           label: workspaceOptionLabel(ws),
@@ -81,8 +82,8 @@ export function TimelineView() {
                       <button
                         type="button"
                         class="btn-ghost btn-sm"
-                        disabled={!ready() || sessionCrud.creating() || isUnsupported("session.create")}
-                        onClick={sessionCrud.openCreateModal}
+                        disabled={!ready() || newSession.creating() || isUnsupported("session.create")}
+                        onClick={newSession.openDialog}
                       >
                         填标题或其他目录…
                       </button>
@@ -105,8 +106,8 @@ export function TimelineView() {
                 idleNote={idleBackgroundNote(running(), subagents.runningSubagents())}
                 unsupported={isUnsupported}
                 onConfigure={() => openSettings("providers")}
-                onPin={(id, pinned) => void sessionCrud.handleTogglePin("message", id, pinned)}
-                onFork={(msg) => void sessionCrud.handleForkSession(msg.seq, msg.seq ? `#${msg.seq}` : undefined)}
+                onPin={(id, pinned) => void sessionActions.togglePin("message", id, pinned)}
+                onFork={(msg) => void sessionActions.fork(msg.seq, msg.seq ? `#${msg.seq}` : undefined)}
                 onRevert={(msg, turn) =>
                   revert.open(
                     { sessionId: msg.session_id, messageId: msg.message_id, turn, text: msg.text },

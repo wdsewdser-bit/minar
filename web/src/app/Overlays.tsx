@@ -34,7 +34,9 @@ export function Overlays() {
     openInboxSession,
     ready,
     running,
-    sessionCrud,
+    newSession,
+    sessionDeletion,
+    sessionRename,
     setApprovalInboxOpen,
     setCmdOpen,
     shownReceipt,
@@ -97,42 +99,9 @@ export function Overlays() {
         <CommandPalette items={commandItems(app)} onClose={() => setCmdOpen(false)} />
       </Show>
 
-      <CreateSessionDialog
-        open={sessionCrud.createModalOpen()}
-        creating={sessionCrud.creating()}
-        title={sessionCrud.createTitle()}
-        onTitle={sessionCrud.setCreateTitle}
-        wsMode={sessionCrud.createWsMode()}
-        onWsMode={sessionCrud.setCreateWsMode}
-        wsSelected={sessionCrud.createWsSelected()}
-        onWsSelected={sessionCrud.setCreateWsSelected}
-        wsCustom={sessionCrud.createWsCustom()}
-        onWsCustom={sessionCrud.setCreateWsCustom}
-        workspaces={state().workspaces}
-        ultra={sessionCrud.createUltra()}
-        onUltra={sessionCrud.setCreateUltra}
-        error={sessionCrud.createError()}
-        onClearError={() => sessionCrud.setCreateError("")}
-        onClose={() => sessionCrud.setCreateModalOpen(false)}
-        onSubmit={(e) => void sessionCrud.handleConfirmCreateSession(e)}
-      />
-
-      <DeleteSessionDialog
-        target={sessionCrud.deleteTarget()}
-        deleting={sessionCrud.deletingSession()}
-        onClose={() => sessionCrud.setDeleteTarget(null)}
-        onConfirm={() => void sessionCrud.confirmDeleteSession()}
-      />
-
-      <RenameSessionDialog
-        open={!!sessionCrud.renameTarget()}
-        text={sessionCrud.renameText()}
-        renaming={sessionCrud.renaming()}
-        onText={sessionCrud.setRenameText}
-        onClose={() => sessionCrud.setRenameTarget(null)}
-        onSubmit={(e) => void sessionCrud.confirmRename(e)}
-      />
-
+      <CreateSessionDialog newSession={newSession} workspaces={state().workspaces} />
+      <DeleteSessionDialog deletion={sessionDeletion} />
+      <RenameSessionDialog rename={sessionRename} />
       <RevertDialog revert={revert} />
       <ConfirmHost />
     </>

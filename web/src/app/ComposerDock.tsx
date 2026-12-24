@@ -35,7 +35,11 @@ export function ComposerDock() {
     revert,
     running,
     scopes,
-    sessionCrud,
+    changeSession,
+    currentTarget,
+    replyPermission,
+    submittingPermissions,
+    updatingSession,
     sessionRevisions,
     setActionFeedback,
     setComposerFocused,
@@ -68,11 +72,11 @@ export function ComposerDock() {
         approval={
           <ApprovalCards
             items={pendingPermissions()}
-            submitting={sessionCrud.submittingPermissions()}
+            submitting={submittingPermissions()}
             unsupported={isUnsupported("permission.reply")}
             nowMs={usage.nowMs()}
             canManage={canManage()}
-            onReply={(id, d, rule) => void sessionCrud.handlePermissionReply(id, d, rule)}
+            onReply={(id, d, rule) => void replyPermission(id, d, rule)}
           />
         }
         attachments={
@@ -122,8 +126,8 @@ export function ComposerDock() {
           activeSession()
             ? {
                 enabled: activeSession()?.ultra === true,
-                disabled: !ready() || sessionCrud.updatingSession() || isUnsupported("session.update"),
-                onToggle: () => void sessionCrud.changeSession({ ultra: activeSession()?.ultra !== true }),
+                disabled: !ready() || updatingSession() || isUnsupported("session.update"),
+                onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
               }
             : undefined
         }
@@ -131,7 +135,7 @@ export function ComposerDock() {
           <Show when={activeSession()}>
             <PermissionTag
               policyId={activeSession()?.policyId}
-              disabled={!ready() || sessionCrud.updatingSession()}
+              disabled={!ready() || updatingSession()}
               onPolicy={controls.onPolicy}
             />
           </Show>
@@ -153,8 +157,8 @@ export function ComposerDock() {
                 context_window: null,
                 used_percent: null,
                 source: "none",
-                provider_id: sessionCrud.currentTarget().provider_id,
-                model_id: sessionCrud.currentTarget().model_id,
+                provider_id: currentTarget().provider_id,
+                model_id: currentTarget().model_id,
                 observed_at_ms: 0,
               }
             }
@@ -172,7 +176,7 @@ export function ComposerDock() {
             <SessionConstraintCard
               routeKind={
                 bootstrap.catalogState() === "loaded" && !targetInvalid()
-                  ? bootstrap.providerStatus(sessionCrud.currentTarget().provider_id)?.kind
+                  ? bootstrap.providerStatus(currentTarget().provider_id)?.kind
                   : undefined
               }
               canManage={canManage() && scopes().includes("send")}
