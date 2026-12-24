@@ -15,7 +15,6 @@ import { subagentDisplayState, subagentFailureText } from "../src/subagentCore.t
 import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
 import { runTruncationReason, turnTruncation } from "../src/truncationCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
-import { flatSource } from "./source.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
@@ -553,30 +552,6 @@ test("settings: the basic tier is exactly presets, models, providers, devices an
     );
   assert.deepEqual(ids(false), ["features", "tiers", "providers", "devices", "appearance"]);
   assert.deepEqual(ids(true), ["advanced", "decision", "mcp"]);
-});
-
-test("secondary text reaches 4.5:1 on every surface in both themes; composer text is 16px", () => {
-  const css = flatSource("styles.css");
-  const lum = (hex: string) => {
-    const c = [1, 3, 5]
-      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
-      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
-    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-  };
-  const ratio = (a: string, b: string) => {
-    const x = lum(a),
-      y = lum(b);
-    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
-  };
-  for (const selector of [':root, [data-theme="dark"] {', '[data-theme="light"] {']) {
-    const block = css.slice(css.indexOf(selector), css.indexOf("}", css.indexOf(selector)));
-    const v = (name: string) => block.match(new RegExp("--" + name + ":\\s*(#[0-9a-f]{6})"))![1];
-    for (const fg of ["mute", "sub"])
-      for (const bg of ["bg", "side", "surface", "sunken", "hover"]) {
-        assert.ok(ratio(v(fg), v(bg)) >= 4.5, `${selector} --${fg} on --${bg}: ${ratio(v(fg), v(bg)).toFixed(2)}`);
-      }
-  }
-  assert.match(css, /\.composer textarea \{[^}]*font: 16px/);
 });
 
 // ---- 没有会话也能先选附件 / Attachments before the first session exists

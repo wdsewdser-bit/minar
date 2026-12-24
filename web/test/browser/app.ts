@@ -1,20 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
+import { inApp, SCENARIO_MS, until } from "../browser.ts";
 
 test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
-  await inBrowser(t, "test/replay/app.tsx", async (evaluate, keyboard, tab) => {
-    const seen = (expression: string, label: string) => until(() => evaluate(expression), label);
-    /** Prepares the server, starts the App and waits for its first subscription. */
-    const start = async (
-      prepare: string,
-      ready = "backend.calls.some((call) => call.method === 'event.subscribe')",
-    ) => {
-      await tab.reload();
-      await evaluate(`${prepare}; void startApp()`);
-      await seen(ready, "the App starts");
-    };
-
+  await inApp(t, async ({ evaluate, keyboard, tab, seen, start }) => {
     await t.test("a login that failed while offline is restored when the network is back", async () => {
       // The regular retry, five seconds later, never comes: only the network event can restore the login.
       await start(
@@ -146,6 +135,16 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       );
     });
 
+    await t.test("text that grows in the chat lays out only the chat", async () => {
+      const contain = "getComputedStyle(document.querySelector('.messages-scroll')).contain";
+      await tab.resize(1440, 900);
+      await start("undefined", "document.querySelector('.home')");
+      assert.equal(await evaluate(contain), "none", "the home page takes its height from its content");
+      await start('backend.addSession("one", "Session")');
+      await seen("!document.querySelector('.home')", "the session");
+      assert.equal(await evaluate(contain), "size");
+    });
+
     await t.test("the buttons beside the name fit into the narrow sidebar of a tablet", async () => {
       await tab.resize(1024, 768);
       await start('backend.addSession("one", "Session")');
@@ -229,10 +228,9 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
     await t.test("the arrow keys move inside a group of choices", async () => {
       await tab.resize(1440, 900);
       await start(`
-        backend.replies["provider.list"] = () => ({ items: [{
-          provider_id: "demo", kind: "openai", available: true, checked_at_ms: 1, models: ["demo-1"],
+        backend.replies["provider.list"] = () => ({ items: [backend.provider({
           resolved_model_capabilities: { "demo-1": { effort_levels: ["low", "medium", "high"] } },
-        }] });
+        })] });
         backend.addSession("one", "First session")`);
       await seen("document.querySelector('.session-row')", "the session list");
 

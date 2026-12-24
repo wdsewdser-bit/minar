@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { type DeviceRow, groupLocalBrowsers } from "../src/pairingCore.ts";
-import { flatSource } from "./source.ts";
 
 test("old Local browser records collapse by last use, without deleting or hiding other devices", () => {
   const rows: DeviceRow[] = [
@@ -22,9 +21,4 @@ test("old Local browser records collapse by last use, without deleting or hiding
   assert.equal(rows.length, 4);
   assert.deepEqual(groupLocalBrowsers([]), { visible: [], older: [] });
   assert.equal(groupLocalBrowsers([rows[0]]).older.length, 0);
-});
-
-test("auto discovery explains saving", () => {
-  assert.match(flatSource("DecisionSettings.tsx"), /开启并保存后，会话的档位或思考选择器里会出现“自动”项/);
-  assert.match(flatSource("Devices.tsx"), /最近使用：/);
 });

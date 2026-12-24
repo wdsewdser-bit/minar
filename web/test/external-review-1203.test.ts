@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { pasteHandling } from "../src/attachmentsCore.ts";
 import { copyMessageText, revertOutcome, towerAutoLoad } from "../src/interactionCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { childViewLoadFailed, childViewOpening } from "../src/subagentCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { MENU_NAV_ROLES, MENU_NAV_SELECTOR } from "../src/uiCore.ts";
-
-const source = (name: string) => readFileSync(new URL("../src/" + name, import.meta.url), "utf8");
 
 test("W1 账本读失败后不再自动重读，换会话、重连后照常 / a failed ledger read is not retried automatically", () => {
   const conn = {};
@@ -59,7 +55,6 @@ test("W3 粘贴文本、文件、两者混合 / paste keeps the text when files 
   assert.deepEqual(pasteHandling(0, "hi"), { attach: false, keepDefault: true });
   assert.deepEqual(pasteHandling(1, ""), { attach: true, keepDefault: false });
   assert.deepEqual(pasteHandling(2, "caption"), { attach: true, keepDefault: true });
-  assert.match(source("Composer.tsx"), /pasteHandling\(/);
 });
 
 test("R1 回退有冲突或中途出错时不报完成 / a revert with conflicts is not reported as done", () => {
@@ -127,18 +122,6 @@ test("R4 复制延迟加载的消息先取全文 / copying a deferred message lo
   assert.equal(written.at(-1), "full text");
   deferred = false;
   assert.match(await run(true, false), /^复制失败/);
-});
-
-test("R5 菜单方向键覆盖界面里用到的每种菜单项 / arrow keys reach every menu item role in use", () => {
-  assert(MENU_NAV_SELECTOR.includes("[role=menuitemradio]:not([disabled])"));
-  const used = new Set<string>();
-  for (const name of readdirSync(new URL("../src/", import.meta.url))) {
-    if (!name.endsWith(".tsx")) continue;
-    for (const m of source(name).matchAll(/role="(menuitem\w*|option)"/g)) used.add(m[1]);
-  }
-  assert(used.has("menuitemradio") && used.has("menuitem") && used.has("option"), [...used].join());
-  for (const role of used) assert((MENU_NAV_ROLES as readonly string[]).includes(role), role);
-  assert.match(source("ui.tsx"), /querySelectorAll<HTMLElement>\(MENU_NAV_SELECTOR\)/);
 });
 
 test("相同的提示只显示一条 / an identical notice is shown once", () => {

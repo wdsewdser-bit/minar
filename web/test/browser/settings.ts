@@ -132,6 +132,20 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       },
     );
 
+    await t.test("the list of usable models stays open while a phone shows its keyboard", async () => {
+      await tab.resize(390, 844);
+      await restart();
+      await section("tiers");
+      await click(labelled("管理可用模型"));
+      const search = `document.querySelector('.pool-panel [type=search]')`;
+      await seen(search, "the list");
+      await tab.resize(390, 420);
+      await evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))");
+      const box = await evaluate(`(({ top, bottom }) => ({ top, bottom }))(${search}.getBoundingClientRect())`);
+      assert.ok(box.top >= 0 && box.bottom <= 420, JSON.stringify(box));
+      await tab.resize(1366, 880);
+    });
+
     await t.test("a tier can be set for a project only while one is open", async () => {
       await restart();
       await section("tiers");
@@ -191,6 +205,12 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
         await evaluate("document.querySelector('.device-panel').innerText.split('手机入口未就绪').length - 1"),
         1,
       );
+      assert.equal(
+        await evaluate("!document.querySelector('.device-panel .qr-box svg')"),
+        true,
+        "no picture to scan before the phone can reach this page",
+      );
+      assert.ok(await evaluate("parseFloat(getComputedStyle(document.querySelector('.pair-code')).fontSize) >= 32"));
       await tab.resize(390, 844);
       assert.ok((await evaluate(`${button("重新生成")}.offsetWidth`)) > 60, "the button keeps its text in one line");
       await tab.resize(1440, 900);

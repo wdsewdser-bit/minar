@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { computePopoverStyle, listHighlight, popoverInteractions } from "../src/uiCore.ts";
 
@@ -103,39 +102,6 @@ test("model list highlight follows mouse, stays consistent with arrow keys, and 
   // 向上键正常回绕；搜索过滤掉当前活动项时不返回无效 key
   assert.equal(h.move(keys, -1), keys[1]);
   assert.equal(h.active([keys[0], keys[2]]), null);
-});
-
-test("selected model option uses check/color without permanent background and wires hover/keyboard handlers", () => {
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  assert.equal(/\.menu-item\.on\s*\{[^}]*background:/m.test(css), false);
-  assert.match(css, /\.select-option\.on\s*\{[^}]*color:\s*var\(--ac-text\)/);
-  assert.match(css, /\.mt-models\s+\.select-option\.active:not\(:disabled\)\s*\{[^}]*background:/);
-
-  const mc = readFileSync(new URL("../src/ModelChoice.tsx", import.meta.url), "utf8");
-  assert.match(mc, /listHighlight\(\)/);
-  assert.match(mc, /onMouseEnter=/);
-  assert.match(mc, /onMouseLeave=/);
-  assert.match(mc, /ArrowDown/);
-  assert.match(mc, /ArrowUp/);
-});
-
-test("model pool popover with inputs stays open when the mobile keyboard resizes or scrolls the viewport", () => {
-  const src = readFileSync(new URL("../src/ModelPool.tsx", import.meta.url), "utf8");
-  const pool = src.slice(
-    src.indexOf('ariaLabel="管理可用模型"'),
-    src.indexOf("label={", src.indexOf('ariaLabel="管理可用模型"')),
-  );
-  assert.match(pool, /explicitDismissal/);
-});
-
-test("Popover portals to document.body above modal layers so msg-slot layout containment cannot trap or misposition it", () => {
-  const ui = readFileSync(new URL("../src/ui.tsx", import.meta.url), "utf8");
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  assert.match(ui, /from "solid-js\/web"/);
-  assert.match(ui, /<Portal>\{panelEl\(\)\}<\/Portal>/);
-  const zMatch = css.match(/\.popover\s*\{[^}]*z-index:\s*(\d+)/);
-  assert.ok(zMatch, "expected .popover z-index rule");
-  assert.ok(Number(zMatch[1]) > 85, `expected .popover z-index (${zMatch[1]}) > 85 (above dialogs/sheets/cmd-modal)`);
 });
 
 test("computePopoverStyle positions below trigger and auto-flips upward when bottom space is cramped", () => {

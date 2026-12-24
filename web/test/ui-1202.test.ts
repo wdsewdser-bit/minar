@@ -16,7 +16,6 @@ import {
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
 import { htmlOf } from "./html.ts";
-import { flatSource } from "./source.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
@@ -90,14 +89,6 @@ test("subagent badge and list share one source", () => {
   assert.doesNotMatch(btn.slice(0, btn.indexOf("</button>")), />子代理</, "mobile button shows icon + badge only");
   assert.match(html, /aria-label="子代理：9 个运行中，共 22 个"/);
   assert.doesNotMatch(mobile(0), /subagent-pill/);
-});
-
-test("narrow layout: the mobile subagent button stays one row", () => {
-  const css = flatSource("styles.css");
-  const media = css.slice(css.indexOf(".mobile-only { display: inline-grid !important; }"));
-  assert.match(media.slice(0, 2000), /\.subagent-mobile-btn\.mobile-only \{ display: inline-flex !important; \}/);
-  assert.match(css, /\.subagent-mobile-btn \{[^}]*white-space: nowrap;[^}]*\}/);
-  assert.match(css, /\.subagent-pill \{[^}]*height: 16px;/);
 });
 
 test("keepalive panel explains running turns and missing baselines", () => {

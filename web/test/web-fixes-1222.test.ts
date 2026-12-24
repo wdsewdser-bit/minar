@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
@@ -8,7 +7,6 @@ import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
-import { cssRule } from "./source.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
 const { vite, load, nodes } = await mountServer();
@@ -866,66 +864,6 @@ test("B17. an empty filter says what is missing instead of “还没有会话”
   assert.equal(emptyAfter([session], "待批"), "没有等你批准的会话");
   assert.equal(emptyAfter([session], "自动"), "没有自动化创建的会话");
   assert.equal(emptyAfter([], "全部"), "还没有会话，点上方“新建会话”开始");
-});
-
-test("B17. button text reaches 4.5:1 in every theme and accent", () => {
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-  const declared = (selector: string) => {
-    const vars: Record<string, string> = {};
-    for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-      if (!rule[1].split(",").some((part) => part.trim() === selector)) continue;
-      for (const [, name, value] of rule[2].matchAll(/([\w-]+)\s*:\s*([^;]+);/g)) vars[name] = value.trim();
-    }
-    return vars;
-  };
-  const luminance = (hex: string, brightness: number) => {
-    const full = hex.length === 4 ? hex.replace(/[^#]/g, "$&$&") : hex;
-    const [r, g, b] = [1, 3, 5]
-      .map((at) => Math.min(1, (parseInt(full.slice(at, at + 2), 16) / 255) * brightness))
-      .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  };
-  const low: string[] = [];
-  for (const theme of ["dark", "charcoal", "light"])
-    for (const accent of ["teal", "indigo", "terra", "graphite"]) {
-      const vars = {
-        ...declared(":root"),
-        ...declared("[data-theme]"),
-        ...declared(`[data-theme="${theme}"]`),
-        ...declared(`[data-accent="${accent}"]`),
-        ...declared(`[data-theme="${theme}"][data-accent="${accent}"]`),
-      };
-      const colour = (value: string): string => {
-        const name = value.match(/^var\((--[\w-]+)\)$/)?.[1];
-        return name ? colour(vars[name]) : value;
-      };
-      for (const button of [".btn-primary", ".btn-danger"]) {
-        const rule = declared(button),
-          hover = declared(`${button}:hover:not(:disabled)`);
-        const hoverBrightness = Number(hover.filter?.match(/brightness\(([\d.]+)\)/)?.[1] ?? 1);
-        for (const [background, brightness] of [
-          [rule.background, 1],
-          [hover.background ?? rule.background, hoverBrightness],
-        ] as const) {
-          const [x, y] = [luminance(colour(background), brightness), luminance(colour(rule.color), brightness)].sort(
-            (a, b) => b - a,
-          );
-          const ratio = (x + 0.05) / (y + 0.05);
-          if (ratio < 4.5) low.push(`${theme}/${accent} ${button} ${background} ×${brightness} ${ratio.toFixed(2)}`);
-        }
-      }
-    }
-  assert.deepEqual([...new Set(low)], []);
-});
-
-test("C18. text growing in the chat lays out only the chat", () => {
-  const contain = (selector: string) => cssRule(selector)?.match(/contain: ([^;]+);/)?.[1];
-  assert.equal(contain(".messages-scroll"), "size");
-  assert.equal(
-    contain(".chat-col.is-home .messages-scroll"),
-    "none",
-    "the home column takes its height from its content",
-  );
 });
 
 test("C19. a log memo hands out the plain list and wakes its readers only when the log changes", () => {

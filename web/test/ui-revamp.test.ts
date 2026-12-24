@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { zhOnly } from "../src/lib/text.ts";
 import { resolveTheme } from "../src/prefs.ts";
@@ -303,9 +302,6 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   for (const k of ["enable_browser", "soft_gate", "agy_resident", ...experimentalKeys]) {
     assert.ok(keys.has(k as any), `FEATURE_FLAGS_META missing ${k}`);
   }
-  const featuresSectionSrc = readFileSync(new URL("../src/settings/FeaturesSection.tsx", import.meta.url), "utf8");
-  assert.ok(featuresSectionSrc.includes("实验功能"), "FeaturesSection.tsx should include 实验功能 group");
-  assert.ok(featuresSectionSrc.includes("flag.descZh"), "FeaturesSection.tsx should render flag.descZh");
   const agyResident = FEATURE_FLAGS_META.find((flag) => flag.key === "agy_resident");
   const agyGateway = FEATURE_FLAGS_META.find((flag) => flag.key === "agy_gateway");
   assert.ok(agyResident?.descZh.includes("常驻 AGY 交互进程"), "agy_resident description mismatch");

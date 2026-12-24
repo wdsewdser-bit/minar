@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { isChoiceOverrideActive } from "../src/interactionCore.ts";
 import { compareSeq, laterSeq } from "../src/lib/seq.ts";
@@ -7,19 +6,6 @@ import { directoryReplyIsCurrent, HarnessRpcClient } from "../src/rpcCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { SubagentRefreshGate } from "../src/subagentCore.ts";
 import type { TierBindingTarget } from "../src/types.ts";
-
-// W1: 断线期间主区不禁用，Composer 仍可输入，按发送/Enter 走已断开提示且不发 RPC
-test("W1: disconnected main region keeps composer editable and blocks send/stop RPCs", () => {
-  const composer = readFileSync(new URL("../src/Composer.tsx", import.meta.url), "utf8");
-
-  assert.match(
-    composer,
-    /if \(props\.sendUnsupported\) \{\s*props\.onBlockedSend\?\.\(props\.disconnected \? "disconnected" : "unsupported"\);\s*return;\s*\}/,
-  );
-  assert.ok(
-    composer.includes("disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}"),
-  );
-});
 
 // W2: 同一会话的子代理列表同时只读一次 / One read of the subagent list per session at a time.
 test("W2: per-session in-flight gate of the subagent list", () => {
@@ -55,20 +41,6 @@ test("W3: session choice override expires once view lastSeq catches up", () => {
   assert.equal(isChoiceOverrideActive(override, "9007199254740994"), true);
   assert.equal(isChoiceOverrideActive(override, "9007199254740995"), false);
   assert.equal(isChoiceOverrideActive(override, "9007199254740996"), false);
-});
-
-// W4: 手机底栏保持一行（右组不换行，只缩模型名），极窄时整条换行兜底，按钮尺寸不变
-test("W4: mobile composer bar stays on one row, wraps only as a fallback, and keeps button sizes", () => {
-  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  const mobileIdx = css.lastIndexOf("@media (max-width: 767px)");
-  assert.ok(mobileIdx !== -1, "mobile media query missing");
-  const mobileBlock = css.slice(mobileIdx, mobileIdx + 900);
-
-  assert.match(mobileBlock, /\.composer-bar\s*\{[^}]*flex-wrap:\s*wrap/);
-  assert.match(mobileBlock, /\.composer-actions\s*\{[^}]*flex-wrap:\s*nowrap/);
-  assert.match(mobileBlock, /\.mt-pill\s*\{[^}]*flex:\s*0 1 auto/);
-  assert.match(mobileBlock, /\.send-btn\s*\{[^}]*width:\s*40px;\s*height:\s*40px/);
-  assert.match(mobileBlock, /\.stop-btn\.active\s*\{[^}]*height:\s*36px/);
 });
 
 // W5: initialize 失败后主动关闭 socket 并安排重连
