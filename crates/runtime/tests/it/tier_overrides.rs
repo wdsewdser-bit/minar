@@ -1,9 +1,12 @@
 //! Tier and thinking level chosen for one step, one turn or for good.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use harness_runtime::actor::BoxFuture;
 use harness_runtime::{
-    RoutingMode, RuntimeError, SessionActorState, SlumpSignal, TierRouter, ToolExecResult, TurnRequest,
+    RoutingMode, RuntimeError, SessionActorSnapshot, SessionActorState, SlumpSignal, TierRouter, ToolExecResult,
+    ToolRunner, TurnOutcome, TurnRequest,
 };
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::{
@@ -12,6 +15,7 @@ use harness_types::{
 };
 use serde_json::json;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::agy_claude_router;
@@ -547,157 +551,91 @@ async fn set_effort_turn_while_queued_applies_to_queued_turn_without_early_rever
     assert_eq!(reqs[1].tier, Tier::High);
 }
 
+/// Two calls fail; the third one waits until the test lets it go on.
+struct FailTwiceThenWait {
+    calls: AtomicUsize,
+    waits: Arc<Notify>,
+    go_on: Arc<Notify>,
+}
+
+impl ToolRunner for FailTwiceThenWait {
+    fn execute(
+        &self,
+        _call_id: CallId,
+        _name: String,
+        _input: serde_json::Value,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        let fails = self.calls.fetch_add(1, Ordering::SeqCst) < 2;
+        let (waits, go_on) = (Arc::clone(&self.waits), Arc::clone(&self.go_on));
+        Box::pin(async move {
+            if fails {
+                return ToolExecResult {
+                    slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
+                    ..ToolExecResult::failed("bash fail")
+                };
+            }
+            waits.notify_one();
+            go_on.notified().await;
+            ToolExecResult::ok_readonly("ok")
+        })
+    }
+}
+
+/// Two failures on Low schedule Med for the next turn. Then, while the third call of the turn runs, the user sets the
+/// baseline to `tier`. Returns the state right after that, and the finished turn.
+async fn baseline_set_after_two_failures(tier: Tier) -> (SessionActorSnapshot, TurnOutcome) {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId("c1".into()), "h.bash".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("c2".into()), "h.bash".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("c3".into()), "h.read".into(), json!({}))]),
+        FakeStepScript::text("done"),
+    ]);
+    let (waits, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let tools = Arc::new(FailTwiceThenWait {
+        calls: AtomicUsize::new(0),
+        waits: Arc::clone(&waits),
+        go_on: Arc::clone(&go_on),
+    });
+    let features = HarnessFeatures { enable_anti_slump: true, ..Default::default() };
+    let handle = spawn_actor(Tier::Low, features, backend, tools);
+    let running = handle.clone();
+    let turn = tokio::spawn(async move { running.submit_turn(TurnRequest::new("two failures")).await });
+
+    waits.notified().await;
+    handle
+        .update_baseline(ModelSelector {
+            tier: Some(tier),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Pinned,
+        })
+        .await
+        .expect("update_baseline");
+    let during = handle.snapshot().await.expect("snapshot");
+    go_on.notify_one();
+    (during, turn.await.expect("join").expect("turn ok"))
+}
+
 #[tokio::test]
-async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_when_matching() {
-    // Two failures have scheduled Med when the user sets the baseline to High: the turn goes on, and High stays.
-    {
-        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
-        backend.push_scripts([
-            FakeStepScript::tool_calls(vec![(CallId("c1".into()), "h.bash".into(), json!({}))]),
-            FakeStepScript::tool_calls(vec![(CallId("c2".into()), "h.bash".into(), json!({}))]),
-            FakeStepScript::tool_calls(vec![(CallId("c3".into()), "h.read".into(), json!({}))]),
-            FakeStepScript::text("done"),
-        ]);
-        let gate_started = Arc::new(Notify::new());
-        let gate_release = Arc::new(Notify::new());
+async fn a_new_baseline_replaces_the_tier_that_two_failures_scheduled() {
+    let (during, outcome) = baseline_set_after_two_failures(Tier::High).await;
+    assert_eq!(during.baseline.tier, Tier::High);
+    assert_eq!(during.active.tier, Tier::High, "queued slump must not override an explicit baseline change");
+    assert_eq!(outcome.baseline_target.tier, Tier::High);
+    assert_eq!(outcome.post_turn_target.tier, Tier::High);
+    assert!(!outcome.reverted_to_baseline);
+}
 
-        struct SlumpThenGateTools {
-            step: std::sync::atomic::AtomicUsize,
-            started: Arc<Notify>,
-            release: Arc<Notify>,
-        }
-        impl harness_runtime::ToolRunner for SlumpThenGateTools {
-            fn execute(
-                &self,
-                _call_id: CallId,
-                _name: String,
-                _input: serde_json::Value,
-                _cancel: tokio_util::sync::CancellationToken,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
-                let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let started = Arc::clone(&self.started);
-                let release = Arc::clone(&self.release);
-                Box::pin(async move {
-                    if idx < 2 {
-                        ToolExecResult {
-                            slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-                            ..ToolExecResult::failed("bash fail")
-                        }
-                    } else {
-                        started.notify_waiters();
-                        release.notified().await;
-                        ToolExecResult::ok_readonly("ok")
-                    }
-                })
-            }
-        }
-
-        let tools = Arc::new(SlumpThenGateTools {
-            step: std::sync::atomic::AtomicUsize::new(0),
-            started: Arc::clone(&gate_started),
-            release: Arc::clone(&gate_release),
-        });
-        let features = HarnessFeatures { enable_anti_slump: true, ..Default::default() };
-        let handle = spawn_actor(Tier::Low, features, Arc::clone(&backend), tools);
-        let h2 = handle.clone();
-        let t = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("slump+update")).await });
-
-        gate_started.notified().await;
-        handle
-            .update_baseline(ModelSelector {
-                tier: Some(Tier::High),
-                explicit_model: None,
-                thinking: None,
-                duration: OverrideDuration::Pinned,
-            })
-            .await
-            .expect("update_baseline");
-        let mid = handle.snapshot().await.expect("mid snap");
-        assert_eq!(mid.baseline.tier, Tier::High);
-        assert_eq!(mid.active.tier, Tier::High, "queued slump must not override an explicit baseline change");
-
-        gate_release.notify_one();
-        let outcome = t.await.expect("join").expect("turn ok");
-        assert_eq!(outcome.baseline_target.tier, Tier::High);
-        assert_eq!(outcome.post_turn_target.tier, Tier::High);
-        assert!(!outcome.reverted_to_baseline);
-    }
-
-    // The user sets the baseline to Med, the tier that is scheduled: no change from Med to Med is reported.
-    {
-        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
-        backend.push_scripts([
-            FakeStepScript::tool_calls(vec![(CallId("c1".into()), "h.bash".into(), json!({}))]),
-            FakeStepScript::tool_calls(vec![(CallId("c2".into()), "h.bash".into(), json!({}))]),
-            FakeStepScript::tool_calls(vec![(CallId("c3".into()), "h.read".into(), json!({}))]),
-            FakeStepScript::text("done"),
-        ]);
-        let gate_started = Arc::new(Notify::new());
-        let gate_release = Arc::new(Notify::new());
-        struct SlumpThenGateToolsB {
-            step: std::sync::atomic::AtomicUsize,
-            started: Arc<Notify>,
-            release: Arc<Notify>,
-        }
-        impl harness_runtime::ToolRunner for SlumpThenGateToolsB {
-            fn execute(
-                &self,
-                _call_id: CallId,
-                _name: String,
-                _input: serde_json::Value,
-                _cancel: tokio_util::sync::CancellationToken,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
-                let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let started = Arc::clone(&self.started);
-                let release = Arc::clone(&self.release);
-                Box::pin(async move {
-                    if idx < 2 {
-                        ToolExecResult {
-                            slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-                            ..ToolExecResult::failed("bash fail")
-                        }
-                    } else {
-                        started.notify_waiters();
-                        release.notified().await;
-                        ToolExecResult::ok_readonly("ok")
-                    }
-                })
-            }
-        }
-        let tools = Arc::new(SlumpThenGateToolsB {
-            step: std::sync::atomic::AtomicUsize::new(0),
-            started: Arc::clone(&gate_started),
-            release: Arc::clone(&gate_release),
-        });
-        let features = HarnessFeatures { enable_anti_slump: true, ..Default::default() };
-        let handle = spawn_actor(Tier::Low, features, Arc::clone(&backend), tools);
-        let h2 = handle.clone();
-        let t = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("slump+match")).await });
-
-        gate_started.notified().await;
-        handle
-            .update_baseline(ModelSelector {
-                tier: Some(Tier::Med),
-                explicit_model: None,
-                thinking: None,
-                duration: OverrideDuration::Pinned,
-            })
-            .await
-            .expect("update_baseline to Med");
-        gate_release.notify_one();
-
-        let outcome = t.await.expect("join").expect("turn ok");
-        assert!(!outcome.reverted_to_baseline, "active == baseline must not report revert");
-        assert!(!outcome.events.iter().any(|ev| matches!(
-            ev,
-            PersistentEvent::EffortChanged {
-                auto_reverted: true,
-                previous_tier: Tier::Med,
-                active_tier: Tier::Med,
-                ..
-            }
-        )));
-    }
+#[tokio::test]
+async fn a_baseline_equal_to_the_scheduled_tier_reports_no_change() {
+    let (_, outcome) = baseline_set_after_two_failures(Tier::Med).await;
+    assert!(!outcome.reverted_to_baseline, "active == baseline must not report revert");
+    assert!(!outcome.events.iter().any(|ev| matches!(
+        ev,
+        PersistentEvent::EffortChanged { auto_reverted: true, previous_tier: Tier::Med, active_tier: Tier::Med, .. }
+    )));
 }
 
 #[tokio::test]
