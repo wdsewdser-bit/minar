@@ -151,7 +151,7 @@ function keeperStatus(endpoint, id, signal, timeoutMs = 2_000) {
     socket.setEncoding("utf8");
     const socketTimeout = Math.max(1, Math.min(2_000, timeoutMs));
     socket.setTimeout(socketTimeout, () => {
-      const err = new Error("keeper status timed out");
+      const err = Object.assign(new Error("keeper status timed out"), { code: "ETIMEDOUT" });
       finish(reject, err);
       socket.destroy(err);
     });
@@ -176,7 +176,6 @@ export async function waitForHandoff(handoff, signal, timeoutMs = DEFAULT_HANDOF
   const effectiveTimeoutMs = parseTimeoutMs(timeoutMs, DEFAULT_HANDOFF_TIMEOUT_MS);
   const deadline = Date.now() + effectiveTimeoutMs;
   // Queued includes old brain rendezvous and the bounded single rollback attempt.
-  let busySince;
   for (;;) {
     signal?.throwIfAborted();
     const remaining = deadline - Date.now();
@@ -188,16 +187,11 @@ export async function waitForHandoff(handoff, signal, timeoutMs = DEFAULT_HANDOF
       reply = await keeperStatus(handoff.keeper, handoff.deploy_id, signal, remaining);
     } catch (error) {
       signal?.throwIfAborted();
-      busySince ??= Date.now();
-      if (error.code !== "EBUSY" || Date.now() - busySince >= 2_000) throw error; // Windows pipe instance is between accepts.
-      const left = deadline - Date.now();
-      if (left <= 0) {
-        throw new Error(`HOT_HANDOFF_TIMEOUT: timed out waiting for hot deploy verdict after ${effectiveTimeoutMs}ms`);
-      }
-      await delay(Math.min(100, left), undefined, signal ? { signal } : undefined);
+      // A keeper that is slow, or whose pipe is taken, has given no verdict yet. A keeper that is gone never will.
+      if (!["ETIMEDOUT", "EBUSY", "EAGAIN"].includes(error.code)) throw error;
+      await delay(100, undefined, signal ? { signal } : undefined);
       continue;
     }
-    busySince = undefined;
     switch (reply.status?.status) {
       case "queued": {
         const left = deadline - Date.now();

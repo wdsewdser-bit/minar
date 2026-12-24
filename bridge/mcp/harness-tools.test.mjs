@@ -477,6 +477,26 @@ test("a tool call waits for the next brain while nobody listens on the port", as
   assert.equal(calls, 1);
 });
 
+test("a tool call asks a slow keeper again, and a keeper that is gone only once", async (t) => {
+  const { default: net } = await import("node:net");
+  const { waitForHandoff } = await import("./harness-tools.mjs");
+  let asked = 0;
+  const keeper = net.createServer((socket) => {
+    socket.on("error", () => {});
+    // The first question gets no answer, as on a machine that is busy with the switch.
+    socket.once("data", () => {
+      if (++asked === 2) socket.end(JSON.stringify({ ok: true, status: { status: "switched" } }) + "\n");
+    });
+  });
+  await new Promise((resolve) => keeper.listen(0, "127.0.0.1", resolve));
+  t.after(() => keeper.close());
+  const handoff = { keeper: { host: "127.0.0.1", port: keeper.address().port }, deploy_id: 7 };
+  await waitForHandoff(handoff, undefined, 30_000);
+  assert.equal(asked, 2);
+  await new Promise((resolve) => keeper.close(resolve));
+  await assert.rejects(waitForHandoff(handoff, undefined, 30_000), { code: "ECONNREFUSED" });
+});
+
 test("stdin end aborts all pending in-flight requests cleanly and exits 0", { timeout: 30_000 }, async (t) => {
   let receivedCount = 0;
   let closedCount = 0;
