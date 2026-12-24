@@ -9,81 +9,6 @@ pub(super) struct ResolvedTargetInfo {
     pub(super) workspace_id: WorkspaceId,
 }
 
-pub(super) fn write_external_blob_file(
-    root_dir: &Path,
-    b_ref: &BlobRef,
-    bytes: &[u8],
-) -> Result<(String, Option<PathBuf>), StoreError> {
-    let relpath = format!("blobs/{}", b_ref.blake3);
-    let blobs_dir = root_dir.join("blobs");
-    fs::create_dir_all(&blobs_dir)?;
-    let final_path = root_dir.join(&relpath);
-    if final_path.exists() {
-        return Ok((relpath, None));
-    }
-    let pid = std::process::id();
-    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = blobs_dir.join(format!(".tmp-{}-{pid}-{seq}", b_ref.blake3));
-    let res = (|| -> Result<(), StoreError> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        match fs::rename(&tmp_path, &final_path) {
-            Ok(()) => Ok(()),
-            Err(_) if final_path.exists() => {
-                let _ = fs::remove_file(&tmp_path);
-                Ok(())
-            }
-            Err(e) => Err(StoreError::Io(e)),
-        }
-    })();
-    if let Err(err) = res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok((relpath, Some(final_path)))
-}
-
-macro_rules! insert_blob_in_tx {
-    ($tx:expr, $root_dir:expr, $bytes:expr, $media_type:expr, $now_ms:expr) => {{
-        let bytes_ref: &[u8] = $bytes;
-        let b_ref = BlobRef::from_bytes(bytes_ref, $media_type);
-        if bytes_ref.len() <= INLINE_BLOB_THRESHOLD {
-            $tx.execute(
-                "INSERT OR IGNORE INTO blob (
-                    hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)",
-                (
-                    b_ref.blake3.as_str(),
-                    b_ref.rev_short.as_str(),
-                    b_ref.bytes as i64,
-                    b_ref.media_type.as_str(),
-                    bytes_ref,
-                    $now_ms,
-                ),
-            )?;
-        } else {
-            let (relpath, _created) = write_external_blob_file($root_dir, &b_ref, bytes_ref)?;
-            $tx.execute(
-                "INSERT OR IGNORE INTO blob (
-                    hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)",
-                (
-                    b_ref.blake3.as_str(),
-                    b_ref.rev_short.as_str(),
-                    b_ref.bytes as i64,
-                    b_ref.media_type.as_str(),
-                    relpath.as_str(),
-                    $now_ms,
-                ),
-            )?;
-        }
-        Ok::<BlobRef, StoreError>(b_ref)
-    }};
-}
-
 pub(super) fn build_context_spec_payload(
     state: &TowerStateSnapshot,
     reason: ContextActivationReason,
@@ -116,27 +41,6 @@ pub(super) fn build_context_spec_payload(
         last_cache_activity_ms,
         last_canonical_input_usage,
     }
-}
-
-macro_rules! append_persistent_event_in_tx {
-    ($tx:expr, $stream_id:expr, $seq:expr, $event_id:expr, $at_ms:expr, $op_id:expr, $run_id:expr, $ev:expr) => {{
-        let val = serde_json::to_value(&$ev)?;
-        let ev_type = val
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| StoreError::InvalidArgument("missing event type tag".to_string()))?
-            .to_string();
-        let data_val = val.get("data").cloned().unwrap_or(Value::Null);
-        let payload_str = serde_json::to_string(&data_val)?;
-        $tx.execute(
-            "INSERT INTO event (
-                event_id, stream_id, seq, type, event_version, at_ms,
-                operation_id, run_id, payload_json
-             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)",
-            ($event_id, $stream_id, $seq as i64, ev_type.as_str(), $at_ms, $op_id, $run_id, payload_str.as_str()),
-        )?;
-        Ok::<u64, StoreError>($tx.last_insert_rowid() as u64)
-    }};
 }
 
 pub(super) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {

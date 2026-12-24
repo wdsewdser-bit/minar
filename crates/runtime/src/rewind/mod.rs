@@ -2,8 +2,7 @@
 //! single-write-tx event persistence, and event-sourced state reconstruction (W17).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,8 +12,8 @@ use harness_context::{
     assemble_rewind_squash, normalize_newlines, ChapterCard, HandoffInputUsage, HandoffReason, HotFileEntry,
     LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput, SquashOutcome,
 };
-use harness_store::event_log::{append_in_tx, NewEvent};
-use harness_store::{FileChangeRecord, OptionalExtension, Store, StoreError, Transaction, INLINE_BLOB_THRESHOLD};
+use harness_store::event_log::{append_in_tx, AppendedEvent, NewEvent};
+use harness_store::{meta, FileChangeRecord, OptionalExtension, Store, StoreError, Transaction};
 use harness_tools::files::{atomic_remove_file, atomic_write_bytes_cas, file_write_lock, resolve_workspace_path};
 use harness_tools::ToolsError;
 use harness_types::clock;
@@ -33,28 +32,29 @@ use serde_json::{json, Value};
 use crate::actor::RuntimeError;
 use crate::tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};
 
-mod types;
-#[macro_use]
-mod tx_helpers;
 mod compaction;
 mod file_restore;
 mod mutations;
 mod recovery_journal;
 mod replay;
 mod revert;
+mod session_tx;
 mod turn_commit;
 mod turn_window;
+mod tx_helpers;
+mod types;
 
 use file_restore::{apply_prepared_file_restores, compensate_restored_files, prepare_file_restores};
 use recovery_journal::{
     clear_rewind_intent, persist_rewind_intent, rewind_intent_key, REWIND_COMPLETE, REWIND_PENDING,
 };
+use session_tx::{change_session, SessionTx};
 use turn_window::{load_spec, WindowRefs};
 use tx_helpers::{
     build_context_spec_payload, is_reparse_or_symlink, query_file_changes_after_cut, resolve_target_from_store,
-    write_external_blob_file, REWIND_FILE_SOURCES,
+    REWIND_FILE_SOURCES,
 };
-use types::{checked_preflight_status, PlannedFileRestore, PreparedFileRestore, ID_SEQ};
+use types::{checked_preflight_status, PlannedFileRestore, PreparedFileRestore};
 
 pub(crate) use types::next_uid;
 pub use types::{

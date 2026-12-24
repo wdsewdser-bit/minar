@@ -78,7 +78,6 @@ fn execute_store_rewind_squash_inner(
         });
     };
 
-    let now_ms = clock::now_ms();
     let squashed_through_seq = match system_squash_block {
         Block::SystemSquash { squashed_through_seq, .. } => *squashed_through_seq,
         _ => req.squash_input.through_seq,
@@ -108,240 +107,94 @@ fn execute_store_rewind_squash_inner(
     let effective_through_seq = squashed_through_seq.min(req.squash_input.through_seq);
     let dropped_window_ids: Vec<String> = dropped_window_msgs.into_iter().map(|(id, _)| id).collect();
 
-    let sid = req.session_id.clone();
     let through_seq = req.squash_input.through_seq;
     let file_change_cut = req.file_change_cut;
     let tower_state = req.tower_state.clone();
-    let epoch_no = tower_state.epoch_no;
-    let basis_cp = req.squash_input.tx_start_checkpoint_id.clone();
-    let basis_cp_for_spec = basis_cp.clone();
-    let mut rewound_for_tx = rewound_messages.clone();
-    let summary_clone = summary.clone();
-    let tokens_before: u64 = req
-        .squash_input
-        .window_messages
-        .iter()
-        .map(|m| (serde_json::to_string(m).unwrap_or_default().len() as u64).div_ceil(4))
-        .sum();
-    let tokens_after: u64 =
-        rewound_messages.iter().map(|m| (serde_json::to_string(m).unwrap_or_default().len() as u64).div_ceil(4)).sum();
-    let tokens_saved = tokens_before.saturating_sub(tokens_after);
+    let basis = req.squash_input.tx_start_checkpoint_id.clone();
+    let tokens_saved = window_tokens(&req.squash_input.window_messages).saturating_sub(window_tokens(rewound_messages));
+    let mut rewound = rewound_messages.clone();
 
-    let cp_id = CheckpointId(next_uid("ckpt-squash"));
-    let cp_id_ret = cp_id.clone();
-
-    let (persisted_events, sealed_checkpoint, updated_rewound) = store.write_with(move |tx, tx_root_dir| {
-        let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
-        let mut s_rows = s_stmt.query((sid.as_str(),))?;
-        let Some(s_row) = s_rows.next()? else {
-            return Err(StoreError::NotFound {
-                entity: "stream",
-                id: sid.0,
-            });
-        };
-        let mut next_seq = s_row.get::<_, i64>(0)? as u64;
-        drop(s_rows);
-        drop(s_stmt);
-
-        let mut events_out = Vec::new();
-
-        // 标记被折叠的区间消息为 is_squashed = 1（包含实际被丢弃的窗口消息与有效折叠区间内的非 Pin 消息）。
-        let mut to_squash: BTreeSet<String> = dropped_window_ids.into_iter().collect();
-        if effective_from_seq <= effective_through_seq {
-            let mut m_stmt = tx.prepare(
-                "SELECT id FROM message WHERE session_id = ?1 AND finalized_seq >= ?2 AND finalized_seq <= ?3 AND is_pinned = 0",
-            )?;
-            let mut m_rows = m_stmt.query((
-                sid.as_str(),
-                effective_from_seq as i64,
-                effective_through_seq as i64,
-            ))?;
-            while let Some(r) = m_rows.next()? {
-                let id: String = r.get(0)?;
-                if !kept_ids.contains(&id) {
-                    to_squash.insert(id);
-                }
-            }
-            drop(m_rows);
-            drop(m_stmt);
-        }
-        for mid in to_squash {
-            tx.execute(
-                "UPDATE message SET is_squashed = 1 WHERE id = ?1",
-                (mid.as_str(),),
-            )?;
-        }
-
+    let change = change_session(store, &req.session_id, clock::now_ms(), move |session| {
+        mark_folded_messages(session, dropped_window_ids, &kept_ids, effective_from_seq, effective_through_seq)?;
         if let Some(cutoff) = withdraw_after {
-            harness_store::job_notifications::rewind_deferred_job_notifications(tx, sid.as_str(), cutoff, now_ms)?;
+            harness_store::job_notifications::rewind_deferred_job_notifications(
+                session.tx,
+                session.session_id.as_str(),
+                cutoff,
+                session.at_ms,
+            )?;
         }
-
         if let Some(idx) = squash_msg_idx {
-            next_seq += 1;
-            rewound_for_tx[idx].seq = next_seq;
-            let smsg = &rewound_for_tx[idx];
-            let sbytes = serde_json::to_vec(smsg)?;
-            let body_ref = insert_blob_in_tx!(
-                tx,
-                tx_root_dir,
-                &sbytes,
-                "application/json",
-                now_ms
-            )?;
-            let ev_id = next_uid("ev-msg-squash");
-            let ev = PersistentEvent::MessageFinalized {
-                message_id: smsg.id.clone(),
-                role: smsg.role,
-                content_ref: body_ref.clone(),
-                extracted_notes: Vec::new(),
-                finish: "rewind_squash".to_string(),
-                complete: true,
-            };
-            let _ = append_persistent_event_in_tx!(
-                tx,
-                sid.as_str(),
-                next_seq,
-                ev_id.as_str(),
-                now_ms,
-                None::<&str>,
-                None::<&str>,
-                ev
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO message (
-                    id, session_id, run_id, role, finalized_seq, body_hash,
-                    skeletal_summary, is_pinned, complete, source_event_id
-                 ) VALUES (?1, ?2, NULL, 'system_squash', ?3, ?4, ?5, 0, 1, ?6)",
-                (
-                    smsg.id.as_str(),
-                    sid.as_str(),
-                    next_seq as i64,
-                    body_ref.blake3.as_str(),
-                    summary_clone.as_str(),
-                    ev_id.as_str(),
-                ),
-            )?;
-            events_out.push((next_seq, ev));
+            session.store_squash(&mut rewound[idx], "rewind_squash")?;
         }
 
         let spec = build_context_spec_payload(
             &tower_state,
             ContextActivationReason::RewindSquash,
-            rewound_for_tx.clone(),
-            basis_cp_for_spec,
+            rewound.clone(),
+            basis.clone(),
             Some(through_seq),
             Some(file_change_cut),
             None,
             None,
             None,
         );
-        let spec_bytes = serde_json::to_vec(&spec)?;
-        let spec_ref = insert_blob_in_tx!(
-            tx,
-            tx_root_dir,
-            &spec_bytes,
-            "application/json",
-            now_ms
-        )?;
-
-        next_seq += 1;
-        let ctx_ev_id = next_uid("ev-ctx-squash");
-        let ctx_ev = PersistentEvent::ContextActivated {
+        let context_spec_ref = session.put_json(&serde_json::to_vec(&spec)?)?;
+        let context_hash = context_spec_ref.blake3.clone();
+        session.append(PersistentEvent::ContextActivated {
             epoch_id: tower_state.epoch_id.clone(),
             reason: ContextActivationReason::RewindSquash,
-            context_spec_ref: spec_ref.clone(),
+            context_spec_ref,
             previous_epoch_id: Some(tower_state.epoch_id),
             tokens_freed: Some(tokens_saved),
             trigger: None,
-        };
-        let _ = append_persistent_event_in_tx!(
-            tx,
-            sid.as_str(),
-            next_seq,
-            ctx_ev_id.as_str(),
-            now_ms,
-            None::<&str>,
-            None::<&str>,
-            ctx_ev
-        )?;
-        events_out.push((next_seq, ctx_ev));
+        })?;
 
-        next_seq += 1;
-        let cp_ev_id = next_uid("ev-ckpt-squash");
-        let cp_ev = PersistentEvent::CheckpointSealed {
-            checkpoint_id: cp_id.clone(),
-            through_seq: next_seq,
-            context_hash: spec_ref.blake3.clone(),
-            backend_checkpoint_ref: None,
-            file_change_cut: file_change_cut.to_string(),
-            is_tx_start: false,
-        };
-        let cp_gseq = append_persistent_event_in_tx!(
-            tx,
-            sid.as_str(),
-            next_seq,
-            cp_ev_id.as_str(),
-            now_ms,
-            None::<&str>,
-            None::<&str>,
-            cp_ev
-        )?;
-        events_out.push((next_seq, cp_ev));
-
-        tx.execute(
-            "INSERT INTO checkpoint (
-                id, session_id, through_seq, through_gseq, epoch_no,
-                basis_checkpoint_id, context_spec_hash, context_hash,
-                file_change_cut, is_tx_start, has_applied_writes, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, ?10)",
-            (
-                cp_id.as_str(),
-                sid.as_str(),
-                next_seq as i64,
-                cp_gseq as i64,
-                epoch_no as i64,
-                basis_cp.as_ref().map(|c| c.0.as_str()),
-                spec_ref.blake3.as_str(),
-                spec_ref.blake3.as_str(),
-                file_change_cut as i64,
-                now_ms,
-            ),
-        )?;
-
-        tx.execute(
-            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-            (next_seq as i64, sid.as_str()),
-        )?;
-        tx.execute(
-            "UPDATE session
-             SET active_checkpoint_id = ?1, tx_start_checkpoint_id = NULL, updated_at_ms = ?2
-             WHERE id = ?3",
-            (cp_id.as_str(), now_ms, sid.as_str()),
-        )?;
-
-        let cp_entry = CheckpointEntry {
-            checkpoint_id: cp_id,
-            through_seq: next_seq,
-            through_gseq: cp_gseq,
-            epoch_no,
-            file_change_cut,
-            is_tx_start: false,
-            context_hash: spec_ref.blake3,
-            backend_checkpoint_ref: None,
-            has_applied_writes: false,
-            preflight_status: None,
-        };
-
-        Ok((events_out, cp_entry, rewound_for_tx))
-    })?;
+        let id = CheckpointId(next_uid("ckpt-squash"));
+        let entry = CheckpointEntry::unsealed(id, tower_state.epoch_no, context_hash, file_change_cut);
+        let sealed = session.seal_checkpoint(entry, basis.as_ref())?;
+        session.activate_checkpoint(&sealed.checkpoint_id)?;
+        Ok((sealed, rewound))
+    });
+    let ((sealed_checkpoint, updated_rewound), persisted_events) = change?;
 
     *rewound_messages = updated_rewound;
     Ok(StoreRewindSquashOutcome {
         outcome,
-        sealed_checkpoint_id: Some(cp_id_ret),
+        sealed_checkpoint_id: Some(sealed_checkpoint.checkpoint_id.clone()),
         sealed_checkpoint: Some(sealed_checkpoint),
         persisted_events,
     })
+}
+
+/// Marks what a squash folded away: the messages dropped from the window, and every unpinned message of the
+/// folded range that is not kept.
+fn mark_folded_messages(
+    session: &SessionTx<'_, '_>,
+    dropped: Vec<String>,
+    kept: &BTreeSet<String>,
+    from_seq: u64,
+    through_seq: u64,
+) -> Result<(), StoreError> {
+    let mut folded: BTreeSet<String> = dropped.into_iter().collect();
+    let mut in_range = session.tx.prepare(
+        "SELECT id FROM message WHERE session_id = ?1 AND finalized_seq BETWEEN ?2 AND ?3 AND is_pinned = 0",
+    )?;
+    for id in in_range.query_map((session.session_id.as_str(), from_seq, through_seq), |row| row.get::<_, String>(0))? {
+        let id = id?;
+        if !kept.contains(&id) {
+            folded.insert(id);
+        }
+    }
+    let mut mark = session.tx.prepare("UPDATE message SET is_squashed = 1 WHERE id = ?1")?;
+    for id in folded {
+        mark.execute([id])?;
+    }
+    Ok(())
+}
+
+fn window_tokens(messages: &[Message]) -> u64 {
+    messages.iter().map(|m| (serde_json::to_string(m).unwrap_or_default().len() as u64).div_ceil(4)).sum()
 }
 
 /// 在 Store 单写事务中执行 15k 抽骨换窗（可选封口 ChapterCard + ContextActivated + CheckpointSealed）。
@@ -491,11 +344,9 @@ fn execute_store_handoff_inner(
     } else {
         working_engine.execute_handoff(features, window_messages, reason)
     };
-    let now_ms = clock::now_ms();
 
-    let state = working_engine.state().clone();
     let spec = build_context_spec_payload(
-        &state,
+        working_engine.state(),
         ContextActivationReason::SkeletalHandoff,
         handoff.retained_messages.clone(),
         None,
@@ -507,207 +358,110 @@ fn execute_store_handoff_inner(
     );
     let spec_bytes = serde_json::to_vec(&spec)
         .map_err(|e| RuntimeError::InvalidArgument(format!("serialize context spec failed: {e}")))?;
-    let sid = session_id.clone();
-    let cp_id = CheckpointId(next_uid("ckpt-handoff"));
-    let cp_id_ret = cp_id.clone();
     let new_card = handoff.new_chapter_card.clone();
     let new_epoch_no = handoff.new_epoch_no;
     let new_epoch_id = handoff.new_epoch_id.clone();
     let tokens_freed = handoff.tokens_freed;
 
-    let (persisted_events, sealed_checkpoint) = store.write_with(move |tx, tx_root_dir| {
-        let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
-        let mut s_rows = s_stmt.query((sid.as_str(),))?;
-        let Some(s_row) = s_rows.next()? else {
-            return Err(StoreError::NotFound {
-                entity: "stream",
-                id: sid.0,
-            });
-        };
-        let mut next_seq = s_row.get::<_, i64>(0)? as u64;
-        drop(s_rows);
-        drop(s_stmt);
-
-        let mut events_out = Vec::new();
-
+    let change = change_session(store, session_id, clock::now_ms(), move |session| {
         if let Some(card) = new_card {
-            next_seq += 1;
-            let cbytes = serde_json::to_vec(&card)?;
-            let card_ref = insert_blob_in_tx!(
-                tx,
-                tx_root_dir,
-                &cbytes,
-                "application/json",
-                now_ms
-            )?;
-            let ev_id = next_uid("ev-chapter");
-            let quotes_json = serde_json::to_string(&card.user_quotes)?;
-            let ev = PersistentEvent::ChapterSealed {
-                chapter_id: ChapterId(card.id.clone()),
-                session_id: sid.clone(),
-                start_seq: card.start_seq,
-                end_seq: card.end_seq,
-                title: card.title.clone(),
-                token_count: card.token_count,
-                card_ref,
-            };
-            let _ = append_persistent_event_in_tx!(
-                tx,
-                sid.as_str(),
-                next_seq,
-                ev_id.as_str(),
-                now_ms,
-                None::<&str>,
-                None::<&str>,
-                ev
-            )?;
-            tx.execute(
-                "INSERT INTO chapter_card (
-                    id, session_id, start_seq, end_seq, title,
-                    user_quotes_json, outcome_summary, token_count,
-                    source_event_id, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(session_id, start_seq, end_seq) DO NOTHING",
-                (
-                    card.id.as_str(),
-                    sid.as_str(),
-                    card.start_seq as i64,
-                    card.end_seq as i64,
-                    card.title.as_str(),
-                    quotes_json.as_str(),
-                    card.outcome_summary.as_str(),
-                    card.token_count as i64,
-                    ev_id.as_str(),
-                    now_ms,
-                ),
-            )?;
-            events_out.push((next_seq, ev));
+            store_chapter(session, card)?;
         }
+        let context_spec_ref = session.put_json(&spec_bytes)?;
+        let context_hash = context_spec_ref.blake3.clone();
 
-        let spec_ref = insert_blob_in_tx!(
-                tx,
-                tx_root_dir,
-            &spec_bytes,
-            "application/json",
-            now_ms
-        )?;
-
-        next_seq += 1;
-        let ctx_ev_id = next_uid("ev-ctx-handoff");
-        let ctx_ev = PersistentEvent::ContextActivated {
+        // The run that switched its native session owns the activation and the record of the switch.
+        session.run_id = migration.as_ref().map(|m| RunId(m.run_id.clone()));
+        let activation = session.append(PersistentEvent::ContextActivated {
             epoch_id: new_epoch_id.clone(),
             reason: ContextActivationReason::SkeletalHandoff,
-            context_spec_ref: spec_ref.clone(),
+            context_spec_ref,
             previous_epoch_id: Some(prev_epoch_id),
             tokens_freed: Some(tokens_freed),
-            trigger: trigger.clone(),
-        };
-        let activation_gseq = append_persistent_event_in_tx!(
-            tx,
-            sid.as_str(),
-            next_seq,
-            ctx_ev_id.as_str(),
-            now_ms,
-            None::<&str>,
-            migration.as_ref().map(|m| m.run_id.as_str()),
-            ctx_ev
-        )?;
-        events_out.push((next_seq, ctx_ev));
-
-        if let Some(m) = migration {
-            // The run ID survives the native switch; the last tool-closed assistant UUID does not.
-            // A fresh candidate anchor arrives after this commit, or the run must seal without one.
-            tx.execute("DELETE FROM meta WHERE key=?1", [format!("backend_anchor:{}:{}", sid.as_str(), m.run_id)])?;
-            let resume_key = format!("provider_resume:{}:{}", m.backend_kind, sid.as_str());
-            let ack_key = format!("context_ack:{}:{}", m.backend_kind, sid.as_str());
-            let resume = serde_json::json!({"native_ref": m.new_ref, "system_prompt": m.system_prompt}).to_string();
-            for (key, value) in [(resume_key, resume), (ack_key, activation_gseq.to_string())] {
-                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (key, value))?;
-            }
-            next_seq += 1;
-            let mut payload = serde_json::json!({
-                "epoch_id": new_epoch_id, "request_id": m.token, "old_native_session": m.old_ref,
-                "new_native_session": m.new_ref, "input_tokens": m.input_tokens,
-                "reason": if m.forced { "force" } else { "requested" },
-            });
-            // Do not create another event or let optional serialization fail activation.
-            if let Some(metrics) = m.first_sdk_request.and_then(|v| serde_json::to_value(v).ok()) {
-                payload["first_sdk_request"] = metrics;
-            }
-            tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES (?1,?2,?3,'context.bridge_handoff',1,?4,?5,?6)",
-                (next_uid("ev-bridge-handoff"),sid.as_str(),next_seq as i64,now_ms,m.run_id,payload.to_string()))?;
+            trigger,
+        })?;
+        if let Some(migration) = migration {
+            store_native_switch(session, migration, &new_epoch_id, activation.gseq)?;
         }
+        session.run_id = None;
 
-        next_seq += 1;
-        let cp_ev_id = next_uid("ev-ckpt-handoff");
-        let cp_ev = PersistentEvent::CheckpointSealed {
-            checkpoint_id: cp_id.clone(),
-            through_seq: next_seq,
-            context_hash: spec_ref.blake3.clone(),
-            backend_checkpoint_ref: None,
-            file_change_cut: file_change_cut.to_string(),
-            is_tx_start: false,
-        };
-        let cp_gseq = append_persistent_event_in_tx!(
-            tx,
-            sid.as_str(),
-            next_seq,
-            cp_ev_id.as_str(),
-            now_ms,
-            None::<&str>,
-            None::<&str>,
-            cp_ev
-        )?;
-        events_out.push((next_seq, cp_ev));
-
-        tx.execute(
-            "INSERT INTO checkpoint (
-                id, session_id, through_seq, through_gseq, epoch_no,
-                basis_checkpoint_id, context_spec_hash, context_hash,
-                file_change_cut, is_tx_start, has_applied_writes, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, 0, 0, ?9)",
-            (
-                cp_id.as_str(),
-                sid.as_str(),
-                next_seq as i64,
-                cp_gseq as i64,
-                new_epoch_no as i64,
-                spec_ref.blake3.as_str(),
-                spec_ref.blake3.as_str(),
-                file_change_cut as i64,
-                now_ms,
-            ),
-        )?;
-
-        tx.execute(
-            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-            (next_seq as i64, sid.as_str()),
-        )?;
-        tx.execute(
-            "UPDATE session
-             SET epoch_no = ?1, active_checkpoint_id = ?2, tx_start_checkpoint_id = NULL, updated_at_ms = ?3
-             WHERE id = ?4",
-            (new_epoch_no as i64, cp_id.as_str(), now_ms, sid.as_str()),
-        )?;
-
-        let cp_entry = CheckpointEntry {
-            checkpoint_id: cp_id,
-            through_seq: next_seq,
-            through_gseq: cp_gseq,
-            epoch_no: new_epoch_no,
-            file_change_cut,
-            is_tx_start: false,
-            context_hash: spec_ref.blake3,
-            backend_checkpoint_ref: None,
-            has_applied_writes: false,
-            preflight_status: None,
-        };
-
-        Ok((events_out, cp_entry))
-    })?;
+        let id = CheckpointId(next_uid("ckpt-handoff"));
+        let entry = CheckpointEntry::unsealed(id, new_epoch_no, context_hash, file_change_cut);
+        let sealed = session.seal_checkpoint(entry, None)?;
+        session.set_epoch(new_epoch_no)?;
+        session.activate_checkpoint(&sealed.checkpoint_id)?;
+        Ok(sealed)
+    });
+    let (sealed_checkpoint, persisted_events) = change?;
 
     // 事务已持久化成功后，再原子替换在线 TowerEngine 状态。
     *tower_engine = working_engine;
 
-    Ok(StoreHandoffOutcome { handoff, sealed_checkpoint_id: cp_id_ret, sealed_checkpoint, persisted_events })
+    let sealed_checkpoint_id = sealed_checkpoint.checkpoint_id.clone();
+    Ok(StoreHandoffOutcome { handoff, sealed_checkpoint_id, sealed_checkpoint, persisted_events })
+}
+
+fn store_chapter(session: &mut SessionTx<'_, '_>, card: ChapterCard) -> Result<(), StoreError> {
+    let card_ref = session.put_json(&serde_json::to_vec(&card)?)?;
+    let event_id = next_uid("ev");
+    session.append_as(
+        &event_id,
+        PersistentEvent::ChapterSealed {
+            chapter_id: ChapterId(card.id.clone()),
+            session_id: session.session_id.clone(),
+            start_seq: card.start_seq,
+            end_seq: card.end_seq,
+            title: card.title.clone(),
+            token_count: card.token_count,
+            card_ref,
+        },
+    )?;
+    session.tx.execute(
+        "INSERT INTO chapter_card(id, session_id, start_seq, end_seq, title, user_quotes_json, outcome_summary,
+                                  token_count, source_event_id, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(session_id, start_seq, end_seq) DO NOTHING",
+        (
+            card.id.as_str(),
+            session.session_id.as_str(),
+            card.start_seq,
+            card.end_seq,
+            card.title.as_str(),
+            serde_json::to_string(&card.user_quotes)?,
+            card.outcome_summary.as_str(),
+            card.token_count,
+            event_id,
+            session.at_ms,
+        ),
+    )?;
+    Ok(())
+}
+
+/// Stores what a native session switch decided: the new native session, the context it has acknowledged and the
+/// record of the switch.
+fn store_native_switch(
+    session: &mut SessionTx<'_, '_>,
+    switch: NativeHandoffCommit,
+    epoch_id: &EpochId,
+    activation_gseq: u64,
+) -> Result<(), StoreError> {
+    let (tx, sid, kind) = (session.tx, session.session_id.as_str(), &switch.backend_kind);
+    // The run ID survives the native switch; the last tool-closed assistant UUID does not.
+    // A fresh candidate anchor arrives after this commit, or the run must seal without one.
+    meta::delete(tx, &format!("backend_anchor:{sid}:{}", switch.run_id))?;
+    let resume = json!({"native_ref": switch.new_ref, "system_prompt": switch.system_prompt});
+    meta::set(tx, &format!("provider_resume:{kind}:{sid}"), &resume)?;
+    meta::set(tx, &format!("context_ack:{kind}:{sid}"), &activation_gseq)?;
+
+    let mut payload = json!({
+        "epoch_id": epoch_id, "request_id": switch.token, "old_native_session": switch.old_ref,
+        "new_native_session": switch.new_ref, "input_tokens": switch.input_tokens,
+        "reason": if switch.forced { "force" } else { "requested" },
+    });
+    // Do not create another event or let optional serialization fail activation.
+    if let Some(metrics) = switch.first_sdk_request.and_then(|metrics| serde_json::to_value(metrics).ok()) {
+        payload["first_sdk_request"] = metrics;
+    }
+    session.append_unreported("context.bridge_handoff", &payload)?;
+    Ok(())
 }

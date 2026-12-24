@@ -92,16 +92,19 @@ pub(super) fn persist_rewind_intent(
             intent.files.push(file);
         }
         tx.execute("INSERT OR IGNORE INTO stream(id,kind) VALUES (?1,'session')", [&journal_stream])?;
-        tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&journal_stream])?;
-        tx.execute(
-            "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-             SELECT ?1,id,last_seq,?2,1,?3,'{}' FROM stream WHERE id=?4",
-            (&id, REWIND_PENDING, now, &journal_stream),
+        append_in_tx(
+            tx,
+            &NewEvent {
+                event_id: &id,
+                stream_id: &journal_stream,
+                kind: REWIND_PENDING,
+                at_ms: now,
+                operation_id: None,
+                run_id: None,
+                payload: &json!({}),
+            },
         )?;
-        tx.execute(
-            "INSERT INTO meta(key,value_json) VALUES (?1,?2)",
-            (rewind_intent_key(&id), serde_json::to_string(&intent)?),
-        )?;
+        meta::set(tx, &rewind_intent_key(&id), &intent)?;
         for hash in hashes {
             tx.execute(
                 "INSERT INTO event_blob(event_id,blob_hash,purpose) VALUES (?1,?2,'rewind-original')",

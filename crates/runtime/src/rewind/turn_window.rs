@@ -3,8 +3,6 @@
 //! Versions that do not know the list read a spec with an empty window. They then take the window
 //! of an older spec and replay the message events on top of it, as for any spec without a window.
 
-use harness_store::Transaction;
-
 use super::*;
 
 #[derive(Serialize)]
@@ -79,14 +77,12 @@ impl WindowRefs {
     /// Stores the missing bodies and ties them to the checkpoint: they stay until the session goes.
     pub(super) fn store_missing(
         &self,
-        tx: &Transaction<'_>,
-        root_dir: &Path,
+        session: &mut SessionTx<'_, '_>,
         checkpoint_id: &CheckpointId,
-        now_ms: i64,
     ) -> Result<(), StoreError> {
         for (hash, body) in &self.missing {
-            insert_blob_in_tx!(tx, root_dir, body, "application/json", now_ms)?;
-            tx.execute(
+            session.put_json(body)?;
+            session.tx.execute(
                 "INSERT INTO checkpoint_blob(checkpoint_id, blob_hash) VALUES (?1, ?2)",
                 (checkpoint_id.as_str(), hash),
             )?;

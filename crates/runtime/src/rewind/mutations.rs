@@ -16,11 +16,10 @@ pub fn execute_store_pin_toggle(
     let mut working_engine = tower_engine.clone();
     let mut working_msgs = window_messages.to_vec();
     let changed = working_engine.toggle_pin(features, &mut working_msgs, target_kind, target_id, pinned);
-    let now_ms = clock::now_ms();
 
-    let state = working_engine.state().clone();
+    let state = working_engine.state();
     let spec = build_context_spec_payload(
-        &state,
+        state,
         ContextActivationReason::FeatureChange,
         working_msgs.clone(),
         None,
@@ -32,106 +31,41 @@ pub fn execute_store_pin_toggle(
     );
     let spec_bytes = serde_json::to_vec(&spec)
         .map_err(|e| RuntimeError::InvalidArgument(format!("serialize context spec failed: {e}")))?;
-    let sid = session_id.clone();
-    let tid = target_id.to_string();
     let epoch_id = state.epoch_id.clone();
-    let pinned_i64 = i64::from(pinned);
+    let target = target_id.to_owned();
 
-    let (pin_seq, persisted_events) = store.write_with(move |tx, tx_root_dir| {
-        let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
-        let mut s_rows = s_stmt.query((sid.as_str(),))?;
-        let Some(s_row) = s_rows.next()? else {
-            return Err(StoreError::NotFound {
-                entity: "stream",
-                id: sid.0,
-            });
+    let (pin_seq, persisted_events) = change_session(store, session_id, clock::now_ms(), move |session| {
+        let (tx, sid) = (session.tx, session.session_id.clone());
+        let updated = match target_kind {
+            PinTargetKind::Message => tx.execute(
+                "UPDATE message SET is_pinned = ?1 WHERE session_id = ?2 AND id = ?3",
+                (pinned, sid.as_str(), &target),
+            ),
+            PinTargetKind::Note => tx.execute(
+                "UPDATE ledger_note SET is_pinned = ?1, updated_at_ms = ?4 WHERE session_id = ?2 AND id = ?3",
+                (pinned, sid.as_str(), &target, session.at_ms),
+            ),
+            PinTargetKind::FileSlice => tx.execute(
+                "UPDATE file_workset SET is_pinned = ?1, updated_at_ms = ?4
+                 WHERE session_id = ?2 AND (path_display = ?3 OR path_key = ?3)",
+                (pinned, sid.as_str(), &target, session.at_ms),
+            ),
         };
-        let mut next_seq = s_row.get::<_, i64>(0)? as u64;
-        drop(s_rows);
-        drop(s_stmt);
+        updated?;
 
-        match target_kind {
-            PinTargetKind::Message => {
-                tx.execute(
-                    "UPDATE message SET is_pinned = ?1 WHERE session_id = ?2 AND id = ?3",
-                    (pinned_i64, sid.as_str(), tid.as_str()),
-                )?;
-            }
-            PinTargetKind::Note => {
-                tx.execute(
-                    "UPDATE ledger_note SET is_pinned = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND id = ?4",
-                    (pinned_i64, now_ms, sid.as_str(), tid.as_str()),
-                )?;
-            }
-            PinTargetKind::FileSlice => {
-                tx.execute(
-                    "UPDATE file_workset SET is_pinned = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND (path_display = ?4 OR path_key = ?4)",
-                    (pinned_i64, now_ms, sid.as_str(), tid.as_str()),
-                )?;
-            }
-        }
-
-        let mut events_out = Vec::new();
-        next_seq += 1;
-        let pin_seq_val = next_seq;
-        let ev_id = next_uid("ev-pin");
-        let pin_ev = PersistentEvent::PinChanged {
-            session_id: sid.clone(),
-            target_kind,
-            target_id: tid.clone(),
-            pinned,
-        };
-        let _ = append_persistent_event_in_tx!(
-            tx,
-            sid.as_str(),
-            next_seq,
-            ev_id.as_str(),
-            now_ms,
-            None::<&str>,
-            None::<&str>,
-            pin_ev
-        )?;
-        events_out.push((next_seq, pin_ev));
-
-        let spec_ref = insert_blob_in_tx!(
-                tx,
-                tx_root_dir,
-            &spec_bytes,
-            "application/json",
-            now_ms
-        )?;
-        next_seq += 1;
-        let ctx_ev_id = next_uid("ev-ctx-pin");
-        let ctx_ev = PersistentEvent::ContextActivated {
+        let pin =
+            session.append(PersistentEvent::PinChanged { session_id: sid, target_kind, target_id: target, pinned })?;
+        let context_spec_ref = session.put_json(&spec_bytes)?;
+        session.append(PersistentEvent::ContextActivated {
             epoch_id: epoch_id.clone(),
             reason: ContextActivationReason::FeatureChange,
-            context_spec_ref: spec_ref,
+            context_spec_ref,
             previous_epoch_id: Some(epoch_id),
             tokens_freed: None,
             trigger: None,
-        };
-        let _ = append_persistent_event_in_tx!(
-            tx,
-            sid.as_str(),
-            next_seq,
-            ctx_ev_id.as_str(),
-            now_ms,
-            None::<&str>,
-            None::<&str>,
-            ctx_ev
-        )?;
-        events_out.push((next_seq, ctx_ev));
-
-        tx.execute(
-            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-            (next_seq as i64, sid.as_str()),
-        )?;
-        tx.execute(
-            "UPDATE session SET updated_at_ms = ?1 WHERE id = ?2",
-            (now_ms, sid.as_str()),
-        )?;
-
-        Ok((pin_seq_val, events_out))
+        })?;
+        session.touch()?;
+        Ok(pin.seq)
     })?;
 
     *tower_engine = working_engine;
@@ -155,72 +89,12 @@ pub fn execute_store_record_note(
     session_id: &SessionId,
     note: &LedgerNoteEntry,
 ) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
-    let now_ms = clock::now_ms();
-    let sid = session_id.clone();
     let note = note.clone();
-
-    store
-        .write_with(move |tx, _| {
-            let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
-            let mut s_rows = s_stmt.query((sid.as_str(),))?;
-            let Some(s_row) = s_rows.next()? else {
-                return Err(StoreError::NotFound { entity: "stream", id: sid.0 });
-            };
-            let mut next_seq = s_row.get::<_, i64>(0)? as u64;
-            drop(s_rows);
-            drop(s_stmt);
-
-            next_seq += 1;
-            let ev_id = next_uid("ev-note-rpc");
-            let ev = PersistentEvent::NoteRecorded {
-                note_id: NoteId(note.id.clone()),
-                session_id: sid.clone(),
-                kind: note.kind.clone(),
-                task_key: note.task_key.clone(),
-                status: note.status.clone(),
-                content: note.content.clone(),
-                evidence_seq: note.evidence_seq,
-                evidence_status: None,
-                is_pinned: note.is_pinned,
-                source: NoteSource::UserRpc,
-            };
-            let _ = append_persistent_event_in_tx!(
-                tx,
-                sid.as_str(),
-                next_seq,
-                ev_id.as_str(),
-                now_ms,
-                None::<&str>,
-                None::<&str>,
-                ev
-            )?;
-            if let Some(seq) = note.evidence_seq {
-                harness_store::part_compaction::materialize_seq(tx, sid.as_str(), seq)?;
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO ledger_note (
-                    id, session_id, kind, task_key, status, content,
-                    evidence_seq, is_pinned, source_event_id, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                (
-                    note.id.as_str(),
-                    sid.as_str(),
-                    note.kind.as_str(),
-                    note.task_key.as_deref(),
-                    note.status.as_deref(),
-                    note.content.as_str(),
-                    note.evidence_seq.map(|v| v as i64),
-                    i64::from(note.is_pinned),
-                    ev_id.as_str(),
-                    now_ms,
-                    now_ms,
-                ),
-            )?;
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq as i64, sid.as_str()))?;
-            tx.execute("UPDATE session SET updated_at_ms = ?1 WHERE id = ?2", (now_ms, sid.as_str()))?;
-            Ok(vec![(next_seq, ev)])
-        })
-        .map_err(RuntimeError::from)
+    let ((), events) = change_session(store, session_id, clock::now_ms(), move |session| {
+        session.store_note(&note, None, NoteSource::UserRpc)?;
+        session.touch()
+    })?;
+    Ok(events)
 }
 
 /// 在 Store 单写事务中批量落盘热文件工作集条目更新（合并为单事务写入）。
@@ -233,36 +107,24 @@ pub fn execute_store_upsert_hot_files(
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let now_ms = clock::now_ms();
-    let sid = session_id.clone();
     let files = files.to_vec();
+    let ((), events) = change_session(store, session_id, clock::now_ms(), move |session| {
+        let workspace_id: String = session.tx.query_row(
+            "SELECT workspace_id FROM session WHERE id = ?1",
+            (session.session_id.as_str(),),
+            |r| r.get(0),
+        )?;
+        for file in files {
+            let path_key = crate::tower::hot_file_path_key(&file.path_display);
+            // 调用方（在线 Actor）已完成唯一一次合并：此处与事件载荷都原样写入，
+            // 不再参照库内旧行的 is_pinned 二次合并，避免表行/事件与在线内存状态分叉。
+            // The live actor already performed the single merge: persist the payload verbatim so the
+            // table row, the event payload, and the online state can never disagree.
 
-    store
-        .write_with(move |tx, _| {
-            let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
-            let mut s_rows = s_stmt.query((sid.as_str(),))?;
-            let Some(s_row) = s_rows.next()? else {
-                return Err(StoreError::NotFound { entity: "stream", id: sid.0 });
-            };
-            let mut next_seq = s_row.get::<_, i64>(0)? as u64;
-            drop(s_rows);
-            drop(s_stmt);
+            let blob_hash = if file.rev_short.is_empty() { "hotfile" } else { file.rev_short.as_str() };
 
-            let workspace_id: String =
-                tx.query_row("SELECT workspace_id FROM session WHERE id = ?1", (sid.as_str(),), |r| r.get(0))?;
-
-            let mut events = Vec::with_capacity(files.len());
-            for file in files {
-                let path_key = crate::tower::hot_file_path_key(&file.path_display);
-                // 调用方（在线 Actor）已完成唯一一次合并：此处与事件载荷都原样写入，
-                // 不再参照库内旧行的 is_pinned 二次合并，避免表行/事件与在线内存状态分叉。
-                // The live actor already performed the single merge: persist the payload verbatim so the
-                // table row, the event payload, and the online state can never disagree.
-
-                let blob_hash = if file.rev_short.is_empty() { "hotfile" } else { file.rev_short.as_str() };
-
-                tx.execute(
-                    "INSERT INTO file_workset (
+            session.tx.execute(
+                "INSERT INTO file_workset (
                         workspace_id, session_id, path_key, path_display,
                         current_blob_hash, rev_short, last_touched_seq, is_hot, is_pinned, updated_at_ms
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)
@@ -274,43 +136,28 @@ pub fn execute_store_upsert_hot_files(
                         is_hot = 1,
                         is_pinned = excluded.is_pinned,
                         updated_at_ms = excluded.updated_at_ms",
-                    (
-                        workspace_id.as_str(),
-                        sid.as_str(),
-                        path_key.as_str(),
-                        file.path_display.as_str(),
-                        blob_hash,
-                        file.rev_short.as_str(),
-                        file.last_touched_seq as i64,
-                        i64::from(file.is_pinned),
-                        now_ms,
-                    ),
-                )?;
+                (
+                    workspace_id.as_str(),
+                    session.session_id.as_str(),
+                    path_key.as_str(),
+                    file.path_display.as_str(),
+                    blob_hash,
+                    file.rev_short.as_str(),
+                    file.last_touched_seq as i64,
+                    file.is_pinned,
+                    session.at_ms,
+                ),
+            )?;
 
-                next_seq += 1;
-                let ev_id = next_uid("ev-hotfile");
-                let ev = PersistentEvent::SessionChanged {
-                    session_id: sid.clone(),
-                    patch: json!({ "hot_file": file }),
-                    revision_reason: "hot_file_upsert".to_string(),
-                };
-                let _ = append_persistent_event_in_tx!(
-                    tx,
-                    sid.as_str(),
-                    next_seq,
-                    ev_id.as_str(),
-                    now_ms,
-                    None::<&str>,
-                    None::<&str>,
-                    ev
-                )?;
-                events.push((next_seq, ev));
-            }
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq as i64, sid.as_str()))?;
-            tx.execute("UPDATE session SET updated_at_ms = ?1 WHERE id = ?2", (now_ms, sid.as_str()))?;
-            Ok(events)
-        })
-        .map_err(RuntimeError::from)
+            session.append(PersistentEvent::SessionChanged {
+                session_id: session.session_id.clone(),
+                patch: json!({ "hot_file": file }),
+                revision_reason: "hot_file_upsert".to_string(),
+            })?;
+        }
+        session.touch()
+    })?;
+    Ok(events)
 }
 
 /// 查询目标微事务区间 (basis_checkpoint, now] 内真实的 applied 文件变更与最近批次预检状态。

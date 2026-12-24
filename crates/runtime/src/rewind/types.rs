@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_uid(prefix: &str) -> String {
     let ts_nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -225,6 +225,24 @@ pub struct CheckpointEntry {
     pub has_applied_writes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_status: Option<PreflightCompileStatus>,
+}
+
+impl CheckpointEntry {
+    /// A plain checkpoint that is about to be sealed. Sealing fills in its position.
+    pub(super) fn unsealed(id: CheckpointId, epoch_no: u64, context_hash: String, file_change_cut: u64) -> Self {
+        Self {
+            checkpoint_id: id,
+            through_seq: 0,
+            through_gseq: 0,
+            epoch_no,
+            file_change_cut,
+            is_tx_start: false,
+            context_hash,
+            backend_checkpoint_ref: None,
+            has_applied_writes: false,
+            preflight_status: None,
+        }
+    }
 }
 
 /// Resolve a sealed checkpoint to the native anchor and the sequence of its seal.
