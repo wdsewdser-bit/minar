@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pasteHandling } from "../src/attachmentsCore.ts";
-import { copyMessageText, revertOutcome, towerAutoLoad } from "../src/interactionCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { childViewLoadFailed, childViewOpening } from "../src/subagentCore.ts";
+import { pasteHandling } from "../src/features/attachments/attachments.ts";
+import { childViewLoadFailed, childViewOpening } from "../src/features/subagents/subagents.ts";
+import { copyMessageText, revertOutcome, towerAutoLoad } from "../src/lib/interactionCore.ts";
+import { createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("W1 账本读失败后不再自动重读，换会话、重连后照常 / a failed ledger read is not retried automatically", () => {

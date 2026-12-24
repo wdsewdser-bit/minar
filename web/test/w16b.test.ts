@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { backendNotices, createInitialState, reduceState } from "../src/stateCore.ts";
+import { backendNotices, createInitialState, reduceState } from "../src/state/reducer.ts";
 
 test("model pool and tiers are supplied by the server, not a browser model list", () => {
   const initial = createInitialState();

@@ -1,7 +1,7 @@
 import { type JSX, Show } from "solid-js";
 import { explainError } from "../lib/errors.ts";
-import { Icon } from "../ui.tsx";
 import { RawText } from "./Fold.tsx";
+import { Icon } from "./ui.tsx";
 
 /** What went wrong and what to do about it, with the original text one click away. */
 export function ErrorText(props: { message: string; label?: string }) {

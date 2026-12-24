@@ -1,8 +1,8 @@
 import { createMemo, Show } from "solid-js";
+import { createLazyPage, LazyPage } from "../components/LazyPage.tsx";
+import { InspectorShell } from "../features/inspector/InspectorShell.tsx";
 import { isActiveJob } from "../features/inspector/jobs.ts";
-import { InspectorShell } from "../InspectorShell.tsx";
-import { createLazyPage, LazyPage } from "../LazyPage.tsx";
-import { inspectorOpenPref, inspectorTabPref } from "../prefs.ts";
+import { inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
 import { useApp } from "./context.ts";
 
 const content = createLazyPage(() => import("./InspectorContent.tsx"));

@@ -1,7 +1,7 @@
+import { LogoutButton } from "../features/sessions/Sidebar.tsx";
+import { buildTierSetParams } from "../features/settings/features.ts";
+import { Settings } from "../features/settings/Settings.tsx";
 import { zhReason } from "../lib/text.ts";
-import { Settings } from "../Settings.tsx";
-import { LogoutButton } from "../Sidebar.tsx";
-import { buildTierSetParams } from "../settingsCore.ts";
 import { useApp } from "./context.ts";
 
 /** The settings page, joined to the server. */

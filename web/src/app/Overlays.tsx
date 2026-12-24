@@ -1,16 +1,16 @@
 import { Show } from "solid-js";
-import { CreateSessionDialog, DeleteSessionDialog, RenameSessionDialog } from "../AppDialogs.tsx";
-import { ApprovalInbox } from "../ApprovalInbox.tsx";
-import { CommandPalette } from "../CommandPalette.tsx";
 import { ConfirmHost } from "../components/ConfirmDialog.tsx";
-import { HistorySearchDialog } from "../HistorySearch.tsx";
-import { createLazyPage, LazyDialog } from "../LazyPage.tsx";
-import { Icon } from "../ui.tsx";
+import { createLazyPage, LazyDialog } from "../components/LazyPage.tsx";
+import { Icon } from "../components/ui.tsx";
+import { ApprovalInbox } from "../features/approvals/ApprovalInbox.tsx";
+import { HistorySearchDialog } from "../features/history/HistorySearch.tsx";
+import { CreateSessionDialog, DeleteSessionDialog, RenameSessionDialog } from "./AppDialogs.tsx";
+import { CommandPalette } from "./CommandPalette.tsx";
 import { commandItems } from "./commands.ts";
 import { useApp } from "./context.ts";
 import { StopButton } from "./StopButton.tsx";
 
-const receiptDialog = createLazyPage(() => import("../RunReceipt.tsx"));
+const receiptDialog = createLazyPage(() => import("../features/runs/RunReceipt.tsx"));
 
 /** Dialogs and layers over the page. */
 export function Overlays() {

@@ -1,10 +1,10 @@
 import { createSignal } from "solid-js";
 import { confirmDialog } from "../components/ConfirmDialog.tsx";
+import { createDocked } from "../features/inspector/InspectorShell.tsx";
+import type { WorkbenchTab } from "../features/inspector/types.ts";
 import type { SettingsSection } from "../features/settings/settingsIndex.ts";
-import type { useSubagentSync } from "../hooks/useSubagentSync.ts";
-import { createDocked } from "../InspectorShell.tsx";
-import { inspectorOpenPref, inspectorTabPref, setInspectorOpenPref, setInspectorTabPref } from "../prefs.ts";
-import type { WorkbenchTab } from "../workbenchTypes.ts";
+import type { useSubagentSync } from "../features/subagents/createSubagentSync.ts";
+import { inspectorOpenPref, inspectorTabPref, setInspectorOpenPref, setInspectorTabPref } from "../lib/prefs.ts";
 
 /** Which page, sheet and inspector tab is shown, and the ways between them. */
 export function createNavigation(deps: {

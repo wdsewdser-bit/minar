@@ -5,13 +5,13 @@ import { ContextTab } from "../features/inspector/ContextTab.tsx";
 import { DiffTab } from "../features/inspector/DiffTab.tsx";
 import { JobsTab } from "../features/inspector/JobsTab.tsx";
 import { LedgerTab } from "../features/inspector/LedgerTab.tsx";
-import { LedgerPanel } from "../Ledger.tsx";
-import { thinkingLabel } from "../ModelChoice.tsx";
-import { inspectorTabPref } from "../prefs.ts";
-import { SubagentDetail, SubagentList, TeamCards } from "../SubagentPanel.tsx";
-import { effectiveHandoffPercent } from "../settingsCore.ts";
-import { boardChanged } from "../subagentCore.ts";
-import type { WorkbenchTab } from "../workbenchTypes.ts";
+import type { WorkbenchTab } from "../features/inspector/types.ts";
+import { LedgerPanel } from "../features/ledger/Ledger.tsx";
+import { thinkingLabel } from "../features/models/ModelChoice.tsx";
+import { effectiveHandoffPercent } from "../features/settings/features.ts";
+import { SubagentDetail, SubagentList, TeamCards } from "../features/subagents/SubagentPanel.tsx";
+import { boardChanged } from "../features/subagents/subagents.ts";
+import { inspectorTabPref } from "../lib/prefs.ts";
 import { useApp } from "./context.ts";
 
 function DiffView() {

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/modalHistory.ts";
+import { runTruncationReason, turnTruncation } from "../src/features/runs/truncation.ts";
+import { subagentDisplayState, subagentFailureText } from "../src/features/subagents/subagents.ts";
 import {
   SLOT_ESTIMATE_PX,
   SLOT_INITIAL_TAIL,
@@ -10,12 +11,11 @@ import {
   slotInitiallyMounted,
   slotPinned,
   slotScrollAdjust,
-} from "../src/renderWindow.ts";
-import { subagentDisplayState, subagentFailureText } from "../src/subagentCore.ts";
-import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
-import { runTruncationReason, turnTruncation } from "../src/truncationCore.ts";
+} from "../src/features/timeline/renderWindow.ts";
+import { groupTimeline, timelineMark } from "../src/features/timeline/toolTimeline.ts";
+import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/lib/modalHistory.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
-import { ssrServer } from "./viteServer.ts";
+import { ssrServer } from "./helpers/viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
   ({
@@ -32,7 +32,7 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
 
 const { load } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
-const { SessionPanel } = await load("/src/Sidebar.tsx");
+const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
 const { SETTINGS_SECTIONS } = await load("/src/features/settings/settingsIndex.ts");
 
 const session = (
@@ -120,7 +120,7 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
 });
 
 test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {
-  const { loadedMessageRows } = await load("/src/Messages.tsx");
+  const { loadedMessageRows } = await load("/src/features/timeline/Messages.tsx");
   const ids = Array.from({ length: 80 }, (_, i) => "u" + i);
   const messages = new Map(ids.map((slot) => [slot, { text: "问题 " + slot }]));
   messages.set("reply", { text: "远处回答" });
@@ -397,7 +397,7 @@ test("reloading with nested modals skips stale layers and lands on the page belo
 });
 
 test("appearance preview does not persist; discard restores both saved choices", async (t) => {
-  const prefs = await load("/src/prefs.ts");
+  const prefs = await load("/src/lib/prefs.ts");
   const dataset: Record<string, string> = {};
   const writes = new Map<string, string>();
   const saved = { theme: prefs.themePref(), accent: prefs.accentPref() };
@@ -480,7 +480,7 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
 });
 
 test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {
-  const { MessageList } = await load("/src/Messages.tsx");
+  const { MessageList } = await load("/src/features/timeline/Messages.tsx");
   const render = (offline: boolean) =>
     renderToString(() =>
       MessageList({
@@ -556,7 +556,7 @@ test("settings: the basic tier is exactly presets, models, providers, devices an
 
 // ---- 没有会话也能先选附件 / Attachments before the first session exists
 test("attachments picked before a session exist are staged locally and uploaded once the first send creates one", async () => {
-  const { createAttachmentDrafts } = await load("/src/AttachmentPicker.tsx");
+  const { createAttachmentDrafts } = await load("/src/features/attachments/AttachmentPicker.tsx");
   const opened: string[] = [];
   class FakeXhr {
     status = 200;

@@ -103,7 +103,7 @@ export interface ProviderDeleteResult {
   selection_status?: SelectionStatus;
 }
 export interface UsageResult {
-  cache_keepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus | null;
+  cache_keepalive?: import("./features/usage/cacheKeepalive.ts").CacheKeepaliveStatus | null;
   turn_quota?: TurnQuotaUpdate;
   quota_buckets: QuotaBucketStatus[];
   current_provider?: CurrentProvider;
@@ -112,7 +112,7 @@ export interface UsageResult {
   cache_ttl_remaining_ms: number | null;
   cache_backend?: string;
   /** Wave-2 server-side live cache status & activity telemetry. */
-  cache_status?: import("./cacheKeepaliveCore.ts").CacheHealthStatus | string;
+  cache_status?: import("./features/usage/cacheKeepalive.ts").CacheHealthStatus | string;
   cache_last_activity_ms?: number | null;
   cache_ttl_ms?: number | null;
   cache_expires_at_ms?: number | null;
@@ -277,7 +277,7 @@ export interface TimelineMessage {
   thinkingStatus?: ThinkingStatus;
   parts?: MessagePart[];
   orderSource?: "durable_parts" | "legacy_aggregated";
-  attachments?: import("./attachmentsCore.ts").UploadedAttachment[];
+  attachments?: import("./features/attachments/attachments.ts").UploadedAttachment[];
   attachmentDelivery?: string;
   rawThinkingTokens?: number;
   backend?: string;

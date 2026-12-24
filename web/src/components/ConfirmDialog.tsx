@@ -1,5 +1,5 @@
 import { createSignal, Show, untrack } from "solid-js";
-import { Dialog } from "../ui.tsx";
+import { Dialog } from "./ui.tsx";
 
 interface Question {
   title: string;

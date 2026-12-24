@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
+import { isLanEntry } from "../features/auth/pairing.ts";
 import { zhOnly } from "../lib/text.ts";
-import { isLanEntry } from "../pairingCore.ts";
 import { Banners } from "./Banners.tsx";
 import { useApp } from "./context.ts";
 

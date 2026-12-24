@@ -1,17 +1,17 @@
 import { Show } from "solid-js";
-import { PersistentCompanion } from "../PersistentCompanion.tsx";
-import { isLanEntry } from "../pairingCore.ts";
+import { Icon } from "../components/ui.tsx";
+import { isLanEntry } from "../features/auth/pairing.ts";
+import { PersistentCompanion } from "../features/companion/PersistentCompanion.tsx";
+import { SubagentButtons } from "../features/subagents/SubagentButton.tsx";
+import { connectionLabel, TitleButton } from "../features/usage/TopBar.tsx";
 import {
   inspectorOpenPref,
   inspectorTabPref,
   setInspectorOpenPref,
   setSidebarCollapsed,
   sidebarCollapsed,
-} from "../prefs.ts";
-import { SubagentButtons } from "../SubagentButton.tsx";
-import { shortcut } from "../shortcut.ts";
-import { connectionLabel, TitleButton } from "../TopBar.tsx";
-import { Icon } from "../ui.tsx";
+} from "../lib/prefs.ts";
+import { shortcut } from "../lib/shortcut.ts";
 import { useApp } from "./context.ts";
 import { StopButton } from "./StopButton.tsx";
 import { titleDetails } from "./titleDetails.tsx";

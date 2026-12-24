@@ -4,7 +4,7 @@ import {
   parseDurationInput,
   parseKeepaliveCountInput,
   thresholdSecs,
-} from "../../cacheKeepaliveCore.ts";
+} from "../usage/cacheKeepalive.ts";
 
 /** Cache lifetime, time between two probes and number of probes. */
 export type KeepaliveField = "ttl" | "interval" | "count";

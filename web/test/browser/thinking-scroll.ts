@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inBrowser, SCENARIO_MS } from "../browser.ts";
+import { inBrowser, SCENARIO_MS } from "../helpers/browser.ts";
 
 test("streamed thinking retains its open fold and scroll through replay and completion", {
   timeout: SCENARIO_MS,

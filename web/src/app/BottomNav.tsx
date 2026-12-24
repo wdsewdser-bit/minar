@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
-import { inspectorOpenPref, inspectorTabPref } from "../prefs.ts";
-import { Icon } from "../ui.tsx";
+import { Icon } from "../components/ui.tsx";
+import { inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
 import { useApp } from "./context.ts";
 
 /** The main ways through the app on a phone. */

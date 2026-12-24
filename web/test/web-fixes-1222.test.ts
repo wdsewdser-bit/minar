@@ -1,33 +1,33 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ComposerDrafts } from "../src/composerDraftCore.ts";
-import { SessionRevisions } from "../src/interactionCore.ts";
-import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
-import * as settingsCore from "../src/settingsCore.ts";
-import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
+import { ComposerDrafts } from "../src/features/composer/composerDrafts.ts";
+import * as settingsCore from "../src/features/settings/features.ts";
+import { SessionRevisions } from "../src/lib/interactionCore.ts";
+import { HarnessRpcClient, RpcError } from "../src/rpc/client.ts";
+import { createInitialState, isMethodUnsupported, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
+import { findAll, mountServer, mountWith, stubPage, textOf } from "./helpers/mountNodes.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
 const { vite, load, nodes } = await mountServer();
 const solidReactive = await load("solid-js");
 const { unwrap } = await load("solid-js/store");
-const { createAppStore, createLogMemo } = await load("/src/state.tsx");
-const { createSafeRpc } = await load("/src/appRpc.ts");
-const { useSubagentSync } = await load("/src/hooks/useSubagentSync.ts");
-const { useSessionCrud } = await load("/src/hooks/useSessionCrud.ts");
-const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/hooks/useComposerSubmit.ts");
-const { createInspectorData } = await load("/src/appInspectorData.ts");
-const { Markdown } = await load("/src/Markdown.tsx");
-const { ApprovalCards } = await load("/src/Composer.tsx");
+const { createAppStore, createLogMemo } = await load("/src/state/store.ts");
+const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
+const { useSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
+const { useSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
+const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/features/composer/createComposerSubmit.ts");
+const { createInspectorData } = await load("/src/features/inspector/createInspectorData.ts");
+const { Markdown } = await load("/src/components/Markdown.tsx");
+const { ApprovalCards } = await load("/src/features/composer/Composer.tsx");
 const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
 const { DiffTab } = await load("/src/features/inspector/DiffTab.tsx");
-const { FeaturesSection } = await load("/src/settings/FeaturesSection.tsx");
-const { CommandPalette } = await load("/src/CommandPalette.tsx");
-const { SessionPanel } = await load("/src/Sidebar.tsx");
-const { ChatImageThumbs, sessionImages } = await load("/src/ChatImagePreview.tsx");
-const { MessageList } = await load("/src/Messages.tsx");
-const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpcCore.ts");
+const { FeaturesSection } = await load("/src/features/settings/sections/FeaturesSection.tsx");
+const { CommandPalette } = await load("/src/app/CommandPalette.tsx");
+const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
+const { ChatImageThumbs, sessionImages } = await load("/src/features/attachments/ChatImagePreview.tsx");
+const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpc/client.ts");
 
 /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
 const inRoot = (run: () => Promise<void>) =>
@@ -249,7 +249,7 @@ test("A2. the inspector starts closed where it would cover the chat, and a store
       value: { getItem: (key: string) => (/inspector.*open/i.test(key) ? stored : null) },
     });
     Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: wide }) });
-    return (await import(`../src/prefs.ts?${name}`)).inspectorOpenPref();
+    return (await import(`../src/lib/prefs.ts?${name}`)).inspectorOpenPref();
   };
   try {
     assert.equal(await openOnLoad("phone", false, null), false);
@@ -1008,8 +1008,11 @@ test("C20. the first download leaves out what is opened later", async () => {
     const { deps } = (await vite.transformRequest(url, { ssr: true }))!;
     for (const dep of deps!) if (dep.startsWith("/src/")) await visit(dep);
   };
-  await visit("/src/App.tsx");
-  assert.ok(eager.has("/src/Sidebar.tsx") && eager.has("/src/turnCore.ts"), "the walk follows static imports");
+  await visit("/src/app/App.tsx");
+  assert.ok(
+    eager.has("/src/features/sessions/Sidebar.tsx") && eager.has("/src/features/timeline/turns.ts"),
+    "the walk follows static imports",
+  );
   const later = ["Settings", "InspectorContent", "SubagentPanel", "Ledger", "AutomationList", "RunReceipt"];
   assert.deepEqual(
     [...eager].filter((url) => later.some((name) => url.endsWith(`/${name}.tsx`))),
@@ -1018,7 +1021,7 @@ test("C20. the first download leaves out what is opened later", async () => {
 });
 
 test("C20. a page fetched on first use says it is loading, explains a failure, retries, and opens at once afterwards", async () => {
-  const { LazyPage, createLazyPage } = await load("/src/LazyPage.tsx");
+  const { LazyPage, createLazyPage } = await load("/src/components/LazyPage.tsx");
   const fetches: Array<{ arrive: (module: { body: string }) => void; fail: (reason: Error) => void }> = [];
   const page = createLazyPage(
     () =>

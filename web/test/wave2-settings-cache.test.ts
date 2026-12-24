@@ -1,26 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { displayAutomationName } from "../src/features/automations/automationName.ts";
-import { formatBytes } from "../src/lib/format/bytes.ts";
 import {
   detectPreset,
   FEATURE_FLAGS_META,
   normalizeFeatures,
   PRESET_FEATURES,
   validateHandoffThresholds,
-} from "../src/settingsCore.ts";
-import { featurePatch } from "../src/settingsSave.ts";
-import { normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
+} from "../src/features/settings/features.ts";
+import { featurePatch } from "../src/features/settings/settingsSave.ts";
+import { normalizeSystemHealth, type SystemHealthResponse } from "../src/features/usage/systemHealth.ts";
+import { resolvePromptCacheState } from "../src/features/usage/usage.ts";
+import { formatBytes } from "../src/lib/format/bytes.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
-import { resolvePromptCacheState } from "../src/usageCore.ts";
-import { htmlOf } from "./html.ts";
-import { ssrServer } from "./viteServer.ts";
+import { htmlOf } from "./helpers/html.ts";
+import { ssrServer } from "./helpers/viteServer.ts";
 
 const { load } = await ssrServer();
 
-const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
+const { QuotaIndicator, QuotaDetails } = await load("/src/features/usage/TopBar.tsx");
 const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
-const { Settings } = await load("/src/Settings.tsx");
+const { Settings } = await load("/src/features/settings/Settings.tsx");
 
 function makeEv(type: string, atMs: number, runId: string, data: Record<string, unknown> = {}): DurableEvent {
   return {

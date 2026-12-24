@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
+import { inBrowser, SCENARIO_MS, until } from "../helpers/browser.ts";
 
 test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/dialogs.tsx", async (evaluate, keyboard, tab) => {

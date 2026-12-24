@@ -1,7 +1,7 @@
 import { createEffect, createSignal, on, onCleanup } from "solid-js";
-import { followTimeline, resetTimelineFollow } from "../followScroll.ts";
-import type { HistorySearchHit } from "../historySearchCore.ts";
-import { revealMessage } from "../Messages.tsx";
+import type { HistorySearchHit } from "../features/history/searchQuery.ts";
+import { followTimeline, resetTimelineFollow } from "../features/timeline/followScroll.ts";
+import { revealMessage } from "../features/timeline/Messages.tsx";
 
 /** The scrolling history: following new output, finding text in the page, and jumping to a hit of the history search. */
 export function createTimeline(deps: {

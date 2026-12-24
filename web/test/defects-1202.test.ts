@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isChoiceOverrideActive } from "../src/interactionCore.ts";
+import { SubagentRefreshGate } from "../src/features/subagents/subagents.ts";
+import { isChoiceOverrideActive } from "../src/lib/interactionCore.ts";
 import { compareSeq, laterSeq } from "../src/lib/seq.ts";
-import { directoryReplyIsCurrent, HarnessRpcClient } from "../src/rpcCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { SubagentRefreshGate } from "../src/subagentCore.ts";
+import { directoryReplyIsCurrent, HarnessRpcClient } from "../src/rpc/client.ts";
+import { createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { TierBindingTarget } from "../src/types.ts";
 
 // W2: 同一会话的子代理列表同时只读一次 / One read of the subagent list per session at a time.
