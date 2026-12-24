@@ -1,6 +1,7 @@
 //! Automatic ledger hints. Use the source event order (also used by the panel),
 //! not pin times or wall-clock ties, to decide which update is authoritative.
 use harness_store::{meta, Store, StoreError};
+use harness_types::text::clip_chars;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -18,12 +19,8 @@ struct Task {
 }
 
 fn short(text: &str, limit: usize) -> String {
-    let mut chars = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((end, _)) = chars.char_indices().nth(limit) {
-        chars.truncate(end);
-        chars.push('…');
-    }
-    chars.replace('<', "＜").replace('>', "＞")
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_chars(&line, limit, "…").replace('<', "＜").replace('>', "＞")
 }
 
 impl Task {

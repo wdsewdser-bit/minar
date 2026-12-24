@@ -1,5 +1,6 @@
 use super::stored_settings::stored_setting;
 use super::*;
+use harness_types::is_agy_kind;
 
 pub(crate) const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
 pub(crate) const MAX_CONTEXT_WINDOW_TOKENS: u64 = 10_000_000;
@@ -47,6 +48,42 @@ pub(crate) struct ResolvedContextWindow {
     pub(crate) source: ContextWindowSource,
     pub(crate) physical_window: Option<u64>,
     pub(crate) clamped: bool,
+}
+
+impl From<ResolvedContextWindow> for StepWindow {
+    fn from(window: ResolvedContextWindow) -> Self {
+        Self {
+            tokens: Some(window.tokens),
+            source: Some(window.source.as_str().to_owned()),
+            physical: window.physical_window,
+            clamped: window.clamped,
+        }
+    }
+}
+
+/// How full the window is: the payload of a `context.usage` event, and what the web UI shows.
+/// Without a token count nothing was measured yet.
+pub(super) fn usage_sample(
+    provider: &str,
+    model: &str,
+    window: &StepWindow,
+    tokens: Option<u64>,
+    source: &str,
+) -> Value {
+    let size = window.tokens.filter(|size| *size > 0);
+    let used_percent = tokens.zip(size).map(|(used, size)| used as f64 / size as f64 * 100.0);
+    json!({
+        "context_tokens": tokens,
+        "context_window": window.tokens,
+        "context_window_source": window.source,
+        "physical_window": window.physical,
+        "clamped": window.clamped,
+        "used_percent": used_percent,
+        "source": source,
+        "provider_id": provider,
+        "model_id": model,
+        "observed_at_ms": auth::now_ms()
+    })
 }
 
 impl ProviderRegistry {
@@ -115,7 +152,7 @@ impl ProviderRegistry {
             }
         }
         let is_agy = provider == "agy"
-            || self.list_entries().into_iter().find(|p| p.id == provider).is_some_and(|p| p.kind == "agy");
+            || self.list_entries().into_iter().find(|p| p.id == provider).is_some_and(|p| is_agy_kind(&p.kind));
         if is_agy {
             Some(AGY_DEFAULT_CONTEXT_WINDOW_TOKENS)
         } else {
@@ -152,7 +189,7 @@ impl ProviderRegistry {
                 return Some(w);
             }
         }
-        if kind == "agy" {
+        if is_agy_kind(&kind) {
             if let Some(agy) = self.agy_bridge() {
                 if let Some(w) = agy
                     .config()
@@ -202,36 +239,13 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn context_usage_value(&self, provider: &str, model: &str, tokens: u64, source: &str) -> Value {
-        let resolved = self.resolve_context_window(provider, model);
-        let window = resolved.tokens;
-        json!({
-            "context_tokens": tokens,
-            "context_window": window,
-            "context_window_source": resolved.source.as_str(),
-            "physical_window": resolved.physical_window,
-            "clamped": resolved.clamped,
-            "used_percent": if window > 0 { Some(tokens as f64 / window as f64 * 100.0) } else { None },
-            "source": source,
-            "provider_id": provider,
-            "model_id": model,
-            "observed_at_ms": auth::now_ms()
-        })
+        let window = self.resolve_context_window(provider, model).into();
+        usage_sample(provider, model, &window, Some(tokens), source)
     }
 
     pub(crate) fn empty_context_usage_value(&self, provider: &str, model: &str) -> Value {
-        let resolved = self.resolve_context_window(provider, model);
-        json!({
-            "context_tokens": Value::Null,
-            "context_window": resolved.tokens,
-            "context_window_source": resolved.source.as_str(),
-            "physical_window": resolved.physical_window,
-            "clamped": resolved.clamped,
-            "used_percent": Value::Null,
-            "source": "none",
-            "provider_id": provider,
-            "model_id": model,
-            "observed_at_ms": auth::now_ms()
-        })
+        let window = self.resolve_context_window(provider, model).into();
+        usage_sample(provider, model, &window, None, "none")
     }
 }
 

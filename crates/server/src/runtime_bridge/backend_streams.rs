@@ -207,6 +207,20 @@ pub(super) struct AdapterHandoff {
     pub kind: Option<String>,
 }
 
+/// A bridge puts the code in front of the text: `[CODE] text`, or `CODE: text`. The text stays as it is, because
+/// events of older versions carry the code only there.
+fn warning_payload(message: &str) -> Value {
+    let head = match message.strip_prefix('[') {
+        Some(rest) => rest.split_once(']'),
+        None => message.split_once(':'),
+    };
+    let is_code = |code: &&str| !code.is_empty() && code.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'));
+    match head.map(|(code, _)| code).filter(is_code) {
+        Some(code) => json!({"code": code, "message": message}),
+        None => json!({"message": message}),
+    }
+}
+
 fn is_claude_item(item: &harness_types::NativeItem, kind: &str) -> bool {
     item.backend == "claude-bridge" && item.kind == kind
 }
@@ -316,15 +330,9 @@ impl LiveBridgeStream {
 
     /// The window handoff reads this event at the next tool call, so it is committed before the stream goes on.
     async fn report_context(&mut self, tokens: u64) {
-        let StepWindow { tokens: window, source, physical, clamped } = &self.window;
-        let used_percent = window.filter(|w| *w > 0).map(|w| tokens as f64 / w as f64 * 100.0);
-        let usage = json!({
-            "provider_id": self.provider_id, "model_id": self.model_id, "context_tokens": tokens,
-            "context_window": window, "context_window_source": source, "physical_window": physical,
-            "clamped": clamped, "used_percent": used_percent,
-            "source": "reported_canonical", "observed_at_ms": now_ms(),
-        });
-        self.queue("context.usage", usage);
+        let (provider, model) = (&self.provider_id, &self.model_id);
+        let sample = context_usage::usage_sample(provider, model, &self.window, Some(tokens), "reported_canonical");
+        self.queue("context.usage", sample);
         self.settle().await;
     }
 
@@ -430,13 +438,7 @@ impl BackendStreamAdapter {
                         return Some(item);
                     }
                 }
-                BackendEvent::Warning { message } => {
-                    // After an explicit rebuild a new native conversation is expected, not lost history.
-                    if message.contains("REWIND_RECOVERED") {
-                        self.expected_resume_ref = None;
-                    }
-                    self.warn(json!({ "message": message })).await;
-                }
+                BackendEvent::Warning { message } => self.warn(warning_payload(&message)).await,
                 BackendEvent::CheckpointCaptured { backend_checkpoint_ref } => {
                     self.on_checkpoint(&backend_checkpoint_ref).await;
                 }
@@ -491,6 +493,7 @@ impl BackendStreamAdapter {
         if let Some(expected) = lost {
             self.warned_divergence = true;
             self.warn(json!({
+                "code": "BACKEND_CONTEXT_RESET",
                 "message": format!(
                     "BACKEND_CONTEXT_RESET: 期望续接的原生会话为 {expected}，后端实际使用 {native_ref}；此前对话历史对该后端不可见（未静默当作新会话）。"
                 ),
